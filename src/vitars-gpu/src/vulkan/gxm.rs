@@ -8,16 +8,18 @@
 //! reproduce exactly is named by [`IneligibleReason`] and the caller
 //! falls back whole-frame, so a partial or approximated scene can never
 //! reach the screen. Behind `VITARS_VULKAN_PRESENT` the Android loop
-//! draws an eligible single-scene frame through this renderer and
-//! presents the target read back here as its picture; every other
-//! frame keeps the whole-frame software picture.
+//! draws an eligible frame - one scene, or a chain of distinct
+//! targets whose later passes sample earlier ones - through this
+//! renderer and presents the last target read back here as its
+//! picture; every other frame keeps the whole-frame software
+//! picture.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ash::vk;
 use vitars_platform::gpu::{
-    GxmDraw, GxmTexture, GxpRecompile, RenderScene, SCE_GXM_VIEWPORT_DISABLED, TexelSeam,
+    GxmDraw, GxmTexture, GxpRecompile, RenderScene, SCE_GXM_VIEWPORT_DISABLED, TexelSeam, Texels,
 };
 
 use crate::gxm::{
@@ -84,6 +86,10 @@ pub enum IneligibleReason {
     DiagnosticKnob,
     /// The scene exceeds a device limit or a cache bound.
     ResourceLimit,
+    /// A multi-scene chain composes into one target, names no target
+    /// address, or carries an empty intermediate pass: shapes whose
+    /// load and composition state this renderer does not preserve.
+    ChainShape,
 }
 
 impl IneligibleReason {
@@ -112,8 +118,30 @@ impl IneligibleReason {
             Self::Viewport => "viewport",
             Self::DiagnosticKnob => "diagnostic knob",
             Self::ResourceLimit => "resource limit",
+            Self::ChainShape => "chain shape",
         }
     }
+}
+
+/// One chain target read back: its guest colour address, extent and
+/// row-major RGBA8. The caller presents the last one and writes the
+/// small ones back to guest memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GxmChainTarget {
+    pub data_addr: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// What drawing a whole chain concluded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GxmChainOutcome {
+    /// Every scene drew, in submission order.
+    Drawn(Vec<GxmChainTarget>),
+    /// One scene or the chain shape was refused whole; no target is
+    /// handed back, so the caller falls back whole-frame.
+    Ineligible(IneligibleReason),
 }
 
 /// What drawing one scene concluded.
@@ -790,6 +818,49 @@ impl GxmSceneRenderer {
         Ok(GxmSceneOutcome::Drawn(pixels))
     }
 
+    /// Draw a whole frame chain in submission order. Each scene
+    /// clears its own target - transparent black for an intermediate
+    /// pass, `clear` for the final one - and a later pass sampling
+    /// an earlier target by its guest address samples that pass's
+    /// readback, never the stale guest bytes. The chain is strict:
+    /// distinct named targets, no empty intermediate pass, no
+    /// sampling an earlier depth or stencil plane, and every scene
+    /// eligible whole, or nothing is handed back.
+    pub fn draw_chain(
+        &mut self,
+        device: &Device,
+        scenes: &[RenderScene],
+        clear: [f32; 4],
+    ) -> Result<GxmChainOutcome, VulkanError> {
+        if let Err(reason) = chain_shape(scenes) {
+            return Ok(GxmChainOutcome::Ineligible(reason));
+        }
+        let mut targets: Vec<GxmChainTarget> = Vec::with_capacity(scenes.len());
+        for (index, scene) in scenes.iter().enumerate() {
+            let substituted = substitute_rendered(scene, &targets);
+            let scene_clear = if index + 1 == scenes.len() {
+                clear
+            } else {
+                [0.0, 0.0, 0.0, 0.0]
+            };
+            match self.draw_scene(device, &substituted, scene_clear)? {
+                GxmSceneOutcome::Drawn(rgba) => {
+                    let target = scene.target.as_ref().expect("chain shape checked");
+                    targets.push(GxmChainTarget {
+                        data_addr: target.data_addr,
+                        width: target.width,
+                        height: target.height,
+                        rgba,
+                    });
+                }
+                GxmSceneOutcome::Ineligible(reason) => {
+                    return Ok(GxmChainOutcome::Ineligible(reason));
+                }
+            }
+        }
+        Ok(GxmChainOutcome::Drawn(targets))
+    }
+
     /// The offscreen render pass for `depth_format`, created once.
     /// Colour clears and stores, depth and stencil clear and are
     /// discarded; the colour image is left in colour-attachment
@@ -1183,6 +1254,204 @@ impl GxmSceneRenderer {
     }
 }
 
+/// A draw's own index count: the GXP count when a shader pair is
+/// present (the fixed-function count stays zero for shader draws in
+/// the live builder), the fixed-function count otherwise.
+fn effective_index_count(draw: &GxmDraw) -> u32 {
+    draw.gxp
+        .as_ref()
+        .map_or(draw.index_count, |gxp| gxp.index_count)
+}
+
+/// Whether any draw in `scene` rasterises into a `width` x `height`
+/// target: a scene with none is exactly its clear, which this
+/// renderer never presents or writes back as a drawn target.
+fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32) -> bool {
+    scene.draws.iter().any(|draw| {
+        effective_index_count(draw) != 0
+            && !draw
+                .region_clip
+                .rect_in(width, height)
+                .is_some_and(|(_, _, w, h)| w == 0 || h == 0)
+    })
+}
+
+/// Whether a chain's shape is one `draw_chain` carries exactly.
+/// Per-scene eligibility stays with `plan_scene`; this is only what
+/// sequencing the scenes adds: target identity, composition and
+/// sampling an earlier pass.
+fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
+    if scenes.is_empty() {
+        return Err(IneligibleReason::NoTarget);
+    }
+    let mut seen: HashSet<u32> = HashSet::new();
+    for (index, scene) in scenes.iter().enumerate() {
+        let Some(target) = scene.target.as_ref() else {
+            return Err(IneligibleReason::NoTarget);
+        };
+        // An unnamed target cannot be matched to its sampler or
+        // written back. A pass with no effective draw leaves its
+        // surface untouched on hardware, so clearing it here would
+        // invent pixels - and writing that clear back would corrupt
+        // guest memory. A target overlapping an earlier one
+        // composes onto that image, needing load state this
+        // renderer does not preserve.
+        if target.data_addr == 0
+            || !seen.insert(target.data_addr)
+            || !scene_draws_anything(scene, target.width, target.height)
+        {
+            return Err(IneligibleReason::ChainShape);
+        }
+        for earlier in &scenes[..index] {
+            let Some(earlier_target) = earlier.target.as_ref() else {
+                continue;
+            };
+            if ranges_overlap(
+                target.data_addr,
+                surface_bytes(target.stride_px, target.width, target.height),
+                earlier_target.data_addr,
+                surface_bytes(
+                    earlier_target.stride_px,
+                    earlier_target.width,
+                    earlier_target.height,
+                ),
+            ) {
+                return Err(IneligibleReason::ChainShape);
+            }
+        }
+        for texture in scene
+            .draws
+            .iter()
+            .filter_map(|draw| draw.gxp.as_ref())
+            .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
+            .map(|bound| &bound.tex)
+        {
+            for earlier in &scenes[..index] {
+                // Depth and stencil planes are not carried between
+                // passes, so sampling one refuses rather than reading
+                // the guest bytes the GPU never wrote.
+                let texture_bytes = (texture.row_bytes as u64)
+                    .max((texture.width as u64).saturating_mul(4))
+                    .saturating_mul(texture.height.max(1) as u64);
+                let plane_bytes = earlier
+                    .depth_extent
+                    .or_else(|| {
+                        earlier
+                            .target
+                            .as_ref()
+                            .map(|target| (target.width, target.height))
+                    })
+                    .map_or(4, |(width, height)| {
+                        (width as u64)
+                            .saturating_mul(height as u64)
+                            .saturating_mul(4)
+                    });
+                if ranges_overlap(texture.data_addr, texture_bytes, earlier.depth_addr, plane_bytes)
+                    || ranges_overlap(
+                        texture.data_addr,
+                        texture_bytes,
+                        earlier.stencil_addr,
+                        plane_bytes,
+                    )
+                {
+                    return Err(IneligibleReason::Texture);
+                }
+                let Some(earlier_target) = earlier.target.as_ref() else {
+                    continue;
+                };
+                if !ranges_overlap(
+                    texture.data_addr,
+                    texture_bytes,
+                    earlier_target.data_addr,
+                    surface_bytes(
+                        earlier_target.stride_px,
+                        earlier_target.width,
+                        earlier_target.height,
+                    ),
+                ) {
+                    continue;
+                }
+                // Only the exact live target substitutes: same start,
+                // same extent, one face, and guest bytes nothing
+                // wrote - the witness that separates a live target
+                // from a recycled allocation. A sub-rectangle or a
+                // reinterpretation keeps the software picture.
+                if texture.data_addr != earlier_target.data_addr
+                    || texture.width != earlier_target.width
+                    || texture.height != earlier_target.height
+                    || texture.faces != 1
+                    || !texture.guest_bytes_unwritten
+                    || texture.texel != TexelSeam::Rgba8
+                    || texture.base_format != 0x0c
+                    || texture.swizzle != 0
+                    || texture.row_bytes as u64
+                        != earlier_target.stride_px.max(earlier_target.width) as u64 * 4
+                    || texture.compressed.is_some()
+                    || texture.raw.is_some()
+                    || texture.planar_yuv.is_some()
+                {
+                    return Err(IneligibleReason::Texture);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A surface's guest byte extent, saturating: guest dimensions are
+/// not yet extent-checked when chain shape is judged.
+fn surface_bytes(stride_px: u32, width: u32, height: u32) -> u64 {
+    (stride_px.max(width) as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(4)
+}
+
+fn ranges_overlap(a_addr: u32, a_bytes: u64, b_addr: u32, b_bytes: u64) -> bool {
+    if a_addr == 0 || b_addr == 0 {
+        return false;
+    }
+    let (a, b) = (a_addr as u64, b_addr as u64);
+    a < b.saturating_add(b_bytes) && b < a.saturating_add(a_bytes)
+}
+
+/// `scene` with every texture naming an already-drawn target
+/// carrying that target's readback instead of the stale guest bytes.
+/// Sampler state - filters, address modes, gamma, declared levels -
+/// is the guest binding's own and stays.
+fn substitute_rendered(scene: &RenderScene, rendered: &[GxmChainTarget]) -> RenderScene {
+    if rendered.is_empty() {
+        return scene.clone();
+    }
+    let mut scene = scene.clone();
+    for draw in &mut scene.draws {
+        let Some(gxp) = draw.gxp.as_mut() else {
+            continue;
+        };
+        for bound in Arc::make_mut(&mut gxp.textures)
+            .iter_mut()
+            .chain(Arc::make_mut(&mut gxp.vertex_textures).iter_mut())
+        {
+            let Some(target) = rendered
+                .iter()
+                .find(|target| target.data_addr == bound.tex.data_addr)
+            else {
+                continue;
+            };
+            let tex = &mut bound.tex;
+            tex.rgba = Texels::ready(target.rgba.clone());
+            tex.texel = TexelSeam::Rgba8;
+            tex.base_format = 0x0c;
+            tex.swizzle = 0;
+            tex.guest_bytes_unwritten = false;
+            tex.row_bytes = tex.width * 4;
+            tex.compressed = None;
+            tex.raw = None;
+            tex.planar_yuv = None;
+        }
+    }
+    scene
+}
+
 /// The ordinary four-channel 8-bit colour surface: base zero, bits
 /// 21:20 the storage swizzle, no other low bit.
 fn target_format_eligible(format: u32) -> bool {
@@ -1316,9 +1585,11 @@ impl GxmSceneRenderer {
         // nothing whatever its state; skipping it is exact. A scene
         // whose draws all skip is exactly its clear, so the gates
         // below do not refuse it.
+        // The fixed-function count is zero for every shader draw in
+        // the live builder, so the GXP count is the draw's own when
+        // a shader pair is present.
         let skipped = |draw: &GxmDraw| {
-            draw.index_count == 0
-                || draw.gxp.as_ref().is_some_and(|gxp| gxp.index_count == 0)
+            effective_index_count(draw) == 0
                 || draw
                     .region_clip
                     .rect_in(target.width, target.height)
@@ -2541,6 +2812,161 @@ mod tests {
         );
     }
 
+    #[test]
+    fn chain_shape_and_substitution_are_exact() {
+        let first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        // A second pass into the same target composes onto it: not
+        // carried, rather than cleared over the first pass.
+        let same = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+        assert_eq!(
+            chain_shape(&[first.clone(), same]),
+            Err(IneligibleReason::ChainShape)
+        );
+        // An empty intermediate pass leaves its surface untouched on
+        // hardware; clearing it here would invent pixels.
+        let mut empty = scene(vec![]);
+        empty.target.as_mut().expect("target").data_addr = 0x3000;
+        assert_eq!(
+            chain_shape(&[empty, first.clone()]),
+            Err(IneligibleReason::ChainShape)
+        );
+        // Sampling the earlier target substitutes only the exact
+        // live target: same extent and guest bytes nothing wrote.
+        let composite = |width: u32, height: u32, unwritten: bool| {
+            let mut draw = textured_draw(2, 0.25, 0.75);
+            let tex = &mut Arc::make_mut(
+                &mut draw.gxp.as_mut().expect("gxp").textures,
+            )[0]
+                .tex;
+            tex.data_addr = 0x1000;
+            tex.width = width;
+            tex.height = height;
+            tex.rgba = Texels::ready(vec![0; width as usize * height as usize * 4]);
+            tex.guest_bytes_unwritten = unwritten;
+            tex.base_format = 0x0c;
+            tex.row_bytes = width * 4;
+            tex.gamma = true;
+            let mut scene = scene(vec![draw]);
+            scene.target.as_mut().expect("target").data_addr = 0x3000;
+            scene
+        };
+        assert_eq!(
+            chain_shape(&[first.clone(), composite(2, 1, true)]),
+            Err(IneligibleReason::Texture)
+        );
+        assert_eq!(
+            chain_shape(&[first.clone(), composite(8, 4, false)]),
+            Err(IneligibleReason::Texture)
+        );
+        let chain = [first.clone(), composite(8, 4, true)];
+        assert_eq!(chain_shape(&chain), Ok(()));
+        // Substitution carries the rendered pixels and clears the
+        // stale-bytes witness, keeping the binding's gamma mode.
+        let rendered = [GxmChainTarget {
+            data_addr: 0x1000,
+            width: 8,
+            height: 4,
+            rgba: [255, 0, 0, 255].repeat(32),
+        }];
+        let substituted = substitute_rendered(&chain[1], &rendered);
+        let tex = &substituted.draws[0]
+            .gxp
+            .as_ref()
+            .expect("gxp")
+            .textures[0]
+            .tex;
+        assert_eq!(&tex.rgba[..4], &[255, 0, 0, 255]);
+        assert!(!tex.guest_bytes_unwritten);
+        assert!(tex.gamma);
+        // Sampling an earlier depth plane is not carried.
+        let mut depth_first = first.clone();
+        depth_first.depth_addr = 0x4000;
+        let mut depth_sample = composite(8, 4, true);
+        Arc::make_mut(
+            &mut depth_sample.draws[0]
+                .gxp
+                .as_mut()
+                .expect("gxp")
+                .textures,
+        )[0]
+            .tex
+            .data_addr = 0x4000;
+        assert_eq!(
+            chain_shape(&[depth_first, depth_sample]),
+            Err(IneligibleReason::Texture)
+        );
+        // A texture offset into the earlier depth plane refuses too.
+        let mut depth_offset = composite(8, 4, true);
+        Arc::make_mut(
+            &mut depth_offset.draws[0]
+                .gxp
+                .as_mut()
+                .expect("gxp")
+                .textures,
+        )[0]
+            .tex
+            .data_addr = 0x4040;
+        let mut depth_first = first.clone();
+        depth_first.depth_addr = 0x4000;
+        assert_eq!(
+            chain_shape(&[depth_first, depth_offset]),
+            Err(IneligibleReason::Texture)
+        );
+        // Distinct but overlapping targets compose: refused.
+        let mut tile = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+        tile.target.as_mut().expect("target").data_addr = 0x1040;
+        assert_eq!(
+            chain_shape(&[first.clone(), tile]),
+            Err(IneligibleReason::ChainShape)
+        );
+        // A reinterpreted sampling format is not the identity
+        // readback: refused.
+        let mut reinterpreted = composite(8, 4, true);
+        Arc::make_mut(
+            &mut reinterpreted.draws[0]
+                .gxp
+                .as_mut()
+                .expect("gxp")
+                .textures,
+        )[0]
+            .tex
+            .swizzle = 1;
+        assert_eq!(
+            chain_shape(&[first.clone(), reinterpreted]),
+            Err(IneligibleReason::Texture)
+        );
+        // A narrower base format or a different row pitch at the
+        // same extent reinterprets the target: refused.
+        for mutate in [
+            (|tex: &mut GxmTexture| tex.base_format = 0x07) as fn(&mut GxmTexture),
+            |tex: &mut GxmTexture| tex.row_bytes = 64,
+        ] {
+            let mut bound = composite(8, 4, true);
+            mutate(
+                &mut Arc::make_mut(
+                    &mut bound.draws[0].gxp.as_mut().expect("gxp").textures,
+                )[0]
+                    .tex,
+            );
+            assert_eq!(
+                chain_shape(&[first.clone(), bound]),
+                Err(IneligibleReason::Texture)
+            );
+        }
+        // A scene whose draws all skip is exactly its clear and is
+        // never drawn or written back as a target.
+        let mut skipped = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        skipped.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
+        assert_eq!(
+            chain_shape(&[skipped]),
+            Err(IneligibleReason::ChainShape)
+        );
+        // The live builder leaves the fixed-function count at zero
+        // for shader draws; the GXP count is the draw's own.
+        assert_eq!(effective_index_count(&first.draws[0]), 3);
+        assert!(scene_draws_anything(&first, 8, 4));
+    }
+
     fn vertex_program() -> Vec<u8> {
         let (pa, o) = (Bank::PrimaryAttr, Bank::Output);
         let mv = |dest: u8, src: u8| {
@@ -3357,6 +3783,50 @@ mod tests {
                 .expect("all clipped scene"),
         );
         assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+
+        // A chain: the first pass paints its target red, the second
+        // samples that target by address - its guest bytes are stale
+        // black, so red out proves the substitution.
+        let mut composite = textured_draw(2, 0.25, 0.75);
+        {
+            let tex = &mut Arc::make_mut(
+                &mut composite.gxp.as_mut().expect("gxp").textures,
+            )[0]
+                .tex;
+            tex.data_addr = 0x1000;
+            tex.width = 8;
+            tex.height = 4;
+            tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+            tex.guest_bytes_unwritten = true;
+        }
+        let mut display = scene(vec![composite]);
+        display.target.as_mut().expect("target").data_addr = 0x3000;
+        match renderer
+            .draw_chain(&device, &[red.clone(), display], clear)
+            .expect("chain")
+        {
+            GxmChainOutcome::Drawn(targets) => {
+                assert_eq!(targets.len(), 2);
+                assert_eq!(targets[0].data_addr, 0x1000);
+                assert_eq!(targets[1].data_addr, 0x3000);
+                assert!(
+                    targets[1]
+                        .rgba
+                        .chunks_exact(4)
+                        .all(|t| t == [255, 0, 0, 255]),
+                    "composite sampled the rendered target, not stale bytes"
+                );
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("chain refused: {}", reason.as_str())
+            }
+        }
+        assert_eq!(
+            renderer
+                .draw_chain(&device, &[red.clone(), red.clone()], clear)
+                .expect("same target chain"),
+            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape)
+        );
 
         // A refusal draws nothing and leaves the renderer usable.
         let pixels = drawn(

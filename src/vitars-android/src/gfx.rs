@@ -5,11 +5,13 @@
 //! guest frame rendered once into the scaler stage at the guest's display
 //! size, then scaled onto the surface. Behind `VITARS_VULKAN_PRESENT` the
 //! direct Vulkan presentation takes the window instead, before any wgpu
-//! surface exists. A fresh frame that is exactly one guest GXM scene
-//! draws through the direct Vulkan scene renderer when that scene is
-//! eligible whole, and its target is presented as a textured quad;
-//! every other frame - a CPU picture, a multi-scene chain, a scene the
-//! renderer refuses - keeps the whole-frame software picture through
+//! surface exists. A fresh guest GXM frame draws through the direct
+//! Vulkan scene renderer when every scene is eligible whole - a chain
+//! of distinct targets whose later passes sample earlier ones
+//! included - and its final target is presented as a textured quad,
+//! with the small targets written back to guest memory; every other
+//! frame - a CPU picture, a chain shape the renderer cannot carry, a
+//! scene it refuses - keeps the whole-frame software picture through
 //! the same quad. If Vulkan cannot open, or a present through it
 //! fails, the wgpu backend is built on the same window and carries
 //! the frame, so the knob can never leave a title without a picture
@@ -27,7 +29,8 @@ use vitars_core::capture::{DisplayFrame, Scene};
 use vitars_core::software_rasterizer::RenderSceneBuilder;
 use vitars_gpu::present_scale::Scaler;
 use vitars_gpu::vulkan::{
-    GxmSceneOutcome, GxmSceneRenderer, IneligibleReason, PresentOutcome, Presentation, SceneVertex,
+    GxmChainOutcome, GxmChainTarget, GxmSceneRenderer, IneligibleReason, PresentOutcome,
+    Presentation, SceneVertex,
 };
 use vitars_gpu::{depth_format, device_limits, note_device_error, wanted_features};
 use vitars_native::{GeneralRenderer, apply_rtt_writebacks};
@@ -660,7 +663,7 @@ impl Gfx {
                 tracing::info!(
                     target: "vitars::gxm",
                     "direct Vulkan presentation owns the window ({adapter_name}); \
-                     eligible single-scene GXM frames draw on Vulkan pipelines, \
+                     eligible GXM frames draw on Vulkan pipelines, \
                      other frames present through Vulkan as a textured quad"
                 );
                 // Bound to the presentation's device; dropped before
@@ -683,7 +686,6 @@ impl Gfx {
                     ineligible_logged: HashSet::new(),
                     scenes_logged: false,
                     drawn_logged: false,
-                    multi_scene_logged: false,
                     malformed_logged: false,
                     pending_error: None,
                     broken: None,
@@ -793,7 +795,14 @@ impl Gfx {
                 read_guest,
                 write_guest,
             ),
-            Gfx::Vulkan(gfx) => match gfx.present(scenes, display, fresh, cpu_frame.as_ref()) {
+            Gfx::Vulkan(gfx) => match gfx.present(
+                scenes,
+                display,
+                fresh,
+                cpu_frame.as_ref(),
+                &mut read_guest,
+                &mut write_guest,
+            ) {
                 Ok(ok) => ok,
                 Err(why) => self.fall_back(
                     why,
@@ -898,11 +907,11 @@ impl Gfx {
 
 /// The direct Vulkan backend in the frame loop. A CPU frame and a fresh
 /// guest GXM frame both present as a textured quad at the scaling rect.
-/// A fresh frame of exactly one scene draws on Vulkan pipelines when
-/// the scene is eligible whole; a multi-scene chain and a refused
-/// scene keep the whole-frame software picture, so no frame is ever
-/// part Vulkan and part software. The latest picture is retained for
-/// scene-less presents.
+/// A fresh frame draws on Vulkan pipelines when every scene is
+/// eligible whole, chain included; a refused chain keeps the
+/// whole-frame software picture, so no frame is ever part Vulkan and
+/// part software. The latest picture is retained for scene-less
+/// presents.
 pub(crate) struct VulkanGfx {
     /// The eligible-scene renderer, retained across frames and
     /// swapchain recreations so its pipeline and sampler caches
@@ -931,7 +940,6 @@ pub(crate) struct VulkanGfx {
     ineligible_logged: HashSet<IneligibleReason>,
     scenes_logged: bool,
     drawn_logged: bool,
-    multi_scene_logged: bool,
     malformed_logged: bool,
     pending_error: Option<String>,
     /// A resize failure waiting for the next present to fall back on.
@@ -978,6 +986,8 @@ impl VulkanGfx {
         display: (u32, u32),
         fresh: bool,
         cpu_frame: Option<&DisplayFrame>,
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+        write_guest: &mut impl FnMut(u32, &[u8]),
     ) -> Result<bool, String> {
         if let Some(why) = self.broken.take() {
             return Err(why);
@@ -989,9 +999,9 @@ impl VulkanGfx {
             self.scenes_logged = true;
             tracing::warn!(
                 target: "vitars::gxm",
-                "direct Vulkan presentation draws eligible single-scene GXM frames \
-                 on Vulkan pipelines and software-renders other GXM frames whole; \
-                 render-target writeback is not done on this path yet"
+                "direct Vulkan presentation draws eligible GXM frames \
+                 on Vulkan pipelines, writes their small targets back to \
+                 guest memory, and software-renders other GXM frames whole"
             );
         }
         // The builder's frame boundary is every new picture, not only
@@ -1002,19 +1012,8 @@ impl VulkanGfx {
             self.scene_builder.begin_frame();
         }
         self.last_picture = match frame_path(scenes, fresh, cpu_frame.is_some()) {
-            FramePath::EligibleScene => Some(self.draw_eligible_scene(scenes, display)?),
-            FramePath::Software if scenes.len() > 1 => {
-                if !self.multi_scene_logged {
-                    self.multi_scene_logged = true;
-                    tracing::info!(
-                        target: "vitars::gxm",
-                        "direct Vulkan presentation: {}-scene GXM frame stays on the \
-                         whole-frame software chain; only a single-scene frame can \
-                         draw on Vulkan pipelines yet",
-                        scenes.len()
-                    );
-                }
-                choose_picture(self.last_picture.take(), scenes, display, fresh, cpu_frame)
+            FramePath::EligibleScenes => {
+                Some(self.draw_eligible_scenes(scenes, display, read_guest, write_guest)?)
             }
             _ => choose_picture(self.last_picture.take(), scenes, display, fresh, cpu_frame),
         };
@@ -1036,33 +1035,39 @@ impl VulkanGfx {
         Ok(true)
     }
 
-    /// Draw the one scene of an eligible frame on Vulkan pipelines,
-    /// or software-render the whole frame when the renderer refuses
-    /// the scene or its readback does not match the target it names.
-    /// `Err` is a Vulkan failure: the caller falls back to wgpu and
-    /// presents this same frame there.
-    fn draw_eligible_scene(
+    /// Draw every scene of an eligible frame on Vulkan pipelines, or
+    /// software-render the whole frame when the renderer refuses the
+    /// chain or its final readback does not match the target it
+    /// names. A drawn chain's small targets are written back to
+    /// guest memory under the same cap and region rule the wgpu path
+    /// uses, so a title reading a probe target on the CPU finds the
+    /// rendered pixels whichever backend drew them. `Err` is a
+    /// Vulkan failure: the caller falls back to wgpu and presents
+    /// this same frame there.
+    fn draw_eligible_scenes(
         &mut self,
         scenes: &[Scene],
         display: (u32, u32),
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+        write_guest: &mut impl FnMut(u32, &[u8]),
     ) -> Result<DisplayFrame, String> {
-        let [scene] = scenes else {
-            // The decision above only routes one scene here; anything
-            // else keeps the whole-frame software picture rather than
-            // drawing a part of the frame on Vulkan.
+        if scenes.is_empty() {
+            // The decision above only routes a fresh frame with scenes
+            // here; anything else keeps the whole-frame software
+            // picture rather than drawing a part of the frame on
+            // Vulkan.
             return Ok(render_gxm_frame(scenes, display));
-        };
+        }
         if self.presentation.is_none() {
             return Err("Vulkan presentation was released".to_string());
         }
         if self.scene_renderer.is_none() {
             return Err("Vulkan scene renderer was released".to_string());
         }
-        let render_scene = self.scene_builder.build(scene);
-        let target_extent = render_scene
-            .target
-            .as_ref()
-            .map(|target| (target.width, target.height));
+        let render_scenes: Vec<_> = scenes
+            .iter()
+            .map(|scene| self.scene_builder.build(scene))
+            .collect();
         let presentation = self
             .presentation
             .as_ref()
@@ -1071,47 +1076,55 @@ impl VulkanGfx {
             .scene_renderer
             .as_mut()
             .expect("scene renderer checked above");
-        match renderer.draw_scene(presentation.device(), &render_scene, clear_colour()) {
-            Ok(GxmSceneOutcome::Drawn(rgba)) => match drawn_picture(target_extent, rgba) {
-                Some(frame) => {
-                    if !self.drawn_logged {
-                        self.drawn_logged = true;
-                        tracing::info!(
-                            target: "vitars::gxm",
-                            "direct Vulkan presentation drew an eligible GXM scene \
-                             on Vulkan pipelines ({}x{}); presenting it as the \
-                             frame picture",
-                            frame.width,
-                            frame.height
-                        );
+        match renderer.draw_chain(presentation.device(), &render_scenes, clear_colour()) {
+            Ok(GxmChainOutcome::Drawn(targets)) => {
+                let last = targets.last().expect("a drawn chain has targets");
+                match drawn_picture(Some((last.width, last.height)), last.rgba.clone()) {
+                    Some(frame) => {
+                        if !self.drawn_logged {
+                            self.drawn_logged = true;
+                            tracing::info!(
+                                target: "vitars::gxm",
+                                "direct Vulkan presentation drew an eligible {}-scene \
+                                 GXM frame on Vulkan pipelines ({}x{}); presenting \
+                                 it as the frame picture",
+                                scenes.len(),
+                                frame.width,
+                                frame.height
+                            );
+                        }
+                        let writebacks = select_writebacks(&targets, scenes);
+                        if !writebacks.is_empty() {
+                            apply_rtt_writebacks(&writebacks, scenes, read_guest, write_guest);
+                        }
+                        Ok(frame)
                     }
-                    Ok(frame)
-                }
-                None => {
-                    if !self.malformed_logged {
-                        self.malformed_logged = true;
-                        tracing::warn!(
-                            target: "vitars::gxm",
-                            "direct Vulkan presentation: drawn GXM scene readback \
-                             does not match its target extent; software-rendering \
-                             the whole frame"
-                        );
+                    None => {
+                        if !self.malformed_logged {
+                            self.malformed_logged = true;
+                            tracing::warn!(
+                                target: "vitars::gxm",
+                                "direct Vulkan presentation: drawn GXM chain readback \
+                                 does not match its target extent; software-rendering \
+                                 the whole frame"
+                            );
+                        }
+                        Ok(render_gxm_frame(scenes, display))
                     }
-                    Ok(render_gxm_frame(scenes, display))
                 }
-            },
-            Ok(GxmSceneOutcome::Ineligible(reason)) => {
+            }
+            Ok(GxmChainOutcome::Ineligible(reason)) => {
                 if note_ineligible(&mut self.ineligible_logged, reason) {
                     tracing::info!(
                         target: "vitars::gxm",
-                        "direct Vulkan presentation: GXM scene is ineligible for \
+                        "direct Vulkan presentation: GXM frame is ineligible for \
                          Vulkan pipelines ({}); software-rendering the whole frame",
                         reason.as_str()
                     );
                 }
                 Ok(render_gxm_frame(scenes, display))
             }
-            Err(error) => Err(format!("Vulkan GXM scene draw failed: {error}")),
+            Err(error) => Err(format!("Vulkan GXM chain draw failed: {error}")),
         }
     }
 
@@ -1178,14 +1191,13 @@ enum FramePath {
     Cpu,
     /// No new picture: the retained one is presented again.
     Retained,
-    /// A fresh frame of exactly one scene: it may draw on Vulkan
-    /// pipelines, whole or not at all. A completed-early scene counts
-    /// here exactly as the software picture includes it - no wgpu
-    /// target already holds its image on this path.
-    EligibleScene,
-    /// A fresh frame the Vulkan scene renderer cannot carry whole -
-    /// no scene, or a multi-scene chain whose passes feed each
-    /// other: the whole-frame software picture.
+    /// A fresh frame with scenes: it may draw on Vulkan pipelines,
+    /// whole or not at all, chain included. A completed-early scene
+    /// counts here exactly as the software picture includes it - no
+    /// wgpu target already holds its image on this path.
+    EligibleScenes,
+    /// A fresh frame with no scene: the whole-frame software
+    /// picture, which is its clear.
     Software,
 }
 
@@ -1194,8 +1206,8 @@ fn frame_path(scenes: &[Scene], fresh: bool, cpu_arrived: bool) -> FramePath {
         FramePath::Cpu
     } else if !fresh {
         FramePath::Retained
-    } else if scenes.len() == 1 {
-        FramePath::EligibleScene
+    } else if !scenes.is_empty() {
+        FramePath::EligibleScenes
     } else {
         FramePath::Software
     }
@@ -1246,6 +1258,62 @@ fn clear_colour() -> [f32; 4] {
     ]
 }
 
+/// The drawn targets to put back into guest memory, as
+/// `(guest colour address, width, height, straight RGBA8)`: the same
+/// selection the wgpu writeback makes - the texel cap, the region a
+/// larger target's last draw painted, `skip=sampled`, and only the
+/// target the frame's surface at that address names.
+fn select_writebacks(
+    targets: &[GxmChainTarget],
+    scenes: &[Scene],
+) -> Vec<(u32, u32, u32, Vec<u8>)> {
+    use vitars_core::rtt_writeback::{
+        rtt_writeback_texels, writeback_region, writeback_skips_sampled, writes_back_target,
+    };
+    let cap = rtt_writeback_texels();
+    if cap == 0 {
+        return Vec::new();
+    }
+    let sampled: HashSet<u32> = if writeback_skips_sampled() {
+        scenes
+            .iter()
+            .flat_map(|scene| scene.draws.iter())
+            .flat_map(|draw| draw.textures.iter().chain(draw.vertex_textures.iter()))
+            .map(|texture| texture.data_addr)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut out = Vec::new();
+    for target in targets {
+        if target.data_addr == 0
+            || sampled.contains(&target.data_addr)
+            || !writes_back_target(scenes, target.data_addr, target.width, target.height)
+        {
+            continue;
+        }
+        let Some((x, y, width, height, addr)) =
+            writeback_region(scenes, target.data_addr, target.width, target.height, cap)
+        else {
+            continue;
+        };
+        let row = target.width as usize * 4;
+        if target.rgba.len() != row * target.height as usize
+            || x + width > target.width
+            || y + height > target.height
+        {
+            continue;
+        }
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        for line in y..y + height {
+            let at = line as usize * row + x as usize * 4;
+            rgba.extend_from_slice(&target.rgba[at..at + width as usize * 4]);
+        }
+        out.push((addr, width, height, rgba));
+    }
+    out
+}
+
 /// The picture one Vulkan present shows off the eligible-scene path.
 /// A CPU frame that arrived is the latest picture and wins over
 /// scenes in the same take; a fresh GXM frame supersedes a retained
@@ -1268,8 +1336,8 @@ fn choose_picture(
 }
 
 /// Rasterise one fresh guest frame for direct Vulkan presentation:
-/// the whole-frame software picture a multi-scene chain, a refused
-/// scene and a malformed readback fall back to.
+/// the whole-frame software picture a refused chain and a malformed
+/// readback fall back to.
 /// Every scene is included, completed-early ones too: unlike the wgpu
 /// present, no renderer target already holds their image on this path
 /// (the completion hook has no renderer to run), and the software
@@ -1532,7 +1600,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_fresh_single_scene_frame_may_draw_on_vulkan() {
+    fn only_a_fresh_scene_frame_may_draw_on_vulkan() {
         let scene = Scene::default();
         let two = [Scene::default(), Scene::default()];
         // A CPU frame that arrived wins, whatever scenes ride along.
@@ -1545,18 +1613,69 @@ mod tests {
             FramePath::Retained
         );
         assert_eq!(frame_path(&[], false, false), FramePath::Retained);
-        // Exactly one fresh scene may draw on Vulkan, a
-        // completed-early one included, as the software picture does.
-        assert_eq!(frame_path(&[scene], true, false), FramePath::EligibleScene);
+        // Fresh scenes may draw on Vulkan, a completed-early one and
+        // a multi-scene chain included, as the software picture
+        // includes them.
+        assert_eq!(frame_path(&[scene], true, false), FramePath::EligibleScenes);
         let mut completed = Scene::default();
         completed.completed_early = true;
         assert_eq!(
             frame_path(&[completed], true, false),
-            FramePath::EligibleScene
+            FramePath::EligibleScenes
         );
-        // A chain and an empty fresh frame stay software whole.
-        assert_eq!(frame_path(&two, true, false), FramePath::Software);
+        assert_eq!(frame_path(&two, true, false), FramePath::EligibleScenes);
+        // An empty fresh frame stays software whole.
         assert_eq!(frame_path(&[], true, false), FramePath::Software);
+    }
+
+    #[test]
+    fn writeback_selection_takes_small_targets_only() {
+        use vitars_core::capture::ColorSurface;
+        let surface = |addr: u32, width: u32, height: u32| {
+            let mut scene = Scene::default();
+            scene.color = Some(ColorSurface {
+                format: 0,
+                surface_type: 0,
+                width,
+                height,
+                stride_pixels: width,
+                data_addr: addr,
+                scale_mode: 0,
+                gamma: 0,
+            });
+            scene
+        };
+        // A small probe target goes back whole; the display-size
+        // target is over the cap with no painted region named, so it
+        // stays on the GPU.
+        let scenes = [surface(0x1000, 2, 1), surface(0x2000, 960, 544)];
+        let targets = [
+            GxmChainTarget {
+                data_addr: 0x1000,
+                width: 2,
+                height: 1,
+                rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            },
+            GxmChainTarget {
+                data_addr: 0x2000,
+                width: 960,
+                height: 544,
+                rgba: vec![0; 960 * 544 * 4],
+            },
+        ];
+        assert_eq!(
+            select_writebacks(&targets, &scenes),
+            vec![(0x1000, 2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8])]
+        );
+        // A target the frame's surface does not name at that extent
+        // is not written, whatever was drawn.
+        let wrong = [GxmChainTarget {
+            data_addr: 0x1000,
+            width: 1,
+            height: 1,
+            rgba: vec![9, 9, 9, 9],
+        }];
+        assert!(select_writebacks(&wrong, &scenes).is_empty());
     }
 
     #[test]

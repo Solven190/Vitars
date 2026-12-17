@@ -30,7 +30,9 @@ mod gxm;
 mod swapchain;
 
 pub use draw::{draw_solid_colour, draw_textured_scene, SceneVertex};
-pub use gxm::{GxmSceneOutcome, GxmSceneRenderer, IneligibleReason};
+pub use gxm::{
+    GxmChainOutcome, GxmChainTarget, GxmSceneOutcome, GxmSceneRenderer, IneligibleReason,
+};
 pub use swapchain::{PresentOutcome, Presentation, Swapchain};
 
 /// Why the direct Vulkan path could not open a usable device.
