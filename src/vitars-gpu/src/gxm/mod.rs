@@ -65,6 +65,7 @@ use repack::*;
 pub(crate) use repack::attr_fill;
 use reports::*;
 pub(crate) use reports::gxm_viewport_depth;
+pub(crate) use rtt::no_multisample;
 use resident::*;
 use rtt::*;
 use store_mirror::*;

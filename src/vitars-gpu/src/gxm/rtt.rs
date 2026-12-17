@@ -608,7 +608,7 @@ pub(super) fn state_dedup() -> bool {
 /// per pixel) is the faithful reading of that request and supersampling is not. What this
 /// exists for is the measurement: a render change that cannot be turned off cannot be
 /// priced, and the phone is where the price is.
-pub(super) fn no_multisample() -> bool {
+pub(crate) fn no_multisample() -> bool {
     use std::sync::OnceLock;
     static OFF: OnceLock<bool> = OnceLock::new();
     *OFF.get_or_init(|| vitars_platform::knobs::flag("VITARS_GXM_NO_MULTISAMPLE"))

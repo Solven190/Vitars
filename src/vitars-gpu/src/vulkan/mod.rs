@@ -406,6 +406,30 @@ impl Device {
         .optimal_tiling_features
     }
 
+    /// Sample counts one optimally tiled 2D image of `format` and
+    /// `usage` may take on this device, or `None` when that
+    /// combination is not supported at all. This is the format's
+    /// own answer; the framebuffer limits cap it further.
+    pub(crate) fn image_sample_counts(
+        &self,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+    ) -> Option<vk::SampleCountFlags> {
+        // SAFETY: the physical device came from this device's instance.
+        unsafe {
+            self.instance.instance.get_physical_device_image_format_properties(
+                self.physical,
+                format,
+                vk::ImageType::TYPE_2D,
+                vk::ImageTiling::OPTIMAL,
+                usage,
+                vk::ImageCreateFlags::empty(),
+            )
+        }
+        .ok()
+        .map(|properties| properties.sample_counts)
+    }
+
     /// The logical device later slices create resources on.
     pub fn handle(&self) -> &ash::Device {
         &self.device

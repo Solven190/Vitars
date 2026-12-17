@@ -23,7 +23,16 @@
 //! established linear format is also read back for the caller
 //! to write into guest memory, under the same texel cap the
 //! colour writeback uses, so a title reading its depth or
-//! stencil on the CPU finds what the GPU stored.
+//! stencil on the CPU finds what the GPU stored. A target the
+//! guest created multisampled (2x or 4x) whose colour surface
+//! stores the downscale resolve rasterises into multisampled
+//! colour and depth attachments at exactly that count and
+//! resolves into the retained image; a composition load seeds
+//! every sample with the retained colour first, so uncovered
+//! texels keep it. A multisampled surface storing raw samples,
+//! and a depth hand-off or sampled-depth retention under
+//! multisampling - whose per-sample depth this path cannot
+//! retain exactly - refuse whole by name.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -36,11 +45,13 @@ use vitars_platform::gpu::{
 
 use crate::gxm::{
     ClipStats, DEPTH_FIT_RECIP_W, NegW, ZFix, attr_fill, build_mip_chain, draw_dual_source,
-    gxm_viewport_depth, inject_clip_fixup, measure_clip, mips_for_texture, read_attr_component,
+    gxm_viewport_depth, inject_clip_fixup, measure_clip, mips_for_texture, no_multisample,
+    read_attr_component,
 };
 
 use super::draw::{
-    check_target_extent, create_image, create_image_levels, host_buffer, wgsl_to_spirv, write_host,
+    check_target_extent, create_image, create_image_levels, create_image_samples, host_buffer,
+    wgsl_to_spirv, write_host,
 };
 use super::{Device, VulkanError};
 
@@ -57,7 +68,11 @@ pub enum IneligibleReason {
     TargetFormat,
     /// The target asks for gamma-correct writes.
     TargetGamma,
-    /// The target is multisampled or stores an MSAA resolve.
+    /// The target's multisample mode has no exact spelling
+    /// here: an unknown mode, a multisampled surface storing
+    /// raw samples rather than the downscale resolve, a count
+    /// this device cannot attach, or a depth hand-off under
+    /// multisampling.
     TargetMsaa,
     /// The scene loads, stores or samples depth-stencil, but
     /// this device cannot transfer or sample the chosen depth
@@ -219,6 +234,42 @@ type PlanResult<T> = Result<T, PlanError>;
 
 fn refuse<T>(reason: IneligibleReason) -> PlanResult<T> {
     Err(reason.into())
+}
+
+/// The sample count one target rasterises at, or `None` when its
+/// multisample state has no exact spelling here. The guest mode
+/// is the whole decision - 0 = NONE, 1 = 2X, 2 = 4X, exactly,
+/// where the wgpu path can only build 4 - and a multisampled
+/// pass is only carried when the colour surface stores the
+/// downscale resolve, because that resolved image is what this
+/// renderer retains, samples and reads back; a surface storing
+/// raw samples would need per-sample writeback. The
+/// no-multisample A/B knob forces one sample on both paths, so
+/// the pictures stay comparable while it is set.
+fn target_sample_count(
+    multisample: u32,
+    msaa_downscale: bool,
+    no_multisample: bool,
+) -> Option<u32> {
+    if no_multisample {
+        return Some(1);
+    }
+    match multisample {
+        0 => Some(1),
+        1 if msaa_downscale => Some(2),
+        2 if msaa_downscale => Some(4),
+        _ => None,
+    }
+}
+
+/// One sample count as its Vulkan flag. Only the counts
+/// [`target_sample_count`] names reach here.
+fn sample_flags(samples: u32) -> vk::SampleCountFlags {
+    match samples {
+        2 => vk::SampleCountFlags::TYPE_2,
+        4 => vk::SampleCountFlags::TYPE_4,
+        _ => vk::SampleCountFlags::TYPE_1,
+    }
 }
 
 /// Guest compare function (depth bits 24:22, stencil bits 27:25 share
@@ -701,6 +752,9 @@ struct PipelineKey {
     stencil: [u32; 14],
     two_sided: bool,
     depth_format: vk::Format,
+    /// The attachments' sample count: the pipeline's multisample
+    /// state and its render pass must agree on it exactly.
+    samples: u32,
 }
 
 struct CachedPipeline {
@@ -722,6 +776,34 @@ impl CachedPipeline {
             for layout in self.layouts {
                 device.destroy_descriptor_set_layout(layout, None);
             }
+        }
+    }
+}
+
+/// One cached composition-seed pipeline, by sample count and
+/// depth format: a fullscreen texel load that writes the
+/// retained colour into every sample of a multisampled pass
+/// before the guest draws compose onto it. The resolve then
+/// hands uncovered texels back exactly as retained, which a
+/// clear or a load of undefined samples could not.
+struct CachedSeed {
+    samples: u32,
+    depth_format: vk::Format,
+    set_layout: vk::DescriptorSetLayout,
+    module: vk::ShaderModule,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
+
+impl CachedSeed {
+    fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and every handle
+        // here was created on it by `seed_pipeline`.
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_shader_module(self.module, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
         }
     }
 }
@@ -862,9 +944,13 @@ struct RetainedTargets {
     frame: u64,
 }
 
-/// One retained surface's identity: address, extent, pitch, format,
-/// gamma, multisample mode and downscale flag.
-type RetainedKey = (u32, u32, u32, u32, u32, bool, u32, bool);
+/// One retained surface's identity: address, extent, pitch, format
+/// and gamma. The sample state is not part of it: what is kept is
+/// the resolved image either way, so a title whose multisampled
+/// world pass and single-sample overlay pass share an address
+/// composes onto the same surface across the change, as on the
+/// wgpu chain.
+type RetainedKey = (u32, u32, u32, u32, u32, bool);
 
 struct RetainedImage {
     rgba: Vec<u8>,
@@ -879,8 +965,6 @@ fn retained_key(target: &RttTarget) -> RetainedKey {
         target.stride_px,
         target.format,
         target.gamma,
-        target.multisample,
-        target.msaa_downscale,
     )
 }
 
@@ -1975,6 +2059,9 @@ struct PlannedScene {
     width: u32,
     height: u32,
     depth_format: vk::Format,
+    /// The attachments' sample count: 1, or the guest's exact
+    /// 2x/4x, resolving into the retained colour image.
+    samples: u32,
     start: ColourStart,
     /// The retained surface this scene loads depth-stencil from,
     /// when a FORCE_LOAD names one that is held: its key, for
@@ -2012,20 +2099,25 @@ struct PlannedScene {
     staging: Vec<u8>,
 }
 
-/// The offscreen render passes for one depth format, by colour
-/// load, depth load and depth store: colour clears for a new
-/// target image and loads for a pass composing onto an earlier
-/// one, depth-stencil clears or loads the retained surface a
-/// FORCE_LOAD names, and stores only when a FORCE_STORE copy
-/// follows, so a pass that discards its depth never pays the
-/// tile writeback a store forces. All eight are compatible
-/// render passes - same attachments and subpass, differing only
-/// in load and store operations and initial layouts, which
-/// compatibility ignores - so one pipeline cache serves them
-/// all, planned against the clear variant. Each is created on
+/// The offscreen render passes for one depth format and sample
+/// count, by colour load, depth load and depth store: colour
+/// clears for a new target image and loads for a pass composing
+/// onto an earlier one, depth-stencil clears or loads the
+/// retained surface a FORCE_LOAD names, and stores only when a
+/// FORCE_STORE copy follows, so a pass that discards its depth
+/// never pays the tile writeback a store forces. All eight are
+/// compatible render passes - same attachments and subpass,
+/// differing only in load and store operations and initial
+/// layouts, which compatibility ignores - so one pipeline cache
+/// serves them all, planned against the clear variant. A
+/// multisampled set carries a third attachment the colour
+/// resolves into; its sample count makes it incompatible with
+/// the single-sample set, so pipelines name their count and
+/// each set is kept beside the others. Each pass is created on
 /// first use.
 struct RenderPasses {
     depth_format: vk::Format,
+    samples: u32,
     passes: [[[Option<vk::RenderPass>; 2]; 2]; 2],
 }
 
@@ -2042,8 +2134,9 @@ impl RenderPasses {
 }
 
 /// Pipeline, sampler and clip-verdict state kept across scenes. The
-/// render passes are cached with them: pipelines are created against
-/// them, so replacing them clears the pipelines, after an idle.
+/// render passes are cached with them, one set per depth format
+/// and sample count a scene has named: pipelines are created
+/// against them and stay valid while their set is kept.
 struct GxmState {
     /// The device the caches were created on. A clone of its handle,
     /// not a borrow, so a renderer can be retained beside the
@@ -2051,7 +2144,8 @@ struct GxmState {
     device: ash::Device,
     pipelines: Vec<CachedPipeline>,
     samplers: HashMap<SamplerKey, vk::Sampler>,
-    render_passes: Option<RenderPasses>,
+    render_passes: Vec<RenderPasses>,
+    seed_pipelines: Vec<CachedSeed>,
     clip: ClipVerdict,
     retained: RetainedTargets,
     /// Committed depth-stencil surfaces, the pending store a
@@ -2081,9 +2175,12 @@ impl Drop for GxmState {
             for sampler in self.samplers.values() {
                 device.destroy_sampler(*sampler, None);
             }
-            if let Some(passes) = &self.render_passes {
+            for passes in &self.render_passes {
                 passes.destroy(device);
             }
+        }
+        for seed in &self.seed_pipelines {
+            seed.destroy(device);
         }
         for convert in &self.depth_converts {
             convert.destroy(device);
@@ -2116,7 +2213,8 @@ impl GxmSceneRenderer {
                 device: device.handle().clone(),
                 pipelines: Vec::new(),
                 samplers: HashMap::new(),
-                render_passes: None,
+                render_passes: Vec::new(),
+                seed_pipelines: Vec::new(),
                 clip: ClipVerdict::new(),
                 retained: RetainedTargets::new(),
                 depth: DepthStore::new(),
@@ -2730,19 +2828,25 @@ impl GxmSceneRenderer {
         }
     }
 
-    /// The offscreen render pass for `depth_format` and one
-    /// colour/depth start and depth end, created on first use.
-    /// Colour clears or loads and stores; depth-stencil clears or
-    /// loads the retained surface the load copy seeded, and
-    /// stores only when the store copy follows. Both attachments
-    /// are left in attachment layout for the caller's barriers
-    /// (the readback and the depth store copy in `execute`), and
-    /// a loaded attachment arrives in that layout from its
+    /// The offscreen render pass for `depth_format` at `samples`
+    /// and one colour/depth start and depth end, created on
+    /// first use. Colour clears or loads and stores; a
+    /// multisampled colour attachment instead discards its
+    /// samples and resolves into the single-sample image the
+    /// caller reads back, and a composition load seeds its
+    /// samples inside the pass, so its load variant is the
+    /// clear one. Depth-stencil clears or loads the retained
+    /// surface the load copy seeded, and stores only when the
+    /// store copy follows. Every attachment is left in
+    /// attachment layout for the caller's barriers (the
+    /// readback and the depth store copy in `execute`), and a
+    /// loaded attachment arrives in that layout from its
     /// seeding copy's barrier.
     fn render_pass(
         &mut self,
         device: &Device,
         depth_format: vk::Format,
+        samples: u32,
         load_colour: bool,
         load_depth: bool,
         store_depth: bool,
@@ -2756,30 +2860,20 @@ impl GxmSceneRenderer {
         // planned against it, so it exists before another variant
         // joins it.
         if variant != [0, 0, 0]
-            && self
-                .state
-                .render_passes
-                .as_ref()
-                .is_none_or(|passes| passes.depth_format != depth_format)
+            && !self.state.render_passes.iter().any(|passes| {
+                passes.depth_format == depth_format && passes.samples == samples
+            })
         {
-            self.render_pass(device, depth_format, false, false, false)?;
+            self.render_pass(device, depth_format, samples, false, false, false)?;
         }
-        if let Some(passes) = &self.state.render_passes {
-            if passes.depth_format == depth_format {
-                if let Some(pass) = passes.passes[variant[0]][variant[1]][variant[2]] {
-                    return Ok(pass);
-                }
-            } else {
-                // Pipelines name the old passes; they go first,
-                // after an idle.
-                device.wait_idle()?;
-                for pipeline in &self.state.pipelines {
-                    pipeline.destroy(device.handle());
-                }
-                self.state.pipelines.clear();
-                passes.destroy(device.handle());
-                self.state.render_passes = None;
-            }
+        if let Some(pass) = self
+            .state
+            .render_passes
+            .iter()
+            .find(|passes| passes.depth_format == depth_format && passes.samples == samples)
+            .and_then(|passes| passes.passes[variant[0]][variant[1]][variant[2]])
+        {
+            return Ok(pass);
         }
         let d = device.handle();
         let load_or_clear = |load: bool| {
@@ -2789,12 +2883,17 @@ impl GxmSceneRenderer {
                 vk::AttachmentLoadOp::CLEAR
             }
         };
-        let attachments = [
+        let multisampled = samples > 1;
+        let mut attachments = vec![
             vk::AttachmentDescription::default()
                 .format(vk::Format::R8G8B8A8_UNORM)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(sample_flags(samples))
                 .load_op(load_or_clear(load_colour))
-                .store_op(vk::AttachmentStoreOp::STORE)
+                .store_op(if multisampled {
+                    vk::AttachmentStoreOp::DONT_CARE
+                } else {
+                    vk::AttachmentStoreOp::STORE
+                })
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(if load_colour {
@@ -2805,7 +2904,7 @@ impl GxmSceneRenderer {
                 .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
             vk::AttachmentDescription::default()
                 .format(depth_format)
-                .samples(vk::SampleCountFlags::TYPE_1)
+                .samples(sample_flags(samples))
                 .load_op(load_or_clear(load_depth))
                 .store_op(if store_depth {
                     vk::AttachmentStoreOp::STORE
@@ -2825,16 +2924,40 @@ impl GxmSceneRenderer {
                 })
                 .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
         ];
+        if multisampled {
+            // The resolve target: the retained single-sample
+            // image. The resolve overwrites every texel, so
+            // nothing loads into it; it is stored and left in
+            // attachment layout for the readback barrier.
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            );
+        }
         let colour_refs = [vk::AttachmentReference::default()
             .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let resolve_refs = [vk::AttachmentReference::default()
+            .attachment(2)
             .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
         let depth_ref = vk::AttachmentReference::default()
             .attachment(1)
             .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
-        let subpasses = [vk::SubpassDescription::default()
+        let mut subpass = vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(&colour_refs)
-            .depth_stencil_attachment(&depth_ref)];
+            .depth_stencil_attachment(&depth_ref);
+        if multisampled {
+            subpass = subpass.resolve_attachments(&resolve_refs);
+        }
+        let subpasses = [subpass];
         // Entry: texture uploads (fragment reads), the seeding
         // copies (transfer writes) and any earlier use of the
         // attachments must finish before the loads, clears and
@@ -2893,11 +3016,20 @@ impl GxmSceneRenderer {
             .dependencies(&dependencies);
         // SAFETY: pass_info and everything it borrows outlive the call.
         let pass = unsafe { d.create_render_pass(&pass_info, None) }?;
-        let passes = self.state.render_passes.get_or_insert(RenderPasses {
-            depth_format,
-            passes: [[[None; 2]; 2]; 2],
-        });
-        debug_assert!(passes.depth_format == depth_format);
+        let index = match self.state.render_passes.iter().position(|passes| {
+            passes.depth_format == depth_format && passes.samples == samples
+        }) {
+            Some(index) => index,
+            None => {
+                self.state.render_passes.push(RenderPasses {
+                    depth_format,
+                    samples,
+                    passes: [[[None; 2]; 2]; 2],
+                });
+                self.state.render_passes.len() - 1
+            }
+        };
+        let passes = &mut self.state.render_passes[index];
         debug_assert!(passes.passes[variant[0]][variant[1]][variant[2]].is_none());
         passes.passes[variant[0]][variant[1]][variant[2]] = Some(pass);
         Ok(pass)
@@ -2937,6 +3069,146 @@ impl GxmSceneRenderer {
             unsafe { device.handle().create_sampler(&info, None) }.map_err(VulkanError::from)?;
         self.state.samplers.insert(key, sampler);
         Ok(sampler)
+    }
+    /// The cached composition-seed pipeline for one sample
+    /// count and depth format, creating it against
+    /// `render_pass` on a miss. Creation failure frees exactly
+    /// what was made.
+    fn seed_pipeline(
+        &mut self,
+        device: &Device,
+        samples: u32,
+        depth_format: vk::Format,
+        render_pass: vk::RenderPass,
+    ) -> Result<usize, VulkanError> {
+        if let Some(index) = self
+            .state
+            .seed_pipelines
+            .iter()
+            .position(|seed| seed.samples == samples && seed.depth_format == depth_format)
+        {
+            return Ok(index);
+        }
+        // The retained texel, loaded exactly: no filtering can
+        // invent a colour the retained image does not hold.
+        let words = wgsl_to_spirv(
+            "@group(0) @binding(0) var seed_tex: texture_2d<f32>;
+             @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                 let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+                 return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+             }
+             @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+                 return textureLoad(seed_tex, vec2<i32>(pos.xy), 0);
+             }",
+        )?;
+        let d = device.handle().clone();
+        let mut set_layout = vk::DescriptorSetLayout::null();
+        let mut module = vk::ShaderModule::null();
+        let mut layout = vk::PipelineLayout::null();
+        let built = (|| -> Result<vk::Pipeline, VulkanError> {
+            set_layout = descriptor_layout(
+                &d,
+                &[(
+                    0,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    vk::ShaderStageFlags::FRAGMENT,
+                )],
+            )?;
+            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+            // SAFETY: module_info and the words it borrows outlive the call.
+            module = unsafe { d.create_shader_module(&module_info, None) }?;
+            let set_layouts = [set_layout];
+            let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+            // SAFETY: layout_info and the layouts it borrows outlive the call.
+            layout = unsafe { d.create_pipeline_layout(&layout_info, None) }?;
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(module)
+                    .name(c"vs"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(module)
+                    .name(c"fs"),
+            ];
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+            let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                .line_width(1.0);
+            // One fragment per pixel writes every covered
+            // sample, which is the seed: each sample starts
+            // from the retained texel, not from a share of it.
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(sample_flags(samples));
+            let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(false)
+                .depth_write_enable(false)
+                .stencil_test_enable(false);
+            let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(false)
+                .color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let blend =
+                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&rasterizer)
+                .multisample_state(&multisample)
+                .depth_stencil_state(&depth_stencil)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .render_pass(render_pass)
+                .subpass(0);
+            // SAFETY: pipeline_info and everything it borrows
+            // outlive the call; the pass is the scene's own.
+            let pipelines = unsafe {
+                d.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+            }
+            .map_err(|(_, e)| VulkanError::from(e))?;
+            Ok(pipelines[0])
+        })();
+        match built {
+            Ok(pipeline) => {
+                self.state.seed_pipelines.push(CachedSeed {
+                    samples,
+                    depth_format,
+                    set_layout,
+                    module,
+                    layout,
+                    pipeline,
+                });
+                Ok(self.state.seed_pipelines.len() - 1)
+            }
+            Err(error) => {
+                // SAFETY: creation failed partway; nothing was
+                // submitted naming these handles.
+                unsafe {
+                    if layout != vk::PipelineLayout::null() {
+                        d.destroy_pipeline_layout(layout, None);
+                    }
+                    if module != vk::ShaderModule::null() {
+                        d.destroy_shader_module(module, None);
+                    }
+                    if set_layout != vk::DescriptorSetLayout::null() {
+                        d.destroy_descriptor_set_layout(set_layout, None);
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -3090,8 +3362,11 @@ impl GxmSceneRenderer {
                 .depth_bias_slope_factor(gxp.depth_bias.0 as f32)
                 .depth_bias_clamp(0.0)
                 .line_width(1.0);
+            // The guest's exact sample count, no alpha-to-coverage
+            // and no per-sample shading: one fragment per pixel,
+            // as on the wgpu path.
             let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+                .rasterization_samples(sample_flags(key.samples));
             let front = stencil_face(&gxp.stencil, 0);
             let back = if gxp.two_sided {
                 stencil_face(&gxp.stencil, 7)
@@ -3242,11 +3517,13 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                 continue;
             };
             // Naming that exact surface again composes onto its
-            // image. Any other overlap - a sub-rectangle, the same
+            // image; the sample state may differ, as the image a
+            // composition seeds from is the resolved one either
+            // way. Any other overlap - a sub-rectangle, the same
             // address at another extent, pitch or format, a shifted
             // tile - reinterprets the image, and the readback that
             // seeds a composition names one exact surface.
-            if target == earlier_target {
+            if retained_key(target) == retained_key(earlier_target) {
                 continue;
             }
             if ranges_overlap(
@@ -3602,6 +3879,11 @@ impl GxmSceneRenderer {
                     .is_some_and(|(_, _, w, h)| w == 0 || h == 0)
         };
         let draws_anything = !scene.draws.iter().all(&skipped);
+        // The attachments' sample count. A scene that draws
+        // nothing is exactly its clear at any count, so it
+        // stays single-sample and its depth hand-off keeps the
+        // exact single-sample spelling.
+        let mut samples = 1;
         if draws_anything {
             if diagnostic_knob_set() {
                 return refuse(IneligibleReason::DiagnosticKnob);
@@ -3619,9 +3901,9 @@ impl GxmSceneRenderer {
             if target.gamma {
                 return refuse(IneligibleReason::TargetGamma);
             }
-            if target.msaa_downscale || target.multisample != 0 {
-                return refuse(IneligibleReason::TargetMsaa);
-            }
+            samples =
+                target_sample_count(target.multisample, target.msaa_downscale, no_multisample())
+                    .ok_or(IneligibleReason::TargetMsaa)?;
         }
         check_target_extent(device, target.width, target.height)
             .map_err(|_| IneligibleReason::ResourceLimit)?;
@@ -3629,16 +3911,64 @@ impl GxmSceneRenderer {
         if limits.max_bound_descriptor_sets < 4 {
             return refuse(IneligibleReason::ResourceLimit);
         }
+        // The depth format must attach at the scene's sample
+        // count as well as at all: a multisampled pass whose
+        // preferred format stops at one sample takes the next
+        // format that carries the count, and a device with
+        // none refuses the multisampling by name rather than
+        // rasterising single-sample under a multisampled
+        // target.
+        let depth_candidates = [
+            vk::Format::D32_SFLOAT_S8_UINT,
+            vk::Format::D24_UNORM_S8_UINT,
+            vk::Format::D32_SFLOAT,
+            vk::Format::D16_UNORM,
+        ];
         let depth_format = choose_gxm_depth_format(
-            &[
-                vk::Format::D32_SFLOAT_S8_UINT,
-                vk::Format::D24_UNORM_S8_UINT,
-                vk::Format::D32_SFLOAT,
-                vk::Format::D16_UNORM,
-            ]
-            .map(|format| (format, device.format_features(format))),
+            &depth_candidates.map(|format| {
+                let features = if samples == 1
+                    || device
+                        .image_sample_counts(
+                            format,
+                            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                        )
+                        .is_some_and(|counts| counts.contains(sample_flags(samples)))
+                {
+                    device.format_features(format)
+                } else {
+                    vk::FormatFeatureFlags::empty()
+                };
+                (format, features)
+            }),
         )
-        .ok_or(IneligibleReason::ResourceLimit)?;
+        .ok_or(if samples > 1 {
+            IneligibleReason::TargetMsaa
+        } else {
+            IneligibleReason::ResourceLimit
+        })?;
+        if samples > 1 {
+            // The colour attachment and its resolve, at the
+            // guest's count: the format's own sample counts and
+            // the framebuffer limits must both carry it.
+            let colour_counts = device.image_sample_counts(
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            );
+            if !colour_counts.is_some_and(|counts| counts.contains(sample_flags(samples)))
+                || !limits
+                    .framebuffer_color_sample_counts
+                    .contains(sample_flags(samples))
+                || !limits
+                    .framebuffer_depth_sample_counts
+                    .contains(sample_flags(samples))
+                || (has_stencil(depth_format)
+                    && !limits
+                        .framebuffer_stencil_sample_counts
+                        .contains(sample_flags(samples)))
+            {
+                return refuse(IneligibleReason::TargetMsaa);
+            }
+        }
         // The colour target itself must attach and read back - and
         // take the seeding copy when composing - and the sampled
         // formats below must sample; checked per format where used,
@@ -3647,7 +3977,13 @@ impl GxmSceneRenderer {
         let mut colour_required =
             vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC;
         if start.loads() {
+            // A single-sample load copies the retained image in;
+            // a multisampled load uploads it as the seed texture
+            // the seed draw loads per texel.
             colour_required |= vk::FormatFeatureFlags::TRANSFER_DST;
+            if samples > 1 {
+                colour_required |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
+            }
         }
         if !colour_features.contains(colour_required) {
             return refuse(IneligibleReason::ResourceLimit);
@@ -3685,6 +4021,21 @@ impl GxmSceneRenderer {
             && scene.depth_addr != 0
             && !scene.draws.is_empty())
         .then(|| depth_key(scene.depth_addr, target.width, target.height, depth_format));
+        if samples > 1
+            && (intent.store.is_some() || intent.load.is_some() || depth_sample_store.is_some())
+        {
+            // Per-sample depth cannot be retained, loaded or
+            // sampled exactly through the single-sample surface
+            // the hand-off keeps, and Vulkan resolves colour
+            // only. A named load refuses whether or not a surface
+            // is retained: the retained lookup keys by this
+            // scene's depth format, which the sample count may
+            // have changed, so a miss cannot prove nothing is
+            // there to load. The scene refuses whole rather than
+            // storing one sample as if it were the surface, or
+            // clearing over a surface it failed to find.
+            return refuse(IneligibleReason::TargetMsaa);
+        }
         let depth_features = device.format_features(depth_format);
         if (intent.store.is_some() || depth_load.is_some() || depth_sample_store.is_some())
             && !depth_features.contains(
@@ -3696,13 +4047,14 @@ impl GxmSceneRenderer {
         // Pipelines plan against the clear pass; the other
         // variants are compatible with it and created at
         // execution.
-        let render_pass = self.render_pass(device, depth_format, false, false, false)?;
+        let render_pass = self.render_pass(device, depth_format, samples, false, false, false)?;
         let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
 
         let mut planned = PlannedScene {
             width: target.width,
             height: target.height,
             depth_format,
+            samples,
             start,
             depth_load,
             depth_store: intent.store,
@@ -3951,6 +4303,7 @@ impl GxmSceneRenderer {
             stencil: gxp.stencil,
             two_sided: gxp.two_sided,
             depth_format,
+            samples: planned.samples,
         };
         let pipeline = self.pipeline(device, key, &linked, gxp, render_pass)?;
 
@@ -4629,6 +4982,17 @@ struct SceneResources {
     colour_image: vk::Image,
     colour_memory: vk::DeviceMemory,
     colour_view: vk::ImageView,
+    /// The multisampled colour attachment a multisampled pass
+    /// rasterises into, resolving into `colour_image`; null at
+    /// one sample, where `colour_image` is the attachment.
+    msaa_image: vk::Image,
+    msaa_memory: vk::DeviceMemory,
+    msaa_view: vk::ImageView,
+    /// The retained colour uploaded for the seed draw of a
+    /// multisampled composition load; null otherwise.
+    seed_image: vk::Image,
+    seed_memory: vk::DeviceMemory,
+    seed_view: vk::ImageView,
     depth_image: vk::Image,
     depth_memory: vk::DeviceMemory,
     depth_view: vk::ImageView,
@@ -4658,6 +5022,12 @@ impl SceneResources {
             colour_image: vk::Image::null(),
             colour_memory: vk::DeviceMemory::null(),
             colour_view: vk::ImageView::null(),
+            msaa_image: vk::Image::null(),
+            msaa_memory: vk::DeviceMemory::null(),
+            msaa_view: vk::ImageView::null(),
+            seed_image: vk::Image::null(),
+            seed_memory: vk::DeviceMemory::null(),
+            seed_view: vk::ImageView::null(),
             depth_image: vk::Image::null(),
             depth_memory: vk::DeviceMemory::null(),
             depth_view: vk::ImageView::null(),
@@ -4734,6 +5104,24 @@ impl Drop for SceneResources {
             if self.depth_memory != vk::DeviceMemory::null() {
                 d.free_memory(self.depth_memory, None);
             }
+            if self.seed_view != vk::ImageView::null() {
+                d.destroy_image_view(self.seed_view, None);
+            }
+            if self.seed_image != vk::Image::null() {
+                d.destroy_image(self.seed_image, None);
+            }
+            if self.seed_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.seed_memory, None);
+            }
+            if self.msaa_view != vk::ImageView::null() {
+                d.destroy_image_view(self.msaa_view, None);
+            }
+            if self.msaa_image != vk::Image::null() {
+                d.destroy_image(self.msaa_image, None);
+            }
+            if self.msaa_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.msaa_memory, None);
+            }
             if self.colour_view != vk::ImageView::null() {
                 d.destroy_image_view(self.colour_view, None);
             }
@@ -4751,10 +5139,14 @@ impl GxmSceneRenderer {
     /// Create the scene's resources, record uploads and draws, submit,
     /// wait, and read the target back.
     fn execute(&mut self, device: &Device, planned: &PlannedScene) -> Result<Vec<u8>, VulkanError> {
+        // A multisampled composition load clears its samples
+        // and seeds them inside the pass, so it takes the clear
+        // variant; only a single-sample load loads its image.
         let render_pass = self.render_pass(
             device,
             planned.depth_format,
-            planned.start.loads(),
+            planned.samples,
+            planned.start.loads() && planned.samples == 1,
             planned.depth_load.is_some(),
             planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
         )?;
@@ -4772,14 +5164,35 @@ impl GxmSceneRenderer {
             vk::ImageUsageFlags::COLOR_ATTACHMENT
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::SAMPLED
-                | if planned.start.loads() {
+                | if planned.start.loads() && planned.samples == 1 {
                     vk::ImageUsageFlags::TRANSFER_DST
                 } else {
                     vk::ImageUsageFlags::empty()
                 },
             vk::ImageAspectFlags::COLOR,
         )?;
-        (res.depth_image, res.depth_memory, res.depth_view) = create_image(
+        if planned.samples > 1 {
+            (res.msaa_image, res.msaa_memory, res.msaa_view) = create_image_samples(
+                device,
+                planned.width,
+                planned.height,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                vk::ImageAspectFlags::COLOR,
+                sample_flags(planned.samples),
+            )?;
+            if planned.start.loads() {
+                (res.seed_image, res.seed_memory, res.seed_view) = create_image(
+                    device,
+                    planned.width,
+                    planned.height,
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageAspectFlags::COLOR,
+                )?;
+            }
+        }
+        (res.depth_image, res.depth_memory, res.depth_view) = create_image_samples(
             device,
             planned.width,
             planned.height,
@@ -4796,6 +5209,7 @@ impl GxmSceneRenderer {
                     vk::ImageUsageFlags::empty()
                 },
             depth_aspect(planned.depth_format),
+            sample_flags(planned.samples),
         )?;
         // The image this scene's depth-stencil is retained in,
         // for a hand-off store or a later sample alike. The
@@ -4825,7 +5239,11 @@ impl GxmSceneRenderer {
             unsafe { d.destroy_image_view(view, None) };
             staged.image = Some(DepthImage { image, memory });
         }
-        let views = [res.colour_view, res.depth_view];
+        let views: Vec<vk::ImageView> = if planned.samples > 1 {
+            vec![res.msaa_view, res.depth_view, res.colour_view]
+        } else {
+            vec![res.colour_view, res.depth_view]
+        };
         let framebuffer_info = vk::FramebufferCreateInfo::default()
             .render_pass(render_pass)
             .attachments(&views)
@@ -4903,8 +5321,15 @@ impl GxmSceneRenderer {
             )?);
         }
 
+        // The composition seed of a multisampled load: its
+        // pipeline from the cache and one sampled-image set.
+        let seed_pipeline = if planned.samples > 1 && planned.start.loads() {
+            Some(self.seed_pipeline(device, planned.samples, planned.depth_format, render_pass)?)
+        } else {
+            None
+        };
         // Descriptor pool sized from the plan, then one set of four
-        // per draw and one per depth conversion.
+        // per draw, one per depth conversion and the seed's.
         let uniform_count: u32 = planned
             .draws
             .iter()
@@ -4934,11 +5359,12 @@ impl GxmSceneRenderer {
                     .descriptor_count(uniform_count),
             );
         }
-        if image_count + convert_images > 0 {
+        let seed_images = seed_pipeline.is_some() as u32;
+        if image_count + convert_images + seed_images > 0 {
             pool_sizes.push(
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(image_count + convert_images),
+                    .descriptor_count(image_count + convert_images + seed_images),
             );
         }
         if image_count > 0 {
@@ -4950,7 +5376,7 @@ impl GxmSceneRenderer {
         }
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .pool_sizes(&pool_sizes)
-            .max_sets((planned.draws.len() as u32 * 4 + convert_count).max(1));
+            .max_sets((planned.draws.len() as u32 * 4 + convert_count + seed_images).max(1));
         // SAFETY: pool_info and its sizes outlive the call.
         res.descriptor_pool = unsafe { d.create_descriptor_pool(&pool_info, None) }?;
         let mut draw_sets: Vec<[vk::DescriptorSet; 4]> = Vec::with_capacity(planned.draws.len());
@@ -5096,6 +5522,31 @@ impl GxmSceneRenderer {
             convert_sets.push(Some((set, framebuffer)));
         }
 
+        let seed_set = match seed_pipeline {
+            Some(index) => {
+                let layouts = [self.state.seed_pipelines[index].set_layout];
+                let set_info = vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(res.descriptor_pool)
+                    .set_layouts(&layouts);
+                // SAFETY: set_info outlives the call; the pool was
+                // sized for exactly these sets and descriptors.
+                let set = unsafe { d.allocate_descriptor_sets(&set_info) }?[0];
+                let info = vk::DescriptorImageInfo::default()
+                    .image_view(res.seed_view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                let write = vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(std::slice::from_ref(&info));
+                // SAFETY: write and the info it borrows outlive
+                // the call, and the set is not in use yet.
+                unsafe { d.update_descriptor_sets(&[write], &[]) };
+                Some((index, set))
+            }
+            None => None,
+        };
+
         let family = device
             .candidate()
             .graphics_family
@@ -5124,6 +5575,7 @@ impl GxmSceneRenderer {
             &convert_sets,
             seed_offset,
             store_image,
+            seed_set,
         );
         // SAFETY: recording continues on the live command buffer.
         unsafe { d.end_command_buffer(command) }?;
@@ -5222,6 +5674,7 @@ impl GxmSceneRenderer {
         convert_sets: &[Option<(vk::DescriptorSet, vk::Framebuffer)>],
         seed_offset: u64,
         store_image: Option<vk::Image>,
+        seed_set: Option<(usize, vk::DescriptorSet)>,
     ) {
         let d = device.handle();
         // SAFETY: recording on the live command buffer; every resource
@@ -5469,9 +5922,17 @@ impl GxmSceneRenderer {
             }
 
             // Composition seed: the target's earlier image, copied
-            // in whole before the load pass reads it as its colour
-            // attachment.
+            // in whole before the pass. At one sample it lands in
+            // the colour attachment the load pass reads; under
+            // multisampling it lands in the seed texture the seed
+            // draw writes into every sample inside the pass.
             if planned.start.loads() {
+                let multisampled = planned.samples > 1;
+                let image = if multisampled {
+                    res.seed_image
+                } else {
+                    res.colour_image
+                };
                 let range = vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
@@ -5493,13 +5954,13 @@ impl GxmSceneRenderer {
                         .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(res.colour_image)
+                        .image(image)
                         .subresource_range(range)],
                 );
                 d.cmd_copy_buffer_to_image(
                     command,
                     res.staging_buffer,
-                    res.colour_image,
+                    image,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &[vk::BufferImageCopy::default()
                         .buffer_offset(seed_offset)
@@ -5518,21 +5979,31 @@ impl GxmSceneRenderer {
                 d.cmd_pipeline_barrier(
                     command,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    if multisampled {
+                        vk::PipelineStageFlags::FRAGMENT_SHADER
+                    } else {
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    },
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
                     &[vk::ImageMemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(
+                        .dst_access_mask(if multisampled {
+                            vk::AccessFlags::SHADER_READ
+                        } else {
                             vk::AccessFlags::COLOR_ATTACHMENT_READ
-                                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                        )
+                                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                        })
                         .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .new_layout(if multisampled {
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        } else {
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                        })
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(res.colour_image)
+                        .image(image)
                         .subresource_range(range)],
                 );
             }
@@ -5617,6 +6088,46 @@ impl GxmSceneRenderer {
                 })
                 .clear_values(&clears);
             d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
+            // The multisampled composition seed: every sample
+            // starts from the retained texel, so the guest draws
+            // compose onto it and the resolve returns uncovered
+            // texels exactly as retained.
+            if let Some((index, set)) = seed_set {
+                let seed = &self.state.seed_pipelines[index];
+                d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, seed.pipeline);
+                d.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    seed.layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_set_viewport(
+                    command,
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: planned.width as f32,
+                        height: planned.height as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                d.cmd_set_scissor(
+                    command,
+                    0,
+                    &[vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: planned.width,
+                            height: planned.height,
+                        },
+                    }],
+                );
+                d.cmd_draw(command, 3, 1, 0, 0);
+            }
             for (draw, sets) in planned.draws.iter().zip(draw_sets) {
                 let cached = &self.state.pipelines[draw.pipeline];
                 d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, cached.pipeline);
@@ -5769,6 +6280,184 @@ mod tests {
         assert_eq!(effective_lod_min(15, 4), 3);
     }
 
+    /// A guest multisampled target rasterises at its exact
+    /// count and resolves: a diagonal edge blends where the
+    /// single-sample pass steps, a composition pass seeds its
+    /// samples from the retained image so uncovered texels keep
+    /// it, and the shapes this path cannot carry exact -
+    /// raw-sample storage, an unknown mode, a depth hand-off -
+    /// refuse by name. Hosts without Vulkan, or without the
+    /// count, skip the drawing half.
+    #[test]
+    fn multisampled_targets_resolve_and_seed_on_vulkan() {
+        assert_eq!(target_sample_count(0, false, false), Some(1));
+        assert_eq!(target_sample_count(0, true, false), Some(1));
+        assert_eq!(target_sample_count(1, true, false), Some(2));
+        assert_eq!(target_sample_count(2, true, false), Some(4));
+        assert_eq!(target_sample_count(1, false, false), None);
+        assert_eq!(target_sample_count(2, false, false), None);
+        assert_eq!(target_sample_count(3, true, false), None);
+        assert_eq!(target_sample_count(2, false, true), Some(1));
+        // The retained image is the resolved one either way, so
+        // its identity does not split on the sample state.
+        let plain = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        let mut sampled = plain.clone();
+        {
+            let target = sampled.target.as_mut().expect("target");
+            target.multisample = 2;
+            target.msaa_downscale = true;
+        }
+        assert_eq!(
+            retained_key(plain.target.as_ref().expect("target")),
+            retained_key(sampled.target.as_ref().expect("target"))
+        );
+        assert_eq!(chain_shape(&[plain, sampled]), Ok(()));
+
+        let device = match Device::open() {
+            Ok(device) => device,
+            Err(VulkanError::LoaderUnavailable(why)) => {
+                eprintln!("no usable Vulkan on this host - skipping: {why}");
+                return;
+            }
+            Err(VulkanError::NoGraphicsDevice) => {
+                eprintln!("Vulkan present but no graphics device - skipping");
+                return;
+            }
+            Err(other) => panic!("Vulkan device open failed: {other}"),
+        };
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let clear = [0.0, 0.0, 0.0, 1.0];
+        // The shapes with no exact spelling refuse whole.
+        let mut raw = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        raw.target.as_mut().expect("target").multisample = 2;
+        assert_eq!(
+            renderer.draw_scene(&device, &raw, clear).expect("raw scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+        );
+        let mut unknown = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        {
+            let target = unknown.target.as_mut().expect("target");
+            target.multisample = 3;
+            target.msaa_downscale = true;
+        }
+        assert_eq!(
+            renderer
+                .draw_scene(&device, &unknown, clear)
+                .expect("unknown mode scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+        );
+        let mut stored = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        {
+            let target = stored.target.as_mut().expect("target");
+            target.multisample = 2;
+            target.msaa_downscale = true;
+        }
+        stored.depth_addr = 0x4000;
+        stored.zls_control = 0x4;
+        assert_eq!(
+            renderer
+                .draw_scene(&device, &stored, clear)
+                .expect("msaa depth store scene"),
+            GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+        );
+
+        // A diagonal half-plane: its edge crosses texels, so a
+        // resolved pass blends them and a single-sample pass
+        // cannot.
+        let diagonal = |colour: [f32; 4]| {
+            let mut draw = draw(colour);
+            draw.gxp.as_mut().expect("gxp").vertices = vertices_at(
+                [
+                    [-1.0, -1.0, 0.0, 1.0],
+                    [1.0, -1.0, 0.0, 1.0],
+                    [-1.0, 1.0, 0.0, 1.0],
+                ],
+                colour,
+            )
+            .into();
+            draw
+        };
+        let mut msaa = scene(vec![diagonal([1.0, 0.0, 0.0, 1.0])]);
+        {
+            let target = msaa.target.as_mut().expect("target");
+            target.multisample = 2;
+            target.msaa_downscale = true;
+        }
+        let pixels = match renderer
+            .draw_scene(&device, &msaa, clear)
+            .expect("msaa scene")
+        {
+            GxmSceneOutcome::Drawn(pixels) => pixels,
+            GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa) => {
+                eprintln!("device cannot attach 4x - skipping");
+                return;
+            }
+            GxmSceneOutcome::Ineligible(reason) => {
+                panic!("msaa scene refused: {}", reason.as_str())
+            }
+        };
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .any(|t| t[0] > 0 && t[0] < 255 && t[1] == 0 && t[3] == 255),
+            "a resolved edge texel blends: {pixels:?}"
+        );
+        assert!(pixels.chunks_exact(4).any(|t| t == [255, 0, 0, 255]));
+        assert!(pixels.chunks_exact(4).any(|t| t == [0, 0, 0, 255]));
+        // The same pair at one sample is another pipeline: the
+        // cache key names the count.
+        let single = scene(vec![diagonal([1.0, 0.0, 0.0, 1.0])]);
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &single, clear)
+                .expect("single scene"),
+        );
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .all(|t| t == [255, 0, 0, 255] || t == [0, 0, 0, 255]),
+            "a single-sample edge steps: {pixels:?}"
+        );
+        assert_eq!(renderer.cached_pipelines(), 2);
+
+        // Composition: a red multisampled pass, then a green
+        // diagonal into the same target. The second pass seeds
+        // its samples from the retained red, so uncovered
+        // texels stay red and the edge blends red into green.
+        let mut red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        let mut green = scene(vec![diagonal([0.0, 1.0, 0.0, 1.0])]);
+        for scene in [&mut red, &mut green] {
+            let target = scene.target.as_mut().expect("target");
+            target.multisample = 1;
+            target.msaa_downscale = true;
+        }
+        // Vulkan guarantees 4x framebuffer counts, not 2x, so a
+        // device without 2x skips only this half.
+        match renderer
+            .draw_chain(&device, &[red, green], clear, 0)
+            .expect("msaa composition chain")
+        {
+            GxmChainOutcome::Drawn(targets) => {
+                let pixels = &targets[1].rgba;
+                assert!(pixels.chunks_exact(4).any(|t| t == [255, 0, 0, 255]));
+                assert!(pixels.chunks_exact(4).any(|t| t == [0, 255, 0, 255]));
+                assert!(
+                    pixels
+                        .chunks_exact(4)
+                        .any(|t| t[0] > 0 && t[0] < 255 && t[1] > 0 && t[1] < 255),
+                    "a seeded edge texel blends red into green: {pixels:?}"
+                );
+            }
+            GxmChainOutcome::Ineligible(IneligibleReason::TargetMsaa) => {
+                eprintln!("device cannot attach 2x - skipping composition half");
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("msaa composition refused: {}", reason.as_str())
+            }
+        }
+
+    }
+
     /// A small FORCE_STORE depth-stencil surface is read back
     /// in guest plane form for the caller to write into guest
     /// memory; over the cap it stays on the GPU alone.
@@ -5844,7 +6533,7 @@ mod tests {
     #[test]
     fn retained_targets_load_across_frames() {
         let mut retained = RetainedTargets::new();
-        let key = (0x1000, 2, 1, 2, 0, false, 0, false);
+        let key = (0x1000, 2, 1, 2, 0, false);
         // A new image clears; the drawn pass is then kept whole.
         assert!(matches!(
             retained.start(key, [1.0, 0.0, 0.0, 1.0], false),
@@ -5868,17 +6557,17 @@ mod tests {
             ColourStart::Clear(_)
         ));
         assert!(matches!(
-            retained.start((0x1000, 2, 2, 2, 0, false, 0, false), [0.0; 4], false),
+            retained.start((0x1000, 2, 2, 2, 0, false), [0.0; 4], false),
             ColourStart::Clear(_)
         ));
         assert!(matches!(
-            retained.start((0x1000, 2, 1, 4, 0, false, 0, false), [0.0; 4], false),
+            retained.start((0x1000, 2, 1, 4, 0, false), [0.0; 4], false),
             ColourStart::Clear(_)
         ));
         // Recording an overlapping surface invalidates the older
         // image at the address, and invalidating a named target
         // drops what a refused frame's other writer replaced.
-        retained.record((0x1000, 2, 2, 2, 0, false, 0, false), &[0; 16]);
+        retained.record((0x1000, 2, 2, 2, 0, false), &[0; 16]);
         assert!(matches!(
             retained.start(key, [0.0; 4], false),
             ColourStart::Clear(_)
@@ -5901,7 +6590,7 @@ mod tests {
         retained.record(key, &[0; 8]);
         assert_eq!(retained.bytes, 8);
         let big = vec![0u8; RETAINED_CAP];
-        retained.record((0x2000, 4096, 4096, 4096, 0, false, 0, false), &big);
+        retained.record((0x2000, 4096, 4096, 4096, 0, false), &big);
         assert_eq!(retained.bytes, RETAINED_CAP);
         assert!(matches!(
             retained.start(key, [0.0; 4], false),
@@ -5909,11 +6598,11 @@ mod tests {
         ));
         // An image larger than the cap is never kept.
         retained.record(
-            (0x3000, 8192, 4096, 8192, 0, false, 0, false),
+            (0x3000, 8192, 4096, 8192, 0, false),
             &vec![0u8; RETAINED_CAP + 4],
         );
         assert!(matches!(
-            retained.start((0x3000, 8192, 4096, 8192, 0, false, 0, false), [0.0; 4], false),
+            retained.start((0x3000, 8192, 4096, 8192, 0, false), [0.0; 4], false),
             ColourStart::Clear(_)
         ));
         // An image nothing touches past the reclaim horizon ages
@@ -6270,8 +6959,8 @@ mod tests {
 
         // A depth store retires retained colour it overlaps at
         // stage time and leaves an adjacent image standing.
-        let colour = (0x2000, 8, 4, 8, 0, false, 0, false);
-        let adjacent_colour = (0x20c0, 8, 4, 8, 0, false, 0, false);
+        let colour = (0x2000, 8, 4, 8, 0, false);
+        let adjacent_colour = (0x20c0, 8, 4, 8, 0, false);
         retained.record(colour, &[255, 0, 0, 255].repeat(32));
         retained.record(adjacent_colour, &[0, 255, 0, 255].repeat(32));
         stage_depth(
@@ -6320,11 +7009,11 @@ mod tests {
         // and retained colour it overlaps, sparing only the
         // same pass's staged store.
         retained.record(
-            (0x3000, 8, 4, 8, 0, false, 0, false),
+            (0x3000, 8, 4, 8, 0, false),
             &[255, 0, 0, 255].repeat(32),
         );
         retained.record(
-            (0x3080, 8, 4, 8, 0, false, 0, false),
+            (0x3080, 8, 4, 8, 0, false),
             &[0, 255, 0, 255].repeat(32),
         );
         let key_c = depth_key(0x3000, 2, 4, format);
@@ -6345,11 +7034,11 @@ mod tests {
         assert_eq!(depth_load(&pending, &committed, &key_c), None);
         assert_eq!(depth_load(&pending, &committed, &key_d), Some(&17));
         assert!(matches!(
-            retained.start((0x3000, 8, 4, 8, 0, false, 0, false), [0.0; 4], false),
+            retained.start((0x3000, 8, 4, 8, 0, false), [0.0; 4], false),
             ColourStart::Clear(_)
         ));
         assert!(matches!(
-            retained.start((0x3080, 8, 4, 8, 0, false, 0, false), [0.0; 4], false),
+            retained.start((0x3080, 8, 4, 8, 0, false), [0.0; 4], false),
             ColourStart::Load(_)
         ));
         colour_written(
@@ -6386,7 +7075,7 @@ mod tests {
         record_colour(
             &mut retained,
             &mut committed,
-            (0x3000, 8, 4, 8, 0, false, 0, false),
+            (0x3000, 8, 4, 8, 0, false),
             &[255, 0, 0, 255].repeat(32),
             &mut |p| destroyed.push(p),
         );
@@ -6577,7 +7266,7 @@ mod tests {
         // rendered substitutes its retained image when the guest
         // bytes were never written; written guest bytes stand.
         let mut retained = RetainedTargets::new();
-        retained.record((0x1000, 8, 4, 8, 0, false, 0, false), &[0, 0, 255, 255].repeat(32));
+        retained.record((0x1000, 8, 4, 8, 0, false), &[0, 0, 255, 255].repeat(32));
         let substituted = substitute_rendered(&chain[1], &[], &[], &mut retained).expect("exact");
         let tex = &substituted.draws[0]
             .gxp

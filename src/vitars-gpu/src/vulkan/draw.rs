@@ -543,6 +543,20 @@ pub(crate) fn create_image(
     create_image_levels(device, width, height, 1, format, usage, aspect)
 }
 
+/// [`create_image`] at a multisample count: one level, as a
+/// multisampled attachment has no mip chain to sample.
+pub(crate) fn create_image_samples(
+    device: &Device,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+    samples: vk::SampleCountFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    create_image_full(device, width, height, 1, format, usage, aspect, samples)
+}
+
 /// [`create_image`] with a mip chain: the view covers every level, as a
 /// sampled guest texture's sampler expects.
 pub(crate) fn create_image_levels(
@@ -553,6 +567,29 @@ pub(crate) fn create_image_levels(
     format: vk::Format,
     usage: vk::ImageUsageFlags,
     aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    create_image_full(
+        device,
+        width,
+        height,
+        levels,
+        format,
+        usage,
+        aspect,
+        vk::SampleCountFlags::TYPE_1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_image_full(
+    device: &Device,
+    width: u32,
+    height: u32,
+    levels: u32,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+    samples: vk::SampleCountFlags,
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
     let d = device.handle();
     let image_info = vk::ImageCreateInfo::default()
@@ -565,7 +602,7 @@ pub(crate) fn create_image_levels(
         })
         .mip_levels(levels.max(1))
         .array_layers(1)
-        .samples(vk::SampleCountFlags::TYPE_1)
+        .samples(samples)
         .tiling(vk::ImageTiling::OPTIMAL)
         .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
