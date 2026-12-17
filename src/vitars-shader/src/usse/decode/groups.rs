@@ -10,8 +10,8 @@ use crate::ir::{
 /// immediate `src2_n | (src2_sel<<7) | (src2_exth<<14)`, and in both cases a `src2_rot`
 /// rotate-left (bits 42:38) and `src2_invert` (bit 43) apply.
 ///
-/// Emitted for: any AND/OR/XOR/SHL/SHR/ASR whose source 2 is a plain register (no rotate /
-/// invert) OR an immediate (rotate/invert folded in at decode). ROL (rotate) and the
+/// Emitted for: any AND/OR/XOR/SHL/ROL/SHR/ASR whose source 2 is a plain register (no
+/// rotate / invert) OR an immediate (rotate/invert folded in at decode). The
 /// register-source-with-rotate/invert cases are decoded but hard-fail BLOCKED (named) until
 /// wired. `op1`/`op2` come straight from the ISA; the operation on the 32-bit lane bit
 /// pattern is exact.
@@ -23,20 +23,16 @@ pub(super) fn decode_grp_bitwise(word: u64, op1: u8) -> Instr {
         (0b010, _) => Or,
         (0b011, _) => Xor,
         (0b100, 0) => Shl,
+        (0b100, _) => Rol,
         (0b101, 0) => Shr,
         (0b101, _) => Asr,
-        // (0b100, 1) => ROL - rotate; not wired (handled below by leaving kind and blocking).
         _ => And,
     };
-    let is_rol = (op1 & 0b111) == 0b100 && op2 == 1;
 
     let predicate_raw = bits(word, 58, 56);
     let mut blocked: Option<&'static str> = None;
     if matches!(ext_predicate(predicate_raw), Predicate::Raw(_)) {
         blocked = blocked.or(Some("PN (per-instance) predicate depends on repeat state - not modeled"));
-    }
-    if is_rol {
-        blocked = blocked.or(Some("0x50 ROL (rotate-left) not yet wired"));
     }
 
     // A 16-bit-lane VBW operates on the low half of the lane and masks its result to 16 bits.

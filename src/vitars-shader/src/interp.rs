@@ -427,6 +427,8 @@ fn eval_channel(regs: &RegFile, instr: &Instr, c: usize) -> Result<f32, &'static
                 Or => a | b,
                 Xor => a ^ b,
                 Shl => a << (b & shift_mask),
+                Rol if lane_bits >= 32 => a.rotate_left(b & 31),
+                Rol => u32::from((a as u16).rotate_left(b & shift_mask)),
                 Shr => a >> (b & shift_mask),
                 // Arithmetic shift is over the LANE's sign bit, so a narrow lane is sign-
                 // extended to 32 first and re-masked after.

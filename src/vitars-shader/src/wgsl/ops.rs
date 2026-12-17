@@ -2051,6 +2051,11 @@ pub(super) fn emit_bitwise(
         Or => format!("({a} | {b})"),
         Xor => format!("({a} ^ {b})"),
         Shl => format!("({a} << ({b} & {shift_mask}u))"),
+        // Rotate within the lane: the right shift wraps the amount so a zero rotate
+        // shifts by zero both ways instead of by the whole lane width.
+        Rol => format!(
+            "(({a} << ({b} & {shift_mask}u)) | ({a} >> (({lane_bits}u - ({b} & {shift_mask}u)) & {shift_mask}u)))"
+        ),
         Shr => format!("({a} >> ({b} & {shift_mask}u))"),
         // Arithmetic shift is over the LANE's sign bit, so a narrow lane is sign-extended to
         // 32 first and re-masked by the write below.

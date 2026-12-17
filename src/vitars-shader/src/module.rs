@@ -377,6 +377,7 @@ fn color_precision(shader: &Shader, color: ColorOutput) -> ColorPrecision {
                 kind: crate::ir::BitwiseKind::Or
                     | crate::ir::BitwiseKind::Xor
                     | crate::ir::BitwiseKind::Shl
+                    | crate::ir::BitwiseKind::Rol
                     | crate::ir::BitwiseKind::Shr
                     | crate::ir::BitwiseKind::Asr,
                 imm: Some(0),

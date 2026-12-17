@@ -158,14 +158,15 @@ pub enum Predicate {
 }
 
 /// The specific integer bitwise/shift operation of a [`Op::Bitwise`] (group 0x50). AND/OR/
-/// XOR are bitwise; SHL is logical left shift; SHR is logical (zero-fill) right shift; ASR
-/// is arithmetic (sign-fill) right shift.
+/// XOR are bitwise; SHL is logical left shift; ROL rotates left within the lane; SHR is
+/// logical (zero-fill) right shift; ASR is arithmetic (sign-fill) right shift.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BitwiseKind {
     And,
     Or,
     Xor,
     Shl,
+    Rol,
     Shr,
     Asr,
 }

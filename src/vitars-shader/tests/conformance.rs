@@ -1863,7 +1863,7 @@ fn case_f16_samples() -> Case {
 
 /// **THE BITWISE OPS ACT ON THE LANE'S BITS, AND THE 16-BIT FORM ON ITS LOW HALF.**
 ///
-/// All six operations, a register and an immediate second source, and the 16-bit lane - where a
+/// All seven operations, a register and an immediate second source, and the 16-bit lane - where a
 /// shift WRAPS at 16 bits and an arithmetic shift extends bit 15, not bit 31. The values are
 /// chosen so each wrong reading moves the answer: `0x8000_0010` makes `>>` and arithmetic `>>`
 /// differ, `0xF000` in the low half makes the 16-bit arithmetic shift fill with ones, and
@@ -1889,6 +1889,8 @@ fn case_bitwise() -> Case {
             bw(Asr, false, 7, 8, Imm(4)),
             bw(Shl, true, 9, 0, Imm(12)),
             bw(Asr, true, 10, 11, Imm(4)),
+            bw(Rol, false, 12, 8, Imm(4)),
+            bw(Rol, true, 13, 11, Imm(4)),
         ]),
         intent: |_| {
             let (a, b, n, h) = (0x1234_5678u32, 0x0F0F_00FFu32, 0x8000_0010u32, 0x0000_F000u32);
@@ -1905,6 +1907,8 @@ fn case_bitwise() -> Case {
                 (7, ((n as i32) >> 4) as u32),
                 (9, ((a & 0xffff) << 12) & 0xffff),
                 (10, ((((h & 0xffff) as u16 as i16) >> 4) as u16) as u32),
+                (12, n.rotate_left(4)),
+                (13, u32::from(((h & 0xffff) as u16).rotate_left(4))),
             ]
             .into_iter()
             .map(|(lane, bits)| Lane { bank: Bank::Temp, lane, bits })

@@ -519,6 +519,8 @@ fn step(
                     Or => a | b,
                     Xor => a ^ b,
                     Shl => a << (b & shift_mask),
+                    Rol if lane_bits >= 32 => a.rotate_left(b & 31),
+                    Rol => u32::from((a as u16).rotate_left(b & shift_mask)),
                     Shr => a >> (b & shift_mask),
                     // Arithmetic shift is over the LANE's sign bit: a narrow lane is shifted up
                     // to 32 bits first so the sign fill comes from the right place, exactly as
@@ -932,6 +934,9 @@ mod tests {
         assert_eq!(run(Xor, None, 32, 0xffff_ffff, Some(0x0f0f_0f0f)), Some(0xf0f0_f0f0));
         assert_eq!(run(Shl, Some(4), 32, 0x0000_0001, None), Some(0x0000_0010));
         assert_eq!(run(Shr, Some(4), 32, 0x0000_00f0, None), Some(0x0000_000f));
+        assert_eq!(run(Rol, Some(4), 32, 0x8000_0001, None), Some(0x0000_0018));
+        assert_eq!(run(Rol, Some(4), 16, 0x0000_8001, None), Some(0x0000_0018));
+        assert_eq!(run(Rol, Some(0), 16, 0x0000_8001, None), Some(0x0000_8001));
         // ASR is over the LANE's sign bit: in a 16-bit lane 0x8000 IS -32768, and -32768 >> 4
         // is -2048, which is 0xf800 in that lane - not the 0x0f80 a logical shift would give.
         // (Above the lane the emitted expression keeps shifting an i32 while this shifts a u32;

@@ -1867,6 +1867,7 @@ pub fn bitwise(
         Or => (0x0a, 1),
         Xor => (0x0b, 0),
         Shl => (0x0c, 0),
+        Rol => (0x0c, 1),
         Shr => (0x0d, 0),
         Asr => (0x0d, 1),
     };
