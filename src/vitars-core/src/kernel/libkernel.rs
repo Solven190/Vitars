@@ -2069,12 +2069,15 @@ pub(super) fn clib_printf(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// Writes at most dst_max-1 bytes plus a NUL. Returns the length that would have
 /// been written had the buffer been unbounded (C99 semantics).
 pub(super) fn clib_snprintf(ctx: &mut GuestCtx, _st: &mut VitaState) {
-    let dst = ctx.arg(0);
-    let dst_max = ctx.arg(1);
-    let fmt_addr = ctx.arg(2);
-    let mut out = Vec::new();
     // dst, dst_max, fmt are words 0..2; the variadic tail begins at word 3.
-    cfmt::format_into(&mut out, ctx, fmt_addr, 3);
+    clib_snprintf_at(ctx, ctx.arg(0), ctx.arg(1), ctx.arg(2), 3);
+}
+
+/// [`clib_snprintf`] with the format and variadic tail at the given words,
+/// for the checked form whose flags and capacity sit between them.
+fn clib_snprintf_at(ctx: &mut GuestCtx, dst: u32, dst_max: u32, fmt_addr: u32, tail: usize) {
+    let mut out = Vec::new();
+    cfmt::format_into(&mut out, ctx, fmt_addr, tail);
     let full_len = out.len();
     if dst_max > 0 {
         let n = (dst_max as usize - 1).min(full_len);
@@ -2098,10 +2101,11 @@ pub(super) fn clib_snprintf(ctx: &mut GuestCtx, _st: &mut VitaState) {
 /// On ARM EABI a `va_list` is a pointer into the caller's argument area, which is what `ap`
 /// is here; [`cfmt::format_into_va`] walks it.
 pub(super) fn clib_vsnprintf(ctx: &mut GuestCtx, _st: &mut VitaState) {
-    let dst = ctx.arg(0);
-    let dst_max = ctx.arg(1);
-    let fmt_addr = ctx.arg(2);
-    let ap = ctx.arg(3);
+    clib_vsnprintf_at(ctx, ctx.arg(0), ctx.arg(1), ctx.arg(2), ctx.arg(3));
+}
+
+/// [`clib_vsnprintf`] with the format and list at the given words.
+fn clib_vsnprintf_at(ctx: &mut GuestCtx, dst: u32, dst_max: u32, fmt_addr: u32, ap: u32) {
     let mut out = Vec::new();
     cfmt::format_into_va(&mut out, ctx, fmt_addr, ap);
     let full_len = out.len();
@@ -2607,6 +2611,179 @@ pub(super) fn clib_strlcat(ctx: &mut GuestCtx, dst: Ptr, src: Ptr, size: u32) ->
         ctx.write_bytes(dst.addr() + dst_len as u32, &out);
     }
     (dst_len + bytes.len()) as u32
+}
+
+// The checked clib forms (`sceClib*Chk`): each takes the destination's
+// capacity beside the plain form's arguments and stops the process when
+// the copy would overrun it, then runs the plain form. The checks are
+// the firmware's own, including their edges: StrcpyChk runs
+// strncpy(capacity), so a source filling the capacity exactly leaves no
+// terminator, and StrncatChk compares only its count with the capacity.
+
+/// Stop the run for a checked form whose capacity check failed.
+fn clib_chk_fail(ctx: &GuestCtx, st: &VitaState, name: &str) -> SvcOutcome {
+    SvcOutcome::Fatal(format!(
+        "{name}: thread {:#x} would overrun its destination buffer, returning to {:#010x}",
+        st.current_thread(),
+        ctx.regs[14],
+    ))
+}
+
+/// The fatal outcome when `count` exceeds `capacity`, if it does.
+fn chk_overrun(
+    ctx: &GuestCtx,
+    st: &VitaState,
+    name: &str,
+    count: u32,
+    capacity: u32,
+) -> Option<SvcOutcome> {
+    (capacity < count).then(|| clib_chk_fail(ctx, st, name))
+}
+
+/// void *sceClibMemcpyChk(void *dst, const void *src, SceSize size, SceSize capacity)
+pub(super) fn clib_memcpy_chk(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    match chk_overrun(ctx, st, "sceClibMemcpyChk", ctx.arg(2), ctx.arg(3)) {
+        Some(fatal) => fatal,
+        None => {
+            clib_memcpy(ctx, st);
+            SvcOutcome::Continue
+        }
+    }
+}
+
+/// void *sceClibMemmoveChk(void *dst, const void *src, SceSize size, SceSize capacity)
+pub(super) fn clib_memmove_chk(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    match chk_overrun(ctx, st, "sceClibMemmoveChk", ctx.arg(2), ctx.arg(3)) {
+        Some(fatal) => fatal,
+        None => {
+            clib_memcpy(ctx, st);
+            SvcOutcome::Continue
+        }
+    }
+}
+
+/// void *sceClibMemsetChk(void *dst, int c, SceSize size, SceSize capacity)
+pub(super) fn clib_memset_chk(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    match chk_overrun(ctx, st, "sceClibMemsetChk", ctx.arg(2), ctx.arg(3)) {
+        Some(fatal) => fatal,
+        None => {
+            clib_memset(ctx, st);
+            SvcOutcome::Continue
+        }
+    }
+}
+
+/// char *sceClibStrcpyChk(char *dst, const char *src, SceSize capacity)
+///
+/// Runs strncpy(dst, src, capacity): the firmware check compares the
+/// capacity with the source length bounded by it, which never trips, so
+/// an overlong source is truncated without a terminator, not stopped.
+pub(super) fn clib_strcpy_chk(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    clib_strncpy(ctx, st);
+    SvcOutcome::Continue
+}
+
+/// char *sceClibStrncpyChk(char *dst, const char *src, SceSize count, SceSize capacity)
+pub(super) fn clib_strncpy_chk(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    match chk_overrun(ctx, st, "sceClibStrncpyChk", ctx.arg(2), ctx.arg(3)) {
+        Some(fatal) => fatal,
+        None => {
+            clib_strncpy(ctx, st);
+            SvcOutcome::Continue
+        }
+    }
+}
+
+/// char *sceClibStrcatChk(char *dst, const char *src, SceSize capacity)
+///
+/// Stops when dst holds no terminator within the capacity or the source
+/// does not fit the room left, then appends through strncat(capacity).
+pub(super) fn clib_strcat_chk(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    let (dst, src, capacity) = (ctx.arg(0), ctx.arg(1), ctx.arg(2));
+    // Bounded lengths, scanned in chunks: the capacity can name a huge
+    // object, and the scan stops at the terminator either way.
+    let bounded_len = |ctx: &GuestCtx, addr: u32| {
+        let mut done = 0u32;
+        while done < capacity {
+            let take = (capacity - done).min(4096);
+            let bytes = ctx.read_bytes(addr.wrapping_add(done), take as usize);
+            if let Some(at) = bytes.iter().position(|&b| b == 0) {
+                return done + at as u32;
+            }
+            if (bytes.len() as u32) < take {
+                return done + bytes.len() as u32;
+            }
+            done += take;
+        }
+        capacity
+    };
+    let used = bounded_len(ctx, dst);
+    let source = bounded_len(ctx, src);
+    if capacity <= used || source >= capacity - used {
+        clib_chk_fail(ctx, st, "sceClibStrcatChk")
+    } else {
+        clib_strncat(ctx, st);
+        SvcOutcome::Continue
+    }
+}
+
+/// char *sceClibStrncatChk(char *dst, const char *src, SceSize count, SceSize capacity)
+pub(super) fn clib_strncat_chk(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    match chk_overrun(ctx, st, "sceClibStrncatChk", ctx.arg(2), ctx.arg(3)) {
+        Some(fatal) => fatal,
+        None => {
+            clib_strncat(ctx, st);
+            SvcOutcome::Continue
+        }
+    }
+}
+
+/// SceSize sceClibStrlcpyChk(char *dst, const char *src, SceSize count, SceSize capacity)
+pub(super) fn clib_strlcpy_chk(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    match chk_overrun(ctx, st, "sceClibStrlcpyChk", ctx.arg(2), ctx.arg(3)) {
+        Some(fatal) => fatal,
+        None => {
+            clib_strlcpy(ctx, st);
+            SvcOutcome::Continue
+        }
+    }
+}
+
+/// SceSize sceClibStrlcatChk(char *dst, const char *src, SceSize count, SceSize capacity)
+pub(super) fn clib_strlcat_chk(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    match chk_overrun(ctx, st, "sceClibStrlcatChk", ctx.arg(2), ctx.arg(3)) {
+        Some(fatal) => fatal,
+        None => {
+            clib_strlcat(ctx, st);
+            SvcOutcome::Continue
+        }
+    }
+}
+
+/// int sceClibSnprintfChk(char *dst, SceSize size, int flags,
+///                        SceSize destinationSize, const char *fmt, ...)
+///
+/// Stops when size exceeds the destination's size; flags are ignored.
+pub(super) fn clib_snprintf_chk(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    match chk_overrun(ctx, st, "sceClibSnprintfChk", ctx.arg(1), ctx.arg(3)) {
+        Some(fatal) => fatal,
+        None => {
+            clib_snprintf_at(ctx, ctx.arg(0), ctx.arg(1), ctx.arg(4), 5);
+            SvcOutcome::Continue
+        }
+    }
+}
+
+/// int sceClibVsnprintfChk(char *dst, SceSize size, int flags,
+///                         SceSize destinationSize, const char *fmt, va_list ap)
+pub(super) fn clib_vsnprintf_chk(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    match chk_overrun(ctx, st, "sceClibVsnprintfChk", ctx.arg(1), ctx.arg(3)) {
+        Some(fatal) => fatal,
+        None => {
+            clib_vsnprintf_at(ctx, ctx.arg(0), ctx.arg(1), ctx.arg(4), ctx.arg(5));
+            SvcOutcome::Continue
+        }
+    }
 }
 
 /// Parse a signed 64-bit integer; overflow saturates and no conversion leaves `endptr` at `str`.

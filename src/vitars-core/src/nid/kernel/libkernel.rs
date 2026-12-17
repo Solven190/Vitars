@@ -8,13 +8,19 @@ pub const CLIB_VPRINTF: u32 = 0x5EA3_B6CE;
 pub const CLIB_DPRINTF: u32 = 0x4340_EF77;
 pub const CLIB_VDPRINTF: u32 = 0xABC6_893C;
 pub const CLIB_SNPRINTF: u32 = 0x8CBA_03D5;
+/// `sceClibSnprintfChk`: snprintf with the destination size checked.
+pub const CLIB_SNPRINTF_CHK: u32 = 0xC2E1_A945;
 /// Plain `snprintf` as exported by SceSysmem.
 pub const SNPRINTF_SYSMEM: u32 = 0xAE7A_8981;
 pub const CLIB_VSNPRINTF: u32 = 0xFA6B_E467;
+/// `sceClibVsnprintfChk`: vsnprintf with the destination size checked.
+pub const CLIB_VSNPRINTF_CHK: u32 = 0xB628_786B;
 /// Plain `vsnprintf` as exported by SceSysmem.
 pub const VSNPRINTF_SYSMEM: u32 = 0x3DDB_E2E1;
 // clib memory/string family (pure, everything uses them).
 pub const CLIB_MEMCPY: u32 = 0x14E9_DBD7;
+/// `sceClibMemcpyChk`: memcpy with the destination size checked.
+pub const CLIB_MEMCPY_CHK: u32 = 0x1F94_EF45;
 /// Plain `memcpy` as exported by SceSysmem.
 pub const MEMCPY_SYSMEM: u32 = 0x40C8_8316;
 /// `sceClibMemcpy_safe`: memcpy that tolerates overlapping ranges.
@@ -24,9 +30,13 @@ pub const STACK_CHK_FAIL: u32 = 0x3769_1BF8;
 /// `sceLibSspStackChkFail`: the SceLibSsp alias of `__stack_chk_fail`, same entry point.
 pub const LIBSSP_STACK_CHK_FAIL: u32 = 0x39AD_080B;
 pub const CLIB_MEMMOVE: u32 = 0x7367_53C8;
+/// `sceClibMemmoveChk`: memmove with the destination size checked.
+pub const CLIB_MEMMOVE_CHK: u32 = 0xA180_68FC;
 /// Plain `memmove` as exported by SceSysmem.
 pub const MEMMOVE_SYSMEM: u32 = 0x6CC9_C1A1;
 pub const CLIB_MEMSET: u32 = 0x6329_80D7;
+/// `sceClibMemsetChk`: memset with the destination size checked.
+pub const CLIB_MEMSET_CHK: u32 = 0xD19B_6DC5;
 /// Plain `memset` as exported by SceSysmem.
 pub const MEMSET_SYSMEM: u32 = 0x0AB9_BF5C;
 pub const CLIB_MEMCMP: u32 = 0x9CC2_BFDF;
@@ -38,6 +48,10 @@ pub const STRLEN_SYSMEM: u32 = 0xCFC6_A9AC;
 /// Plain `strnlen` as exported by SceSysmem.
 pub const STRNLEN_SYSMEM: u32 = 0xCD4B_D884;
 pub const CLIB_STRNCPY: u32 = 0xC458_D60A;
+/// `sceClibStrcpyChk`: strcpy bounded by the destination size.
+pub const CLIB_STRCPY_CHK: u32 = 0xB9B6_B05A;
+/// `sceClibStrncpyChk`: strncpy with the destination size checked.
+pub const CLIB_STRNCPY_CHK: u32 = 0x9CBE_1475;
 /// Plain `strncpy` as exported by SceSysmem.
 pub const STRNCPY_SYSMEM: u32 = 0x6D28_6146;
 pub const CLIB_STRNCMP: u32 = 0x660D_1F6D;
@@ -49,12 +63,20 @@ pub const STRNCMP_SYSMEM: u32 = 0x12CE_E649;
 pub const CLIB_STRRCHR: u32 = 0x6E72_8AAE;
 pub const CLIB_STRNCASECMP: u32 = 0xB54C_0BE4;
 pub const CLIB_STRNCAT: u32 = 0xA37E_6383;
+/// `sceClibStrcatChk`: strcat with the destination size checked.
+pub const CLIB_STRCAT_CHK: u32 = 0x0F28_A495;
+/// `sceClibStrncatChk`: strncat with the destination size checked.
+pub const CLIB_STRNCAT_CHK: u32 = 0x489E_BEDF;
 /// Plain `strncat` as exported by SceLibc.
 pub const STRNCAT_LIBC: u32 = 0xFBA6_9BC2;
 /// Plain `strncat` as exported by SceSysmem.
 pub const STRNCAT_SYSMEM: u32 = 0xA1D1_C32C;
 pub const CLIB_STRLCPY: u32 = 0x2CDF_CD1C;
+/// `sceClibStrlcpyChk`: strlcpy with the destination size checked.
+pub const CLIB_STRLCPY_CHK: u32 = 0xAC6C_F5DB;
 pub const CLIB_STRLCAT: u32 = 0x70CB_C2D5;
+/// `sceClibStrlcatChk`: strlcat with the destination size checked.
+pub const CLIB_STRLCAT_CHK: u32 = 0x4CCB_60A9;
 pub const CLIB_STRTOLL: u32 = 0x2E58_1B88;
 /// Plain `strtol` as exported by SceSysmem.
 pub const STRTOL_SYSMEM: u32 = 0xAB77_C5AA;

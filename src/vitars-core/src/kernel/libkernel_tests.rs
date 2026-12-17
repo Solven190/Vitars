@@ -184,6 +184,101 @@ mod clib_strl_tests {
 }
 
 #[cfg(test)]
+mod clib_chk_tests {
+    use super::*;
+    use crate::world::DeterministicWorld;
+    use crate::{SliceMemory, VFP_ARG_COUNT};
+    use crate::REG_COUNT;
+
+    #[test]
+    fn chk_forms_check_capacity_then_run_the_plain_form() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        let mut b = vec![0xEEu8; 0x400];
+        b[0x100..0x108].copy_from_slice(b"abcdefg\0");
+        b[0x140..0x145].copy_from_slice(b"xy\0zz");
+        b[0x180..0x185].copy_from_slice(b"ab\0zz");
+        b[0x1c0..0x1c4].copy_from_slice(b"abcd");
+        b[0x200..0x208].copy_from_slice(b"n=%d\0\0\0\0");
+        let mut run = |b: &mut [u8], nid: u32, args: [u32; 6]| -> (bool, u32) {
+            let mut regs = [0u32; REG_COUNT];
+            regs[..4].copy_from_slice(&args[..4]);
+            regs[13] = 0x3c0;
+            b[0x3c0..0x3c4].copy_from_slice(&args[4].to_le_bytes());
+            b[0x3c4..0x3c8].copy_from_slice(&args[5].to_le_bytes());
+            let mut vfp = [0u32; VFP_ARG_COUNT];
+            let mut mem = SliceMemory(b);
+            let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+            let outcome = super::super::super::dispatch(0, nid, &mut ctx, &mut st);
+            (matches!(outcome, SvcOutcome::Continue), ctx.regs[0])
+        };
+        // Memory forms: capacity below the byte count stops before writing.
+        assert_eq!(run(&mut b, 0x1F94_EF45, [0x140, 0x100, 3, 3, 0, 0]), (true, 0x140));
+        assert_eq!(&b[0x140..0x145], b"abczz");
+        assert!(!run(&mut b, 0x1F94_EF45, [0x140, 0x100, 4, 3, 0, 0]).0);
+        assert_eq!(&b[0x140..0x145], b"abczz");
+        assert!(!run(&mut b, 0xA180_68FC, [0x101, 0x100, 4, 3, 0, 0]).0);
+        assert_eq!(run(&mut b, 0xA180_68FC, [0x101, 0x100, 3, 3, 0, 0]), (true, 0x101));
+        assert_eq!(&b[0x100..0x105], b"aabce");
+        assert!(!run(&mut b, 0xD19B_6DC5, [0x140, b'Q' as u32, 2, 1, 0, 0]).0);
+        assert_eq!(run(&mut b, 0xD19B_6DC5, [0x140, b'Q' as u32, 2, 2, 0, 0]), (true, 0x140));
+        assert_eq!(&b[0x140..0x144], b"QQcz");
+        // StrcpyChk copies through strncpy(capacity): a source filling the
+        // capacity exactly leaves no terminator, as the firmware check allows.
+        b[0x100..0x108].copy_from_slice(b"abcdefg\0");
+        assert_eq!(run(&mut b, 0xB9B6_B05A, [0x140, 0x100, 4, 0, 0, 0]), (true, 0x140));
+        assert_eq!(&b[0x140..0x145], b"abcdz");
+        assert_eq!(run(&mut b, 0xB9B6_B05A, [0x140, 0x180, 4, 0, 0, 0]), (true, 0x140));
+        assert_eq!(&b[0x140..0x145], b"ab\0\0z");
+        // StrncpyChk and StrncatChk compare count with capacity only.
+        assert!(!run(&mut b, 0x9CBE_1475, [0x140, 0x100, 5, 4, 0, 0]).0);
+        assert_eq!(run(&mut b, 0x9CBE_1475, [0x140, 0x180, 4, 4, 0, 0]), (true, 0x140));
+        assert_eq!(&b[0x140..0x145], b"ab\0\0z");
+        assert!(!run(&mut b, 0x489E_BEDF, [0x180, 0x100, 5, 4, 0, 0]).0);
+        assert_eq!(run(&mut b, 0x489E_BEDF, [0x180, 0x100, 2, 4, 0, 0]), (true, 0x180));
+        assert_eq!(&b[0x180..0x186], b"abab\0\xee");
+        // StrcatChk checks the used length and the source against the room left.
+        b[0x180..0x186].copy_from_slice(b"ab\0zzz");
+        assert!(!run(&mut b, 0x0F28_A495, [0x180, 0x100, 8, 0, 0, 0]).0);
+        assert_eq!(&b[0x180..0x186], b"ab\0zzz");
+        assert!(!run(&mut b, 0x0F28_A495, [0x1c0, 0x180, 4, 0, 0, 0]).0);
+        b[0x1e0..0x1e4].copy_from_slice(b"abc\0");
+        assert!(!run(&mut b, 0x0F28_A495, [0x180, 0x1e0, 5, 0, 0, 0]).0);
+        assert_eq!(run(&mut b, 0x0F28_A495, [0x180, 0x140, 5, 0, 0, 0]), (true, 0x180));
+        assert_eq!(&b[0x180..0x186], b"abab\0z");
+        // Strl forms compare their count with capacity, then bound as usual.
+        assert!(!run(&mut b, 0xAC6C_F5DB, [0x140, 0x100, 5, 4, 0, 0]).0);
+        assert_eq!(run(&mut b, 0xAC6C_F5DB, [0x140, 0x100, 4, 4, 0, 0]), (true, 7));
+        assert_eq!(&b[0x140..0x145], b"abc\0z");
+        assert!(!run(&mut b, 0x4CCB_60A9, [0x140, 0x100, 5, 4, 0, 0]).0);
+        assert_eq!(run(&mut b, 0x4CCB_60A9, [0x140, 0x100, 6, 6, 0, 0]), (true, 10));
+        assert_eq!(&b[0x140..0x147], b"abcab\0\xee");
+        // Print forms compare size with destinationSize; flags are ignored.
+        assert!(!run(&mut b, 0xC2E1_A945, [0x140, 8, 1, 7, 0x200, 42]).0);
+        assert_eq!(
+            run(&mut b, 0xC2E1_A945, [0x140, 8, 1, 8, 0x200, 42]),
+            (true, 4)
+        );
+        assert_eq!(&b[0x140..0x146], b"n=42\0\0");
+        // A 64-bit variadic argument pads from the odd tail word to even.
+        b[0x210..0x217].copy_from_slice(b"v=%lld\0");
+        b[0x3c8..0x3cc].copy_from_slice(&42u32.to_le_bytes());
+        b[0x3cc..0x3d0].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            run(&mut b, 0xC2E1_A945, [0x140, 16, 0, 16, 0x210, 0xdead]),
+            (true, 12)
+        );
+        assert_eq!(&b[0x140..0x14d], b"v=4294967338\0");
+        b[0x300..0x304].copy_from_slice(&7u32.to_le_bytes());
+        assert!(!run(&mut b, 0xB628_786B, [0x140, 8, 0, 7, 0x200, 0x300]).0);
+        assert_eq!(
+            run(&mut b, 0xB628_786B, [0x140, 8, 0, 8, 0x200, 0x300]),
+            (true, 3)
+        );
+        assert_eq!(&b[0x140..0x145], b"n=7\09");
+    }
+}
+
+#[cfg(test)]
 mod clib_strtoll_tests {
     use super::*;
     use crate::world::DeterministicWorld;

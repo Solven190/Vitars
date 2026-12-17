@@ -1059,10 +1059,12 @@ fn dispatch_inner(
             cont!(libkernel::clib_snprintf(ctx, st))
         }
         paf_nid::SNPRINTF => cont!(libkernel::clib_snprintf(ctx, st)),
+        lk_nid::CLIB_SNPRINTF_CHK => libkernel::clib_snprintf_chk(ctx, st),
         lk_nid::CLIB_VSNPRINTF | lk_nid::VSNPRINTF_SYSMEM => {
             cont!(libkernel::clib_vsnprintf(ctx, st))
         }
         paf_nid::VSNPRINTF => cont!(libkernel::clib_vsnprintf(ctx, st)),
+        lk_nid::CLIB_VSNPRINTF_CHK => libkernel::clib_vsnprintf_chk(ctx, st),
         paf_nid::SHA1_INIT => cont!(libkernel::paf_sha1_init(ctx, st)),
         paf_nid::SHA1_UPDATE => cont!(libkernel::paf_sha1_update(ctx, st)),
         paf_nid::SHA1_RESULT => cont!(libkernel::paf_sha1_result(ctx, st)),
@@ -1080,12 +1082,15 @@ fn dispatch_inner(
         | paf_nid::BCOPY => {
             cont!(libkernel::clib_memcpy(ctx, st))
         }
+        lk_nid::CLIB_MEMCPY_CHK => libkernel::clib_memcpy_chk(ctx, st),
+        lk_nid::CLIB_MEMMOVE_CHK => libkernel::clib_memmove_chk(ctx, st),
         lk_nid::STACK_CHK_FAIL | lk_nid::LIBSSP_STACK_CHK_FAIL => {
             libkernel::stack_chk_fail(ctx, st)
         }
         lk_nid::CLIB_MEMSET | lk_nid::MEMSET_SYSMEM | paf_nid::MEMSET => {
             cont!(libkernel::clib_memset(ctx, st))
         }
+        lk_nid::CLIB_MEMSET_CHK => libkernel::clib_memset_chk(ctx, st),
         paf_nid::BZERO => cont!(libkernel::paf_bzero(ctx, st)),
         dmac_nid::MEMCPY => cont!(libkernel::dmac_memcpy(ctx, st)),
         dmac_nid::MEMSET => cont!(libkernel::dmac_memset(ctx, st)),
@@ -1100,6 +1105,8 @@ fn dispatch_inner(
         lk_nid::CLIB_STRNCPY => cont!(libkernel::clib_strncpy(ctx, st)),
         paf_nid::STRNCPY => cont!(libkernel::clib_strncpy(ctx, st)),
         lk_nid::STRNCPY_SYSMEM => cont!(libkernel::clib_strncpy(ctx, st)),
+        lk_nid::CLIB_STRCPY_CHK => libkernel::clib_strcpy_chk(ctx, st),
+        lk_nid::CLIB_STRNCPY_CHK => libkernel::clib_strncpy_chk(ctx, st),
         lk_nid::CLIB_STRNCMP => cont!(libkernel::clib_strncmp(ctx, st)),
         paf_nid::STRNCMP => cont!(libkernel::clib_strncmp(ctx, st)),
         lk_nid::CLIB_STRCMP => cont!(libkernel::clib_strcmp(ctx, st)),
@@ -1113,8 +1120,12 @@ fn dispatch_inner(
         lk_nid::CLIB_STRNCAT | lk_nid::STRNCAT_LIBC | lk_nid::STRNCAT_SYSMEM => {
             cont!(libkernel::clib_strncat(ctx, st))
         }
+        lk_nid::CLIB_STRCAT_CHK => libkernel::clib_strcat_chk(ctx, st),
+        lk_nid::CLIB_STRNCAT_CHK => libkernel::clib_strncat_chk(ctx, st),
         lk_nid::CLIB_STRLCPY => cont!(libkernel::clib_strlcpy(ctx, st)),
+        lk_nid::CLIB_STRLCPY_CHK => libkernel::clib_strlcpy_chk(ctx, st),
         lk_nid::CLIB_STRLCAT => cont!(libkernel::clib_strlcat(ctx, st)),
+        lk_nid::CLIB_STRLCAT_CHK => libkernel::clib_strlcat_chk(ctx, st),
         lk_nid::CLIB_STRTOLL | lk_nid::STRTOLL_SYSMEM => {
             libkernel::clib_strtoll(ctx, st)
         }
