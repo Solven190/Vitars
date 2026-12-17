@@ -74,6 +74,7 @@ pub mod gpu_state;
 pub mod gxm;
 pub mod present_scale;
 pub mod texenc;
+pub mod vulkan;
 
 
 pub use cube_pipeline::CubeRenderer;
