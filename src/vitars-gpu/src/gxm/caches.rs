@@ -154,7 +154,12 @@ pub(super) fn block_wgpu_format(f: BlockFormat, gamma: bool) -> wgpu::TextureFor
 /// frame (MEASURED: 0.57 MB of an unread chain per title-movie frame), and its texture
 /// declares one level anyway.
 pub(super) fn mips_for_texture(t: &GxmTexture) -> bool {
-    if t.base_format == vitars_platform::gpu::GXM_BASE_FORMAT_YUV420P2 {
+    if matches!(
+        t.base_format,
+        vitars_platform::gpu::GXM_BASE_FORMAT_YUV420P2
+            | vitars_platform::gpu::GXM_BASE_FORMAT_YUV420P3
+            | vitars_platform::gpu::GXM_BASE_FORMAT_YUV422
+    ) {
         return false;
     }
     if t.levels <= 1 && guest_levels_rule() {

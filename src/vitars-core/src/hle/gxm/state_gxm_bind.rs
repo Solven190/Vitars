@@ -116,8 +116,16 @@ impl VitaState {
                 // The YUV conversion slot the texture names (swizzle bit 13 for the two-plane
                 // formats: `YUV_CSC1`/`YVU_CSC1`) takes the profile the context has for it NOW.
                 // Per draw, outside the memoised decode, because it is context state.
-                if t.base_format == crate::software_rasterizer::YUV420P2 {
-                    t.yuv_profile = yuv_profiles[((t.swizzle >> 13) & 1) as usize];
+                // The planar forms name the slot in swizzle bit 13, the packed 4:2:2
+                // form in bit 14 (its low two swizzle bits are the byte order).
+                let slot = match t.base_format {
+                    crate::software_rasterizer::YUV420P2
+                    | crate::software_rasterizer::YUV420P3 => Some((t.swizzle >> 13) & 1),
+                    crate::software_rasterizer::YUV422 => Some((t.swizzle >> 14) & 1),
+                    _ => None,
+                };
+                if let Some(slot) = slot {
+                    t.yuv_profile = yuv_profiles[slot as usize];
                 }
                 t
             })

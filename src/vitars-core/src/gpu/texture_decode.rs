@@ -1139,7 +1139,14 @@ pub(super) fn build_texture_template(
     let strided = tex_type == 6 && byte_stride != 0;
     let stride = if strided { byte_stride } else { l0.stride };
     let level0 = if strided {
-        byte_stride * height
+        // A strided planar texture's pitch is its LUMA pitch; the chroma planes follow
+        // the luma plane at the pitch their half width implies, so the snapshot must
+        // cover them too or the decode reads past what was read.
+        match base_format {
+            0x90 => byte_stride * height + byte_stride * height.div_ceil(2),
+            0x91 => byte_stride * height + byte_stride * height.div_ceil(2),
+            _ => byte_stride * height,
+        }
     } else {
         l0.bytes
     };

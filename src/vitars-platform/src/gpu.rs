@@ -1756,3 +1756,12 @@ pub fn now_ms() -> f64 {
 /// BOTH sides need it: the runtime decodes it, and this crate's uploader treats it
 /// differently from every other RGBA8 texture (no mip chain - see `mips_for_texture`).
 pub const GXM_BASE_FORMAT_YUV420P2: u32 = 0x90;
+
+/// `SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P3 >> 24`: 4:2:0 in three planes - luma, then
+/// separate Cb and Cr planes at half resolution in both axes.
+pub const GXM_BASE_FORMAT_YUV420P3: u32 = 0x91;
+
+/// `SCE_GXM_TEXTURE_BASE_FORMAT_YUV422 >> 24`: packed 4:2:2, two bytes per texel, one
+/// chroma pair shared by two horizontally adjacent luma samples. The swizzle names the
+/// byte order (`YUYV`/`YVYU`/`UYVY`/`VYUY`) and the conversion slot.
+pub const GXM_BASE_FORMAT_YUV422: u32 = 0x92;

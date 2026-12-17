@@ -79,6 +79,9 @@ pub(super) fn tex_key(t: &BoundTexture) -> u64 {
     // changes the FORMAT they are uploaded through (sRGB decodes on fetch), so two bindings of
     // one image differing only in gamma must not share a cache entry.
     mix(t.gamma as u64);
+    // The YUV conversion profile changes the decoded pixels themselves, and it is
+    // context state the same buffer can be rebound under - it belongs in the key.
+    mix(t.yuv_profile as u64);
     // THE PIXEL BUFFER'S IDENTITY, WHICH IS A MINTED NUMBER AND NOT ITS ADDRESS.
     //
     // This folded `pixels.as_ptr()`, and an address is only an identity while the buffer is

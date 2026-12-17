@@ -56,6 +56,84 @@ mod yuv_tests {
     /// The two matrices differ where they should: pure red (Cr high) is redder under BT.601's
     /// smaller Cr->R weight than ... no - BT.709's Cr->R weight is the LARGER, so the same Cr
     /// gives more red under 709, and less green taken away.
+    fn yuv_texture(base_format: u32, swizzle: u32, pixels: Vec<u8>) -> BoundTexture {
+        BoundTexture {
+            pixels_id: crate::capture::next_pixels_id(),
+            unit: 0,
+            base_format,
+            swizzle,
+            tex_type: 0,
+            width: 4,
+            height: 2,
+            stride: 8,
+            faces: 1,
+            face_bytes: pixels.len() as u32,
+            levels: 1,
+            data_addr: 0x1000,
+            pixels: pixels.into(),
+            u_addr_mode: 0,
+            v_addr_mode: 0,
+            lod_bias: 0,
+            lod_min: 0,
+            min_filter: 0,
+            mag_filter: 0,
+            mip_filter: 0,
+            gamma: 0,
+            yuv_profile: 0,
+        }
+    }
+
+    /// YUV420P3 is three planes (Y, then Cb, then Cr at half resolution in both axes;
+    /// the swizzle's YVU form swaps the chroma planes) and YUV422 is packed pairs whose
+    /// swizzle names the byte order. Both convert with the same profile arithmetic as
+    /// the two-plane form.
+    #[test]
+    fn three_plane_and_packed_yuv_decode_with_their_swizzles() {
+        // 4x2: luma rows of stride 8, then one Cb row and one Cr row of stride 8.
+        let mut p3 = vec![0u8; 32];
+        p3[..16].fill(100);
+        p3[16..24].fill(90);
+        p3[24..32].fill(160);
+        assert_eq!(level_layout(0x91, 0, 4, 2, 0).map(|l| l.bytes), Some(32));
+        let mut work = BuildWork::default();
+        let (_, _, rgba, _) =
+            decode_texture_rgba8_counted(&yuv_texture(0x91, 0, p3.clone()), &mut work);
+        let want = yuv_to_rgb(0, 100, 90, 160);
+        assert_eq!(&rgba[..4], &[want[0], want[1], want[2], 255]);
+        let (_, _, rgba, _) =
+            decode_texture_rgba8_counted(&yuv_texture(0x91, 0x1000, p3), &mut work);
+        let want = yuv_to_rgb(0, 100, 160, 90);
+        assert_eq!(&rgba[..4], &[want[0], want[1], want[2], 255], "YVU swaps planes");
+
+        // Packed 4:2:2: one chroma pair serves two luma samples in a row.
+        assert_eq!(level_layout(0x92, 1, 4, 2, 0).map(|l| l.bytes), Some(32));
+        let mut yuyv = vec![0u8; 32];
+        yuyv[..8].copy_from_slice(&[100, 90, 110, 160, 100, 90, 110, 160]);
+        let (_, _, rgba, _) =
+            decode_texture_rgba8_counted(&yuv_texture(0x92, 0, yuyv), &mut work);
+        let (a, b) = (yuv_to_rgb(0, 100, 90, 160), yuv_to_rgb(0, 110, 90, 160));
+        assert_eq!(&rgba[..4], &[a[0], a[1], a[2], 255]);
+        assert_eq!(&rgba[4..8], &[b[0], b[1], b[2], 255]);
+        let mut uyvy = vec![0u8; 32];
+        uyvy[..8].copy_from_slice(&[90, 100, 160, 110, 90, 100, 160, 110]);
+        let (_, _, rgba, _) =
+            decode_texture_rgba8_counted(&yuv_texture(0x92, 0x2000, uyvy), &mut work);
+        assert_eq!(&rgba[..4], &[a[0], a[1], a[2], 255], "UYVY byte order");
+        assert_eq!(&rgba[4..8], &[b[0], b[1], b[2], 255]);
+        // The remaining two orders swap which chroma byte is Cb.
+        let mut yvyu = vec![0u8; 32];
+        yvyu[..8].copy_from_slice(&[100, 160, 110, 90, 100, 160, 110, 90]);
+        let (_, _, rgba, _) =
+            decode_texture_rgba8_counted(&yuv_texture(0x92, 0x1000, yvyu), &mut work);
+        assert_eq!(&rgba[..4], &[a[0], a[1], a[2], 255], "YVYU byte order");
+        let mut vyuy = vec![0u8; 32];
+        vyuy[..8].copy_from_slice(&[160, 100, 90, 110, 160, 100, 90, 110]);
+        let (_, _, rgba, _) =
+            decode_texture_rgba8_counted(&yuv_texture(0x92, 0x3000, vyuy), &mut work);
+        assert_eq!(&rgba[..4], &[a[0], a[1], a[2], 255], "VYUY byte order");
+        assert_eq!(&rgba[4..8], &[b[0], b[1], b[2], 255]);
+    }
+
     #[test]
     fn bt709_weights_red_more_and_green_less_than_bt601() {
         let a = yuv_to_rgb(0, 100, 128, 200);

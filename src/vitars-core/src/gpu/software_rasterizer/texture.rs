@@ -14,6 +14,8 @@ use vitars_platform::gpu::{
 /// `SCE_GXM_TEXTURE_BASE_FORMAT_YUV420P2 >> 24` - see the definition for what it is. The
 /// uploader needs the same constant, so it is defined once, on the side both can reach.
 pub use vitars_platform::gpu::GXM_BASE_FORMAT_YUV420P2 as YUV420P2;
+pub use vitars_platform::gpu::GXM_BASE_FORMAT_YUV420P3 as YUV420P3;
+pub use vitars_platform::gpu::GXM_BASE_FORMAT_YUV422 as YUV422;
 
 /// `SCE_GXM_TEXTURE_BASE_FORMAT_P4 >> 24` - four-bit paletted, two texels per byte.
 pub const P4: u32 = 0x94;
@@ -95,7 +97,9 @@ pub fn block_layout(base_format: u32) -> Option<(u32, u32, u32)> {
         // luma plane alone - one byte per texel - because that is what stride and addressing
         // are in terms of. The second plane is accounted for in [`level_layout`], which is the
         // only place that has to know the whole thing's size.
-        YUV420P2 => (1, 1, 1),
+        YUV420P2 | YUV420P3 => (1, 1, 1),
+        // YUV422: packed pairs, two bytes per texel.
+        YUV422 => (1, 1, 2),
         _ => return None,
     })
 }
@@ -126,6 +130,20 @@ pub fn level_layout(
     let (block_w, block_h, block_bytes) = block_layout(base_format)?;
     let w = (width >> level).max(1);
     let h = (height >> level).max(1);
+    if base_format == YUV420P3 {
+        // Three planes: luma, then Cb and Cr each at half resolution in both axes, every
+        // plane linear with the 8-texel row alignment. `stride` stays the luma stride.
+        let luma_stride = align_up_to(w, 8);
+        let chroma_stride = align_up_to(w.div_ceil(2), 8);
+        return Some(LevelLayout {
+            width: w,
+            height: h,
+            blocks_x: w,
+            blocks_y: h,
+            stride: luma_stride,
+            bytes: luma_stride * h + 2 * chroma_stride * h.div_ceil(2),
+        });
+    }
     if base_format == YUV420P2 {
         // Two planes, each laid out linearly with GXM's 8-texel row alignment: `h` rows of
         // luma at one byte a texel, then `h/2` rows of interleaved Cb/Cr at two bytes per
@@ -2100,8 +2118,11 @@ pub(super) fn decode_texture_rgba8_counted(
     if seam == TexelSeam::Rg32Float {
         return decode_texture_rg32f(t, work);
     }
-    if t.base_format == YUV420P2 {
-        return decode_texture_yuv420p2(t, work);
+    if t.base_format == YUV420P2 || t.base_format == YUV420P3 {
+        return decode_texture_yuv420(t, work);
+    }
+    if t.base_format == YUV422 {
+        return decode_texture_yuv422(t, work);
     }
     // A cube map decodes to its six faces stacked in `BoundTexture::faces` order, which is the
     // layer order the GPU binds them in.
@@ -2145,20 +2166,32 @@ pub(super) fn decode_texture_rgba8_counted(
 /// at the default, `SCE_GXM_YUV_PROFILE_BT601_STANDARD`: BT.601 coefficients over the
 /// studio-swing ranges (luma 16..235, chroma 16..240). That default is the ASSUMPTION here,
 /// and it is reported once; the channel order is read, not assumed.
-pub(super) fn decode_texture_yuv420p2(
+pub(super) fn decode_texture_yuv420(
     t: &BoundTexture,
     work: &mut BuildWork,
 ) -> (u32, u32, Vec<u8>, TexelSeam) {
     let (w, h) = (t.width, t.height);
-    let luma_stride = align_up_to(w, 8) as usize;
-    let chroma_stride = align_up_to(w.div_ceil(2), 8) as usize * 2;
+    let three_plane = t.base_format == YUV420P3;
+    // A LINEAR_STRIDED texture's pitch is the explicit luma stride it was bound with;
+    // every other type is laid out at the 8-texel row alignment.
+    let strided = t.tex_type == 6 && t.stride != 0;
+    let luma_stride = if strided { t.stride as usize } else { align_up_to(w, 8) as usize };
+    // Two-plane chroma is interleaved Cb/Cr pairs; three-plane chroma is a Cb plane
+    // followed by a Cr plane, each one byte per chroma sample. Strided chroma pitch
+    // scales with the luma pitch: a full row of pairs, or half a row per plane.
+    let chroma_stride = if strided {
+        if three_plane { luma_stride / 2 } else { luma_stride }
+    } else {
+        align_up_to(w.div_ceil(2), 8) as usize * if three_plane { 1 } else { 2 }
+    };
     let chroma_base = luma_stride * h as usize;
+    let cr_base = chroma_base + chroma_stride * (h as usize).div_ceil(2);
     // Bits 12..13 of the format word: bit 12 swaps Cb and Cr, bit 13 selects the second
     // conversion profile. Only the swap changes anything here - see the doc comment.
     let swizzle = (t.swizzle >> 12) & 0x3;
     let swapped = swizzle & 1 != 0;
     let profile = t.yuv_profile.min(3) as usize;
-    report_yuv_profile(t.swizzle, profile);
+    report_yuv_profile(t.base_format, t.swizzle, profile);
 
     let (w_us, h_us) = (w as usize, h as usize);
     let mut rgba = vec![0u8; w_us * h_us * 4];
@@ -2166,7 +2199,7 @@ pub(super) fn decode_texture_yuv420p2(
     // The FAST path: this walks whole rows through slices, and the counter has to say so or
     // the working-set report keeps calling the most expensive texture in the frame cheap.
     work.tex_out_blockwise += (w_us * h_us * 4) as u64;
-    DECODE_BY_FORMAT.lock().unwrap()[YUV420P2 as usize] += (w_us * h_us * 4) as u64;
+    DECODE_BY_FORMAT.lock().unwrap()[(t.base_format & 0xff) as usize] += (w_us * h_us * 4) as u64;
 
     // TWO ROWS AND TWO COLUMNS AT A TIME, THROUGH SLICES.
     //
@@ -2182,8 +2215,18 @@ pub(super) fn decode_texture_yuv420p2(
     let tables = &YUV_TABLES[profile];
     for cy in 0..h_us.div_ceil(2) {
         let chroma = chroma_base + cy * chroma_stride;
-        let Some(chroma_row) = px.get(chroma..chroma + (w_us.div_ceil(2)) * 2) else {
+        let chroma_len = (w_us.div_ceil(2)) * if three_plane { 1 } else { 2 };
+        let Some(chroma_row) = px.get(chroma..chroma + chroma_len) else {
             break;
+        };
+        let cr_row = if three_plane {
+            let cr = cr_base + cy * chroma_stride;
+            match px.get(cr..cr + chroma_len) {
+                Some(row) => row,
+                None => break,
+            }
+        } else {
+            chroma_row
         };
         for dy in 0..2 {
             let y = cy * 2 + dy;
@@ -2195,7 +2238,11 @@ pub(super) fn decode_texture_yuv420p2(
             };
             let out_row = &mut rgba[y * w_us * 4..(y + 1) * w_us * 4];
             for cx in 0..w_us.div_ceil(2) {
-                let (a, b) = (chroma_row[cx * 2], chroma_row[cx * 2 + 1]);
+                let (a, b) = if three_plane {
+                    (chroma_row[cx], cr_row[cx])
+                } else {
+                    (chroma_row[cx * 2], chroma_row[cx * 2 + 1])
+                };
                 let (cb, cr) = if swapped { (b, a) } else { (a, b) };
                 // The three chroma contributions, per chroma sample rather than per pixel.
                 let (r_off, g_off, b_off) = (
@@ -2219,6 +2266,62 @@ pub(super) fn decode_texture_yuv420p2(
         }
     }
     (w, h, rgba, TexelSeam::Rgba8)
+}
+
+/// Decode a packed 4:2:2 texture to RGBA8. Each four-byte group holds two luma
+/// samples and one chroma pair; the swizzle's low two bits name the byte order
+/// (`YUYV`, `YVYU`, `UYVY`, `VYUY`) and bit 14 the conversion slot, whose profile
+/// arrives in `t.yuv_profile` like the planar forms.
+pub(super) fn decode_texture_yuv422(
+    t: &BoundTexture,
+    work: &mut BuildWork,
+) -> (u32, u32, Vec<u8>, TexelSeam) {
+    let (w, h) = (t.width as usize, t.height as usize);
+    let stride = if t.tex_type == 6 && t.stride != 0 {
+        t.stride as usize
+    } else {
+        align_up_to(t.width, 8) as usize * 2
+    };
+    let order = (t.swizzle >> 12) & 0x3;
+    let profile = t.yuv_profile.min(3) as usize;
+    report_yuv_profile(t.base_format, t.swizzle, profile);
+    let tables = &YUV_TABLES[profile];
+    let mut rgba = vec![0u8; w * h * 4];
+    work.tex_out_blockwise += (w * h * 4) as u64;
+    DECODE_BY_FORMAT.lock().unwrap()[(t.base_format & 0xff) as usize] += (w * h * 4) as u64;
+    for y in 0..h {
+        let Some(row) = t.pixels.get(y * stride..y * stride + w.div_ceil(2) * 4) else {
+            break;
+        };
+        let out_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
+        for cx in 0..w.div_ceil(2) {
+            let g = &row[cx * 4..cx * 4 + 4];
+            let (y0, y1, cb, cr) = match order {
+                0 => (g[0], g[2], g[1], g[3]),
+                1 => (g[0], g[2], g[3], g[1]),
+                2 => (g[1], g[3], g[0], g[2]),
+                _ => (g[1], g[3], g[2], g[0]),
+            };
+            let (r_off, g_off, b_off) = (
+                tables.cr_r[cr as usize],
+                tables.cb_g[cb as usize] + tables.cr_g[cr as usize],
+                tables.cb_b[cb as usize],
+            );
+            for (dx, luma) in [y0, y1].into_iter().enumerate() {
+                let x = cx * 2 + dx;
+                if x >= w {
+                    break;
+                }
+                let y_term = tables.luma[luma as usize];
+                let px_out = &mut out_row[x * 4..x * 4 + 4];
+                px_out[0] = clamp8(y_term + r_off);
+                px_out[1] = clamp8(y_term + g_off);
+                px_out[2] = clamp8(y_term + b_off);
+                px_out[3] = 255;
+            }
+        }
+    }
+    (t.width, t.height, rgba, TexelSeam::Rgba8)
 }
 
 /// One YUV conversion, precomputed per input byte - see [`YUV_PROFILES`].
@@ -2295,20 +2398,34 @@ pub(super) fn yuv_to_rgb(profile: usize, y: u8, cb: u8, cr: u8) -> [u8; 3] {
 /// `sceGxmSetYuvProfile` picks between BT.601 and BT.709 and between studio and full range,
 /// per context and per slot, so nothing about the texture records which applies. Converting
 /// with the wrong one comes out washed-out or over-saturated and looks like a decoder fault.
-pub(super) fn report_yuv_profile(swizzle: u32, profile: usize) {
+pub(super) fn report_yuv_profile(base_format: u32, swizzle: u32, profile: usize) {
     use std::collections::HashSet;
     use std::sync::Mutex;
-    static SEEN: Mutex<Option<HashSet<(u32, usize)>>> = Mutex::new(None);
+    static SEEN: Mutex<Option<HashSet<(u32, u32, usize)>>> = Mutex::new(None);
     let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !g.get_or_insert_with(HashSet::new).insert(((swizzle >> 12) & 0x3, profile)) {
+    if !g
+        .get_or_insert_with(HashSet::new)
+        .insert((base_format, (swizzle >> 12) & 0x7, profile))
+    {
         return;
     }
-    let csc = if (swizzle >> 13) & 1 == 0 { "CSC0" } else { "CSC1" };
-    let order = if (swizzle >> 12) & 1 == 0 { "YUV" } else { "YVU" };
+    // The packed form names its slot in bit 14 and its byte order in the low two bits;
+    // the planar forms name the slot in bit 13 and swap chroma in bit 12.
+    let (csc, order) = if base_format == YUV422 {
+        (
+            if (swizzle >> 14) & 1 == 0 { "CSC0" } else { "CSC1" },
+            ["YUYV", "YVYU", "UYVY", "VYUY"][((swizzle >> 12) & 0x3) as usize],
+        )
+    } else {
+        (
+            if (swizzle >> 13) & 1 == 0 { "CSC0" } else { "CSC1" },
+            if (swizzle >> 12) & 1 == 0 { "YUV" } else { "YVU" },
+        )
+    };
     let name = ["BT601_STANDARD", "BT709_STANDARD", "BT601_FULL_RANGE", "BT709_FULL_RANGE"][profile];
     tracing::info!(
         target: "vitars::render",
-        "gxm yuv: a two-plane {order} texture on slot {csc} is converted with {name} (the \
+        "gxm yuv: a {order} texture on slot {csc} is converted with {name} (the \
          profile the context has set for that slot; BT601_STANDARD until sceGxmSetYuvProfile)"
     );
 }
