@@ -5,7 +5,9 @@
 //!
 //! This is the shape every later GXM slice grows from: the guest shader
 //! arrives as WGSL (the recompiler's output form), is translated to SPIR-V
-//! here, and a real graphics pipeline draws it. The wgpu renderer still
+//! here, and a real graphics pipeline draws it. The scene's resources
+//! are separate from its target, so the swapchain draws the same scene
+//! into an acquired image. The wgpu renderer still
 //! draws every shipped frame; nothing wires this in yet, so a host
 //! without Vulkan keeps rendering exactly as before.
 
@@ -120,6 +122,71 @@ fn validate_scene(
         ));
     }
     Ok(())
+}
+
+/// Refuse a scene the device cannot draw before any Vulkan object or
+/// swapchain acquire: the scene's own shape, then the texture extent
+/// against the device limit.
+pub(crate) fn check_scene(
+    device: &Device,
+    vertices: &[SceneVertex],
+    texture_width: u32,
+    texture_height: u32,
+    texture_rgba: &[u8],
+) -> Result<(), VulkanError> {
+    validate_scene(vertices, texture_width, texture_height, texture_rgba)?;
+    // SAFETY: the physical device came from this device's instance.
+    let limits = unsafe {
+        device
+            .instance
+            .instance
+            .get_physical_device_properties(device.physical_device())
+    }
+    .limits;
+    if texture_width > limits.max_image_dimension2_d
+        || texture_height > limits.max_image_dimension2_d
+    {
+        return Err(VulkanError::InvalidDraw(
+            "texture extent exceeds the device limit",
+        ));
+    }
+    Ok(())
+}
+
+/// The depth format and aspect a scene attachment on this device takes.
+pub(crate) fn device_depth_format(
+    device: &Device,
+) -> Result<(vk::Format, vk::ImageAspectFlags), VulkanError> {
+    let candidates = [
+        vk::Format::D32_SFLOAT,
+        vk::Format::D32_SFLOAT_S8_UINT,
+        vk::Format::D24_UNORM_S8_UINT,
+        vk::Format::D16_UNORM,
+    ];
+    let offered: Vec<(vk::Format, vk::FormatFeatureFlags)> = candidates
+        .iter()
+        .map(|format| {
+            // SAFETY: the physical device came from this device's instance.
+            let props = unsafe {
+                device
+                    .instance
+                    .instance
+                    .get_physical_device_format_properties(device.physical_device(), *format)
+            };
+            (*format, props.optimal_tiling_features)
+        })
+        .collect();
+    let format = choose_depth_format(&offered)
+        .ok_or(VulkanError::InvalidDraw("no depth attachment format"))?;
+    let aspect = if matches!(
+        format,
+        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT
+    ) {
+        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+    } else {
+        vk::ImageAspectFlags::DEPTH
+    };
+    Ok((format, aspect))
 }
 
 /// The depth format the scene's attachment takes: float depth where the
@@ -449,7 +516,7 @@ fn check_target_extent(device: &Device, width: u32, height: u32) -> Result<(), V
 /// fails. Device-local memory is preferred; any kind the image accepts
 /// is the fallback, as on a unified-memory phone the distinction is
 /// nominal.
-fn create_image(
+pub(crate) fn create_image(
     device: &Device,
     width: u32,
     height: u32,
@@ -833,88 +900,64 @@ pub fn draw_solid_colour(
     submit_and_readback(device, &mut res, command, readback_size)
 }
 
-/// Draw a textured scene over a `width`×`height` offscreen target and
-/// read the pixels back, row-major, four bytes per texel. Vertices are
-/// drawn in order as triangles from a vertex buffer, sampling the RGBA8
-/// texture (nearest, clamped) through the fragment stage, against a
-/// depth attachment cleared to far and tested less-than with writes on:
-/// a nearer triangle drawn first keeps its texels against a farther one
-/// drawn over it, which is the order a GXM scene's opaque draws rely on.
-pub fn draw_textured_scene(
+/// One textured scene's own resources: vertex buffer, sampled texture
+/// with its staging upload, descriptors and pipeline. The colour and
+/// depth attachments belong to the target, offscreen or swapchain, so
+/// the same scene draws into either; the pipeline is created against
+/// the target's render pass and extent, which is what makes it
+/// compatible with that target's framebuffers.
+///
+/// `submitted` records that a submission may still be using these
+/// resources: the owner clears it only after the submission's fence or
+/// a device idle, and dropping with it set idles first.
+pub(crate) struct SceneDraw {
+    res: DrawResources,
+    descriptor_set: vk::DescriptorSet,
+    vertex_count: u32,
+    texture_width: u32,
+    texture_height: u32,
+    pub(crate) submitted: bool,
+}
+
+impl Drop for SceneDraw {
+    fn drop(&mut self) {
+        if self.submitted {
+            // SAFETY: the device is live; its owner outlives this struct.
+            let _ = unsafe { self.res.device.device_wait_idle() };
+        }
+    }
+}
+
+/// Create a scene's resources for a target at `extent` drawn through
+/// `render_pass`, whose attachment formats the pipeline therefore
+/// matches. The texture itself is RGBA8 whatever the target format is,
+/// as guest textures arrive decoded that way.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_scene(
     device: &Device,
-    width: u32,
-    height: u32,
+    extent: vk::Extent2D,
+    render_pass: vk::RenderPass,
     vertices: &[SceneVertex],
     texture_width: u32,
     texture_height: u32,
     texture_rgba: &[u8],
-) -> Result<Vec<u8>, VulkanError> {
-    validate_scene(vertices, texture_width, texture_height, texture_rgba)?;
-    check_target_extent(device, width, height)?;
-    // SAFETY: the physical device came from this device's instance.
-    let instance = &device.instance.instance;
-    let physical = device.physical_device();
-    // SAFETY: same live physical device as above.
-    let limits = unsafe { instance.get_physical_device_properties(physical) }.limits;
-    if texture_width > limits.max_image_dimension2_d
-        || texture_height > limits.max_image_dimension2_d
-    {
-        return Err(VulkanError::InvalidDraw(
-            "texture extent exceeds the device limit",
-        ));
-    }
-    let depth_candidates = [
-        vk::Format::D32_SFLOAT,
-        vk::Format::D32_SFLOAT_S8_UINT,
-        vk::Format::D24_UNORM_S8_UINT,
-        vk::Format::D16_UNORM,
-    ];
-    let offered: Vec<(vk::Format, vk::FormatFeatureFlags)> = depth_candidates
-        .iter()
-        .map(|format| {
-            // SAFETY: same live physical device as above.
-            let props =
-                unsafe { instance.get_physical_device_format_properties(physical, *format) };
-            (*format, props.optimal_tiling_features)
-        })
-        .collect();
-    let depth_format = choose_depth_format(&offered)
-        .ok_or(VulkanError::InvalidDraw("no depth attachment format"))?;
-    let depth_aspect = if matches!(
-        depth_format,
-        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT
-    ) {
-        vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
-    } else {
-        vk::ImageAspectFlags::DEPTH
-    };
-
+) -> Result<SceneDraw, VulkanError> {
+    check_scene(
+        device,
+        vertices,
+        texture_width,
+        texture_height,
+        texture_rgba,
+    )?;
+    check_target_extent(device, extent.width, extent.height)?;
     let d = device.handle();
     let mut res = DrawResources::new(d);
-    let format = vk::Format::R8G8B8A8_UNORM;
 
-    // Colour and depth targets, and the sampled texture.
-    (res.image, res.image_memory, res.image_view) = create_image(
-        device,
-        width,
-        height,
-        format,
-        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
-        vk::ImageAspectFlags::COLOR,
-    )?;
-    (res.depth_image, res.depth_memory, res.depth_view) = create_image(
-        device,
-        width,
-        height,
-        depth_format,
-        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-        depth_aspect,
-    )?;
     (res.texture_image, res.texture_memory, res.texture_view) = create_image(
         device,
         texture_width,
         texture_height,
-        format,
+        vk::Format::R8G8B8A8_UNORM,
         vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
         vk::ImageAspectFlags::COLOR,
     )?;
@@ -943,14 +986,6 @@ pub fn draw_textured_scene(
         vk::BufferUsageFlags::TRANSFER_SRC,
     )?;
     write_host(device, res.staging_memory, texture_rgba)?;
-
-    // Readback buffer, one tightly packed row after another.
-    let readback_size = u64::from(width)
-        .checked_mul(u64::from(height))
-        .and_then(|texels| texels.checked_mul(4))
-        .ok_or(VulkanError::InvalidExtent)?;
-    (res.readback_buffer, res.readback_memory) =
-        host_buffer(device, readback_size, vk::BufferUsageFlags::TRANSFER_DST)?;
 
     // Descriptors: binding 0 is the texture, binding 1 its sampler, as
     // in the WGSL.
@@ -1007,6 +1042,307 @@ pub fn draw_textured_scene(
     // SAFETY: writes and the image info they borrow outlive the call, and
     // the set is not in use yet.
     unsafe { d.update_descriptor_sets(&writes, &[]) };
+
+    // Pipeline from the translated WGSL, with the vertex layout
+    // `pack_vertices` writes and the depth state the scene promises.
+    let words = wgsl_to_spirv(TEXTURED_WGSL)?;
+    let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+    // SAFETY: module_info and the words it borrows outlive the call.
+    res.shader_module = unsafe { d.create_shader_module(&module_info, None) }?;
+    let set_layouts = [res.descriptor_layout];
+    let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    // SAFETY: pipeline_layout_info outlives the call.
+    res.pipeline_layout = unsafe { d.create_pipeline_layout(&pipeline_layout_info, None) }?;
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(res.shader_module)
+            .name(c"vs_main"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(res.shader_module)
+            .name(c"fs_main"),
+    ];
+    let vertex_bindings = [vk::VertexInputBindingDescription::default()
+        .binding(0)
+        .stride(VERTEX_STRIDE)
+        .input_rate(vk::VertexInputRate::VERTEX)];
+    let vertex_attributes = [
+        vk::VertexInputAttributeDescription::default()
+            .location(0)
+            .binding(0)
+            .format(vk::Format::R32G32B32_SFLOAT)
+            .offset(0),
+        vk::VertexInputAttributeDescription::default()
+            .location(1)
+            .binding(0)
+            .format(vk::Format::R32G32_SFLOAT)
+            .offset(12),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&vertex_bindings)
+        .vertex_attribute_descriptions(&vertex_attributes);
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport = vk::Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: extent.width as f32,
+        height: extent.height as f32,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let viewports = [viewport];
+    let scissor = vk::Rect2D {
+        offset: vk::Offset2D { x: 0, y: 0 },
+        extent,
+    };
+    let scissors = [scissor];
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewports(&viewports)
+        .scissors(&scissors);
+    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(false)
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+    let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&rasterizer)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth_stencil)
+        .color_blend_state(&blend)
+        .layout(res.pipeline_layout)
+        .render_pass(render_pass)
+        .subpass(0);
+    // SAFETY: pipeline_info and everything it borrows outlive the call.
+    res.pipeline =
+        unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None) }
+            .map_err(|(_, e)| VulkanError::from(e))?[0];
+
+    Ok(SceneDraw {
+        res,
+        descriptor_set,
+        vertex_count: vertices.len() as u32,
+        texture_width,
+        texture_height,
+        submitted: false,
+    })
+}
+
+impl SceneDraw {
+    /// Record the scene into `command`, which the caller has begun:
+    /// upload the texture, then clear `framebuffer` to `clear_colour`
+    /// and far depth and draw the vertices through `render_pass`. The
+    /// caller ends the command buffer and owns submission; an offscreen
+    /// caller records its copy-out after this, a presenting caller
+    /// leaves the image ready to present through the pass's final
+    /// layout.
+    pub(crate) fn record(
+        &self,
+        device: &Device,
+        command: vk::CommandBuffer,
+        render_pass: vk::RenderPass,
+        framebuffer: vk::Framebuffer,
+        extent: vk::Extent2D,
+        clear_colour: [f32; 4],
+    ) {
+        let d = device.handle();
+        let texture_range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        // SAFETY: recording on the live command buffer; every resource named
+        // outlives the submission through the scene and its target.
+        unsafe {
+            // The staging write was host-side; make it visible to the
+            // transfer, and the texture ready to receive it.
+            d.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::HOST,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(self.res.texture_image)
+                    .subresource_range(texture_range)],
+            );
+            d.cmd_copy_buffer_to_image(
+                command,
+                self.res.staging_buffer,
+                self.res.texture_image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: self.texture_width,
+                        height: self.texture_height,
+                        depth: 1,
+                    })],
+            );
+            // The upload must finish before the fragment stage samples it.
+            d.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(self.res.texture_image)
+                    .subresource_range(texture_range)],
+            );
+            let clears = [
+                vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: clear_colour,
+                    },
+                },
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 1.0,
+                        stencil: 0,
+                    },
+                },
+            ];
+            let pass_begin = vk::RenderPassBeginInfo::default()
+                .render_pass(render_pass)
+                .framebuffer(framebuffer)
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .clear_values(&clears);
+            d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
+            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.res.pipeline);
+            d.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::GRAPHICS,
+                self.res.pipeline_layout,
+                0,
+                &[self.descriptor_set],
+                &[],
+            );
+            d.cmd_bind_vertex_buffers(command, 0, &[self.res.vertex_buffer], &[0]);
+            d.cmd_draw(command, self.vertex_count, 1, 0, 0);
+            d.cmd_end_render_pass(command);
+        }
+    }
+}
+
+/// Draw a textured scene over a `width`×`height` offscreen target and
+/// read the pixels back, row-major, four bytes per texel. Vertices are
+/// drawn in order as triangles from a vertex buffer, sampling the RGBA8
+/// texture (nearest, clamped) through the fragment stage, against a
+/// depth attachment cleared to far and tested less-than with writes on:
+/// a nearer triangle drawn first keeps its texels against a farther one
+/// drawn over it, which is the order a GXM scene's opaque draws rely on.
+pub fn draw_textured_scene(
+    device: &Device,
+    width: u32,
+    height: u32,
+    vertices: &[SceneVertex],
+    texture_width: u32,
+    texture_height: u32,
+    texture_rgba: &[u8],
+) -> Result<Vec<u8>, VulkanError> {
+    draw_textured_scene_format(
+        device,
+        width,
+        height,
+        vk::Format::R8G8B8A8_UNORM,
+        vertices,
+        texture_width,
+        texture_height,
+        texture_rgba,
+    )
+}
+
+/// The offscreen scene draw at a chosen colour format, so the pipeline
+/// a swapchain format needs is proven on a host target before a surface
+/// exists. Readback bytes are in the format's own channel order.
+#[allow(clippy::too_many_arguments)]
+fn draw_textured_scene_format(
+    device: &Device,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    vertices: &[SceneVertex],
+    texture_width: u32,
+    texture_height: u32,
+    texture_rgba: &[u8],
+) -> Result<Vec<u8>, VulkanError> {
+    check_scene(
+        device,
+        vertices,
+        texture_width,
+        texture_height,
+        texture_rgba,
+    )?;
+    check_target_extent(device, width, height)?;
+    let (depth_format, depth_aspect) = device_depth_format(device)?;
+    let d = device.handle();
+    let mut res = DrawResources::new(d);
+
+    // Colour and depth targets.
+    (res.image, res.image_memory, res.image_view) = create_image(
+        device,
+        width,
+        height,
+        format,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    (res.depth_image, res.depth_memory, res.depth_view) = create_image(
+        device,
+        width,
+        height,
+        depth_format,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        depth_aspect,
+    )?;
+
+    // Readback buffer, one tightly packed row after another.
+    let readback_size = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|texels| texels.checked_mul(4))
+        .ok_or(VulkanError::InvalidExtent)?;
+    (res.readback_buffer, res.readback_memory) =
+        host_buffer(device, readback_size, vk::BufferUsageFlags::TRANSFER_DST)?;
 
     // Render pass: clear colour and depth, draw, leave the colour image
     // ready to copy out. The depth contents are not read back.
@@ -1089,97 +1425,18 @@ pub fn draw_textured_scene(
     // SAFETY: framebuffer_info outlives the call and names the live views.
     res.framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
 
-    // Pipeline from the translated WGSL, with the vertex layout
-    // `pack_vertices` writes and the depth state the scene promises.
-    let words = wgsl_to_spirv(TEXTURED_WGSL)?;
-    let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
-    // SAFETY: module_info and the words it borrows outlive the call.
-    res.shader_module = unsafe { d.create_shader_module(&module_info, None) }?;
-    let set_layouts = [res.descriptor_layout];
-    let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
-    // SAFETY: pipeline_layout_info outlives the call.
-    res.pipeline_layout = unsafe { d.create_pipeline_layout(&pipeline_layout_info, None) }?;
-    let stages = [
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(res.shader_module)
-            .name(c"vs_main"),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(res.shader_module)
-            .name(c"fs_main"),
-    ];
-    let vertex_bindings = [vk::VertexInputBindingDescription::default()
-        .binding(0)
-        .stride(VERTEX_STRIDE)
-        .input_rate(vk::VertexInputRate::VERTEX)];
-    let vertex_attributes = [
-        vk::VertexInputAttributeDescription::default()
-            .location(0)
-            .binding(0)
-            .format(vk::Format::R32G32B32_SFLOAT)
-            .offset(0),
-        vk::VertexInputAttributeDescription::default()
-            .location(1)
-            .binding(0)
-            .format(vk::Format::R32G32_SFLOAT)
-            .offset(12),
-    ];
-    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-        .vertex_binding_descriptions(&vertex_bindings)
-        .vertex_attribute_descriptions(&vertex_attributes);
-    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-    let viewport = vk::Viewport {
-        x: 0.0,
-        y: 0.0,
-        width: width as f32,
-        height: height as f32,
-        min_depth: 0.0,
-        max_depth: 1.0,
-    };
-    let viewports = [viewport];
-    let scissor = vk::Rect2D {
-        offset: vk::Offset2D { x: 0, y: 0 },
-        extent: vk::Extent2D { width, height },
-    };
-    let scissors = [scissor];
-    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-        .viewports(&viewports)
-        .scissors(&scissors);
-    let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-        .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::NONE)
-        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-        .line_width(1.0);
-    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(true)
-        .depth_write_enable(true)
-        .depth_compare_op(vk::CompareOp::LESS);
-    let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-        .blend_enable(false)
-        .color_write_mask(vk::ColorComponentFlags::RGBA)];
-    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-    let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
-        .stages(&stages)
-        .vertex_input_state(&vertex_input)
-        .input_assembly_state(&input_assembly)
-        .viewport_state(&viewport_state)
-        .rasterization_state(&rasterizer)
-        .multisample_state(&multisample)
-        .depth_stencil_state(&depth_stencil)
-        .color_blend_state(&blend)
-        .layout(res.pipeline_layout)
-        .render_pass(res.render_pass)
-        .subpass(0);
-    // SAFETY: pipeline_info and everything it borrows outlive the call.
-    res.pipeline =
-        unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None) }
-            .map_err(|(_, e)| VulkanError::from(e))?[0];
+    let extent = vk::Extent2D { width, height };
+    let mut scene = create_scene(
+        device,
+        extent,
+        res.render_pass,
+        vertices,
+        texture_width,
+        texture_height,
+        texture_rgba,
+    )?;
 
-    // Record: upload the texture, pass, draw the vertices, copy out.
+    // Record the scene, then copy the target out.
     let family = device
         .candidate()
         .graphics_family
@@ -1197,102 +1454,17 @@ pub fn draw_textured_scene(
         vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
     // SAFETY: the command buffer was just allocated and is not recording.
     unsafe { d.begin_command_buffer(command, &begin_info) }?;
-    let texture_range = vk::ImageSubresourceRange {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
-        base_mip_level: 0,
-        level_count: 1,
-        base_array_layer: 0,
-        layer_count: 1,
-    };
-    // SAFETY: recording on the live command buffer; every resource named
-    // outlives the submission through `res`.
+    scene.record(
+        device,
+        command,
+        res.render_pass,
+        res.framebuffer,
+        extent,
+        [0.0, 0.0, 0.0, 0.0],
+    );
+    // SAFETY: recording continues on the live command buffer; the target
+    // outlives the submission through the scene and its target.
     unsafe {
-        // The staging write was host-side; make it visible to the
-        // transfer, and the texture ready to receive it.
-        d.cmd_pipeline_barrier(
-            command,
-            vk::PipelineStageFlags::HOST,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(res.texture_image)
-                .subresource_range(texture_range)],
-        );
-        d.cmd_copy_buffer_to_image(
-            command,
-            res.staging_buffer,
-            res.texture_image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &[vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_extent(vk::Extent3D {
-                    width: texture_width,
-                    height: texture_height,
-                    depth: 1,
-                })],
-        );
-        // The upload must finish before the fragment stage samples it.
-        d.cmd_pipeline_barrier(
-            command,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::FRAGMENT_SHADER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(res.texture_image)
-                .subresource_range(texture_range)],
-        );
-        let clears = [
-            vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: [0.0, 0.0, 0.0, 0.0],
-                },
-            },
-            vk::ClearValue {
-                depth_stencil: vk::ClearDepthStencilValue {
-                    depth: 1.0,
-                    stencil: 0,
-                },
-            },
-        ];
-        let pass_begin = vk::RenderPassBeginInfo::default()
-            .render_pass(res.render_pass)
-            .framebuffer(res.framebuffer)
-            .render_area(scissor)
-            .clear_values(&clears);
-        d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
-        d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, res.pipeline);
-        d.cmd_bind_descriptor_sets(
-            command,
-            vk::PipelineBindPoint::GRAPHICS,
-            res.pipeline_layout,
-            0,
-            &[descriptor_set],
-            &[],
-        );
-        d.cmd_bind_vertex_buffers(command, 0, &[res.vertex_buffer], &[0]);
-        d.cmd_draw(command, vertices.len() as u32, 1, 0, 0);
-        d.cmd_end_render_pass(command);
         d.cmd_copy_image_to_buffer(
             command,
             res.image,
@@ -1313,7 +1485,13 @@ pub fn draw_textured_scene(
         );
         d.end_command_buffer(command)?;
     }
-    submit_and_readback(device, &mut res, command, readback_size)
+    scene.submitted = true;
+    let pixels = submit_and_readback(device, &mut res, command, readback_size);
+    if pixels.is_ok() {
+        // The fence wait inside proved the submission finished.
+        scene.submitted = false;
+    }
+    pixels
 }
 
 #[cfg(test)]
@@ -1493,6 +1671,45 @@ mod tests {
                         [0, 255, 0, 255]
                     };
                     assert_eq!(texel, expected, "texel {index}");
+                }
+            }
+            Err(VulkanError::LoaderUnavailable(why)) => {
+                eprintln!("no usable Vulkan on this host - skipping: {why}");
+            }
+            Err(VulkanError::NoGraphicsDevice) => {
+                eprintln!("Vulkan present but no graphics device - skipping");
+            }
+            Err(other) => panic!("Vulkan device open failed: {other}"),
+        }
+    }
+
+    /// The swapchain may offer BGRA where the offscreen target is RGBA:
+    /// the same scene must draw through a pipeline created for that
+    /// format, with readback bytes in BGRA order. Hosts without Vulkan
+    /// skip.
+    #[test]
+    fn the_host_draws_a_textured_scene_into_a_bgra_target() {
+        match Device::open() {
+            Ok(device) => {
+                let vertices = [
+                    vertex(-1.0, -1.0, 0.5, 0.25),
+                    vertex(3.0, -1.0, 0.5, 0.25),
+                    vertex(-1.0, 3.0, 0.5, 0.25),
+                ];
+                let texture = [255, 0, 0, 255, 0, 255, 0, 255];
+                let pixels = draw_textured_scene_format(
+                    &device,
+                    4,
+                    2,
+                    vk::Format::B8G8R8A8_UNORM,
+                    &vertices,
+                    2,
+                    1,
+                    &texture,
+                )
+                .expect("textured scene into a BGRA target");
+                for texel in pixels.chunks_exact(4) {
+                    assert_eq!(texel, [0, 0, 255, 255], "red in BGRA order");
                 }
             }
             Err(VulkanError::LoaderUnavailable(why)) => {

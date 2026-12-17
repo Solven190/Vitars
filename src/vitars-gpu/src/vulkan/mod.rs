@@ -6,9 +6,10 @@
 //! picks the one the direct renderer will use and opens its logical device
 //! with one graphics queue. On Android it also creates the window surface
 //! and its swapchain (see `swapchain`), which presents a cleared frame
-//! through acquire, submit and present, and `draw` carries the first GXM
-//! draws into an offscreen target: a solid-colour triangle, then a
-//! textured scene from a vertex buffer against a depth attachment.
+//! or a textured GXM scene drawn into the acquired image against its
+//! depth attachment, and `draw` carries the first GXM draws into an
+//! offscreen target: a solid-colour triangle, then that same textured
+//! scene from a vertex buffer.
 //! Nothing wires it into the shipped frame yet, so a host without Vulkan keeps
 //! rendering exactly as before.
 

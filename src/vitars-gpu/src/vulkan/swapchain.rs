@@ -3,13 +3,15 @@
 //! Built beside the wgpu renderer, which still presents every frame: this
 //! opens the chosen device with the swapchain extension, creates the
 //! `ANativeWindow` surface and a swapchain on it, can recreate the
-//! swapchain at a new size, and presents a cleared frame through the
-//! acquire, submit and present cycle a rendered frame will use. Nothing
-//! wires it in yet, and wiring must not run two swapchains on one window
-//! at once: the direct path takes the window over, it does not share it.
+//! swapchain at a new size, and presents a cleared frame or a textured
+//! GXM scene drawn into the acquired image through the acquire, submit
+//! and present cycle. Nothing wires it in yet, and wiring must not run
+//! two swapchains on one window at once: the direct path takes the
+//! window over, it does not share it.
 
 use ash::vk;
 
+use super::draw::{SceneDraw, check_scene, create_image, create_scene, device_depth_format};
 use super::{Device, VulkanError, choose_index, enumerate};
 #[cfg(target_os = "android")]
 use super::open_instance;
@@ -41,6 +43,12 @@ pub struct Swapchain {
     framebuffers: Vec<vk::Framebuffer>,
     finished: Vec<vk::Semaphore>,
     render_pass: vk::RenderPass,
+    /// One depth attachment shared by every image's framebuffer: only
+    /// one frame is in flight, so images never draw concurrently.
+    depth_format: vk::Format,
+    depth_image: vk::Image,
+    depth_memory: vk::DeviceMemory,
+    depth_view: vk::ImageView,
 }
 
 impl Swapchain {
@@ -60,7 +68,13 @@ impl Swapchain {
         self.extent
     }
 
-    /// The images a later slice renders into and presents, in index order.
+    /// The depth attachment format a scene drawn into an image tests
+    /// against.
+    pub fn depth_format(&self) -> vk::Format {
+        self.depth_format
+    }
+
+    /// The swapchain images, in index order.
     pub fn images(&self) -> &[vk::Image] {
         &self.images
     }
@@ -83,6 +97,9 @@ impl Swapchain {
                 device.destroy_semaphore(semaphore, None);
             }
             device.destroy_render_pass(self.render_pass, None);
+            device.destroy_image_view(self.depth_view, None);
+            device.destroy_image(self.depth_image, None);
+            device.free_memory(self.depth_memory, None);
             self.loader.destroy_swapchain(self.handle, None);
         }
     }
@@ -169,6 +186,9 @@ impl Frame {
 pub struct Presentation {
     swapchain: Option<Swapchain>,
     frame: Option<Frame>,
+    /// The last presented scene's resources, kept until the frame fence
+    /// or a device idle proves its submission finished.
+    pending_scene: Option<SceneDraw>,
     surface_loader: ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
     device: Device,
@@ -194,6 +214,7 @@ impl Presentation {
             return Ok(false);
         }
         self.device.wait_idle()?;
+        self.retire_scene_after_idle();
         let old = self.swapchain.take();
         let old_handle = old.as_ref().map_or(vk::SwapchainKHR::null(), |o| o.handle);
         match create_swapchain(
@@ -236,19 +257,145 @@ impl Presentation {
         }
     }
 
-    /// Present one frame cleared to `colour`: acquire an image, clear it
-    /// in a render pass that leaves it ready to present, submit waiting
-    /// the acquire and signaling the image's finished semaphore, then
-    /// present waiting that. This is the cycle a rendered frame replaces
-    /// the clear in, proven before anything shipped presents through it.
-    ///
-    /// An error after a successful acquire still presents the image,
-    /// uncleared, to release the acquisition and consume its semaphore;
-    /// if even that fails the frame is broken and must be reopened.
+    /// Drop the last scene's resources once the caller has idled the
+    /// device, so their drop does not idle again.
+    fn retire_scene_after_idle(&mut self) {
+        if let Some(mut scene) = self.pending_scene.take() {
+            scene.submitted = false;
+        }
+    }
+
+    /// Present one frame cleared to `colour` and far depth, through
+    /// the same cycle a drawn scene uses.
     pub fn present_clear(&mut self, colour: [f32; 4]) -> Result<PresentOutcome, VulkanError> {
         if !colour.iter().all(|channel| channel.is_finite()) {
             return Err(VulkanError::InvalidDraw("clear colour is not finite"));
         }
+        self.present_frame(|device, command, render_pass, framebuffer, extent| {
+            let clears = present_clear_values(colour);
+            let pass_begin = vk::RenderPassBeginInfo::default()
+                .render_pass(render_pass)
+                .framebuffer(framebuffer)
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                })
+                .clear_values(&clears);
+            // SAFETY: recording on the live command buffer; the pass
+            // and framebuffer belong to the swapchain, which outlives
+            // the submission because resize and drop wait the device
+            // idle.
+            unsafe {
+                device.handle().cmd_begin_render_pass(
+                    command,
+                    &pass_begin,
+                    vk::SubpassContents::INLINE,
+                );
+                device.handle().cmd_end_render_pass(command);
+            }
+            Ok(())
+        })
+    }
+
+    /// Draw a textured GXM scene into the acquired swapchain image and
+    /// present it: clear to `clear_colour` and far depth, draw the
+    /// vertices sampling the RGBA8 texture against the swapchain's
+    /// depth attachment, in the image's own format. Inputs are refused
+    /// before anything is acquired, and the scene's resources are
+    /// created before the acquire too, so a failure never holds an
+    /// image. They are kept until the next frame's fence wait, a
+    /// resize or drop proves the submission finished.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_scene(
+        &mut self,
+        clear_colour: [f32; 4],
+        vertices: &[super::SceneVertex],
+        texture_width: u32,
+        texture_height: u32,
+        texture_rgba: &[u8],
+    ) -> Result<PresentOutcome, VulkanError> {
+        if !clear_colour.iter().all(|channel| channel.is_finite()) {
+            return Err(VulkanError::InvalidDraw("clear colour is not finite"));
+        }
+        check_scene(
+            &self.device,
+            vertices,
+            texture_width,
+            texture_height,
+            texture_rgba,
+        )?;
+        let Some(swapchain) = self.swapchain.as_ref() else {
+            return Ok(PresentOutcome::OutOfDate);
+        };
+        let extent = swapchain.extent;
+        let render_pass = swapchain.render_pass;
+        if self
+            .frame
+            .as_ref()
+            .expect("frame lives with the presentation")
+            .broken
+        {
+            return Err(VulkanError::InvalidDraw(
+                "presentation frame could not recover; reopen it",
+            ));
+        }
+        // The previous scene's resources may only go once its submit
+        // finished; the fence wait in `present_frame` then passes at
+        // once, its fence not yet reset.
+        let fence = self
+            .frame
+            .as_ref()
+            .expect("frame lives with the presentation")
+            .fence;
+        // SAFETY: the fence came from this device and stays live here.
+        unsafe {
+            self.device
+                .handle()
+                .wait_for_fences(&[fence], true, u64::MAX)
+        }?;
+        self.retire_scene_after_idle();
+        let mut scene = create_scene(
+            &self.device,
+            extent,
+            render_pass,
+            vertices,
+            texture_width,
+            texture_height,
+            texture_rgba,
+        )?;
+        // From here a submission may use the scene; it is stored either
+        // way and retired only after a fence wait or device idle.
+        scene.submitted = true;
+        let presented = self.present_frame(|device, command, render_pass, framebuffer, extent| {
+            scene.record(
+                device,
+                command,
+                render_pass,
+                framebuffer,
+                extent,
+                clear_colour,
+            );
+            Ok(())
+        });
+        self.pending_scene = Some(scene);
+        presented
+    }
+
+    /// One acquire, record, submit and present cycle. `record` fills
+    /// the begun command buffer for the acquired image's framebuffer;
+    /// an error after a successful acquire still presents the image,
+    /// undrawn, to release the acquisition and consume its semaphore,
+    /// and if even that fails the frame is broken and must be reopened.
+    fn present_frame(
+        &mut self,
+        record: impl FnOnce(
+            &Device,
+            vk::CommandBuffer,
+            vk::RenderPass,
+            vk::Framebuffer,
+            vk::Extent2D,
+        ) -> Result<(), VulkanError>,
+    ) -> Result<PresentOutcome, VulkanError> {
         let Some(swapchain) = self.swapchain.as_ref() else {
             return Ok(PresentOutcome::OutOfDate);
         };
@@ -259,20 +406,32 @@ impl Presentation {
         let images = swapchain.images.clone();
         let framebuffers = swapchain.framebuffers.clone();
         let finished = swapchain.finished.clone();
-        let frame = self
+        if self
             .frame
-            .as_mut()
-            .expect("frame lives with the presentation");
-        if frame.broken {
+            .as_ref()
+            .expect("frame lives with the presentation")
+            .broken
+        {
             return Err(VulkanError::InvalidDraw(
                 "presentation frame could not recover; reopen it",
             ));
         }
-        let d = self.device.handle();
         // The previous submit must be done before its command buffer,
-        // semaphore and fence are reused.
+        // semaphore and fence are reused, and before the previous
+        // scene's resources are dropped.
+        let fence = self
+            .frame
+            .as_ref()
+            .expect("frame lives with the presentation")
+            .fence;
+        let d = self.device.handle().clone();
         // SAFETY: the fence came from this device and stays live here.
-        unsafe { d.wait_for_fences(&[frame.fence], true, u64::MAX) }?;
+        unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }?;
+        self.retire_scene_after_idle();
+        let frame = self
+            .frame
+            .as_mut()
+            .expect("frame lives with the presentation");
         // SAFETY: the swapchain and semaphore are live; the fence is
         // null because the submit's fence below is the one waited.
         let (index, acquire_suboptimal) = match unsafe {
@@ -295,26 +454,17 @@ impl Presentation {
             // SAFETY: begin_info outlives the call; the buffer was just
             // reset and is not recording.
             unsafe { d.begin_command_buffer(frame.command, &begin_info) }?;
-            let clear = vk::ClearValue {
-                color: vk::ClearColorValue { float32: colour },
-            };
-            let clears = [clear];
-            let pass_begin = vk::RenderPassBeginInfo::default()
-                .render_pass(render_pass)
-                .framebuffer(framebuffers[index])
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent,
-                })
-                .clear_values(&clears);
-            // SAFETY: recording on the live command buffer; the pass and
-            // framebuffer belong to the swapchain, which outlives the
-            // submission because resize and drop wait the device idle.
-            unsafe {
-                d.cmd_begin_render_pass(frame.command, &pass_begin, vk::SubpassContents::INLINE);
-                d.cmd_end_render_pass(frame.command);
-                d.end_command_buffer(frame.command)?;
-            }
+            record(
+                &self.device,
+                frame.command,
+                render_pass,
+                framebuffers[index],
+                extent,
+            )?;
+            // SAFETY: recording ends on the live command buffer; what it
+            // names outlives the submission through the swapchain and
+            // the caller's scene resources.
+            unsafe { d.end_command_buffer(frame.command) }?;
             Ok(())
         })();
         if let Err(error) = recorded {
@@ -546,6 +696,7 @@ impl Presentation {
         Ok(Self {
             swapchain: Some(swapchain),
             frame: Some(frame),
+            pending_scene: None,
             surface_loader: surface_loader.clone(),
             surface,
             device,
@@ -555,7 +706,14 @@ impl Presentation {
 
 impl Drop for Presentation {
     fn drop(&mut self) {
-        let _ = self.device.wait_idle();
+        let idled = self.device.wait_idle().is_ok();
+        if idled {
+            self.retire_scene_after_idle();
+        } else {
+            // The scene's own drop idles before destroying its
+            // resources; nothing else here may go first.
+            drop(self.pending_scene.take());
+        }
         if let Some(frame) = self.frame.take() {
             // The device is idle, so the frame's submit and present are
             // done; the device and instance drop after this.
@@ -605,6 +763,8 @@ fn create_swapchain(
         return Err((false, VulkanError::SurfaceUnsized));
     }
     let format = choose_format(&formats);
+    let (depth_format, depth_aspect) =
+        device_depth_format(device).map_err(|error| (false, error))?;
     let create_info = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
         .min_image_count(choose_image_count(&caps))
@@ -636,37 +796,42 @@ fn create_swapchain(
             return Err((true, error.into()));
         }
     };
-    // The pass a presented frame clears or draws through: contents are
-    // discarded on entry, stored, and left ready to present. The entry
-    // dependency orders the clear after the acquire semaphore's wait
-    // stage, so a tile-based GPU cannot clear an image still displayed.
+    // The pass a presented frame clears or draws through: colour
+    // contents are discarded on entry, stored, and left ready to
+    // present, with the shared depth attachment cleared far beside
+    // them. The entry dependency orders the clears and depth test
+    // after the acquire semaphore's wait stage, so a tile-based GPU
+    // cannot clear an image still displayed.
     let d = device.handle();
-    let attachment = vk::AttachmentDescription::default()
-        .format(format.format)
-        .samples(vk::SampleCountFlags::TYPE_1)
-        .load_op(vk::AttachmentLoadOp::CLEAR)
-        .store_op(vk::AttachmentStoreOp::STORE)
-        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-        .initial_layout(vk::ImageLayout::UNDEFINED)
-        .final_layout(vk::ImageLayout::PRESENT_SRC_KHR);
-    let attachments = [attachment];
-    let colour_ref = vk::AttachmentReference::default()
+    let attachments = present_attachments(format.format, depth_format);
+    let colour_refs = [vk::AttachmentReference::default()
         .attachment(0)
-        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-    let colour_refs = [colour_ref];
-    let subpass = vk::SubpassDescription::default()
+        .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+    let depth_ref = vk::AttachmentReference::default()
+        .attachment(1)
+        .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    let subpasses = [vk::SubpassDescription::default()
         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-        .color_attachments(&colour_refs);
-    let subpasses = [subpass];
-    let dependency = vk::SubpassDependency::default()
+        .color_attachments(&colour_refs)
+        .depth_stencil_attachment(&depth_ref)];
+    let dependencies = [vk::SubpassDependency::default()
         .src_subpass(vk::SUBPASS_EXTERNAL)
         .dst_subpass(0)
-        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-        .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .src_stage_mask(
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+        )
+        .dst_stage_mask(
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+        )
         .src_access_mask(vk::AccessFlags::empty())
-        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
-    let dependencies = [dependency];
+        .dst_access_mask(
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+        )];
     let pass_info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
         .subpasses(&subpasses)
@@ -678,6 +843,24 @@ fn create_swapchain(
             // SAFETY: nothing was acquired from the new swapchain.
             unsafe { loader.destroy_swapchain(handle, None) };
             return Err((true, error.into()));
+        }
+    };
+    let (depth_image, depth_memory, depth_view) = match create_image(
+        device,
+        extent.width,
+        extent.height,
+        depth_format,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        depth_aspect,
+    ) {
+        Ok(depth) => depth,
+        Err(error) => {
+            // SAFETY: nothing was acquired or submitted.
+            unsafe {
+                d.destroy_render_pass(render_pass, None);
+                loader.destroy_swapchain(handle, None);
+            }
+            return Err((true, error));
         }
     };
     let mut views = Vec::with_capacity(images.len());
@@ -699,7 +882,7 @@ fn create_swapchain(
             // SAFETY: view_info outlives the call and names a swapchain
             // image of this device.
             views.push(unsafe { d.create_image_view(&view_info, None) }?);
-            let view = [views[views.len() - 1]];
+            let view = [views[views.len() - 1], depth_view];
             let framebuffer_info = vk::FramebufferCreateInfo::default()
                 .render_pass(render_pass)
                 .attachments(&view)
@@ -729,6 +912,9 @@ fn create_swapchain(
                 d.destroy_semaphore(semaphore, None);
             }
             d.destroy_render_pass(render_pass, None);
+            d.destroy_image_view(depth_view, None);
+            d.destroy_image(depth_image, None);
+            d.free_memory(depth_memory, None);
             loader.destroy_swapchain(handle, None);
         }
         return Err((true, error));
@@ -744,7 +930,54 @@ fn create_swapchain(
         framebuffers,
         finished,
         render_pass,
+        depth_format,
+        depth_image,
+        depth_memory,
+        depth_view,
     })
+}
+
+/// The presented pass's attachments: the swapchain colour image, then
+/// the shared depth attachment a drawn scene tests against.
+fn present_attachments(
+    colour_format: vk::Format,
+    depth_format: vk::Format,
+) -> [vk::AttachmentDescription; 2] {
+    [
+        vk::AttachmentDescription::default()
+            .format(colour_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+        vk::AttachmentDescription::default()
+            .format(depth_format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .stencil_load_op(vk::AttachmentLoadOp::CLEAR)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+    ]
+}
+
+/// Clear values for the presented pass, in attachment order.
+fn present_clear_values(colour: [f32; 4]) -> [vk::ClearValue; 2] {
+    [
+        vk::ClearValue {
+            color: vk::ClearColorValue { float32: colour },
+        },
+        vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue {
+                depth: 1.0,
+                stencil: 0,
+            },
+        },
+    ]
 }
 
 /// Release an acquired image after a failure past the acquire: transition
@@ -1029,6 +1262,34 @@ mod tests {
             present_outcome(false, Ok(true)).unwrap(),
             PresentOutcome::Suboptimal
         );
+    }
+
+    #[test]
+    fn presented_pass_clears_colour_and_depth_and_leaves_presentable() {
+        let attachments =
+            present_attachments(vk::Format::B8G8R8A8_UNORM, vk::Format::D32_SFLOAT);
+        assert_eq!(attachments[0].format, vk::Format::B8G8R8A8_UNORM);
+        assert_eq!(attachments[0].load_op, vk::AttachmentLoadOp::CLEAR);
+        assert_eq!(attachments[0].store_op, vk::AttachmentStoreOp::STORE);
+        assert_eq!(
+            attachments[0].final_layout,
+            vk::ImageLayout::PRESENT_SRC_KHR
+        );
+        assert_eq!(attachments[1].format, vk::Format::D32_SFLOAT);
+        assert_eq!(attachments[1].load_op, vk::AttachmentLoadOp::CLEAR);
+        assert_eq!(attachments[1].store_op, vk::AttachmentStoreOp::DONT_CARE);
+        assert_eq!(
+            attachments[1].final_layout,
+            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+        );
+        let clears = present_clear_values([0.25, 0.5, 0.75, 1.0]);
+        // SAFETY: each clear value was written through the union field
+        // read back here.
+        unsafe {
+            assert_eq!(clears[0].color.float32, [0.25, 0.5, 0.75, 1.0]);
+            assert_eq!(clears[1].depth_stencil.depth, 1.0);
+            assert_eq!(clears[1].depth_stencil.stencil, 0);
+        }
     }
 
     #[test]
