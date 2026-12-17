@@ -1,9 +1,9 @@
-//! Android surface and swapchain for the direct Vulkan renderer.
+//! Window surface and swapchain for the direct Vulkan renderer.
 //!
 //! Built beside the wgpu renderer, the fallback the frame loop
 //! returns the window to on failure: this opens the
 //! chosen device with the swapchain extension, creates the
-//! `ANativeWindow` surface and a swapchain on it, can recreate the
+//! window surface and a swapchain on it, can recreate the
 //! swapchain at a new size, and presents a cleared frame or a textured
 //! GXM scene drawn into the acquired image through the acquire, submit
 //! and present cycle. Wiring never runs two swapchains on one window at
@@ -16,9 +16,7 @@ use super::draw::{
     SceneDraw, ScenePipeline, check_scene, create_image, create_scene, create_scene_pipeline,
     device_depth_format,
 };
-use super::{Device, VulkanError, choose_index, enumerate};
-#[cfg(target_os = "android")]
-use super::open_instance;
+use super::{Device, VulkanError, choose_index, enumerate, open_instance};
 
 /// What one acquire and present cycle concluded. `Suboptimal` presented
 /// but the swapchain no longer matches the surface, and `OutOfDate`
@@ -181,6 +179,63 @@ impl Frame {
             device.destroy_fence(self.fence, None);
             device.destroy_command_pool(self.pool, None);
         }
+    }
+}
+
+/// The desktop window systems whose Vulkan surface extension and handle
+/// shape this opener implements. AppKit and UIKit are deliberately absent:
+/// their raw handles name a view, while Vulkan needs a `CAMetalLayer` whose
+/// creation and ownership are a separate slice, not a pointer cast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopSurface {
+    Win32,
+    Xlib,
+    Xcb,
+    Wayland,
+}
+
+impl DesktopSurface {
+    fn extension(self) -> &'static std::ffi::CStr {
+        match self {
+            Self::Win32 => vk::KHR_WIN32_SURFACE_NAME,
+            Self::Xlib => vk::KHR_XLIB_SURFACE_NAME,
+            Self::Xcb => vk::KHR_XCB_SURFACE_NAME,
+            Self::Wayland => vk::KHR_WAYLAND_SURFACE_NAME,
+        }
+    }
+}
+
+/// Match a display/window handle pair to its surface opener, refusing a
+/// mismatched pair or a handle missing a pointer Vulkan requires instead
+/// of guessing from whichever half happens to look usable.
+fn desktop_surface(
+    display: raw_window_handle::RawDisplayHandle,
+    window: raw_window_handle::RawWindowHandle,
+) -> Result<DesktopSurface, VulkanError> {
+    use raw_window_handle::{RawDisplayHandle as D, RawWindowHandle as W};
+    match (display, window) {
+        (D::Windows(_), W::Win32(handle)) if handle.hinstance.is_some() => {
+            Ok(DesktopSurface::Win32)
+        }
+        (D::Xlib(display), W::Xlib(window))
+            if display.display.is_some() && window.window != 0 =>
+        {
+            Ok(DesktopSurface::Xlib)
+        }
+        (D::Xcb(display), W::Xcb(_)) if display.connection.is_some() => {
+            Ok(DesktopSurface::Xcb)
+        }
+        (D::Wayland(_), W::Wayland(_)) => Ok(DesktopSurface::Wayland),
+        (D::AppKit(_), _) | (_, W::AppKit(_)) => {
+            Err(VulkanError::UnsupportedWindow("AppKit"))
+        }
+        (D::UiKit(_), _) | (_, W::UiKit(_)) => Err(VulkanError::UnsupportedWindow("UIKit")),
+        (D::Android(_), _) | (_, W::AndroidNdk(_)) => {
+            Err(VulkanError::UnsupportedWindow("Android through the desktop opener"))
+        }
+        _ => Err(VulkanError::UnsupportedWindow(
+            "this display/window handle pair",
+        )),
     }
 }
 
@@ -572,6 +627,94 @@ impl Presentation {
         present_outcome(acquire_suboptimal, presented)
     }
 
+    /// Open the presenting device for a desktop window.
+    ///
+    /// This is the desktop migration's surface seam only: it creates the
+    /// same swapchain and present cycle Android uses, but no desktop frame
+    /// loop calls it yet. The shell's egui overlay, the general GXM
+    /// renderer, its scaler and its capture readback still belong to wgpu,
+    /// so wiring this in before those move would put two swapchains on
+    /// one window.
+    ///
+    /// # Safety
+    /// `display` and `window` must name a live window of one supported
+    /// system, the display connection and window must outlive the
+    /// returned presentation, and no other surface or swapchain may
+    /// exist on that window meanwhile.
+    pub unsafe fn open_window(
+        display: raw_window_handle::RawDisplayHandle,
+        window: raw_window_handle::RawWindowHandle,
+        width: u32,
+        height: u32,
+    ) -> Result<Self, VulkanError> {
+        use raw_window_handle::{RawDisplayHandle as D, RawWindowHandle as W};
+        let kind = desktop_surface(display, window)?;
+        let instance = open_instance(&[vk::KHR_SURFACE_NAME, kind.extension()])?;
+        let surface_loader =
+            ash::khr::surface::Instance::new(&instance._entry, &instance.instance);
+        // SAFETY: the caller guarantees both handles name one live window
+        // of the matched system, and each create info outlives its call.
+        let surface = unsafe {
+            match (kind, display, window) {
+                (DesktopSurface::Win32, _, W::Win32(handle)) => {
+                    let loader = ash::khr::win32_surface::Instance::new(
+                        &instance._entry,
+                        &instance.instance,
+                    );
+                    let create_info = vk::Win32SurfaceCreateInfoKHR::default()
+                        .hinstance(
+                            handle.hinstance.expect("checked by desktop_surface").get()
+                                as vk::HINSTANCE,
+                        )
+                        .hwnd(handle.hwnd.get() as vk::HWND);
+                    loader.create_win32_surface(&create_info, None)
+                }
+                (DesktopSurface::Xlib, D::Xlib(display), W::Xlib(window)) => {
+                    let loader = ash::khr::xlib_surface::Instance::new(
+                        &instance._entry,
+                        &instance.instance,
+                    );
+                    let create_info = vk::XlibSurfaceCreateInfoKHR::default()
+                        .dpy(display
+                            .display
+                            .expect("checked by desktop_surface")
+                            .as_ptr()
+                            .cast::<vk::Display>())
+                        .window(window.window);
+                    loader.create_xlib_surface(&create_info, None)
+                }
+                (DesktopSurface::Xcb, D::Xcb(display), W::Xcb(window)) => {
+                    let loader = ash::khr::xcb_surface::Instance::new(
+                        &instance._entry,
+                        &instance.instance,
+                    );
+                    let create_info = vk::XcbSurfaceCreateInfoKHR::default()
+                        .connection(
+                            display
+                                .connection
+                                .expect("checked by desktop_surface")
+                                .as_ptr()
+                                .cast::<vk::xcb_connection_t>(),
+                        )
+                        .window(window.window.get());
+                    loader.create_xcb_surface(&create_info, None)
+                }
+                (DesktopSurface::Wayland, D::Wayland(display), W::Wayland(window)) => {
+                    let loader = ash::khr::wayland_surface::Instance::new(
+                        &instance._entry,
+                        &instance.instance,
+                    );
+                    let create_info = vk::WaylandSurfaceCreateInfoKHR::default()
+                        .display(display.display.as_ptr().cast::<vk::wl_display>())
+                        .surface(window.surface.as_ptr().cast::<vk::wl_surface>());
+                    loader.create_wayland_surface(&create_info, None)
+                }
+                _ => unreachable!("desktop_surface matched this pair"),
+            }
+        }?;
+        Self::open_on_surface(instance, &surface_loader, surface, width, height)
+    }
+
     /// Open the presenting device for an Android native window.
     ///
     /// The window reference stays the caller's: Vulkan keeps its own
@@ -606,7 +749,6 @@ impl Presentation {
     /// queue, open it with the swapchain extension and create the
     /// swapchain. On failure the surface is destroyed here, while the
     /// instance it belongs to is still alive.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn open_on_surface(
         instance: super::Instance,
         surface_loader: &ash::khr::surface::Instance,
@@ -772,7 +914,6 @@ impl Drop for Presentation {
 /// before the failure: once creation is called it retires `old` even if
 /// it fails, so only a failure in the checks before the call can restore
 /// the old swapchain.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 fn create_swapchain(
     device: &Device,
     surface_loader: &ash::khr::surface::Instance,
@@ -1330,6 +1471,77 @@ mod tests {
             assert_eq!(clears[1].depth_stencil.depth, 1.0);
             assert_eq!(clears[1].depth_stencil.stencil, 0);
         }
+    }
+
+    #[test]
+    fn desktop_surface_pairs_name_their_extension() {
+        use raw_window_handle::*;
+        use std::num::{NonZeroIsize, NonZeroU32};
+        use std::ptr::NonNull;
+
+        let ptr = NonNull::dangling();
+        let cases = [
+            (
+                RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
+                RawWindowHandle::Win32(Win32WindowHandle::new(
+                    NonZeroIsize::new(1).unwrap(),
+                )),
+                None,
+            ),
+            (
+                RawDisplayHandle::Xlib(XlibDisplayHandle::new(Some(ptr), 0)),
+                RawWindowHandle::Xlib(XlibWindowHandle::new(1)),
+                Some(vk::KHR_XLIB_SURFACE_NAME),
+            ),
+            (
+                RawDisplayHandle::Xcb(XcbDisplayHandle::new(Some(ptr), 0)),
+                RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(1).unwrap())),
+                Some(vk::KHR_XCB_SURFACE_NAME),
+            ),
+            (
+                RawDisplayHandle::Wayland(WaylandDisplayHandle::new(ptr)),
+                RawWindowHandle::Wayland(WaylandWindowHandle::new(ptr)),
+                Some(vk::KHR_WAYLAND_SURFACE_NAME),
+            ),
+        ];
+        for (display, window, extension) in cases {
+            match extension {
+                // Win32 without an HINSTANCE cannot create a surface.
+                None => assert!(matches!(
+                    desktop_surface(display, window),
+                    Err(VulkanError::UnsupportedWindow(_))
+                )),
+                Some(extension) => {
+                    assert_eq!(desktop_surface(display, window).unwrap().extension(), extension)
+                }
+            }
+        }
+
+        let mut win32 = Win32WindowHandle::new(NonZeroIsize::new(1).unwrap());
+        win32.hinstance = NonZeroIsize::new(2);
+        assert_eq!(
+            desktop_surface(
+                RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
+                RawWindowHandle::Win32(win32),
+            )
+            .unwrap()
+            .extension(),
+            vk::KHR_WIN32_SURFACE_NAME
+        );
+        // A mismatched pair is refused, never opened from one half.
+        assert!(desktop_surface(
+            RawDisplayHandle::Wayland(WaylandDisplayHandle::new(ptr)),
+            RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(1).unwrap())),
+        )
+        .is_err());
+        // AppKit needs a CAMetalLayer slice, not a view-pointer cast.
+        assert!(matches!(
+            desktop_surface(
+                RawDisplayHandle::AppKit(AppKitDisplayHandle::new()),
+                RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr)),
+            ),
+            Err(VulkanError::UnsupportedWindow("AppKit"))
+        ));
     }
 
     #[test]

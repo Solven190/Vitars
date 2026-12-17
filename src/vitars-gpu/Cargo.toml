@@ -21,6 +21,9 @@ vitars-shader = { path = "../vitars-shader" }
 wgpu = { workspace = true }
 # Direct Vulkan for the renderer that replaces wgpu slice by slice.
 ash = { workspace = true }
+# The window handles desktop shells hand the direct Vulkan surface opener;
+# the same version winit and wgpu already use.
+raw-window-handle = "0.6"
 # WGSL to SPIR-V for the direct Vulkan path: guest shaders arrive in the
 # recompiler's WGSL form and Vulkan takes SPIR-V, so the same compiler
 # wgpu uses translates between them. Permissively licensed.

@@ -4,8 +4,9 @@
 //! time, and removes wgpu only after the direct path carries the frame. This
 //! module loads the system Vulkan loader, enumerates the physical devices,
 //! picks the one the direct renderer will use and opens its logical device
-//! with one graphics queue. On Android it also creates the window surface
-//! and its swapchain (see `swapchain`), which presents a cleared frame
+//! with one graphics queue. It also creates the window surface
+//! and its swapchain (see `swapchain`) for Android and for Win32, Xlib,
+//! Xcb and Wayland desktop windows, which presents a cleared frame
 //! or a textured GXM scene drawn into the acquired image against its
 //! depth attachment, and `draw` carries the first GXM draws into an
 //! offscreen target: a solid-colour triangle, then that same textured
@@ -51,6 +52,8 @@ pub enum VulkanError {
     NoPresentDevice,
     /// The native window handed over for the surface was null.
     NullWindow,
+    /// This window system has no direct Vulkan surface opener yet.
+    UnsupportedWindow(&'static str),
     /// The surface reports a zero extent: not sized yet, retry later.
     SurfaceUnsized,
     /// A WGSL shader did not parse, validate or translate to SPIR-V.
@@ -74,6 +77,9 @@ impl std::fmt::Display for VulkanError {
                 write!(f, "no Vulkan device can draw and present from one queue")
             }
             Self::NullWindow => write!(f, "native window pointer is null"),
+            Self::UnsupportedWindow(system) => {
+                write!(f, "no direct Vulkan surface opener for {system} yet")
+            }
             Self::SurfaceUnsized => write!(f, "Vulkan surface has no size yet"),
             Self::Shader(why) => write!(f, "shader translation failed: {why}"),
             Self::NoMemoryType => write!(f, "no Vulkan memory type fits the resource"),
