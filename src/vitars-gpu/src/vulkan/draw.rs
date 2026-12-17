@@ -12,6 +12,8 @@
 //! `VITARS_VULKAN_PRESENT`, with wgpu as the fallback, so a host without
 //! Vulkan keeps rendering exactly as before.
 
+use std::sync::OnceLock;
+
 use ash::vk;
 
 use super::{Device, VulkanError};
@@ -241,6 +243,17 @@ fn choose_memory_type(
         let usable = type_bits & (1u32 << index) != 0;
         (usable && kind.property_flags.contains(wanted)).then_some(index as u32)
     })
+}
+
+/// The textured scene's SPIR-V, translated once: the WGSL is a
+/// constant, so re-running naga on every presented CPU frame was pure
+/// waste. A translation failure is cached too and reported each time.
+fn textured_spirv() -> Result<&'static [u32], VulkanError> {
+    static WORDS: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
+    match WORDS.get_or_init(|| wgsl_to_spirv(TEXTURED_WGSL).map_err(|e| e.to_string())) {
+        Ok(words) => Ok(words),
+        Err(message) => Err(VulkanError::Shader(message.clone())),
+    }
 }
 
 /// Everything one draw creates, destroyed in reverse order on drop
@@ -913,6 +926,11 @@ pub fn draw_solid_colour(
 /// a device idle, and dropping with it set idles first.
 pub(crate) struct SceneDraw {
     res: DrawResources,
+    /// The pipeline and layout the draw binds: owned by `res` when the
+    /// scene created them, or by the caller's cache, which outlives
+    /// every scene drawn through it.
+    pipeline: vk::Pipeline,
+    pipeline_layout: vk::PipelineLayout,
     descriptor_set: vk::DescriptorSet,
     vertex_count: u32,
     texture_width: u32,
@@ -929,67 +947,63 @@ impl Drop for SceneDraw {
     }
 }
 
-/// Create a scene's resources for a target at `extent` drawn through
-/// `render_pass`, whose attachment formats the pipeline therefore
-/// matches. The texture itself is RGBA8 whatever the target format is,
-/// as guest textures arrive decoded that way.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn create_scene(
-    device: &Device,
+/// The textured scene's static pipeline resources, cached across
+/// presents: descriptor layout, sampler, shader module, pipeline
+/// layout and pipeline depend only on the target extent and render
+/// pass, so a CPU frame presented every vsync must not recreate (and
+/// recompile) them. The owner destroys the cache only once no
+/// submission through it can still run: after the frame fence, a
+/// device idle, or a resize that idled first.
+pub(crate) struct ScenePipeline {
+    device: ash::Device,
     extent: vk::Extent2D,
     render_pass: vk::RenderPass,
-    vertices: &[SceneVertex],
-    texture_width: u32,
-    texture_height: u32,
-    texture_rgba: &[u8],
-) -> Result<SceneDraw, VulkanError> {
-    check_scene(
-        device,
-        vertices,
-        texture_width,
-        texture_height,
-        texture_rgba,
-    )?;
-    check_target_extent(device, extent.width, extent.height)?;
-    let d = device.handle();
-    let mut res = DrawResources::new(d);
+    descriptor_layout: vk::DescriptorSetLayout,
+    sampler: vk::Sampler,
+    shader_module: vk::ShaderModule,
+    pipeline_layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+}
 
-    (res.texture_image, res.texture_memory, res.texture_view) = create_image(
-        device,
-        texture_width,
-        texture_height,
-        vk::Format::R8G8B8A8_UNORM,
-        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-        vk::ImageAspectFlags::COLOR,
-    )?;
-    let sampler_info = vk::SamplerCreateInfo::default()
-        .mag_filter(vk::Filter::NEAREST)
-        .min_filter(vk::Filter::NEAREST)
-        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
-    // SAFETY: sampler_info outlives the call.
-    res.sampler = unsafe { d.create_sampler(&sampler_info, None) }?;
+impl ScenePipeline {
+    /// Whether this cache was built for exactly this target: a new
+    /// extent bakes a new viewport, and a recreated swapchain's render
+    /// pass is a different object even at the same size.
+    pub(crate) fn matches(&self, extent: vk::Extent2D, render_pass: vk::RenderPass) -> bool {
+        pipeline_matches(self.extent, self.render_pass, extent, render_pass)
+    }
+}
 
-    // Vertex buffer and texture staging, both written once by the CPU.
-    let packed = pack_vertices(vertices);
-    (res.vertex_buffer, res.vertex_memory) = host_buffer(
-        device,
-        packed.len() as u64,
-        vk::BufferUsageFlags::VERTEX_BUFFER,
-    )?;
-    write_host(device, res.vertex_memory, &packed)?;
-    (res.staging_buffer, res.staging_memory) = host_buffer(
-        device,
-        texture_rgba.len() as u64,
-        vk::BufferUsageFlags::TRANSFER_SRC,
-    )?;
-    write_host(device, res.staging_memory, texture_rgba)?;
+/// Whether a pipeline built for one target serves another: extent and
+/// render pass must both be the very same.
+fn pipeline_matches(
+    cached_extent: vk::Extent2D,
+    cached_pass: vk::RenderPass,
+    extent: vk::Extent2D,
+    render_pass: vk::RenderPass,
+) -> bool {
+    cached_extent == extent && cached_pass == render_pass
+}
 
-    // Descriptors: binding 0 is the texture, binding 1 its sampler, as
-    // in the WGSL.
+impl Drop for ScenePipeline {
+    fn drop(&mut self) {
+        // SAFETY: every handle was created on this device by
+        // `create_scene_pipeline`, and the owner guarantees nothing
+        // submitted through it is still running.
+        unsafe {
+            let d = &self.device;
+            d.destroy_pipeline(self.pipeline, None);
+            d.destroy_shader_module(self.shader_module, None);
+            d.destroy_pipeline_layout(self.pipeline_layout, None);
+            d.destroy_sampler(self.sampler, None);
+            d.destroy_descriptor_set_layout(self.descriptor_layout, None);
+        }
+    }
+}
+
+/// The scene's descriptor layout: binding 0 is the texture, binding 1
+/// its sampler, as in the WGSL.
+fn create_descriptor_layout(d: &ash::Device) -> Result<vk::DescriptorSetLayout, VulkanError> {
     let bindings = [
         vk::DescriptorSetLayoutBinding::default()
             .binding(0)
@@ -1004,53 +1018,71 @@ pub(crate) fn create_scene(
     ];
     let layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
     // SAFETY: layout_info and its bindings outlive the call.
-    res.descriptor_layout = unsafe { d.create_descriptor_set_layout(&layout_info, None) }?;
-    let pool_sizes = [
-        vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::SAMPLED_IMAGE)
-            .descriptor_count(1),
-        vk::DescriptorPoolSize::default()
-            .ty(vk::DescriptorType::SAMPLER)
-            .descriptor_count(1),
-    ];
-    let pool_info = vk::DescriptorPoolCreateInfo::default()
-        .pool_sizes(&pool_sizes)
-        .max_sets(1);
-    // SAFETY: pool_info and its sizes outlive the call.
-    res.descriptor_pool = unsafe { d.create_descriptor_pool(&pool_info, None) }?;
-    let layouts = [res.descriptor_layout];
-    let set_info = vk::DescriptorSetAllocateInfo::default()
-        .descriptor_pool(res.descriptor_pool)
-        .set_layouts(&layouts);
-    // SAFETY: set_info outlives the call; the pool holds one such set.
-    let descriptor_set = unsafe { d.allocate_descriptor_sets(&set_info) }?[0];
-    let image_infos = [vk::DescriptorImageInfo::default()
-        .sampler(res.sampler)
-        .image_view(res.texture_view)
-        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-    let writes = [
-        vk::WriteDescriptorSet::default()
-            .dst_set(descriptor_set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-            .image_info(&image_infos),
-        vk::WriteDescriptorSet::default()
-            .dst_set(descriptor_set)
-            .dst_binding(1)
-            .descriptor_type(vk::DescriptorType::SAMPLER)
-            .image_info(&image_infos),
-    ];
-    // SAFETY: writes and the image info they borrow outlive the call, and
-    // the set is not in use yet.
-    unsafe { d.update_descriptor_sets(&writes, &[]) };
+    Ok(unsafe { d.create_descriptor_set_layout(&layout_info, None) }?)
+}
 
-    // Pipeline from the translated WGSL, with the vertex layout
-    // `pack_vertices` writes and the depth state the scene promises.
-    let words = wgsl_to_spirv(TEXTURED_WGSL)?;
-    let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+/// The scene's sampler: nearest both ways, clamped, as a CPU frame or
+/// guest texture presented 1:1 or scaled by the quad wants.
+fn create_sampler(d: &ash::Device) -> Result<vk::Sampler, VulkanError> {
+    let sampler_info = vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::NEAREST)
+        .min_filter(vk::Filter::NEAREST)
+        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+    // SAFETY: sampler_info outlives the call.
+    Ok(unsafe { d.create_sampler(&sampler_info, None) }?)
+}
+
+/// Build the cached pipeline for a target at `extent` drawn through
+/// `render_pass`. Partial creation frees exactly what was made, the
+/// same contract `DrawResources` gives a scene.
+pub(crate) fn create_scene_pipeline(
+    device: &Device,
+    extent: vk::Extent2D,
+    render_pass: vk::RenderPass,
+) -> Result<ScenePipeline, VulkanError> {
+    check_target_extent(device, extent.width, extent.height)?;
+    let d = device.handle();
+    let mut res = DrawResources::new(d);
+    res.descriptor_layout = create_descriptor_layout(d)?;
+    res.sampler = create_sampler(d)?;
+    create_textured_pipeline(d, extent, render_pass, res.descriptor_layout, &mut res)?;
+    // The cache takes the handles; the scratch owner must not destroy
+    // them on its way out.
+    Ok(ScenePipeline {
+        device: d.clone(),
+        extent,
+        render_pass,
+        descriptor_layout: std::mem::replace(
+            &mut res.descriptor_layout,
+            vk::DescriptorSetLayout::null(),
+        ),
+        sampler: std::mem::replace(&mut res.sampler, vk::Sampler::null()),
+        shader_module: std::mem::replace(&mut res.shader_module, vk::ShaderModule::null()),
+        pipeline_layout: std::mem::replace(&mut res.pipeline_layout, vk::PipelineLayout::null()),
+        pipeline: std::mem::replace(&mut res.pipeline, vk::Pipeline::null()),
+    })
+}
+
+/// Create the textured pipeline into `res` against `descriptor_layout`:
+/// shader module from the cached SPIR-V, pipeline layout, then the
+/// pipeline with the vertex layout `pack_vertices` writes and the
+/// depth state the scene promises.
+fn create_textured_pipeline(
+    d: &ash::Device,
+    extent: vk::Extent2D,
+    render_pass: vk::RenderPass,
+    descriptor_layout: vk::DescriptorSetLayout,
+    res: &mut DrawResources,
+) -> Result<(), VulkanError> {
+    let words = textured_spirv()?;
+    let module_info = vk::ShaderModuleCreateInfo::default().code(words);
     // SAFETY: module_info and the words it borrows outlive the call.
     res.shader_module = unsafe { d.create_shader_module(&module_info, None) }?;
-    let set_layouts = [res.descriptor_layout];
+    let set_layouts = [descriptor_layout];
     let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
     // SAFETY: pipeline_layout_info outlives the call.
     res.pipeline_layout = unsafe { d.create_pipeline_layout(&pipeline_layout_info, None) }?;
@@ -1133,9 +1165,130 @@ pub(crate) fn create_scene(
     res.pipeline =
         unsafe { d.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None) }
             .map_err(|(_, e)| VulkanError::from(e))?[0];
+    Ok(())
+}
+
+/// Create a scene's resources for a target at `extent` drawn through
+/// `render_pass`, whose attachment formats the pipeline therefore
+/// matches. The texture itself is RGBA8 whatever the target format is,
+/// as guest textures arrive decoded that way.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_scene(
+    device: &Device,
+    extent: vk::Extent2D,
+    render_pass: vk::RenderPass,
+    vertices: &[SceneVertex],
+    texture_width: u32,
+    texture_height: u32,
+    texture_rgba: &[u8],
+    cached: Option<&ScenePipeline>,
+) -> Result<SceneDraw, VulkanError> {
+    check_scene(
+        device,
+        vertices,
+        texture_width,
+        texture_height,
+        texture_rgba,
+    )?;
+    check_target_extent(device, extent.width, extent.height)?;
+    let d = device.handle();
+    let mut res = DrawResources::new(d);
+
+    (res.texture_image, res.texture_memory, res.texture_view) = create_image(
+        device,
+        texture_width,
+        texture_height,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let sampler = match cached {
+        Some(cache) => cache.sampler,
+        None => {
+            res.sampler = create_sampler(d)?;
+            res.sampler
+        }
+    };
+
+    // Vertex buffer and texture staging, both written once by the CPU.
+    let packed = pack_vertices(vertices);
+    (res.vertex_buffer, res.vertex_memory) = host_buffer(
+        device,
+        packed.len() as u64,
+        vk::BufferUsageFlags::VERTEX_BUFFER,
+    )?;
+    write_host(device, res.vertex_memory, &packed)?;
+    (res.staging_buffer, res.staging_memory) = host_buffer(
+        device,
+        texture_rgba.len() as u64,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+    )?;
+    write_host(device, res.staging_memory, texture_rgba)?;
+
+    // Descriptors: binding 0 is the texture, binding 1 its sampler, as
+    // in the WGSL. The layout itself comes from the cache when the
+    // caller keeps one.
+    let descriptor_layout = match cached {
+        Some(cache) => cache.descriptor_layout,
+        None => {
+            res.descriptor_layout = create_descriptor_layout(d)?;
+            res.descriptor_layout
+        }
+    };
+    let pool_sizes = [
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(1),
+        vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::SAMPLER)
+            .descriptor_count(1),
+    ];
+    let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .pool_sizes(&pool_sizes)
+        .max_sets(1);
+    // SAFETY: pool_info and its sizes outlive the call.
+    res.descriptor_pool = unsafe { d.create_descriptor_pool(&pool_info, None) }?;
+    let layouts = [descriptor_layout];
+    let set_info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(res.descriptor_pool)
+        .set_layouts(&layouts);
+    // SAFETY: set_info outlives the call; the pool holds one such set.
+    let descriptor_set = unsafe { d.allocate_descriptor_sets(&set_info) }?[0];
+    let image_infos = [vk::DescriptorImageInfo::default()
+        .sampler(sampler)
+        .image_view(res.texture_view)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let writes = [
+        vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(&image_infos),
+        vk::WriteDescriptorSet::default()
+            .dst_set(descriptor_set)
+            .dst_binding(1)
+            .descriptor_type(vk::DescriptorType::SAMPLER)
+            .image_info(&image_infos),
+    ];
+    // SAFETY: writes and the image info they borrow outlive the call, and
+    // the set is not in use yet.
+    unsafe { d.update_descriptor_sets(&writes, &[]) };
+
+    // The pipeline comes from the cache when the caller keeps one;
+    // only the per-frame texture, buffers and descriptor set above
+    // are created per scene either way.
+    let (pipeline, pipeline_layout) = match cached {
+        Some(cache) => (cache.pipeline, cache.pipeline_layout),
+        None => {
+            create_textured_pipeline(d, extent, render_pass, descriptor_layout, &mut res)?;
+            (res.pipeline, res.pipeline_layout)
+        }
+    };
 
     Ok(SceneDraw {
         res,
+        pipeline,
+        pipeline_layout,
         descriptor_set,
         vertex_count: vertices.len() as u32,
         texture_width,
@@ -1249,11 +1402,11 @@ impl SceneDraw {
                 })
                 .clear_values(&clears);
             d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
-            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.res.pipeline);
+            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
             d.cmd_bind_descriptor_sets(
                 command,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.res.pipeline_layout,
+                self.pipeline_layout,
                 0,
                 &[self.descriptor_set],
                 &[],
@@ -1435,6 +1588,7 @@ fn draw_textured_scene_format(
         texture_width,
         texture_height,
         texture_rgba,
+        None,
     )?;
 
     // Record the scene, then copy the target out.
@@ -1590,6 +1744,40 @@ mod tests {
     }
 
     #[test]
+    fn the_textured_spirv_is_translated_once_and_shared() {
+        let first = textured_spirv().expect("textured WGSL translates");
+        let second = textured_spirv().expect("cached translation");
+        assert_eq!(first.first(), Some(&0x0723_0203));
+        assert!(std::ptr::eq(first, second), "the same cached words");
+    }
+
+    #[test]
+    fn a_cached_pipeline_matches_only_its_extent_and_render_pass() {
+        use ash::vk::Handle;
+        let extent = vk::Extent2D {
+            width: 960,
+            height: 544,
+        };
+        let pass = vk::RenderPass::from_raw(7);
+        assert!(pipeline_matches(extent, pass, extent, pass));
+        assert!(!pipeline_matches(
+            extent,
+            pass,
+            vk::Extent2D {
+                width: 544,
+                height: 960
+            },
+            pass
+        ));
+        assert!(!pipeline_matches(
+            extent,
+            pass,
+            extent,
+            vk::RenderPass::from_raw(8)
+        ));
+    }
+
+    #[test]
     fn vertices_pack_position_then_uv_at_the_pipeline_stride() {
         let packed = pack_vertices(&[vertex(1.0, -2.0, 0.25, 0.75)]);
         assert_eq!(packed.len(), VERTEX_STRIDE as usize);
@@ -1673,6 +1861,97 @@ mod tests {
                     };
                     assert_eq!(texel, expected, "texel {index}");
                 }
+            }
+            Err(VulkanError::LoaderUnavailable(why)) => {
+                eprintln!("no usable Vulkan on this host - skipping: {why}");
+            }
+            Err(VulkanError::NoGraphicsDevice) => {
+                eprintln!("Vulkan present but no graphics device - skipping");
+            }
+            Err(other) => panic!("Vulkan device open failed: {other}"),
+        }
+    }
+
+    /// Two scenes through one cached pipeline bind the very same
+    /// pipeline and own none of it: dropping a scene must not destroy
+    /// what the next present still draws through. Hosts without
+    /// Vulkan skip.
+    #[test]
+    fn the_host_reuses_one_cached_pipeline_across_scenes() {
+        match Device::open() {
+            Ok(device) => {
+                let (depth_format, _) = device_depth_format(&device).expect("a depth format");
+                let attachments = [
+                    vk::AttachmentDescription::default()
+                        .format(vk::Format::R8G8B8A8_UNORM)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .initial_layout(vk::ImageLayout::UNDEFINED)
+                        .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+                    vk::AttachmentDescription::default()
+                        .format(depth_format)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                        .initial_layout(vk::ImageLayout::UNDEFINED)
+                        .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+                ];
+                let colour_refs = [vk::AttachmentReference::default()
+                    .attachment(0)
+                    .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+                let depth_ref = vk::AttachmentReference::default()
+                    .attachment(1)
+                    .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+                let subpasses = [vk::SubpassDescription::default()
+                    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                    .color_attachments(&colour_refs)
+                    .depth_stencil_attachment(&depth_ref)];
+                let pass_info = vk::RenderPassCreateInfo::default()
+                    .attachments(&attachments)
+                    .subpasses(&subpasses);
+                let d = device.handle();
+                // SAFETY: pass_info and everything it borrows outlive
+                // the call; the pass is destroyed below, after the
+                // cache built against it.
+                let render_pass =
+                    unsafe { d.create_render_pass(&pass_info, None) }.expect("render pass");
+                let extent = vk::Extent2D {
+                    width: 8,
+                    height: 4,
+                };
+                let cache =
+                    create_scene_pipeline(&device, extent, render_pass).expect("cached pipeline");
+                assert!(cache.matches(extent, render_pass));
+                let vertices = [
+                    vertex(-1.0, -1.0, 0.5, 0.25),
+                    vertex(3.0, -1.0, 0.5, 0.25),
+                    vertex(-1.0, 3.0, 0.5, 0.25),
+                ];
+                let texture = [255, 0, 0, 255];
+                for _ in 0..2 {
+                    let scene = create_scene(
+                        &device,
+                        extent,
+                        render_pass,
+                        &vertices,
+                        1,
+                        1,
+                        &texture,
+                        Some(&cache),
+                    )
+                    .expect("scene through the cache");
+                    assert_eq!(scene.pipeline, cache.pipeline);
+                    assert_eq!(scene.pipeline_layout, cache.pipeline_layout);
+                    assert_eq!(scene.res.pipeline, vk::Pipeline::null());
+                    assert_eq!(scene.res.sampler, vk::Sampler::null());
+                    assert_eq!(scene.res.descriptor_layout, vk::DescriptorSetLayout::null());
+                    drop(scene);
+                }
+                drop(cache);
+                // SAFETY: nothing was submitted, and the cache built
+                // against this pass is gone above.
+                unsafe { d.destroy_render_pass(render_pass, None) };
             }
             Err(VulkanError::LoaderUnavailable(why)) => {
                 eprintln!("no usable Vulkan on this host - skipping: {why}");

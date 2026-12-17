@@ -12,7 +12,10 @@
 
 use ash::vk;
 
-use super::draw::{SceneDraw, check_scene, create_image, create_scene, device_depth_format};
+use super::draw::{
+    SceneDraw, ScenePipeline, check_scene, create_image, create_scene, create_scene_pipeline,
+    device_depth_format,
+};
 use super::{Device, VulkanError, choose_index, enumerate};
 #[cfg(target_os = "android")]
 use super::open_instance;
@@ -190,6 +193,10 @@ pub struct Presentation {
     /// The last presented scene's resources, kept until the frame fence
     /// or a device idle proves its submission finished.
     pending_scene: Option<SceneDraw>,
+    /// The textured scene's static pipeline, cached across presents
+    /// for the live swapchain's extent and render pass; dropped on
+    /// resize, which idles the device first.
+    scene_pipeline: Option<ScenePipeline>,
     surface_loader: ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
     device: Device,
@@ -216,6 +223,9 @@ impl Presentation {
         }
         self.device.wait_idle()?;
         self.retire_scene_after_idle();
+        // The recreated swapchain brings a new render pass, so the
+        // cached pipeline no longer matches its target.
+        self.scene_pipeline = None;
         let old = self.swapchain.take();
         let old_handle = old.as_ref().map_or(vk::SwapchainKHR::null(), |o| o.handle);
         match create_swapchain(
@@ -305,7 +315,10 @@ impl Presentation {
     /// before anything is acquired, and the scene's resources are
     /// created before the acquire too, so a failure never holds an
     /// image. They are kept until the next frame's fence wait, a
-    /// resize or drop proves the submission finished.
+    /// resize or drop proves the submission finished. The static
+    /// pipeline is cached across presents, and on a cache hit the
+    /// per-frame resources are created before the fence wait so the
+    /// CPU work overlaps the previous frame on the GPU.
     #[allow(clippy::too_many_arguments)]
     pub fn present_scene(
         &mut self,
@@ -340,21 +353,21 @@ impl Presentation {
                 "presentation frame could not recover; reopen it",
             ));
         }
-        // The previous scene's resources may only go once its submit
-        // finished; the fence wait in `present_frame` then passes at
-        // once, its fence not yet reset.
-        let fence = self
-            .frame
+        // Pacing: on a cache hit the scene's per-frame resources are
+        // created before the fence wait, so that CPU work overlaps
+        // the previous frame still on the GPU; only retiring the
+        // previous scene waits for its submit. A cache miss replaces
+        // the pipeline the previous submit may still use, so it waits
+        // first, exactly as every frame used to.
+        let cache_hit = self
+            .scene_pipeline
             .as_ref()
-            .expect("frame lives with the presentation")
-            .fence;
-        // SAFETY: the fence came from this device and stays live here.
-        unsafe {
-            self.device
-                .handle()
-                .wait_for_fences(&[fence], true, u64::MAX)
-        }?;
-        self.retire_scene_after_idle();
+            .is_some_and(|cache| cache.matches(extent, render_pass));
+        if !cache_hit {
+            self.wait_frame_fence()?;
+            self.retire_scene_after_idle();
+            self.scene_pipeline = Some(create_scene_pipeline(&self.device, extent, render_pass)?);
+        }
         let mut scene = create_scene(
             &self.device,
             extent,
@@ -363,7 +376,17 @@ impl Presentation {
             texture_width,
             texture_height,
             texture_rgba,
+            self.scene_pipeline.as_ref(),
         )?;
+        if cache_hit {
+            // The previous scene's resources may only go once its
+            // submit finished; the fence wait in `present_frame` then
+            // passes at once, its fence not yet reset.
+            // On error the new scene drops unsubmitted, destroying
+            // only its own per-frame resources.
+            self.wait_frame_fence()?;
+            self.retire_scene_after_idle();
+        }
         // From here a submission may use the scene; it is stored either
         // way and retired only after a fence wait or device idle.
         scene.submitted = true;
@@ -380,6 +403,24 @@ impl Presentation {
         });
         self.pending_scene = Some(scene);
         presented
+    }
+
+    /// Wait the one frame's fence: the previous submit is done, so
+    /// its command buffer, semaphore, scene resources and cached
+    /// pipeline may be reused or replaced.
+    fn wait_frame_fence(&self) -> Result<(), VulkanError> {
+        let fence = self
+            .frame
+            .as_ref()
+            .expect("frame lives with the presentation")
+            .fence;
+        // SAFETY: the fence came from this device and stays live here.
+        unsafe {
+            self.device
+                .handle()
+                .wait_for_fences(&[fence], true, u64::MAX)
+        }?;
+        Ok(())
     }
 
     /// One acquire, record, submit and present cycle. `record` fills
@@ -420,15 +461,9 @@ impl Presentation {
         // The previous submit must be done before its command buffer,
         // semaphore and fence are reused, and before the previous
         // scene's resources are dropped.
-        let fence = self
-            .frame
-            .as_ref()
-            .expect("frame lives with the presentation")
-            .fence;
-        let d = self.device.handle().clone();
-        // SAFETY: the fence came from this device and stays live here.
-        unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }?;
+        self.wait_frame_fence()?;
         self.retire_scene_after_idle();
+        let d = self.device.handle().clone();
         let frame = self
             .frame
             .as_mut()
@@ -698,6 +733,7 @@ impl Presentation {
             swapchain: Some(swapchain),
             frame: Some(frame),
             pending_scene: None,
+            scene_pipeline: None,
             surface_loader: surface_loader.clone(),
             surface,
             device,
@@ -715,6 +751,9 @@ impl Drop for Presentation {
             // resources; nothing else here may go first.
             drop(self.pending_scene.take());
         }
+        // The device is idle (or the scene drop above idled it), so
+        // nothing submitted through the cached pipeline still runs.
+        drop(self.scene_pipeline.take());
         if let Some(frame) = self.frame.take() {
             // The device is idle, so the frame's submit and present are
             // done; the device and instance drop after this.
