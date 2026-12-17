@@ -15,7 +15,11 @@
 //! picture. Colour targets and depth-stencil surfaces are both
 //! retained across frames, so a pass composing onto an earlier
 //! target and a pass loading an earlier depth hand-off start
-//! from what the guest left there, not from a clear.
+//! from what the guest left there, not from a clear. A later
+//! pass sampling an earlier depth or stencil plane by its exact
+//! guest descriptor samples the retained surface converted to
+//! the format that descriptor declares, never the guest bytes
+//! the GPU never wrote.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -51,9 +55,9 @@ pub enum IneligibleReason {
     TargetGamma,
     /// The target is multisampled or stores an MSAA resolve.
     TargetMsaa,
-    /// The scene loads or stores depth-stencil, but this device
-    /// cannot transfer the chosen depth format, so the surface
-    /// cannot be retained exactly.
+    /// The scene loads, stores or samples depth-stencil, but
+    /// this device cannot transfer or sample the chosen depth
+    /// format, so the surface cannot be retained exactly.
     DepthLoad,
     /// A draw carries no recompiled guest shader pair.
     DrawWithoutGxp,
@@ -76,8 +80,9 @@ pub enum IneligibleReason {
     Attribute,
     /// The index buffer does not name whole triangles in range.
     Index,
-    /// A bound texture is not an ordinary 2D RGBA8 image, or samples
-    /// the scene's own colour or depth target.
+    /// A bound texture is not an ordinary 2D RGBA8 image, samples
+    /// the scene's own colour or depth target, or names an
+    /// earlier depth or stencil plane inexactly.
     Texture,
     /// A sampler state has no exact Vulkan spelling here.
     SamplerState,
@@ -701,7 +706,8 @@ struct SamplerKey {
     max_lod_bits: u32,
 }
 
-/// One texture image a scene uploads, deduplicated within the scene.
+/// One texture image a scene uploads or converts, deduplicated
+/// within the scene.
 struct PlannedTexture {
     width: u32,
     height: u32,
@@ -709,9 +715,52 @@ struct PlannedTexture {
     format: vk::Format,
     /// Level-0 decoded bytes, kept so a dedupe hit is verified against
     /// the actual pixels rather than trusting the texture key alone.
+    /// Empty for a depth conversion, whose dedupe names its spec
+    /// and source image instead.
     source: Vec<u8>,
     /// Staging offset and byte length of every mip level, level 0 first.
     copies: Vec<(u64, u32, u32)>,
+    /// The retained depth-stencil surface this image is converted
+    /// from before the pass, when the binding samples one.
+    depth_sample: Option<DepthSamplePlan>,
+}
+
+/// One depth conversion planned whole: the guest texel shape,
+/// the retained surface it reads (resting in transfer-source
+/// layout, as a load source does) and the cached conversion
+/// pipeline that writes it.
+struct DepthSamplePlan {
+    spec: DepthSampleSpec,
+    source: vk::Image,
+    source_format: vk::Format,
+    convert: usize,
+}
+
+/// One cached depth-conversion pipeline, by spec and output
+/// format: its descriptor layout, module, layout, pipeline
+/// and the single-attachment render pass it draws through.
+struct CachedDepthConvert {
+    spec: DepthSampleSpec,
+    format: vk::Format,
+    set_layout: vk::DescriptorSetLayout,
+    module: vk::ShaderModule,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    render_pass: vk::RenderPass,
+}
+
+impl CachedDepthConvert {
+    fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and every
+        // handle here was created on it by `depth_convert`.
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_shader_module(self.module, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+            device.destroy_render_pass(self.render_pass, None);
+        }
+    }
 }
 
 /// One draw, planned whole before any Vulkan object for the scene
@@ -996,10 +1045,13 @@ fn depth_intent(
 /// device; the renderer instantiates it with `DepthImage` and
 /// destroys through the callback every removal goes through.
 ///
-/// Two stores serve one chain: staged stores land in a pending
-/// store a later load pass in the same chain already reads, and
-/// only a chain that drew whole commits them here. A refused
-/// chain discards its pending store and invalidates the named
+/// Three stores serve one chain: staged stores land in a
+/// pending store a later load pass in the same chain already
+/// reads, and only a chain that drew whole commits them here;
+/// a surface a later pass samples but the guest never stored
+/// lands in a sampled store that lives for the chain alone,
+/// so sampling it never makes it loadable across frames. A
+/// refused chain discards both and invalidates the named
 /// surfaces, because the software chain drew that frame instead.
 /// Bounded like the colour store: past the cap the store clears
 /// wholesale at commit, never under a live chain, and untouched
@@ -1016,6 +1068,10 @@ struct DepthStore<T> {
 
 struct DepthEntry<T> {
     payload: T,
+    /// The separate stencil plane's guest address, 0 when the
+    /// surface has none: invalidation and stencil sampling name
+    /// the surface by it, the key names only the depth plane.
+    stencil_addr: u32,
     bytes: usize,
     touched: u64,
     seq: u64,
@@ -1027,6 +1083,18 @@ fn depth_guest_bytes(key: DepthKey) -> u64 {
     (key.1 as u64)
         .saturating_mul(key.2 as u64)
         .saturating_mul(4)
+}
+
+/// A retained surface's stencil plane extent: one byte a texel.
+fn stencil_guest_bytes(key: DepthKey) -> u64 {
+    (key.1 as u64).saturating_mul(key.2 as u64)
+}
+
+/// Whether either plane of the surface `key` and `stencil_addr`
+/// name overlaps a guest range.
+fn surface_overlaps(key: DepthKey, stencil_addr: u32, addr: u32, range: u64) -> bool {
+    ranges_overlap(addr, range, key.0, depth_guest_bytes(key))
+        || ranges_overlap(addr, range, stencil_addr, stencil_guest_bytes(key))
 }
 
 impl<T> DepthStore<T> {
@@ -1074,8 +1142,15 @@ impl<T> DepthStore<T> {
     /// and invalidate overlapping ones, but enforce no cap - a
     /// later pass in the chain may still load what was staged,
     /// and the cap is a commit-time bound.
-    fn stage(&mut self, key: DepthKey, payload: T, bytes: usize, destroy: &mut dyn FnMut(T)) {
-        self.invalidate_overlapping(key, destroy);
+    fn stage(
+        &mut self,
+        key: DepthKey,
+        stencil_addr: u32,
+        payload: T,
+        bytes: usize,
+        destroy: &mut dyn FnMut(T),
+    ) {
+        self.invalidate_overlapping(key, stencil_addr, destroy);
         if let Some(old) = self.entries.remove(&key) {
             self.bytes -= old.bytes;
             destroy(old.payload);
@@ -1087,6 +1162,7 @@ impl<T> DepthStore<T> {
             key,
             DepthEntry {
                 payload,
+                stencil_addr,
                 bytes,
                 touched: self.frame,
                 seq,
@@ -1098,8 +1174,15 @@ impl<T> DepthStore<T> {
     /// surface larger than the whole cap is not kept, and still
     /// invalidates what it overwrote; past the cap the store
     /// clears wholesale rather than evicting under a live chain.
-    fn record(&mut self, key: DepthKey, payload: T, bytes: usize, destroy: &mut dyn FnMut(T)) {
-        self.invalidate_overlapping(key, destroy);
+    fn record(
+        &mut self,
+        key: DepthKey,
+        stencil_addr: u32,
+        payload: T,
+        bytes: usize,
+        destroy: &mut dyn FnMut(T),
+    ) {
+        self.invalidate_overlapping(key, stencil_addr, destroy);
         if bytes > DEPTH_RETAINED_CAP {
             if let Some(old) = self.entries.remove(&key) {
                 self.bytes -= old.bytes;
@@ -1122,6 +1205,7 @@ impl<T> DepthStore<T> {
             key,
             DepthEntry {
                 payload,
+                stencil_addr,
                 bytes,
                 touched: self.frame,
                 seq,
@@ -1148,12 +1232,11 @@ impl<T> DepthStore<T> {
     ) {
         let dropped: Vec<DepthKey> = self
             .entries
-            .keys()
-            .filter(|key| {
-                Some(**key) != except
-                    && ranges_overlap(addr, range, key.0, depth_guest_bytes(**key))
+            .iter()
+            .filter(|(key, entry)| {
+                Some(**key) != except && surface_overlaps(**key, entry.stencil_addr, addr, range)
             })
-            .copied()
+            .map(|(key, _)| *key)
             .collect();
         for key in dropped {
             if let Some(entry) = self.entries.remove(&key) {
@@ -1166,20 +1249,30 @@ impl<T> DepthStore<T> {
     /// Drop the surfaces a new store at `key` overwrites: any
     /// other retained surface whose guest range it overlaps is
     /// no longer what that address holds.
-    fn invalidate_overlapping(&mut self, key: DepthKey, destroy: &mut dyn FnMut(T)) {
+    fn invalidate_overlapping(
+        &mut self,
+        key: DepthKey,
+        stencil_addr: u32,
+        destroy: &mut dyn FnMut(T),
+    ) {
         let dropped: Vec<DepthKey> = self
             .entries
-            .keys()
-            .filter(|other| {
+            .iter()
+            .filter(|(other, entry)| {
                 **other != key
-                    && ranges_overlap(
+                    && (surface_overlaps(
+                        **other,
+                        entry.stencil_addr,
                         key.0,
                         depth_guest_bytes(key),
-                        other.0,
-                        depth_guest_bytes(**other),
-                    )
+                    ) || surface_overlaps(
+                        **other,
+                        entry.stencil_addr,
+                        stencil_addr,
+                        stencil_guest_bytes(key),
+                    ))
             })
-            .copied()
+            .map(|(other, _)| *other)
             .collect();
         for other in dropped {
             if let Some(entry) = self.entries.remove(&other) {
@@ -1234,15 +1327,22 @@ fn depth_load<'a, T>(
 fn stage_depth<T>(
     pending: &mut DepthStore<T>,
     committed: &mut DepthStore<T>,
+    sampled: &mut DepthStore<T>,
     retained: &mut RetainedTargets,
     key: DepthKey,
+    stencil_addr: u32,
     payload: T,
     bytes: usize,
     destroy: &mut dyn FnMut(T),
 ) {
-    pending.stage(key, payload, bytes, destroy);
-    committed.invalidate_overlapping(key, destroy);
+    pending.stage(key, stencil_addr, payload, bytes, destroy);
+    committed.invalidate_overlapping(key, stencil_addr, destroy);
+    // The stored surface is the newest at its planes: an older
+    // surface kept only for a sample there no longer answers.
+    sampled.invalidate_range(key.0, depth_guest_bytes(key), destroy);
+    sampled.invalidate_range(stencil_addr, stencil_guest_bytes(key), destroy);
     retained.invalidate_range(key.0, depth_guest_bytes(key));
+    retained.invalidate_range(stencil_addr, stencil_guest_bytes(key));
 }
 
 /// Retire the surfaces a drawn colour target overwrites:
@@ -1261,14 +1361,17 @@ fn stage_depth<T>(
 fn colour_written<T>(
     pending: &mut DepthStore<T>,
     committed: &mut DepthStore<T>,
+    sampled: &mut DepthStore<T>,
     retained: &mut RetainedTargets,
     addr: u32,
     range: u64,
     keep_pending: Option<DepthKey>,
+    keep_sampled: Option<DepthKey>,
     destroy: &mut dyn FnMut(T),
 ) {
     pending.invalidate_range_except(addr, range, keep_pending, destroy);
     committed.invalidate_range(addr, range, destroy);
+    sampled.invalidate_range_except(addr, range, keep_sampled, destroy);
     retained.invalidate_range(addr, range);
 }
 
@@ -1307,7 +1410,8 @@ fn commit_depth<T>(
 ) {
     for (key, entry) in pending.drain() {
         retained.invalidate_range(key.0, depth_guest_bytes(key));
-        committed.record(key, entry.payload, entry.bytes, destroy);
+        retained.invalidate_range(entry.stencil_addr, stencil_guest_bytes(key));
+        committed.record(key, entry.stencil_addr, entry.payload, entry.bytes, destroy);
     }
 }
 
@@ -1341,9 +1445,235 @@ fn mark_superseded(ranges: &[(u32, u64)], live: &mut [bool], addr: u32, range: u
     }
 }
 
+/// Which plane of a retained depth-stencil surface a texture
+/// binding names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DepthPlane {
+    Depth,
+    Stencil,
+}
+
+/// A guest texture descriptor that names a depth or stencil
+/// plane exactly: the base format and swizzle selector the
+/// conversion must reproduce. The formats are the ones a depth
+/// surface is sampled through, as the CPU decode spells them:
+/// `F32`/`F32M` (0x12/0x13, one float lane routed by SWIZZLE1)
+/// and `X8U24` (0x15, a stencil byte over a 24-bit depth,
+/// routed by SWIZZLE2) for the depth plane, and `U8` (0x00,
+/// SWIZZLE1) for a separate stencil plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DepthSampleSpec {
+    plane: DepthPlane,
+    base_format: u32,
+    selector: u32,
+}
+
+impl DepthSampleSpec {
+    /// Whether the conversion reads the stencil aspect.
+    fn needs_stencil(self) -> bool {
+        self.plane == DepthPlane::Stencil || self.base_format == 0x15
+    }
+
+    /// Whether the conversion reads the depth aspect.
+    fn needs_depth(self) -> bool {
+        self.plane == DepthPlane::Depth
+    }
+}
+
+/// The depth-sample spec a texture descriptor declares, or
+/// `None` when it is not the exact shape of a plane sample:
+/// one face, one level (a depth surface has no mip chain to
+/// read), guest bytes nothing wrote (the witness that the
+/// surface lives on the GPU, as for a rendered target), no
+/// gamma decode, no compressed or planar payload, and the
+/// tight row pitch of the plane it names. A descriptor that
+/// fails any of these is an ordinary texture or a
+/// reinterpretation, never a plane sample.
+fn depth_sample_spec(texture: &GxmTexture) -> Option<DepthSampleSpec> {
+    if texture.faces != 1
+        || texture.levels > 1
+        || !texture.guest_bytes_unwritten
+        || texture.gamma
+        || texture.texel != TexelSeam::Rgba8
+        || texture.width == 0
+        || texture.height == 0
+        || texture.compressed.is_some()
+        || texture.raw.is_some()
+        || texture.planar_yuv.is_some()
+    {
+        return None;
+    }
+    let selector = (texture.swizzle >> 12) & 0x7;
+    let (plane, row_bytes) = match texture.base_format {
+        0x12 | 0x13 => (DepthPlane::Depth, texture.width.checked_mul(4)?),
+        // X8U24 names its two lanes SD or DS; no other selector
+        // is established for it.
+        0x15 if selector <= 1 => (DepthPlane::Depth, texture.width.checked_mul(4)?),
+        0x00 => (DepthPlane::Stencil, texture.width),
+        _ => return None,
+    };
+    if texture.row_bytes != row_bytes {
+        return None;
+    }
+    Some(DepthSampleSpec {
+        plane,
+        base_format: texture.base_format,
+        selector,
+    })
+}
+
+/// The spec under which `texture` samples `earlier`'s depth or
+/// stencil plane exactly: the plane's own address, the
+/// extent the earlier pass rasterised at, and a descriptor
+/// `depth_sample_spec` accepts for that plane. The earlier
+/// colour target's own address is never a plane sample, even
+/// when a surface puts both there: which image the binding
+/// means is ambiguous, so the chain refuses it whole.
+fn exact_depth_sample(texture: &GxmTexture, earlier: &RenderScene) -> Option<DepthSampleSpec> {
+    let spec = depth_sample_spec(texture)?;
+    let target = earlier.target.as_ref()?;
+    if earlier.depth_addr == 0
+        || texture.width != target.width
+        || texture.height != target.height
+        || texture.data_addr == target.data_addr
+    {
+        return None;
+    }
+    let plane_addr = match spec.plane {
+        DepthPlane::Depth => earlier.depth_addr,
+        DepthPlane::Stencil => earlier.stencil_addr,
+    };
+    (texture.data_addr == plane_addr && plane_addr != 0).then_some(spec)
+}
+
+/// Which store a sampled surface was found in, newest first:
+/// a surface retained for sampling this chain, a store staged
+/// this chain, then the committed surface an earlier frame
+/// stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DepthSampleSource {
+    Sampled,
+    Pending,
+    Committed,
+}
+
+/// The retained surface a plane sample names, by plane
+/// address and exact extent, in newest-first store order.
+fn depth_sample_lookup<'a, T>(
+    sampled: &'a DepthStore<T>,
+    pending: &'a DepthStore<T>,
+    committed: &'a DepthStore<T>,
+    addr: u32,
+    width: u32,
+    height: u32,
+    plane: DepthPlane,
+) -> Option<(DepthSampleSource, DepthKey, &'a T)> {
+    let find = |store: &'a DepthStore<T>| {
+        store.entries.iter().find_map(|(key, entry)| {
+            let plane_addr = match plane {
+                DepthPlane::Depth => key.0,
+                DepthPlane::Stencil => entry.stencil_addr,
+            };
+            (plane_addr == addr && plane_addr != 0 && key.1 == width && key.2 == height)
+                .then_some((*key, &entry.payload))
+        })
+    };
+    find(sampled)
+        .map(|(key, payload)| (DepthSampleSource::Sampled, key, payload))
+        .or_else(|| find(pending).map(|(key, payload)| (DepthSampleSource::Pending, key, payload)))
+        .or_else(|| {
+            find(committed).map(|(key, payload)| (DepthSampleSource::Committed, key, payload))
+        })
+}
+
+/// The channel routing a conversion writes, as a WGSL
+/// expression over `d` (the depth lane) and `s` (the stencil
+/// lane, normalised). The single-lane table is SWIZZLE1 as
+/// the CPU decode spells it; X8U24 routes its two lanes SD
+/// or DS over a depth quantised to the 24 bits the guest
+/// texel holds.
+fn depth_convert_routing(spec: DepthSampleSpec) -> String {
+    let swizzle1 = |lane: &str| match spec.selector {
+        0 => format!("vec4<f32>({lane}, 0.0, 0.0, 1.0)"),
+        1 => format!("vec4<f32>({lane}, 0.0, 0.0, 0.0)"),
+        2 => format!("vec4<f32>({lane}, 1.0, 1.0, 1.0)"),
+        3 => format!("vec4<f32>({lane}, {lane}, {lane}, {lane})"),
+        4 => format!("vec4<f32>({lane}, {lane}, {lane}, 0.0)"),
+        5 => format!("vec4<f32>({lane}, {lane}, {lane}, 1.0)"),
+        6 => format!("vec4<f32>(0.0, 0.0, 0.0, {lane})"),
+        _ => format!("vec4<f32>(1.0, 1.0, 1.0, {lane})"),
+    };
+    match (spec.plane, spec.base_format) {
+        (DepthPlane::Stencil, _) => swizzle1("s"),
+        // F32M's sign bit is a flag over the magnitude; a stored
+        // depth is never negative, so the lane is the value.
+        (DepthPlane::Depth, 0x12 | 0x13) => swizzle1("d"),
+        (DepthPlane::Depth, _) if spec.selector == 1 => "vec4<f32>(d24, s, 0.0, 1.0)".to_string(),
+        (DepthPlane::Depth, _) => "vec4<f32>(s, d24, 0.0, 1.0)".to_string(),
+    }
+}
+
+/// The conversion shader for one spec: a fullscreen triangle
+/// loading each texel of the retained surface's depth and
+/// stencil aspects and writing the guest texel the binding
+/// declares. The stored depth is already the guest's window
+/// depth - the clip fixup writes the viewport mapping, not a
+/// range remap - so no re-encoding stands between the
+/// attachment and the sample.
+fn depth_convert_wgsl(spec: DepthSampleSpec) -> String {
+    let mut wgsl = String::new();
+    if spec.needs_depth() {
+        wgsl.push_str(
+            "@group(0) @binding(0) var depth_tex: texture_depth_2d;
+",
+        );
+    }
+    if spec.needs_stencil() {
+        wgsl.push_str(
+            "@group(0) @binding(1) var stencil_tex: texture_2d<u32>;
+",
+        );
+    }
+    wgsl.push_str(
+        "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+             let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+             return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+         }
+         @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+             let at = vec2<i32>(pos.xy);
+",
+    );
+    if spec.needs_depth() {
+        wgsl.push_str(
+            "    let d = textureLoad(depth_tex, at, 0);
+",
+        );
+        if spec.base_format == 0x15 {
+            wgsl.push_str(
+                "    let d24 = round(clamp(d, 0.0, 1.0) * 16777215.0) / 16777215.0;
+",
+            );
+        }
+    }
+    if spec.needs_stencil() {
+        wgsl.push_str(
+            "    let s = f32(textureLoad(stencil_tex, at, 0).r) / 255.0;
+",
+        );
+    }
+    wgsl.push_str(&format!(
+        "    return {};
+}}
+",
+        depth_convert_routing(spec)
+    ));
+    wgsl
+}
+
 /// One retained depth-stencil image and its memory. The image
-/// rests in transfer-source layout between hand-offs; copies
-/// are its only use, so it keeps no view.
+/// rests in transfer-source layout between uses; a conversion
+/// reads it through a view made for that scene alone, so it
+/// keeps no view of its own.
 struct DepthImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -1375,6 +1705,16 @@ struct PlannedScene {
     /// The surface this scene's depth-stencil is stored under
     /// after the pass, when it FORCE_STOREs.
     depth_store: Option<DepthKey>,
+    /// The surface retained for a later pass in the chain to
+    /// sample, when the guest did not store it: staged in the
+    /// sampled store, never committed as a hand-off.
+    depth_sample_store: Option<DepthKey>,
+    /// The scene's separate stencil plane address, carried
+    /// into whichever store the surface stages in.
+    stencil_addr: u32,
+    /// Whether the retained image may carry sampled usage on
+    /// this device, so a later pass can convert from it.
+    depth_store_sampleable: bool,
     /// The colour target's guest range, whose write retires
     /// overlapping depth surfaces once the pass drew. A scene
     /// with no draws writes no colour surface - its clear is a
@@ -1434,10 +1774,14 @@ struct GxmState {
     render_passes: Option<RenderPasses>,
     clip: ClipVerdict,
     retained: RetainedTargets,
-    /// Committed depth-stencil surfaces, and the pending store a
-    /// chain stages into until it drew whole.
+    /// Committed depth-stencil surfaces, the pending store a
+    /// chain stages into until it drew whole, and the sampled
+    /// store holding surfaces a later pass in the chain samples
+    /// but the guest never stored.
     depth: DepthStore<DepthImage>,
     pending_depth: DepthStore<DepthImage>,
+    sampled_depth: DepthStore<DepthImage>,
+    depth_converts: Vec<CachedDepthConvert>,
 }
 
 impl Drop for GxmState {
@@ -1461,8 +1805,13 @@ impl Drop for GxmState {
                 passes.destroy(device);
             }
         }
+        for convert in &self.depth_converts {
+            convert.destroy(device);
+        }
         self.depth.discard(&mut |image| image.destroy(device));
         self.pending_depth
+            .discard(&mut |image| image.destroy(device));
+        self.sampled_depth
             .discard(&mut |image| image.destroy(device));
     }
 }
@@ -1492,6 +1841,8 @@ impl GxmSceneRenderer {
                 retained: RetainedTargets::new(),
                 depth: DepthStore::new(),
                 pending_depth: DepthStore::new(),
+                sampled_depth: DepthStore::new(),
+                depth_converts: Vec::new(),
             },
         }
     }
@@ -1510,7 +1861,11 @@ impl GxmSceneRenderer {
     /// retained surface it names, clearing when none is held,
     /// and a FORCE_STORE commits its surface for a later load,
     /// in this renderer only - guest memory is neither read nor
-    /// written. A scene with no draws is exactly its clear
+    /// written. A scene sampling a retained depth or stencil
+    /// plane by its exact descriptor samples that surface
+    /// converted; sampling its own depth target refuses, as
+    /// nothing retained answers for the pass in flight. A scene
+    /// with no draws is exactly its clear
     /// readback and neither loads nor stores depth nor disturbs
     /// a retained surface, as an empty pass produces no pass on
     /// the wgpu chain; a scene whose draws all skip still loads
@@ -1527,7 +1882,7 @@ impl GxmSceneRenderer {
         clear: [f32; 4],
     ) -> Result<GxmSceneOutcome, VulkanError> {
         self.begin_depth_frame();
-        match self.draw_scene_from(device, scene, ColourStart::Clear(clear)) {
+        match self.draw_scene_from(device, scene, ColourStart::Clear(clear), false) {
             Ok(outcome @ GxmSceneOutcome::Drawn(_)) => {
                 self.commit_pending_depth();
                 Ok(outcome)
@@ -1553,11 +1908,16 @@ impl GxmSceneRenderer {
         self.state.depth.begin_frame(&mut destroy);
         debug_assert!(self.state.pending_depth.entries.is_empty());
         self.state.pending_depth.discard(&mut destroy);
+        debug_assert!(self.state.sampled_depth.entries.is_empty());
+        self.state.sampled_depth.discard(&mut destroy);
     }
 
     /// Commit the pending depth stores of a chain that drew
     /// whole, in pass order and under the cap, retiring the
-    /// retained colour each store overwrites.
+    /// retained colour each store overwrites. Surfaces kept
+    /// only for a sample in the chain end with it: the guest
+    /// never stored them, so no later frame may load or sample
+    /// them as its own.
     fn commit_pending_depth(&mut self) {
         let device = self.state.device.clone();
         let mut destroy = |image: DepthImage| image.destroy(&device);
@@ -1567,17 +1927,21 @@ impl GxmSceneRenderer {
             &mut self.state.retained,
             &mut destroy,
         );
+        self.state.sampled_depth.discard(&mut destroy);
     }
 
     /// `draw_scene` from a named colour start: the chain's
     /// composition pass loads its target's earlier image instead of
     /// clearing it. The load bytes are that image's readback, row
-    /// major RGBA8 at the target extent.
+    /// major RGBA8 at the target extent. `retain_depth_sample`
+    /// keeps this pass's depth-stencil for a later pass in the
+    /// chain to sample, whether or not the guest stores it.
     fn draw_scene_from(
         &mut self,
         device: &Device,
         scene: &RenderScene,
         start: ColourStart,
+        retain_depth_sample: bool,
     ) -> Result<GxmSceneOutcome, VulkanError> {
         if let ColourStart::Clear(clear) = &start
             && !clear.iter().all(|channel| channel.is_finite())
@@ -1602,7 +1966,7 @@ impl GxmSceneRenderer {
                 "scene renderer caches belong to another Vulkan device",
             ));
         }
-        let planned = match self.plan_scene(device, scene, start) {
+        let planned = match self.plan_scene(device, scene, start, retain_depth_sample) {
             Ok(planned) => planned,
             Err(PlanError::Ineligible(reason)) => {
                 return Ok(GxmSceneOutcome::Ineligible(reason));
@@ -1632,10 +1996,15 @@ impl GxmSceneRenderer {
     /// samples a surface an earlier write replaced. A pass
     /// sampling an earlier target by its guest address samples
     /// that target's latest live readback, never the stale
-    /// guest bytes. The chain is strict:
-    /// named targets, no empty pass, no sampling an earlier depth
-    /// or stencil plane, and every scene eligible whole, or nothing
-    /// is handed back. One entry per scene is returned, so a
+    /// guest bytes, and a pass sampling an earlier depth or
+    /// stencil plane by its exact descriptor samples that
+    /// surface converted to the declared format: the writer
+    /// retains its depth-stencil for the chain when a later
+    /// pass names it, stored or not, and a surface an earlier
+    /// frame stored answers a sample in this one. The chain is
+    /// strict: named targets, no empty pass, no inexact plane
+    /// sample, and every scene eligible whole, or nothing is
+    /// handed back. One entry per scene is returned, so a
     /// composed target appears once per pass into it; only its
     /// latest entry is its final image.
     pub fn draw_chain(
@@ -1661,19 +2030,34 @@ impl GxmSceneRenderer {
         // from the outcome.
         let mut live: Vec<bool> = Vec::with_capacity(scenes.len());
         let mut ranges: Vec<(u32, u64)> = Vec::with_capacity(scenes.len());
-        for scene in scenes {
-            let substituted = match substitute_rendered(
-                scene,
-                &targets,
-                &live,
-                &mut self.state.retained,
-            ) {
-                Ok(substituted) => substituted,
-                Err(reason) => {
-                    self.invalidate_chain(scenes);
-                    return Ok(GxmChainOutcome::Ineligible(reason));
-                }
-            };
+        // Which passes a later pass samples the depth or stencil
+        // of, by exact descriptor: the writer retains its
+        // surface for the chain even when the guest never
+        // stores it, as the wgpu chain converts it after the
+        // pass that filled it.
+        let retain: Vec<bool> = scenes
+            .iter()
+            .enumerate()
+            .map(|(index, scene)| {
+                scenes[index + 1..].iter().any(|later| {
+                    later
+                        .draws
+                        .iter()
+                        .filter_map(|draw| draw.gxp.as_ref())
+                        .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
+                        .any(|bound| exact_depth_sample(&bound.tex, scene).is_some())
+                })
+            })
+            .collect();
+        for (index, scene) in scenes.iter().enumerate() {
+            let substituted =
+                match substitute_rendered(scene, &targets, &live, &mut self.state.retained) {
+                    Ok(substituted) => substituted,
+                    Err(reason) => {
+                        self.invalidate_chain(scenes);
+                        return Ok(GxmChainOutcome::Ineligible(reason));
+                    }
+                };
             let target = scene.target.as_ref().expect("chain shape checked");
             // Composition loads the target's latest image; a first
             // pass loads the image earlier frames left in this
@@ -1697,7 +2081,7 @@ impl GxmSceneRenderer {
                     !is_final && crate::gpu_state::rtt_clear_every_frame(),
                 ),
             };
-            match self.draw_scene_from(device, &substituted, start) {
+            match self.draw_scene_from(device, &substituted, start, retain[index]) {
                 Ok(GxmSceneOutcome::Drawn(rgba)) => {
                     let target = scene.target.as_ref().expect("chain shape checked");
                     targets.push(GxmChainTarget {
@@ -1719,6 +2103,13 @@ impl GxmSceneRenderer {
                         depth_store_range(scene, crate::gpu_state::zls_on())
                     {
                         mark_superseded(&ranges, &mut live, addr, range);
+                        // The store writes the stencil plane too.
+                        mark_superseded(
+                            &ranges,
+                            &mut live,
+                            scene.stencil_addr,
+                            (target.width as u64).saturating_mul(target.height as u64),
+                        );
                     }
                 }
                 Ok(GxmSceneOutcome::Ineligible(reason)) => {
@@ -1771,6 +2162,7 @@ impl GxmSceneRenderer {
         let device = self.state.device.clone();
         let mut destroy = |image: DepthImage| image.destroy(&device);
         self.state.pending_depth.discard(&mut destroy);
+        self.state.sampled_depth.discard(&mut destroy);
         for scene in scenes {
             if let Some(target) = &scene.target {
                 self.state.retained.invalidate(target);
@@ -2341,14 +2733,24 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
             .map(|bound| &bound.tex)
         {
             for earlier in &scenes[..index] {
-                // Depth and stencil planes are retained for a
-                // later load, never converted for a sampler, so
-                // sampling one refuses rather than reading the
-                // guest bytes the GPU never wrote.
+                // An exact depth or stencil plane sample is
+                // served from the retained surface, converted
+                // to the declared format. It is judged before
+                // the colour overlap below: a title allocates
+                // depth beside colour, so the plane's address
+                // lies inside the colour surface's range and a
+                // range match would claim it for the colour
+                // image. Any other overlap of a plane - an
+                // offset, another extent or format - refuses
+                // rather than reading the guest bytes the GPU
+                // never wrote.
+                if exact_depth_sample(texture, earlier).is_some() {
+                    continue;
+                }
                 let texture_bytes = (texture.row_bytes as u64)
                     .max((texture.width as u64).saturating_mul(4))
                     .saturating_mul(texture.height.max(1) as u64);
-                let plane_bytes = earlier
+                let (plane_width, plane_height) = earlier
                     .depth_extent
                     .or_else(|| {
                         earlier
@@ -2356,19 +2758,19 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                             .as_ref()
                             .map(|target| (target.width, target.height))
                     })
-                    .map_or(4, |(width, height)| {
-                        (width as u64)
-                            .saturating_mul(height as u64)
-                            .saturating_mul(4)
-                    });
-                if ranges_overlap(texture.data_addr, texture_bytes, earlier.depth_addr, plane_bytes)
-                    || ranges_overlap(
-                        texture.data_addr,
-                        texture_bytes,
-                        earlier.stencil_addr,
-                        plane_bytes,
-                    )
-                {
+                    .unwrap_or((1, 1));
+                let texels = (plane_width as u64).saturating_mul(plane_height as u64);
+                if ranges_overlap(
+                    texture.data_addr,
+                    texture_bytes,
+                    earlier.depth_addr,
+                    texels.saturating_mul(4),
+                ) || ranges_overlap(
+                    texture.data_addr,
+                    texture_bytes,
+                    earlier.stencil_addr,
+                    texels,
+                ) {
                     return Err(IneligibleReason::Texture);
                 }
                 let Some(earlier_target) = earlier.target.as_ref() else {
@@ -2454,6 +2856,13 @@ fn substitute_rendered(
             .iter_mut()
             .chain(Arc::make_mut(&mut gxp.vertex_textures).iter_mut())
         {
+            // A depth or stencil plane descriptor is never a
+            // colour sample: the retained surface answers it at
+            // plan time, converted, and substituting colour
+            // bytes here would claim the plane for an image.
+            if depth_sample_spec(&bound.tex).is_some() {
+                continue;
+            }
             // This chain's latest live image of the address wins;
             // failing that, the image an earlier frame left there
             // answers a sample whose guest bytes nothing wrote -
@@ -2608,6 +3017,7 @@ impl GxmSceneRenderer {
         device: &Device,
         scene: &RenderScene,
         start: ColourStart,
+        retain_depth_sample: bool,
     ) -> PlanResult<PlannedScene> {
         // Cache bounds clear wholesale between scenes, never mid-plan:
         // planned draws name pipelines by index, and the previous
@@ -2727,8 +3137,20 @@ impl GxmSceneRenderer {
             depth_load(&self.state.pending_depth, &self.state.depth, &key)
                 .map(|image| (key, image.image))
         });
-        if (intent.store.is_some() || depth_load.is_some())
-            && !device.format_features(depth_format).contains(
+        // A surface a later pass samples is retained for the
+        // chain whether or not the guest stores it, unless the
+        // store already retains it. An empty scene produces no
+        // pass and retains nothing, as it neither loads nor
+        // stores; a chain refuses empty passes whole, so only
+        // a drawn writer reaches this.
+        let depth_sample_store = (retain_depth_sample
+            && intent.store.is_none()
+            && scene.depth_addr != 0
+            && !scene.draws.is_empty())
+        .then(|| depth_key(scene.depth_addr, target.width, target.height, depth_format));
+        let depth_features = device.format_features(depth_format);
+        if (intent.store.is_some() || depth_load.is_some() || depth_sample_store.is_some())
+            && !depth_features.contains(
                 vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST,
             )
         {
@@ -2747,6 +3169,9 @@ impl GxmSceneRenderer {
             start,
             depth_load,
             depth_store: intent.store,
+            depth_sample_store,
+            stencil_addr: scene.stencil_addr,
+            depth_store_sampleable: depth_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
             colour_addr: target.data_addr,
             colour_range: surface_bytes(target.stride_px, target.width, target.height),
             writes_colour: !scene.draws.is_empty(),
@@ -3205,6 +3630,16 @@ impl GxmSceneRenderer {
         texture_index: &mut HashMap<(u64, u32, u32, bool, u32), usize>,
     ) -> PlanResult<usize> {
         let target = scene.target.as_ref().expect("target checked");
+        // A depth or stencil plane descriptor a retained surface
+        // answers converts from that surface. One nothing
+        // retained answers falls through to the ordinary path,
+        // which refuses its unwritten guest bytes whole.
+        if let Some(spec) = depth_sample_spec(texture)
+            && let Some(index) =
+                self.plan_depth_texture(device, scene, texture, spec, limits, planned)?
+        {
+            return Ok(index);
+        }
         // Sampling the scene's own colour or depth surface would read
         // stale guest bytes where the rendered pixels live on the GPU.
         // Any overlap of the texture's guest range with those surfaces
@@ -3303,9 +3738,332 @@ impl GxmSceneRenderer {
             format,
             source: texture.rgba.to_vec(),
             copies,
+            depth_sample: None,
         });
         texture_index.entry(identity).or_insert(index);
         Ok(index)
+    }
+}
+
+impl GxmSceneRenderer {
+    /// Plan a depth or stencil plane sample against the
+    /// retained surface it names, or `None` when no retained
+    /// surface answers it. The converted image carries the
+    /// guest texel exactly: a float image for a depth lane -
+    /// 32-bit where the device filters it or the binding
+    /// points, half float where linear filtering needs it, as
+    /// on the wgpu chain - and RGBA8 for a stencil byte.
+    fn plan_depth_texture(
+        &mut self,
+        device: &Device,
+        scene: &RenderScene,
+        texture: &GxmTexture,
+        spec: DepthSampleSpec,
+        limits: &vk::PhysicalDeviceLimits,
+        planned: &mut PlannedScene,
+    ) -> PlanResult<Option<usize>> {
+        let Some((source, key, image)) = depth_sample_lookup(
+            &self.state.sampled_depth,
+            &self.state.pending_depth,
+            &self.state.depth,
+            texture.data_addr,
+            texture.width,
+            texture.height,
+            spec.plane,
+        )
+        .map(|(source, key, image)| (source, key, image.image)) else {
+            return Ok(None);
+        };
+        let target = scene.target.as_ref().expect("target checked");
+        // The conversion snapshots the retained surface before
+        // the pass, so sampling the depth this pass also loads
+        // and tests against is exact. Writing colour over the
+        // plane being sampled, or naming the pass's other
+        // plane, is not: which surface the binding means stops
+        // being provable, so the scene refuses whole.
+        let texture_bytes = (texture.row_bytes as u64).saturating_mul(texture.height as u64);
+        let other_plane = match spec.plane {
+            DepthPlane::Depth => scene.stencil_addr,
+            DepthPlane::Stencil => scene.depth_addr,
+        };
+        if texture.width > limits.max_image_dimension2_d
+            || texture.height > limits.max_image_dimension2_d
+            || ranges_overlap(
+                texture.data_addr,
+                texture_bytes,
+                target.data_addr,
+                surface_bytes(target.stride_px, target.width, target.height),
+            )
+            || (other_plane != 0 && texture.data_addr == other_plane)
+        {
+            return refuse(IneligibleReason::Texture);
+        }
+        let source_format = vk::Format::from_raw(key.3);
+        if !device
+            .format_features(source_format)
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+        {
+            return refuse(IneligibleReason::DepthLoad);
+        }
+        if spec.needs_stencil() && !has_stencil(source_format) {
+            return refuse(IneligibleReason::StencilState);
+        }
+        let linear =
+            texture.min_filter_linear || texture.mag_filter_linear || texture.mip_filter != 0;
+        let candidates: &[vk::Format] = match spec.plane {
+            DepthPlane::Stencil => &[vk::Format::R8G8B8A8_UNORM],
+            DepthPlane::Depth => &[
+                vk::Format::R32G32B32A32_SFLOAT,
+                vk::Format::R16G16B16A16_SFLOAT,
+            ],
+        };
+        let format = candidates
+            .iter()
+            .copied()
+            .find(|format| {
+                let features = device.format_features(*format);
+                features.contains(
+                    vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                        | vk::FormatFeatureFlags::SAMPLED_IMAGE,
+                ) && (!linear
+                    || features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR))
+            })
+            .ok_or(IneligibleReason::Texture)?;
+        if let Some(index) = planned.textures.iter().position(|planned| {
+            planned.format == format
+                && planned
+                    .depth_sample
+                    .as_ref()
+                    .is_some_and(|sample| sample.spec == spec && sample.source == image)
+        }) {
+            return Ok(Some(index));
+        }
+        let convert = self.depth_convert(device, spec, format)?;
+        match source {
+            DepthSampleSource::Sampled => self.state.sampled_depth.touch(&key),
+            DepthSampleSource::Pending => self.state.pending_depth.touch(&key),
+            DepthSampleSource::Committed => self.state.depth.touch(&key),
+        }
+        let index = planned.textures.len();
+        planned.textures.push(PlannedTexture {
+            width: texture.width,
+            height: texture.height,
+            levels: 1,
+            format,
+            source: Vec::new(),
+            copies: Vec::new(),
+            depth_sample: Some(DepthSamplePlan {
+                spec,
+                source: image,
+                source_format,
+                convert,
+            }),
+        });
+        Ok(Some(index))
+    }
+
+    /// The cached conversion pipeline for `spec` writing
+    /// `format`, creating it on a miss. Creation failure frees
+    /// exactly what was made.
+    fn depth_convert(
+        &mut self,
+        device: &Device,
+        spec: DepthSampleSpec,
+        format: vk::Format,
+    ) -> PlanResult<usize> {
+        if let Some(index) = self
+            .state
+            .depth_converts
+            .iter()
+            .position(|convert| convert.spec == spec && convert.format == format)
+        {
+            return Ok(index);
+        }
+        if self.state.depth_converts.len() >= 128 {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        let words =
+            wgsl_to_spirv(&depth_convert_wgsl(spec)).map_err(|_| IneligibleReason::LinkFailed)?;
+        let d = device.handle().clone();
+        let mut set_layout = vk::DescriptorSetLayout::null();
+        let mut module = vk::ShaderModule::null();
+        let mut layout = vk::PipelineLayout::null();
+        let mut render_pass = vk::RenderPass::null();
+        let built = (|| -> PlanResult<vk::Pipeline> {
+            let mut bindings = Vec::with_capacity(2);
+            if spec.needs_depth() {
+                bindings.push((
+                    0,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ));
+            }
+            if spec.needs_stencil() {
+                bindings.push((
+                    1,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ));
+            }
+            set_layout = descriptor_layout(&d, &bindings)?;
+            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+            // SAFETY: module_info and the words it borrows outlive the call.
+            module =
+                unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
+            let set_layouts = [set_layout];
+            let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+            // SAFETY: layout_info and the layouts it borrows outlive the call.
+            layout = unsafe { d.create_pipeline_layout(&layout_info, None) }
+                .map_err(VulkanError::from)?;
+            // One colour attachment, cleared and stored, left in
+            // attachment layout for the caller's barrier to make
+            // it shader-readable. Entry and exit dependencies
+            // state the edges the explicit barriers also state:
+            // the retained surface's last write against the
+            // fragment read, and the conversion write against
+            // the sampling pass.
+            let attachments = [vk::AttachmentDescription::default()
+                .format(format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+            let colour_refs = [vk::AttachmentReference::default()
+                .attachment(0)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+            let subpasses = [vk::SubpassDescription::default()
+                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                .color_attachments(&colour_refs)];
+            let dependencies = [
+                vk::SubpassDependency::default()
+                    .src_subpass(vk::SUBPASS_EXTERNAL)
+                    .dst_subpass(0)
+                    .src_stage_mask(
+                        vk::PipelineStageFlags::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags::TRANSFER
+                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    )
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    )
+                    .src_access_mask(
+                        vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::TRANSFER_WRITE
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    ),
+                vk::SubpassDependency::default()
+                    .src_subpass(0)
+                    .dst_subpass(vk::SUBPASS_EXTERNAL)
+                    .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+            ];
+            let pass_info = vk::RenderPassCreateInfo::default()
+                .attachments(&attachments)
+                .subpasses(&subpasses)
+                .dependencies(&dependencies);
+            // SAFETY: pass_info and everything it borrows outlive the call.
+            render_pass =
+                unsafe { d.create_render_pass(&pass_info, None) }.map_err(VulkanError::from)?;
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(module)
+                    .name(c"vs"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(module)
+                    .name(c"fs"),
+            ];
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+            let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                .line_width(1.0);
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(false)
+                .depth_write_enable(false)
+                .stencil_test_enable(false);
+            let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(false)
+                .color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let blend =
+                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&rasterizer)
+                .multisample_state(&multisample)
+                .depth_stencil_state(&depth_stencil)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .render_pass(render_pass)
+                .subpass(0);
+            // SAFETY: pipeline_info and everything it borrows
+            // outlive the call.
+            let pipelines = unsafe {
+                d.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+            }
+            .map_err(|(_, e)| VulkanError::from(e))?;
+            Ok(pipelines[0])
+        })();
+        match built {
+            Ok(pipeline) => {
+                self.state.depth_converts.push(CachedDepthConvert {
+                    spec,
+                    format,
+                    set_layout,
+                    module,
+                    layout,
+                    pipeline,
+                    render_pass,
+                });
+                Ok(self.state.depth_converts.len() - 1)
+            }
+            Err(error) => {
+                // SAFETY: creation failed partway; nothing was
+                // submitted naming these handles.
+                unsafe {
+                    if render_pass != vk::RenderPass::null() {
+                        d.destroy_render_pass(render_pass, None);
+                    }
+                    if layout != vk::PipelineLayout::null() {
+                        d.destroy_pipeline_layout(layout, None);
+                    }
+                    if module != vk::ShaderModule::null() {
+                        d.destroy_shader_module(module, None);
+                    }
+                    if set_layout != vk::DescriptorSetLayout::null() {
+                        d.destroy_descriptor_set_layout(set_layout, None);
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 }
 
@@ -3345,6 +4103,11 @@ struct SceneResources {
     readback_buffer: vk::Buffer,
     readback_memory: vk::DeviceMemory,
     textures: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    /// Views over retained depth-stencil surfaces and the
+    /// framebuffers conversions draw into, destroyed before
+    /// the converted textures they name.
+    convert_views: Vec<vk::ImageView>,
+    convert_framebuffers: Vec<vk::Framebuffer>,
     descriptor_pool: vk::DescriptorPool,
     command_pool: vk::CommandPool,
     fence: vk::Fence,
@@ -3369,6 +4132,8 @@ impl SceneResources {
             readback_buffer: vk::Buffer::null(),
             readback_memory: vk::DeviceMemory::null(),
             textures: Vec::new(),
+            convert_views: Vec::new(),
+            convert_framebuffers: Vec::new(),
             descriptor_pool: vk::DescriptorPool::null(),
             command_pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
@@ -3396,6 +4161,12 @@ impl Drop for SceneResources {
             }
             if self.descriptor_pool != vk::DescriptorPool::null() {
                 d.destroy_descriptor_pool(self.descriptor_pool, None);
+            }
+            for framebuffer in &self.convert_framebuffers {
+                d.destroy_framebuffer(*framebuffer, None);
+            }
+            for view in &self.convert_views {
+                d.destroy_image_view(*view, None);
             }
             for (image, memory, view) in &self.textures {
                 d.destroy_image_view(*view, None);
@@ -3448,7 +4219,7 @@ impl GxmSceneRenderer {
             planned.depth_format,
             planned.start.loads(),
             planned.depth_load.is_some(),
-            planned.depth_store.is_some(),
+            planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
         )?;
         let d = device.handle().clone();
         let mut staged = StagedDepthImage {
@@ -3482,18 +4253,21 @@ impl GxmSceneRenderer {
                 } else {
                     vk::ImageUsageFlags::empty()
                 }
-                | if planned.depth_store.is_some() {
+                | if planned.depth_store.is_some() || planned.depth_sample_store.is_some() {
                     vk::ImageUsageFlags::TRANSFER_SRC
                 } else {
                     vk::ImageUsageFlags::empty()
                 },
             depth_aspect(planned.depth_format),
         )?;
-        // The image this scene's depth-stencil is retained in.
-        // The creation helper binds a view copies never use, so
-        // it goes at once; the attachment usage stays because a
-        // view may not be created over a transfer-only image.
-        if planned.depth_store.is_some() {
+        // The image this scene's depth-stencil is retained in,
+        // for a hand-off store or a later sample alike. The
+        // creation helper binds a view copies never use, so it
+        // goes at once; the attachment usage stays because a
+        // view may not be created over a transfer-only image,
+        // and sampled usage rides along where the format
+        // allows it, for a later conversion to read.
+        if planned.depth_store.is_some() || planned.depth_sample_store.is_some() {
             let (image, memory, view) = create_image(
                 device,
                 planned.width,
@@ -3501,7 +4275,12 @@ impl GxmSceneRenderer {
                 planned.depth_format,
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
                     | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST,
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | if planned.depth_store_sampleable {
+                        vk::ImageUsageFlags::SAMPLED
+                    } else {
+                        vk::ImageUsageFlags::empty()
+                    },
                 depth_aspect(planned.depth_format),
             )?;
             // SAFETY: the view was just created and nothing names
@@ -3568,19 +4347,27 @@ impl GxmSceneRenderer {
             host_buffer(device, readback_size, vk::BufferUsageFlags::TRANSFER_DST)?;
 
         for texture in &planned.textures {
+            // A converted depth image is a colour attachment
+            // first and a sampled image after; an uploaded one
+            // is a transfer destination first.
+            let usage = if texture.depth_sample.is_some() {
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT
+            } else {
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
+            };
             res.textures.push(create_image_levels(
                 device,
                 texture.width,
                 texture.height,
                 texture.levels,
                 texture.format,
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                usage,
                 vk::ImageAspectFlags::COLOR,
             )?);
         }
 
         // Descriptor pool sized from the plan, then one set of four
-        // per draw.
+        // per draw and one per depth conversion.
         let uniform_count: u32 = planned
             .draws
             .iter()
@@ -3591,6 +4378,17 @@ impl GxmSceneRenderer {
             .iter()
             .map(|draw| draw.textures.len() as u32)
             .sum();
+        let convert_count = planned
+            .textures
+            .iter()
+            .filter(|texture| texture.depth_sample.is_some())
+            .count() as u32;
+        let convert_images: u32 = planned
+            .textures
+            .iter()
+            .filter_map(|texture| texture.depth_sample.as_ref())
+            .map(|sample| sample.spec.needs_depth() as u32 + sample.spec.needs_stencil() as u32)
+            .sum();
         let mut pool_sizes = Vec::new();
         if uniform_count > 0 {
             pool_sizes.push(
@@ -3599,12 +4397,14 @@ impl GxmSceneRenderer {
                     .descriptor_count(uniform_count),
             );
         }
-        if image_count > 0 {
+        if image_count + convert_images > 0 {
             pool_sizes.push(
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(image_count),
+                    .descriptor_count(image_count + convert_images),
             );
+        }
+        if image_count > 0 {
             pool_sizes.push(
                 vk::DescriptorPoolSize::default()
                     .ty(vk::DescriptorType::SAMPLER)
@@ -3613,7 +4413,7 @@ impl GxmSceneRenderer {
         }
         let pool_info = vk::DescriptorPoolCreateInfo::default()
             .pool_sizes(&pool_sizes)
-            .max_sets((planned.draws.len() as u32 * 4).max(1));
+            .max_sets((planned.draws.len() as u32 * 4 + convert_count).max(1));
         // SAFETY: pool_info and its sizes outlive the call.
         res.descriptor_pool = unsafe { d.create_descriptor_pool(&pool_info, None) }?;
         let mut draw_sets: Vec<[vk::DescriptorSet; 4]> = Vec::with_capacity(planned.draws.len());
@@ -3679,6 +4479,85 @@ impl GxmSceneRenderer {
             unsafe { d.update_descriptor_sets(&writes, &[]) };
             draw_sets.push(sets);
         }
+        // One conversion set, source views and framebuffer per
+        // converted texture, aligned with `planned.textures`.
+        let mut convert_sets: Vec<Option<(vk::DescriptorSet, vk::Framebuffer)>> =
+            Vec::with_capacity(planned.textures.len());
+        for (index, texture) in planned.textures.iter().enumerate() {
+            let Some(sample) = &texture.depth_sample else {
+                convert_sets.push(None);
+                continue;
+            };
+            let convert = &self.state.depth_converts[sample.convert];
+            let layouts = [convert.set_layout];
+            let set_info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(res.descriptor_pool)
+                .set_layouts(&layouts);
+            // SAFETY: set_info outlives the call; the pool was
+            // sized for exactly these sets and descriptors.
+            let set = unsafe { d.allocate_descriptor_sets(&set_info) }?[0];
+            let mut infos = Vec::with_capacity(2);
+            let mut writes = Vec::with_capacity(2);
+            for (binding, aspect, wanted) in [
+                (0, vk::ImageAspectFlags::DEPTH, sample.spec.needs_depth()),
+                (
+                    1,
+                    vk::ImageAspectFlags::STENCIL,
+                    sample.spec.needs_stencil(),
+                ),
+            ] {
+                if !wanted {
+                    continue;
+                }
+                let view_info = vk::ImageViewCreateInfo::default()
+                    .image(sample.source)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(sample.source_format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: aspect,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    });
+                // SAFETY: view_info outlives the call and names
+                // the retained surface, which outlives the
+                // submission through the depth stores.
+                let view = unsafe { d.create_image_view(&view_info, None) }?;
+                res.convert_views.push(view);
+                infos.push(
+                    vk::DescriptorImageInfo::default()
+                        .image_view(view)
+                        .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+                );
+                writes.push((binding, infos.len() - 1));
+            }
+            let writes: Vec<vk::WriteDescriptorSet> = writes
+                .iter()
+                .map(|(binding, info)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(&infos[*info]))
+                })
+                .collect();
+            // SAFETY: writes and the infos they borrow outlive
+            // the call, and the set is not in use yet.
+            unsafe { d.update_descriptor_sets(&writes, &[]) };
+            let attachments = [res.textures[index].2];
+            let framebuffer_info = vk::FramebufferCreateInfo::default()
+                .render_pass(convert.render_pass)
+                .attachments(&attachments)
+                .width(texture.width)
+                .height(texture.height)
+                .layers(1);
+            // SAFETY: framebuffer_info outlives the call and
+            // names the converted texture's live view.
+            let framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
+            res.convert_framebuffers.push(framebuffer);
+            convert_sets.push(Some((set, framebuffer)));
+        }
 
         let family = device
             .candidate()
@@ -3705,6 +4584,7 @@ impl GxmSceneRenderer {
             render_pass,
             command,
             &draw_sets,
+            &convert_sets,
             seed_offset,
             store_image,
         );
@@ -3729,10 +4609,13 @@ impl GxmSceneRenderer {
         // The fence proves both depth copies finished: the store
         // stages for the rest of the chain, retiring the older
         // depth and colour surfaces it supersedes (destroyed now
-        // that nothing submitted names them), the load marks its
-        // surface used, and the colour write retires the depth
-        // surfaces it overwrote, sparing this pass's own staged
-        // store. A later refusal still discards the staged store
+        // that nothing submitted names them), a surface kept
+        // only for a later sample stages in the sampled store
+        // without retiring the hand-off surfaces it never
+        // overwrote in guest memory, the load marks its surface
+        // used, and the colour write retires the depth surfaces
+        // it overwrote, sparing this pass's own staged store. A
+        // later refusal still discards the staged stores
         // uncommitted and invalidates the named surfaces whole.
         let destroy_device = d.clone();
         let mut destroy = |old: DepthImage| old.destroy(&destroy_device);
@@ -3740,8 +4623,18 @@ impl GxmSceneRenderer {
             stage_depth(
                 &mut self.state.pending_depth,
                 &mut self.state.depth,
+                &mut self.state.sampled_depth,
                 &mut self.state.retained,
                 key,
+                planned.stencil_addr,
+                image,
+                depth_bytes(planned.width, planned.height),
+                &mut destroy,
+            );
+        } else if let (Some(key), Some(image)) = (planned.depth_sample_store, staged.image.take()) {
+            self.state.sampled_depth.stage(
+                key,
+                planned.stencil_addr,
                 image,
                 depth_bytes(planned.width, planned.height),
                 &mut destroy,
@@ -3755,10 +4648,12 @@ impl GxmSceneRenderer {
             colour_written(
                 &mut self.state.pending_depth,
                 &mut self.state.depth,
+                &mut self.state.sampled_depth,
                 &mut self.state.retained,
                 planned.colour_addr,
                 planned.colour_range,
                 planned.depth_store,
+                planned.depth_sample_store,
                 &mut destroy,
             );
         }
@@ -3787,48 +4682,185 @@ impl GxmSceneRenderer {
         render_pass: vk::RenderPass,
         command: vk::CommandBuffer,
         draw_sets: &[[vk::DescriptorSet; 4]],
+        convert_sets: &[Option<(vk::DescriptorSet, vk::Framebuffer)>],
         seed_offset: u64,
         store_image: Option<vk::Image>,
     ) {
         let d = device.handle();
         // SAFETY: recording on the live command buffer; every resource
         // named outlives the submission through `res`, the pipeline
-        // cache, the sampler cache and the depth stores - the load
-        // source rests in transfer-source layout, its last write
-        // made visible by the store barrier and the fence every
-        // scene waits, and the store image is held by the caller's
-        // guard until it stages.
+        // cache, the sampler cache, the conversion cache and the
+        // depth stores - the load and conversion sources rest in
+        // transfer-source layout, their last write made visible
+        // by the store barrier and the fence every scene waits,
+        // and the store image is held by the caller's guard
+        // until it stages.
         unsafe {
-            // One depth-stencil layout transition, both aspects.
-            let depth_barrier =
-                |src_stage, dst_stage, src_access, dst_access, old_layout, new_layout, image| {
-                    d.cmd_pipeline_barrier(
-                        command,
-                        src_stage,
-                        dst_stage,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[vk::ImageMemoryBarrier::default()
-                            .src_access_mask(src_access)
-                            .dst_access_mask(dst_access)
-                            .old_layout(old_layout)
-                            .new_layout(new_layout)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .image(image)
-                            .subresource_range(vk::ImageSubresourceRange {
-                                aspect_mask: depth_aspect(planned.depth_format),
-                                base_mip_level: 0,
-                                level_count: 1,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })],
-                    );
+            // One depth-stencil layout transition, both aspects
+            // of the named format.
+            let depth_barrier = |src_stage,
+                                 dst_stage,
+                                 src_access,
+                                 dst_access,
+                                 old_layout,
+                                 new_layout,
+                                 image,
+                                 aspect| {
+                d.cmd_pipeline_barrier(
+                    command,
+                    src_stage,
+                    dst_stage,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(src_access)
+                        .dst_access_mask(dst_access)
+                        .old_layout(old_layout)
+                        .new_layout(new_layout)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })],
+                );
+            };
+            // Depth conversions first: the retained surface is
+            // read in read-only layout and restored to its
+            // resting transfer-source layout, so a depth load
+            // later in this command buffer and every later
+            // scene find it where they expect. The converted
+            // image is made shader-readable for the pass.
+            for ((texture, (image, _, _)), convert_set) in
+                planned.textures.iter().zip(&res.textures).zip(convert_sets)
+            {
+                let (Some(sample), Some((set, framebuffer))) = (&texture.depth_sample, convert_set)
+                else {
+                    continue;
                 };
+                let convert = &self.state.depth_converts[sample.convert];
+                depth_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    sample.source,
+                    depth_aspect(sample.source_format),
+                );
+                let colour_range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::empty())
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(*image)
+                        .subresource_range(colour_range)],
+                );
+                let clears = [vk::ClearValue {
+                    color: vk::ClearColorValue { float32: [0.0; 4] },
+                }];
+                let pass_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(convert.render_pass)
+                    .framebuffer(*framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: texture.width,
+                            height: texture.height,
+                        },
+                    })
+                    .clear_values(&clears);
+                d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
+                d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, convert.pipeline);
+                d.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    convert.layout,
+                    0,
+                    &[*set],
+                    &[],
+                );
+                d.cmd_set_viewport(
+                    command,
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: texture.width as f32,
+                        height: texture.height as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                d.cmd_set_scissor(
+                    command,
+                    0,
+                    &[vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: texture.width,
+                            height: texture.height,
+                        },
+                    }],
+                );
+                d.cmd_draw(command, 3, 1, 0, 0);
+                d.cmd_end_render_pass(command);
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(*image)
+                        .subresource_range(colour_range)],
+                );
+                depth_barrier(
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    sample.source,
+                    depth_aspect(sample.source_format),
+                );
+            }
             // Texture uploads: host staging to transfer, copy every
             // level, then make them shader-readable.
             for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
+                if texture.depth_sample.is_some() {
+                    continue;
+                }
                 let range = vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
                     base_mip_level: 0,
@@ -3985,6 +5017,7 @@ impl GxmSceneRenderer {
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     source,
+                    depth_aspect(planned.depth_format),
                 );
                 depth_barrier(
                     vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -3994,6 +5027,7 @@ impl GxmSceneRenderer {
                     vk::ImageLayout::UNDEFINED,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     res.depth_image,
+                    depth_aspect(planned.depth_format),
                 );
                 d.cmd_copy_image(
                     command,
@@ -4013,6 +5047,7 @@ impl GxmSceneRenderer {
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                     res.depth_image,
+                    depth_aspect(planned.depth_format),
                 );
             }
 
@@ -4139,6 +5174,7 @@ impl GxmSceneRenderer {
                     vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     res.depth_image,
+                    depth_aspect(planned.depth_format),
                 );
                 depth_barrier(
                     vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -4148,6 +5184,7 @@ impl GxmSceneRenderer {
                     vk::ImageLayout::UNDEFINED,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     retained,
+                    depth_aspect(planned.depth_format),
                 );
                 d.cmd_copy_image(
                     command,
@@ -4165,6 +5202,7 @@ impl GxmSceneRenderer {
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     retained,
+                    depth_aspect(planned.depth_format),
                 );
             }
         }
@@ -4381,19 +5419,19 @@ mod tests {
         let mut pending: DepthStore<u32> = DepthStore::new();
         // Staging replaces the same surface, destroying the image
         // it supersedes, without double-counting bytes.
-        pending.stage(key, 1, 256, &mut |p| destroyed.push(p));
-        pending.stage(key, 2, 256, &mut |p| destroyed.push(p));
+        pending.stage(key, 0, 1, 256, &mut |p| destroyed.push(p));
+        pending.stage(key, 0, 2, 256, &mut |p| destroyed.push(p));
         assert_eq!(destroyed, [1]);
         assert_eq!(pending.bytes, 256);
         assert_eq!(pending.peek(&key), Some(&2));
         // Staging an overlapping surface invalidates the older
         // one; an adjacent surface is untouched.
         let overlap = depth_key(0x1040, 8, 4, format);
-        pending.stage(overlap, 3, 256, &mut |p| destroyed.push(p));
+        pending.stage(overlap, 0, 3, 256, &mut |p| destroyed.push(p));
         assert_eq!(destroyed, [1, 2]);
         assert_eq!(pending.peek(&key), None);
         let adjacent = depth_key(0x10c0, 8, 4, format);
-        pending.stage(adjacent, 4, 256, &mut |p| destroyed.push(p));
+        pending.stage(adjacent, 0, 4, 256, &mut |p| destroyed.push(p));
         assert_eq!(pending.peek(&overlap), Some(&3));
         assert_eq!(pending.bytes, 512);
         // Discarding pending destroys everything staged and
@@ -4406,17 +5444,21 @@ mod tests {
 
         // Commit moves staged surfaces into the retained store.
         let mut retained: DepthStore<u32> = DepthStore::new();
-        pending.stage(key, 5, 256, &mut |p| destroyed.push(p));
+        pending.stage(key, 0, 5, 256, &mut |p| destroyed.push(p));
         for (staged_key, entry) in pending.drain() {
-            retained.record(staged_key, entry.payload, entry.bytes, &mut |p| {
-                destroyed.push(p)
-            });
+            retained.record(
+                staged_key,
+                entry.stencil_addr,
+                entry.payload,
+                entry.bytes,
+                &mut |p| destroyed.push(p),
+            );
         }
         assert_eq!(retained.peek(&key), Some(&5));
         assert_eq!(pending.bytes, 0);
         // Invalidating a named range drops what overlaps it and
         // keeps the adjacent surface.
-        retained.record(adjacent, 6, 256, &mut |p| destroyed.push(p));
+        retained.record(adjacent, 0, 6, 256, &mut |p| destroyed.push(p));
         retained.invalidate_range(0x1000, 128, &mut |p| destroyed.push(p));
         assert_eq!(retained.peek(&key), None);
         assert_eq!(retained.peek(&adjacent), Some(&6));
@@ -4429,19 +5471,21 @@ mod tests {
         assert_eq!(retained.bytes, 0);
         // Past the cap the store clears wholesale at record time,
         // and a surface larger than the cap is never kept.
-        retained.record(key, 7, DEPTH_RETAINED_CAP, &mut |p| destroyed.push(p));
-        retained.record(adjacent, 8, 256, &mut |p| destroyed.push(p));
+        retained.record(key, 0, 7, DEPTH_RETAINED_CAP, &mut |p| destroyed.push(p));
+        retained.record(adjacent, 0, 8, 256, &mut |p| destroyed.push(p));
         assert_eq!(retained.peek(&key), None);
         assert_eq!(retained.peek(&adjacent), Some(&8));
         assert_eq!(retained.bytes, 256);
-        retained.record(key, 9, DEPTH_RETAINED_CAP + 8, &mut |p| destroyed.push(p));
+        retained.record(key, 0, 9, DEPTH_RETAINED_CAP + 8, &mut |p| {
+            destroyed.push(p)
+        });
         assert_eq!(retained.peek(&key), None);
         assert_eq!(destroyed.last(), Some(&9));
         // The oversize record still invalidated what it
         // overwrote: the adjacent surface stands, the same-key
         // surface does not resurrect.
-        retained.record(adjacent, 10, 256, &mut |p| destroyed.push(p));
-        retained.record(adjacent, 11, DEPTH_RETAINED_CAP + 8, &mut |p| {
+        retained.record(adjacent, 0, 10, 256, &mut |p| destroyed.push(p));
+        retained.record(adjacent, 0, 11, DEPTH_RETAINED_CAP + 8, &mut |p| {
             destroyed.push(p)
         });
         assert_eq!(retained.peek(&adjacent), None);
@@ -4450,12 +5494,9 @@ mod tests {
         // taking its latest pass's place, never hash order.
         let mut pending: DepthStore<u32> = DepthStore::new();
         for (addr, payload) in [(0x2000, 20), (0x3000, 30), (0x4000, 40), (0x2000, 21)] {
-            pending.stage(
-                depth_key(addr, 8, 4, format),
-                payload,
-                256,
-                &mut |p| destroyed.push(p),
-            );
+            pending.stage(depth_key(addr, 8, 4, format), 0, payload, 256, &mut |p| {
+                destroyed.push(p)
+            });
         }
         let drained: Vec<u32> = pending
             .drain()
@@ -4473,17 +5514,20 @@ mod tests {
         let mut destroyed: Vec<u32> = Vec::new();
         let mut pending: DepthStore<u32> = DepthStore::new();
         let mut committed: DepthStore<u32> = DepthStore::new();
+        let mut sampled: DepthStore<u32> = DepthStore::new();
         let mut retained = RetainedTargets::new();
         // A staged store overlapping a committed surface retires
         // it at stage time: a later load of the committed key in
         // the same chain starts cleared, never resurrecting the
         // shadow the store overwrote.
-        committed.record(key_a, 10, 256, &mut |p| destroyed.push(p));
+        committed.record(key_a, 0, 10, 256, &mut |p| destroyed.push(p));
         stage_depth(
             &mut pending,
             &mut committed,
+            &mut sampled,
             &mut retained,
             key_b,
+            0,
             11,
             256,
             &mut |p| destroyed.push(p),
@@ -4496,12 +5540,14 @@ mod tests {
         // retires both: the committed surface does not resurrect
         // behind the staged one it was shadowed by.
         pending.discard(&mut |p| destroyed.push(p));
-        committed.record(key_a, 12, 256, &mut |p| destroyed.push(p));
+        committed.record(key_a, 0, 12, 256, &mut |p| destroyed.push(p));
         stage_depth(
             &mut pending,
             &mut committed,
+            &mut sampled,
             &mut retained,
             key_a,
+            0,
             13,
             256,
             &mut |p| destroyed.push(p),
@@ -4511,8 +5557,10 @@ mod tests {
         stage_depth(
             &mut pending,
             &mut committed,
+            &mut sampled,
             &mut retained,
             key_b,
+            0,
             14,
             256,
             &mut |p| destroyed.push(p),
@@ -4531,8 +5579,10 @@ mod tests {
         stage_depth(
             &mut pending,
             &mut committed,
+            &mut sampled,
             &mut retained,
             depth_key(0x2040, 8, 4, format),
+            0,
             15,
             256,
             &mut |p| destroyed.push(p),
@@ -4581,15 +5631,17 @@ mod tests {
         );
         let key_c = depth_key(0x3000, 2, 4, format);
         let key_d = depth_key(0x3040, 8, 4, format);
-        committed.record(key_c, 16, 256, &mut |p| destroyed.push(p));
-        pending.stage(key_d, 17, 256, &mut |p| destroyed.push(p));
+        committed.record(key_c, 0, 16, 256, &mut |p| destroyed.push(p));
+        pending.stage(key_d, 0, 17, 256, &mut |p| destroyed.push(p));
         colour_written(
             &mut pending,
             &mut committed,
+            &mut sampled,
             &mut retained,
             0x3000,
             128,
             Some(key_d),
+            None,
             &mut |p| destroyed.push(p),
         );
         assert_eq!(depth_load(&pending, &committed, &key_c), None);
@@ -4605,9 +5657,11 @@ mod tests {
         colour_written(
             &mut pending,
             &mut committed,
+            &mut sampled,
             &mut retained,
             0x3000,
             128,
+            None,
             None,
             &mut |p| destroyed.push(p),
         );
@@ -4617,14 +5671,16 @@ mod tests {
         // overlaps and leaves an adjacent surface standing; a
         // pending store staged after the colour pass is the
         // later write and survives the record.
-        committed.record(key_c, 18, 256, &mut |p| destroyed.push(p));
+        committed.record(key_c, 0, 18, 256, &mut |p| destroyed.push(p));
         let adjacent_depth = depth_key(0x3080, 8, 4, format);
-        committed.record(adjacent_depth, 19, 256, &mut |p| destroyed.push(p));
+        committed.record(adjacent_depth, 0, 19, 256, &mut |p| destroyed.push(p));
         stage_depth(
             &mut pending,
             &mut committed,
+            &mut sampled,
             &mut retained,
             depth_key(0x4000, 8, 4, format),
+            0,
             20,
             256,
             &mut |p| destroyed.push(p),
@@ -4845,7 +5901,8 @@ mod tests {
                 .iter()
                 .all(|byte| *byte == 0)
         );
-        // Sampling an earlier depth plane is not carried.
+        // Sampling an earlier depth plane through a colour
+        // descriptor is not the plane sample: refused.
         let mut depth_first = first.clone();
         depth_first.depth_addr = 0x4000;
         let mut depth_sample = composite(8, 4, true);
@@ -4932,6 +5989,234 @@ mod tests {
         // for shader draws; the GXP count is the draw's own.
         assert_eq!(effective_index_count(&first.draws[0]), 3);
         assert!(scene_draws_anything(&first, 8, 4));
+    }
+
+    #[test]
+    fn depth_sampling_shape_and_conversion_are_exact() {
+        // A reader naming the writer's planes by exact descriptor.
+        let plane_draw = |addr: u32, base_format: u32, selector: u32, row_bytes: u32| {
+            let mut draw = textured_draw(2, 0.0, 1.0);
+            let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+            tex.data_addr = addr;
+            tex.width = 8;
+            tex.height = 4;
+            tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+            tex.guest_bytes_unwritten = true;
+            tex.base_format = base_format;
+            tex.swizzle = selector << 12;
+            tex.row_bytes = row_bytes;
+            draw
+        };
+        let reader = |draw: GxmDraw| {
+            let mut scene = scene(vec![draw]);
+            scene.target.as_mut().expect("target").data_addr = 0x3000;
+            scene
+        };
+        let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        writer.depth_addr = 0x4000;
+        writer.stencil_addr = 0x5000;
+        // F32 and F32M depth, X8U24 depth-stencil and a U8
+        // stencil plane each sample exactly.
+        for (addr, base, selector, row) in [
+            (0x4000, 0x12, 0, 32),
+            (0x4000, 0x13, 5, 32),
+            (0x4000, 0x15, 1, 32),
+            (0x5000, 0x00, 5, 8),
+        ] {
+            assert_eq!(
+                chain_shape(&[
+                    writer.clone(),
+                    reader(plane_draw(addr, base, selector, row))
+                ]),
+                Ok(()),
+                "base {base:#x} selector {selector}"
+            );
+        }
+        // Every inexact spelling refuses whole: a written guest
+        // buffer, gamma decode, a mip chain, a cube, a padded
+        // pitch, an unestablished X8U24 selector, another
+        // extent, and a colour format at the plane.
+        for mutate in [
+            (|tex: &mut GxmTexture| tex.guest_bytes_unwritten = false) as fn(&mut GxmTexture),
+            |tex: &mut GxmTexture| tex.gamma = true,
+            |tex: &mut GxmTexture| tex.levels = 2,
+            |tex: &mut GxmTexture| tex.faces = 6,
+            |tex: &mut GxmTexture| tex.row_bytes = 64,
+            |tex: &mut GxmTexture| tex.height = 2,
+            |tex: &mut GxmTexture| tex.base_format = 0x0c,
+        ] {
+            let mut bound = plane_draw(0x4000, 0x12, 0, 32);
+            mutate(&mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex);
+            assert_eq!(
+                chain_shape(&[writer.clone(), reader(bound)]),
+                Err(IneligibleReason::Texture)
+            );
+        }
+        assert_eq!(
+            chain_shape(&[writer.clone(), reader(plane_draw(0x4000, 0x15, 2, 32))]),
+            Err(IneligibleReason::Texture)
+        );
+        // The plane address inside the writer's colour range
+        // still samples the plane: exact depth identity is
+        // judged before the colour range that contains it.
+        let mut beside = writer.clone();
+        beside.depth_addr = 0x1040;
+        assert_eq!(
+            chain_shape(&[beside, reader(plane_draw(0x1040, 0x12, 0, 32))]),
+            Ok(())
+        );
+        // Colour and depth at one address is ambiguous and
+        // refuses, whichever image the binding meant.
+        let mut aliased = writer.clone();
+        aliased.depth_addr = 0x1000;
+        assert_eq!(
+            chain_shape(&[aliased, reader(plane_draw(0x1000, 0x12, 0, 32))]),
+            Err(IneligibleReason::Texture)
+        );
+        // The spec table itself: plane, format and selector are
+        // read off the descriptor, nothing else.
+        let bound = plane_draw(0x5000, 0x00, 7, 8);
+        assert_eq!(
+            depth_sample_spec(&bound.gxp.as_ref().expect("gxp").textures[0].tex),
+            Some(DepthSampleSpec {
+                plane: DepthPlane::Stencil,
+                base_format: 0x00,
+                selector: 7,
+            })
+        );
+        // Every conversion shader translates, and the routing
+        // spells the guest texel: SWIZZLE1 for the single lanes,
+        // SD/DS over a 24-bit depth for X8U24.
+        for (plane, base, selector, routing) in [
+            (DepthPlane::Depth, 0x12, 0, "vec4<f32>(d, 0.0, 0.0, 1.0)"),
+            (DepthPlane::Depth, 0x13, 5, "vec4<f32>(d, d, d, 1.0)"),
+            (DepthPlane::Depth, 0x15, 0, "vec4<f32>(s, d24, 0.0, 1.0)"),
+            (DepthPlane::Depth, 0x15, 1, "vec4<f32>(d24, s, 0.0, 1.0)"),
+            (DepthPlane::Stencil, 0x00, 6, "vec4<f32>(0.0, 0.0, 0.0, s)"),
+        ] {
+            let spec = DepthSampleSpec {
+                plane,
+                base_format: base,
+                selector,
+            };
+            assert_eq!(depth_convert_routing(spec), routing);
+            assert!(
+                wgsl_to_spirv(&depth_convert_wgsl(spec)).is_ok(),
+                "conversion for base {base:#x} selector {selector} translates"
+            );
+        }
+    }
+
+    #[test]
+    fn sampled_depth_lookup_and_invalidation_are_exact() {
+        let format = vk::Format::D32_SFLOAT_S8_UINT;
+        let key = depth_key(0x4000, 8, 4, format);
+        let mut destroyed: Vec<u32> = Vec::new();
+        let mut sampled: DepthStore<u32> = DepthStore::new();
+        let mut pending: DepthStore<u32> = DepthStore::new();
+        let mut committed: DepthStore<u32> = DepthStore::new();
+        let mut retained = RetainedTargets::new();
+        committed.record(key, 0x5000, 3, 256, &mut |p| destroyed.push(p));
+        pending.stage(key, 0x5000, 2, 256, &mut |p| destroyed.push(p));
+        sampled.stage(key, 0x5000, 1, 256, &mut |p| destroyed.push(p));
+        // Newest first: the sampled surface, then the staged
+        // store, then the committed one, by either plane.
+        for plane in [DepthPlane::Depth, DepthPlane::Stencil] {
+            let addr = if plane == DepthPlane::Depth {
+                0x4000
+            } else {
+                0x5000
+            };
+            assert_eq!(
+                depth_sample_lookup(&sampled, &pending, &committed, addr, 8, 4, plane)
+                    .map(|(source, _, payload)| (source, *payload)),
+                Some((DepthSampleSource::Sampled, 1))
+            );
+        }
+        // Another extent at the plane is another surface.
+        assert_eq!(
+            depth_sample_lookup(
+                &sampled,
+                &pending,
+                &committed,
+                0x4000,
+                4,
+                4,
+                DepthPlane::Depth
+            ),
+            None
+        );
+        sampled.discard(&mut |p| destroyed.push(p));
+        assert_eq!(
+            depth_sample_lookup(
+                &sampled,
+                &pending,
+                &committed,
+                0x4000,
+                8,
+                4,
+                DepthPlane::Depth
+            )
+            .map(|(source, _, payload)| (source, *payload)),
+            Some((DepthSampleSource::Pending, 2))
+        );
+        // A colour write over the stencil plane alone retires
+        // every store's surface, so no older depth resurrects
+        // behind the plane the colour replaced.
+        colour_written(
+            &mut pending,
+            &mut committed,
+            &mut sampled,
+            &mut retained,
+            0x5000,
+            32,
+            None,
+            None,
+            &mut |p| destroyed.push(p),
+        );
+        assert_eq!(
+            depth_sample_lookup(
+                &sampled,
+                &pending,
+                &committed,
+                0x4000,
+                8,
+                4,
+                DepthPlane::Depth
+            ),
+            None
+        );
+        // Keeping a surface for a sample does not retire the
+        // committed hand-off at its address, and a later store
+        // retires the sampled surface it supersedes.
+        committed.record(key, 0x5000, 3, 256, &mut |p| destroyed.push(p));
+        sampled.stage(key, 0x5000, 1, 256, &mut |p| destroyed.push(p));
+        assert_eq!(committed.peek(&key), Some(&3));
+        stage_depth(
+            &mut pending,
+            &mut committed,
+            &mut sampled,
+            &mut retained,
+            key,
+            0x5000,
+            4,
+            256,
+            &mut |p| destroyed.push(p),
+        );
+        assert_eq!(sampled.peek(&key), None);
+        assert_eq!(
+            depth_sample_lookup(
+                &sampled,
+                &pending,
+                &committed,
+                0x5000,
+                8,
+                4,
+                DepthPlane::Stencil
+            )
+            .map(|(source, _, payload)| (source, *payload)),
+            Some((DepthSampleSource::Pending, 4))
+        );
     }
 
     fn vertex_program() -> Vec<u8> {
@@ -6069,6 +7354,152 @@ mod tests {
                 .all(|t| t == [0, 255, 0, 255]),
             "discarded pending store does not occlude"
         );
+
+        // Depth sampling: a near strip leaves depth 0 on the
+        // left half and the clear's 1 on the right, and a later
+        // pass binding that plane as an F32 texture reads the
+        // values back as colour - black where near, red where
+        // cleared. The writer never FORCE_STOREs in the first
+        // chain, so the surface is kept for the sample alone
+        // and a reader alone next frame refuses; a FORCE_STORE
+        // writer then makes the same reader draw across frames.
+        'sampling: {
+            let plane_reader = |addr: u32, base: u32, selector: u32, row: u32| {
+                let mut bound = textured_draw(2, 0.0, 1.0);
+                let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+                tex.data_addr = addr;
+                tex.width = 8;
+                tex.height = 4;
+                tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+                tex.guest_bytes_unwritten = true;
+                tex.base_format = base;
+                tex.swizzle = selector << 12;
+                tex.row_bytes = row;
+                let mut reader = scene(vec![bound]);
+                reader.target.as_mut().expect("target").data_addr = 0x3000;
+                reader
+            };
+            let depth_writer = |zls: u32| {
+                let mut strip = far([1.0, 0.0, 0.0, 1.0], -1.0);
+                strip.region_clip = RegionClip {
+                    mode: RegionClip::INSIDE,
+                    rect: [0, 0, 3, 3],
+                };
+                let mut writer = scene(vec![strip]);
+                writer.depth_addr = 0x4000;
+                writer.stencil_addr = 0x5000;
+                writer.zls_control = zls;
+                writer
+            };
+            let sampled = |targets: &[GxmChainTarget]| {
+                assert_eq!(texel(&targets[0].rgba, 0, 0), [0, 0, 0, 255]);
+                assert_eq!(texel(&targets[0].rgba, 7, 0), [255, 0, 0, 255]);
+            };
+            match renderer
+                .draw_chain(
+                    &device,
+                    &[depth_writer(0), plane_reader(0x4000, 0x12, 0, 32)],
+                    clear,
+                )
+                .expect("depth sampling chain")
+            {
+                GxmChainOutcome::Drawn(targets) => sampled(&targets[1..]),
+                GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+                    eprintln!("depth format cannot be sampled on this host - skipping");
+                    break 'sampling;
+                }
+                GxmChainOutcome::Ineligible(reason) => {
+                    panic!("depth sampling chain refused: {}", reason.as_str())
+                }
+            }
+            // Kept for the sample alone: nothing committed, so
+            // the reader alone refuses rather than reading a
+            // surface no store named.
+            assert_eq!(
+                renderer
+                    .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear)
+                    .expect("depth reader alone"),
+                GxmChainOutcome::Ineligible(IneligibleReason::Texture)
+            );
+            chain_drawn(
+                renderer
+                    .draw_chain(&device, &[depth_writer(0x4)], clear)
+                    .expect("depth store for sampling"),
+            );
+            let targets = chain_drawn(
+                renderer
+                    .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear)
+                    .expect("depth reader across frames"),
+            );
+            sampled(&targets);
+            // The stencil plane samples by its own address: a
+            // masked-off NEVER draw replaces the reference with
+            // 255, and a U8 binding reads it back white.
+            let mut mark = draw([1.0, 0.0, 0.0, 1.0]);
+            {
+                let gxp = mark.gxp.as_mut().expect("gxp");
+                gxp.blend_state[0] = 0;
+                gxp.depth_write = false;
+                gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 0xff, 0, 2, 0, 0, 0xff, 0xff, 0xff];
+            }
+            let mut mark_writer = scene(vec![mark]);
+            mark_writer.depth_addr = 0x6000;
+            mark_writer.stencil_addr = 0x6800;
+            match renderer
+                .draw_chain(
+                    &device,
+                    &[mark_writer, plane_reader(0x6800, 0x00, 5, 8)],
+                    clear,
+                )
+                .expect("stencil sampling chain")
+            {
+                GxmChainOutcome::Drawn(targets) => {
+                    assert!(
+                        targets[1]
+                            .rgba
+                            .chunks_exact(4)
+                            .all(|t| t == [255, 255, 255, 255]),
+                        "stencil plane reads back through its U8 binding"
+                    );
+                }
+                GxmChainOutcome::Ineligible(IneligibleReason::StencilState) => {
+                    eprintln!("no stencil attachment on this host - skipping stencil sample");
+                    break 'sampling;
+                }
+                GxmChainOutcome::Ineligible(reason) => {
+                    panic!("stencil sampling chain refused: {}", reason.as_str())
+                }
+            }
+            // X8U24 reads both planes in one texel: DS order
+            // puts the strip's depth in red and the marked
+            // stencil in green.
+            let mut strip = far([1.0, 0.0, 0.0, 1.0], -1.0);
+            strip.region_clip = RegionClip {
+                mode: RegionClip::INSIDE,
+                rect: [0, 0, 3, 3],
+            };
+            let mut mark = draw([1.0, 0.0, 0.0, 1.0]);
+            {
+                let gxp = mark.gxp.as_mut().expect("gxp");
+                gxp.blend_state[0] = 0;
+                gxp.depth_write = false;
+                gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 0xff, 0, 2, 0, 0, 0xff, 0xff, 0xff];
+            }
+            let mut combined = scene(vec![strip, mark]);
+            combined.depth_addr = 0x8000;
+            combined.stencil_addr = 0x8800;
+            let targets = chain_drawn(
+                renderer
+                    .draw_chain(
+                        &device,
+                        &[combined, plane_reader(0x8000, 0x15, 1, 32)],
+                        clear,
+                    )
+                    .expect("combined depth-stencil sampling chain"),
+            );
+            assert_eq!(texel(&targets[1].rgba, 0, 0), [0, 255, 0, 255]);
+            assert_eq!(texel(&targets[1].rgba, 7, 0), [255, 255, 0, 255]);
+        }
 
         // An overlapping staged store retires the committed
         // surface it overwrote: the load behind it in the same
