@@ -387,6 +387,35 @@ pub(super) fn get_mutex_info_underscore(ctx: &mut GuestCtx, st: &mut VitaState) 
     get_mutex_info(ctx, st);
 }
 
+/// Whether `signal` is a count this semaphore can ever be waited on for:
+/// at least one, and no more than its maximum. A wait above the maximum
+/// could never be satisfied, and a count below one would take nothing (or,
+/// negative, add to the count), so both are `ILLEGAL_COUNT`. The id is
+/// resolved first, so an unknown id keeps its own error.
+fn sema_count_illegal(st: &VitaState, id: i32, signal: i32) -> bool {
+    match st.sema_info(id) {
+        Some(info) => signal < 1 || signal > info.4,
+        None => false,
+    }
+}
+
+/// int sceKernelPollSema(SceUID semaid, int signal): take `signal` from the count if it is
+/// there, never waiting - SEMA_ZERO when it is not, ILLEGAL_COUNT for a signal below 1 or
+/// above the maximum, and UNKNOWN_SEMA_ID for an id that names no semaphore.
+#[hostcall]
+pub(super) fn poll_sema(st: &mut VitaState, id: i32, signal: i32) -> i32 {
+    const SCE_KERNEL_ERROR_SEMA_ZERO: u32 = 0x8002_8102;
+    if !st.sema_exists(id) {
+        SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID as i32
+    } else if sema_count_illegal(st, id, signal) {
+        SCE_KERNEL_ERROR_ILLEGAL_COUNT as i32
+    } else if st.sema_try_acquire(id, signal) {
+        0
+    } else {
+        SCE_KERNEL_ERROR_SEMA_ZERO as i32
+    }
+}
+
 /// int sceKernelWaitSema(SceUID semaid, int signal, unsigned int *timeout)
 ///
 /// Single-thread model: take `signal` from the count (floored, never blocks).
@@ -396,23 +425,6 @@ pub(super) fn get_mutex_info_underscore(ctx: &mut GuestCtx, st: &mut VitaState) 
 /// `SCE_KERNEL_ERROR_WAIT_TIMEOUT`, delivered at wake through the resume-code channel
 /// (the return value is set to 0 before parking, since a woken thread resumes with
 /// the registers it parked with).
-/// int sceKernelPollSema(SceUID semaid, int signal): take `signal` from the count if it is
-/// there, never waiting - SEMA_ZERO when it is not, ILLEGAL_COUNT for a signal below 1, and
-/// UNKNOWN_SEMA_ID for an id that names no semaphore.
-#[hostcall]
-pub(super) fn poll_sema(st: &mut VitaState, id: i32, signal: i32) -> i32 {
-    const SCE_KERNEL_ERROR_SEMA_ZERO: u32 = 0x8002_8102;
-    if !st.sema_exists(id) {
-        SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID as i32
-    } else if signal < 1 {
-        SCE_KERNEL_ERROR_ILLEGAL_COUNT as i32
-    } else if st.sema_try_acquire(id, signal) {
-        0
-    } else {
-        SCE_KERNEL_ERROR_SEMA_ZERO as i32
-    }
-}
-
 pub(super) fn wait_sema(ctx: &mut GuestCtx, st: &mut VitaState, callback: bool) -> SvcOutcome {
     let id = ctx.arg(0) as i32;
     let signal = ctx.arg(1) as i32;
@@ -428,8 +440,14 @@ pub(super) fn wait_sema(ctx: &mut GuestCtx, st: &mut VitaState, callback: bool) 
     // the caller forever (id 0 - an uninitialized `SceUID` - is the common case). A
     // title that reaches such a wait is on an error/cleanup path and expects the error
     // back so it can carry on, so returning it is what the hardware does.
-    if st.is_preemptive() && !st.sema_exists(id) {
+    if !st.sema_exists(id) {
         ctx.ret(SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+        return SvcOutcome::Continue;
+    }
+    // An impossible count is refused before the count is examined, before
+    // any callback delivery, and without touching the timeout word.
+    if sema_count_illegal(st, id, signal) {
+        ctx.ret(SCE_KERNEL_ERROR_ILLEGAL_COUNT);
         return SvcOutcome::Continue;
     }
     ctx.ret(0);

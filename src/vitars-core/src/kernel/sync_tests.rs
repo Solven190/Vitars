@@ -191,6 +191,82 @@ mod zero_timeout_tests {
         });
     }
 
+    #[test]
+    fn an_illegal_semaphore_wait_count_is_refused_without_taking_it() {
+        with(|ctx, st| {
+            let id = st.create_sema("counts", 0, 1, 2);
+            for signal in [0i32, -1, 3] {
+                ctx.write_u32(TIMEOUT_PTR, 123);
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = signal as u32;
+                ctx.regs[2] = TIMEOUT_PTR;
+                assert!(matches!(wait_sema(ctx, st, false), SvcOutcome::Continue));
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+                assert_eq!(ctx.read_u32(TIMEOUT_PTR), 123, "timeout untouched");
+                assert_eq!(st.sema_info(id).map(|i| i.3), Some(1), "count untouched");
+            }
+        });
+        // The poll form refuses the same counts. One hostcall per `with`:
+        // the argument cursor is per-call in production.
+        for signal in [0i32, -1, 3] {
+            with(|ctx, st| {
+                let id = st.create_sema("counts", 0, 1, 2);
+                ctx.regs[0] = id as u32;
+                ctx.regs[1] = signal as u32;
+                poll_sema(ctx, st);
+                assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+                assert_eq!(st.sema_info(id).map(|i| i.3), Some(1), "count untouched");
+            });
+        }
+        with(|ctx, st| {
+            let id = st.create_sema("counts", 0, 1, 2);
+            // The CB spelling validates before any callback delivery or park.
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            assert!(matches!(wait_sema(ctx, st, true), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            // An unknown id is still the unknown-id error, not the count error.
+            ctx.regs[0] = 0x1234;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            assert!(matches!(wait_sema(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+            // The single-thread model refuses the same calls the same way.
+            st.set_preemptive(false);
+            ctx.regs[0] = 0x1234;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            assert!(matches!(wait_sema(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_UNKNOWN_SEMA_ID);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = u32::MAX;
+            ctx.regs[2] = 0;
+            assert!(matches!(wait_sema(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            assert_eq!(st.sema_info(id).map(|i| i.3), Some(1), "count untouched");
+            // A count equal to the maximum is legal: it waits, it is not refused.
+            st.set_preemptive(true);
+            ctx.write_u32(TIMEOUT_PTR, 0);
+            ctx.regs[0] = id as u32;
+            ctx.regs[1] = 2;
+            ctx.regs[2] = TIMEOUT_PTR;
+            assert!(matches!(wait_sema(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_WAIT_TIMEOUT);
+        });
+        // An opened alias names the same maximum; its illegal count is refused.
+        with(|ctx, st| {
+            let id = st.create_sema("counts", 0x80, 1, 2);
+            let alias = st.open_sema("counts").expect("an openable sema");
+            ctx.regs[0] = alias as u32;
+            ctx.regs[1] = 3;
+            ctx.regs[2] = 0;
+            assert!(matches!(wait_sema(ctx, st, false), SvcOutcome::Continue));
+            assert_eq!(ctx.regs[0], SCE_KERNEL_ERROR_ILLEGAL_COUNT);
+            assert_eq!(st.sema_info(id).map(|i| i.3), Some(1), "count untouched");
+        });
+    }
+
     /// The NEGATIVE CONTROL for all four, and the reason the fix is an `Option` rather than a
     /// second comparison against 0: a null `pTimeout` must still park forever. Without this
     /// the fix could pass its own tests by never blocking at all.
