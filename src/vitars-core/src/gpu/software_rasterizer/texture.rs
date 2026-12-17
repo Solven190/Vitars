@@ -282,9 +282,10 @@ pub fn level_view(t: &BoundTexture, face: u32, level: u32) -> Option<BoundTextur
 /// `UBC1`/`UBC2`/`UBC3` are BC1/BC2/BC3 (DXT1/3/5) - the same 4x4 blocks with the same
 /// endpoint and index encoding, which is why [`decode_bc_texel`] decodes all three with the
 /// stock algorithm. BC4/BC5 (`0x88`..`0x8b`) are deliberately absent: they are one- and
-/// two-channel formats, and this decoder expands them into RGBA on its own terms, so handing
-/// the blocks to a `Bc4`/`Bc5` view would change which channel a shader reads. That is a real
-/// piece of work, not an oversight, and it is worth ~0 MB on the measured frame.
+/// two-channel formats whose SWIZZLE1/SWIZZLE2 routing this decoder applies itself
+/// ([`bc_swizzle`]), so handing the blocks to a `Bc4`/`Bc5` view would change which
+/// channel a shader reads. That is a real piece of work, not an oversight, and it is
+/// worth ~0 MB on the measured frame.
 pub(super) fn block_format_for(base_format: u32) -> Option<BlockFormat> {
     Some(match base_format {
         0x85 => BlockFormat::Bc1,
@@ -1553,9 +1554,22 @@ pub(super) fn rgb565(c: u16) -> [u8; 3] {
 
 /// Decode one texel `(px, py)` in `[0,4)` from a 4x4 BC/DXT block. Handles BC1
 /// (`0x85`, 8-byte block, optional 1-bit alpha), BC2 (`0x86`, explicit 4-bit
-/// alpha) and BC3 (`0x87`, interpolated alpha). Returns straight RGBA8.
+/// alpha), BC3 (`0x87`, interpolated alpha) and BC4/BC5 (`0x88`..`0x8b`, one/two
+/// channels, unsigned or signed). Returns the decoded lanes pre-swizzle: RGBA for
+/// BC1-BC3, `[r, 0, 0, 255]` for BC4 and `[r, g, 0, 255]` for BC5, which the caller
+/// routes through SWIZZLE1/SWIZZLE2 (see [`bc_swizzle`]).
 pub(crate) fn decode_bc_texel(block: &[u8], base_format: u32, px: u32, py: u32) -> [u8; 4] {
     let t = (py * 4 + px) as usize;
+    if (0x88..=0x8b).contains(&base_format) {
+        let signed = base_format % 2 == 1;
+        let r = bc4_palette(block, 0, signed)[bc4_code(block, 0, t)];
+        let g = if base_format >= 0x8a {
+            bc4_palette(block, 8, signed)[bc4_code(block, 8, t)]
+        } else {
+            0
+        };
+        return [r, g, 0, 255];
+    }
     // The BC1 color sub-block sits after the 8-byte alpha block for BC2/BC3.
     let color_off = if base_format == 0x85 { 0 } else { 8 };
     let g = |i: usize| -> u8 { *block.get(i).unwrap_or(&0) };
@@ -1608,7 +1622,7 @@ pub(crate) fn decode_bc_texel(block: &[u8], base_format: u32, px: u32, py: u32) 
     [rgb[0], rgb[1], rgb[2], a]
 }
 
-/// Decode a whole BC1/BC2/BC3 block to its sixteen RGBA8 texels at once.
+/// Decode a whole BC block to its sixteen texels at once, lanes as [`decode_bc_texel`].
 ///
 /// THE ENDPOINTS ARE A PROPERTY OF THE BLOCK AND WERE BEING DERIVED PER TEXEL.
 ///
@@ -1627,6 +1641,17 @@ pub(crate) fn decode_bc_texel(block: &[u8], base_format: u32, px: u32, py: u32) 
 /// ([`texel_rgba_face`], [`texture_mean_rgb`]) uses, and it is the oracle this is asserted
 /// against by `the_block_decoder_matches_the_per_texel_one`.
 pub(super) fn decode_bc_block(block: &[u8], base_format: u32) -> [[u8; 4]; 16] {
+    if (0x88..=0x8b).contains(&base_format) {
+        let signed = base_format % 2 == 1;
+        let red = bc4_palette(block, 0, signed);
+        let green = (base_format >= 0x8a).then(|| bc4_palette(block, 8, signed));
+        let mut out = [[0u8; 4]; 16];
+        for (t, texel) in out.iter_mut().enumerate() {
+            let g = green.map_or(0, |p| p[bc4_code(block, 8, t)]);
+            *texel = [red[bc4_code(block, 0, t)], g, 0, 255];
+        }
+        return out;
+    }
     let color_off = if base_format == 0x85 { 0 } else { 8 };
     let g = |i: usize| -> u8 { *block.get(i).unwrap_or(&0) };
     let c0 = u16::from_le_bytes([g(color_off), g(color_off + 1)]);
@@ -1722,6 +1747,99 @@ pub(super) fn bc3_alpha(block: &[u8], t: usize) -> u8 {
         6 => 0,
         7 => 255,
         c => (((6 - c as u32) * a0i + (c as u32 - 1) * a1i) / 5) as u8,
+    }
+}
+
+/// The eight values one BC4 channel block (at byte `off`) can decode to, in code order.
+///
+/// The published RGTC rules (Khronos `EXT_texture_compression_rgtc`): two endpoints,
+/// then six interpolated values over sevenths when `e0 > e1`, else four over fifths
+/// with codes 6/7 pinned to the range ends. The signed form compares and interpolates
+/// as `i8` - an endpoint of -128 reads as -127, the -1.0 of the format - and reduces
+/// onto the unsigned seam the way [`snorm16_to_u8`] does, negatives clamped to zero.
+/// Reads zeros past the end of a short block, like the rest of this decoder.
+fn bc4_palette(block: &[u8], off: usize, signed: bool) -> [u8; 8] {
+    let g = |i: usize| -> u8 { *block.get(off + i).unwrap_or(&0) };
+    if signed {
+        let (e0, e1) = (g(0) as i8, g(1) as i8);
+        let (a, b) = (e0.max(-127) as i32, e1.max(-127) as i32);
+        let ramp: [i32; 8] = if e0 > e1 {
+            [
+                a,
+                b,
+                (6 * a + b) / 7,
+                (5 * a + 2 * b) / 7,
+                (4 * a + 3 * b) / 7,
+                (3 * a + 4 * b) / 7,
+                (2 * a + 5 * b) / 7,
+                (a + 6 * b) / 7,
+            ]
+        } else {
+            [
+                a,
+                b,
+                (4 * a + b) / 5,
+                (3 * a + 2 * b) / 5,
+                (2 * a + 3 * b) / 5,
+                (a + 4 * b) / 5,
+                -127,
+                127,
+            ]
+        };
+        ramp.map(|v| {
+            if v <= 0 {
+                0
+            } else {
+                ((v * 255 + 63) / 127) as u8
+            }
+        })
+    } else {
+        let (a, b) = (g(0) as u32, g(1) as u32);
+        let ramp: [u32; 8] = if a > b {
+            [
+                a,
+                b,
+                (6 * a + b) / 7,
+                (5 * a + 2 * b) / 7,
+                (4 * a + 3 * b) / 7,
+                (3 * a + 4 * b) / 7,
+                (2 * a + 5 * b) / 7,
+                (a + 6 * b) / 7,
+            ]
+        } else {
+            [
+                a,
+                b,
+                (4 * a + b) / 5,
+                (3 * a + 2 * b) / 5,
+                (2 * a + 3 * b) / 5,
+                (a + 4 * b) / 5,
+                0,
+                255,
+            ]
+        };
+        ramp.map(|v| v as u8)
+    }
+}
+
+/// Texel `t`'s 3-bit code in the BC4 channel block at byte `off`: sixteen codes
+/// packed little-endian across bytes 2..8, the BC3 alpha layout.
+fn bc4_code(block: &[u8], off: usize, t: usize) -> usize {
+    let bit = t * 3;
+    let byte = off + 2 + bit / 8;
+    let raw = (*block.get(byte).unwrap_or(&0) as u32)
+        | ((*block.get(byte + 1).unwrap_or(&0) as u32) << 8);
+    ((raw >> (bit % 8)) & 0x7) as usize
+}
+
+/// Route a decoded BC texel's lanes to straight RGBA per its GXM channel swizzle:
+/// SWIZZLE4 for the four-channel BC1-BC3, SWIZZLE1 for BC4, SWIZZLE2 for BC5 - the
+/// same split the uncompressed one/two-channel formats take.
+fn bc_swizzle(base_format: u32, c: [u8; 4], swizzle: u32) -> [u8; 4] {
+    match base_format {
+        0x88 | 0x89 => swizzle1(c[0], swizzle),
+        0x8a | 0x8b => swizzle2(c[0], c[1], swizzle),
+        _ => swizzle4(c[0], c[1], c[2], c[3], swizzle),
     }
 }
 
@@ -2471,7 +2589,7 @@ pub(super) fn decode_face_fast(t: &BoundTexture, face: u32, out: &mut [u8]) -> b
                     let x = bx * block_w + px;
                     let c = texels[(py * 4 + px) as usize];
                     let o = ((y * t.width + x) * 4) as usize;
-                    out[o..o + 4].copy_from_slice(&swizzle4(c[0], c[1], c[2], c[3], swizzle));
+                    out[o..o + 4].copy_from_slice(&bc_swizzle(t.base_format, c, swizzle));
                 }
             }
         }
@@ -2526,7 +2644,7 @@ pub(super) fn texel_rgba_face(t: &BoundTexture, face: u32, x: u32, y: u32) -> [u
         let block = t.pixels.get(off..off + block_bytes as usize).unwrap_or(&[]);
         let rgba = decode_bc_texel(block, t.base_format, x % block_w, y % block_h);
         let swizzle = (t.swizzle >> 12) & 0x7;
-        return swizzle4(rgba[0], rgba[1], rgba[2], rgba[3], swizzle);
+        return bc_swizzle(t.base_format, rgba, swizzle);
     }
     // Uncompressed. A SWIZZLED texture is Morton-addressed over a power-of-two-padded grid
     // exactly like the block-compressed case above - the only difference is that the "block"

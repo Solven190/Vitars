@@ -1905,7 +1905,7 @@ mod texture_tests {
             state ^= state << 17;
             state
         };
-        for fmt in [0x85u32, 0x86, 0x87] {
+        for fmt in [0x85u32, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b] {
             for case in 0..2000 {
                 let mut block = [0u8; 16];
                 for b in block.iter_mut() {
@@ -1940,6 +1940,118 @@ mod texture_tests {
                 }
             }
         }
+    }
+
+    /// BC4/BC5 decode to their one/two channels, routed by SWIZZLE1/SWIZZLE2.
+    ///
+    /// The palettes below are worked by hand from the published RGTC rules (Khronos
+    /// `EXT_texture_compression_rgtc`, the same encoding DirectX calls BC4/BC5): two
+    /// endpoints and a 3-bit code per texel; `e0 > e1` interpolates six values over
+    /// sevenths, otherwise four over fifths plus the range ends as codes 6 and 7. The
+    /// signed forms compare and interpolate as `i8` (with -128 reading as -127), then
+    /// reduce onto the unsigned seam the way S16 does: negatives clamp to zero.
+    #[test]
+    fn bc4_and_bc5_decode_their_channels() {
+        // One BC4 block whose texel `t` carries code `t % 8`, so the first two rows
+        // read the whole palette in order.
+        let block = |e0: u8, e1: u8| {
+            let mut b = [0u8; 8];
+            b[0] = e0;
+            b[1] = e1;
+            for t in 0..16usize {
+                let bit = t * 3;
+                let code = (t % 8) as u32;
+                let packed = code << (bit % 8);
+                b[2 + bit / 8] |= packed as u8;
+                if bit % 8 > 5 {
+                    b[3 + bit / 8] |= (packed >> 8) as u8;
+                }
+            }
+            b
+        };
+        let palette = |b: &[u8], fmt: u32| -> Vec<[u8; 4]> {
+            (0..8u32)
+                .map(|t| decode_bc_texel(b, fmt, t % 4, t / 4))
+                .collect()
+        };
+        // UBC4, e0 > e1: 200, 100, then (6*200+100)/7=185 down to (200+6*100)/7=114.
+        let b = block(200, 100);
+        let want: Vec<[u8; 4]> = [200u8, 100, 185, 171, 157, 142, 128, 114]
+            .iter()
+            .map(|&r| [r, 0, 0, 255])
+            .collect();
+        assert_eq!(palette(&b, 0x88), want, "UBC4 interpolated palette");
+        // UBC4, e0 <= e1: fifths, with codes 6/7 pinned to 0/255.
+        let b = block(0, 255);
+        let want: Vec<[u8; 4]> = [0u8, 255, 51, 102, 153, 204, 0, 255]
+            .iter()
+            .map(|&r| [r, 0, 0, 255])
+            .collect();
+        assert_eq!(palette(&b, 0x88), want, "UBC4 pinned-end palette");
+        // SBC4, e0 > e1 as i8: 127, -127, 90, 54, 18, -18, -54, -90, reduced with
+        // negatives clamped (90 -> 181, 54 -> 108, 18 -> 36 on the 255/127 scale).
+        let b = block(127, (-127i8) as u8);
+        let want: Vec<[u8; 4]> = [255u8, 0, 181, 108, 36, 0, 0, 0]
+            .iter()
+            .map(|&r| [r, 0, 0, 255])
+            .collect();
+        assert_eq!(palette(&b, 0x89), want, "SBC4 interpolated palette");
+        // SBC4, e0 <= e1: -64, 64, -38, -12, 12, 38, then -127/127 pinned.
+        let b = block((-64i8) as u8, 64);
+        let want: Vec<[u8; 4]> = [0u8, 129, 0, 0, 24, 76, 0, 255]
+            .iter()
+            .map(|&r| [r, 0, 0, 255])
+            .collect();
+        assert_eq!(palette(&b, 0x89), want, "SBC4 pinned-end palette");
+        // Equal endpoints take the fifths branch too: every interpolant is the
+        // endpoint, codes 6/7 still pin to the range ends.
+        let b = block(100, 100);
+        let want: Vec<[u8; 4]> = [100u8, 100, 100, 100, 100, 100, 0, 255]
+            .iter()
+            .map(|&r| [r, 0, 0, 255])
+            .collect();
+        assert_eq!(palette(&b, 0x88), want, "UBC4 equal-endpoint palette");
+        // A signed endpoint of -128 reads as -127: -127, 127, then fifths
+        // -76, -25, 25, 76 reduced (25 -> 50, 76 -> 153), ends pinned.
+        let b = block((-128i8) as u8, 127);
+        let want: Vec<[u8; 4]> = [0u8, 255, 0, 0, 50, 153, 0, 255]
+            .iter()
+            .map(|&r| [r, 0, 0, 255])
+            .collect();
+        assert_eq!(palette(&b, 0x89), want, "SBC4 -128 endpoint palette");
+        // UBC5 is two BC4 blocks back to back: red first, then green.
+        let mut b5 = [0u8; 16];
+        b5[..8].copy_from_slice(&block(200, 100));
+        b5[8..].copy_from_slice(&block(0, 255));
+        assert_eq!(
+            decode_bc_texel(&b5, 0x8a, 2, 0),
+            [185, 51, 0, 255],
+            "UBC5 texel"
+        );
+        // SBC5 likewise, each channel signed.
+        let mut b5 = [0u8; 16];
+        b5[..8].copy_from_slice(&block(127, (-127i8) as u8));
+        b5[8..].copy_from_slice(&block((-64i8) as u8, 64));
+        assert_eq!(
+            decode_bc_texel(&b5, 0x8b, 1, 0),
+            [0, 129, 0, 255],
+            "SBC5 texel"
+        );
+
+        // The channel swizzle is SWIZZLE1 for BC4 and SWIZZLE2 for BC5, in both the
+        // per-texel read and the whole-face decode: UBC4_1RRR (selector 5) is opaque
+        // greyscale, UBC5_GRRR (selector 2) is luminance plus coverage.
+        let t = tex(0x88, 5, 4, 4, 8, block(200, 100).to_vec());
+        assert_eq!(texel_rgba_face(&t, 0, 0, 0), [200, 200, 200, 255]);
+        let (_, _, face) = decode_texture_rgba8(&t);
+        assert_eq!(&face[..4], &[200, 200, 200, 255], "whole-face UBC4_1RRR");
+        let mut b5 = [0u8; 16];
+        b5[..8].copy_from_slice(&block(200, 100));
+        b5[8..].copy_from_slice(&block(0, 255));
+        let t = tex(0x8a, 2, 4, 4, 16, b5.to_vec());
+        assert_eq!(texel_rgba_face(&t, 0, 0, 0), [200, 200, 200, 0]);
+        let (_, _, face) = decode_texture_rgba8(&t);
+        assert_eq!(&face[..4], &[200, 200, 200, 0], "whole-face UBC5_GRRR");
     }
 
     #[test]
@@ -2409,11 +2521,21 @@ mod texture_tests {
     /// the partial trailing blocks are where a block walker goes wrong.
     #[test]
     fn blockwise_decode_matches_per_texel() {
-        // BC1 (0x85, 8-byte blocks), BC2 (0x86) and BC3 (0x87, 16-byte blocks).
-        for &(fmt, block_bytes) in &[(0x85u32, 8usize), (0x86, 16), (0x87, 16)] {
+        // BC1/BC4 (8-byte blocks) and BC2/BC3/BC5 (16-byte blocks), both signs of the
+        // one/two-channel pair included: their SWIZZLE1/SWIZZLE2 routing is applied in
+        // both paths and must not drift between them.
+        for &(fmt, block_bytes) in &[
+            (0x85u32, 8usize),
+            (0x86, 16),
+            (0x87, 16),
+            (0x88, 8),
+            (0x89, 8),
+            (0x8a, 16),
+            (0x8b, 16),
+        ] {
             for &(w, h) in &[(4u32, 4u32), (8, 8), (16, 8), (7, 5), (13, 3)] {
                 for &tex_type in &[3u32 /* linear */, 0 /* swizzled */] {
-                    for &chan_swizzle in &[0u32, 1, 3] {
+                    for &chan_swizzle in &[0u32, 1, 3, 5] {
                         let bx = w.div_ceil(4).next_power_of_two() as usize;
                         let by = h.div_ceil(4).next_power_of_two() as usize;
                         // Enough bytes for the padded Morton grid, filled with a pattern
