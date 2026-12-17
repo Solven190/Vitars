@@ -1075,6 +1075,7 @@ pub(super) struct RetainedTargets {
     pub(super) images: HashMap<RetainedKey, RetainedImage>,
     pub(super) bytes: usize,
     pub(super) frame: u64,
+    seq: u64,
 }
 
 /// One retained surface's identity: address, extent, pitch, format
@@ -1088,6 +1089,10 @@ pub(super) type RetainedKey = (u32, u32, u32, u32, u32, bool);
 pub(super) struct RetainedImage {
     pub(super) rgba: Vec<u8>,
     pub(super) touched: u64,
+    /// Record order: a reformatted address keeps every surface
+    /// drawn over it, and a later sample overlays them in this
+    /// order, as live passes overlay within a frame.
+    pub(super) seq: u64,
 }
 
 pub(super) fn retained_key(target: &RttTarget) -> RetainedKey {
@@ -1117,6 +1122,7 @@ impl RetainedTargets {
             images: HashMap::new(),
             bytes: 0,
             frame: 0,
+            seq: 0,
         }
     }
 
@@ -1143,8 +1149,22 @@ impl RetainedTargets {
         clear: [f32; 4],
         clear_every_frame: bool,
     ) -> ColourStart {
+        let range = surface_bytes(key.3, key.1, key.2, key.4);
+        let latest = self
+            .images
+            .iter()
+            .filter(|(other, _)| {
+                ranges_overlap(
+                    key.0,
+                    range,
+                    other.0,
+                    surface_bytes(other.3, other.1, other.2, other.4),
+                )
+            })
+            .max_by_key(|(_, image)| image.seq)
+            .map(|(other, _)| *other);
         match self.images.get_mut(&key) {
-            Some(image) if !clear_every_frame => {
+            Some(image) if !clear_every_frame && latest == Some(key) => {
                 image.touched = self.frame;
                 ColourStart::Load(image.rgba.clone())
             }
@@ -1152,41 +1172,47 @@ impl RetainedTargets {
         }
     }
 
-    /// The retained image a sample at `addr` names: at its
-    /// base or within the target-sample slack past it, the
-    /// nearest base winning, as a word view starts a few
-    /// bytes into the surface it reads.
-    pub(super) fn sample(&mut self, addr: u32) -> Option<(RetainedKey, Vec<u8>)> {
-        let key = *self
+    /// Every retained surface overlapping a sample's guest
+    /// range, in record order: the address may have been
+    /// reformatted since an earlier frame drew the wider
+    /// surface a descriptor still names, and the overlay of
+    /// both is what guest memory holds, exactly as live
+    /// passes overlay within a frame.
+    pub(super) fn sample_overlay(
+        &mut self,
+        addr: u32,
+        range: u64,
+    ) -> Vec<(RetainedKey, Vec<u8>)> {
+        let mut keys: Vec<RetainedKey> = self
             .images
             .keys()
-            .filter(|key| addr >= key.0 && addr - key.0 <= super::TARGET_SAMPLE_SLACK)
-            .max_by_key(|key| key.0)?;
-        let image = self.images.get_mut(&key)?;
-        image.touched = self.frame;
-        Some((key, image.rgba.clone()))
+            .filter(|key| {
+                ranges_overlap(
+                    addr,
+                    range,
+                    key.0,
+                    surface_bytes(key.3, key.1, key.2, key.4),
+                )
+            })
+            .copied()
+            .collect();
+        keys.sort_by_key(|key| self.images[key].seq);
+        keys.into_iter()
+            .map(|key| {
+                let image = self.images.get_mut(&key).expect("key listed");
+                image.touched = self.frame;
+                (key, image.rgba.clone())
+            })
+            .collect()
     }
 
-    /// Keep a drawn pass's readback as its target's image for the
-    /// next frame, invalidating any other retained surface whose
-    /// guest range overlaps it: that image is no longer what the
-    /// address holds. An image larger than the whole cap is not
-    /// kept, and still invalidates what it overwrote.
+    /// Keep a drawn pass's readback as its target's image for
+    /// the next frame. An overlapping surface under another
+    /// identity stays: a later descriptor may still name the
+    /// wider view, and the overlay in record order is what
+    /// guest memory holds. An image larger than the whole cap
+    /// is not kept.
     pub(super) fn record(&mut self, key: RetainedKey, rgba: &[u8]) {
-        let range = surface_bytes(key.3, key.1, key.2, key.4);
-        self.images.retain(|other, image| {
-            let keep = *other == key
-                || !ranges_overlap(
-                    key.0,
-                    range,
-                    other.0,
-                    surface_bytes(other.3, other.1, other.2, other.4),
-                );
-            if !keep {
-                self.bytes -= image.rgba.len();
-            }
-            keep
-        });
         if rgba.len() > RETAINED_CAP {
             if let Some(old) = self.images.remove(&key) {
                 self.bytes -= old.rgba.len();
@@ -1201,11 +1227,14 @@ impl RetainedTargets {
             self.bytes -= replaced;
         }
         self.bytes += rgba.len();
+        self.seq += 1;
+        let seq = self.seq;
         self.images.insert(
             key,
             RetainedImage {
                 rgba: rgba.to_vec(),
                 touched: self.frame,
+                seq,
             },
         );
     }

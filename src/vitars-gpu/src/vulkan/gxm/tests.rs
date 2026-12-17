@@ -920,14 +920,21 @@ fn retained_targets_load_across_frames() {
         retained.start((0x1000, 2, 1, 4, 0, false), [0.0; 4], false),
         ColourStart::Clear(_)
     ));
-    // Recording an overlapping surface invalidates the older
-    // image at the address, and invalidating a named target
-    // drops what a refused frame's other writer replaced.
+    // Recording an overlapping surface keeps the older image
+    // for a descriptor still naming its view: both overlay in
+    // record order, while a load under the older identity
+    // clears rather than resurrecting overwritten rows.
+    // Invalidating a named target drops what a refused
+    // frame's other writer replaced.
     retained.record((0x1000, 2, 2, 2, 0, false), &[0; 16]);
     assert!(matches!(
         retained.start(key, [0.0; 4], false),
         ColourStart::Clear(_)
     ));
+    let held = retained.sample_overlay(0x1000, 16);
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0].0, key);
+    assert_eq!(held[1].0, (0x1000, 2, 2, 2, 0, false));
     retained.invalidate(&RttTarget {
         data_addr: 0x1000,
         width: 2,

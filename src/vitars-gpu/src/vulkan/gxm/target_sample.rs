@@ -631,6 +631,7 @@ pub(super) fn overlay_sample_bytes(
 
 /// The descriptor's image reconstructed from one target's
 /// rendered readback: the overlay of one surface.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn target_sample_bytes(
     texture: &GxmTexture,

@@ -2332,32 +2332,56 @@ fn substitute_rendered(
                     return Err(IneligibleReason::Texture);
                 }
                 None if bound.tex.guest_bytes_unwritten => {
-                    match retained.sample(bound.tex.data_addr) {
-                        Some((key, image)) => {
-                            if plane_shaped && bound.tex.data_addr != key.0 {
-                                continue;
-                            }
-                            match target_sample_bytes(
-                                &bound.tex, key.0, key.1, key.2, key.3, key.4, key.5, &image,
-                            ) {
-                                Some(bytes) => bytes,
-                                None if plane_shaped => continue,
-                                None => {
-                                    note_texture_refusal(exact_target_refusal(
-                                        "retained inexact",
-                                        &bound.tex,
-                                        key.0,
-                                        key.1,
-                                        key.2,
-                                        key.3,
-                                        key.4,
-                                        key.5,
-                                    ));
-                                    return Err(IneligibleReason::Texture);
-                                }
-                            }
+                    // Retained surfaces overlay in record order,
+                    // as live passes do: an address reformatted
+                    // since the wider surface was drawn still
+                    // holds both, and a descriptor naming the
+                    // old view reads the overlay.
+                    let held = retained.sample_overlay(
+                        bound.tex.data_addr,
+                        texture_guest_bytes(&bound.tex),
+                    );
+                    if held.is_empty() {
+                        continue;
+                    }
+                    if plane_shaped
+                        && !held.iter().any(|(key, _)| key.0 == bound.tex.data_addr)
+                    {
+                        continue;
+                    }
+                    let surfaces: Vec<(TargetSurface, &[u8])> = held
+                        .iter()
+                        .map(|(key, image)| {
+                            (
+                                TargetSurface {
+                                    addr: key.0,
+                                    width: key.1,
+                                    height: key.2,
+                                    stride_px: key.3,
+                                    format: key.4,
+                                    gamma: key.5,
+                                },
+                                image.as_slice(),
+                            )
+                        })
+                        .collect();
+                    match overlay_sample_bytes(&bound.tex, &surfaces) {
+                        Some(bytes) => bytes,
+                        None if plane_shaped => continue,
+                        None => {
+                            let key = held.last().expect("held checked").0;
+                            note_texture_refusal(exact_target_refusal(
+                                "retained inexact",
+                                &bound.tex,
+                                key.0,
+                                key.1,
+                                key.2,
+                                key.3,
+                                key.4,
+                                key.5,
+                            ));
+                            return Err(IneligibleReason::Texture);
                         }
-                        None => continue,
                     }
                 }
                 None => continue,
