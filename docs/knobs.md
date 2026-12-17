@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-482 knobs.
+483 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -479,6 +479,7 @@ during boot.
 | `VITARS_VIDEO_HARDWARE` | src/vitars-platform/src/video.rs | A GUEST MOVIE DECODES IN SOFTWARE ON THE DESKTOP. |
 | `VITARS_VIEWPORT_SCENE` | src/vitars-core/src/hle/gxm/handlers/scene.rs | - |
 | `VITARS_VPK` | src/vitars-package/src/stream.rs | A homebrew VPK (`VITARS_VPK=<file>`): probed as `vpk`, imported as files + a module the loader accepts. |
+| `VITARS_VULKAN_PRESENT` | src/vitars-android/src/gfx.rs | With `VITARS_VULKAN_PRESENT` set, the direct Vulkan presentation is opened first and takes the window over: no wgpu surface is created on it, so the window never carries two swapchains. |
 | `VITARS_WARM_BY_FORMAT` | src/vitars-gpu/src/gpu_state.rs | Whether `warm_pipelines` predicts a never-encoded target's pipelines from its guest colour format (`GxmRenderer::pass_shapes_by_format`). |
 | `VITARS_WARM_NEW_TARGETS` | src/vitars-gpu/src/gpu_state.rs | Whether `warm_pipelines` guesses the shape of a target with no recorded one from the offscreen arm's rule (`GxmRenderer::offscreen_shape`) instead of leaving its pipelines to a synchronous build in the encode. |
 | `VITARS_WATCH_FROM` | src/vitars-native/tests/retail_boot_probe.rs | - |

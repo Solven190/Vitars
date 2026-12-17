@@ -900,6 +900,11 @@ pub const OVERRIDABLE: &[&str] = &[
     // A/B arm for resetting the viewport to the whole target at `sceGxmBeginScene` (`0` keeps
     // the last scene's). Browser-reachable for the same reason as `VITARS_REGION_CLIP_SCENE`.
     "VITARS_VIEWPORT_SCENE",
+    // `1`: the direct Vulkan presentation takes the Android window from wgpu
+    // (gfx.rs `Gfx::from_window`), falling back to wgpu on the same window if
+    // it cannot open or a present fails. Guest GXM scenes are not drawn on
+    // that path yet, so this proves window ownership, not rendering.
+    "VITARS_VULKAN_PRESENT",
     // The format-keyed pipeline warm fallback (gpu.rs `warm_by_format`); `=0` is the arm back.
     "VITARS_WARM_BY_FORMAT",
     // `0`: a target with no recorded pass shape is left to synchronous pipeline builds in the

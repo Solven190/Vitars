@@ -10,8 +10,13 @@
 //! depth attachment, and `draw` carries the first GXM draws into an
 //! offscreen target: a solid-colour triangle, then that same textured
 //! scene from a vertex buffer.
-//! Nothing wires it into the shipped frame yet, so a host without Vulkan keeps
-//! rendering exactly as before.
+//! The Android frame loop wires it in behind `VITARS_VULKAN_PRESENT`:
+//! the direct path takes the window over before any wgpu surface exists
+//! and falls back to wgpu on the same window if it cannot open or a
+//! present fails, so a host without Vulkan - and every run without the
+//! knob - renders exactly as before. Guest GXM scenes are not drawn on
+//! the direct path yet; a CPU frame presents as a textured quad and
+//! anything else clears, which is logged, never silent.
 
 use std::ffi::CStr;
 

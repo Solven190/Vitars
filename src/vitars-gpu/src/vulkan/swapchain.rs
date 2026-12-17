@@ -1,13 +1,14 @@
 //! Android surface and swapchain for the direct Vulkan renderer.
 //!
-//! Built beside the wgpu renderer, which still presents every frame: this
-//! opens the chosen device with the swapchain extension, creates the
+//! Built beside the wgpu renderer, which presents every shipped frame
+//! unless `VITARS_VULKAN_PRESENT` hands the window over: this opens the
+//! chosen device with the swapchain extension, creates the
 //! `ANativeWindow` surface and a swapchain on it, can recreate the
 //! swapchain at a new size, and presents a cleared frame or a textured
 //! GXM scene drawn into the acquired image through the acquire, submit
-//! and present cycle. Nothing wires it in yet, and wiring must not run
-//! two swapchains on one window at once: the direct path takes the
-//! window over, it does not share it.
+//! and present cycle. Wiring never runs two swapchains on one window at
+//! once: the direct path takes the window over before any wgpu surface
+//! exists, it does not share it, and a failure gives the window back.
 
 use ash::vk;
 

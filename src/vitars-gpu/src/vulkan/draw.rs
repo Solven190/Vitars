@@ -7,9 +7,10 @@
 //! arrives as WGSL (the recompiler's output form), is translated to SPIR-V
 //! here, and a real graphics pipeline draws it. The scene's resources
 //! are separate from its target, so the swapchain draws the same scene
-//! into an acquired image. The wgpu renderer still
-//! draws every shipped frame; nothing wires this in yet, so a host
-//! without Vulkan keeps rendering exactly as before.
+//! into an acquired image. The wgpu renderer still draws every shipped
+//! GXM frame; the Android loop presents through here only behind
+//! `VITARS_VULKAN_PRESENT`, with wgpu as the fallback, so a host without
+//! Vulkan keeps rendering exactly as before.
 
 use ash::vk;
 
