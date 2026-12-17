@@ -5,7 +5,8 @@
 //! module loads the system Vulkan loader, enumerates the physical devices,
 //! picks the one the direct renderer will use and opens its logical device
 //! with one graphics queue. On Android it also creates the window surface
-//! and its swapchain (see `swapchain`), and `draw` carries the first GXM
+//! and its swapchain (see `swapchain`), which presents a cleared frame
+//! through acquire, submit and present, and `draw` carries the first GXM
 //! draws into an offscreen target: a solid-colour triangle, then a
 //! textured scene from a vertex buffer against a depth attachment.
 //! Nothing wires it into the shipped frame yet, so a host without Vulkan keeps
@@ -19,7 +20,7 @@ mod draw;
 mod swapchain;
 
 pub use draw::{draw_solid_colour, draw_textured_scene, SceneVertex};
-pub use swapchain::{Presentation, Swapchain};
+pub use swapchain::{PresentOutcome, Presentation, Swapchain};
 
 /// Why the direct Vulkan path could not open a usable device.
 #[derive(Debug)]
