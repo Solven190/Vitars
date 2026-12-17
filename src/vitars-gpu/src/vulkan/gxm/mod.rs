@@ -2131,6 +2131,26 @@ fn ranges_overlap(a_addr: u32, a_bytes: u64, b_addr: u32, b_bytes: u64) -> bool 
     a < b.saturating_add(b_bytes) && b < a.saturating_add(a_bytes)
 }
 
+/// Whether sampling this texture in its own scene refuses:
+/// unwritten guest bytes name pixels only the GPU holds,
+/// and the scene's colour target is written by its own
+/// draws, so either would bind stale bytes. Overlap with
+/// the scene's depth or stencil plane alone does not: a
+/// written descriptor's decoded snapshot is the guest data
+/// at bind time - a recycled G-buffer allocation now
+/// serving as depth, or a plane guest writeback filled -
+/// and the upload carries that snapshot while the depth
+/// attachment is a separate image.
+fn own_surface_sample_refused(texture: &GxmTexture, target_addr: u32, target_bytes: u64) -> bool {
+    texture.guest_bytes_unwritten
+        || ranges_overlap(
+            texture.data_addr,
+            texture_guest_bytes(texture),
+            target_addr,
+            target_bytes,
+        )
+}
+
 /// `scene` with every texture naming already-drawn targets
 /// carrying the overlay of their readbacks instead of the
 /// stale guest bytes. A target a later depth store
@@ -3363,23 +3383,8 @@ impl GxmSceneRenderer {
         {
             return Ok(index);
         }
-        // Sampling the scene's own colour or depth surface would read
-        // stale guest bytes where the rendered pixels live on the GPU.
-        // Any overlap of the texture's guest range with those surfaces
-        // refuses, not only an equal start address. Depth and stencil
-        // extents are the target's, the only size the scene states.
-        let overlaps = |addr: u32, bytes: u64| {
-            if texture.data_addr == 0 || addr == 0 {
-                return false;
-            }
-            let tex_start = texture.data_addr as u64;
-            let tex_end = tex_start.saturating_add(texture_guest_bytes(texture));
-            let start = addr as u64;
-            tex_start < start.saturating_add(bytes) && start < tex_end
-        };
         let target_bytes =
             surface_bytes(target.stride_px, target.width, target.height, target.format);
-        let depth_bytes = target.width as u64 * target.height as u64 * 4;
         let Some(shape) = texture_shape(texture, cube_sampler, limits) else {
             note_texture_refusal(format!(
                 "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
@@ -3387,18 +3392,17 @@ impl GxmSceneRenderer {
             ));
             return Err(IneligibleReason::Texture.into());
         };
-        if texture.guest_bytes_unwritten
-            || overlaps(target.data_addr, target_bytes)
-            || overlaps(scene.depth_addr, depth_bytes)
-            || overlaps(scene.stencil_addr, depth_bytes)
-        {
+        if own_surface_sample_refused(texture, target.data_addr, target_bytes) {
             note_texture_refusal(format!(
-                "unwritten {} addr {:#x} {}x{} faces {} target {:#x} depth {:#x} stencil {:#x}",
+                "unwritten {} addr {:#x} {}x{} faces {} format {:#x} row {} texel {:?} target {:#x} depth {:#x} stencil {:#x}",
                 texture.guest_bytes_unwritten,
                 texture.data_addr,
                 texture.width,
                 texture.height,
                 texture.faces,
+                texture.base_format,
+                texture.row_bytes,
+                texture.texel,
                 target.data_addr,
                 scene.depth_addr,
                 scene.stencil_addr

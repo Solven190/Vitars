@@ -4744,3 +4744,27 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         }
     }
 }
+
+#[test]
+fn written_texture_over_own_depth_plane_draws() {
+    // The measured refusal: a 720x408 written texture at the
+    // scene's own depth address, colour target elsewhere.
+    let mut tex = textured_draw(2, 0.0, 1.0)
+        .gxp
+        .expect("gxp")
+        .textures[0]
+        .tex
+        .clone();
+    tex.data_addr = 0x8ac5_fec0;
+    tex.width = 720;
+    tex.height = 408;
+    tex.row_bytes = 720 * 4;
+    tex.guest_bytes_unwritten = false;
+    assert!(!own_surface_sample_refused(&tex, 0x8a1c_0000, 720 * 408 * 4));
+    // Unwritten bytes and the scene's own colour target
+    // still refuse.
+    tex.guest_bytes_unwritten = true;
+    assert!(own_surface_sample_refused(&tex, 0x8a1c_0000, 720 * 408 * 4));
+    tex.guest_bytes_unwritten = false;
+    assert!(own_surface_sample_refused(&tex, 0x8ac5_fec0, 720 * 408 * 4));
+}
