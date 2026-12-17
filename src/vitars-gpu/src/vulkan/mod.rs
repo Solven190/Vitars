@@ -2,13 +2,19 @@
 //!
 //! Stage 3 moves GXM rendering onto Vulkan directly, one proven slice at a
 //! time, and removes wgpu only after the direct path carries the frame. This
-//! module loads the system Vulkan loader, creates an instance with no
-//! surface, enumerates the physical devices, picks the one the direct
-//! renderer will use and opens its logical device with one graphics queue.
-//! Nothing draws through it yet, so a host without Vulkan keeps rendering
-//! exactly as before.
+//! module loads the system Vulkan loader, enumerates the physical devices,
+//! picks the one the direct renderer will use and opens its logical device
+//! with one graphics queue. On Android it also creates the window surface
+//! and its swapchain (see `swapchain`). Nothing draws through it yet, so a
+//! host without Vulkan keeps rendering exactly as before.
+
+use std::ffi::CStr;
 
 use ash::vk;
+
+mod swapchain;
+
+pub use swapchain::{Presentation, Swapchain};
 
 /// Why the direct Vulkan path could not open a usable device.
 #[derive(Debug)]
@@ -19,6 +25,14 @@ pub enum VulkanError {
     Vulkan(vk::Result),
     /// The loader answered, but no physical device has a graphics queue.
     NoGraphicsDevice,
+    /// A required instance or device extension is not offered.
+    MissingExtension(&'static str),
+    /// No device can both draw and present to the surface from one queue.
+    NoPresentDevice,
+    /// The native window handed over for the surface was null.
+    NullWindow,
+    /// The surface reports a zero extent: not sized yet, retry later.
+    SurfaceUnsized,
 }
 
 impl std::fmt::Display for VulkanError {
@@ -27,6 +41,12 @@ impl std::fmt::Display for VulkanError {
             Self::LoaderUnavailable(why) => write!(f, "Vulkan loader unavailable: {why}"),
             Self::Vulkan(code) => write!(f, "Vulkan call failed: {code:?}"),
             Self::NoGraphicsDevice => write!(f, "no Vulkan device with a graphics queue"),
+            Self::MissingExtension(name) => write!(f, "Vulkan extension {name} is not offered"),
+            Self::NoPresentDevice => {
+                write!(f, "no Vulkan device can draw and present from one queue")
+            }
+            Self::NullWindow => write!(f, "native window pointer is null"),
+            Self::SurfaceUnsized => write!(f, "Vulkan surface has no size yet"),
         }
     }
 }
@@ -93,8 +113,8 @@ fn choose_index<'a>(candidates: impl Iterator<Item = &'a DeviceCandidate>) -> Op
 
 /// The one selection both `probe` and `Device::open` make, so the report
 /// can never name a different device than the one opened.
-fn pick(candidates: &[(vk::PhysicalDevice, DeviceCandidate)]) -> Option<usize> {
-    choose_index(candidates.iter().map(|(_, c)| c))
+fn pick(candidates: &[Enumerated]) -> Option<usize> {
+    choose_index(candidates.iter().map(|c| &c.candidate))
 }
 
 /// A loaded loader and the instance created from it. The entry must outlive
@@ -114,10 +134,29 @@ impl Drop for Instance {
     }
 }
 
+/// Whether `offered` (extension names as the loader reports them) contains
+/// every extension in `wanted`, naming the first one missing.
+fn require_extensions<'a>(
+    offered: impl Iterator<Item = &'a CStr>,
+    wanted: &[&'static CStr],
+) -> Result<(), VulkanError> {
+    let offered: Vec<&CStr> = offered.collect();
+    for want in wanted {
+        if !offered.contains(want) {
+            return Err(VulkanError::MissingExtension(
+                want.to_str().expect("extension names are ASCII"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Load Vulkan and create an instance asking for Vulkan 1.0, the widest
 /// floor: later slices raise it when a feature they use needs more, with the
-/// device report saying what the host actually offers.
-fn open_instance() -> Result<Instance, VulkanError> {
+/// device report saying what the host actually offers. Extensions are
+/// checked against what the loader offers before they are requested, so a
+/// missing one is named instead of surfacing as a bare create failure.
+fn open_instance(extensions: &[&'static CStr]) -> Result<Instance, VulkanError> {
     // SAFETY: loading resolves the loader's entry points; the entry is kept
     // in the returned struct so it outlives the instance.
     let entry = unsafe { ash::Entry::load() }
@@ -127,21 +166,40 @@ fn open_instance() -> Result<Instance, VulkanError> {
         .map_err(VulkanError::from)?
         .unwrap_or(vk::API_VERSION_1_0);
 
+    if !extensions.is_empty() {
+        // SAFETY: the entry points were just resolved from the loaded library.
+        let offered = unsafe { entry.enumerate_instance_extension_properties(None) }?;
+        require_extensions(
+            offered.iter().map(|p| p.extension_name_as_c_str().unwrap_or(c"")),
+            extensions,
+        )?;
+    }
+    let extension_names: Vec<*const std::ffi::c_char> =
+        extensions.iter().map(|name| name.as_ptr()).collect();
+
     let app_name = c"Vitars";
     let app_info = vk::ApplicationInfo::default()
         .application_name(app_name)
         .application_version(vk::make_api_version(0, 0, 1, 0))
         .engine_name(app_name)
         .api_version(vk::API_VERSION_1_0);
-    let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+    let create_info = vk::InstanceCreateInfo::default()
+        .application_info(&app_info)
+        .enabled_extension_names(&extension_names);
     // SAFETY: create_info and the name it borrows outlive the call.
     let instance = unsafe { entry.create_instance(&create_info, None) }?;
     Ok(Instance { _entry: entry, instance, loader_version })
 }
 
-fn enumerate(
-    instance: &ash::Instance,
-) -> Result<Vec<(vk::PhysicalDevice, DeviceCandidate)>, VulkanError> {
+/// One enumerated device with its queue families, for the present-support
+/// check the surface path makes before opening anything.
+struct Enumerated {
+    physical: vk::PhysicalDevice,
+    candidate: DeviceCandidate,
+    families: Vec<vk::QueueFamilyProperties>,
+}
+
+fn enumerate(instance: &ash::Instance) -> Result<Vec<Enumerated>, VulkanError> {
     // SAFETY: instance is live for the whole enumeration.
     let devices = unsafe { instance.enumerate_physical_devices() }?;
     let mut candidates = Vec::with_capacity(devices.len());
@@ -158,15 +216,16 @@ fn enumerate(
             |_| String::new(),
             |name| name.to_string_lossy().into_owned(),
         );
-        candidates.push((
-            device,
-            DeviceCandidate {
+        candidates.push(Enumerated {
+            physical: device,
+            candidate: DeviceCandidate {
                 name,
                 kind: props.device_type,
                 api_version: props.api_version,
                 graphics_family,
             },
-        ));
+            families,
+        });
     }
     Ok(candidates)
 }
@@ -174,20 +233,20 @@ fn enumerate(
 /// Load Vulkan, enumerate its devices and report the chosen one, opening
 /// nothing.
 pub fn probe() -> Result<ProbeReport, VulkanError> {
-    let instance = open_instance()?;
+    let instance = open_instance(&[])?;
     let mut candidates = enumerate(&instance.instance)?;
     let chosen = pick(&candidates).ok_or(VulkanError::NoGraphicsDevice)?;
     Ok(ProbeReport {
         loader_version: instance.loader_version,
         device_count: candidates.len(),
-        device: candidates.swap_remove(chosen).1,
+        device: candidates.swap_remove(chosen).candidate,
     })
 }
 
 /// The direct renderer's Vulkan device: the chosen physical device opened
-/// with one graphics queue. No features or extensions are enabled yet; the
-/// slices that need them ask for them by name, so what the device can do is
-/// always stated in one place.
+/// with one graphics queue. The headless open enables no extensions; the
+/// presentation path enables the swapchain extension by name, so what the
+/// device can do is always stated in one place.
 pub struct Device {
     // The Drop impl destroys the logical device before these fields drop,
     // so the instance and its loader outlive it.
@@ -202,26 +261,63 @@ pub struct Device {
 impl Device {
     /// Open the device `probe` would choose, with its graphics queue.
     pub fn open() -> Result<Self, VulkanError> {
-        let instance = open_instance()?;
+        let instance = open_instance(&[])?;
         let mut candidates = enumerate(&instance.instance)?;
         let chosen = pick(&candidates).ok_or(VulkanError::NoGraphicsDevice)?;
         let device_count = candidates.len();
-        let (physical, candidate) = candidates.swap_remove(chosen);
+        let chosen = candidates.swap_remove(chosen);
+        Self::create(instance, chosen.physical, chosen.candidate, device_count, &[])
+            .map_err(|(_, error)| error)
+    }
+
+    /// Create the logical device for an already-chosen physical device,
+    /// enabling exactly `extensions` after checking the device offers them.
+    /// On failure the instance comes back, so a caller holding a surface
+    /// can destroy it before the instance goes.
+    fn create(
+        instance: Instance,
+        physical: vk::PhysicalDevice,
+        candidate: DeviceCandidate,
+        device_count: usize,
+        extensions: &[&'static CStr],
+    ) -> Result<Self, (Box<Instance>, VulkanError)> {
         let graphics_family = candidate
             .graphics_family
-            .expect("choose_device only picks a graphics family");
+            .expect("selection only picks a graphics family");
+        if !extensions.is_empty() {
+            // SAFETY: physical came from this instance's enumeration.
+            let offered = match unsafe {
+                instance.instance.enumerate_device_extension_properties(physical)
+            } {
+                Ok(offered) => offered,
+                Err(error) => return Err((Box::new(instance), error.into())),
+            };
+            if let Err(error) = require_extensions(
+                offered.iter().map(|p| p.extension_name_as_c_str().unwrap_or(c"")),
+                extensions,
+            ) {
+                return Err((Box::new(instance), error));
+            }
+        }
+        let extension_names: Vec<*const std::ffi::c_char> =
+            extensions.iter().map(|name| name.as_ptr()).collect();
 
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(graphics_family)
             .queue_priorities(&priorities);
         let queue_infos = [queue_info];
-        let create_info = vk::DeviceCreateInfo::default().queue_create_infos(&queue_infos);
+        let create_info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queue_infos)
+            .enabled_extension_names(&extension_names);
         // SAFETY: physical came from this instance's enumeration, and
         // create_info with everything it borrows outlives the call. On
-        // failure the instance drops here, destroying itself.
-        let device = unsafe { instance.instance.create_device(physical, &create_info, None) }
-            .map_err(VulkanError::Vulkan)?;
+        // failure the instance returns to the caller, still alive.
+        let device = match unsafe { instance.instance.create_device(physical, &create_info, None) }
+        {
+            Ok(device) => device,
+            Err(error) => return Err((Box::new(instance), VulkanError::Vulkan(error))),
+        };
         // SAFETY: the queue was just created with the device, index 0 of the
         // one family requested.
         let queue = unsafe { device.get_device_queue(graphics_family, 0) };
@@ -308,6 +404,16 @@ mod tests {
             candidate("cpu", vk::PhysicalDeviceType::CPU, vk::API_VERSION_1_3, Some(0)),
         ];
         assert_eq!(choose_device(&devices), Some(2));
+    }
+
+    #[test]
+    fn a_missing_extension_is_named() {
+        let offered = [c"VK_KHR_surface", c"VK_EXT_debug_utils"];
+        assert!(require_extensions(offered.into_iter(), &[vk::KHR_SURFACE_NAME]).is_ok());
+        match require_extensions(offered.into_iter(), &[vk::KHR_SWAPCHAIN_NAME]) {
+            Err(VulkanError::MissingExtension(name)) => assert_eq!(name, "VK_KHR_swapchain"),
+            other => panic!("expected the missing extension named, got {other:?}"),
+        }
     }
 
     #[test]
