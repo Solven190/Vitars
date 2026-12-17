@@ -164,6 +164,11 @@ pub struct GxmChainTarget {
     pub data_addr: u32,
     pub width: u32,
     pub height: u32,
+    pub stride_px: u32,
+    pub format: u32,
+    pub gamma: bool,
+    /// Attachment bytes, tight rows: RGBA8, RGBA16F halves or
+    /// raw64 register words by the surface's kind.
     pub rgba: Vec<u8>,
     /// This pass's stored depth-stencil read back for guest
     /// memory, when it FORCE_STOREd a small surface in an
@@ -529,9 +534,7 @@ impl GxmSceneRenderer {
                     // deliberately leaked by the caller path.
                     if unsafe { d.device_wait_idle() }.is_err() {
                         leaked = true;
-                        return Err(VulkanError::from(
-                            submitted.expect_err("checked above"),
-                        ));
+                        return Err(VulkanError::from(submitted.expect_err("checked above")));
                     }
                 }
                 // SAFETY: the fence is waited, never submitted,
@@ -623,7 +626,7 @@ impl GxmSceneRenderer {
             let whole = scene.target.as_ref().is_some_and(|target| {
                 (target.width as usize)
                     .checked_mul(target.height as usize)
-                    .and_then(|texels| texels.checked_mul(4))
+                    .and_then(|texels| texels.checked_mul(ColourKind::of(target).bytes_per_texel()))
                     .is_some_and(|bytes| bytes == pixels.len())
             });
             if !whole {
@@ -743,10 +746,23 @@ impl GxmSceneRenderer {
                 .iter()
                 .zip(&live)
                 .rev()
-                .find(|(drawn, live)| **live && drawn.data_addr == target.data_addr)
+                .find(|(drawn, live)| {
+                    **live
+                        && drawn.data_addr == target.data_addr
+                        && drawn.width == target.width
+                        && drawn.height == target.height
+                        && drawn.stride_px == target.stride_px
+                        && drawn.format == target.format
+                        && drawn.gamma == target.gamma
+                })
                 .map(|(drawn, _)| drawn)
             {
                 Some(drawn) => ColourStart::Load(drawn.rgba.clone()),
+                // Raw64 clears every frame, as on the wgpu chain:
+                // no cross-frame accumulation of register words.
+                None if ColourKind::of(target) == ColourKind::Raw64 => {
+                    ColourStart::Clear([0.0; 4])
+                }
                 None => self.state.retained.start(
                     retained_key(target),
                     if is_final { clear } else { [0.0, 0.0, 0.0, 0.0] },
@@ -760,13 +776,16 @@ impl GxmSceneRenderer {
                         data_addr: target.data_addr,
                         width: target.width,
                         height: target.height,
+                        stride_px: target.stride_px,
+                        format: target.format,
+                        gamma: target.gamma,
                         rgba,
                         depth_writeback: None,
                     });
                     live.push(true);
                     ranges.push((
                         target.data_addr,
-                        surface_bytes(target.stride_px, target.width, target.height),
+                        surface_bytes(target.stride_px, target.width, target.height, target.format),
                     ));
                     // This pass's depth store is the later write
                     // over any colour image it overlaps, its own
@@ -864,7 +883,8 @@ impl GxmSceneRenderer {
         for scene in scenes {
             if let Some(target) = &scene.target {
                 self.state.retained.invalidate(target);
-                let range = surface_bytes(target.stride_px, target.width, target.height);
+                let range =
+                    surface_bytes(target.stride_px, target.width, target.height, target.format);
                 self.state
                     .depth
                     .invalidate_range(target.data_addr, range, &mut destroy);
@@ -909,6 +929,7 @@ impl GxmSceneRenderer {
         &mut self,
         device: &Device,
         depth_format: vk::Format,
+        colour: ColourKind,
         samples: u32,
         load_colour: bool,
         load_depth: bool,
@@ -924,16 +945,22 @@ impl GxmSceneRenderer {
         // joins it.
         if variant != [0, 0, 0]
             && !self.state.render_passes.iter().any(|passes| {
-                passes.depth_format == depth_format && passes.samples == samples
+                passes.depth_format == depth_format
+                    && passes.colour == colour
+                    && passes.samples == samples
             })
         {
-            self.render_pass(device, depth_format, samples, false, false, false)?;
+            self.render_pass(device, depth_format, colour, samples, false, false, false)?;
         }
         if let Some(pass) = self
             .state
             .render_passes
             .iter()
-            .find(|passes| passes.depth_format == depth_format && passes.samples == samples)
+            .find(|passes| {
+                passes.depth_format == depth_format
+                    && passes.colour == colour
+                    && passes.samples == samples
+            })
             .and_then(|passes| passes.passes[variant[0]][variant[1]][variant[2]])
         {
             return Ok(pass);
@@ -949,7 +976,7 @@ impl GxmSceneRenderer {
         let multisampled = samples > 1;
         let mut attachments = vec![
             vk::AttachmentDescription::default()
-                .format(vk::Format::R8G8B8A8_UNORM)
+                .format(colour.format())
                 .samples(sample_flags(samples))
                 .load_op(load_or_clear(load_colour))
                 .store_op(if multisampled {
@@ -994,7 +1021,7 @@ impl GxmSceneRenderer {
             // attachment layout for the readback barrier.
             attachments.push(
                 vk::AttachmentDescription::default()
-                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .format(colour.format())
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .load_op(vk::AttachmentLoadOp::DONT_CARE)
                     .store_op(vk::AttachmentStoreOp::STORE)
@@ -1080,12 +1107,15 @@ impl GxmSceneRenderer {
         // SAFETY: pass_info and everything it borrows outlive the call.
         let pass = unsafe { d.create_render_pass(&pass_info, None) }?;
         let index = match self.state.render_passes.iter().position(|passes| {
-            passes.depth_format == depth_format && passes.samples == samples
+            passes.depth_format == depth_format
+                && passes.colour == colour
+                && passes.samples == samples
         }) {
             Some(index) => index,
             None => {
                 self.state.render_passes.push(RenderPasses {
                     depth_format,
+                    colour,
                     samples,
                     passes: [[[None; 2]; 2]; 2],
                 });
@@ -1142,28 +1172,39 @@ impl GxmSceneRenderer {
         device: &Device,
         samples: u32,
         depth_format: vk::Format,
+        colour: ColourKind,
         render_pass: vk::RenderPass,
     ) -> Result<usize, VulkanError> {
-        if let Some(index) = self
-            .state
-            .seed_pipelines
-            .iter()
-            .position(|seed| seed.samples == samples && seed.depth_format == depth_format)
-        {
+        if let Some(index) = self.state.seed_pipelines.iter().position(|seed| {
+            seed.samples == samples && seed.depth_format == depth_format && seed.colour == colour
+        }) {
             return Ok(index);
         }
         // The retained texel, loaded exactly: no filtering can
         // invent a colour the retained image does not hold.
-        let words = wgsl_to_spirv(
-            "@group(0) @binding(0) var seed_tex: texture_2d<f32>;
-             @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+        let (tex_ty, out_ty, load) = if colour == ColourKind::Raw64 {
+            (
+                "texture_2d<u32>",
+                "vec2<u32>",
+                "textureLoad(seed_tex, vec2<i32>(pos.xy), 0).xy",
+            )
+        } else {
+            (
+                "texture_2d<f32>",
+                "vec4<f32>",
+                "textureLoad(seed_tex, vec2<i32>(pos.xy), 0)",
+            )
+        };
+        let words = wgsl_to_spirv(&format!(
+            "@group(0) @binding(0) var seed_tex: {tex_ty};
+             @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
                  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
                  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-             }
-             @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-                 return textureLoad(seed_tex, vec2<i32>(pos.xy), 0);
-             }",
-        )?;
+             }}
+             @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) {out_ty} {{
+                 return {load};
+             }}"
+        ))?;
         let d = device.handle().clone();
         let mut set_layout = vk::DescriptorSetLayout::null();
         let mut module = vk::ShaderModule::null();
@@ -1248,6 +1289,7 @@ impl GxmSceneRenderer {
                 self.state.seed_pipelines.push(CachedSeed {
                     samples,
                     depth_format,
+                    colour,
                     set_layout,
                     module,
                     layout,
@@ -1456,18 +1498,37 @@ impl GxmSceneRenderer {
                 .ok_or(IneligibleReason::BlendState)?;
             let (asrc, adst, ao) = blend_component(alpha_func, alpha_src, alpha_dst)
                 .ok_or(IneligibleReason::BlendState)?;
+            // Raw64 words cannot blend; alpha-single blends its
+            // one channel by the guest alpha equation, with
+            // destination alpha read as that channel.
+            let (cs, cd, co, asrc, adst, ao) = if key.alpha_single {
+                let red = |f: vk::BlendFactor| match f {
+                    vk::BlendFactor::DST_ALPHA => vk::BlendFactor::DST_COLOR,
+                    vk::BlendFactor::ONE_MINUS_DST_ALPHA => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+                    other => other,
+                };
+                (red(asrc), red(adst), ao, red(asrc), red(adst), ao)
+            } else {
+                (cs, cd, co, asrc, adst, ao)
+            };
+            let mask = if key.alpha_single {
+                if gxp.fragment_program_enabled && gxp.blend_state[0] & 8 != 0 {
+                    vk::ColorComponentFlags::R
+                } else {
+                    vk::ColorComponentFlags::empty()
+                }
+            } else {
+                colour_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
+            };
             let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
+                .blend_enable(key.colour != ColourKind::Raw64)
                 .src_color_blend_factor(cs)
                 .dst_color_blend_factor(cd)
                 .color_blend_op(co)
                 .src_alpha_blend_factor(asrc)
                 .dst_alpha_blend_factor(adst)
                 .alpha_blend_op(ao)
-                .color_write_mask(colour_write_mask(
-                    gxp.blend_state[0],
-                    gxp.fragment_program_enabled,
-                ))];
+                .color_write_mask(mask)];
             let blend =
                 vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
             let dynamic_states = [
@@ -1557,6 +1618,51 @@ fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32) -> bool {
 /// Per-scene eligibility stays with `plan_scene`; this is only what
 /// sequencing the scenes adds: target identity, composition and
 /// sampling an earlier pass.
+/// Whether a texture naming an earlier target's address reads
+/// that target's attachment bytes exactly under its own
+/// descriptor: same start and height, one face, unwritten
+/// guest bytes, no compression/raw/planar decoding left, and
+/// tight row byte counts equal - so a 720-wide raw64 surface
+/// sampled as 1440 RGBA8 texels, or as 720 RGBA16F texels at a
+/// padded guest pitch, is the same bytes spelled again.
+fn exact_target_sample(
+    texture: &GxmTexture,
+    addr: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    gamma: bool,
+) -> bool {
+    let kind = ColourKind::of(&RttTarget {
+        data_addr: addr,
+        width,
+        height,
+        format,
+        gamma,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: width,
+    });
+    texture.data_addr == addr
+        && texture.height == height
+        && texture.faces == 1
+        && texture.guest_bytes_unwritten
+        && texture.swizzle == 0
+        && matches!(
+            (texture.texel, texture.base_format),
+            (TexelSeam::Rgba8, 0x0c)
+                | (TexelSeam::Rgba16Float, 0x1b)
+                | (TexelSeam::Rg32Float, 0x1e)
+        )
+        && texture.compressed.is_none()
+        && texture.raw.is_none()
+        && texture.planar_yuv.is_none()
+        && (texture.row_bytes as u64)
+            >= texture.width as u64 * texture.texel.bytes_per_texel() as u64
+        && texture.width as u64 * texture.texel.bytes_per_texel() as u64
+            == width as u64 * kind.bytes_per_texel() as u64
+}
+
 fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
     if scenes.is_empty() {
         return Err(IneligibleReason::NoTarget);
@@ -1589,14 +1695,26 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
             if retained_key(target) == retained_key(earlier_target) {
                 continue;
             }
+            // Same address, extent and pitch under another
+            // format is a new surface over the same bytes: it
+            // clears (or loads its own retained image), never
+            // composes onto the earlier kind's bytes.
+            if target.data_addr == earlier_target.data_addr
+                && target.width == earlier_target.width
+                && target.height == earlier_target.height
+                && target.stride_px == earlier_target.stride_px
+            {
+                continue;
+            }
             if ranges_overlap(
                 target.data_addr,
-                surface_bytes(target.stride_px, target.width, target.height),
+                surface_bytes(target.stride_px, target.width, target.height, target.format),
                 earlier_target.data_addr,
                 surface_bytes(
                     earlier_target.stride_px,
                     earlier_target.width,
                     earlier_target.height,
+                    earlier_target.format,
                 ),
             ) {
                 return Err(IneligibleReason::ChainShape);
@@ -1668,6 +1786,7 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                         earlier_target.stride_px,
                         earlier_target.width,
                         earlier_target.height,
+                        earlier_target.format,
                     ),
                 ) {
                     continue;
@@ -1677,19 +1796,14 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
                 // wrote - the witness that separates a live target
                 // from a recycled allocation. A sub-rectangle or a
                 // reinterpretation keeps the software picture.
-                if texture.data_addr != earlier_target.data_addr
-                    || texture.width != earlier_target.width
-                    || texture.height != earlier_target.height
-                    || texture.faces != 1
-                    || !texture.guest_bytes_unwritten
-                    || texture.texel != TexelSeam::Rgba8
-                    || texture.base_format != 0x0c
-                    || texture.swizzle != 0
-                    || (texture.row_bytes as u64) < texture.width as u64 * 4
-                    || texture.compressed.is_some()
-                    || texture.raw.is_some()
-                    || texture.planar_yuv.is_some()
-                {
+                if !exact_target_sample(
+                    texture,
+                    earlier_target.data_addr,
+                    earlier_target.width,
+                    earlier_target.height,
+                    earlier_target.format,
+                    earlier_target.gamma,
+                ) {
                     note_texture_refusal(format!(
                         "chain target inexact tex {:#x} {}x{} faces {} unwritten {} texel {:?} format {:#x} swizzle {} row {} target {:#x} {}x{} stride {}",
                         texture.data_addr, texture.width, texture.height, texture.faces,
@@ -1707,10 +1821,11 @@ fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
 
 /// A surface's guest byte extent, saturating: guest dimensions are
 /// not yet extent-checked when chain shape is judged.
-fn surface_bytes(stride_px: u32, width: u32, height: u32) -> u64 {
+fn surface_bytes(stride_px: u32, width: u32, height: u32, format: u32) -> u64 {
+    let bpp = crate::gpu_state::gxm_color_bytes_per_pixel(format).unwrap_or(4) as u64;
     (stride_px.max(width) as u64)
         .saturating_mul(height as u64)
-        .saturating_mul(4)
+        .saturating_mul(bpp)
 }
 
 fn ranges_overlap(a_addr: u32, a_bytes: u64, b_addr: u32, b_bytes: u64) -> bool {
@@ -1770,25 +1885,47 @@ fn substitute_rendered(
                 .find(|(target, live)| **live && target.data_addr == bound.tex.data_addr)
                 .map(|(target, _)| target)
             {
-                Some(target) => target.rgba.clone(),
+                Some(target) => {
+                    if !exact_target_sample(
+                        &bound.tex,
+                        target.data_addr,
+                        target.width,
+                        target.height,
+                        target.format,
+                        target.gamma,
+                    ) {
+                        note_texture_refusal(format!(
+                            "rendered inexact tex {:#x} {}x{} texel {:?} format {:#x} row {} target {}x{} format {:#x}",
+                            bound.tex.data_addr,
+                            bound.tex.width,
+                            bound.tex.height,
+                            bound.tex.texel,
+                            bound.tex.base_format,
+                            bound.tex.row_bytes,
+                            target.width,
+                            target.height,
+                            target.format
+                        ));
+                        return Err(IneligibleReason::Texture);
+                    }
+                    target.rgba.clone()
+                }
                 None if bound.tex.guest_bytes_unwritten => {
-                    match retained.sample(bound.tex.data_addr, bound.tex.width, bound.tex.height)
-                    {
-                        Some((stride_px, rgba)) => {
-                            let tex = &bound.tex;
-                            if tex.faces != 1
-                                || tex.texel != TexelSeam::Rgba8
-                                || tex.base_format != 0x0c
-                                || tex.swizzle != 0
-                                || (tex.row_bytes as u64) < tex.width as u64 * 4
-                                || tex.compressed.is_some()
-                                || tex.raw.is_some()
-                                || tex.planar_yuv.is_some()
-                            {
+                    match retained.sample(bound.tex.data_addr) {
+                        Some((key, rgba)) => {
+                            if !exact_target_sample(&bound.tex, key.0, key.1, key.2, key.4, key.5) {
                                 note_texture_refusal(format!(
-                                    "retained inexact tex {:#x} {}x{} faces {} texel {:?} format {:#x} swizzle {} row {} stride {}",
-                                    tex.data_addr, tex.width, tex.height, tex.faces, tex.texel,
-                                    tex.base_format, tex.swizzle, tex.row_bytes, stride_px
+                                    "retained inexact tex {:#x} {}x{} texel {:?} format {:#x} row {} target {}x{} stride {} format {:#x}",
+                                    bound.tex.data_addr,
+                                    bound.tex.width,
+                                    bound.tex.height,
+                                    bound.tex.texel,
+                                    bound.tex.base_format,
+                                    bound.tex.row_bytes,
+                                    key.1,
+                                    key.2,
+                                    key.3,
+                                    key.4
                                 ));
                                 return Err(IneligibleReason::Texture);
                             }
@@ -1801,23 +1938,11 @@ fn substitute_rendered(
             };
             let tex = &mut bound.tex;
             tex.rgba = Texels::ready(rgba);
-            tex.texel = TexelSeam::Rgba8;
-            tex.base_format = 0x0c;
-            tex.swizzle = 0;
             tex.guest_bytes_unwritten = false;
-            tex.row_bytes = tex.width * 4;
-            tex.compressed = None;
-            tex.raw = None;
-            tex.planar_yuv = None;
+            tex.row_bytes = tex.width * tex.texel.bytes_per_texel() as u32;
         }
     }
     Ok(scene)
-}
-
-/// The ordinary four-channel 8-bit colour surface: base zero, bits
-/// 21:20 the storage swizzle, no other low bit.
-fn target_format_eligible(format: u32) -> bool {
-    format & 0xF180_0000 == 0 && format & !0x0030_0000 == 0
 }
 
 /// Effective sampler LOD clamp: Vulkan requires `minLod <= maxLod`, so
@@ -1968,22 +2093,12 @@ impl GxmSceneRenderer {
             if diagnostic_knob_set() {
                 return refuse(IneligibleReason::DiagnosticKnob);
             }
-            // The ordinary four-channel 8-bit surface. Its base is
-            // zero and bits 21:20 are the storage swizzle; the
-            // fragment colour is logical RGBA under every spelling,
-            // which is what this readback carries. Writing the guest
-            // surface back in its storage order is a later slice and
-            // is not claimed here. Every other base, and any other
-            // low bit, keeps its path.
-            if !target_format_eligible(target.format) {
-                return refuse(IneligibleReason::TargetFormat);
-            }
-            if target.gamma {
-                return refuse(IneligibleReason::TargetGamma);
-            }
-            samples =
+            samples = if ColourKind::of(target) == ColourKind::Raw64 {
+                1
+            } else {
                 target_sample_count(target.multisample, target.msaa_downscale, no_multisample())
-                    .ok_or(IneligibleReason::TargetMsaa)?;
+                    .ok_or(IneligibleReason::TargetMsaa)?
+            };
         }
         check_target_extent(device, target.width, target.height)
             .map_err(|_| IneligibleReason::ResourceLimit)?;
@@ -2008,10 +2123,7 @@ impl GxmSceneRenderer {
             &depth_candidates.map(|format| {
                 let features = if samples == 1
                     || device
-                        .image_sample_counts(
-                            format,
-                            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-                        )
+                    .image_sample_counts(format, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
                         .is_some_and(|counts| counts.contains(sample_flags(samples)))
                 {
                     device.format_features(format)
@@ -2019,8 +2131,7 @@ impl GxmSceneRenderer {
                     vk::FormatFeatureFlags::empty()
                 };
                 (format, features)
-            }),
-        )
+        }))
         .ok_or(if samples > 1 {
             IneligibleReason::TargetMsaa
         } else {
@@ -2031,7 +2142,7 @@ impl GxmSceneRenderer {
             // guest's count: the format's own sample counts and
             // the framebuffer limits must both carry it.
             let colour_counts = device.image_sample_counts(
-                vk::Format::R8G8B8A8_UNORM,
+                ColourKind::of(target).format(),
                 vk::ImageUsageFlags::COLOR_ATTACHMENT,
             );
             if !colour_counts.is_some_and(|counts| counts.contains(sample_flags(samples)))
@@ -2053,9 +2164,13 @@ impl GxmSceneRenderer {
         // take the seeding copy when composing - and the sampled
         // formats below must sample; checked per format where used,
         // this one up front.
-        let colour_features = device.format_features(vk::Format::R8G8B8A8_UNORM);
+        let colour = ColourKind::of(target);
+        let colour_features = device.format_features(colour.format());
         let mut colour_required =
             vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC;
+        if colour != ColourKind::Raw64 {
+            colour_required |= vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
+        }
         if start.loads() {
             // A single-sample load copies the retained image in;
             // a multisampled load uploads it as the seed texture
@@ -2127,12 +2242,15 @@ impl GxmSceneRenderer {
         // Pipelines plan against the clear pass; the other
         // variants are compatible with it and created at
         // execution.
-        let render_pass = self.render_pass(device, depth_format, samples, false, false, false)?;
+        let render_pass =
+            self.render_pass(device, depth_format, colour, samples, false, false, false)?;
         let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
 
         let mut planned = PlannedScene {
             width: target.width,
             height: target.height,
+            colour,
+            guest_format: target.format,
             depth_format,
             samples,
             start,
@@ -2142,7 +2260,12 @@ impl GxmSceneRenderer {
             stencil_addr: scene.stencil_addr,
             depth_store_sampleable: depth_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
             colour_addr: target.data_addr,
-            colour_range: surface_bytes(target.stride_px, target.width, target.height),
+            colour_range: surface_bytes(
+                target.stride_px,
+                target.width,
+                target.height,
+                target.format,
+            ),
             writes_colour: !scene.draws.is_empty(),
             depth_clear: if scene.depth_clear.is_nan() {
                 1.0
@@ -2263,11 +2386,14 @@ impl GxmSceneRenderer {
             vitars_shader::LinkOptions {
                 dual_source: false,
                 raw_units: 0,
-                raw64_output: false,
+                raw64_output: planned.colour == ColourKind::Raw64,
                 dest_multisampled: false,
                 guest_attrs: Vec::new(),
                 colour_output_masked_off: colour_masked_off,
-                alpha_to_red: false,
+                alpha_to_red: scene
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| planned.colour.alpha_single(target)),
                 patched_against: (!gxp.fprog_patched_vprog.is_empty())
                     .then(|| gxp.fprog_patched_vprog.clone()),
             },
@@ -2392,6 +2518,11 @@ impl GxmSceneRenderer {
             stencil: gxp.stencil,
             two_sided: gxp.two_sided,
             depth_format,
+            colour: planned.colour,
+            alpha_single: scene
+                .target
+                .as_ref()
+                .is_some_and(|target| planned.colour.alpha_single(target)),
             samples: planned.samples,
         };
         let pipeline = self.pipeline(device, key, &linked, gxp, render_pass)?;
@@ -2666,7 +2797,8 @@ impl GxmSceneRenderer {
             let start = addr as u64;
             tex_start < start.saturating_add(bytes) && start < tex_end
         };
-        let target_bytes = (target.stride_px.max(target.width) as u64) * target.height as u64 * 4;
+        let target_bytes =
+            surface_bytes(target.stride_px, target.width, target.height, target.format);
         let depth_bytes = target.width as u64 * target.height as u64 * 4;
         let Some(shape) = texture_shape(texture, cube_sampler, limits) else {
             note_texture_refusal(format!(
@@ -2873,7 +3005,7 @@ impl GxmSceneRenderer {
                 texture.data_addr,
                 texture_bytes,
                 target.data_addr,
-                surface_bytes(target.stride_px, target.width, target.height),
+                surface_bytes(target.stride_px, target.width, target.height, target.format),
             )
             || (other_plane != 0 && texture.data_addr == other_plane)
         {
@@ -3348,6 +3480,7 @@ impl GxmSceneRenderer {
         let render_pass = self.render_pass(
             device,
             planned.depth_format,
+            planned.colour,
             planned.samples,
             planned.start.loads() && planned.samples == 1,
             planned.depth_load.is_some(),
@@ -3529,7 +3662,13 @@ impl GxmSceneRenderer {
         // The composition seed of a multisampled load: its
         // pipeline from the cache and one sampled-image set.
         let seed_pipeline = if planned.samples > 1 && planned.start.loads() {
-            Some(self.seed_pipeline(device, planned.samples, planned.depth_format, render_pass)?)
+            Some(self.seed_pipeline(
+                device,
+                planned.samples,
+                planned.depth_format,
+                planned.colour,
+                render_pass,
+            )?)
         } else {
             None
         };
@@ -3853,7 +3992,7 @@ impl GxmSceneRenderer {
         }
         // SAFETY: readback memory is host-visible and coherent, and the
         // fence proves the copy finished.
-        let pixels = unsafe {
+        let mut pixels = unsafe {
             let mapped = d.map_memory(
                 res.readback_memory,
                 0,
@@ -3865,6 +4004,13 @@ impl GxmSceneRenderer {
             d.unmap_memory(res.readback_memory);
             pixels
         };
+        // F11F11F10 has no alpha channel: a later sample reads
+        // alpha 1.0 whatever the fragment wrote.
+        if planned.guest_format & 0xff80_0000 == 0x2100_0000 {
+            for px in pixels.chunks_exact_mut(8) {
+                px[6..8].copy_from_slice(&0x3c00u16.to_le_bytes());
+            }
+        }
         Ok(pixels)
     }
 
@@ -4265,12 +4411,16 @@ impl GxmSceneRenderer {
 
             let clears = [
                 vk::ClearValue {
-                    color: vk::ClearColorValue {
+                    color: if planned.colour == ColourKind::Raw64 {
+                        vk::ClearColorValue { uint32: [0; 4] }
+                    } else {
+                        vk::ClearColorValue {
                         // Ignored under LOAD; named only for CLEAR.
                         float32: match planned.start {
                             ColourStart::Clear(clear) => clear,
                             ColourStart::Load(_) => [0.0; 4],
                         },
+                        }
                     },
                 },
                 vk::ClearValue {

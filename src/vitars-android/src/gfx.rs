@@ -1285,10 +1285,20 @@ fn drawn_picture(extent: Option<(u32, u32)>, mut rgba: Vec<u8>) -> Option<Displa
     if width == 0 || height == 0 {
         return None;
     }
-    let expected = (width as usize)
-        .checked_mul(height as usize)?
-        .checked_mul(4)?;
-    if rgba.len() != expected {
+    let texels = (width as usize).checked_mul(height as usize)?;
+    if rgba.len() == texels.checked_mul(8)? {
+        // Float attachment halves: clamp to the presented byte.
+        let mut out = Vec::with_capacity(texels * 4);
+        for px in rgba.chunks_exact(8) {
+            for lane in 0..4 {
+                let half = u16::from_le_bytes([px[lane * 2], px[lane * 2 + 1]]);
+                let value = vitars_core::software_rasterizer::half_to_f32(half);
+                out.push((value.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+        }
+        rgba = out;
+    }
+    if rgba.len() != texels.checked_mul(4)? {
         return None;
     }
     for px in rgba.chunks_exact_mut(4) {
@@ -1359,17 +1369,21 @@ fn select_writebacks(
         else {
             continue;
         };
-        let row = target.width as usize * 4;
-        if target.rgba.len() != row * target.height as usize
+        if target.height == 0 || target.rgba.len() % target.height as usize != 0 {
+            continue;
+        }
+        let row = target.rgba.len() / target.height as usize;
+        let bpp = row / target.width.max(1) as usize;
+        if !matches!(bpp, 4 | 8) || row != target.width as usize * bpp
             || x + width > target.width
             || y + height > target.height
         {
             continue;
         }
-        let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+        let mut rgba = Vec::with_capacity(width as usize * height as usize * bpp);
         for line in y..y + height {
-            let at = line as usize * row + x as usize * 4;
-            rgba.extend_from_slice(&target.rgba[at..at + width as usize * 4]);
+            let at = line as usize * row + x as usize * bpp;
+            rgba.extend_from_slice(&target.rgba[at..at + width as usize * bpp]);
         }
         out.push((addr, width, height, rgba));
     }
@@ -1830,6 +1844,9 @@ mod tests {
                 data_addr: 0x1000,
                 width: 2,
                 height: 1,
+                stride_px: 0,
+                format: 0,
+                gamma: false,
                 rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
                 depth_writeback: None,
             },
@@ -1837,6 +1854,9 @@ mod tests {
                 data_addr: 0x2000,
                 width: 960,
                 height: 544,
+                stride_px: 0,
+                format: 0,
+                gamma: false,
                 rgba: vec![0; 960 * 544 * 4],
                 depth_writeback: None,
             },
@@ -1852,6 +1872,9 @@ mod tests {
                 data_addr: 0x1000,
                 width: 2,
                 height: 1,
+                stride_px: 0,
+                format: 0,
+                gamma: false,
                 rgba: vec![9, 9, 9, 9, 9, 9, 9, 9],
                 depth_writeback: None,
             },
@@ -1867,6 +1890,9 @@ mod tests {
             data_addr: 0x1000,
             width: 1,
             height: 1,
+            stride_px: 0,
+            format: 0,
+            gamma: false,
             rgba: vec![9, 9, 9, 9],
             depth_writeback: None,
         }];
@@ -1880,6 +1906,9 @@ mod tests {
             data_addr: 0x1000,
             width: 2,
             height: 2,
+            stride_px: 0,
+            format: 0,
+            gamma: false,
             rgba: vec![0; 16],
             depth_writeback: Some(GxmDepthWriteback {
                 depth_addr: 0x4000,

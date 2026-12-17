@@ -213,10 +213,23 @@ fn the_host_draws_cube_and_float_textures() {
 
 #[test]
 fn eligibility_predicates_are_exact() {
-    assert!(target_format_eligible(0));
-    assert!(target_format_eligible(0x0030_0000));
-    assert!(!target_format_eligible(0x0006_0000));
-    assert!(!target_format_eligible(0x1000_0000));
+    let kind = |format, gamma| {
+        ColourKind::of(&RttTarget {
+            data_addr: 0x1000,
+            width: 8,
+            height: 4,
+            format,
+            gamma,
+            msaa_downscale: false,
+            multisample: 0,
+            stride_px: 8,
+        })
+    };
+    assert_eq!(kind(0, false), ColourKind::Unorm8);
+    assert_eq!(kind(0, true), ColourKind::Srgb8);
+    assert_eq!(kind(0x4100_0000, false), ColourKind::Float16);
+    assert_eq!(kind(0x1100_0000, false), ColourKind::Raw64);
+    assert_eq!(kind(0x0100_0000, false), ColourKind::Raw64);
     assert_eq!(effective_lod_min(15, 1), 0);
     assert_eq!(effective_lod_min(2, 4), 2);
     assert_eq!(effective_lod_min(15, 4), 3);
@@ -928,12 +941,9 @@ fn cross_surface_invalidation_is_exact() {
     // followed is retired by the depth commit behind it,
     // while the adjacent image and the depth both stand.
     retained.record(colour, &[255, 0, 0, 255].repeat(32));
-    commit_depth(
-        &mut pending,
-        &mut committed,
-        &mut retained,
-        &mut |p| destroyed.push(p),
-    );
+    commit_depth(&mut pending, &mut committed, &mut retained, &mut |p| {
+        destroyed.push(p)
+    });
     assert!(matches!(
         retained.start(colour, [0.0; 4], false),
         ColourStart::Clear(_)
@@ -950,14 +960,8 @@ fn cross_surface_invalidation_is_exact() {
     // A colour write retires pending and committed depth
     // and retained colour it overlaps, sparing only the
     // same pass's staged store.
-    retained.record(
-        (0x3000, 8, 4, 8, 0, false),
-        &[255, 0, 0, 255].repeat(32),
-    );
-    retained.record(
-        (0x3080, 8, 4, 8, 0, false),
-        &[0, 255, 0, 255].repeat(32),
-    );
+    retained.record((0x3000, 8, 4, 8, 0, false), &[255, 0, 0, 255].repeat(32));
+    retained.record((0x3080, 8, 4, 8, 0, false), &[0, 255, 0, 255].repeat(32));
     let key_c = depth_key(0x3000, 2, 4, format);
     let key_d = depth_key(0x3040, 8, 4, format);
     committed.record(key_c, 0, 16, 256, &mut |p| destroyed.push(p));
@@ -1093,13 +1097,13 @@ fn chain_shape_and_substitution_are_exact() {
     // the first pass's image instead of clearing over it.
     let same = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     assert_eq!(chain_shape(&[first.clone(), same]), Ok(()));
-    // The same address under a different extent, pitch or
-    // storage format reinterprets the image: refused, because
-    // the readback seeding a composition names one exact surface.
+    // The same address under a different extent or pitch
+    // reinterprets the image: refused. Under another format at
+    // the same extent and pitch it is a new surface over the
+    // same bytes and clears instead of composing.
     for mutate in [
         (|target: &mut RttTarget| target.height = 2) as fn(&mut RttTarget),
         |target: &mut RttTarget| target.stride_px = 16,
-        |target: &mut RttTarget| target.format = 0x0010_0000,
     ] {
         let mut reinterpreted = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
         mutate(reinterpreted.target.as_mut().expect("target"));
@@ -1108,6 +1112,54 @@ fn chain_shape_and_substitution_are_exact() {
             Err(IneligibleReason::ChainShape)
         );
     }
+    let mut reformatted = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    reformatted.target.as_mut().expect("target").format = 0x1100_0000;
+    assert_eq!(chain_shape(&[first.clone(), reformatted]), Ok(()));
+    // The measured reinterpreted samples: a 720-wide raw64
+    // surface read as 1440 RGBA8 texels, and a 720-wide raw64
+    // surface at stride 736 read as 720 RGBA16F texels.
+    let sample = |width: u32, texel: TexelSeam, row: u32| {
+        let mut draw = textured_draw(2, 0.25, 0.75);
+        let mut tex = Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0]
+            .tex
+            .clone();
+        tex.data_addr = 0x1000;
+        tex.width = width;
+        tex.height = 408;
+        tex.texel = texel;
+        tex.base_format = match texel {
+            TexelSeam::Rgba8 => 0x0c,
+            TexelSeam::Rgba16Float => 0x1b,
+            TexelSeam::Rg32Float => 0x1e,
+        };
+        tex.row_bytes = row;
+        tex.guest_bytes_unwritten = true;
+        tex
+    };
+    assert!(exact_target_sample(
+        &sample(1440, TexelSeam::Rgba8, 5760),
+        0x1000,
+        720,
+        408,
+        0x1100_0000,
+        false
+    ));
+    assert!(exact_target_sample(
+        &sample(720, TexelSeam::Rgba16Float, 5760),
+        0x1000,
+        720,
+        408,
+        0x0100_0000,
+        false
+    ));
+    assert!(!exact_target_sample(
+        &sample(720, TexelSeam::Rgba8, 2880),
+        0x1000,
+        720,
+        408,
+        0x1100_0000,
+        false
+    ));
     // An empty intermediate pass leaves its surface untouched on
     // hardware; clearing it here would invent pixels.
     let mut empty = scene(vec![]);
@@ -1120,10 +1172,7 @@ fn chain_shape_and_substitution_are_exact() {
     // live target: same extent and guest bytes nothing wrote.
     let composite = |width: u32, height: u32, unwritten: bool| {
         let mut draw = textured_draw(2, 0.25, 0.75);
-        let tex = &mut Arc::make_mut(
-            &mut draw.gxp.as_mut().expect("gxp").textures,
-        )[0]
-            .tex;
+        let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
         tex.data_addr = 0x1000;
         tex.width = width;
         tex.height = height;
@@ -1152,6 +1201,9 @@ fn chain_shape_and_substitution_are_exact() {
         data_addr: 0x1000,
         width: 8,
         height: 4,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
         rgba: [255, 0, 0, 255].repeat(32),
         depth_writeback: None,
     }];
@@ -1176,8 +1228,12 @@ fn chain_shape_and_substitution_are_exact() {
             ..rendered[0].clone()
         },
     ];
-    let substituted =
-        substitute_rendered(&chain[1], &composed, &[true, true], &mut RetainedTargets::new())
+    let substituted = substitute_rendered(
+        &chain[1],
+        &composed,
+        &[true, true],
+        &mut RetainedTargets::new(),
+    )
             .expect("exact");
     let tex = &substituted.draws[0]
         .gxp
@@ -1189,12 +1245,8 @@ fn chain_shape_and_substitution_are_exact() {
     // A target a later depth store superseded no longer
     // substitutes: the sample keeps its guest bytes rather
     // than the image the depth write replaced.
-    let substituted = substitute_rendered(
-        &chain[1],
-        &rendered,
-        &[false],
-        &mut RetainedTargets::new(),
-    )
+    let substituted =
+        substitute_rendered(&chain[1], &rendered, &[false], &mut RetainedTargets::new())
     .expect("exact");
     let tex = &substituted.draws[0]
         .gxp
@@ -1236,13 +1288,7 @@ fn chain_shape_and_substitution_are_exact() {
     let mut depth_first = first.clone();
     depth_first.depth_addr = 0x4000;
     let mut depth_sample = composite(8, 4, true);
-    Arc::make_mut(
-        &mut depth_sample.draws[0]
-            .gxp
-            .as_mut()
-            .expect("gxp")
-            .textures,
-    )[0]
+    Arc::make_mut(&mut depth_sample.draws[0].gxp.as_mut().expect("gxp").textures)[0]
         .tex
         .data_addr = 0x4000;
     assert_eq!(
@@ -1251,13 +1297,7 @@ fn chain_shape_and_substitution_are_exact() {
     );
     // A texture offset into the earlier depth plane refuses too.
     let mut depth_offset = composite(8, 4, true);
-    Arc::make_mut(
-        &mut depth_offset.draws[0]
-            .gxp
-            .as_mut()
-            .expect("gxp")
-            .textures,
-    )[0]
+    Arc::make_mut(&mut depth_offset.draws[0].gxp.as_mut().expect("gxp").textures)[0]
         .tex
         .data_addr = 0x4040;
     let mut depth_first = first.clone();
@@ -1276,13 +1316,7 @@ fn chain_shape_and_substitution_are_exact() {
     // A reinterpreted sampling format is not the identity
     // readback: refused.
     let mut reinterpreted = composite(8, 4, true);
-    Arc::make_mut(
-        &mut reinterpreted.draws[0]
-            .gxp
-            .as_mut()
-            .expect("gxp")
-            .textures,
-    )[0]
+    Arc::make_mut(&mut reinterpreted.draws[0].gxp.as_mut().expect("gxp").textures)[0]
         .tex
         .swizzle = 1;
     assert_eq!(
@@ -1298,12 +1332,7 @@ fn chain_shape_and_substitution_are_exact() {
         |tex: &mut GxmTexture| tex.row_bytes = 16,
     ] {
         let mut bound = composite(8, 4, true);
-        mutate(
-            &mut Arc::make_mut(
-                &mut bound.draws[0].gxp.as_mut().expect("gxp").textures,
-            )[0]
-                .tex,
-        );
+        mutate(&mut Arc::make_mut(&mut bound.draws[0].gxp.as_mut().expect("gxp").textures)[0].tex);
         assert_eq!(
             chain_shape(&[first.clone(), bound]),
             Err(IneligibleReason::Texture)
@@ -1873,12 +1902,7 @@ fn cube_draw(direction: [f32; 3]) -> GxmDraw {
     tex.height = 2;
     tex.faces = 6;
     tex.row_bytes = 8;
-    tex.rgba = Texels::ready(
-        faces
-            .into_iter()
-            .flat_map(|face| face.repeat(4))
-            .collect(),
-    );
+    tex.rgba = Texels::ready(faces.into_iter().flat_map(|face| face.repeat(4)).collect());
     textured
 }
 
@@ -2462,10 +2486,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     // black, so red out proves the substitution.
     let mut composite = textured_draw(2, 0.25, 0.75);
     {
-        let tex = &mut Arc::make_mut(
-            &mut composite.gxp.as_mut().expect("gxp").textures,
-        )[0]
-            .tex;
+        let tex = &mut Arc::make_mut(&mut composite.gxp.as_mut().expect("gxp").textures)[0].tex;
         tex.data_addr = 0x1000;
         tex.width = 8;
         tex.height = 4;
@@ -2524,10 +2545,8 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     }
     let mut sample_composed = textured_draw(2, 0.0, 1.0);
     {
-        let tex = &mut Arc::make_mut(
-            &mut sample_composed.gxp.as_mut().expect("gxp").textures,
-        )[0]
-            .tex;
+        let tex =
+            &mut Arc::make_mut(&mut sample_composed.gxp.as_mut().expect("gxp").textures)[0].tex;
         tex.data_addr = 0x1000;
         tex.width = 8;
         tex.height = 4;
@@ -2537,7 +2556,12 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     let mut display = scene(vec![sample_composed]);
     display.target.as_mut().expect("target").data_addr = 0x3000;
     match renderer
-        .draw_chain(&device, &[red.clone(), scene(vec![strip, blue]), display], clear, 0)
+        .draw_chain(
+            &device,
+            &[red.clone(), scene(vec![strip, blue]), display],
+            clear,
+            0,
+        )
         .expect("same target chain")
     {
         GxmChainOutcome::Drawn(targets) => {
@@ -2572,7 +2596,9 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         .draw_chain(
             &device,
             &[scene(vec![green_strip]), scene(vec![red_strip])],
-            [0.0, 0.0, 1.0, 1.0], 0)
+            [0.0, 0.0, 1.0, 1.0],
+            0,
+        )
         .expect("composed final target")
     {
         GxmChainOutcome::Drawn(targets) => {
@@ -3049,12 +3075,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     colour_over.target.as_mut().expect("target").data_addr = 0x20080;
     chain_drawn(
         renderer
-            .draw_chain(
-                &device,
-                &[red_target, depth_over, colour_over],
-                blue,
-                0,
-            )
+            .draw_chain(&device, &[red_target, depth_over, colour_over], blue, 0)
             .expect("superseded colour behind a retired store"),
     );
     let mut strip_scene = strip([7, 0, 8, 3]);

@@ -196,7 +196,9 @@ pub(super) fn stencil_face(words: &[u32; 14], offset: usize) -> vk::StencilOpSta
 /// The depth format a GXM scene attachment takes: stencil-capable
 /// first, unlike the presentation quad, because guest stencil state
 /// must have somewhere to land.
-pub(super) fn choose_gxm_depth_format(offered: &[(vk::Format, vk::FormatFeatureFlags)]) -> Option<vk::Format> {
+pub(super) fn choose_gxm_depth_format(
+    offered: &[(vk::Format, vk::FormatFeatureFlags)],
+) -> Option<vk::Format> {
     const PREFERRED: [vk::Format; 4] = [
         vk::Format::D32_SFLOAT_S8_UINT,
         vk::Format::D24_UNORM_S8_UINT,
@@ -229,7 +231,11 @@ pub(super) fn has_stencil(format: vk::Format) -> bool {
 /// Whole-surface depth-stencil copy regions: one per aspect,
 /// because a copy region names a single aspect even when the
 /// format carries both.
-pub(super) fn depth_copy_regions(format: vk::Format, width: u32, height: u32) -> Vec<vk::ImageCopy> {
+pub(super) fn depth_copy_regions(
+    format: vk::Format,
+    width: u32,
+    height: u32,
+) -> Vec<vk::ImageCopy> {
     let mut aspects = vec![vk::ImageAspectFlags::DEPTH];
     if has_stencil(format) {
         aspects.push(vk::ImageAspectFlags::STENCIL);
@@ -502,6 +508,52 @@ impl ClipVerdict {
 /// cache lookup: program contents, the link options this slice varies,
 /// the vertex layout it repacks to, the sampler units it declares, the
 /// SA extents and the guest fixed-function state.
+/// The attachment one guest colour surface rasterises into, as
+/// the wgpu chain holds it: ordinary and packed 32-bit-or-narrower
+/// surfaces as RGBA8 (sRGB when gamma writes are asked for),
+/// float surfaces as RGBA16F so values above one survive, and
+/// the 64-bit pair as raw register words. Readback bytes are
+/// this attachment's own, which is what a later reinterpreted
+/// sample names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ColourKind {
+    Unorm8,
+    Srgb8,
+    Float16,
+    Raw64,
+}
+
+impl ColourKind {
+    pub(super) fn of(target: &RttTarget) -> Self {
+        if vitars_platform::gpu::raw64_color_format(target.format) {
+            Self::Raw64
+        } else if vitars_platform::gpu::float_color_format(target.format) {
+            Self::Float16
+        } else if target.gamma {
+            Self::Srgb8
+        } else {
+            Self::Unorm8
+        }
+    }
+    pub(super) fn format(self) -> vk::Format {
+        match self {
+            Self::Unorm8 => vk::Format::R8G8B8A8_UNORM,
+            Self::Srgb8 => vk::Format::R8G8B8A8_SRGB,
+            Self::Float16 => vk::Format::R16G16B16A16_SFLOAT,
+            Self::Raw64 => vk::Format::R32G32_UINT,
+        }
+    }
+    pub(super) fn bytes_per_texel(self) -> usize {
+        match self {
+            Self::Unorm8 | Self::Srgb8 => 4,
+            Self::Float16 | Self::Raw64 => 8,
+        }
+    }
+    pub(super) fn alpha_single(self, target: &RttTarget) -> bool {
+        self == Self::Unorm8 && crate::gpu_state::alpha_single_color_format(target.format)
+    }
+}
+
 #[derive(PartialEq)]
 pub(super) struct PipelineKey {
     pub(super) vprog: Arc<[u8]>,
@@ -523,6 +575,8 @@ pub(super) struct PipelineKey {
     pub(super) stencil: [u32; 14],
     pub(super) two_sided: bool,
     pub(super) depth_format: vk::Format,
+    pub(super) colour: ColourKind,
+    pub(super) alpha_single: bool,
     /// The attachments' sample count: the pipeline's multisample
     /// state and its render pass must agree on it exactly.
     pub(super) samples: u32,
@@ -560,6 +614,7 @@ impl CachedPipeline {
 pub(super) struct CachedSeed {
     pub(super) samples: u32,
     pub(super) depth_format: vk::Format,
+    pub(super) colour: ColourKind,
     pub(super) set_layout: vk::DescriptorSetLayout,
     pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,
@@ -691,7 +746,7 @@ pub(super) fn texture_shape(
         .checked_mul(texture.height as usize)?
         .checked_mul(bytes_per_texel)?
         .checked_mul(texture.faces as usize)?;
-    let levels = if cube {
+    let levels = if cube || texture.texel != TexelSeam::Rgba8 {
         1
     } else if mips_for_texture(texture) {
         32 - texture.width.max(texture.height).max(1).leading_zeros()
@@ -769,7 +824,13 @@ pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> Plan
     let mut copies = Vec::with_capacity(layers as usize);
     for layer in 0..layers {
         let offset = arena_push(&mut planned.staging, &[0; 4], 4)?;
-        copies.push(PlannedCopy { offset, width: 1, height: 1, level: 0, layer });
+        copies.push(PlannedCopy {
+            offset,
+            width: 1,
+            height: 1,
+            level: 0,
+            layer,
+        });
     }
     let index = planned.textures.len();
     planned.textures.push(PlannedTexture {
@@ -927,7 +988,11 @@ pub(super) const RETAINED_TTL_FRAMES: u64 = 1800;
 
 impl RetainedTargets {
     pub(super) fn new() -> Self {
-        Self { images: HashMap::new(), bytes: 0, frame: 0 }
+        Self {
+            images: HashMap::new(),
+            bytes: 0,
+            frame: 0,
+        }
     }
 
     /// A new frame chain: age the store and drop images nothing
@@ -964,14 +1029,11 @@ impl RetainedTargets {
 
     /// The retained image at an exact address and extent, for a
     /// sample naming it, with the pitch its descriptor must match.
-    pub(super) fn sample(&mut self, addr: u32, width: u32, height: u32) -> Option<(u32, Vec<u8>)> {
-        let key = *self
-            .images
-            .keys()
-            .find(|key| key.0 == addr && key.1 == width && key.2 == height)?;
+    pub(super) fn sample(&mut self, addr: u32) -> Option<(RetainedKey, Vec<u8>)> {
+        let key = *self.images.keys().find(|key| key.0 == addr)?;
         let image = self.images.get_mut(&key)?;
         image.touched = self.frame;
-        Some((key.3, image.rgba.clone()))
+        Some((key, image.rgba.clone()))
     }
 
     /// Keep a drawn pass's readback as its target's image for the
@@ -980,10 +1042,15 @@ impl RetainedTargets {
     /// address holds. An image larger than the whole cap is not
     /// kept, and still invalidates what it overwrote.
     pub(super) fn record(&mut self, key: RetainedKey, rgba: &[u8]) {
-        let range = surface_bytes(key.3, key.1, key.2);
+        let range = surface_bytes(key.3, key.1, key.2, key.4);
         self.images.retain(|other, image| {
             let keep = *other == key
-                || !ranges_overlap(key.0, range, other.0, surface_bytes(other.3, other.1, other.2));
+                || !ranges_overlap(
+                    key.0,
+                    range,
+                    other.0,
+                    surface_bytes(other.3, other.1, other.2, other.4),
+                );
             if !keep {
                 self.bytes -= image.rgba.len();
             }
@@ -1005,7 +1072,10 @@ impl RetainedTargets {
         self.bytes += rgba.len();
         self.images.insert(
             key,
-            RetainedImage { rgba: rgba.to_vec(), touched: self.frame },
+            RetainedImage {
+                rgba: rgba.to_vec(),
+                touched: self.frame,
+            },
         );
     }
 
@@ -1013,7 +1083,7 @@ impl RetainedTargets {
     /// frame this renderer refused was drawn by another writer, so
     /// nothing retained under its targets is still the surface.
     pub(super) fn invalidate(&mut self, target: &RttTarget) {
-        let range = surface_bytes(target.stride_px, target.width, target.height);
+        let range = surface_bytes(target.stride_px, target.width, target.height, target.format);
         self.invalidate_range(target.data_addr, range);
     }
 
@@ -1022,7 +1092,12 @@ impl RetainedTargets {
     /// memory too.
     pub(super) fn invalidate_range(&mut self, addr: u32, range: u64) {
         self.images.retain(|key, image| {
-            let keep = !ranges_overlap(addr, range, key.0, surface_bytes(key.3, key.1, key.2));
+            let keep = !ranges_overlap(
+                addr,
+                range,
+                key.0,
+                surface_bytes(key.3, key.1, key.2, key.4),
+            );
             if !keep {
                 self.bytes -= image.rgba.len();
             }
@@ -1452,11 +1527,7 @@ pub(super) fn record_colour<T>(
     destroy: &mut dyn FnMut(T),
 ) {
     retained.record(key, rgba);
-    committed.invalidate_range(
-        key.0,
-        surface_bytes(key.3, key.1, key.2),
-        destroy,
-    );
+    committed.invalidate_range(key.0, surface_bytes(key.3, key.1, key.2, key.4), destroy);
 }
 
 /// Commit a drawn chain's staged depth stores in pass order,
@@ -1632,7 +1703,7 @@ pub(super) fn depth_writeback_superseded(
                 && planes.iter().any(|&(addr, range)| {
                     ranges_overlap(
                         target.data_addr,
-                        surface_bytes(target.stride_px, target.width, target.height),
+                        surface_bytes(target.stride_px, target.width, target.height, target.format),
                         addr,
                         range,
                     )
@@ -1734,9 +1805,9 @@ pub(super) fn encode_guest_depth(
 /// Bytes one depth-aspect copy texel occupies in a buffer.
 pub(super) fn depth_copy_texel_bytes(format: vk::Format) -> Option<u64> {
     match format {
-        vk::Format::D32_SFLOAT_S8_UINT
-        | vk::Format::D24_UNORM_S8_UINT
-        | vk::Format::D32_SFLOAT => Some(4),
+        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT => {
+            Some(4)
+        }
         vk::Format::D16_UNORM => Some(2),
         _ => None,
     }
@@ -1852,7 +1923,10 @@ pub(super) fn depth_sample_shape(
 /// colour target's own address is never a plane sample, even
 /// when a surface puts both there: which image the binding
 /// means is ambiguous, so the chain refuses it whole.
-pub(super) fn exact_depth_sample(texture: &GxmTexture, earlier: &RenderScene) -> Option<DepthSampleSpec> {
+pub(super) fn exact_depth_sample(
+    texture: &GxmTexture,
+    earlier: &RenderScene,
+) -> Option<DepthSampleSpec> {
     let spec = depth_sample_shape(texture, false)?;
     let target = earlier.target.as_ref()?;
     if earlier.depth_addr == 0
@@ -2017,6 +2091,8 @@ impl DepthImage {
 pub(super) struct PlannedScene {
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) colour: ColourKind,
+    pub(super) guest_format: u32,
     pub(super) depth_format: vk::Format,
     /// The attachments' sample count: 1, or the guest's exact
     /// 2x/4x, resolving into the retained colour image.
@@ -2076,6 +2152,7 @@ pub(super) struct PlannedScene {
 /// first use.
 pub(super) struct RenderPasses {
     pub(super) depth_format: vk::Format,
+    pub(super) colour: ColourKind,
     pub(super) samples: u32,
     pub(super) passes: [[[Option<vk::RenderPass>; 2]; 2]; 2],
 }
