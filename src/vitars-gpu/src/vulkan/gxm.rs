@@ -19,7 +19,11 @@
 //! pass sampling an earlier depth or stencil plane by its exact
 //! guest descriptor samples the retained surface converted to
 //! the format that descriptor declares, never the guest bytes
-//! the GPU never wrote.
+//! the GPU never wrote. A small FORCE_STORE surface in an
+//! established linear format is also read back for the caller
+//! to write into guest memory, under the same texel cap the
+//! colour writeback uses, so a title reading its depth or
+//! stencil on the CPU finds what the GPU stored.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -144,6 +148,34 @@ pub struct GxmChainTarget {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// This pass's stored depth-stencil read back for guest
+    /// memory, when it FORCE_STOREd a small surface in an
+    /// established linear format and no later pass in the
+    /// chain overwrote it. `None` otherwise: the surface
+    /// stays retained on the GPU alone, as before.
+    pub depth_writeback: Option<GxmDepthWriteback>,
+}
+
+/// One stored depth-stencil surface read back in guest plane
+/// form: the depth plane as tight rows in the surface's own
+/// sample form - little-endian f32 window depth for
+/// `DF32`/`DF32M`, a packed stencil-over-depth24 word for
+/// `S8D24`, a little-endian u16 for `D16`, empty for a
+/// stencil-only surface - and the separate stencil plane as
+/// tight rows of bytes (empty when the surface names none or
+/// packs it into the depth word). Rows land in guest memory
+/// at `stride_samples` pitch: `depth_sample_bytes` a sample
+/// for depth, one byte a sample for stencil.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GxmDepthWriteback {
+    pub depth_addr: u32,
+    pub stencil_addr: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride_samples: u32,
+    pub depth_sample_bytes: u32,
+    pub depth: Vec<u8>,
+    pub stencil: Vec<u8>,
 }
 
 /// What drawing a whole chain concluded.
@@ -1431,6 +1463,254 @@ fn depth_store_range(scene: &RenderScene, zls_on: bool) -> Option<(u32, u64)> {
     ))
 }
 
+/// One scene's depth writeback, planned whole: the guest
+/// planes it names and the stride their rows land at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DepthWritebackPlan {
+    depth_addr: u32,
+    stencil_addr: u32,
+    width: u32,
+    height: u32,
+    stride_samples: u32,
+    write_depth: bool,
+    write_stencil: bool,
+    /// The guest depth sample form, by `zlsControl` format.
+    guest_format: u32,
+}
+
+/// Whether a scene's stored depth-stencil is read back for
+/// guest memory, and in what plane form. Every published
+/// format qualifies in its own sample form - `DF32`/`DF32M`
+/// f32 depth, `S8` stencil alone, the `_S8` pair beside a
+/// separate stencil plane, packed `S8D24`, `D16` - and only
+/// linear, at a stride covering the pass,
+/// within the caller's texel cap: a full-size surface is
+/// consumed on the GPU and reading it back every frame would
+/// stall for bytes no CPU reader walks, exactly the colour
+/// writeback's rule. The `zlsControl` fields are the ones
+/// `sceGxmDepthStencilSurfaceInit` packs: format at
+/// `0x07EEE000`, type at `0x00011000` (0 is linear), stride
+/// in samples at bits 10:3 as `stride / 32 - 1`.
+fn depth_writeback_plan(
+    scene: &RenderScene,
+    zls_on: bool,
+    cap_texels: u32,
+) -> Option<DepthWritebackPlan> {
+    if cap_texels == 0 || depth_store_range(scene, zls_on).is_none() {
+        return None;
+    }
+    let target = scene.target.as_ref()?;
+    let (width, height) = (target.width, target.height);
+    if width == 0
+        || height == 0
+        || (width as u64).saturating_mul(height as u64) > cap_texels as u64
+        || scene.zls_control & 0x0001_1000 != 0
+    {
+        return None;
+    }
+    let stride_samples = (((scene.zls_control >> 3) & 0xff) + 1) * 32;
+    if stride_samples < width {
+        return None;
+    }
+    let guest_format = scene.zls_control & 0x07EE_E000;
+    let (write_depth, write_stencil) = match guest_format {
+        // DF32, DF32M, D16: depth alone.
+        0x0004_4000 | 0x000C_C000 | 0x0244_4000 => (true, false),
+        // DF32_S8, DF32M_S8: depth beside a stencil plane.
+        0x0006_6000 | 0x000E_E000 => (true, scene.stencil_addr != 0),
+        // S8D24: stencil packed over depth in one word.
+        0x0126_6000 => (true, true),
+        // S8: stencil alone, in its own plane.
+        0x0002_2000 if scene.stencil_addr != 0 => (false, true),
+        _ => return None,
+    };
+    Some(DepthWritebackPlan {
+        depth_addr: scene.depth_addr,
+        stencil_addr: scene.stencil_addr,
+        width,
+        height,
+        stride_samples,
+        write_depth,
+        write_stencil,
+        guest_format,
+    })
+}
+
+/// The guest ranges one scene's depth store writes, depth
+/// plane then stencil plane, each at its own stride and
+/// sample width: a strided row lands far past the tight
+/// extent, and an unknown format is taken at the widest
+/// sample so an overlap is never missed. A packed surface
+/// writes no separate stencil plane; a stencil-only surface
+/// no depth plane.
+fn depth_store_ranges(scene: &RenderScene, zls_on: bool) -> Option<[(u32, u64); 2]> {
+    depth_store_range(scene, zls_on)?;
+    let target = scene.target.as_ref()?;
+    let stride = (((scene.zls_control >> 3) & 0xff) + 1) * 32;
+    let rows = |sample: u64| {
+        (stride as u64)
+            .saturating_mul(sample)
+            .saturating_mul(target.height as u64)
+    };
+    let (depth_sample, stencil) = match scene.zls_control & 0x07EE_E000 {
+        0x0002_2000 => (0, true),
+        0x0126_6000 => (4, false),
+        0x0244_4000 => (2, false),
+        0x0004_4000 | 0x000C_C000 => (4, false),
+        _ => (4, true),
+    };
+    Some([
+        (scene.depth_addr, rows(depth_sample)),
+        (
+            if stencil { scene.stencil_addr } else { 0 },
+            if stencil { rows(1) } else { 0 },
+        ),
+    ])
+}
+
+/// Whether a later pass writes over either plane of a planned
+/// depth writeback - colour or a depth store, either plane
+/// against either - so the store is no longer the surface's
+/// final contents and its bytes must not be written back over
+/// the later write.
+fn depth_writeback_superseded(
+    later_scenes: &[RenderScene],
+    zls_on: bool,
+    plan: &DepthWritebackPlan,
+) -> bool {
+    let depth_sample = if plan.guest_format == 0x0244_4000 { 2 } else { 4 };
+    let planes = [
+        (
+            if plan.write_depth { plan.depth_addr } else { 0 },
+            (plan.stride_samples as u64)
+                .saturating_mul(depth_sample)
+                .saturating_mul(plan.height as u64),
+        ),
+        (
+            if plan.write_stencil && plan.guest_format != 0x0126_6000 {
+                plan.stencil_addr
+            } else {
+                0
+            },
+            (plan.stride_samples as u64).saturating_mul(plan.height as u64),
+        ),
+    ];
+    later_scenes.iter().any(|later| {
+        let colour = later.target.as_ref().is_some_and(|target| {
+            !later.draws.is_empty()
+                && planes.iter().any(|&(addr, range)| {
+                    ranges_overlap(
+                        target.data_addr,
+                        surface_bytes(target.stride_px, target.width, target.height),
+                        addr,
+                        range,
+                    )
+                })
+        });
+        let depth = depth_store_ranges(later, zls_on).is_some_and(|ranges| {
+            ranges.iter().any(|&(addr, range)| {
+                planes
+                    .iter()
+                    .any(|&(plane, span)| ranges_overlap(addr, range, plane, span))
+            })
+        });
+        colour || depth
+    })
+}
+
+/// The guest depth plane from the aspect copies: tight rows
+/// in the surface's sample form. A float aspect copies its
+/// texels whole for the f32 forms; the unorm aspects widen
+/// to window depth first, then the guest form quantises it -
+/// packed over the stencil byte for `S8D24`, to a u16 for
+/// `D16`. `None` when a copy is not whole for its format, so
+/// a short readback writes nothing.
+fn encode_guest_depth(
+    guest_format: u32,
+    format: vk::Format,
+    copied_depth: &[u8],
+    copied_stencil: &[u8],
+    texels: usize,
+) -> Option<Vec<u8>> {
+    // Window depth per texel, from whichever aspect copy the
+    // device format produced.
+    let mut window = Vec::with_capacity(texels);
+    match format {
+        vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D32_SFLOAT => {
+            if copied_depth.len() != texels.checked_mul(4)? {
+                return None;
+            }
+            for word in copied_depth.chunks_exact(4) {
+                window.push(f32::from_le_bytes(word.try_into().ok()?));
+            }
+        }
+        vk::Format::D24_UNORM_S8_UINT => {
+            if copied_depth.len() != texels.checked_mul(4)? {
+                return None;
+            }
+            for word in copied_depth.chunks_exact(4) {
+                let depth = u32::from_le_bytes(word.try_into().ok()?) & 0x00ff_ffff;
+                window.push(depth as f32 / 16_777_215.0);
+            }
+        }
+        vk::Format::D16_UNORM => {
+            if copied_depth.len() != texels.checked_mul(2)? {
+                return None;
+            }
+            for word in copied_depth.chunks_exact(2) {
+                let depth = u16::from_le_bytes(word.try_into().ok()?);
+                window.push(depth as f32 / 65_535.0);
+            }
+        }
+        _ => return None,
+    }
+    let mut out = Vec::new();
+    match guest_format {
+        // DF32/DF32M and their _S8 pair: f32 window depth. A
+        // stored depth is never negative, so the DF32M mask
+        // bit in the sign position reads clear, as the sample
+        // conversion already spells it.
+        0x0004_4000 | 0x000C_C000 | 0x0006_6000 | 0x000E_E000 => {
+            out.reserve(texels.checked_mul(4)?);
+            for depth in window {
+                out.extend_from_slice(&depth.to_le_bytes());
+            }
+        }
+        // S8D24: the stencil byte over a 24-bit depth.
+        0x0126_6000 => {
+            if copied_stencil.len() != texels {
+                return None;
+            }
+            out.reserve(texels.checked_mul(4)?);
+            for (depth, stencil) in window.iter().zip(copied_stencil) {
+                let depth24 = (depth.clamp(0.0, 1.0) * 16_777_215.0).round() as u32;
+                out.extend_from_slice(&(((*stencil as u32) << 24) | depth24).to_le_bytes());
+            }
+        }
+        // D16: a 16-bit integer depth.
+        0x0244_4000 => {
+            out.reserve(texels.checked_mul(2)?);
+            for depth in window {
+                let depth16 = (depth.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+                out.extend_from_slice(&depth16.to_le_bytes());
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Bytes one depth-aspect copy texel occupies in a buffer.
+fn depth_copy_texel_bytes(format: vk::Format) -> Option<u64> {
+    match format {
+        vk::Format::D32_SFLOAT_S8_UINT
+        | vk::Format::D24_UNORM_S8_UINT
+        | vk::Format::D32_SFLOAT => Some(4),
+        vk::Format::D16_UNORM => Some(2),
+        _ => None,
+    }
+}
+
 /// Mark the chain targets a depth store overwrites as no
 /// longer live colour: a later pass composing onto or sampling
 /// one must not load the image the depth write replaced. The
@@ -1930,6 +2210,236 @@ impl GxmSceneRenderer {
         self.state.sampled_depth.discard(&mut destroy);
     }
 
+    /// Read one staged or committed depth-stencil surface back
+    /// in guest plane form, before commit so the retained cap
+    /// can never evict it under the readback. `None` when no
+    /// store holds it - a later write in the chain retired
+    /// it - or
+    /// the device format cannot carry a plane the guest named:
+    /// writing half a surface would leave the other plane
+    /// stale beside fresh bytes, so the whole writeback is
+    /// held back instead.
+    fn read_depth_writeback(
+        &self,
+        device: &Device,
+        plan: DepthWritebackPlan,
+    ) -> Result<Option<GxmDepthWriteback>, VulkanError> {
+        let Some((key, entry)) = self
+            .state
+            .pending_depth
+            .entries
+            .iter()
+            .chain(self.state.depth.entries.iter())
+            .find(|(key, entry)| {
+            key.0 == plan.depth_addr
+                && key.1 == plan.width
+                && key.2 == plan.height
+                && (!plan.write_stencil
+                    || plan.guest_format == 0x0126_6000
+                    || entry.stencil_addr == plan.stencil_addr)
+        }) else {
+            return Ok(None);
+        };
+        let format = vk::Format::from_raw(key.3);
+        if plan.write_stencil && !has_stencil(format) {
+            return Ok(None);
+        }
+        let Some(texel_bytes) = depth_copy_texel_bytes(format) else {
+            return Ok(None);
+        };
+        let texels = plan.width as u64 * plan.height as u64;
+        let depth_bytes = if plan.write_depth {
+            texels * texel_bytes
+        } else {
+            0
+        };
+        let stencil_offset = depth_bytes.div_ceil(4) * 4;
+        let stencil_bytes = if plan.write_stencil { texels } else { 0 };
+        let total = (stencil_offset + stencil_bytes).max(16);
+        let d = device.handle().clone();
+        let (buffer, memory) = host_buffer(device, total, vk::BufferUsageFlags::TRANSFER_DST)?;
+        // Set only when a submitted copy could not be waited
+        // or idled: its handles are leaked, never destroyed in
+        // flight.
+        let mut leaked = false;
+        // Every handle created here is destroyed on every path
+        // after the fence, or before any submission names it.
+        let run = (|| -> Result<Vec<u8>, VulkanError> {
+            let family = device
+                .candidate()
+                .graphics_family
+                .expect("selection only picks a graphics family");
+            let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
+            // SAFETY: pool_info outlives the call.
+            let pool = unsafe { d.create_command_pool(&pool_info, None) }?;
+            let result = (|| -> Result<Vec<u8>, VulkanError> {
+                let command_info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1);
+                // SAFETY: command_info outlives the call.
+                let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
+                let begin_info = vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+                // SAFETY: the command buffer was just allocated.
+                unsafe { d.begin_command_buffer(command, &begin_info) }?;
+                let mut regions = Vec::new();
+                if plan.write_depth {
+                    regions.push(
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(0)
+                            .buffer_row_length(plan.width)
+                            .buffer_image_height(plan.height)
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: plan.width,
+                                height: plan.height,
+                                depth: 1,
+                            }),
+                    );
+                }
+                if plan.write_stencil {
+                    regions.push(
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(stencil_offset)
+                            .buffer_row_length(plan.width)
+                            .buffer_image_height(plan.height)
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::STENCIL,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: plan.width,
+                                height: plan.height,
+                                depth: 1,
+                            }),
+                    );
+                }
+                // SAFETY: recording on the live command buffer;
+                // the retained image rests in transfer-source
+                // layout, its store made visible by the fence
+                // the drawing scene waited, and the buffer
+                // outlives the fence wait below.
+                unsafe {
+                    d.cmd_copy_image_to_buffer(
+                        command,
+                        entry.payload.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        buffer,
+                        &regions,
+                    );
+                    d.end_command_buffer(command)?;
+                }
+                let fence_info = vk::FenceCreateInfo::default();
+                // SAFETY: fence_info outlives the call.
+                let fence = unsafe { d.create_fence(&fence_info, None) }?;
+                let commands = [command];
+                let submit = vk::SubmitInfo::default().command_buffers(&commands);
+                let submitted = {
+                    let _queue = device.lock_queue();
+                    // SAFETY: submit outlives the call; the queue
+                    // lock is held and everything recorded
+                    // outlives the fence wait.
+                    let sent =
+                        unsafe { d.queue_submit(device.graphics_queue(), &[submit], fence) };
+                    match sent {
+                        Ok(()) => {
+                            // SAFETY: the fence was just submitted
+                            // on this device.
+                            unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }
+                        }
+                        Err(error) => Err(error),
+                    }
+                };
+                if submitted.is_err() {
+                    // The copy may still be executing: idle the
+                    // device before anything it names is
+                    // destroyed, and leak rather than destroy
+                    // in flight if even that fails.
+                    // SAFETY: device_wait_idle is valid on this
+                    // device; on error the handles below are
+                    // deliberately leaked by the caller path.
+                    if unsafe { d.device_wait_idle() }.is_err() {
+                        leaked = true;
+                        return Err(VulkanError::from(
+                            submitted.expect_err("checked above"),
+                        ));
+                    }
+                }
+                // SAFETY: the fence is waited, never submitted,
+                // or the device is idle.
+                unsafe { d.destroy_fence(fence, None) };
+                submitted?;
+                // SAFETY: the memory is host-visible and
+                // coherent, and the fence proves the copy
+                // finished.
+                let bytes = unsafe {
+                    let mapped = d.map_memory(memory, 0, total, vk::MemoryMapFlags::empty())?;
+                    let bytes =
+                        std::slice::from_raw_parts(mapped.cast::<u8>(), total as usize).to_vec();
+                    d.unmap_memory(memory);
+                    bytes
+                };
+                Ok(bytes)
+            })();
+            if !leaked {
+                // SAFETY: the pool's command buffer is finished
+                // or was never submitted.
+                unsafe { d.destroy_command_pool(pool, None) };
+            }
+            result
+        })();
+        if !leaked {
+            // SAFETY: the buffer is finished or was never
+            // submitted.
+            unsafe {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(memory, None);
+            }
+        }
+        let copied = run?;
+        let copied_stencil =
+            &copied[stencil_offset as usize..(stencil_offset + stencil_bytes) as usize];
+        let depth = if plan.write_depth {
+            match encode_guest_depth(
+                plan.guest_format,
+                format,
+                &copied[..depth_bytes as usize],
+                copied_stencil,
+                texels as usize,
+            ) {
+                Some(depth) => depth,
+                None => return Ok(None),
+            }
+        } else {
+            Vec::new()
+        };
+        // A packed surface's stencil already rode into the
+        // depth word; only a separate plane writes its own.
+        let stencil = if plan.write_stencil && plan.guest_format != 0x0126_6000 {
+            copied_stencil.to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(Some(GxmDepthWriteback {
+            depth_addr: plan.depth_addr,
+            stencil_addr: plan.stencil_addr,
+            width: plan.width,
+            height: plan.height,
+            stride_samples: plan.stride_samples,
+            depth_sample_bytes: if plan.guest_format == 0x0244_4000 { 2 } else { 4 },
+            depth,
+            stencil,
+        }))
+    }
+
     /// `draw_scene` from a named colour start: the chain's
     /// composition pass loads its target's earlier image instead of
     /// clearing it. The load bytes are that image's readback, row
@@ -2012,6 +2522,7 @@ impl GxmSceneRenderer {
         device: &Device,
         scenes: &[RenderScene],
         clear: [f32; 4],
+        depth_writeback_texels: u32,
     ) -> Result<GxmChainOutcome, VulkanError> {
         self.state.retained.begin_frame();
         self.begin_depth_frame();
@@ -2089,6 +2600,7 @@ impl GxmSceneRenderer {
                         width: target.width,
                         height: target.height,
                         rgba,
+                        depth_writeback: None,
                     });
                     live.push(true);
                     ranges.push((
@@ -2122,6 +2634,31 @@ impl GxmSceneRenderer {
                 }
             }
         }
+        // Stored depth-stencil small enough for a CPU reader is
+        // read back for guest memory before anything commits,
+        // latest store only: a later pass writing colour or
+        // depth over either plane is the surface's final
+        // contents, not this store. Reading first means the
+        // retained cap can never evict the surface under the
+        // readback, and a readback error invalidates the chain
+        // like any other, since another writer redraws it.
+        let zls_on = crate::gpu_state::zls_on();
+        for index in 0..scenes.len() {
+            let Some(plan) = depth_writeback_plan(&scenes[index], zls_on, depth_writeback_texels)
+            else {
+                continue;
+            };
+            if depth_writeback_superseded(&scenes[index + 1..], zls_on, &plan) {
+                continue;
+            }
+            match self.read_depth_writeback(device, plan) {
+                Ok(writeback) => targets[index].depth_writeback = writeback,
+                Err(error) => {
+                    self.invalidate_chain(scenes);
+                    return Err(error);
+                }
+            }
+        }
         // The whole chain drew: only now do its live images
         // become the retained surfaces, in pass order so a
         // composed target's latest image is the one kept and cap
@@ -2133,8 +2670,8 @@ impl GxmSceneRenderer {
         // its target overwrites; the depth commit behind them
         // retires retained colour in turn, so the later write of
         // the two kinds is the one retained.
-        let device = self.state.device.clone();
-        let mut destroy = |image: DepthImage| image.destroy(&device);
+        let destroy_device = self.state.device.clone();
+        let mut destroy = |image: DepthImage| image.destroy(&destroy_device);
         for ((scene, drawn), live) in scenes.iter().zip(&targets).zip(&live) {
             if !live {
                 continue;
@@ -5232,6 +5769,78 @@ mod tests {
         assert_eq!(effective_lod_min(15, 4), 3);
     }
 
+    /// A small FORCE_STORE depth-stencil surface is read back
+    /// in guest plane form for the caller to write into guest
+    /// memory; over the cap it stays on the GPU alone.
+    #[test]
+    fn stored_depth_stencil_reads_back_for_guest_memory() {
+        let device = match Device::open() {
+            Ok(device) => device,
+            Err(VulkanError::LoaderUnavailable(why)) => {
+                eprintln!("no usable Vulkan on this host - skipping: {why}");
+                return;
+            }
+            Err(VulkanError::NoGraphicsDevice) => {
+                eprintln!("Vulkan present but no graphics device - skipping");
+                return;
+            }
+            Err(other) => panic!("Vulkan device open failed: {other}"),
+        };
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let clear = [0.0, 0.0, 0.0, 1.0];
+        // A near strip over the left half, marking stencil 255
+        // there; the rest keeps the cleared depth and stencil.
+        let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
+        strip.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        {
+            let gxp = strip.gxp.as_mut().expect("gxp");
+            gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 0xff, 0, 2, 0, 0, 0xff, 0xff, 0xff];
+        }
+        let mut writer = scene(vec![strip]);
+        writer.depth_addr = 0x4000;
+        writer.stencil_addr = 0x5000;
+        // DF32_S8, linear, stride 32, FORCE_STORE.
+        writer.zls_control = 0x0006_6000 | 0x4;
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[writer.clone()], clear, 65536)
+                .expect("depth writeback chain"),
+        );
+        let writeback = targets[0]
+            .depth_writeback
+            .as_ref()
+            .expect("stored surface reads back");
+        assert_eq!(
+            (
+                writeback.depth_addr,
+                writeback.stencil_addr,
+                writeback.width,
+                writeback.height,
+                writeback.stride_samples,
+                writeback.depth_sample_bytes
+            ),
+            (0x4000, 0x5000, 8, 4, 32, 4)
+        );
+        let depth_at = |x: usize, y: usize| {
+            let at = (y * 8 + x) * 4;
+            f32::from_le_bytes(writeback.depth[at..at + 4].try_into().expect("depth texel"))
+        };
+        assert!(depth_at(0, 0) < 0.5, "strip depth {}", depth_at(0, 0));
+        assert_eq!(depth_at(7, 0), 1.0, "cleared depth beside the strip");
+        assert_eq!(writeback.stencil[0], 255);
+        assert_eq!(writeback.stencil[7], 0);
+        // Over the cap nothing is read back.
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[writer], clear, 31)
+                .expect("capped depth chain"),
+        );
+        assert_eq!(targets[0].depth_writeback, None);
+    }
+
     #[test]
     fn retained_targets_load_across_frames() {
         let mut retained = RetainedTargets::new();
@@ -5317,6 +5926,95 @@ mod tests {
             retained.start(key, [0.0; 4], false),
             ColourStart::Clear(_)
         ));
+    }
+
+    #[test]
+    fn depth_writeback_plan_and_encode_are_exact() {
+        let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        scene.depth_addr = 0x8000;
+        scene.stencil_addr = 0x9000;
+        // DF32_S8, linear, stride 32 samples, FORCE_STORE.
+        scene.zls_control = 0x0006_6000 | 0x4;
+        let plan = depth_writeback_plan(&scene, true, 65536).expect("df32_s8 plan");
+        assert_eq!(
+            (plan.width, plan.height, plan.stride_samples),
+            (8, 4, 32)
+        );
+        assert!(plan.write_depth && plan.write_stencil);
+        // The cap, the store bit, tiled layout and an unknown
+        // format each hold the writeback back whole.
+        assert_eq!(depth_writeback_plan(&scene, true, 31), None);
+        assert_eq!(depth_writeback_plan(&scene, true, 0), None);
+        assert_eq!(depth_writeback_plan(&scene, false, 65536), None);
+        let mut no_store = scene.clone();
+        no_store.zls_control &= !0x4;
+        assert_eq!(depth_writeback_plan(&no_store, true, 65536), None);
+        let mut tiled = scene.clone();
+        tiled.zls_control |= 0x0001_0000;
+        assert_eq!(depth_writeback_plan(&tiled, true, 65536), None);
+        let mut unknown = scene.clone();
+        unknown.zls_control = 0x4;
+        assert_eq!(depth_writeback_plan(&unknown, true, 65536), None);
+        // Every published format plans in its own form.
+        for (format, depth, stencil) in [
+            (0x0004_4000, true, false),
+            (0x0002_2000, false, true),
+            (0x0006_6000, true, true),
+            (0x000C_C000, true, false),
+            (0x000E_E000, true, true),
+            (0x0126_6000, true, true),
+            (0x0244_4000, true, false),
+        ] {
+            let mut shaped = scene.clone();
+            shaped.zls_control = format | 0x4;
+            let plan = depth_writeback_plan(&shaped, true, 65536).expect("format plan");
+            assert_eq!((plan.write_depth, plan.write_stencil), (depth, stencil));
+        }
+        // Encode: float copies whole, unorm widens, packed and
+        // D16 quantise, a short copy writes nothing.
+        let half = 0.5f32.to_le_bytes();
+        assert_eq!(
+            encode_guest_depth(0x0004_4000, vk::Format::D32_SFLOAT, &half, &[], 1),
+            Some(half.to_vec())
+        );
+        assert_eq!(
+            encode_guest_depth(
+                0x0126_6000,
+                vk::Format::D24_UNORM_S8_UINT,
+                &0x00ff_ffffu32.to_le_bytes(),
+                &[0x5a],
+                1
+            ),
+            Some(0x5aff_ffffu32.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            encode_guest_depth(0x0244_4000, vk::Format::D32_SFLOAT, &half, &[], 1),
+            Some(32768u16.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            encode_guest_depth(0x0004_4000, vk::Format::D32_SFLOAT, &half[..2], &[], 1),
+            None
+        );
+        // A later store whose strided rows reach the earlier
+        // plane supersedes it even when its tight extent only
+        // touches, and a later depth plane over the earlier
+        // stencil plane supersedes across planes.
+        let plan = depth_writeback_plan(&scene, true, 65536).expect("plan");
+        let mut later = scene.clone();
+        later.depth_addr = 0x8000 - 0x800;
+        later.stencil_addr = 0;
+        // Stride 256 samples: rows write through 0x8000.
+        later.zls_control = 0x0004_4000 | 0x4 | (7 << 3);
+        assert!(depth_writeback_superseded(&[later], true, &plan));
+        let mut cross = scene.clone();
+        cross.depth_addr = 0x9000;
+        cross.stencil_addr = 0;
+        cross.zls_control = 0x0004_4000 | 0x4;
+        assert!(depth_writeback_superseded(&[cross], true, &plan));
+        let mut clear = scene.clone();
+        clear.depth_addr = 0x2_0000;
+        clear.stencil_addr = 0x3_0000;
+        assert!(!depth_writeback_superseded(&[clear], true, &plan));
     }
 
     #[test]
@@ -5824,6 +6522,7 @@ mod tests {
             width: 8,
             height: 4,
             rgba: [255, 0, 0, 255].repeat(32),
+            depth_writeback: None,
         }];
         let substituted =
             substitute_rendered(&chain[1], &rendered, &[true], &mut RetainedTargets::new())
@@ -7065,7 +7764,7 @@ mod tests {
         let mut display = scene(vec![composite]);
         display.target.as_mut().expect("target").data_addr = 0x3000;
         match renderer
-            .draw_chain(&device, &[red.clone(), display], clear)
+            .draw_chain(&device, &[red.clone(), display], clear, 0)
             .expect("chain")
         {
             GxmChainOutcome::Drawn(targets) => {
@@ -7127,7 +7826,7 @@ mod tests {
         let mut display = scene(vec![sample_composed]);
         display.target.as_mut().expect("target").data_addr = 0x3000;
         match renderer
-            .draw_chain(&device, &[red.clone(), scene(vec![strip, blue]), display], clear)
+            .draw_chain(&device, &[red.clone(), scene(vec![strip, blue]), display], clear, 0)
             .expect("same target chain")
         {
             GxmChainOutcome::Drawn(targets) => {
@@ -7162,8 +7861,7 @@ mod tests {
             .draw_chain(
                 &device,
                 &[scene(vec![green_strip]), scene(vec![red_strip])],
-                [0.0, 0.0, 1.0, 1.0],
-            )
+                [0.0, 0.0, 1.0, 1.0], 0)
             .expect("composed final target")
         {
             GxmChainOutcome::Drawn(targets) => {
@@ -7212,6 +7910,7 @@ mod tests {
                 &device,
                 &[store_scene.clone(), load_scene(0x3000, 0x8000)],
                 blue,
+                0,
             )
             .expect("depth hand-off chain")
         {
@@ -7241,7 +7940,7 @@ mod tests {
         // Across frames the committed store still occludes.
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue)
+                .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue, 0)
                 .expect("depth load next frame"),
         );
         assert!(
@@ -7254,7 +7953,7 @@ mod tests {
         // A load with nothing retained starts cleared and paints.
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[load_scene(0x3000, 0x9000)], blue)
+                .draw_chain(&device, &[load_scene(0x3000, 0x9000)], blue, 0)
                 .expect("depth load with nothing saved"),
         );
         assert!(
@@ -7284,7 +7983,7 @@ mod tests {
         split.zls_control = 0x2 | 0x4;
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[split], blue)
+                .draw_chain(&device, &[split], blue, 0)
                 .expect("split depth load"),
         );
         assert!(
@@ -7296,7 +7995,7 @@ mod tests {
         );
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[load_scene(0x5000, 0xa000)], blue)
+                .draw_chain(&device, &[load_scene(0x5000, 0xa000)], blue, 0)
                 .expect("load of the split store"),
         );
         assert!(
@@ -7313,13 +8012,13 @@ mod tests {
         gamma.depth_addr = 0x8000;
         assert_eq!(
             renderer
-                .draw_chain(&device, &[gamma], blue)
+                .draw_chain(&device, &[gamma], blue, 0)
                 .expect("refused chain"),
             GxmChainOutcome::Ineligible(IneligibleReason::TargetGamma)
         );
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue)
+                .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue, 0)
                 .expect("depth load after invalidation"),
         );
         assert!(
@@ -7338,13 +8037,13 @@ mod tests {
         gamma.target.as_mut().expect("target").gamma = true;
         assert_eq!(
             renderer
-                .draw_chain(&device, &[staged_store, gamma], blue)
+                .draw_chain(&device, &[staged_store, gamma], blue, 0)
                 .expect("chain refusing after a store"),
             GxmChainOutcome::Ineligible(IneligibleReason::TargetGamma)
         );
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[load_scene(0x6000, 0xc000)], blue)
+                .draw_chain(&device, &[load_scene(0x6000, 0xc000)], blue, 0)
                 .expect("load after discarded store"),
         );
         assert!(
@@ -7400,6 +8099,7 @@ mod tests {
                     &device,
                     &[depth_writer(0), plane_reader(0x4000, 0x12, 0, 32)],
                     clear,
+                    0,
                 )
                 .expect("depth sampling chain")
             {
@@ -7417,18 +8117,18 @@ mod tests {
             // surface no store named.
             assert_eq!(
                 renderer
-                    .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear)
+                    .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear, 0)
                     .expect("depth reader alone"),
                 GxmChainOutcome::Ineligible(IneligibleReason::Texture)
             );
             chain_drawn(
                 renderer
-                    .draw_chain(&device, &[depth_writer(0x4)], clear)
+                    .draw_chain(&device, &[depth_writer(0x4)], clear, 0)
                     .expect("depth store for sampling"),
             );
             let targets = chain_drawn(
                 renderer
-                    .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear)
+                    .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear, 0)
                     .expect("depth reader across frames"),
             );
             sampled(&targets);
@@ -7450,6 +8150,7 @@ mod tests {
                     &device,
                     &[mark_writer, plane_reader(0x6800, 0x00, 5, 8)],
                     clear,
+                    0,
                 )
                 .expect("stencil sampling chain")
             {
@@ -7494,6 +8195,7 @@ mod tests {
                         &device,
                         &[combined, plane_reader(0x8000, 0x15, 1, 32)],
                         clear,
+                        0,
                     )
                     .expect("combined depth-stencil sampling chain"),
             );
@@ -7510,7 +8212,7 @@ mod tests {
         near_store.depth_addr = 0x10000;
         chain_drawn(
             renderer
-                .draw_chain(&device, &[near_store], blue)
+                .draw_chain(&device, &[near_store], blue, 0)
                 .expect("near depth store"),
         );
         let mut overlap_store = store_scene.clone();
@@ -7522,6 +8224,7 @@ mod tests {
                     &device,
                     &[overlap_store, load_scene(0x19000, 0x10000)],
                     blue,
+                    0,
                 )
                 .expect("overlapping store then load"),
         );
@@ -7540,7 +8243,7 @@ mod tests {
         near_store.depth_addr = 0x11000;
         chain_drawn(
             renderer
-                .draw_chain(&device, &[near_store], blue)
+                .draw_chain(&device, &[near_store], blue, 0)
                 .expect("near depth store"),
         );
         let mut colour_over = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -7551,6 +8254,7 @@ mod tests {
                     &device,
                     &[colour_over, load_scene(0x1a000, 0x11000)],
                     blue,
+                    0,
                 )
                 .expect("colour over depth then load"),
         );
@@ -7563,7 +8267,7 @@ mod tests {
         );
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[load_scene(0x1a000, 0x11000)], blue)
+                .draw_chain(&device, &[load_scene(0x1a000, 0x11000)], blue, 0)
                 .expect("depth load after colour commit"),
         );
         assert!(
@@ -7599,6 +8303,7 @@ mod tests {
                     &device,
                     &[red_target, depth_over, strip([0, 0, 1, 3])],
                     blue,
+                    0,
                 )
                 .expect("depth over colour then composition"),
         );
@@ -7610,7 +8315,7 @@ mod tests {
         );
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[strip([7, 0, 8, 3])], blue)
+                .draw_chain(&device, &[strip([7, 0, 8, 3])], blue, 0)
                 .expect("first pass after depth commit"),
         );
         assert_eq!(
@@ -7637,6 +8342,7 @@ mod tests {
                     &device,
                     &[red_target, depth_over, colour_over],
                     blue,
+                    0,
                 )
                 .expect("superseded colour behind a retired store"),
         );
@@ -7644,7 +8350,7 @@ mod tests {
         strip_scene.target.as_mut().expect("target").data_addr = 0x20000;
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[strip_scene], blue)
+                .draw_chain(&device, &[strip_scene], blue, 0)
                 .expect("first pass after superseded colour"),
         );
         assert_eq!(
@@ -7663,7 +8369,7 @@ mod tests {
         near_store.depth_addr = 0x16000;
         chain_drawn(
             renderer
-                .draw_chain(&device, &[near_store], blue)
+                .draw_chain(&device, &[near_store], blue, 0)
                 .expect("near depth store"),
         );
         let mut empty = scene(vec![]);
@@ -7678,7 +8384,7 @@ mod tests {
         assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue)
+                .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 0)
                 .expect("depth load after empty scene"),
         );
         assert!(
@@ -7706,7 +8412,7 @@ mod tests {
         assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue)
+                .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 0)
                 .expect("depth load after all-skipped hand-off"),
         );
         assert!(
@@ -7723,7 +8429,7 @@ mod tests {
         );
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue)
+                .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 0)
                 .expect("depth load after all-skipped store"),
         );
         assert!(
@@ -7775,7 +8481,7 @@ mod tests {
             paint
         };
         match renderer
-            .draw_chain(&device, &[mark_scene, paint_scene(0x7000, 1)], blue)
+            .draw_chain(&device, &[mark_scene, paint_scene(0x7000, 1)], blue, 0)
             .expect("stencil hand-off chain")
         {
             GxmChainOutcome::Drawn(targets) => {
@@ -7788,7 +8494,7 @@ mod tests {
                 );
                 let targets = chain_drawn(
                     renderer
-                        .draw_chain(&device, &[paint_scene(0x7800, 2)], blue)
+                        .draw_chain(&device, &[paint_scene(0x7800, 2)], blue, 0)
                         .expect("stencil mismatch load"),
                 );
                 assert!(

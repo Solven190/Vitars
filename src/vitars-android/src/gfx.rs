@@ -1076,7 +1076,12 @@ impl VulkanGfx {
             .scene_renderer
             .as_mut()
             .expect("scene renderer checked above");
-        match renderer.draw_chain(presentation.device(), &render_scenes, clear_colour()) {
+        match renderer.draw_chain(
+            presentation.device(),
+            &render_scenes,
+            clear_colour(),
+            vitars_core::rtt_writeback::rtt_writeback_texels(),
+        ) {
             Ok(GxmChainOutcome::Drawn(targets)) => {
                 let last = targets.last().expect("a drawn chain has targets");
                 match drawn_picture(Some((last.width, last.height)), last.rgba.clone()) {
@@ -1095,7 +1100,10 @@ impl VulkanGfx {
                         }
                         let writebacks = select_writebacks(&targets, scenes);
                         if !writebacks.is_empty() {
-                            apply_rtt_writebacks(&writebacks, scenes, read_guest, write_guest);
+                            apply_rtt_writebacks(&writebacks, scenes, read_guest, &mut *write_guest);
+                        }
+                        if !vitars_core::rtt_writeback::writeback_skips_write() {
+                            apply_depth_writebacks(&targets, write_guest);
                         }
                         Ok(frame)
                     }
@@ -1320,6 +1328,67 @@ fn select_writebacks(
         out.push((addr, width, height, rgba));
     }
     out
+}
+
+/// Write each drawn pass's read-back depth-stencil planes
+/// into guest memory, row by row at the surface's stride: the
+/// depth plane at its sample width, the stencil plane at
+/// one byte a sample. A plane whose bytes are not whole
+/// for its extent is not written at all, so a malformed readback can never
+/// shear the guest surface.
+fn apply_depth_writebacks(
+    targets: &[GxmChainTarget],
+    write_guest: &mut impl FnMut(u32, &[u8]),
+) {
+    for target in targets {
+        let Some(writeback) = &target.depth_writeback else {
+            continue;
+        };
+        let (width, height) = (writeback.width as usize, writeback.height as usize);
+        if width == 0 || height == 0 || writeback.stride_samples < writeback.width {
+            continue;
+        }
+        if vitars_core::rtt_writeback::writeback_skipped(writeback.depth_addr)
+            || vitars_core::rtt_writeback::writeback_skipped(writeback.stencil_addr)
+        {
+            continue;
+        }
+        let sample = writeback.depth_sample_bytes as usize;
+        let depth_whole = writeback.depth.is_empty()
+            || (writeback.depth_addr != 0
+                && sample != 0
+                && writeback.depth.len() == width * height * sample);
+        let stencil_whole = writeback.stencil.is_empty()
+            || (writeback.stencil_addr != 0 && writeback.stencil.len() == width * height);
+        if !depth_whole || !stencil_whole {
+            continue;
+        }
+        if !writeback.depth.is_empty() {
+            for row in 0..height {
+                let Some(addr) = writeback
+                    .depth_addr
+                    .checked_add((row as u32) * writeback.stride_samples * sample as u32)
+                else {
+                    break;
+                };
+                write_guest(
+                    addr,
+                    &writeback.depth[row * width * sample..(row + 1) * width * sample],
+                );
+            }
+        }
+        if !writeback.stencil.is_empty() {
+            for row in 0..height {
+                let Some(addr) = writeback
+                    .stencil_addr
+                    .checked_add((row as u32) * writeback.stride_samples)
+                else {
+                    break;
+                };
+                write_guest(addr, &writeback.stencil[row * width..(row + 1) * width]);
+            }
+        }
+    }
 }
 
 /// The picture one Vulkan present shows off the eligible-scene path.
@@ -1663,12 +1732,14 @@ mod tests {
                 width: 2,
                 height: 1,
                 rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                depth_writeback: None,
             },
             GxmChainTarget {
                 data_addr: 0x2000,
                 width: 960,
                 height: 544,
                 rgba: vec![0; 960 * 544 * 4],
+                depth_writeback: None,
             },
         ];
         assert_eq!(
@@ -1683,6 +1754,7 @@ mod tests {
                 width: 2,
                 height: 1,
                 rgba: vec![9, 9, 9, 9, 9, 9, 9, 9],
+                depth_writeback: None,
             },
             targets[0].clone(),
         ];
@@ -1697,8 +1769,43 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![9, 9, 9, 9],
+            depth_writeback: None,
         }];
         assert!(select_writebacks(&wrong, &scenes).is_empty());
+    }
+
+    #[test]
+    fn depth_writeback_lands_at_guest_stride() {
+        use vitars_gpu::vulkan::GxmDepthWriteback;
+        let targets = [GxmChainTarget {
+            data_addr: 0x1000,
+            width: 2,
+            height: 2,
+            rgba: vec![0; 16],
+            depth_writeback: Some(GxmDepthWriteback {
+                depth_addr: 0x4000,
+                stencil_addr: 0x5000,
+                width: 2,
+                height: 2,
+                stride_samples: 32,
+                depth_sample_bytes: 4,
+                depth: (0..16).collect(),
+                stencil: vec![9, 8, 7, 6],
+            }),
+        }];
+        let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
+        apply_depth_writebacks(&targets, &mut |addr, bytes| {
+            writes.push((addr, bytes.to_vec()))
+        });
+        assert_eq!(
+            writes,
+            vec![
+                (0x4000, (0..8).collect::<Vec<u8>>()),
+                (0x4080, (8..16).collect::<Vec<u8>>()),
+                (0x5000, vec![9, 8]),
+                (0x5020, vec![7, 6]),
+            ]
+        );
     }
 
     #[test]
