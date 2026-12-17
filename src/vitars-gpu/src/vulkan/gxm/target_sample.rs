@@ -208,7 +208,15 @@ impl SurfaceGeometry {
 
 /// The descriptor's tight rows and the surfaces' geometry,
 /// when the descriptor is a spelling reconstruction can
-/// honour at all. Coverage is judged separately.
+/// honour at all. Coverage is judged separately. Written
+/// guest bytes do not refuse: the surfaces are ones an
+/// earlier pass in this chain rendered, so the chain
+/// proves which surface the address names and the guest
+/// bytes are a previous frame's writeback, stale by
+/// construction. A sample only a retained surface answers
+/// still needs the unwritten witness, and its caller
+/// enforces it, so a recycled allocation the guest wrote
+/// is never claimed for that surface.
 struct OverlayShape {
     desc_bpp: usize,
     rows: Vec<(u128, u128, u32)>,
@@ -221,7 +229,6 @@ fn overlay_shape(texture: &GxmTexture, surfaces: &[TargetSurface]) -> Option<Ove
     if texture.width == 0
         || texture.height == 0
         || texture.faces != 1
-        || !texture.guest_bytes_unwritten
         || texture.compressed.is_some()
         || texture.planar_yuv.is_some()
         || !raw_payload_is_identity(texture)

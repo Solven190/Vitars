@@ -1584,8 +1584,10 @@ fn chain_shape_and_substitution_are_exact() {
         Err(IneligibleReason::ChainShape)
     );
     // Sampling the earlier target substitutes an exact
-    // spelling of it - the whole surface or a window of it -
-    // while guest bytes nothing wrote are the witness.
+    // spelling of it - the whole surface or a window of it.
+    // Written guest bytes do not refuse: the earlier pass
+    // in this chain rendered the surface, so the chain
+    // proves which surface the address names.
     let composite = |width: u32, height: u32, unwritten: bool| {
         let mut draw = textured_draw(2, 0.25, 0.75);
         let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
@@ -1604,7 +1606,7 @@ fn chain_shape_and_substitution_are_exact() {
     assert_eq!(chain_shape(&[first.clone(), composite(2, 1, true)]), Ok(()));
     assert_eq!(
         chain_shape(&[first.clone(), composite(8, 4, false)]),
-        Err(IneligibleReason::Texture)
+        Ok(())
     );
     let chain = [first.clone(), composite(8, 4, true)];
     assert_eq!(chain_shape(&chain), Ok(()));
@@ -2061,10 +2063,11 @@ fn overlay_keeps_earlier_bytes_where_a_later_surface_did_not_write() {
         &[(earlier, &earlier_bytes), (later, &later_bytes)]
     )
     .is_none());
-    // Written guest bytes are not the overlay's to replace.
+    // Written guest bytes are the overlay's to replace:
+    // the surfaces are this chain's own earlier passes.
     let mut written = tex;
     written.guest_bytes_unwritten = false;
-    assert!(!exact_overlay_sample(&written, &[earlier, later]));
+    assert!(exact_overlay_sample(&written, &[earlier, later]));
 }
 
 #[test]
@@ -2373,6 +2376,17 @@ fn target_sample_bytes_reconstructs_the_logged_shapes() {
     }
     assert_eq!(bytes, expected);
 
+    // The same packed-float view at quarter extent with
+    // written guest bytes: an earlier pass in this chain
+    // rendered the surface, so the chain proves which
+    // surface the address names and the stale guest bytes
+    // (a previous frame's writeback) do not refuse it.
+    let mut tex = byte_view(0x8b22_27c0, 180, 102, 0x9a, 0, 736);
+    tex.guest_bytes_unwritten = false;
+    assert!(exact_sample(
+        &tex, 0x8b22_27c0, 180, 102, 184, 0x4100_0000, false
+    ));
+
     // A 360x204 U8 target sampled as U8 with selector 1
     // (000R): one guest byte a pixel under a four-byte
     // attachment, the value in red and zero elsewhere.
@@ -2477,10 +2491,8 @@ fn exact_target_sample_refuses_what_reconstruction_cannot_honour() {
     let base = byte_view(0x1000, 8, 4, 0x0c, 0, 32);
     assert!(exact_sample(&base, 0x1000, 8, 4, 8, 0, false));
     for mutate in [
-        // A cube, written guest bytes, a pitch under the
-        // tight row.
+        // A cube, a pitch under the tight row.
         (|tex: &mut GxmTexture| tex.faces = 6) as fn(&mut GxmTexture),
-        |tex: &mut GxmTexture| tex.guest_bytes_unwritten = false,
         |tex: &mut GxmTexture| tex.row_bytes = 16,
         // A span past the surface and one guest row.
         |tex: &mut GxmTexture| tex.height = 6,
