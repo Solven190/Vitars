@@ -735,6 +735,32 @@ impl GxmSceneRenderer {
     ) -> Result<GxmChainOutcome, VulkanError> {
         self.state.retained.begin_frame();
         self.begin_depth_frame();
+        // A pass with no target, an unnamed target or no
+        // effective draw leaves its surface untouched on
+        // hardware; skipping it is exact, as on the wgpu
+        // chain, where a measured title's every frame opens
+        // with such a pass. The presented pass must draw.
+        let effective: Vec<RenderScene> = scenes
+            .iter()
+            .filter(|scene| {
+                scene.target.as_ref().is_some_and(|target| {
+                    target.data_addr != 0
+                        && scene_draws_anything(scene, target.width, target.height)
+                })
+            })
+            .cloned()
+            .collect();
+        let last_draws = scenes.last().is_some_and(|scene| {
+            scene.target.as_ref().is_some_and(|target| {
+                target.data_addr != 0
+                    && scene_draws_anything(scene, target.width, target.height)
+            })
+        });
+        if effective.is_empty() || !last_draws {
+            self.invalidate_chain(scenes);
+            return Ok(GxmChainOutcome::Ineligible(IneligibleReason::ChainShape));
+        }
+        let scenes = &effective[..];
         if let Err(reason) = chain_shape(scenes) {
             self.invalidate_chain(scenes);
             return Ok(GxmChainOutcome::Ineligible(reason));
@@ -2142,13 +2168,17 @@ fn ranges_overlap(a_addr: u32, a_bytes: u64, b_addr: u32, b_bytes: u64) -> bool 
 /// and the upload carries that snapshot while the depth
 /// attachment is a separate image.
 fn own_surface_sample_refused(texture: &GxmTexture, target_addr: u32, target_bytes: u64) -> bool {
-    texture.guest_bytes_unwritten
-        || ranges_overlap(
-            texture.data_addr,
-            texture_guest_bytes(texture),
-            target_addr,
-            target_bytes,
-        )
+    // Unwritten bytes alone do not refuse: a placeholder or
+    // not-yet-streamed texture's decoded snapshot is guest
+    // truth, and any surface that could claim the range was
+    // substituted or checked before planning. Only sampling
+    // the scene's own colour target binds stale bytes.
+    ranges_overlap(
+        texture.data_addr,
+        texture_guest_bytes(texture),
+        target_addr,
+        target_bytes,
+    )
 }
 
 /// `scene` with every texture naming already-drawn targets
@@ -2355,8 +2385,8 @@ fn effective_lod_min(lod_min: u32, levels: u32) -> u32 {
 
 /// The Vulkan viewport rectangle for one draw, or `None` when the
 /// guest viewport is degenerate. Disabled and all-zero viewports cover
-/// the whole target; a non-finite, zero-scale or wholly outside
-/// viewport refuses the scene instead of becoming fullscreen.
+/// the whole target; a non-finite or zero-scale viewport refuses
+/// the scene instead of becoming fullscreen.
 fn planned_viewport(gxp: &GxpRecompile, width: u32, height: u32) -> Option<(f32, f32, f32, f32)> {
     if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED
         || gxp.viewport.iter().all(|value| *value == 0.0)
@@ -2369,38 +2399,17 @@ fn planned_viewport(gxp: &GxpRecompile, width: u32, height: u32) -> Option<(f32,
     {
         return None;
     }
-    // A viewport extending past the target would be clamped by the
-    // shared helper, changing the NDC mapping rather than clipping;
-    // refuse it whole instead of squashing the picture.
-    let (ux, uy) = (
+    // A Vulkan viewport may extend past the framebuffer; the
+    // scissor clips it, so the guest rectangle is exact here
+    // where the wgpu helper must clamp it into the target.
+    // Only a rectangle past every device's viewport bounds
+    // (16384 at the Vulkan floor) refuses.
+    let (x, y) = (
         gxp.viewport[0] - gxp.viewport[1],
         gxp.viewport[2] - gxp.viewport[3].abs(),
     );
-    if ux < 0.0
-        || uy < 0.0
-        || ux + 2.0 * gxp.viewport[1] > width as f32
-        || uy + 2.0 * gxp.viewport[3].abs() > height as f32
-    {
-        return None;
-    }
-    match vitars_platform::gpu::viewport_rect(gxp.viewport_enable, &gxp.viewport, width, height) {
-        Some((x, y, w, h)) if x.is_finite() && y.is_finite() && w > 0.0 && h > 0.0 => {
-            Some((x, y, w, h))
-        }
-        Some(_) => None,
-        None => {
-            let (x, y) = (
-                gxp.viewport[0] - gxp.viewport[1].abs(),
-                gxp.viewport[2] - gxp.viewport[3].abs(),
-            );
-            let (w, h) = (2.0 * gxp.viewport[1].abs(), 2.0 * gxp.viewport[3].abs());
-            if x == 0.0 && y == 0.0 && w == width as f32 && h == height as f32 {
-                Some((0.0, 0.0, w, h))
-            } else {
-                None
-            }
-        }
-    }
+    let (w, h) = (2.0 * gxp.viewport[1], 2.0 * gxp.viewport[3].abs());
+    (x >= -16384.0 && y >= -16384.0 && w <= 16384.0 && h <= 16384.0).then_some((x, y, w, h))
 }
 
 /// Append `bytes` to an arena at `align`, returning the offset.
@@ -2867,31 +2876,25 @@ impl GxmSceneRenderer {
         // linker's surplus fill above the guest's component count.
         let mut vertex_layout = Vec::with_capacity(linked.vertex_bindings.attributes.len());
         let mut guest_attrs = Vec::with_capacity(linked.vertex_bindings.attributes.len());
-        let mut seen_lanes = HashSet::new();
         for attr in &linked.vertex_bindings.attributes {
-            if attr.int_fetch.is_some()
-                || attr.location >= limits.max_vertex_input_attributes
-                || !seen_lanes.insert(attr.base_lane)
-            {
+            // An integer-fetched attribute repacks through the
+            // float seam exactly (plain integer formats top out
+            // at 65535, exact in f32), and two attributes may
+            // read one guest lane; neither refuses the scene.
+            if attr.location >= limits.max_vertex_input_attributes {
                 return refuse(IneligibleReason::Attribute);
             }
-            let Some(guest) = gxp
+            // An attribute the guest never bound reads its
+            // fill on every lane; an overhanging or over-wide
+            // binding clamps and zero-fills through the
+            // bounds-safe component read, as on the wgpu chain.
+            let guest = gxp
                 .attributes
                 .iter()
                 .find(|g| g.reg_index as u32 == attr.base_lane)
-            else {
-                return refuse(IneligibleReason::Attribute);
-            };
-            let component_bytes = match guest.gxm_format {
-                0 | 1 | 4 | 5 => 1usize,
-                2 | 3 | 6 | 7 | 8 => 2,
-                9 | 10 => 4,
-                _ => return refuse(IneligibleReason::Attribute),
-            };
-            if guest.components == 0
-                || guest.components > 4
-                || guest.offset as usize + guest.components as usize * component_bytes
-                    > gxp.vertex_stride as usize
+                .copied();
+            if let Some(guest) = guest
+                && !matches!(guest.gxm_format, 0..=10)
             {
                 return refuse(IneligibleReason::Attribute);
             }
@@ -2900,11 +2903,11 @@ impl GxmSceneRenderer {
             vertex_layout.push((
                 attr.location,
                 attr.base_lane,
-                guest.gxm_format,
-                guest.components,
+                guest.map_or(9, |g| g.gxm_format),
+                guest.map_or(0, |g| g.components.min(4)),
                 fill.map(f32::to_bits),
             ));
-            guest_attrs.push((*guest, fill));
+            guest_attrs.push((guest, fill));
         }
         if vertex_layout.len() as u32 > limits.max_vertex_input_attributes {
             return refuse(IneligibleReason::ResourceLimit);
@@ -2916,12 +2919,10 @@ impl GxmSceneRenderer {
         // does not upload, and a raw binding reads words no
         // sampled image here spells.
         let mut sampler_units = Vec::with_capacity(linked.fragment_bindings.samplers.len());
-        let mut seen_units = HashSet::new();
         for binding in &linked.fragment_bindings.samplers {
-            if binding.raw
-                || (binding.coords >= 3 && !binding.cube)
-                || !seen_units.insert(binding.unit)
-            {
+            // Two bindings may name one unit; each slot binds
+            // that unit's texture, as on the wgpu chain.
+            if binding.raw || (binding.coords >= 3 && !binding.cube) {
                 note_texture_refusal(format!(
                     "binding unit {} raw {} coords {} cube {}",
                     binding.unit, binding.raw, binding.coords, binding.cube
@@ -2931,12 +2932,8 @@ impl GxmSceneRenderer {
             sampler_units.push((binding.unit, binding.cube && binding.coords >= 3));
         }
         let mut vertex_sampler_units = Vec::with_capacity(linked.vertex_bindings.samplers.len());
-        let mut seen_vertex_units = HashSet::new();
         for binding in &linked.vertex_bindings.samplers {
-            if binding.raw
-                || (binding.coords >= 3 && !binding.cube)
-                || !seen_vertex_units.insert(binding.unit)
-            {
+            if binding.raw || (binding.coords >= 3 && !binding.cube) {
                 return refuse_detail(
                     IneligibleReason::VertexSampler,
                     format!(
@@ -3004,7 +3001,7 @@ impl GxmSceneRenderer {
 
         // Vertices, repacked.
         let guest_stride = gxp.vertex_stride as usize;
-        if guest_stride == 0 || gxp.vertices.len() % guest_stride != 0 {
+        if guest_stride == 0 {
             return refuse(IneligibleReason::Attribute);
         }
         let vertex_count = gxp.vertices.len() / guest_stride;
@@ -3026,15 +3023,16 @@ impl GxmSceneRenderer {
             }
             for (guest, fill) in &guest_attrs {
                 for component in 0..4 {
-                    let value = if component < guest.components as usize {
-                        read_attr_component(
-                            &gxp.vertices,
-                            base + guest.offset as usize,
-                            guest.gxm_format,
-                            component,
-                        )
-                    } else {
-                        fill[component]
+                    let value = match guest {
+                        Some(guest) if component < guest.components.min(4) as usize => {
+                            read_attr_component(
+                                &gxp.vertices,
+                                base + guest.offset as usize,
+                                guest.gxm_format,
+                                component,
+                            )
+                        }
+                        _ => fill[component],
                     };
                     packed.extend_from_slice(&value.to_le_bytes());
                 }
@@ -3049,24 +3047,45 @@ impl GxmSceneRenderer {
             0x0800_0000 => 1,
             _ => 3,
         };
-        if gxp.index_count == 0 || gxp.index_count % index_multiple != 0 {
+        // A trailing partial primitive assembles nothing on
+        // hardware; draw the whole primitives and ignore it.
+        let index_count = gxp.index_count - gxp.index_count % index_multiple;
+        if index_count == 0 {
             return refuse(IneligibleReason::Index);
         }
         let index_bytes = if gxp.index_u32 { 4 } else { 2 };
         if gxp.indices.len() != gxp.index_count as usize * index_bytes {
             return refuse(IneligibleReason::Index);
         }
-        for chunk in gxp.indices.chunks_exact(index_bytes) {
+        // An index past the captured stream fetches zero
+        // attributes under robust access on the wgpu chain;
+        // clamp it to an appended zero vertex for the same
+        // fetch instead of refusing the scene whole.
+        let mut indices = gxp.indices.to_vec();
+        let mut clamped = false;
+        for chunk in indices.chunks_exact_mut(index_bytes) {
             let index = if gxp.index_u32 {
                 u32::from_le_bytes(chunk.try_into().expect("four bytes"))
             } else {
                 u16::from_le_bytes(chunk.try_into().expect("two bytes")) as u32
             };
             if index as usize >= vertex_count {
-                return refuse(IneligibleReason::Index);
+                clamped = true;
+                if gxp.index_u32 {
+                    chunk.copy_from_slice(&(vertex_count as u32).to_le_bytes());
+                } else {
+                    chunk.copy_from_slice(&(vertex_count as u16).to_le_bytes());
+                }
             }
         }
-        let index_offset = arena_push(&mut planned.arena, &gxp.indices, 4)?;
+        if clamped {
+            if !gxp.index_u32 && vertex_count > u16::MAX as usize {
+                return refuse(IneligibleReason::Index);
+            }
+            let zero = vec![0u8; packed_stride as usize];
+            arena_push(&mut planned.arena, &zero, 16)?;
+        }
+        let index_offset = arena_push(&mut planned.arena, &indices, 4)?;
 
         // Uniforms: vertex SA, fragment SA, each stage's
         // memory window at binding 1, then the depth block.
@@ -3333,7 +3352,7 @@ impl GxmSceneRenderer {
             pipeline,
             vertex_offset,
             index_offset,
-            index_count: gxp.index_count,
+            index_count,
             index_type: if gxp.index_u32 {
                 vk::IndexType::UINT32
             } else {
@@ -3392,6 +3411,26 @@ impl GxmSceneRenderer {
             ));
             return Err(IneligibleReason::Texture.into());
         };
+        if texture.guest_bytes_unwritten
+            && self.state.retained.images.keys().any(|key| {
+                ranges_overlap(
+                    texture.data_addr,
+                    texture_guest_bytes(texture),
+                    key.0,
+                    surface_bytes(key.3, key.1, key.2, key.4),
+                )
+            })
+        {
+            // A retained surface claims these unwritten bytes
+            // and no substitution served it (the single-scene
+            // path); uploading the snapshot would bind stale
+            // guest bytes over pixels only the GPU holds.
+            note_texture_refusal(format!(
+                "unwritten retained claim addr {:#x} {}x{}",
+                texture.data_addr, texture.width, texture.height
+            ));
+            return Err(IneligibleReason::Texture.into());
+        }
         if own_surface_sample_refused(texture, target.data_addr, target_bytes) {
             note_texture_refusal(format!(
                 "unwritten {} addr {:#x} {}x{} faces {} format {:#x} row {} texel {:?} target {:#x} depth {:#x} stencil {:#x}",

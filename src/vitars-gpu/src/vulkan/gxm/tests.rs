@@ -10,6 +10,21 @@ use vitars_shader::ir::Bank;
 use vitars_shader::usse::asm::{self, Dest, Src};
 
 #[test]
+fn viewport_past_the_target_is_exact() {
+    // A viewport extending past the target draws: Vulkan
+    // clips it by scissor, so the guest rectangle stands
+    // instead of refusing the scene whole.
+    let mut gxp = draw([1.0, 0.0, 0.0, 1.0]).gxp.expect("gxp");
+    gxp.viewport = [2.0, 4.0, 2.0, -4.0, 0.5, 0.5];
+    assert_eq!(
+        planned_viewport(&gxp, 8, 4),
+        Some((-2.0, -2.0, 8.0, 8.0))
+    );
+    gxp.viewport = [4.0, 0.0, 2.0, -2.0, 0.5, 0.5];
+    assert_eq!(planned_viewport(&gxp, 8, 4), None);
+}
+
+#[test]
 fn cube_and_float_texture_shapes_are_exact() {
     let limits = vk::PhysicalDeviceLimits {
         max_image_dimension2_d: 4096,
@@ -34,12 +49,13 @@ fn cube_and_float_texture_shapes_are_exact() {
     assert_eq!(shape.format, vk::Format::R8G8B8A8_UNORM);
     assert_eq!((shape.layers, shape.cube, shape.levels), (6, true, 1));
     assert_eq!(shape.expected_bytes, 4 * 4 * 4 * 6);
-    // The same texture on a 2D sampler, a non-square cube
-    // and another face count all refuse: the view dimension
-    // must match the shader. A flat square texture on a
-    // cube sampler replicates into six faces, as on the
-    // wgpu path: the source carries one face, the image six.
-    assert!(texture_shape(&tex, false, &limits).is_none());
+    // The same texture on a 2D sampler binds face 0; a
+    // non-square cube and another face count refuse. A flat
+    // square texture on a cube sampler replicates into six
+    // faces, as on the wgpu path: the source carries one
+    // face, the image six.
+    let shape = texture_shape(&tex, false, &limits).expect("cube face 0 shape");
+    assert_eq!((shape.layers, shape.faces, shape.cube), (1, 6, false));
     let mut flat = tex.clone();
     flat.faces = 1;
     flat.rgba = Texels::ready(vec![0; 4 * 4 * 4]);
@@ -4773,10 +4789,11 @@ fn written_texture_over_own_depth_plane_draws() {
     tex.row_bytes = 720 * 4;
     tex.guest_bytes_unwritten = false;
     assert!(!own_surface_sample_refused(&tex, 0x8a1c_0000, 720 * 408 * 4));
-    // Unwritten bytes and the scene's own colour target
-    // still refuse.
+    // Unwritten bytes alone draw (an unclaimed placeholder
+    // is guest truth); the scene's own colour target still
+    // refuses.
     tex.guest_bytes_unwritten = true;
-    assert!(own_surface_sample_refused(&tex, 0x8a1c_0000, 720 * 408 * 4));
+    assert!(!own_surface_sample_refused(&tex, 0x8a1c_0000, 720 * 408 * 4));
     tex.guest_bytes_unwritten = false;
     assert!(own_surface_sample_refused(&tex, 0x8ac5_fec0, 720 * 408 * 4));
 }

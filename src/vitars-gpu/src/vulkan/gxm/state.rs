@@ -740,9 +740,11 @@ pub(super) fn texture_shape(
     cube_sampler: bool,
     limits: &vk::PhysicalDeviceLimits,
 ) -> Option<TextureShape> {
+    // A cube texture on a 2D unit binds face 0, the image
+    // the guest address names, instead of refusing whole.
     let cube = match (cube_sampler, texture.faces) {
         (true, 6 | 1) => true,
-        (false, 1) => false,
+        (false, 1 | 6) => false,
         _ => return None,
     };
     if texture.width == 0 || texture.height == 0 {
@@ -771,7 +773,7 @@ pub(super) fn texture_shape(
         .checked_mul(texture.height as usize)?
         .checked_mul(bytes_per_texel)?
         .checked_mul(texture.faces as usize)?;
-    let levels = if cube || texture.texel != TexelSeam::Rgba8 {
+    let levels = if cube || texture.faces != 1 || texture.texel != TexelSeam::Rgba8 {
         1
     } else if mips_for_texture(texture) {
         32 - texture.width.max(texture.height).max(1).leading_zeros()
