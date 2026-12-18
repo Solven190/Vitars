@@ -298,11 +298,13 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
 mod mem_window;
 mod state;
 mod target_sample;
+mod texture_cache;
 
 use mem_window::*;
 
 use state::*;
 use target_sample::*;
+use texture_cache::*;
 
 /// Draws eligible GXM scenes on direct Vulkan pipelines, keeping the
 /// pipeline cache, sampler cache and clip verdict across scenes. The
@@ -319,6 +321,17 @@ pub struct GxmSceneRenderer {
 
 impl GxmSceneRenderer {
     pub fn new(device: &Device) -> Self {
+        // A failed creation keeps the null cache pipelines
+        // were created with before; it only costs compile
+        // time, never correctness.
+        // SAFETY: the create info outlives the call and the
+        // device is the one this renderer is created for.
+        let pipeline_cache = unsafe {
+            device
+                .handle()
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+        }
+        .unwrap_or(vk::PipelineCache::null());
         Self {
             state: GxmState {
                 device: device.handle().clone(),
@@ -332,6 +345,8 @@ impl GxmSceneRenderer {
                 pending_depth: DepthStore::new(),
                 sampled_depth: DepthStore::new(),
                 depth_converts: Vec::new(),
+                textures: TextureCache::new(TEXTURE_CACHE_CAP_BYTES),
+                pipeline_cache,
             },
         }
     }
@@ -683,14 +698,14 @@ impl GxmSceneRenderer {
                 "scene renderer caches belong to another Vulkan device",
             ));
         }
-        let planned = match self.plan_scene(device, scene, start, retain_depth_sample) {
+        let mut planned = match self.plan_scene(device, scene, start, retain_depth_sample) {
             Ok(planned) => planned,
             Err(PlanError::Ineligible(reason)) => {
                 return Ok(GxmSceneOutcome::Ineligible(reason));
             }
             Err(PlanError::Vulkan(error)) => return Err(error),
         };
-        let pixels = self.execute(device, &planned)?;
+        let pixels = self.execute(device, &mut planned)?;
         Ok(GxmSceneOutcome::Drawn(pixels))
     }
 
@@ -1393,7 +1408,7 @@ impl GxmSceneRenderer {
             // SAFETY: pipeline_info and everything it borrows
             // outlive the call; the pass is the scene's own.
             let pipelines = unsafe {
-                d.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+                d.create_graphics_pipelines(self.state.pipeline_cache, &[pipeline_info], None)
             }
             .map_err(|(_, e)| VulkanError::from(e))?;
             Ok(pipelines[0])
@@ -1735,7 +1750,7 @@ impl GxmSceneRenderer {
             // SAFETY: pipeline_info and everything it borrows outlive
             // the call; the pass is the cached offscreen pass.
             let pipelines = unsafe {
-                d.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+                d.create_graphics_pipelines(self.state.pipeline_cache, &[pipeline_info], None)
             }
             .map_err(|(_, e)| VulkanError::from(e))?;
             Ok(pipelines[0])
@@ -3531,14 +3546,60 @@ impl GxmSceneRenderer {
             ));
             return Err(IneligibleReason::Texture.into());
         }
+        let cache_key = TextureCacheKey {
+            identity: texture.key,
+            width: texture.width,
+            height: texture.height,
+            format: shape.format.as_raw(),
+            layers: shape.layers,
+            levels: shape.levels,
+        };
         if let Some(index) = texture_index.get(&identity) {
             // The key is a hash of identity inputs, not a proof of equal
             // pixels. Reuse only when the decoded bytes match exactly;
-            // a collision uploads its own image instead.
-            if planned.textures[*index].source == texture.rgba.as_slice() {
+            // a collision uploads its own image instead. A retained
+            // hit carries no source copy, so it verifies against the
+            // cache entry it names.
+            let existing = &planned.textures[*index];
+            if existing.source == texture.rgba.as_slice() {
+                return Ok(*index);
+            }
+            if let Some((_, view)) = existing.cached
+                && self
+                    .state
+                    .textures
+                    .lookup(cache_key, &texture.rgba)
+                    .is_some_and(|cached| cached.view == view)
+            {
                 return Ok(*index);
             }
         }
+        // A retained image with these exact bytes samples as
+        // it stands: no staging, no mip chain, no upload.
+        // Nothing between planning and execution evicts, and
+        // eviction itself waits for a scene fence, so the
+        // image outlives the submission that names it.
+        if let Some(cached) = self.state.textures.lookup(cache_key, &texture.rgba) {
+            let cached = (cached.image, cached.view);
+            let index = planned.textures.len();
+            planned.textures.push(PlannedTexture {
+                width: texture.width,
+                height: texture.height,
+                levels: shape.levels,
+                layers: shape.layers,
+                cube: shape.cube,
+                format: shape.format,
+                source: Vec::new(),
+                copies: Vec::new(),
+                depth_sample: None,
+                cache_key: Some(cache_key),
+                cached: Some(cached),
+                upload_bytes: 0,
+            });
+            texture_index.entry(identity).or_insert(index);
+            return Ok(index);
+        }
+        let staging_start = planned.staging.len();
         // A mip chain is built only for a single RGBA8 face;
         // every other shape uploads its decoded source as
         // stacked layers, one copy per face.
@@ -3595,6 +3656,9 @@ impl GxmSceneRenderer {
             source: texture.rgba.to_vec(),
             copies,
             depth_sample: None,
+            cache_key: Some(cache_key),
+            cached: None,
+            upload_bytes: (planned.staging.len() - staging_start) as u64,
         });
         texture_index.entry(identity).or_insert(index);
         Ok(index)
@@ -3733,6 +3797,9 @@ impl GxmSceneRenderer {
                 source_format,
                 convert,
             }),
+            cache_key: None,
+            cached: None,
+            upload_bytes: 0,
         });
         Ok(Some(index))
     }
@@ -3901,7 +3968,7 @@ impl GxmSceneRenderer {
             // SAFETY: pipeline_info and everything it borrows
             // outlive the call.
             let pipelines = unsafe {
-                d.create_graphics_pipelines(vk::PipelineCache::null(), &[pipeline_info], None)
+                d.create_graphics_pipelines(self.state.pipeline_cache, &[pipeline_info], None)
             }
             .map_err(|(_, e)| VulkanError::from(e))?;
             Ok(pipelines[0])
@@ -3994,6 +4061,10 @@ struct SceneResources {
     readback_buffer: vk::Buffer,
     readback_memory: vk::DeviceMemory,
     textures: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    /// Which texture entries the retained cache owns - a hit
+    /// it already held, or a miss handed to it after the
+    /// fence - and this struct must therefore not destroy.
+    cached_textures: Vec<bool>,
     /// Views over retained depth-stencil surfaces and the
     /// framebuffers conversions draw into, destroyed before
     /// the converted textures they name.
@@ -4032,6 +4103,7 @@ impl SceneResources {
             readback_buffer: vk::Buffer::null(),
             readback_memory: vk::DeviceMemory::null(),
             textures: Vec::new(),
+            cached_textures: Vec::new(),
             convert_views: Vec::new(),
             convert_framebuffers: Vec::new(),
             descriptor_pool: vk::DescriptorPool::null(),
@@ -4068,7 +4140,12 @@ impl Drop for SceneResources {
             for view in &self.convert_views {
                 d.destroy_image_view(*view, None);
             }
-            for (image, memory, view) in &self.textures {
+            for ((image, memory, view), cached) in
+                self.textures.iter().zip(&self.cached_textures)
+            {
+                if *cached {
+                    continue;
+                }
                 d.destroy_image_view(*view, None);
                 d.destroy_image(*image, None);
                 d.free_memory(*memory, None);
@@ -4140,7 +4217,7 @@ impl Drop for SceneResources {
 impl GxmSceneRenderer {
     /// Create the scene's resources, record uploads and draws, submit,
     /// wait, and read the target back.
-    fn execute(&mut self, device: &Device, planned: &PlannedScene) -> Result<Vec<u8>, VulkanError> {
+    fn execute(&mut self, device: &Device, planned: &mut PlannedScene) -> Result<Vec<u8>, VulkanError> {
         // A multisampled composition load clears its samples
         // and seeds them inside the pass, so it takes the clear
         // variant; only a single-sample load loads its image.
@@ -4333,6 +4410,12 @@ impl GxmSceneRenderer {
             host_buffer(device, readback_size, vk::BufferUsageFlags::TRANSFER_DST)?;
 
         for texture in &planned.textures {
+            if let Some((image, view)) = texture.cached {
+                res.textures.push((image, vk::DeviceMemory::null(), view));
+                res.cached_textures.push(true);
+                continue;
+            }
+            res.cached_textures.push(false);
             // A converted depth image is a colour attachment
             // first and a sampled image after; an uploaded one
             // is a transfer destination first.
@@ -4660,6 +4743,35 @@ impl GxmSceneRenderer {
             unsafe { d.wait_for_fences(&[res.fence], true, u64::MAX) }?;
             res.submitted = false;
         }
+        // The fence proves nothing submitted still reads a
+        // texture, so this scene's uploads move into the
+        // retained cache and whatever they evict - including
+        // a hit this very scene sampled - destroys now. A
+        // scene that failed before the fence retains nothing:
+        // its uploads die with `res` as they always did.
+        for (index, texture) in planned.textures.iter_mut().enumerate() {
+            let Some(key) = texture.cache_key else {
+                continue;
+            };
+            if texture.cached.is_some() {
+                continue;
+            }
+            let (image, memory, view) = res.textures[index];
+            res.cached_textures[index] = true;
+            let evicted = self.state.textures.insert(
+                key,
+                std::mem::take(&mut texture.source),
+                texture.upload_bytes,
+                CachedTextureImage {
+                    image,
+                    memory,
+                    view,
+                },
+            );
+            for old in evicted {
+                old.destroy(&d);
+            }
+        }
         // The fence proves both depth copies finished: the store
         // stages for the rest of the chain, retiring the older
         // depth and colour surfaces it supersedes (destroyed now
@@ -4931,6 +5043,32 @@ impl GxmSceneRenderer {
                     base_array_layer: 0,
                     layer_count: texture.layers,
                 };
+                if texture.cached.is_some() {
+                    // A retained image rests shader-readable
+                    // from its upload submission, whose fence
+                    // was waited; this barrier orders this
+                    // scene's reads after that work.
+                    d.cmd_pipeline_barrier(
+                        command,
+                        vk::PipelineStageFlags::VERTEX_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::VERTEX_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_READ)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                            .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(*image)
+                            .subresource_range(range)],
+                    );
+                    continue;
+                }
                 d.cmd_pipeline_barrier(
                     command,
                     vk::PipelineStageFlags::HOST,

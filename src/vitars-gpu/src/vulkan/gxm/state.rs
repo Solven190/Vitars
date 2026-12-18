@@ -701,6 +701,17 @@ pub(super) struct PlannedTexture {
     /// The retained depth-stencil surface this image is converted
     /// from before the pass, when the binding samples one.
     pub(super) depth_sample: Option<DepthSamplePlan>,
+    /// The retained-image cache entry this texture uploads
+    /// into, or `None` for a depth conversion and the dummy
+    /// texel, which are never retained.
+    pub(super) cache_key: Option<TextureCacheKey>,
+    /// The retained image and view a cache hit samples
+    /// instead of uploading: `source` and `copies` are then
+    /// empty, and the image rests in shader-read-only layout.
+    pub(super) cached: Option<(vk::Image, vk::ImageView)>,
+    /// Staging bytes the upload copies, for the cache's
+    /// byte accounting once the image is retained.
+    pub(super) upload_bytes: u64,
 }
 
 /// The upload shape of one bound texture: the Vulkan format
@@ -963,6 +974,9 @@ pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> Plan
         source: vec![0; 4],
         copies,
         depth_sample: None,
+        cache_key: None,
+        cached: None,
+        upload_bytes: 0,
     });
     Ok(index)
 }
@@ -2352,6 +2366,11 @@ pub(super) struct GxmState {
     pub(super) pending_depth: DepthStore<DepthImage>,
     pub(super) sampled_depth: DepthStore<DepthImage>,
     pub(super) depth_converts: Vec<CachedDepthConvert>,
+    /// Uploaded texture images retained across scenes.
+    pub(super) textures: TextureCache<CachedTextureImage>,
+    /// Pipeline compilation cache shared by every pipeline
+    /// this state creates; null when its creation failed.
+    pub(super) pipeline_cache: vk::PipelineCache,
 }
 
 impl Drop for GxmState {
@@ -2380,6 +2399,13 @@ impl Drop for GxmState {
         }
         for convert in &self.depth_converts {
             convert.destroy(device);
+        }
+        for texture in self.textures.drain() {
+            texture.destroy(device);
+        }
+        if self.pipeline_cache != vk::PipelineCache::null() {
+            // SAFETY: created on this device and idled above.
+            unsafe { device.destroy_pipeline_cache(self.pipeline_cache, None) };
         }
         self.depth.discard(&mut |image| image.destroy(device));
         self.pending_depth
