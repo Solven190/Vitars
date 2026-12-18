@@ -62,7 +62,7 @@ use crate::gxm::{
 
 use super::draw::{
     check_target_extent, create_image, create_image_layers, create_image_samples, host_buffer,
-    wgsl_to_spirv, write_host,
+    wgsl_to_spirv,
 };
 use super::{Device, VulkanError};
 
@@ -177,8 +177,10 @@ pub struct GxmChainTarget {
     pub format: u32,
     pub gamma: bool,
     /// Attachment bytes, tight rows: RGBA8, RGBA16F halves or
-    /// raw64 register words by the surface's kind.
-    pub rgba: Vec<u8>,
+    /// raw64 register words by the surface's kind. Shared:
+    /// composition, sampling overlays and the retained store
+    /// all name the same readback without copying it.
+    pub rgba: Arc<[u8]>,
     /// This pass's stored depth-stencil read back for guest
     /// memory, when it FORCE_STOREd a small surface in an
     /// established linear format and no later pass in the
@@ -296,12 +298,14 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
 }
 
 mod mem_window;
+mod vertex_cache;
 mod resource_pool;
 mod state;
 mod target_sample;
 mod texture_cache;
 
 use mem_window::*;
+use vertex_cache::VertexCache;
 use resource_pool::*;
 
 use state::*;
@@ -353,6 +357,7 @@ impl GxmSceneRenderer {
                 sampled_depth: DepthStore::new(),
                 depth_converts: Vec::new(),
                 textures: TextureCache::new(TEXTURE_CACHE_CAP_BYTES),
+                vertices: VertexCache::new(),
                 pipeline_cache,
             },
             pooled: Vec::new(),
@@ -683,6 +688,25 @@ impl GxmSceneRenderer {
         start: ColourStart,
         retain_depth_sample: bool,
     ) -> Result<GxmSceneOutcome, VulkanError> {
+        match self.submit_scene_from(device, scene, start, retain_depth_sample)? {
+            Ok(flight) => Ok(GxmSceneOutcome::Drawn(
+                self.finish_scene(device, flight, false)?,
+            )),
+            Err(reason) => Ok(GxmSceneOutcome::Ineligible(reason)),
+        }
+    }
+
+    /// `draw_scene_from` up to submission: plan and submit,
+    /// leaving the fence to the caller. The chain submits
+    /// independent passes back to back and waits them
+    /// together; a single scene finishes at once above.
+    fn submit_scene_from(
+        &mut self,
+        device: &Device,
+        scene: &RenderScene,
+        start: ColourStart,
+        retain_depth_sample: bool,
+    ) -> Result<Result<InFlight, IneligibleReason>, VulkanError> {
         if let ColourStart::Clear(clear) = &start
             && !clear.iter().all(|channel| channel.is_finite())
         {
@@ -706,15 +730,147 @@ impl GxmSceneRenderer {
                 "scene renderer caches belong to another Vulkan device",
             ));
         }
-        let mut planned = match self.plan_scene(device, scene, start, retain_depth_sample) {
+        let planned = match self.plan_scene(device, scene, start, retain_depth_sample) {
             Ok(planned) => planned,
-            Err(PlanError::Ineligible(reason)) => {
-                return Ok(GxmSceneOutcome::Ineligible(reason));
-            }
+            Err(PlanError::Ineligible(reason)) => return Ok(Err(reason)),
             Err(PlanError::Vulkan(error)) => return Err(error),
         };
-        let pixels = self.execute(device, &mut planned)?;
-        Ok(GxmSceneOutcome::Drawn(pixels))
+        Ok(Ok(self.submit_scene(device, planned)?))
+    }
+
+    /// Whether planning `scene` must wait the in-flight
+    /// passes first: it composes onto, samples or fills a
+    /// window from a live surface whose readback is still in
+    /// flight; it loads retained colour or samples retained
+    /// surfaces an in-flight pass's bookkeeping could retire;
+    /// it loads or samples depth an in-flight store or colour
+    /// write could replace; or planning would clear a full
+    /// pipeline or sampler cache, destroying objects the
+    /// in-flight submissions still name. Anything else plans
+    /// and submits while the GPU works: creating pipelines,
+    /// samplers and images beside running submissions is
+    /// legal, and a texture an in-flight pass uploaded simply
+    /// uploads again rather than sampling stale pixels.
+    fn chain_must_drain(
+        &self,
+        scene: &RenderScene,
+        targets: &[GxmChainTarget],
+        live: &[bool],
+        flights: &[(usize, InFlight)],
+    ) -> bool {
+        if flights.is_empty() {
+            return false;
+        }
+        if self.state.pipelines.len() >= 512 || self.state.samplers.len() >= 256 {
+            return true;
+        }
+        let in_flight = |index: usize| flights.iter().any(|(held, _)| *held == index);
+        // Whether an in-flight pass's finish could retire a
+        // retained or depth surface over this guest range: its
+        // colour write, or its depth store's two planes.
+        let retires = |addr: u32, range: u64| {
+            flights.iter().any(|(_, flight)| {
+                let planned = &flight.planned;
+                (planned.writes_colour
+                    && ranges_overlap(addr, range, planned.colour_addr, planned.colour_range))
+                    || [planned.depth_store, planned.depth_sample_store]
+                        .into_iter()
+                        .flatten()
+                        .any(|key| {
+                            let texels = u64::from(key.1) * u64::from(key.2);
+                            ranges_overlap(addr, range, key.0, texels * 4)
+                                || ranges_overlap(addr, range, planned.stencil_addr, texels)
+                        })
+            })
+        };
+        let Some(target) = scene.target.as_ref() else {
+            return true;
+        };
+        // Composition onto an in-flight surface, or a retained
+        // load its bookkeeping could retire.
+        if targets.iter().zip(live).enumerate().any(|(index, (drawn, live))| {
+            *live
+                && in_flight(index)
+                && drawn.data_addr == target.data_addr
+                && drawn.width == target.width
+                && drawn.height == target.height
+                && drawn.stride_px == target.stride_px
+                && drawn.format == target.format
+                && drawn.gamma == target.gamma
+        }) || self.state.retained.images.keys().any(|key| {
+            let held = surface_bytes(key.3, key.1, key.2, key.4);
+            ranges_overlap(
+                target.data_addr,
+                surface_bytes(target.stride_px, target.width, target.height, target.format),
+                key.0,
+                held,
+            ) && retires(key.0, held)
+        }) {
+            return true;
+        }
+        // Depth this pass loads could be the surface an
+        // in-flight pass stores or overwrites, whatever its
+        // draws look like.
+        if scene.depth_addr != 0
+            && scene.zls_control & 0x2 != 0
+            && retires(
+                if scene.depth_load_addr != 0 {
+                    scene.depth_load_addr
+                } else {
+                    scene.depth_addr
+                },
+                u64::from(target.width) * u64::from(target.height) * 4,
+            )
+        {
+            return true;
+        }
+        scene.draws.iter().filter_map(|draw| draw.gxp.as_ref()).any(|gxp| {
+            // A window or binding over an in-flight live
+            // surface needs its readback bytes.
+            let over_flight = |addr: u32, range: u64| {
+                targets.iter().zip(live).enumerate().any(|(index, (drawn, live))| {
+                    *live
+                        && in_flight(index)
+                        && ranges_overlap(
+                            addr,
+                            range,
+                            drawn.data_addr,
+                            surface_bytes(
+                                drawn.stride_px,
+                                drawn.width,
+                                drawn.height,
+                                drawn.format,
+                            ),
+                        )
+                })
+            };
+            gxp.mem_windows
+                .iter()
+                .chain(gxp.frag_mem_windows.iter())
+                .any(|window| over_flight(window.0, window.1.len() as u64))
+                || gxp
+                    .textures
+                    .iter()
+                    .chain(gxp.vertex_textures.iter())
+                    .any(|bound| {
+                        let range = texture_guest_bytes(&bound.tex);
+                        over_flight(bound.tex.data_addr, range)
+                            // Retained state an in-flight finish
+                            // could retire under this binding.
+                            || (bound.tex.guest_bytes_unwritten
+                                && self.state.retained.images.keys().any(|key| {
+                                    let held =
+                                        surface_bytes(key.3, key.1, key.2, key.4);
+                                    ranges_overlap(bound.tex.data_addr, range, key.0, held)
+                                        && retires(key.0, held)
+                                }))
+                            // Depth this pass loads or samples
+                            // could be the surface an in-flight
+                            // pass stores or overwrites.
+                            || (depth_sample_shape(&bound.tex, false).is_some()
+                                && retires(bound.tex.data_addr, range))
+                    })
+        })
     }
 
     /// Draw a whole frame chain in submission order. A target's
@@ -763,27 +919,27 @@ impl GxmSceneRenderer {
         // hardware; skipping it is exact, as on the wgpu
         // chain, where a measured title's every frame opens
         // with such a pass. The presented pass must draw.
-        let effective: Vec<RenderScene> = scenes
-            .iter()
-            .filter(|scene| {
-                scene.target.as_ref().is_some_and(|target| {
-                    target.data_addr != 0
-                        && scene_draws_anything(scene, target.width, target.height)
-                })
-            })
-            .cloned()
-            .collect();
-        let last_draws = scenes.last().is_some_and(|scene| {
+        let draws = |scene: &RenderScene| {
             scene.target.as_ref().is_some_and(|target| {
                 target.data_addr != 0
                     && scene_draws_anything(scene, target.width, target.height)
             })
-        });
-        if effective.is_empty() || !last_draws {
-            self.invalidate_chain(scenes);
+        };
+        // Borrow the chain as captured when every pass draws;
+        // cloning every scene's draw list per frame was pure
+        // CPU. Only a chain with a skipped pass pays the copy.
+        let named = scenes;
+        let filtered: Vec<RenderScene>;
+        let scenes: &[RenderScene] = if scenes.iter().all(&draws) {
+            scenes
+        } else {
+            filtered = scenes.iter().filter(|scene| draws(scene)).cloned().collect();
+            &filtered
+        };
+        if scenes.is_empty() || !named.last().is_some_and(&draws) {
+            self.invalidate_chain(named);
             return Ok(GxmChainOutcome::Ineligible(IneligibleReason::ChainShape));
         }
-        let scenes = &effective[..];
         if let Err(reason) = chain_shape(scenes) {
             self.invalidate_chain(scenes);
             return Ok(GxmChainOutcome::Ineligible(reason));
@@ -818,11 +974,32 @@ impl GxmSceneRenderer {
                 })
             })
             .collect();
+        // Passes submitted but not yet waited, by target
+        // index: independent passes queue back to back and
+        // their fences wait together at the first dependency
+        // or the chain's end, instead of stalling the CPU on
+        // every pass's readback in turn.
+        let mut flights: Vec<(usize, InFlight)> = Vec::new();
         for (index, scene) in scenes.iter().enumerate() {
+            if self.chain_must_drain(scene, &targets, &live, &flights)
+                && let Err(error) = self.drain_flights(device, &mut flights, &mut targets)
+            {
+                self.invalidate_chain(scenes);
+                return Err(error);
+            }
             let substituted =
                 match substitute_rendered(scene, &targets, &live, &mut self.state.retained) {
                     Ok(substituted) => substituted,
                     Err(reason) => {
+                        // Earlier passes finish first, as they
+                        // did when each waited its own fence,
+                        // before the chain invalidates whole.
+                        if let Err(error) =
+                            self.drain_flights(device, &mut flights, &mut targets)
+                        {
+                            self.invalidate_chain(scenes);
+                            return Err(error);
+                        }
                         self.invalidate_chain(scenes);
                         return Ok(GxmChainOutcome::Ineligible(reason));
                     }
@@ -863,8 +1040,8 @@ impl GxmSceneRenderer {
                     !is_final && crate::gpu_state::rtt_clear_every_frame(),
                 ),
             };
-            match self.draw_scene_from(device, &substituted, start, retain[index]) {
-                Ok(GxmSceneOutcome::Drawn(rgba)) => {
+            match self.submit_scene_from(device, &substituted, start, retain[index]) {
+                Ok(Ok(flight)) => {
                     let target = scene.target.as_ref().expect("chain shape checked");
                     targets.push(GxmChainTarget {
                         data_addr: target.data_addr,
@@ -873,9 +1050,13 @@ impl GxmSceneRenderer {
                         stride_px: target.stride_px,
                         format: target.format,
                         gamma: target.gamma,
-                        rgba,
+                        // Filled by `drain_flights` once the
+                        // fence proves the readback; nothing
+                        // reads it before a dependency drains.
+                        rgba: Arc::from(&[][..]),
                         depth_writeback: None,
                     });
+                    flights.push((index, flight));
                     live.push(true);
                     ranges.push((
                         target.data_addr,
@@ -898,15 +1079,24 @@ impl GxmSceneRenderer {
                         );
                     }
                 }
-                Ok(GxmSceneOutcome::Ineligible(reason)) => {
+                Ok(Err(reason)) => {
+                    if let Err(error) = self.drain_flights(device, &mut flights, &mut targets) {
+                        self.invalidate_chain(scenes);
+                        return Err(error);
+                    }
                     self.invalidate_chain(scenes);
                     return Ok(GxmChainOutcome::Ineligible(reason));
                 }
                 Err(error) => {
+                    let _ = self.drain_flights(device, &mut flights, &mut targets);
                     self.invalidate_chain(scenes);
                     return Err(error);
                 }
             }
+        }
+        if let Err(error) = self.drain_flights(device, &mut flights, &mut targets) {
+            self.invalidate_chain(scenes);
+            return Err(error);
         }
         // Stored depth-stencil small enough for a CPU reader is
         // read back for guest memory before anything commits,
@@ -2211,14 +2401,89 @@ fn own_surface_sample_refused(texture: &GxmTexture, target_addr: u32, target_byt
 /// surface's colour and does not substitute. Sampler state
 /// - filters, address modes, gamma, declared levels - is
 /// the guest binding's own and stays.
-fn substitute_rendered(
-    scene: &RenderScene,
+fn substitute_rendered<'a>(
+    scene: &'a RenderScene,
     rendered: &[GxmChainTarget],
     live: &[bool],
     retained: &mut RetainedTargets,
-) -> Result<RenderScene, IneligibleReason> {
-    if rendered.is_empty() && retained.images.is_empty() {
-        return Ok(scene.clone());
+) -> Result<std::borrow::Cow<'a, RenderScene>, IneligibleReason> {
+    // The live surfaces overlay in pass order, judged once
+    // for the whole scene rather than rebuilt per binding.
+    let live_surfaces: Vec<(TargetSurface, &[u8])> = rendered
+        .iter()
+        .zip(live)
+        .filter(|(_, live)| **live)
+        .map(|(target, _)| {
+            (
+                TargetSurface {
+                    addr: target.data_addr,
+                    width: target.width,
+                    height: target.height,
+                    stride_px: target.stride_px,
+                    format: target.format,
+                    gamma: target.gamma,
+                },
+                &*target.rgba,
+            )
+        })
+        .collect();
+    // Clone only when a window or binding could actually
+    // take a substitution (or the inexact-overlay refusal):
+    // a pass sampling nothing this frame rendered and no
+    // retained surface is the scene as captured, and cloning
+    // its whole draw list per pass was pure CPU.
+    let touches = scene.draws.iter().filter_map(|draw| draw.gxp.as_ref()).any(|gxp| {
+        gxp.mem_windows
+            .iter()
+            .chain(gxp.frag_mem_windows.iter())
+            .any(|window| {
+                rendered.iter().zip(live).any(|(target, live)| {
+                    *live
+                        && vitars_platform::gpu::raw64_color_format(target.format)
+                        && ranges_overlap(
+                            window.0,
+                            window.1.len() as u64,
+                            target.data_addr,
+                            surface_bytes(
+                                target.stride_px,
+                                target.width,
+                                target.height,
+                                target.format,
+                            ),
+                        )
+                })
+            })
+            || gxp
+                .textures
+                .iter()
+                .chain(gxp.vertex_textures.iter())
+                .any(|bound| {
+                    let range = texture_guest_bytes(&bound.tex);
+                    live_surfaces.iter().any(|(surface, _)| {
+                        ranges_overlap(
+                            bound.tex.data_addr,
+                            range,
+                            surface.addr,
+                            surface_bytes(
+                                surface.stride_px,
+                                surface.width,
+                                surface.height,
+                                surface.format,
+                            ),
+                        )
+                    }) || (bound.tex.guest_bytes_unwritten
+                        && retained.images.keys().any(|key| {
+                            ranges_overlap(
+                                bound.tex.data_addr,
+                                range,
+                                key.0,
+                                surface_bytes(key.3, key.1, key.2, key.4),
+                            )
+                        }))
+                })
+    });
+    if !touches {
+        return Ok(std::borrow::Cow::Borrowed(scene));
     }
     let mut scene = scene.clone();
     for draw in &mut scene.draws {
@@ -2277,24 +2542,6 @@ fn substitute_rendered(
             // live surface's range is another surface, and
             // drawing it would invent pixels, so the chain
             // refuses whole instead.
-            let live_surfaces: Vec<(TargetSurface, &[u8])> = rendered
-                .iter()
-                .zip(live)
-                .filter(|(_, live)| **live)
-                .map(|(target, _)| {
-                    (
-                        TargetSurface {
-                            addr: target.data_addr,
-                            width: target.width,
-                            height: target.height,
-                            stride_px: target.stride_px,
-                            format: target.format,
-                            gamma: target.gamma,
-                        },
-                        target.rgba.as_slice(),
-                    )
-                })
-                .collect();
             let at_live_base = live_surfaces
                 .iter()
                 .any(|(surface, _)| surface.addr == bound.tex.data_addr);
@@ -2384,7 +2631,7 @@ fn substitute_rendered(
                                     format: key.4,
                                     gamma: key.5,
                                 },
-                                image.as_slice(),
+                                &**image,
                             )
                         })
                         .collect();
@@ -2421,7 +2668,7 @@ fn substitute_rendered(
             tex.planar_yuv = None;
         }
     }
-    Ok(scene)
+    Ok(std::borrow::Cow::Owned(scene))
 }
 
 /// Effective sampler LOD clamp: Vulkan requires `minLod <= maxLod`, so
@@ -3062,29 +3309,50 @@ impl GxmSceneRenderer {
             .checked_mul(packed_stride as usize)
             .filter(|len| *len <= u32::MAX as usize)
             .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
-        let mut packed = Vec::with_capacity(packed_len);
-        for vertex in 0..vertex_count {
-            let base = vertex * guest_stride;
-            if guest_attrs.is_empty() {
-                packed.extend_from_slice(&[0u8; 16]);
-            }
-            for (guest, fill) in &guest_attrs {
-                for component in 0..4 {
-                    let value = match guest {
-                        Some(guest) if component < guest.components.min(4) as usize => {
-                            read_attr_component(
-                                &gxp.vertices,
-                                base + guest.offset as usize,
-                                guest.gxm_format,
-                                component,
-                            )
+        let layout_key: Vec<(u32, u8, u8, [u32; 4])> = guest_attrs
+            .iter()
+            .map(|(guest, fill)| {
+                (
+                    guest.map_or(0, |guest| guest.offset as u32),
+                    guest.map_or(9, |guest| guest.gxm_format),
+                    guest.map_or(0, |guest| guest.components),
+                    fill.map(f32::to_bits),
+                )
+            })
+            .collect();
+        let packed = self.state.vertices.packed(
+            &gxp.vertices,
+            gxp.vertex_stride,
+            layout_key,
+            || {
+                let mut packed = Vec::with_capacity(packed_len);
+                for vertex in 0..vertex_count {
+                    let base = vertex * guest_stride;
+                    if guest_attrs.is_empty() {
+                        packed.extend_from_slice(&[0u8; 16]);
+                    }
+                    for (guest, fill) in &guest_attrs {
+                        for component in 0..4 {
+                            let value = match guest {
+                                Some(guest)
+                                    if component < guest.components.min(4) as usize =>
+                                {
+                                    read_attr_component(
+                                        &gxp.vertices,
+                                        base + guest.offset as usize,
+                                        guest.gxm_format,
+                                        component,
+                                    )
+                                }
+                                _ => fill[component],
+                            };
+                            packed.extend_from_slice(&value.to_le_bytes());
                         }
-                        _ => fill[component],
-                    };
-                    packed.extend_from_slice(&value.to_le_bytes());
+                    }
                 }
-            }
-        }
+                packed
+            },
+        );
         let vertex_offset = arena_push(&mut planned.arena, &packed, 16)?;
 
         // Indices: whole triangles, exact bytes, every index in range
@@ -3108,23 +3376,31 @@ impl GxmSceneRenderer {
         // attributes under robust access on the wgpu chain;
         // clamp it to an appended zero vertex for the same
         // fetch instead of refusing the scene whole.
-        let mut indices = gxp.indices.to_vec();
-        let mut clamped = false;
-        for chunk in indices.chunks_exact_mut(index_bytes) {
-            let index = if gxp.index_u32 {
-                u32::from_le_bytes(chunk.try_into().expect("four bytes"))
-            } else {
-                u16::from_le_bytes(chunk.try_into().expect("two bytes")) as u32
-            };
-            if index as usize >= vertex_count {
-                clamped = true;
-                if gxp.index_u32 {
-                    chunk.copy_from_slice(&(vertex_count as u32).to_le_bytes());
-                } else {
-                    chunk.copy_from_slice(&(vertex_count as u16).to_le_bytes());
+        let (indices, clamped) = self.state.vertices.clamped_indices(
+            &gxp.indices,
+            gxp.index_u32,
+            vertex_count,
+            || {
+                let mut indices = gxp.indices.to_vec();
+                let mut clamped = false;
+                for chunk in indices.chunks_exact_mut(index_bytes) {
+                    let index = if gxp.index_u32 {
+                        u32::from_le_bytes(chunk.try_into().expect("four bytes"))
+                    } else {
+                        u16::from_le_bytes(chunk.try_into().expect("two bytes")) as u32
+                    };
+                    if index as usize >= vertex_count {
+                        clamped = true;
+                        if gxp.index_u32 {
+                            chunk.copy_from_slice(&(vertex_count as u32).to_le_bytes());
+                        } else {
+                            chunk.copy_from_slice(&(vertex_count as u16).to_le_bytes());
+                        }
+                    }
                 }
-            }
-        }
+                (indices, clamped)
+            },
+        );
         if clamped {
             if !gxp.index_u32 && vertex_count > u16::MAX as usize {
                 return refuse(IneligibleReason::Index);
@@ -3569,14 +3845,19 @@ impl GxmSceneRenderer {
             // hit carries no source copy, so it verifies against the
             // cache entry it names.
             let existing = &planned.textures[*index];
-            if existing.source == texture.rgba.as_slice() {
+            if existing
+                .source_id
+                .as_ref()
+                .is_some_and(|id| id.same_decode(&texture.rgba))
+                || existing.source == texture.rgba.as_slice()
+            {
                 return Ok(*index);
             }
             if let Some((_, view)) = existing.cached
                 && self
                     .state
                     .textures
-                    .lookup(cache_key, &texture.rgba)
+                    .lookup(cache_key, &texture.rgba, Some(&texture.rgba))
                     .is_some_and(|cached| cached.view == view)
             {
                 return Ok(*index);
@@ -3587,7 +3868,11 @@ impl GxmSceneRenderer {
         // Nothing between planning and execution evicts, and
         // eviction itself waits for a scene fence, so the
         // image outlives the submission that names it.
-        if let Some(cached) = self.state.textures.lookup(cache_key, &texture.rgba) {
+        if let Some(cached) =
+            self.state
+                .textures
+                .lookup(cache_key, &texture.rgba, Some(&texture.rgba))
+        {
             let cached = (cached.image, cached.view);
             let index = planned.textures.len();
             planned.textures.push(PlannedTexture {
@@ -3598,6 +3883,7 @@ impl GxmSceneRenderer {
                 cube: shape.cube,
                 format: shape.format,
                 source: Vec::new(),
+                source_id: Some(texture.rgba.clone()),
                 copies: Vec::new(),
                 depth_sample: None,
                 cache_key: Some(cache_key),
@@ -3662,6 +3948,7 @@ impl GxmSceneRenderer {
             cube: shape.cube,
             format: shape.format,
             source: texture.rgba.to_vec(),
+            source_id: Some(texture.rgba.clone()),
             copies,
             depth_sample: None,
             cache_key: Some(cache_key),
@@ -3798,6 +4085,7 @@ impl GxmSceneRenderer {
             cube: false,
             format,
             source: Vec::new(),
+            source_id: None,
             copies: Vec::new(),
             depth_sample: Some(DepthSamplePlan {
                 spec,
@@ -4069,6 +4357,12 @@ struct SceneResources {
     staging_memory: vk::DeviceMemory,
     readback_buffer: vk::Buffer,
     readback_memory: vk::DeviceMemory,
+    /// Persistent host mappings of the arena, staging and
+    /// readback memories, as addresses (0 when unmapped):
+    /// mapping and unmapping three buffers a pass was driver
+    /// work a pooled set never needed to repeat. Unmapped in
+    /// drop before the memories are freed.
+    mapped: [usize; 3],
     textures: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
     /// Which texture entries the retained cache owns - a hit
     /// it already held, or a miss handed to it after the
@@ -4113,6 +4407,7 @@ impl SceneResources {
             staging_memory: vk::DeviceMemory::null(),
             readback_buffer: vk::Buffer::null(),
             readback_memory: vk::DeviceMemory::null(),
+            mapped: [0; 3],
             textures: Vec::new(),
             cached_textures: Vec::new(),
             convert_views: Vec::new(),
@@ -4165,11 +4460,14 @@ impl Drop for SceneResources {
             if self.framebuffer != vk::Framebuffer::null() {
                 d.destroy_framebuffer(self.framebuffer, None);
             }
-            for (buffer, memory) in [
-                (self.readback_buffer, self.readback_memory),
-                (self.staging_buffer, self.staging_memory),
-                (self.arena_buffer, self.arena_memory),
+            for (buffer, memory, mapped) in [
+                (self.readback_buffer, self.readback_memory, self.mapped[2]),
+                (self.staging_buffer, self.staging_memory, self.mapped[1]),
+                (self.arena_buffer, self.arena_memory, self.mapped[0]),
             ] {
+                if mapped != 0 {
+                    d.unmap_memory(memory);
+                }
                 if buffer != vk::Buffer::null() {
                     d.destroy_buffer(buffer, None);
                 }
@@ -4226,10 +4524,46 @@ impl Drop for SceneResources {
     }
 }
 
+/// Copy `bytes` into a persistent host mapping at `offset`.
+/// The mapping is host-visible and coherent and sized for the
+/// write by the pool shape that created it, and nothing
+/// submitted reads it yet (or, for readback, the fence proved
+/// the copy finished).
+fn write_mapped(mapped: usize, offset: usize, bytes: &[u8]) {
+    debug_assert!(mapped != 0);
+    // SAFETY: as above; the caller owns the mapping's buffer
+    // and no submission names it while this runs.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (mapped as *mut u8).add(offset),
+            bytes.len(),
+        );
+    }
+}
+
+/// One submitted scene whose fence has not been waited yet:
+/// its plan, resources and staged depth stay alive until
+/// `finish_scene` proves the submission done and applies the
+/// bookkeeping a waited scene always applied, in pass order.
+struct InFlight {
+    planned: PlannedScene,
+    res: SceneResources,
+    staged: StagedDepthImage,
+    readback_size: u64,
+}
+
 impl GxmSceneRenderer {
-    /// Create the scene's resources, record uploads and draws, submit,
-    /// wait, and read the target back.
-    fn execute(&mut self, device: &Device, planned: &mut PlannedScene) -> Result<Vec<u8>, VulkanError> {
+    /// Create the scene's resources, record uploads and draws,
+    /// and submit without waiting: the caller decides when the
+    /// fence is waited, so a chain's independent passes overlap
+    /// the CPU planning of the next instead of stalling on
+    /// every pass's readback in turn.
+    fn submit_scene(
+        &mut self,
+        device: &Device,
+        planned: PlannedScene,
+    ) -> Result<InFlight, VulkanError> {
         // A multisampled composition load clears its samples
         // and seeds them inside the pass, so it takes the clear
         // variant; only a single-sample load loads its image.
@@ -4269,14 +4603,14 @@ impl GxmSceneRenderer {
         // this exact shape already drew whole, and are created
         // whole otherwise; either way they are this scene's
         // alone until it recycles or drops them.
-        let needs = scene_needs(planned, render_pass, needs_dest);
+        let needs = scene_needs(&planned, render_pass, needs_dest);
         let mut res = match self
             .pooled
             .iter()
             .position(|held| held.meta.is_some_and(|meta| meta.fits(&needs)))
         {
             Some(index) => self.pooled.swap_remove(index),
-            None => create_scene_resources(device, planned, &needs)?,
+            None => create_scene_resources(device, &planned, &needs)?,
         };
         // The image this scene's depth-stencil is retained in,
         // for a hand-off store or a later sample alike. The
@@ -4307,7 +4641,7 @@ impl GxmSceneRenderer {
             staged.image = Some(DepthImage { image, memory });
         }
         if !planned.arena.is_empty() {
-            write_host(device, res.arena_memory, &planned.arena)?;
+            write_mapped(res.mapped[0], 0, &planned.arena);
         }
         // Texture staging first, then the composition seed: the
         // record step copies it from this offset into the colour
@@ -4318,26 +4652,10 @@ impl GxmSceneRenderer {
             ColourStart::Clear(_) => &[],
         };
         if !planned.staging.is_empty() {
-            write_host(device, res.staging_memory, &planned.staging)?;
+            write_mapped(res.mapped[1], 0, &planned.staging);
         }
         if !seed_bytes.is_empty() {
-            // SAFETY: the staging memory is host-visible and
-            // coherent, sized for both writes, and nothing submitted
-            // reads it yet.
-            unsafe {
-                let mapped = d.map_memory(
-                    res.staging_memory,
-                    seed_offset,
-                    seed_bytes.len() as u64,
-                    vk::MemoryMapFlags::empty(),
-                )?;
-                std::ptr::copy_nonoverlapping(
-                    seed_bytes.as_ptr(),
-                    mapped.cast::<u8>(),
-                    seed_bytes.len(),
-                );
-                d.unmap_memory(res.staging_memory);
-            }
+            write_mapped(res.mapped[1], seed_offset as usize, seed_bytes);
         }
         let readback_size = needs.buffers[2];
 
@@ -4382,100 +4700,85 @@ impl GxmSceneRenderer {
         } else {
             None
         };
-        let mut draw_sets: Vec<[vk::DescriptorSet; 4]> = Vec::with_capacity(planned.draws.len());
+        // Every descriptor set the scene binds, allocated in
+        // one call and written in one update: per draw, an
+        // allocate and an update apiece was hundreds of driver
+        // calls a frame for state the pool already held.
+        // Layout order: four sets a draw, one a conversion,
+        // one the seed.
+        let convert_count = planned
+            .textures
+            .iter()
+            .filter(|texture| texture.depth_sample.is_some())
+            .count();
+        let mut layouts: Vec<vk::DescriptorSetLayout> =
+            Vec::with_capacity(planned.draws.len() * 4 + convert_count + 1);
         for draw in &planned.draws {
-            let layouts = self.state.pipelines[draw.pipeline].layouts;
+            layouts.extend_from_slice(&self.state.pipelines[draw.pipeline].layouts);
+        }
+        for texture in &planned.textures {
+            if let Some(sample) = &texture.depth_sample {
+                layouts.push(self.state.depth_converts[sample.convert].set_layout);
+            }
+        }
+        if let Some(index) = seed_pipeline {
+            layouts.push(self.state.seed_pipelines[index].set_layout);
+        }
+        let sets = if layouts.is_empty() {
+            Vec::new()
+        } else {
             let set_info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(res.descriptor_pool)
                 .set_layouts(&layouts);
             // SAFETY: set_info outlives the call; the pool holds
             // at least these sets and descriptors.
-            let sets = unsafe { d.allocate_descriptor_sets(&set_info) }?;
-            let sets = [sets[0], sets[1], sets[2], sets[3]];
-            let buffer_infos: Vec<vk::DescriptorBufferInfo> = draw
-                .uniforms
-                .iter()
-                .map(|(_, _, offset, range, _)| {
+            unsafe { d.allocate_descriptor_sets(&set_info) }?
+        };
+        let draw_sets: Vec<[vk::DescriptorSet; 4]> = sets
+            .chunks_exact(4)
+            .take(planned.draws.len())
+            .map(|sets| [sets[0], sets[1], sets[2], sets[3]])
+            .collect();
+        let mut convert_sets: Vec<Option<(vk::DescriptorSet, vk::Framebuffer)>> =
+            Vec::with_capacity(planned.textures.len());
+        // Infos first, whole, so the writes below can borrow
+        // them without a reallocation moving what they name.
+        let mut buffer_infos: Vec<vk::DescriptorBufferInfo> = Vec::new();
+        let mut image_infos: Vec<vk::DescriptorImageInfo> = Vec::new();
+        for draw in &planned.draws {
+            for (_, _, offset, range, _) in &draw.uniforms {
+                buffer_infos.push(
                     vk::DescriptorBufferInfo::default()
                         .buffer(res.arena_buffer)
                         .offset(*offset)
-                        .range(*range)
-                })
-                .collect();
-            let mut writes: Vec<vk::WriteDescriptorSet> = draw
-                .uniforms
-                .iter()
-                .zip(&buffer_infos)
-                .map(|((set, binding, _, _, ty), info)| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(sets[*set as usize])
-                        .dst_binding(*binding)
-                        .descriptor_type(*ty)
-                        .buffer_info(std::slice::from_ref(info))
-                })
-                .collect();
-            let image_infos: Vec<vk::DescriptorImageInfo> = draw
-                .textures
-                .iter()
-                .map(|(_, texture, sampler)| {
+                        .range(*range),
+                );
+            }
+            for (_, texture, sampler) in &draw.textures {
+                image_infos.push(
                     vk::DescriptorImageInfo::default()
                         .sampler(*sampler)
                         .image_view(res.textures[*texture].2)
-                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                })
-                .collect();
-            for ((binding, _, _), info) in draw.textures.iter().zip(&image_infos) {
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(sets[2])
-                        .dst_binding(*binding)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(std::slice::from_ref(info)),
-                );
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(sets[2])
-                        .dst_binding(binding + 1)
-                        .descriptor_type(vk::DescriptorType::SAMPLER)
-                        .image_info(std::slice::from_ref(info)),
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
                 );
             }
-            let dest_info = vk::DescriptorImageInfo::default()
-                .image_view(res.dest_view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-            if draw.needs_dest {
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(sets[3])
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(std::slice::from_ref(&dest_info)),
-                );
-            }
-            // SAFETY: writes and the infos they borrow outlive the
-            // call, and the sets are not in use yet.
-            unsafe { d.update_descriptor_sets(&writes, &[]) };
-            draw_sets.push(sets);
         }
-        // One conversion set, source views and framebuffer per
-        // converted texture, aligned with `planned.textures`.
-        let mut convert_sets: Vec<Option<(vk::DescriptorSet, vk::Framebuffer)>> =
-            Vec::with_capacity(planned.textures.len());
+        let dest_info = vk::DescriptorImageInfo::default()
+            .image_view(res.dest_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        // Conversion source views and framebuffers, aligned
+        // with `planned.textures`; their infos join the batch.
+        let mut convert_infos: Vec<vk::DescriptorImageInfo> = Vec::new();
+        let mut convert_writes: Vec<(vk::DescriptorSet, u32, usize)> = Vec::new();
+        let mut next_set = planned.draws.len() * 4;
         for (index, texture) in planned.textures.iter().enumerate() {
             let Some(sample) = &texture.depth_sample else {
                 convert_sets.push(None);
                 continue;
             };
             let convert = &self.state.depth_converts[sample.convert];
-            let layouts = [convert.set_layout];
-            let set_info = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(res.descriptor_pool)
-                .set_layouts(&layouts);
-            // SAFETY: set_info outlives the call; the pool
-            // holds at least these sets and descriptors.
-            let set = unsafe { d.allocate_descriptor_sets(&set_info) }?[0];
-            let mut infos = Vec::with_capacity(2);
-            let mut writes = Vec::with_capacity(2);
+            let set = sets[next_set];
+            next_set += 1;
             for (binding, aspect, wanted) in [
                 (0, vk::ImageAspectFlags::DEPTH, sample.spec.needs_depth()),
                 (
@@ -4503,26 +4806,13 @@ impl GxmSceneRenderer {
                 // submission through the depth stores.
                 let view = unsafe { d.create_image_view(&view_info, None) }?;
                 res.convert_views.push(view);
-                infos.push(
+                convert_writes.push((set, binding, convert_infos.len()));
+                convert_infos.push(
                     vk::DescriptorImageInfo::default()
                         .image_view(view)
                         .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
                 );
-                writes.push((binding, infos.len() - 1));
             }
-            let writes: Vec<vk::WriteDescriptorSet> = writes
-                .iter()
-                .map(|(binding, info)| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(*binding)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(std::slice::from_ref(&infos[*info]))
-                })
-                .collect();
-            // SAFETY: writes and the infos they borrow outlive
-            // the call, and the set is not in use yet.
-            unsafe { d.update_descriptor_sets(&writes, &[]) };
             let attachments = [res.textures[index].2];
             let framebuffer_info = vk::FramebufferCreateInfo::default()
                 .render_pass(convert.render_pass)
@@ -4536,31 +4826,73 @@ impl GxmSceneRenderer {
             res.convert_framebuffers.push(framebuffer);
             convert_sets.push(Some((set, framebuffer)));
         }
-
-        let seed_set = match seed_pipeline {
-            Some(index) => {
-                let layouts = [self.state.seed_pipelines[index].set_layout];
-                let set_info = vk::DescriptorSetAllocateInfo::default()
-                    .descriptor_pool(res.descriptor_pool)
-                    .set_layouts(&layouts);
-                // SAFETY: set_info outlives the call; the pool
-                // holds at least these sets and descriptors.
-                let set = unsafe { d.allocate_descriptor_sets(&set_info) }?[0];
-                let info = vk::DescriptorImageInfo::default()
-                    .image_view(res.seed_view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-                let write = vk::WriteDescriptorSet::default()
+        let seed_info = vk::DescriptorImageInfo::default()
+            .image_view(res.seed_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let seed_set = seed_pipeline.map(|index| (index, sets[next_set]));
+        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
+        let (mut buffer_at, mut image_at) = (0usize, 0usize);
+        for (draw, sets) in planned.draws.iter().zip(&draw_sets) {
+            for (set, binding, _, _, ty) in &draw.uniforms {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[*set as usize])
+                        .dst_binding(*binding)
+                        .descriptor_type(*ty)
+                        .buffer_info(std::slice::from_ref(&buffer_infos[buffer_at])),
+                );
+                buffer_at += 1;
+            }
+            for (binding, _, _) in &draw.textures {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[2])
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(&image_infos[image_at])),
+                );
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[2])
+                        .dst_binding(binding + 1)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(std::slice::from_ref(&image_infos[image_at])),
+                );
+                image_at += 1;
+            }
+            if draw.needs_dest {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[3])
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(&dest_info)),
+                );
+            }
+        }
+        for (set, binding, info) in &convert_writes {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(*set)
+                    .dst_binding(*binding)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(std::slice::from_ref(&convert_infos[*info])),
+            );
+        }
+        if let Some((_, set)) = seed_set {
+            writes.push(
+                vk::WriteDescriptorSet::default()
                     .dst_set(set)
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(std::slice::from_ref(&info));
-                // SAFETY: write and the info it borrows outlive
-                // the call, and the set is not in use yet.
-                unsafe { d.update_descriptor_sets(&[write], &[]) };
-                Some((index, set))
-            }
-            None => None,
-        };
+                    .image_info(std::slice::from_ref(&seed_info)),
+            );
+        }
+        if !writes.is_empty() {
+            // SAFETY: writes and the infos they borrow outlive
+            // the call, and the sets are not in use yet.
+            unsafe { d.update_descriptor_sets(&writes, &[]) };
+        }
 
         let command_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(res.command_pool)
@@ -4575,7 +4907,7 @@ impl GxmSceneRenderer {
         let store_image = staged.image.as_ref().map(|image| image.image);
         self.record(
             device,
-            planned,
+            &planned,
             &res,
             render_pass,
             command,
@@ -4595,12 +4927,41 @@ impl GxmSceneRenderer {
             let _queue = device.lock_queue();
             res.submitted = true;
             // SAFETY: submit outlives the call; the queue lock is held
-            // and everything recorded outlives the fence wait.
+            // and everything recorded outlives the fence wait in
+            // `finish_scene`, which owns the resources until then.
             unsafe { d.queue_submit(device.graphics_queue(), &[submit], res.fence) }?;
-            // SAFETY: the fence was just submitted on this device.
-            unsafe { d.wait_for_fences(&[res.fence], true, u64::MAX) }?;
-            res.submitted = false;
         }
+        Ok(InFlight {
+            planned,
+            res,
+            staged,
+            readback_size,
+        })
+    }
+
+    /// Wait one submitted scene's fence (unless the caller
+    /// already waited every fence together) and apply its
+    /// bookkeeping in the order a waited scene always did:
+    /// texture retention, depth staging, retirement, readback.
+    fn finish_scene(
+        &mut self,
+        device: &Device,
+        flight: InFlight,
+        waited: bool,
+    ) -> Result<Vec<u8>, VulkanError> {
+        let InFlight {
+            mut planned,
+            mut res,
+            mut staged,
+            readback_size,
+        } = flight;
+        let d = device.handle().clone();
+        if !waited {
+            // SAFETY: the fence was submitted on this device and
+            // nothing has waited or reset it since.
+            unsafe { d.wait_for_fences(&[res.fence], true, u64::MAX) }?;
+        }
+        res.submitted = false;
         // The fence proves nothing submitted still reads a
         // texture, so this scene's uploads move into the
         // retained cache and whatever they evict - including
@@ -4619,6 +4980,7 @@ impl GxmSceneRenderer {
             let evicted = self.state.textures.insert(
                 key,
                 std::mem::take(&mut texture.source),
+                texture.source_id.take(),
                 texture.upload_bytes,
                 CachedTextureImage {
                     image,
@@ -4681,19 +5043,15 @@ impl GxmSceneRenderer {
                 &mut destroy,
             );
         }
-        // SAFETY: readback memory is host-visible and coherent, and the
-        // fence proves the copy finished.
+        // SAFETY: the readback mapping is host-visible and
+        // coherent, sized for the copy, and the fence proves
+        // the copy finished.
         let mut pixels = unsafe {
-            let mapped = d.map_memory(
-                res.readback_memory,
-                0,
-                readback_size,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            let pixels =
-                std::slice::from_raw_parts(mapped.cast::<u8>(), readback_size as usize).to_vec();
-            d.unmap_memory(res.readback_memory);
-            pixels
+            std::slice::from_raw_parts(
+                res.mapped[2] as *const u8,
+                readback_size as usize,
+            )
+            .to_vec()
         };
         // F11F11F10 has no alpha channel: a later sample reads
         // alpha 1.0 whatever the fragment wrote.
@@ -4704,6 +5062,35 @@ impl GxmSceneRenderer {
         }
         recycle_scene_resources(&d, &mut self.pooled, res);
         Ok(pixels)
+    }
+
+    /// Wait every in-flight fence together, then finish the
+    /// passes in submission order into their target entries.
+    /// One wait for the chain instead of one a pass: the GPU
+    /// runs the passes back to back while the CPU planned
+    /// ahead, and only a pass that needs an earlier pass's
+    /// bytes or bookkeeping forces this early.
+    fn drain_flights(
+        &mut self,
+        device: &Device,
+        flights: &mut Vec<(usize, InFlight)>,
+        targets: &mut [GxmChainTarget],
+    ) -> Result<(), VulkanError> {
+        if flights.is_empty() {
+            return Ok(());
+        }
+        let fences: Vec<vk::Fence> = flights.iter().map(|(_, flight)| flight.res.fence).collect();
+        // SAFETY: every fence was submitted on this device and
+        // none has been waited or reset since.
+        unsafe {
+            device
+                .handle()
+                .wait_for_fences(&fences, true, u64::MAX)
+        }?;
+        for (index, flight) in flights.drain(..) {
+            targets[index].rgba = self.finish_scene(device, flight, true)?.into();
+        }
+        Ok(())
     }
 
     fn record(
@@ -5209,6 +5596,13 @@ impl GxmSceneRenderer {
             // too, and every draw dirties the copy again.
             let mut dest_dirty = true;
             let mut dest_copied = false;
+            // Dynamic state already bound: a run of draws
+            // through one pipeline at one viewport rebinds
+            // only its descriptor sets and buffers.
+            let mut bound_pipeline: Option<usize> = None;
+            let mut bound_viewport: Option<[u32; 6]> = None;
+            let mut bound_scissor: Option<vk::Rect2D> = None;
+            let mut bound_stencil: Option<(u32, u32)> = None;
             for (draw, sets) in planned.draws.iter().zip(draw_sets) {
                 if draw.needs_dest && dest_dirty {
                     let resume = resume_pass.expect("planned with a destination read");
@@ -5333,7 +5727,14 @@ impl GxmSceneRenderer {
                     dest_copied = true;
                 }
                 let cached = &self.state.pipelines[draw.pipeline];
-                d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, cached.pipeline);
+                if bound_pipeline != Some(draw.pipeline) {
+                    d.cmd_bind_pipeline(
+                        command,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        cached.pipeline,
+                    );
+                    bound_pipeline = Some(draw.pipeline);
+                }
                 d.cmd_bind_descriptor_sets(
                     command,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -5342,18 +5743,35 @@ impl GxmSceneRenderer {
                     sets,
                     &[],
                 );
-                d.cmd_set_viewport(command, 0, &[draw.viewport]);
-                d.cmd_set_scissor(command, 0, &[draw.scissor]);
-                d.cmd_set_stencil_reference(
-                    command,
-                    vk::StencilFaceFlags::FRONT,
-                    draw.stencil_refs.0,
-                );
-                d.cmd_set_stencil_reference(
-                    command,
-                    vk::StencilFaceFlags::BACK,
-                    draw.stencil_refs.1,
-                );
+                let viewport = [
+                    draw.viewport.x.to_bits(),
+                    draw.viewport.y.to_bits(),
+                    draw.viewport.width.to_bits(),
+                    draw.viewport.height.to_bits(),
+                    draw.viewport.min_depth.to_bits(),
+                    draw.viewport.max_depth.to_bits(),
+                ];
+                if bound_viewport != Some(viewport) {
+                    d.cmd_set_viewport(command, 0, &[draw.viewport]);
+                    bound_viewport = Some(viewport);
+                }
+                if bound_scissor != Some(draw.scissor) {
+                    d.cmd_set_scissor(command, 0, &[draw.scissor]);
+                    bound_scissor = Some(draw.scissor);
+                }
+                if bound_stencil != Some(draw.stencil_refs) {
+                    d.cmd_set_stencil_reference(
+                        command,
+                        vk::StencilFaceFlags::FRONT,
+                        draw.stencil_refs.0,
+                    );
+                    d.cmd_set_stencil_reference(
+                        command,
+                        vk::StencilFaceFlags::BACK,
+                        draw.stencil_refs.1,
+                    );
+                    bound_stencil = Some(draw.stencil_refs);
+                }
                 d.cmd_bind_vertex_buffers(command, 0, &[res.arena_buffer], &[draw.vertex_offset]);
                 d.cmd_bind_index_buffer(
                     command,

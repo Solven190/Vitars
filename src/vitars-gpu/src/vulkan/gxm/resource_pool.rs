@@ -247,6 +247,20 @@ pub(super) fn create_scene_resources(
         host_buffer(device, needs.buffers[1], vk::BufferUsageFlags::TRANSFER_SRC)?;
     (res.readback_buffer, res.readback_memory) =
         host_buffer(device, needs.buffers[2], vk::BufferUsageFlags::TRANSFER_DST)?;
+    // Map the three host buffers once for the set's life: a
+    // pooled set then writes and reads them with no map or
+    // unmap call a pass. On failure the partial set drops and
+    // unmaps whatever mapped before it.
+    for (slot, memory, size) in [
+        (0, res.arena_memory, needs.buffers[0]),
+        (1, res.staging_memory, needs.buffers[1]),
+        (2, res.readback_memory, needs.buffers[2]),
+    ] {
+        // SAFETY: the memory is host-visible and coherent,
+        // sized `size`, and nothing else maps it.
+        let mapped = unsafe { d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) }?;
+        res.mapped[slot] = mapped as usize;
+    }
     let pool_sizes: Vec<vk::DescriptorPoolSize> = [
         (vk::DescriptorType::UNIFORM_BUFFER, needs.descriptors[0]),
         (vk::DescriptorType::STORAGE_BUFFER, needs.descriptors[1]),

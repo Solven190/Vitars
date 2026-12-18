@@ -279,6 +279,12 @@ struct DrawResources {
     vertex_memory: vk::DeviceMemory,
     staging_buffer: vk::Buffer,
     staging_memory: vk::DeviceMemory,
+    /// Persistent host mappings of the vertex and staging
+    /// memories, as addresses (0 when unmapped): a retained
+    /// present scene rewrites them per frame with no map or
+    /// unmap call. Unmapped in drop before the frees.
+    vertex_mapped: usize,
+    staging_mapped: usize,
     texture_image: vk::Image,
     texture_memory: vk::DeviceMemory,
     texture_view: vk::ImageView,
@@ -315,6 +321,8 @@ impl DrawResources {
             vertex_memory: vk::DeviceMemory::null(),
             staging_buffer: vk::Buffer::null(),
             staging_memory: vk::DeviceMemory::null(),
+            vertex_mapped: 0,
+            staging_mapped: 0,
             texture_image: vk::Image::null(),
             texture_memory: vk::DeviceMemory::null(),
             texture_view: vk::ImageView::null(),
@@ -415,11 +423,17 @@ impl Drop for DrawResources {
             if self.depth_memory != vk::DeviceMemory::null() {
                 d.free_memory(self.depth_memory, None);
             }
+            if self.staging_mapped != 0 {
+                d.unmap_memory(self.staging_memory);
+            }
             if self.staging_buffer != vk::Buffer::null() {
                 d.destroy_buffer(self.staging_buffer, None);
             }
             if self.staging_memory != vk::DeviceMemory::null() {
                 d.free_memory(self.staging_memory, None);
+            }
+            if self.vertex_mapped != 0 {
+                d.unmap_memory(self.vertex_memory);
             }
             if self.vertex_buffer != vk::Buffer::null() {
                 d.destroy_buffer(self.vertex_buffer, None);
@@ -717,6 +731,17 @@ pub(crate) fn write_host(device: &Device, memory: vk::DeviceMemory, bytes: &[u8]
         d.unmap_memory(memory);
     }
     Ok(())
+}
+
+/// Copy `bytes` into a persistent host mapping. The mapping
+/// is host-visible and coherent and sized for the write, and
+/// no submission names the buffer while this runs.
+fn write_mapped(mapped: usize, bytes: &[u8]) {
+    debug_assert!(mapped != 0);
+    // SAFETY: as above.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped as *mut u8, bytes.len());
+    }
 }
 
 /// Submit the one recorded command buffer, wait its fence, and read the
@@ -1040,6 +1065,9 @@ pub(crate) struct SceneDraw {
     pipeline_layout: vk::PipelineLayout,
     descriptor_set: vk::DescriptorSet,
     vertex_count: u32,
+    /// Vertex bytes the buffer holds: a retained scene
+    /// rewrites up to this many without recreating it.
+    vertex_capacity: usize,
     texture_width: u32,
     texture_height: u32,
     pub(crate) submitted: bool,
@@ -1317,20 +1345,41 @@ pub(crate) fn create_scene(
         }
     };
 
-    // Vertex buffer and texture staging, both written once by the CPU.
+    // Vertex buffer and texture staging, mapped once for
+    // the scene's life so a retained present scene rewrites
+    // them per frame with no map or unmap call.
     let packed = pack_vertices(vertices);
     (res.vertex_buffer, res.vertex_memory) = host_buffer(
         device,
         packed.len() as u64,
         vk::BufferUsageFlags::VERTEX_BUFFER,
     )?;
-    write_host(device, res.vertex_memory, &packed)?;
+    // SAFETY: host-visible coherent memory sized for the
+    // write, mapped by nothing else.
+    res.vertex_mapped = unsafe {
+        d.map_memory(
+            res.vertex_memory,
+            0,
+            packed.len() as u64,
+            vk::MemoryMapFlags::empty(),
+        )
+    }? as usize;
+    write_mapped(res.vertex_mapped, &packed);
     (res.staging_buffer, res.staging_memory) = host_buffer(
         device,
         texture_rgba.len() as u64,
         vk::BufferUsageFlags::TRANSFER_SRC,
     )?;
-    write_host(device, res.staging_memory, texture_rgba)?;
+    // SAFETY: as above.
+    res.staging_mapped = unsafe {
+        d.map_memory(
+            res.staging_memory,
+            0,
+            texture_rgba.len() as u64,
+            vk::MemoryMapFlags::empty(),
+        )
+    }? as usize;
+    write_mapped(res.staging_mapped, texture_rgba);
 
     // Descriptors: binding 0 is the texture, binding 1 its sampler, as
     // in the WGSL. The layout itself comes from the cache when the
@@ -1398,6 +1447,7 @@ pub(crate) fn create_scene(
         pipeline_layout,
         descriptor_set,
         vertex_count: vertices.len() as u32,
+        vertex_capacity: packed.len(),
         texture_width,
         texture_height,
         submitted: false,
@@ -1405,6 +1455,38 @@ pub(crate) fn create_scene(
 }
 
 impl SceneDraw {
+    /// Whether this retained scene can present `vertices`
+    /// sampling a `width`x`height` texture through `cache`
+    /// without recreating anything: same pipeline and layout
+    /// (so the descriptor set still names the cache's sampler
+    /// under its layout), same texture extent, and room for
+    /// the vertices.
+    pub(crate) fn reusable(
+        &self,
+        cache: &ScenePipeline,
+        vertices: usize,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        self.pipeline == cache.pipeline
+            && self.pipeline_layout == cache.pipeline_layout
+            && self.texture_width == width
+            && self.texture_height == height
+            && vertices * VERTEX_STRIDE as usize <= self.vertex_capacity
+    }
+
+    /// Rewrite the vertices, and the staging texture when
+    /// `texture_rgba` is given. The caller waited the fence
+    /// of the last submission naming this scene, so nothing
+    /// submitted reads either buffer while this runs.
+    pub(crate) fn rewrite(&mut self, vertices: &[SceneVertex], texture_rgba: Option<&[u8]>) {
+        write_mapped(self.res.vertex_mapped, &pack_vertices(vertices));
+        self.vertex_count = vertices.len() as u32;
+        if let Some(rgba) = texture_rgba {
+            write_mapped(self.res.staging_mapped, rgba);
+        }
+    }
+
     /// Record the scene into `command`, which the caller has begun:
     /// upload the texture, then clear `framebuffer` to `clear_colour`
     /// and far depth and draw the vertices through `render_pass`. The
@@ -1420,6 +1502,7 @@ impl SceneDraw {
         framebuffer: vk::Framebuffer,
         extent: vk::Extent2D,
         clear_colour: [f32; 4],
+        upload: bool,
     ) {
         let d = device.handle();
         let texture_range = vk::ImageSubresourceRange {
@@ -1432,61 +1515,66 @@ impl SceneDraw {
         // SAFETY: recording on the live command buffer; every resource named
         // outlives the submission through the scene and its target.
         unsafe {
-            // The staging write was host-side; make it visible to the
-            // transfer, and the texture ready to receive it.
-            d.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::HOST,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(self.res.texture_image)
-                    .subresource_range(texture_range)],
-            );
-            d.cmd_copy_buffer_to_image(
-                command,
-                self.res.staging_buffer,
-                self.res.texture_image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: self.texture_width,
-                        height: self.texture_height,
-                        depth: 1,
-                    })],
-            );
-            // The upload must finish before the fragment stage samples it.
-            d.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(self.res.texture_image)
-                    .subresource_range(texture_range)],
-            );
+            if upload {
+                // The staging write was host-side; make it visible to the
+                // transfer, and the texture ready to receive it.
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(self.res.texture_image)
+                        .subresource_range(texture_range)],
+                );
+                d.cmd_copy_buffer_to_image(
+                    command,
+                    self.res.staging_buffer,
+                    self.res.texture_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: self.texture_width,
+                            height: self.texture_height,
+                            depth: 1,
+                        })],
+                );
+                // The upload must finish before the fragment stage samples it.
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(self.res.texture_image)
+                        .subresource_range(texture_range)],
+                );
+            }
+            // Without an upload the texture already rests in
+            // shader-read-only layout holding this picture:
+            // a retained frame re-presented pays no transfer.
             let clears = [
                 vk::ClearValue {
                     color: vk::ClearColorValue {
@@ -1723,6 +1811,7 @@ fn draw_textured_scene_format(
         res.framebuffer,
         extent,
         [0.0, 0.0, 0.0, 0.0],
+        true,
     );
     // SAFETY: recording continues on the live command buffer; the target
     // outlives the submission through the scene and its target.

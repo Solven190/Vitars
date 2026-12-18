@@ -350,6 +350,13 @@ impl Texels {
     pub fn resident_len(&self) -> usize {
         self.0.ready.get().map_or(0, |v| v.len())
     }
+
+    /// Whether both handles name the one decode: the bytes are
+    /// immutable once produced, so identity proves equality
+    /// without comparing a whole texture.
+    pub fn same_decode(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl std::ops::Deref for Texels {

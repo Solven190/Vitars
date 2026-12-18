@@ -445,8 +445,17 @@ pub(super) static MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 pub(super) const LINK_MEMO_CAP: usize = 4096;
 
 pub(super) fn blob_hash(b: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for x in b {
+    // Word at a time: this runs per draw over both blobs, and
+    // the bucket still verifies content exactly, so the hash
+    // only has to spread, never to prove.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ b.len() as u64;
+    let mut chunks = b.chunks_exact(8);
+    for chunk in &mut chunks {
+        h ^= u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= h >> 29;
+    }
+    for x in chunks.remainder() {
         h ^= u64::from(*x);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }

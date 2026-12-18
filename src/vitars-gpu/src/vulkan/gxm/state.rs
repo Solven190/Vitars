@@ -565,7 +565,6 @@ impl ColourKind {
     }
 }
 
-#[derive(PartialEq)]
 pub(super) struct PipelineKey {
     pub(super) vprog: Arc<[u8]>,
     pub(super) fprog: Arc<[u8]>,
@@ -605,6 +604,44 @@ pub(super) struct PipelineKey {
     /// The attachments' sample count: the pipeline's multisample
     /// state and its render pass must agree on it exactly.
     pub(super) samples: u32,
+}
+
+impl PartialEq for PipelineKey {
+    fn eq(&self, other: &Self) -> bool {
+        // Cheap fields first, blobs last by identity before
+        // content: the cache scan runs per draw, and the
+        // derived order compared kilobytes of shader container
+        // against every cached pipeline before any scalar
+        // could refuse the match. The same program reaches
+        // every draw as the one shared `Arc`, so identity is
+        // the common proof; content still decides otherwise.
+        let blob = |a: &Arc<[u8]>, b: &Arc<[u8]>| Arc::ptr_eq(a, b) || a == b;
+        self.colour_masked_off == other.colour_masked_off
+            && self.vertex_layout == other.vertex_layout
+            && self.sampler_units == other.sampler_units
+            && self.vertex_sampler_units == other.vertex_sampler_units
+            && self.mem_windows == other.mem_windows
+            && self.vsa_lanes == other.vsa_lanes
+            && self.fsa_lanes == other.fsa_lanes
+            && self.blend_state == other.blend_state
+            && self.fragment_program_enabled == other.fragment_program_enabled
+            && self.depth_write == other.depth_write
+            && self.depth_func == other.depth_func
+            && self.depth_bias == other.depth_bias
+            && self.cull_mode == other.cull_mode
+            && self.stencil == other.stencil
+            && self.two_sided == other.two_sided
+            && self.depth_format == other.depth_format
+            && self.colour == other.colour
+            && self.alpha_single == other.alpha_single
+            && self.needs_dest == other.needs_dest
+            && self.dest_blend == other.dest_blend
+            && self.primitive == other.primitive
+            && self.samples == other.samples
+            && blob(&self.vprog, &other.vprog)
+            && blob(&self.fprog, &other.fprog)
+            && blob(&self.patched, &other.patched)
+    }
 }
 
 pub(super) struct CachedPipeline {
@@ -697,6 +734,10 @@ pub(super) struct PlannedTexture {
     /// Empty for a depth conversion, whose dedupe names its spec
     /// and source image instead.
     pub(super) source: Vec<u8>,
+    /// The decode `source` came from, when it came from one:
+    /// a repeat bind of the same decode dedupes by identity
+    /// instead of comparing the whole texture again.
+    pub(super) source_id: Option<Texels>,
     pub(super) copies: Vec<PlannedCopy>,
     /// The retained depth-stencil surface this image is converted
     /// from before the pass, when the binding samples one.
@@ -972,6 +1013,7 @@ pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> Plan
         cube,
         format: vk::Format::R8G8B8A8_UNORM,
         source: vec![0; 4],
+        source_id: None,
         copies,
         depth_sample: None,
         cache_key: None,
@@ -1055,7 +1097,10 @@ pub(super) struct PlannedDraw {
 /// FORCE_LOAD scene names (see `DepthIntent`).
 pub(super) enum ColourStart {
     Clear([f32; 4]),
-    Load(Vec<u8>),
+    /// Shared with the retained store or the earlier pass:
+    /// seeding copies it into staging once, and no clone of
+    /// a whole surface rides along to get there.
+    Load(Arc<[u8]>),
 }
 
 impl ColourStart {
@@ -1101,7 +1146,7 @@ pub(super) struct RetainedTargets {
 pub(super) type RetainedKey = (u32, u32, u32, u32, u32, bool);
 
 pub(super) struct RetainedImage {
-    pub(super) rgba: Vec<u8>,
+    pub(super) rgba: Arc<[u8]>,
     pub(super) touched: u64,
     /// Record order: a reformatted address keeps every surface
     /// drawn over it, and a later sample overlays them in this
@@ -1196,7 +1241,7 @@ impl RetainedTargets {
         &mut self,
         addr: u32,
         range: u64,
-    ) -> Vec<(RetainedKey, Vec<u8>)> {
+    ) -> Vec<(RetainedKey, Arc<[u8]>)> {
         let mut keys: Vec<RetainedKey> = self
             .images
             .keys()
@@ -1226,7 +1271,7 @@ impl RetainedTargets {
     /// wider view, and the overlay in record order is what
     /// guest memory holds. An image larger than the whole cap
     /// is not kept.
-    pub(super) fn record(&mut self, key: RetainedKey, rgba: &[u8]) {
+    pub(super) fn record(&mut self, key: RetainedKey, rgba: &Arc<[u8]>) {
         if rgba.len() > RETAINED_CAP {
             if let Some(old) = self.images.remove(&key) {
                 self.bytes -= old.rgba.len();
@@ -1246,7 +1291,7 @@ impl RetainedTargets {
         self.images.insert(
             key,
             RetainedImage {
-                rgba: rgba.to_vec(),
+                rgba: rgba.clone(),
                 touched: self.frame,
                 seq,
             },
@@ -1697,7 +1742,7 @@ pub(super) fn record_colour<T>(
     retained: &mut RetainedTargets,
     committed: &mut DepthStore<T>,
     key: RetainedKey,
-    rgba: &[u8],
+    rgba: &Arc<[u8]>,
     destroy: &mut dyn FnMut(T),
 ) {
     retained.record(key, rgba);
@@ -2368,6 +2413,9 @@ pub(super) struct GxmState {
     pub(super) depth_converts: Vec<CachedDepthConvert>,
     /// Uploaded texture images retained across scenes.
     pub(super) textures: TextureCache<CachedTextureImage>,
+    /// Repacked vertices and clamped indices retained
+    /// across scenes by source identity.
+    pub(super) vertices: VertexCache,
     /// Pipeline compilation cache shared by every pipeline
     /// this state creates; null when its creation failed.
     pub(super) pipeline_cache: vk::PipelineCache,

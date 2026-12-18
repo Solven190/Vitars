@@ -359,9 +359,14 @@ fn desktop_surface(
 pub struct Presentation {
     swapchain: Option<Swapchain>,
     frame: Option<Frame>,
-    /// The last presented scene's resources, kept until the frame fence
-    /// or a device idle proves its submission finished.
-    pending_scene: Option<SceneDraw>,
+    /// The present scene's resources, retained across presents
+    /// with the picture identity its texture already holds:
+    /// recreating its image, buffers and descriptor set every
+    /// frame, and re-uploading an unchanged picture, was pure
+    /// per-frame cost. Dropped on resize (which idles first),
+    /// on a pipeline-cache miss, or when its shape stops
+    /// matching the picture.
+    present_slot: Option<(SceneDraw, Option<u64>)>,
     /// The textured scene's static pipeline, cached across presents
     /// for the live swapchain's extent and render pass; dropped on
     /// resize, which idles the device first.
@@ -440,7 +445,7 @@ impl Presentation {
     /// Drop the last scene's resources once the caller has idled the
     /// device, so their drop does not idle again.
     fn retire_scene_after_idle(&mut self) {
-        if let Some(mut scene) = self.pending_scene.take() {
+        if let Some((mut scene, _)) = self.present_slot.take() {
             scene.submitted = false;
         }
     }
@@ -481,13 +486,12 @@ impl Presentation {
     /// present it: clear to `clear_colour` and far depth, draw the
     /// vertices sampling the RGBA8 texture against the swapchain's
     /// depth attachment, in the image's own format. Inputs are refused
-    /// before anything is acquired, and the scene's resources are
-    /// created before the acquire too, so a failure never holds an
-    /// image. They are kept until the next frame's fence wait, a
-    /// resize or drop proves the submission finished. The static
-    /// pipeline is cached across presents, and on a cache hit the
-    /// per-frame resources are created before the fence wait so the
-    /// CPU work overlaps the previous frame on the GPU.
+    /// before anything is acquired. The scene's resources are
+    /// retained across presents and rewritten in place; `picture`
+    /// names the caller's picture identity, and a picture the
+    /// retained texture already holds is not uploaded again, so
+    /// re-presenting a retained frame pays only the quad. The
+    /// static pipeline is cached across presents as before.
     #[allow(clippy::too_many_arguments)]
     pub fn present_scene(
         &mut self,
@@ -496,6 +500,7 @@ impl Presentation {
         texture_width: u32,
         texture_height: u32,
         texture_rgba: &[u8],
+        picture: Option<u64>,
     ) -> Result<PresentOutcome, VulkanError> {
         if !clear_colour.iter().all(|channel| channel.is_finite()) {
             return Err(VulkanError::InvalidDraw("clear colour is not finite"));
@@ -522,42 +527,64 @@ impl Presentation {
                 "presentation frame could not recover; reopen it",
             ));
         }
-        // Pacing: on a cache hit the scene's per-frame resources are
-        // created before the fence wait, so that CPU work overlaps
-        // the previous frame still on the GPU; only retiring the
-        // previous scene waits for its submit. A cache miss replaces
-        // the pipeline the previous submit may still use, so it waits
-        // first, exactly as every frame used to.
         let cache_hit = self
             .scene_pipeline
             .as_ref()
             .is_some_and(|cache| cache.matches(extent, render_pass));
         if !cache_hit {
+            // A cache miss replaces the pipeline and sampler
+            // the retained scene's descriptor names, so it
+            // waits and retires the scene first.
             self.wait_frame_fence()?;
             self.retire_scene_after_idle();
             self.scene_pipeline = Some(create_scene_pipeline(&self.device, extent, render_pass)?);
         }
-        let mut scene = create_scene(
-            &self.device,
-            extent,
-            render_pass,
-            vertices,
-            texture_width,
-            texture_height,
-            texture_rgba,
-            self.scene_pipeline.as_ref(),
-        )?;
-        if cache_hit {
-            // The previous scene's resources may only go once its
-            // submit finished; the fence wait in `present_frame` then
-            // passes at once, its fence not yet reset.
-            // On error the new scene drops unsubmitted, destroying
-            // only its own per-frame resources.
-            self.wait_frame_fence()?;
-            self.retire_scene_after_idle();
-        }
-        // From here a submission may use the scene; it is stored either
-        // way and retired only after a fence wait or device idle.
+        // The retained scene's buffers may only be rewritten
+        // once the submit that read them finished.
+        self.wait_frame_fence()?;
+        let cache = self.scene_pipeline.as_ref().expect("pipeline cached above");
+        let (mut scene, held) = match self.present_slot.take() {
+            Some((mut scene, held))
+                if scene.reusable(cache, vertices.len(), texture_width, texture_height) =>
+            {
+                scene.submitted = false;
+                (scene, held)
+            }
+            Some((mut scene, _)) => {
+                scene.submitted = false;
+                drop(scene);
+                (
+                    create_scene(
+                        &self.device,
+                        extent,
+                        render_pass,
+                        vertices,
+                        texture_width,
+                        texture_height,
+                        texture_rgba,
+                        Some(cache),
+                    )?,
+                    None,
+                )
+            }
+            None => (
+                create_scene(
+                    &self.device,
+                    extent,
+                    render_pass,
+                    vertices,
+                    texture_width,
+                    texture_height,
+                    texture_rgba,
+                    Some(cache),
+                )?,
+                None,
+            ),
+        };
+        let upload = !(picture.is_some() && picture == held);
+        scene.rewrite(vertices, upload.then_some(texture_rgba));
+        // From here a submission may use the scene; it is stored
+        // either way and rewritten only after a fence wait.
         scene.submitted = true;
         let presented = self.present_frame(|device, command, render_pass, framebuffer, extent| {
             scene.record(
@@ -567,10 +594,20 @@ impl Presentation {
                 framebuffer,
                 extent,
                 clear_colour,
+                upload,
             );
             Ok(())
         });
-        self.pending_scene = Some(scene);
+        // The texture holds this picture only when the upload
+        // submission actually presented; an out-of-date or
+        // failed cycle uploads again next time rather than
+        // sampling whatever the image still holds.
+        let held = match &presented {
+            Ok(PresentOutcome::Presented | PresentOutcome::Suboptimal) => picture,
+            _ if upload => None,
+            _ => held,
+        };
+        self.present_slot = Some((scene, held));
         presented
     }
 
@@ -628,10 +665,8 @@ impl Presentation {
             ));
         }
         // The previous submit must be done before its command buffer,
-        // semaphore and fence are reused, and before the previous
-        // scene's resources are dropped.
+        // semaphore and fence are reused.
         self.wait_frame_fence()?;
-        self.retire_scene_after_idle();
         let d = self.device.handle().clone();
         let frame = self
             .frame
@@ -988,7 +1023,7 @@ impl Presentation {
         Ok(Self {
             swapchain: Some(swapchain),
             frame: Some(frame),
-            pending_scene: None,
+            present_slot: None,
             scene_pipeline: None,
             surface_loader: surface_loader.clone(),
             surface,
@@ -1005,7 +1040,7 @@ impl Drop for Presentation {
         } else {
             // The scene's own drop idles before destroying its
             // resources; nothing else here may go first.
-            drop(self.pending_scene.take());
+            drop(self.present_slot.take());
         }
         // The device is idle (or the scene drop above idled it), so
         // nothing submitted through the cached pipeline still runs.

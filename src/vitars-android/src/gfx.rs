@@ -721,6 +721,7 @@ impl Gfx {
                     renderer,
                     adapter_name,
                     last_picture: None,
+                    picture_seq: 0,
                     scene_builder: RenderSceneBuilder::new(),
                     ineligible_logged: HashSet::new(),
                     scenes_logged: false,
@@ -971,6 +972,10 @@ pub(crate) struct VulkanGfx {
     /// software-rendered GXM: one field, so precedence between them
     /// is structural.
     last_picture: Option<DisplayFrame>,
+    /// Identity of `last_picture`, bumped for every new
+    /// picture and kept for a retained re-present, so the
+    /// presentation can skip re-uploading an unchanged frame.
+    picture_seq: u64,
     /// Builds the render scene an eligible frame draws from, retained
     /// so its texture decode caches persist across frames.
     scene_builder: RenderSceneBuilder,
@@ -1050,12 +1055,16 @@ impl VulkanGfx {
         if cpu_frame.is_some() || fresh {
             self.scene_builder.begin_frame();
         }
-        self.last_picture = match frame_path(scenes, fresh, cpu_frame.is_some()) {
+        let path = frame_path(scenes, fresh, cpu_frame.is_some());
+        self.last_picture = match path {
             FramePath::EligibleScenes => {
                 Some(self.draw_eligible_scenes(scenes, display, read_guest, write_guest)?)
             }
             _ => choose_picture(self.last_picture.take(), scenes, display, fresh, cpu_frame),
         };
+        if path != FramePath::Retained {
+            self.picture_seq = self.picture_seq.wrapping_add(1);
+        }
         // Out of date presented nothing: recreate at the reported size
         // and retry once, like the wgpu acquire recovery. A second
         // out-of-date skips the frame; the next present retries.
@@ -1123,7 +1132,7 @@ impl VulkanGfx {
         ) {
             Ok(GxmChainOutcome::Drawn(targets)) => {
                 let last = targets.last().expect("a drawn chain has targets");
-                match drawn_picture(Some((last.width, last.height)), last.rgba.clone()) {
+                match drawn_picture(Some((last.width, last.height)), last.rgba.to_vec()) {
                     Some(frame) => {
                         if !self.drawn_logged {
                             self.drawn_logged = true;
@@ -1214,7 +1223,7 @@ impl VulkanGfx {
                 let rect = scale_rect(self.scaling, (dw, dh), extent);
                 let quad = quad_vertices(rect, extent, transform);
                 return presentation
-                    .present_scene(clear, &quad, dw, dh, &cpu.rgba)
+                    .present_scene(clear, &quad, dw, dh, &cpu.rgba, Some(self.picture_seq))
                     .map_err(|error| format!("Vulkan CPU frame present failed: {error}"));
             }
             if !self.cpu_warned {
@@ -1842,7 +1851,7 @@ mod tests {
                 stride_px: 0,
                 format: 0,
                 gamma: false,
-                rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                rgba: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
                 depth_writeback: None,
             },
             GxmChainTarget {
@@ -1852,7 +1861,7 @@ mod tests {
                 stride_px: 0,
                 format: 0,
                 gamma: false,
-                rgba: vec![0; 960 * 544 * 4],
+                rgba: vec![0; 960 * 544 * 4].into(),
                 depth_writeback: None,
             },
         ];
@@ -1870,7 +1879,7 @@ mod tests {
                 stride_px: 0,
                 format: 0,
                 gamma: false,
-                rgba: vec![9, 9, 9, 9, 9, 9, 9, 9],
+                rgba: vec![9, 9, 9, 9, 9, 9, 9, 9].into(),
                 depth_writeback: None,
             },
             targets[0].clone(),
@@ -1888,7 +1897,7 @@ mod tests {
             stride_px: 0,
             format: 0,
             gamma: false,
-            rgba: vec![9, 9, 9, 9],
+            rgba: vec![9, 9, 9, 9].into(),
             depth_writeback: None,
         }];
         assert!(select_writebacks(&wrong, &scenes).is_empty());
@@ -1904,7 +1913,7 @@ mod tests {
             stride_px: 0,
             format: 0,
             gamma: false,
-            rgba: vec![0; 16],
+            rgba: vec![0; 16].into(),
             depth_writeback: Some(GxmDepthWriteback {
                 depth_addr: 0x4000,
                 stencil_addr: 0x5000,

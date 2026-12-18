@@ -10,6 +10,107 @@ use vitars_shader::ir::Bank;
 use vitars_shader::usse::asm::{self, Dest, Src};
 
 #[test]
+fn pipeline_key_equality_is_exact() {
+    let key = |vprog: Arc<[u8]>, samples: u32| PipelineKey {
+        vprog,
+        fprog: Arc::from([2u8; 8]),
+        patched: Arc::from([]),
+        colour_masked_off: false,
+        vertex_layout: vec![(0, 0, 1, 4, [0; 4])],
+        sampler_units: vec![0],
+        vertex_sampler_units: Vec::new(),
+        mem_windows: [None, None],
+        vsa_lanes: 4,
+        fsa_lanes: 4,
+        blend_state: [0; 7],
+        fragment_program_enabled: true,
+        depth_write: true,
+        depth_func: 0,
+        depth_bias: (0, 0),
+        cull_mode: 0,
+        stencil: [0; 14],
+        two_sided: false,
+        depth_format: vk::Format::D32_SFLOAT_S8_UINT,
+        colour: ColourKind::Unorm8,
+        alpha_single: false,
+        needs_dest: false,
+        dest_blend: None,
+        primitive: 0,
+        samples,
+    };
+    let shared: Arc<[u8]> = Arc::from([1u8; 64]);
+    // Same shared blob, same state: equal. Equal content in
+    // another allocation: still equal. A scalar difference
+    // or different content: not equal.
+    assert!(key(shared.clone(), 1) == key(shared, 1));
+    assert!(key(Arc::from([1u8; 64]), 1) == key(Arc::from([1u8; 64]), 1));
+    assert!(key(Arc::from([1u8; 64]), 1) != key(Arc::from([1u8; 64]), 2));
+    assert!(key(Arc::from([1u8; 64]), 1) != key(Arc::from([9u8; 64]), 1));
+}
+
+/// Independent passes queue back to back and a composing
+/// pass drains them first: every target still reads back
+/// exactly what its pass drew, in order.
+#[test]
+fn independent_chain_passes_pipeline_and_compose() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut green = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    green.target.as_mut().expect("target").data_addr = 0x2000;
+    // Composes onto the first target: its readback must be
+    // waited before this pass seeds from it.
+    let mut blue_draw = draw([0.0, 0.0, 1.0, 1.0]);
+    blue_draw.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 3, 3],
+    };
+    let blue = scene(vec![blue_draw]);
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[red, green, blue], clear, 0)
+            .expect("pipelined chain"),
+    );
+    assert_eq!(targets.len(), 3);
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [255, 0, 0, 255])
+    );
+    assert!(
+        targets[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 255, 0, 255])
+    );
+    assert!(
+        targets[2]
+            .rgba
+            .chunks_exact(4)
+            .any(|t| t == [255, 0, 0, 255])
+    );
+    assert!(
+        targets[2]
+            .rgba
+            .chunks_exact(4)
+            .any(|t| t == [0, 0, 255, 255])
+    );
+}
+
+#[test]
 fn viewport_past_the_target_is_exact() {
     // A viewport extending past the target draws: Vulkan
     // clips it by scissor, so the guest rectangle stands
@@ -895,13 +996,13 @@ fn retained_targets_load_across_frames() {
         retained.start(key, [1.0, 0.0, 0.0, 1.0], false),
         ColourStart::Clear([1.0, 0.0, 0.0, 1.0])
     ));
-    retained.record(key, &[255, 0, 0, 255, 0, 255, 0, 255]);
+    retained.record(key, &[255, 0, 0, 255, 0, 255, 0, 255].into());
     // The next frame's first pass loads it, so a spinner-only
     // frame keeps the card earlier frames drew.
     retained.begin_frame();
     match retained.start(key, [0.0; 4], false) {
         ColourStart::Load(rgba) => {
-            assert_eq!(rgba, [255, 0, 0, 255, 0, 255, 0, 255]);
+            assert_eq!(&*rgba, [255, 0, 0, 255, 0, 255, 0, 255]);
         }
         ColourStart::Clear(_) => panic!("retained image must load"),
     }
@@ -926,7 +1027,7 @@ fn retained_targets_load_across_frames() {
     // clears rather than resurrecting overwritten rows.
     // Invalidating a named target drops what a refused
     // frame's other writer replaced.
-    retained.record((0x1000, 2, 2, 2, 0, false), &[0; 16]);
+    retained.record((0x1000, 2, 2, 2, 0, false), &[0; 16].into());
     assert!(matches!(
         retained.start(key, [0.0; 4], false),
         ColourStart::Clear(_)
@@ -949,11 +1050,11 @@ fn retained_targets_load_across_frames() {
     // Re-recording replaces without double-counting bytes, and
     // past the cap the store clears wholesale rather than
     // growing without bound.
-    retained.record(key, &[0; 8]);
-    retained.record(key, &[0; 8]);
+    retained.record(key, &[0; 8].into());
+    retained.record(key, &[0; 8].into());
     assert_eq!(retained.bytes, 8);
     let big = vec![0u8; RETAINED_CAP];
-    retained.record((0x2000, 4096, 4096, 4096, 0, false), &big);
+    retained.record((0x2000, 4096, 4096, 4096, 0, false), &big.into());
     assert_eq!(retained.bytes, RETAINED_CAP);
     assert!(matches!(
         retained.start(key, [0.0; 4], false),
@@ -962,7 +1063,7 @@ fn retained_targets_load_across_frames() {
     // An image larger than the cap is never kept.
     retained.record(
         (0x3000, 8192, 4096, 8192, 0, false),
-        &vec![0u8; RETAINED_CAP + 4],
+        &vec![0u8; RETAINED_CAP + 4].into(),
     );
     assert!(matches!(
         retained.start((0x3000, 8192, 4096, 8192, 0, false), [0.0; 4], false),
@@ -970,7 +1071,7 @@ fn retained_targets_load_across_frames() {
     ));
     // An image nothing touches past the reclaim horizon ages
     // out instead of resurrecting at a recycled address.
-    retained.record(key, &[0; 8]);
+    retained.record(key, &[0; 8].into());
     for _ in 0..=RETAINED_TTL_FRAMES {
         retained.begin_frame();
     }
@@ -1324,8 +1425,8 @@ fn cross_surface_invalidation_is_exact() {
     // stage time and leaves an adjacent image standing.
     let colour = (0x2000, 8, 4, 8, 0, false);
     let adjacent_colour = (0x20c0, 8, 4, 8, 0, false);
-    retained.record(colour, &[255, 0, 0, 255].repeat(32));
-    retained.record(adjacent_colour, &[0, 255, 0, 255].repeat(32));
+    retained.record(colour, &[255, 0, 0, 255].repeat(32).into());
+    retained.record(adjacent_colour, &[0, 255, 0, 255].repeat(32).into());
     stage_depth(
         &mut pending,
         &mut committed,
@@ -1348,7 +1449,7 @@ fn cross_surface_invalidation_is_exact() {
     // Colour recorded at commit from a pass the store
     // followed is retired by the depth commit behind it,
     // while the adjacent image and the depth both stand.
-    retained.record(colour, &[255, 0, 0, 255].repeat(32));
+    retained.record(colour, &[255, 0, 0, 255].repeat(32).into());
     commit_depth(&mut pending, &mut committed, &mut retained, &mut |p| {
         destroyed.push(p)
     });
@@ -1368,8 +1469,8 @@ fn cross_surface_invalidation_is_exact() {
     // A colour write retires pending and committed depth
     // and retained colour it overlaps, sparing only the
     // same pass's staged store.
-    retained.record((0x3000, 8, 4, 8, 0, false), &[255, 0, 0, 255].repeat(32));
-    retained.record((0x3080, 8, 4, 8, 0, false), &[0, 255, 0, 255].repeat(32));
+    retained.record((0x3000, 8, 4, 8, 0, false), &[255, 0, 0, 255].repeat(32).into());
+    retained.record((0x3080, 8, 4, 8, 0, false), &[0, 255, 0, 255].repeat(32).into());
     let key_c = depth_key(0x3000, 2, 4, format);
     let key_d = depth_key(0x3040, 8, 4, format);
     committed.record(key_c, 0, 16, 256, &mut |p| destroyed.push(p));
@@ -1430,7 +1531,7 @@ fn cross_surface_invalidation_is_exact() {
         &mut retained,
         &mut committed,
         (0x3000, 8, 4, 8, 0, false),
-        &[255, 0, 0, 255].repeat(32),
+        &[255, 0, 0, 255].repeat(32).into(),
         &mut |p| destroyed.push(p),
     );
     assert_eq!(committed.peek(&key_c), None);
@@ -1642,7 +1743,7 @@ fn chain_shape_and_substitution_are_exact() {
         stride_px: 8,
         format: 0,
         gamma: false,
-        rgba: [255, 0, 0, 255].repeat(32),
+        rgba: [255, 0, 0, 255].repeat(32).into(),
         depth_writeback: None,
     }];
     let substituted =
@@ -1662,7 +1763,7 @@ fn chain_shape_and_substitution_are_exact() {
     let composed = [
         rendered[0].clone(),
         GxmChainTarget {
-            rgba: [0, 255, 0, 255].repeat(32),
+            rgba: [0, 255, 0, 255].repeat(32).into(),
             ..rendered[0].clone()
         },
     ];
@@ -1689,7 +1790,7 @@ fn chain_shape_and_substitution_are_exact() {
         rendered[0].clone(),
         GxmChainTarget {
             format: 0x1100_0000,
-            rgba: [0, 255, 0, 255, 9, 9, 9, 9].repeat(32),
+            rgba: [0, 255, 0, 255, 9, 9, 9, 9].repeat(32).into(),
             ..rendered[0].clone()
         },
     ];
@@ -1725,7 +1826,7 @@ fn chain_shape_and_substitution_are_exact() {
     // rendered substitutes its retained image when the guest
     // bytes were never written; written guest bytes stand.
     let mut retained = RetainedTargets::new();
-    retained.record((0x1000, 8, 4, 8, 0, false), &[0, 0, 255, 255].repeat(32));
+    retained.record((0x1000, 8, 4, 8, 0, false), &[0, 0, 255, 255].repeat(32).into());
     let substituted = substitute_rendered(&chain[1], &[], &[], &mut retained).expect("exact");
     let tex = &substituted.draws[0]
         .gxp
@@ -2002,7 +2103,7 @@ fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
             stride_px: 720,
             format: 0x1100_0000,
             gamma: false,
-            rgba: raw_bytes.clone(),
+            rgba: raw_bytes.clone().into(),
             depth_writeback: None,
         },
         GxmChainTarget {
@@ -2012,7 +2113,7 @@ fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
             stride_px: 720,
             format: 0,
             gamma: true,
-            rgba: reformatted_bytes.clone(),
+            rgba: reformatted_bytes.clone().into(),
             depth_writeback: None,
         },
     ];
@@ -2273,7 +2374,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
         stride_px: 720,
         format: 0x1100_0000,
         gamma: false,
-        rgba: vec![7; 720 * 408 * 8],
+        rgba: vec![7; 720 * 408 * 8].into(),
         depth_writeback: None,
     }];
     let substituted =
@@ -2625,7 +2726,7 @@ fn a_plane_shaped_colour_sample_substitutes_its_target() {
         stride_px: 8,
         format: 0x8080_0000,
         gamma: false,
-        rgba: (0..32).flat_map(|v| [v, 9, 9, 9]).collect(),
+        rgba: (0..32).flat_map(|v| [v, 9, 9, 9]).collect::<Vec<u8>>().into(),
         depth_writeback: None,
     }];
     let substituted =
