@@ -223,32 +223,46 @@ impl GxmSceneRenderer {
                 .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
             let (asrc, adst, ao) = blend_component(alpha_func, alpha_src, alpha_dst)
                 .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
-            // An ALU blend the linker recovered wins over the
-            // guest blend info, as on the wgpu chain: the
-            // shader emits only the source term.
-            let (cs, cd, co, asrc, adst, ao) = match key.dest_blend {
-                Some(blend) => {
-                    let factor = |f: vitars_shader::module::BlendFactor| match f {
-                        vitars_shader::module::BlendFactor::Zero => vk::BlendFactor::ZERO,
-                        vitars_shader::module::BlendFactor::One => vk::BlendFactor::ONE,
-                        vitars_shader::module::BlendFactor::Src => vk::BlendFactor::SRC_COLOR,
-                        vitars_shader::module::BlendFactor::SrcAlpha => {
-                            vk::BlendFactor::SRC_ALPHA
-                        }
-                        vitars_shader::module::BlendFactor::OneMinusSrcAlpha => {
-                            vk::BlendFactor::ONE_MINUS_SRC_ALPHA
-                        }
-                    };
-                    (
-                        factor(blend.color.src),
-                        factor(blend.color.dst),
-                        vk::BlendOp::ADD,
-                        factor(blend.alpha.src),
-                        factor(blend.alpha.dst),
-                        vk::BlendOp::ADD,
-                    )
+            // A dual-source lowering wins over both, as on
+            // the wgpu chain: the shader emits `G` and `F`,
+            // and the ROP makes them `G + dst * F`. An ALU
+            // blend the linker recovered wins over the guest
+            // blend info: the shader emits only the source
+            // term.
+            let (cs, cd, co, asrc, adst, ao) = if key.dual_source {
+                (
+                    vk::BlendFactor::ONE,
+                    vk::BlendFactor::SRC1_COLOR,
+                    vk::BlendOp::ADD,
+                    vk::BlendFactor::ONE,
+                    vk::BlendFactor::SRC1_ALPHA,
+                    vk::BlendOp::ADD,
+                )
+            } else {
+                match key.dest_blend {
+                    Some(blend) => {
+                        let factor = |f: vitars_shader::module::BlendFactor| match f {
+                            vitars_shader::module::BlendFactor::Zero => vk::BlendFactor::ZERO,
+                            vitars_shader::module::BlendFactor::One => vk::BlendFactor::ONE,
+                            vitars_shader::module::BlendFactor::Src => vk::BlendFactor::SRC_COLOR,
+                            vitars_shader::module::BlendFactor::SrcAlpha => {
+                                vk::BlendFactor::SRC_ALPHA
+                            }
+                            vitars_shader::module::BlendFactor::OneMinusSrcAlpha => {
+                                vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+                            }
+                        };
+                        (
+                            factor(blend.color.src),
+                            factor(blend.color.dst),
+                            vk::BlendOp::ADD,
+                            factor(blend.alpha.src),
+                            factor(blend.alpha.dst),
+                            vk::BlendOp::ADD,
+                        )
                 }
-                None => (cs, cd, co, asrc, adst, ao),
+                    None => (cs, cd, co, asrc, adst, ao),
+                }
             };
             // Raw64 words cannot blend; alpha-single blends its
             // one channel by the guest alpha equation, with

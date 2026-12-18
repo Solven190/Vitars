@@ -42,11 +42,13 @@
 //! reach bounds, and a window over an earlier raw64 target
 //! filled from that target's readback - and vertex samplers
 //! bind in set 2 after the fragment pairs. A fragment
-//! program that reads the destination colour splits the
-//! pass: the attachment as it stands before the draw is
-//! copied whole and bound at set 3 binding 1, as the wgpu
-//! chain serves it, and an ALU blend the linker recovered
-//! as pipeline state blends through the ROP instead.
+//! program that reads the destination colour linearly
+//! blends from a second source in the ROP where the device
+//! offers it, as the wgpu chain lowers it; any other such
+//! program splits the pass: the attachment as it stands
+//! before the draw is copied whole and bound at set 3
+//! binding 1, and an ALU blend the linker recovered as
+//! pipeline state blends through the ROP instead.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

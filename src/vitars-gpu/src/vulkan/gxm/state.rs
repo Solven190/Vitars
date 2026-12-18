@@ -601,6 +601,9 @@ pub(super) struct PipelineKey {
     /// The fragment declares the destination texture at set 3
     /// binding 1, so the layout carries it.
     pub(super) needs_dest: bool,
+    /// The fragment emits a second blend source, so the
+    /// pipeline blends `G + dst * F` in the ROP.
+    pub(super) dual_source: bool,
     /// An ALU blend recovered as pipeline state, overriding
     /// the guest blend info in the pipeline.
     pub(super) dest_blend: Option<vitars_shader::module::DestBlend>,
@@ -640,6 +643,7 @@ impl PartialEq for PipelineKey {
             && self.colour == other.colour
             && self.alpha_single == other.alpha_single
             && self.needs_dest == other.needs_dest
+            && self.dual_source == other.dual_source
             && self.dest_blend == other.dest_blend
             && self.primitive == other.primitive
             && self.samples == other.samples

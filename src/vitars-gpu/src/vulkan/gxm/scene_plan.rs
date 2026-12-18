@@ -369,7 +369,14 @@ impl GxmSceneRenderer {
             &gxp.vprog,
             &gxp.fprog,
             vitars_shader::LinkOptions {
-                dual_source: false,
+                // As the wgpu chain asks: a linear destination
+                // read blends from the second source in the
+                // ROP, with no pass split or attachment copy.
+                // A raw64 target cannot blend, so it keeps
+                // the copy.
+                dual_source: device.dual_src_blend()
+                    && planned.colour != ColourKind::Raw64
+                    && draw_dual_source(gxp),
                 raw_units: 0,
                 raw64_output: planned.colour == ColourKind::Raw64,
                 dest_multisampled: planned.samples > 1 && vitars_shader::fragment_reads_dest_color(&gxp.fprog),
@@ -390,16 +397,15 @@ impl GxmSceneRenderer {
         if linked.wgsl.contains("enable f16") {
             return refuse_detail(IneligibleReason::LinkFailed, "linked module enables f16".to_string());
         }
-        // A destination read is served by an attachment copy
-        // bound at set 3 binding 1, split from the pass before
-        // the draw, exactly as the wgpu chain serves it; a
-        // recovered ALU blend blends through the pipeline. The
-        // dual-source lowering is never requested here, so a
-        // program that could take it reads the copy instead.
-        if linked.dual_source {
+        // A destination read the dual-source lowering did
+        // not take is served by an attachment copy bound at
+        // set 3 binding 1, split from the pass before the
+        // draw, exactly as the wgpu chain serves it; a
+        // recovered ALU blend blends through the pipeline.
+        if linked.dual_source && !device.dual_src_blend() {
             return refuse_detail(
                 IneligibleReason::DestinationBlend,
-                "linked module lowered to dual-source without being asked".to_string(),
+                "linked module lowered to dual-source on a device without it".to_string(),
             );
         }
         if linked.reads_dest_color
@@ -566,6 +572,7 @@ impl GxmSceneRenderer {
                 .is_some_and(|target| planned.colour.alpha_single(target)),
             samples: planned.samples,
             needs_dest: linked.reads_dest_color,
+            dual_source: linked.dual_source,
             dest_blend: linked.dest_blend,
             primitive: gxp.primitive,
         };

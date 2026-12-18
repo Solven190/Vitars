@@ -103,6 +103,39 @@ fn vertex_program() -> Vec<u8> {
     )
 }
 
+/// Destination plus the interpolated colour, written back
+/// with no saturating pack: linear in the destination, so
+/// dual-source eligible.
+fn dual_dest_fragment() -> Vec<u8> {
+    let add = asm::alu(
+        vitars_shader::ir::Op::Add,
+        false,
+        Dest::new(Bank::Output, 0),
+        [true; 4],
+        Src::reg(Bank::Output, 0),
+        Src::reg(Bank::PrimaryAttr, 0),
+    )
+    .expect("add");
+    gxpwrite::write(
+        &ProgramSpec::fragment(vec![add])
+            .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+            .with_default_uniform_regs(16)
+            .with_containers(vec![
+                ContainerSpec {
+                    index: 14,
+                    base_sa: 0,
+                    size_regs: 16,
+                },
+                ContainerSpec {
+                    index: 16,
+                    base_sa: 16,
+                    size_regs: 4,
+                },
+            ])
+            .with_registers(4, 20, 8),
+    )
+}
+
 /// Colour is the destination plus the interpolated colour:
 /// the output bank is read before it is written, so the
 /// program declares the destination texture.

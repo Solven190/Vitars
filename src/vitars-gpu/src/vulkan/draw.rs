@@ -2036,6 +2036,26 @@ mod tests {
     }
 
     #[test]
+    fn dual_source_wgsl_carries_the_index_decoration() {
+        // The second blend source is SPIR-V `Index 1` on the
+        // location-0 output; without it the driver blends the
+        // wrong term however the pipeline is spelled.
+        let words = wgsl_to_spirv(
+            "enable dual_source_blending;\n\
+             struct Out { @location(0) @blend_src(0) g: vec4<f32>, \
+                          @location(0) @blend_src(1) f: vec4<f32> }\n\
+             @vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+             @fragment fn fs_main() -> Out { return Out(vec4<f32>(1.0), vec4<f32>(0.5)); }",
+        )
+        .expect("dual-source WGSL translates");
+        // OpDecorate (71), decoration Index (32), value 1.
+        assert!(
+            words.windows(4).any(|w| w[0] >> 16 == 4 && w[0] & 0xffff == 71 && w[2] == 32 && w[3] == 1),
+            "no Index 1 decoration in {words:x?}"
+        );
+    }
+
+    #[test]
     fn broken_wgsl_is_refused_with_its_reason() {
         match wgsl_to_spirv("@fragment fn fs_main() -> @location(0) vec4<f32> { nope }") {
             Err(VulkanError::Shader(why)) => assert!(!why.is_empty()),

@@ -268,6 +268,7 @@ fn pipeline_key_equality_is_exact() {
         colour: ColourKind::Unorm8,
         alpha_single: false,
         needs_dest: false,
+        dual_source: false,
         dest_blend: None,
         primitive: 0,
         samples,
@@ -648,10 +649,45 @@ fn authored_destination_pair_links_to_its_binding() {
         .expect("destination module compiles");
 }
 
+/// The same pair asked for the dual-source lowering links
+/// to two blend sources and no destination texture, and the
+/// module compiles to SPIR-V whole: the plan the direct
+/// chain now makes on a dual-source device, where before it
+/// always took the pass split and its whole-attachment copy.
+#[test]
+fn authored_destination_pair_links_dual_source() {
+    vitars_shader::module::set_dual_source_blend(true);
+    let linked = vitars_shader::link_programs_memo(
+        &vertex_program(),
+        &dual_dest_fragment(),
+        vitars_shader::LinkOptions {
+            dual_source: true,
+            raw_units: 0,
+            raw64_output: false,
+            dest_multisampled: false,
+            guest_attrs: Vec::new(),
+            colour_output_masked_off: false,
+            alpha_to_red: false,
+            patched_against: None,
+        },
+    )
+    .expect("destination pair links");
+    assert!(linked.dual_source, "plan {:?}", vitars_shader::fragment_dual_source_plan(&dual_dest_fragment()));
+    assert!(!linked.reads_dest_color);
+    assert!(linked.wgsl.contains("@blend_src(1)"));
+    assert!(!linked.wgsl.contains("@group(3) @binding(1)"));
+    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+        .expect("clip fixup");
+    wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl))
+        .expect("dual-source module compiles");
+}
+
 /// A destination-reading draw composites over the attachment
 /// as the earlier draw left it: red, then destination plus
-/// green, is yellow. Before the copy existed the whole scene
-/// refused by name. Hosts without Vulkan skip.
+/// green, is yellow. The authored program is linear in the
+/// destination, so a dual-source device blends it in the
+/// ROP with no pass split or copy; the rest take the copy.
+/// Hosts without Vulkan skip.
 #[test]
 fn the_host_draws_destination_reads() {
     let device = match Device::open() {
@@ -670,13 +706,26 @@ fn the_host_draws_destination_reads() {
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = draw([1.0, 0.0, 0.0, 1.0]);
     let mut over = draw([0.0, 1.0, 0.0, 0.0]);
-    over.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    over.gxp.as_mut().expect("gxp").fprog = dual_dest_fragment().into();
     let pixels = drawn(
         renderer
             .draw_scene(&device, &scene(vec![red, over]), clear)
             .expect("destination scene"),
     );
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 255, 0, 255]));
+    // The lowering, not just the picture: on a dual-source
+    // device the destination draw's pipeline is the dual
+    // one and no pipeline carries a destination copy.
+    if device.dual_src_blend() {
+        assert!(
+            renderer.state.pipelines.iter().any(|p| p.key.dual_source),
+            "dual-source pipeline built"
+        );
+        assert!(
+            renderer.state.pipelines.iter().all(|p| !p.key.needs_dest),
+            "no destination-copy pipeline built"
+        );
+    }
 }
 
 /// Guest-memory windows and vertex samplers draw on the real

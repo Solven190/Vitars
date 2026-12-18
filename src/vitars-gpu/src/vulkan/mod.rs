@@ -312,6 +312,10 @@ pub struct Device {
     features_cache: std::sync::Mutex<
         std::collections::HashMap<vk::Format, vk::FormatFeatureFlags>,
     >,
+    /// Dual-source blending enabled on this device and allowed
+    /// by the knob: a destination-reading draw then blends in
+    /// the ROP instead of splitting the pass for a copy.
+    dual_src_blend: bool,
 }
 
 impl Device {
@@ -358,6 +362,28 @@ impl Device {
         let extension_names: Vec<*const std::ffi::c_char> =
             extensions.iter().map(|name| name.as_ptr()).collect();
 
+        // Dual-source blending, where the device offers it:
+        // the wgpu chain lowers a linear destination read to
+        // it, and without it every such draw here split the
+        // pass and copied the whole attachment. The knob is
+        // the wgpu chain's own arm back to the split.
+        // SAFETY: physical came from this instance's enumeration.
+        let (features, limits) = unsafe {
+            (
+                instance.instance.get_physical_device_features(physical),
+                instance
+                    .instance
+                    .get_physical_device_properties(physical)
+                    .limits,
+            )
+        };
+        let dual_src_blend = features.dual_src_blend == vk::TRUE
+            && limits.max_fragment_dual_src_attachments >= 1
+            && vitars_platform::knobs::var("VITARS_GXP_DUAL_SOURCE")
+                .map(|v| v.trim() != "0")
+                .unwrap_or(true);
+        let enabled = vk::PhysicalDeviceFeatures::default()
+            .dual_src_blend(dual_src_blend);
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(graphics_family)
@@ -365,7 +391,8 @@ impl Device {
         let queue_infos = [queue_info];
         let create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
-            .enabled_extension_names(&extension_names);
+            .enabled_extension_names(&extension_names)
+            .enabled_features(&enabled);
         // SAFETY: physical came from this instance's enumeration, and
         // create_info with everything it borrows outlives the call. On
         // failure the instance returns to the caller, still alive.
@@ -377,6 +404,16 @@ impl Device {
         // SAFETY: the queue was just created with the device, index 0 of the
         // one family requested.
         let queue = unsafe { device.get_device_queue(graphics_family, 0) };
+        if dual_src_blend {
+            // The linker's plan gate, set before any draw is
+            // classified: its per-blob memo would otherwise
+            // remember the split verdict for the run. Only
+            // ever raised here; a device without the feature
+            // gates its own draws below, and the wgpu
+            // renderer sets the gate from its device when it
+            // is built.
+            vitars_shader::module::set_dual_source_blend(true);
+        }
         Ok(Self {
             device,
             instance,
@@ -387,6 +424,7 @@ impl Device {
             device_count,
             format_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             features_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            dual_src_blend,
         })
     }
 
@@ -396,6 +434,11 @@ impl Device {
 
     pub fn device_count(&self) -> usize {
         self.device_count
+    }
+
+    /// Whether this device blends from a second source.
+    pub(crate) fn dual_src_blend(&self) -> bool {
+        self.dual_src_blend
     }
 
     pub fn loader_version(&self) -> u32 {
