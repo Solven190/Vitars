@@ -1,0 +1,323 @@
+//! Fixed scene resources kept across scenes for reuse.
+//!
+//! A scene used to create and destroy its attachments,
+//! framebuffer, arena, staging and readback buffers,
+//! descriptor pool, command pool and fence on every pass, so
+//! a frame paid five memory allocations and a dozen object
+//! creations and destructions a pass, however steady the
+//! passes were. A set that drew whole now returns here,
+//! fence waited and pools reset, and a later scene of the
+//! exact same shape takes it again. Every attachment use
+//! begins from an undefined layout - a clear, or a seeding
+//! copy that transitions from undefined - so a reused image
+//! needs no layout repair, and buffers and the descriptor
+//! pool are grow-only capacities a scene binds inside.
+
+use super::*;
+
+/// The fixed shape one pooled set was created for: attachment
+/// extent, formats and usage, the optional seed and
+/// destination images, and the framebuffer's pass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SceneShape {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) colour_format: vk::Format,
+    pub(super) depth_format: vk::Format,
+    pub(super) samples: u32,
+    pub(super) colour_usage: vk::ImageUsageFlags,
+    pub(super) depth_usage: vk::ImageUsageFlags,
+    pub(super) seed: bool,
+    pub(super) dest: bool,
+    pub(super) render_pass: vk::RenderPass,
+}
+
+/// What one scene execution needs from its fixed resources:
+/// the shape, arena/staging/readback buffer bytes, descriptor
+/// counts (uniform, storage, sampled image, sampler) and sets.
+#[derive(Clone, Copy)]
+pub(super) struct SceneNeeds {
+    pub(super) shape: SceneShape,
+    pub(super) buffers: [u64; 3],
+    pub(super) descriptors: [u32; 4],
+    pub(super) sets: u32,
+}
+
+/// What a pooled set holds, in [`SceneNeeds`] terms.
+#[derive(Clone, Copy)]
+pub(super) struct ScenePoolMeta {
+    pub(super) shape: SceneShape,
+    pub(super) buffers: [u64; 3],
+    pub(super) descriptors: [u32; 4],
+    pub(super) sets: u32,
+}
+
+impl ScenePoolMeta {
+    pub(super) fn fits(&self, needs: &SceneNeeds) -> bool {
+        self.shape == needs.shape
+            && self
+                .buffers
+                .iter()
+                .zip(&needs.buffers)
+                .all(|(held, wanted)| held >= wanted)
+            && self
+                .descriptors
+                .iter()
+                .zip(&needs.descriptors)
+                .all(|(held, wanted)| held >= wanted)
+            && self.sets >= needs.sets
+    }
+}
+
+/// Pooled sets kept: a chain's distinct pass shapes, with room
+/// for a title alternating between two chains.
+const SCENE_POOL_CAP: usize = 12;
+
+/// The fixed resources `planned` needs, judged from the plan
+/// alone before anything is created or reused.
+pub(super) fn scene_needs(
+    planned: &PlannedScene,
+    render_pass: vk::RenderPass,
+    needs_dest: bool,
+) -> SceneNeeds {
+    let colour_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::SAMPLED
+        | if planned.start.loads() && planned.samples == 1 {
+            vk::ImageUsageFlags::TRANSFER_DST
+        } else {
+            vk::ImageUsageFlags::empty()
+        };
+    let depth_usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+        | if planned.depth_load.is_some() {
+            vk::ImageUsageFlags::TRANSFER_DST
+        } else {
+            vk::ImageUsageFlags::empty()
+        }
+        | if planned.depth_store.is_some() || planned.depth_sample_store.is_some() {
+            vk::ImageUsageFlags::TRANSFER_SRC
+        } else {
+            vk::ImageUsageFlags::empty()
+        };
+    let seed = planned.samples > 1 && planned.start.loads();
+    let seed_bytes = match &planned.start {
+        ColourStart::Load(pixels) => pixels.len() as u64,
+        ColourStart::Clear(_) => 0,
+    };
+    let buffer_count = |ty: vk::DescriptorType| {
+        planned
+            .draws
+            .iter()
+            .flat_map(|draw| draw.uniforms.iter())
+            .filter(|uniform| uniform.4 == ty)
+            .count() as u32
+    };
+    let image_count: u32 = planned
+        .draws
+        .iter()
+        .map(|draw| draw.textures.len() as u32)
+        .sum();
+    let convert_count = planned
+        .textures
+        .iter()
+        .filter(|texture| texture.depth_sample.is_some())
+        .count() as u32;
+    let convert_images: u32 = planned
+        .textures
+        .iter()
+        .filter_map(|texture| texture.depth_sample.as_ref())
+        .map(|sample| sample.spec.needs_depth() as u32 + sample.spec.needs_stencil() as u32)
+        .sum();
+    let seed_images = seed as u32;
+    let dest_images = planned.draws.iter().filter(|draw| draw.needs_dest).count() as u32;
+    SceneNeeds {
+        shape: SceneShape {
+            width: planned.width,
+            height: planned.height,
+            colour_format: planned.colour.format(),
+            depth_format: planned.depth_format,
+            samples: planned.samples,
+            colour_usage,
+            depth_usage,
+            seed,
+            dest: needs_dest,
+            render_pass,
+        },
+        buffers: [
+            (planned.arena.len() as u64).max(16),
+            (planned.staging.len() as u64 + seed_bytes).max(16),
+            planned.colour.readback_size(planned.width, planned.height),
+        ],
+        descriptors: [
+            buffer_count(vk::DescriptorType::UNIFORM_BUFFER),
+            buffer_count(vk::DescriptorType::STORAGE_BUFFER),
+            image_count + convert_images + seed_images + dest_images,
+            image_count,
+        ],
+        sets: (planned.draws.len() as u32 * 4 + convert_count + seed_images).max(1),
+    }
+}
+
+/// Create one scene's fixed resources whole. On failure the
+/// partial set drops and destroys what was made.
+pub(super) fn create_scene_resources(
+    device: &Device,
+    planned: &PlannedScene,
+    needs: &SceneNeeds,
+) -> Result<SceneResources, VulkanError> {
+    let d = device.handle().clone();
+    let mut res = SceneResources::new(&d);
+    res.meta = Some(ScenePoolMeta {
+        shape: needs.shape,
+        buffers: needs.buffers,
+        descriptors: needs.descriptors,
+        sets: needs.sets,
+    });
+    (res.colour_image, res.colour_memory, res.colour_view) = create_image(
+        device,
+        planned.width,
+        planned.height,
+        planned.colour.format(),
+        needs.shape.colour_usage,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    if planned.samples > 1 {
+        (res.msaa_image, res.msaa_memory, res.msaa_view) = create_image_samples(
+            device,
+            planned.width,
+            planned.height,
+            planned.colour.format(),
+            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ImageAspectFlags::COLOR,
+            sample_flags(planned.samples),
+        )?;
+        if needs.shape.seed {
+            (res.seed_image, res.seed_memory, res.seed_view) = create_image(
+                device,
+                planned.width,
+                planned.height,
+                planned.colour.format(),
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageAspectFlags::COLOR,
+            )?;
+        }
+    }
+    (res.depth_image, res.depth_memory, res.depth_view) = create_image_samples(
+        device,
+        planned.width,
+        planned.height,
+        planned.depth_format,
+        needs.shape.depth_usage,
+        depth_aspect(planned.depth_format),
+        sample_flags(planned.samples),
+    )?;
+    if needs.shape.dest {
+        (res.dest_image, res.dest_memory, res.dest_view) = create_image_samples(
+            device,
+            planned.width,
+            planned.height,
+            planned.colour.format(),
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            vk::ImageAspectFlags::COLOR,
+            sample_flags(planned.samples),
+        )?;
+    }
+    let views: Vec<vk::ImageView> = if planned.samples > 1 {
+        vec![res.msaa_view, res.depth_view, res.colour_view]
+    } else {
+        vec![res.colour_view, res.depth_view]
+    };
+    let framebuffer_info = vk::FramebufferCreateInfo::default()
+        .render_pass(needs.shape.render_pass)
+        .attachments(&views)
+        .width(planned.width)
+        .height(planned.height)
+        .layers(1);
+    // SAFETY: framebuffer_info outlives the call and names live views.
+    res.framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
+    (res.arena_buffer, res.arena_memory) = host_buffer(
+        device,
+        needs.buffers[0],
+        vk::BufferUsageFlags::VERTEX_BUFFER
+            | vk::BufferUsageFlags::INDEX_BUFFER
+            | vk::BufferUsageFlags::UNIFORM_BUFFER
+            | vk::BufferUsageFlags::STORAGE_BUFFER,
+    )?;
+    (res.staging_buffer, res.staging_memory) =
+        host_buffer(device, needs.buffers[1], vk::BufferUsageFlags::TRANSFER_SRC)?;
+    (res.readback_buffer, res.readback_memory) =
+        host_buffer(device, needs.buffers[2], vk::BufferUsageFlags::TRANSFER_DST)?;
+    let pool_sizes: Vec<vk::DescriptorPoolSize> = [
+        (vk::DescriptorType::UNIFORM_BUFFER, needs.descriptors[0]),
+        (vk::DescriptorType::STORAGE_BUFFER, needs.descriptors[1]),
+        (vk::DescriptorType::SAMPLED_IMAGE, needs.descriptors[2]),
+        (vk::DescriptorType::SAMPLER, needs.descriptors[3]),
+    ]
+    .into_iter()
+    .filter(|(_, count)| *count > 0)
+    .map(|(ty, count)| {
+        vk::DescriptorPoolSize::default()
+            .ty(ty)
+            .descriptor_count(count)
+    })
+    .collect();
+    let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .pool_sizes(&pool_sizes)
+        .max_sets(needs.sets);
+    // SAFETY: pool_info and its sizes outlive the call.
+    res.descriptor_pool = unsafe { d.create_descriptor_pool(&pool_info, None) }?;
+    let family = device
+        .candidate()
+        .graphics_family
+        .expect("selection only picks a graphics family");
+    let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
+    // SAFETY: pool_info outlives the call.
+    res.command_pool = unsafe { d.create_command_pool(&pool_info, None) }?;
+    let fence_info = vk::FenceCreateInfo::default();
+    // SAFETY: fence_info outlives the call.
+    res.fence = unsafe { d.create_fence(&fence_info, None) }?;
+    Ok(res)
+}
+
+/// Return a set that drew whole to the pool: its per-scene
+/// texture and conversion objects are destroyed, its pools
+/// and fence reset for the next scene of its shape. A set
+/// past the cap, or one a reset refuses, drops whole instead.
+pub(super) fn recycle_scene_resources(
+    device: &ash::Device,
+    pooled: &mut Vec<SceneResources>,
+    mut res: SceneResources,
+) {
+    // SAFETY: the scene's fence was waited before this call, so
+    // nothing submitted still names these objects or pools.
+    unsafe {
+        for framebuffer in res.convert_framebuffers.drain(..) {
+            device.destroy_framebuffer(framebuffer, None);
+        }
+        for view in res.convert_views.drain(..) {
+            device.destroy_image_view(view, None);
+        }
+        for ((image, memory, view), cached) in
+            res.textures.drain(..).zip(res.cached_textures.drain(..))
+        {
+            if cached {
+                continue;
+            }
+            device.destroy_image_view(view, None);
+            device.destroy_image(image, None);
+            device.free_memory(memory, None);
+        }
+        if pooled.len() >= SCENE_POOL_CAP
+            || device
+                .reset_descriptor_pool(res.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
+                .is_err()
+            || device
+                .reset_command_pool(res.command_pool, vk::CommandPoolResetFlags::empty())
+                .is_err()
+            || device.reset_fences(&[res.fence]).is_err()
+        {
+            return;
+        }
+    }
+    pooled.push(res);
+}

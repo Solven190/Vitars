@@ -296,11 +296,13 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
 }
 
 mod mem_window;
+mod resource_pool;
 mod state;
 mod target_sample;
 mod texture_cache;
 
 use mem_window::*;
+use resource_pool::*;
 
 use state::*;
 use target_sample::*;
@@ -317,6 +319,11 @@ use texture_cache::*;
 /// before that device.
 pub struct GxmSceneRenderer {
     state: GxmState,
+    /// Fixed scene resources kept for reuse by an identical
+    /// later scene, fence waited and pools reset. Creating and
+    /// destroying them per pass was the frame's steady cost:
+    /// five allocations and a dozen objects a pass, every pass.
+    pooled: Vec<SceneResources>,
 }
 
 impl GxmSceneRenderer {
@@ -348,6 +355,7 @@ impl GxmSceneRenderer {
                 textures: TextureCache::new(TEXTURE_CACHE_CAP_BYTES),
                 pipeline_cache,
             },
+            pooled: Vec::new(),
         }
     }
 
@@ -4027,8 +4035,9 @@ impl Drop for StagedDepthImage {
     }
 }
 
-/// Everything one scene execution creates, destroyed in reverse order
+/// Everything one scene execution holds, destroyed in reverse order
 /// on drop after an idle if a submission may still be running.
+/// A set that drew whole returns to the renderer's pool instead.
 struct SceneResources {
     device: ash::Device,
     colour_image: vk::Image,
@@ -4074,6 +4083,8 @@ struct SceneResources {
     command_pool: vk::CommandPool,
     fence: vk::Fence,
     submitted: bool,
+    /// The pooled shape and capacities, once created whole.
+    meta: Option<ScenePoolMeta>,
 }
 
 impl SceneResources {
@@ -4110,6 +4121,7 @@ impl SceneResources {
             command_pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             submitted: false,
+            meta: None,
         }
     }
 }
@@ -4253,73 +4265,19 @@ impl GxmSceneRenderer {
             device: d.clone(),
             image: None,
         };
-        let mut res = SceneResources::new(&d);
-        (res.colour_image, res.colour_memory, res.colour_view) = create_image(
-            device,
-            planned.width,
-            planned.height,
-            planned.colour.format(),
-            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::SAMPLED
-                | if planned.start.loads() && planned.samples == 1 {
-                    vk::ImageUsageFlags::TRANSFER_DST
-                } else {
-                    vk::ImageUsageFlags::empty()
-                },
-            vk::ImageAspectFlags::COLOR,
-        )?;
-        if planned.samples > 1 {
-            (res.msaa_image, res.msaa_memory, res.msaa_view) = create_image_samples(
-                device,
-                planned.width,
-                planned.height,
-                planned.colour.format(),
-                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
-                vk::ImageAspectFlags::COLOR,
-                sample_flags(planned.samples),
-            )?;
-            if planned.start.loads() {
-                (res.seed_image, res.seed_memory, res.seed_view) = create_image(
-                    device,
-                    planned.width,
-                    planned.height,
-                    planned.colour.format(),
-                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                    vk::ImageAspectFlags::COLOR,
-                )?;
-            }
-        }
-        (res.depth_image, res.depth_memory, res.depth_view) = create_image_samples(
-            device,
-            planned.width,
-            planned.height,
-            planned.depth_format,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                | if planned.depth_load.is_some() {
-                    vk::ImageUsageFlags::TRANSFER_DST
-                } else {
-                    vk::ImageUsageFlags::empty()
-                }
-                | if planned.depth_store.is_some() || planned.depth_sample_store.is_some() {
-                    vk::ImageUsageFlags::TRANSFER_SRC
-                } else {
-                    vk::ImageUsageFlags::empty()
-                },
-            depth_aspect(planned.depth_format),
-            sample_flags(planned.samples),
-        )?;
-        if needs_dest {
-            (res.dest_image, res.dest_memory, res.dest_view) = create_image_samples(
-                device,
-                planned.width,
-                planned.height,
-                planned.colour.format(),
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                vk::ImageAspectFlags::COLOR,
-                sample_flags(planned.samples),
-            )?;
-        }
+        // The fixed resources come from the pool when a set of
+        // this exact shape already drew whole, and are created
+        // whole otherwise; either way they are this scene's
+        // alone until it recycles or drops them.
+        let needs = scene_needs(planned, render_pass, needs_dest);
+        let mut res = match self
+            .pooled
+            .iter()
+            .position(|held| held.meta.is_some_and(|meta| meta.fits(&needs)))
+        {
+            Some(index) => self.pooled.swap_remove(index),
+            None => create_scene_resources(device, planned, &needs)?,
+        };
         // The image this scene's depth-stencil is retained in,
         // for a hand-off store or a later sample alike. The
         // creation helper binds a view copies never use, so it
@@ -4348,27 +4306,6 @@ impl GxmSceneRenderer {
             unsafe { d.destroy_image_view(view, None) };
             staged.image = Some(DepthImage { image, memory });
         }
-        let views: Vec<vk::ImageView> = if planned.samples > 1 {
-            vec![res.msaa_view, res.depth_view, res.colour_view]
-        } else {
-            vec![res.colour_view, res.depth_view]
-        };
-        let framebuffer_info = vk::FramebufferCreateInfo::default()
-            .render_pass(render_pass)
-            .attachments(&views)
-            .width(planned.width)
-            .height(planned.height)
-            .layers(1);
-        // SAFETY: framebuffer_info outlives the call and names live views.
-        res.framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
-
-        let arena_size = (planned.arena.len() as u64).max(16);
-        (res.arena_buffer, res.arena_memory) = host_buffer(
-            device,
-            arena_size,
-            vk::BufferUsageFlags::VERTEX_BUFFER
-                | vk::BufferUsageFlags::INDEX_BUFFER
-                | vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER)?;
         if !planned.arena.is_empty() {
             write_host(device, res.arena_memory, &planned.arena)?;
         }
@@ -4380,9 +4317,6 @@ impl GxmSceneRenderer {
             ColourStart::Load(pixels) => pixels,
             ColourStart::Clear(_) => &[],
         };
-        let staging_size = (seed_offset + seed_bytes.len() as u64).max(16);
-        (res.staging_buffer, res.staging_memory) =
-            host_buffer(device, staging_size, vk::BufferUsageFlags::TRANSFER_SRC)?;
         if !planned.staging.is_empty() {
             write_host(device, res.staging_memory, &planned.staging)?;
         }
@@ -4405,9 +4339,7 @@ impl GxmSceneRenderer {
                 d.unmap_memory(res.staging_memory);
             }
         }
-        let readback_size = planned.colour.readback_size(planned.width, planned.height);
-        (res.readback_buffer, res.readback_memory) =
-            host_buffer(device, readback_size, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let readback_size = needs.buffers[2];
 
         for texture in &planned.textures {
             if let Some((image, view)) = texture.cached {
@@ -4450,78 +4382,14 @@ impl GxmSceneRenderer {
         } else {
             None
         };
-        // Descriptor pool sized from the plan, then one set of four
-        // per draw, one per depth conversion and the seed's.
-        let buffer_count = |ty: vk::DescriptorType| {
-            planned
-                .draws
-                .iter()
-                .flat_map(|draw| draw.uniforms.iter())
-                .filter(|uniform| uniform.4 == ty)
-                .count() as u32
-        };
-        let uniform_count = buffer_count(vk::DescriptorType::UNIFORM_BUFFER);
-        let storage_count = buffer_count(vk::DescriptorType::STORAGE_BUFFER);
-        let image_count: u32 = planned
-            .draws
-            .iter()
-            .map(|draw| draw.textures.len() as u32)
-            .sum();
-        let convert_count = planned
-            .textures
-            .iter()
-            .filter(|texture| texture.depth_sample.is_some())
-            .count() as u32;
-        let convert_images: u32 = planned
-            .textures
-            .iter()
-            .filter_map(|texture| texture.depth_sample.as_ref())
-            .map(|sample| sample.spec.needs_depth() as u32 + sample.spec.needs_stencil() as u32)
-            .sum();
-        let mut pool_sizes = Vec::new();
-        if uniform_count > 0 {
-            pool_sizes.push(
-                vk::DescriptorPoolSize::default()
-                    .ty(vk::DescriptorType::UNIFORM_BUFFER)
-                    .descriptor_count(uniform_count),
-            );
-        }
-        if storage_count > 0 {
-            pool_sizes.push(
-                vk::DescriptorPoolSize::default()
-                    .ty(vk::DescriptorType::STORAGE_BUFFER)
-                    .descriptor_count(storage_count),
-            );
-        }
-        let seed_images = seed_pipeline.is_some() as u32;
-        let dest_images = planned.draws.iter().filter(|draw| draw.needs_dest).count() as u32;
-        if image_count + convert_images + seed_images + dest_images > 0 {
-            pool_sizes.push(
-                vk::DescriptorPoolSize::default()
-                    .ty(vk::DescriptorType::SAMPLED_IMAGE)
-                    .descriptor_count(image_count + convert_images + seed_images + dest_images),
-            );
-        }
-        if image_count > 0 {
-            pool_sizes.push(
-                vk::DescriptorPoolSize::default()
-                    .ty(vk::DescriptorType::SAMPLER)
-                    .descriptor_count(image_count),
-            );
-        }
-        let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .pool_sizes(&pool_sizes)
-            .max_sets((planned.draws.len() as u32 * 4 + convert_count + seed_images).max(1));
-        // SAFETY: pool_info and its sizes outlive the call.
-        res.descriptor_pool = unsafe { d.create_descriptor_pool(&pool_info, None) }?;
         let mut draw_sets: Vec<[vk::DescriptorSet; 4]> = Vec::with_capacity(planned.draws.len());
         for draw in &planned.draws {
             let layouts = self.state.pipelines[draw.pipeline].layouts;
             let set_info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(res.descriptor_pool)
                 .set_layouts(&layouts);
-            // SAFETY: set_info outlives the call; the pool was sized
-            // for exactly these sets and descriptors.
+            // SAFETY: set_info outlives the call; the pool holds
+            // at least these sets and descriptors.
             let sets = unsafe { d.allocate_descriptor_sets(&set_info) }?;
             let sets = [sets[0], sets[1], sets[2], sets[3]];
             let buffer_infos: Vec<vk::DescriptorBufferInfo> = draw
@@ -4603,8 +4471,8 @@ impl GxmSceneRenderer {
             let set_info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(res.descriptor_pool)
                 .set_layouts(&layouts);
-            // SAFETY: set_info outlives the call; the pool was
-            // sized for exactly these sets and descriptors.
+            // SAFETY: set_info outlives the call; the pool
+            // holds at least these sets and descriptors.
             let set = unsafe { d.allocate_descriptor_sets(&set_info) }?[0];
             let mut infos = Vec::with_capacity(2);
             let mut writes = Vec::with_capacity(2);
@@ -4675,8 +4543,8 @@ impl GxmSceneRenderer {
                 let set_info = vk::DescriptorSetAllocateInfo::default()
                     .descriptor_pool(res.descriptor_pool)
                     .set_layouts(&layouts);
-                // SAFETY: set_info outlives the call; the pool was
-                // sized for exactly these sets and descriptors.
+                // SAFETY: set_info outlives the call; the pool
+                // holds at least these sets and descriptors.
                 let set = unsafe { d.allocate_descriptor_sets(&set_info) }?[0];
                 let info = vk::DescriptorImageInfo::default()
                     .image_view(res.seed_view)
@@ -4694,13 +4562,6 @@ impl GxmSceneRenderer {
             None => None,
         };
 
-        let family = device
-            .candidate()
-            .graphics_family
-            .expect("selection only picks a graphics family");
-        let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
-        // SAFETY: pool_info outlives the call.
-        res.command_pool = unsafe { d.create_command_pool(&pool_info, None) }?;
         let command_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(res.command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
@@ -4728,9 +4589,6 @@ impl GxmSceneRenderer {
         // SAFETY: recording continues on the live command buffer.
         unsafe { d.end_command_buffer(command) }?;
 
-        let fence_info = vk::FenceCreateInfo::default();
-        // SAFETY: fence_info outlives the call.
-        res.fence = unsafe { d.create_fence(&fence_info, None) }?;
         let commands = [command];
         let submit = vk::SubmitInfo::default().command_buffers(&commands);
         {
@@ -4844,6 +4702,7 @@ impl GxmSceneRenderer {
                 px[6..8].copy_from_slice(&0x3c00u16.to_le_bytes());
             }
         }
+        recycle_scene_resources(&d, &mut self.pooled, res);
         Ok(pixels)
     }
 

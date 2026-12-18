@@ -4804,3 +4804,65 @@ fn written_texture_over_own_depth_plane_draws() {
     tex.guest_bytes_unwritten = false;
     assert!(own_surface_sample_refused(&tex, 0x8ac5_fec0, 720 * 408 * 4));
 }
+
+#[test]
+fn pooled_scene_resources_fit_only_their_exact_shape() {
+    let shape = SceneShape {
+        width: 720,
+        height: 408,
+        colour_format: vk::Format::R8G8B8A8_UNORM,
+        depth_format: vk::Format::D32_SFLOAT_S8_UINT,
+        samples: 1,
+        colour_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        depth_usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        seed: false,
+        dest: false,
+        render_pass: vk::RenderPass::null(),
+    };
+    let meta = ScenePoolMeta {
+        shape,
+        buffers: [4096, 8192, 720 * 408 * 4],
+        descriptors: [8, 2, 16, 16],
+        sets: 20,
+    };
+    let needs = SceneNeeds {
+        shape,
+        buffers: [1024, 8192, 720 * 408 * 4],
+        descriptors: [8, 0, 4, 4],
+        sets: 12,
+    };
+    assert!(meta.fits(&needs));
+    // A larger arena, descriptor count or set count than the
+    // pooled resources hold never fits: reuse must not shrink
+    // what a scene binds.
+    assert!(!meta.fits(&SceneNeeds {
+        buffers: [8192, 0, 0],
+        ..needs
+    }));
+    assert!(!meta.fits(&SceneNeeds {
+        descriptors: [9, 0, 0, 0],
+        ..needs
+    }));
+    assert!(!meta.fits(&SceneNeeds { sets: 21, ..needs }));
+    // Any shape difference - extent, usage, a seed or dest
+    // image the pooled set lacks - never fits either.
+    assert!(!meta.fits(&SceneNeeds {
+        shape: SceneShape {
+            width: 960,
+            ..shape
+        },
+        ..needs
+    }));
+    assert!(!meta.fits(&SceneNeeds {
+        shape: SceneShape {
+            colour_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_DST,
+            ..shape
+        },
+        ..needs
+    }));
+    assert!(!meta.fits(&SceneNeeds {
+        shape: SceneShape { dest: true, ..shape },
+        ..needs
+    }));
+}
