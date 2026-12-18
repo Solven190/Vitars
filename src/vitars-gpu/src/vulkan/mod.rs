@@ -304,6 +304,14 @@ pub struct Device {
     queue_lock: std::sync::Mutex<()>,
     candidate: DeviceCandidate,
     device_count: usize,
+    /// Physical-device format answers, cached: planning asks per
+    /// texture binding, and the answers cannot change for a device.
+    format_cache: std::sync::Mutex<
+        std::collections::HashMap<(vk::Format, vk::ImageUsageFlags, vk::ImageCreateFlags), Option<vk::ImageFormatProperties>>,
+    >,
+    features_cache: std::sync::Mutex<
+        std::collections::HashMap<vk::Format, vk::FormatFeatureFlags>,
+    >,
 }
 
 impl Device {
@@ -377,6 +385,8 @@ impl Device {
             queue_lock: std::sync::Mutex::new(()),
             candidate,
             device_count,
+            format_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            features_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -410,13 +420,26 @@ impl Device {
 
     /// Optimal-tiling features of one format on this device.
     pub(crate) fn format_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
+        if let Some(features) = self
+            .features_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format)
+        {
+            return *features;
+        }
         // SAFETY: the physical device came from this device's instance.
-        unsafe {
+        let features = unsafe {
             self.instance
                 .instance
                 .get_physical_device_format_properties(self.physical, format)
         }
-        .optimal_tiling_features
+        .optimal_tiling_features;
+        self.features_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(format, features);
+        features
     }
 
     /// Sample counts one optimally tiled 2D image of `format` and
@@ -441,8 +464,17 @@ impl Device {
         usage: vk::ImageUsageFlags,
         flags: vk::ImageCreateFlags,
     ) -> Option<vk::ImageFormatProperties> {
+        let key = (format, usage, flags);
+        if let Some(properties) = self
+            .format_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+        {
+            return *properties;
+        }
         // SAFETY: the physical device came from this device's instance.
-        unsafe {
+        let properties = unsafe {
             self.instance.instance.get_physical_device_image_format_properties(
                 self.physical,
                 format,
@@ -452,7 +484,25 @@ impl Device {
                 flags,
             )
         }
-        .ok()
+        ;
+        let properties = match properties {
+            Ok(properties) => Some(properties),
+            // Only a definitive refusal is cached; a transient error
+            // (out of memory) must not refuse the format forever.
+            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => {
+                self.format_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(key, None);
+                None
+            }
+            Err(_) => return None,
+        };
+        self.format_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, properties);
+        properties
     }
 
     /// The logical device later slices create resources on.

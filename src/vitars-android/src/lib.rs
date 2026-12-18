@@ -18,6 +18,7 @@ static ALLOC: vitars_platform::heap::Counting<std::alloc::System> =
     vitars_platform::heap::Counting(std::alloc::System);
 
 mod audio;
+mod frame_timing;
 mod gfx;
 mod import;
 mod jni_bridge;
@@ -806,7 +807,12 @@ pub unsafe extern "system" fn Java_org_vitars_android_NativeBridge_nativeRunFram
     max_rounds: jlong,
 ) -> jint {
     guard("nativeRunFrames", 2, move || {
-        run_on_guest_worker(move || native_run_frames(max_frames, max_rounds))
+        run_on_guest_worker(move || {
+            let started = Instant::now();
+            let code = native_run_frames(max_frames, max_rounds);
+            frame_timing::record_guest(started.elapsed());
+            code
+        })
     })
 }
 

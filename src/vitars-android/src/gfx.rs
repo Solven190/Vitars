@@ -23,6 +23,9 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use crate::frame_timing::{FrameTiming, PresentParts};
 
 use pollster::block_on;
 use vitars_core::capture::{DisplayFrame, Scene};
@@ -737,6 +740,10 @@ impl Gfx {
                     pending_error: None,
                     broken: None,
                     cpu_warned: false,
+                    presented: None,
+                    timing: FrameTiming::default(),
+                    last_build: std::time::Duration::ZERO,
+                    last_draw: std::time::Duration::ZERO,
                 })))
             }
             BackendChoice::WgpuFallback => {
@@ -833,7 +840,9 @@ impl Gfx {
         mut write_guest: impl FnMut(u32, &[u8]),
     ) -> bool {
         match self {
-            Gfx::Wgpu(gfx) => gfx.present(
+            Gfx::Wgpu(gfx) => {
+                crate::frame_timing::drain_guest();
+                gfx.present(
                 scenes,
                 presents,
                 display,
@@ -841,7 +850,8 @@ impl Gfx {
                 cpu_frame,
                 read_guest,
                 write_guest,
-            ),
+                )
+            }
             Gfx::Vulkan(gfx) => match gfx.present(
                 scenes,
                 display,
@@ -1001,6 +1011,14 @@ pub(crate) struct VulkanGfx {
     /// A resize failure waiting for the next present to fall back on.
     broken: Option<String>,
     cpu_warned: bool,
+    /// The picture already on screen, as (sequence, width, height,
+    /// scaling): a retained present of the same picture at the same
+    /// size is skipped instead of re-presenting the full-screen quad
+    /// on every shell loop iteration while the guest runs.
+    presented: Option<(u64, u32, u32, Scaling)>,
+    timing: FrameTiming,
+    last_build: std::time::Duration,
+    last_draw: std::time::Duration,
 }
 
 // SAFETY: same as WgpuGfx - the window pointer and the presentation are
@@ -1009,6 +1027,9 @@ unsafe impl Send for VulkanGfx {}
 
 impl VulkanGfx {
     fn resize(&mut self, width: u32, height: u32) {
+        // Any resize call may mean a recreated surface at the same
+        // size: the retained picture must present once more.
+        self.presented = None;
         let (width, height) = (width.max(1), height.max(1));
         if width == self.width && height == self.height {
             return;
@@ -1026,6 +1047,7 @@ impl VulkanGfx {
     }
 
     fn release(&mut self) {
+        self.presented = None;
         // The scene renderer's caches go before the device they were
         // created on, and the presentation and its swapchain before
         // the window reference the caller took is released.
@@ -1046,6 +1068,7 @@ impl VulkanGfx {
         write_guest: &mut impl FnMut(u32, &[u8]),
     ) -> Result<bool, String> {
         if let Some(why) = self.broken.take() {
+            self.presented = None;
             return Err(why);
         }
         // Mirror the wgpu path's picture choice: a CPU frame that
@@ -1068,10 +1091,34 @@ impl VulkanGfx {
             self.scene_builder.begin_frame();
         }
         let path = frame_path(scenes, fresh, cpu_frame.is_some());
+        // The retained picture is already on screen at this size: the
+        // shell presents on every loop iteration while the guest runs,
+        // and re-presenting the same full-screen quad each time is
+        // pure GPU work competing with the frame being built.
+        if path == FramePath::Retained
+            && self.presented
+                == Some((self.picture_seq, self.width, self.height, self.scaling))
+        {
+            self.note_timing(PresentParts {
+                retained_skipped: true,
+                ..Default::default()
+            });
+            return Ok(true);
+        }
+        self.last_build = std::time::Duration::ZERO;
+        self.last_draw = std::time::Duration::ZERO;
+        let picture_started = Instant::now();
         match path {
             FramePath::EligibleScenes => {
-                self.last_picture =
-                    self.draw_eligible_scenes(scenes, display, read_guest, write_guest)?;
+                self.last_picture = match self
+                    .draw_eligible_scenes(scenes, display, read_guest, write_guest)
+                {
+                    Ok(picture) => picture,
+                    Err(why) => {
+                        self.presented = None;
+                        return Err(why);
+                    }
+                };
                 if self.last_picture.is_some() {
                     self.last_image = None;
                 }
@@ -1083,25 +1130,69 @@ impl VulkanGfx {
                     choose_picture(self.last_picture.take(), scenes, display, fresh, cpu_frame);
             }
         }
+        if path != FramePath::EligibleScenes {
+            // CPU and software pictures are built here, not in the
+            // scene builder: charge the whole choice to build.
+            self.last_build = picture_started.elapsed();
+        } else {
+            // Fence waits, writebacks and any software fallback inside
+            // draw_eligible_scenes are part of drawing the frame.
+            self.last_draw += picture_started
+                .elapsed()
+                .saturating_sub(self.last_build + self.last_draw);
+        }
         if path != FramePath::Retained {
             self.picture_seq = self.picture_seq.wrapping_add(1);
         }
         // Out of date presented nothing: recreate at the reported size
         // and retry once, like the wgpu acquire recovery. A second
         // out-of-date skips the frame; the next present retries.
+        let present_started = Instant::now();
+        let mut presented = false;
         for attempt in 0..2 {
-            let outcome = self.present_once()?;
+            let outcome = match self.present_once() {
+                Ok(outcome) => outcome,
+                Err(why) => {
+                    self.presented = None;
+                    return Err(why);
+                }
+            };
             match outcome {
-                PresentOutcome::Presented => return Ok(true),
+                PresentOutcome::Presented => {
+                    presented = true;
+                    break;
+                }
                 PresentOutcome::Suboptimal => {
                     self.recreate()?;
-                    return Ok(true);
+                    // The new swapchain has presented nothing yet.
+                    presented = false;
+                    break;
                 }
                 PresentOutcome::OutOfDate if attempt == 0 => self.recreate()?,
-                PresentOutcome::OutOfDate => return Ok(true),
+                PresentOutcome::OutOfDate => break,
             }
         }
+        if presented {
+            self.presented =
+                Some((self.picture_seq, self.width, self.height, self.scaling));
+        } else {
+            self.presented = None;
+        }
+        let parts = PresentParts {
+            build: self.last_build,
+            draw: self.last_draw,
+            present: present_started.elapsed(),
+            scenes: scenes.len() as u32,
+            retained_skipped: false,
+        };
+        self.note_timing(parts);
         Ok(true)
+    }
+
+    fn note_timing(&mut self, parts: PresentParts) {
+        if let Some(line) = self.timing.record(parts) {
+            tracing::info!(target: "vitars::gxm", "{line}");
+        }
     }
 
     /// Draw every scene of an eligible frame on Vulkan pipelines, or
@@ -1133,10 +1224,12 @@ impl VulkanGfx {
         if self.scene_renderer.is_none() {
             return Err("Vulkan scene renderer was released".to_string());
         }
+        let build_started = Instant::now();
         let render_scenes: Vec<_> = scenes
             .iter()
             .map(|scene| self.scene_builder.build(scene))
             .collect();
+        self.last_build = build_started.elapsed();
         // The previous direct present sampled a retained
         // image this chain may evict or overwrite: wait its
         // fence now, after the builder work above overlapped
@@ -1156,12 +1249,15 @@ impl VulkanGfx {
             .scene_renderer
             .as_mut()
             .expect("scene renderer checked above");
-        match renderer.draw_chain(
+        let draw_started = Instant::now();
+        let outcome = renderer.draw_chain(
             presentation.device(),
             &render_scenes,
             clear_colour(),
             vitars_core::rtt_writeback::rtt_writeback_texels(),
-        ) {
+        );
+        self.last_draw = draw_started.elapsed();
+        match outcome {
             Ok(GxmChainOutcome::Drawn(targets)) => {
                 let last = targets.last().expect("a drawn chain has targets");
                 let direct = last.final_image;
