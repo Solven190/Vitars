@@ -711,64 +711,111 @@ pub(super) struct ByteViewPart {
     pub(super) guest_bpp: u32,
     pub(super) pitch_px: u32,
     pub(super) rows: u32,
+    pub(super) shift: u64,
 }
 
 /// The copies that build `texture`'s byte view of
-/// `surfaces` on the GPU and the selector its sample view
-/// permutes lanes by, or `None` where the CPU overlay
-/// keeps it. The descriptor spells the guest byte rows
-/// themselves (the word view of a raw64 surface, under
-/// any SWIZZLE4 selector, which the sample view spells),
-/// every surface it touches encodes as the identity
-/// byte layout at the descriptor's own base, and the
-/// overlay covers it: image-to-buffer-to-image copies then
-/// land each surface's tight rows where the overlay paints
-/// them, in pass order, each at its own guest pitch - a
-/// surface reformatted over a wider-pitched one overwrites
-/// the first part of the byte space contiguously, not the
-/// first part of every descriptor row. A surface whose
-/// last copied row would run past the descriptor's byte
-/// space keeps the CPU overlay, as does an offset view.
+/// `surfaces` on the GPU, the selector its sample view
+/// permutes lanes by, and where in the scratch byte space
+/// the descriptor's rows start and how wide its texels
+/// are, or `None` where the CPU overlay keeps it. The
+/// descriptor spells guest byte rows whose decode is the
+/// identity (the word view of a raw64 surface under any
+/// SWIZZLE4 selector, which the sample view spells, or
+/// the half and word seams at selector zero), every
+/// surface it touches encodes as the identity byte
+/// layout, and the overlay covers it: image-to-buffer-to-
+/// image copies then land each surface's tight rows where
+/// the overlay paints them, in pass order, each at its
+/// own guest pitch and at its address relative to the
+/// earliest byte either side names - a surface
+/// reformatted over a wider-pitched one overwrites the
+/// first part of the byte space contiguously, an offset
+/// descriptor reads the same space shifted, and a
+/// descriptor row narrower than the surface pitch reads
+/// across the surface's row padding exactly as the
+/// overlay's byte space spells it. The scratch holds the
+/// whole space, so a copied row running past the
+/// descriptor's last byte is harmless.
 pub(super) fn byte_view_parts(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
-) -> Option<(Vec<ByteViewPart>, u32)> {
-    if !matches!(texture.base_format, 0x0c | 0x0d)
-        || texture.texel != TexelSeam::Rgba8
-        || texture.width == texture.height
-        || !texture.row_bytes.is_multiple_of(4)
+) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
+    let texel_bytes: u32 = match (texture.base_format, texture.texel) {
+        (0x0c | 0x0d, TexelSeam::Rgba8) => 4,
+        (0x1b, TexelSeam::Rgba16Float) | (0x1e, TexelSeam::Rg32Float)
+            if selector(texture) == 0 && !texture.gamma =>
+        {
+            8
+        }
+        _ => return None,
+    };
+    if texture.width == texture.height
+        || !texture.row_bytes.is_multiple_of(texel_bytes)
         || mips_for_texture(texture)
         || !exact_overlay_sample(texture, surfaces)
     {
         return None;
     }
-    // The descriptor's byte space the scratch buffer holds:
-    // every tight row at its pitch, the last row tight only.
-    let scratch = (texture.height as u128 - 1) * texture.row_bytes as u128
-        + texture.width as u128 * 4;
+    let touching: Vec<usize> = surfaces
+        .iter()
+        .enumerate()
+        .filter(|(_, surface)| surface_tight_intersects_descriptor(texture, surface))
+        .map(|(index, _)| index)
+        .collect();
+    if touching.is_empty() {
+        return None;
+    }
+    // The scratch byte space starts at the earliest byte
+    // the descriptor or a touching surface names, so
+    // every copy and the upload land at a plain offset.
+    let origin = touching
+        .iter()
+        .map(|&index| surfaces[index].addr)
+        .min()
+        .unwrap()
+        .min(texture.data_addr);
+    let offset = u64::from(texture.data_addr - origin);
+    if !offset.is_multiple_of(u64::from(texel_bytes)) {
+        return None;
+    }
+    // The descriptor's byte space the scratch buffer
+    // holds: its offset, every tight row at its pitch,
+    // the last row tight only.
+    let scratch = offset as u128
+        + (texture.height as u128 - 1) * texture.row_bytes as u128
+        + texture.width as u128 * texel_bytes as u128;
     let mut parts = Vec::new();
-    for (index, surface) in surfaces.iter().enumerate() {
-        if !surface_tight_intersects_descriptor(texture, surface) {
-            continue;
-        }
+    for index in touching {
+        let surface = &surfaces[index];
         let geometry = SurfaceGeometry::new(*surface)?;
-        if surface.addr != texture.data_addr
-            || !encode_is_identity(geometry.kind, surface.format)
-        {
+        if !encode_is_identity(geometry.kind, surface.format) {
             return None;
         }
-        // Rows starting inside the byte space, capped by the
-        // surface's own height: a narrower-pitched surface
-        // contributes more rows than the descriptor has.
-        let rows = ((scratch - 1) / geometry.pitch + 1).min(surface.height as u128);
-        if (rows - 1) * geometry.pitch + geometry.tight > scratch {
+        let shift = u64::from(surface.addr - origin);
+        // A copy lands whole texels: its offset must spell
+        // whole attachment texels, as the upload's must.
+        if !shift.is_multiple_of(geometry.kind.bytes_per_texel() as u64) {
             return None;
+        }
+        // Rows starting inside the byte space, capped by
+        // the surface's own height: a narrower-pitched
+        // surface contributes more rows than the
+        // descriptor has, a wider-pitched one fewer.
+        let rows = if (shift as u128) < scratch {
+            ((scratch - 1 - shift as u128) / geometry.pitch + 1).min(surface.height as u128)
+        } else {
+            0
+        };
+        if rows == 0 {
+            continue;
         }
         parts.push(ByteViewPart {
             index,
             guest_bpp: geometry.guest_bpp as u32,
             pitch_px: surface.stride_px.max(surface.width),
             rows: u32::try_from(rows).ok()?,
+            shift,
         });
     }
     if parts.is_empty() {
@@ -789,7 +836,7 @@ pub(super) fn byte_view_parts(
     if texture.gamma && selector >= 2 {
         return None;
     }
-    Some((parts, selector))
+    Some((parts, selector, offset, texel_bytes))
 }
 
 /// A zeroed buffer of `bytes`, or `None` when the

@@ -192,6 +192,7 @@ pub(super) struct ByteCopy {
     pub(super) guest_bpp: u32,
     pub(super) pitch_px: u32,
     pub(super) rows: u32,
+    pub(super) shift: u64,
 }
 
 /// A sample served by converting retained GPU images in
@@ -213,6 +214,9 @@ pub(super) enum ConvertBind {
         copies: Vec<ByteCopy>,
         row_bytes: u32,
         selector: u32,
+        offset: u64,
+        texel_bytes: u32,
+        format: vk::Format,
     },
 }
 

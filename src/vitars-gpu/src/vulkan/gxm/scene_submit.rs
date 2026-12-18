@@ -1688,7 +1688,11 @@ impl GxmSceneRenderer {
                         );
                     }
                     ColourSamplePlan::Byte {
-                        copies, row_bytes, ..
+                        copies,
+                        row_bytes,
+                        offset,
+                        texel_bytes,
+                        ..
                     } => {
                         // The byte view through the scratch
                         // buffer, cleared first so bytes only
@@ -1728,7 +1732,7 @@ impl GxmSceneRenderer {
                                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                                 res.readback_buffer,
                                 &[vk::BufferImageCopy::default()
-                                    .buffer_offset(0)
+                                    .buffer_offset(copy.shift)
                                     .buffer_row_length(copy.pitch_px)
                                     .buffer_image_height(0)
                                     .image_subresource(vk::ImageSubresourceLayers {
@@ -1767,8 +1771,8 @@ impl GxmSceneRenderer {
                             *image,
                             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                             &[vk::BufferImageCopy::default()
-                                .buffer_offset(0)
-                                .buffer_row_length(row_bytes / 4)
+                                .buffer_offset(*offset)
+                                .buffer_row_length(row_bytes / texel_bytes)
                                 .buffer_image_height(0)
                                 .image_subresource(vk::ImageSubresourceLayers {
                                     aspect_mask: vk::ImageAspectFlags::COLOR,

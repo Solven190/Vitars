@@ -443,7 +443,7 @@ fn convert_bind(
         return Some(ConvertBind::Shader { spec, source: gpu });
     }
     if support.byte
-        && let Some((parts, selector)) = byte_view_parts(texture, surfaces)
+        && let Some((parts, selector, offset, texel_bytes)) = byte_view_parts(texture, surfaces)
     {
         let mut copies = Vec::with_capacity(parts.len());
         for part in parts {
@@ -452,12 +452,22 @@ fn convert_bind(
                 guest_bpp: part.guest_bpp,
                 pitch_px: part.pitch_px,
                 rows: part.rows,
+                shift: part.shift,
             });
         }
+        let format = match texture.texel {
+            TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+            TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
+            _ if texture.gamma => vk::Format::R8G8B8A8_SRGB,
+            _ => vk::Format::R8G8B8A8_UNORM,
+        };
         return Some(ConvertBind::Byte {
             copies,
             row_bytes: texture.row_bytes,
             selector,
+            offset,
+            texel_bytes,
+            format,
         });
     }
     None

@@ -1105,6 +1105,8 @@ pub(super) enum ColourSamplePlan {
         copies: Vec<ByteCopy>,
         row_bytes: u32,
         selector: u32,
+        offset: u64,
+        texel_bytes: u32,
     },
 }
 
@@ -1116,13 +1118,23 @@ impl ColourSamplePlan {
     pub(super) fn scratch_bytes(&self, width: u32, height: u32) -> u64 {
         match self {
             Self::Shader { .. } => 0,
-            Self::Byte { copies, row_bytes, .. } => {
-                let descriptor =
-                    u64::from(height.saturating_sub(1)) * u64::from(*row_bytes) + u64::from(width) * 4;
+            Self::Byte {
+                copies,
+                row_bytes,
+                offset,
+                texel_bytes,
+                ..
+            } => {
+                let descriptor = *offset
+                    + u64::from(height.saturating_sub(1)) * u64::from(*row_bytes)
+                    + u64::from(width) * u64::from(*texel_bytes);
                 copies
                     .iter()
                     .map(|copy| {
-                        u64::from(copy.rows) * u64::from(copy.pitch_px) * u64::from(copy.guest_bpp)
+                        copy.shift
+                            + u64::from(copy.rows)
+                                * u64::from(copy.pitch_px)
+                                * u64::from(copy.guest_bpp)
                     })
                     .max()
                     .unwrap_or(0)

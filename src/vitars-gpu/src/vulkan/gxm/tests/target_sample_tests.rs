@@ -1535,7 +1535,9 @@ fn conversion_predicates_are_exact_or_cpu() {
     let raw = surface(0x8ac5_fec0, 720, 408, 720, 0x1100_0000);
     let mut reformatted = surface(0x8ac5_fec0, 720, 408, 720, 0);
     reformatted.gamma = true;
-    let (parts, selector) = byte_view_parts(&word, &[raw, reformatted]).expect("logged byte view");
+    let (parts, selector, offset, texel_bytes) =
+        byte_view_parts(&word, &[raw, reformatted]).expect("logged byte view");
+    assert_eq!((offset, texel_bytes), (0, 4));
     assert_eq!(selector, 0);
     assert_eq!(
         parts
@@ -1551,7 +1553,7 @@ fn conversion_predicates_are_exact_or_cpu() {
     if let Some(raw) = &mut selected.raw {
         raw.swizzle = 1;
     }
-    let (selected_parts, selected_selector) =
+    let (selected_parts, selected_selector, _, _) =
         byte_view_parts(&selected, &[raw, reformatted]).expect("selected byte view");
     assert_eq!(selected_selector, 1);
     assert_eq!(selected_parts.len(), parts.len());
@@ -1572,7 +1574,7 @@ fn conversion_predicates_are_exact_or_cpu() {
         raw.swizzle = 1;
     }
     assert_eq!(
-        byte_view_parts(&gamma_one, &[raw, reformatted]).map(|(_, selector)| selector),
+        byte_view_parts(&gamma_one, &[raw, reformatted]).map(|(_, selector, _, _)| selector),
         Some(1)
     );
     let mut gamma_past = word.clone();
@@ -1581,16 +1583,48 @@ fn conversion_predicates_are_exact_or_cpu() {
         raw.swizzle = 6;
     }
     assert_eq!(
-        byte_view_parts(&gamma_past, &[raw, reformatted]).map(|(_, selector)| selector),
+        byte_view_parts(&gamma_past, &[raw, reformatted]).map(|(_, selector, _, _)| selector),
         Some(0)
     );
-    // An offset, a mip chain, a square extent, a float
-    // surface in the overlay and a copied row running
-    // past the descriptor's byte space keep the CPU
-    // reconstruction.
+    // The logged offset view: the descriptor starts four
+    // bytes into the surfaces, so the copies land at the
+    // surfaces' base and the upload reads the byte space
+    // shifted by the offset.
     let mut offset = word.clone();
     offset.data_addr += 4;
-    assert!(byte_view_parts(&offset, &[raw, reformatted]).is_none());
+    offset.base_format = 0x0d;
+    offset.gamma = false;
+    let (offset_parts, _, offset_at, _) =
+        byte_view_parts(&offset, &[raw, reformatted]).expect("offset byte view");
+    assert_eq!(offset_at, 4);
+    assert_eq!(
+        offset_parts
+            .iter()
+            .map(|part| (part.index, part.rows, part.shift))
+            .collect::<Vec<_>>(),
+        [(0, 408, 0), (1, 408, 0)]
+    );
+    // The logged half view: descriptor rows at the tight
+    // pitch over a raw64 surface at a padded pitch, so
+    // the copies land at the surface pitch and the upload
+    // reads across its row padding; only the rows
+    // starting inside the descriptor's byte space copy.
+    let half = byte_view(0x8aa0_9e00, 720, 408, 0x1b, 0, 5760);
+    let (half_parts, _, half_offset, half_texel) = byte_view_parts(
+        &half,
+        &[surface(0x8aa0_9e00, 720, 408, 736, 0x0100_0000)],
+    )
+    .expect("padded pitch half view");
+    assert_eq!((half_offset, half_texel), (0, 8));
+    assert_eq!(
+        half_parts
+            .iter()
+            .map(|part| (part.index, part.guest_bpp, part.pitch_px, part.rows, part.shift))
+            .collect::<Vec<_>>(),
+        [(0, 8, 736, 400, 0)]
+    );
+    // A mip chain, a square extent and a float surface
+    // in the overlay keep the CPU reconstruction.
     let mut mips = word.clone();
     mips.levels = 2;
     assert!(byte_view_parts(&mips, &[raw, reformatted]).is_none());
@@ -1598,8 +1632,10 @@ fn conversion_predicates_are_exact_or_cpu() {
     assert!(byte_view_parts(&square, &[surface(0x1000, 4, 4, 4, 0)]).is_none());
     let float_over = surface(0x8ac5_fec0, 720, 408, 720, 0x4100_0000);
     assert!(byte_view_parts(&word, &[raw, float_over]).is_none());
+    // A copied row running past the descriptor's byte
+    // space lands in scratch the upload never reads.
     let short = byte_view(0x1000, 8, 2, 0x0c, 0, 32);
-    assert!(byte_view_parts(&short, &[surface(0x1000, 12, 4, 12, 0)]).is_none());
+    assert!(byte_view_parts(&short, &[surface(0x1000, 12, 4, 12, 0)]).is_some());
 }
 
 #[test]

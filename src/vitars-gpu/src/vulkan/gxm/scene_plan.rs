@@ -1169,10 +1169,10 @@ impl GxmSceneRenderer {
         // upload of the reconstructed texels would face
         // still refuse whole, so eligibility does not move.
         if let Some(SampleBind::Convert(convert)) = direct {
-            let sample_format = if texture.gamma {
-                vk::Format::R8G8B8A8_SRGB
-            } else {
-                vk::Format::R8G8B8A8_UNORM
+            let sample_format = match &convert {
+                ConvertBind::Byte { format, .. } => *format,
+                _ if texture.gamma => vk::Format::R8G8B8A8_SRGB,
+                _ => vk::Format::R8G8B8A8_UNORM,
             };
             let target_bytes =
                 surface_bytes(target.stride_px, target.width, target.height, target.format);
@@ -1243,21 +1243,29 @@ impl GxmSceneRenderer {
                                 copies,
                                 row_bytes,
                                 selector,
+                                offset,
+                                texel_bytes,
                             }),
                             ConvertBind::Byte {
                                 copies: wanted,
                                 row_bytes: wanted_row,
                                 selector: wanted_selector,
+                                offset: wanted_offset,
+                                texel_bytes: wanted_texel_bytes,
+                                ..
                             },
                         ) => {
                             row_bytes == wanted_row
                                 && selector == wanted_selector
+                                && offset == wanted_offset
+                                && texel_bytes == wanted_texel_bytes
                                 && copies.len() == wanted.len()
                                 && copies.iter().zip(wanted).all(|(held, wanted)| {
                                     held.source.image == wanted.source.image
                                         && held.guest_bpp == wanted.guest_bpp
                                         && held.pitch_px == wanted.pitch_px
                                         && held.rows == wanted.rows
+                                        && held.shift == wanted.shift
                                 })
                         }
                         _ => false,
@@ -1277,10 +1285,15 @@ impl GxmSceneRenderer {
                     copies,
                     row_bytes,
                     selector,
+                    offset,
+                    texel_bytes,
+                    ..
                 } => ColourSamplePlan::Byte {
                     copies,
                     row_bytes,
                     selector,
+                    offset,
+                    texel_bytes,
                 },
             };
             let index = planned.textures.len();

@@ -1035,11 +1035,13 @@ impl GxmSceneRenderer {
                             copies,
                             row_bytes,
                             selector,
+                            offset,
+                            ..
                         }) => format!(
-                            "byte {row_bytes} {selector} {:?}",
+                            "byte {row_bytes} {selector} {offset} {:?}",
                             copies
                                 .iter()
-                                .map(|copy| (copy.source.image, copy.rows))
+                                .map(|copy| (copy.source.image, copy.rows, copy.shift))
                                 .collect::<Vec<_>>()
                         ),
                         SampleBind::Direct(_) => continue,
