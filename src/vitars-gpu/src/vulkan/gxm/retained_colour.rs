@@ -73,6 +73,7 @@ impl ColourImage {
         ColourRef {
             image: self.image,
             view: self.view,
+            present_view: self.present_view,
             sample_views: self.sample_views,
             width: self.width,
             height: self.height,
@@ -92,6 +93,8 @@ impl ColourImage {
 pub(super) struct ColourRef {
     pub(super) image: vk::Image,
     pub(super) view: vk::ImageView,
+    /// UNORM view of an sRGB surface, as on [`ColourImage`].
+    pub(super) present_view: vk::ImageView,
     /// The raw64 reinterpretation views, as on
     /// [`ColourImage`].
     pub(super) sample_views: [vk::ImageView; 2],

@@ -1087,6 +1087,10 @@ impl GxmSceneRenderer {
                     0x1e => (colour.sample_views[1], vk::Format::R32G32_SFLOAT),
                     _ => (vk::ImageView::null(), colour.kind.format()),
                 }
+            } else if colour.kind == ColourKind::Srgb8 && !texture.gamma {
+                (colour.present_view, vk::Format::R8G8B8A8_UNORM)
+            } else if colour.kind == ColourKind::Unorm8 && texture.gamma {
+                (colour.sample_views[0], vk::Format::R8G8B8A8_SRGB)
             } else {
                 (colour.view, colour.kind.format())
             };
@@ -1105,7 +1109,7 @@ impl GxmSceneRenderer {
                     .image_format_properties(
                         sample_format,
                         vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                        if colour.kind == ColourKind::Raw64 {
+                        if colour.kind != ColourKind::Float16 {
                             vk::ImageCreateFlags::MUTABLE_FORMAT
                         } else {
                             vk::ImageCreateFlags::empty()

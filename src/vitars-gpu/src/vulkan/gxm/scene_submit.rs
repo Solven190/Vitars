@@ -505,7 +505,7 @@ impl GxmSceneRenderer {
                         // float views of its words; both need
                         // mutable format at creation.
                         let (image, memory, view) = if planned.colour == ColourKind::Srgb8
-                            || (planned.colour == ColourKind::Raw64 && sampleable)
+                            || (planned.colour != ColourKind::Float16 && sampleable)
                         {
                             create_image_mutable(
                             device,
@@ -564,11 +564,17 @@ impl GxmSceneRenderer {
                             view
                         };
                         let mut sample_views = [vk::ImageView::null(); 2];
-                        if planned.colour == ColourKind::Raw64 && sampleable {
-                            for (slot, format) in sample_views.iter_mut().zip([
-                                vk::Format::R16G16B16A16_SFLOAT,
-                                vk::Format::R32G32_SFLOAT,
-                            ]) {
+                        if planned.colour != ColourKind::Float16 && sampleable {
+                            let formats: &[vk::Format] = match planned.colour {
+                                ColourKind::Raw64 => &[
+                                    vk::Format::R16G16B16A16_SFLOAT,
+                                    vk::Format::R32G32_SFLOAT,
+                                ],
+                                ColourKind::Unorm8 => &[vk::Format::R8G8B8A8_SRGB],
+                                _ => &[],
+                            };
+                            for (slot, format) in sample_views.iter_mut().zip(formats) {
+                                let format = *format;
                                 let info = vk::ImageViewCreateInfo::default()
                                     .image(image)
                                     .view_type(vk::ImageViewType::TYPE_2D)
@@ -1625,6 +1631,7 @@ impl GxmSceneRenderer {
             // to shader-read.
             // Texture uploads: host staging to transfer, copy every
             // level of every layer, then make them shader-readable.
+            let mut transitioned: Vec<vk::Image> = Vec::new();
             for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
                 if texture.depth_sample.is_some() {
                     continue;
@@ -1646,6 +1653,14 @@ impl GxmSceneRenderer {
                         // submissions on the same queue. A
                         // directly bound seed image is already
                         // shader-readable from its seed barrier.
+                        // One image bound through two views
+                        // (gamma and its opposite) transitions
+                        // once; the second barrier would name
+                        // a layout it no longer rests in.
+                        if transitioned.contains(image) {
+                            continue;
+                        }
+                        transitioned.push(*image);
                         let seeded = planned.start.seed_direct(planned.samples)
                             && matches!(&planned.start,
                                 ColourStart::LoadGpu(colour) if colour.image == *image);
@@ -2119,8 +2134,10 @@ impl GxmSceneRenderer {
             // its resting transfer-source layout, so the
             // next composition, sample or materialisation
             // finds it where it expects.
+            let mut returned: Vec<vk::Image> = Vec::new();
             for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
-                if texture.direct {
+                if texture.direct && !returned.contains(image) {
+                    returned.push(*image);
                     colour_barrier(
                         vk::PipelineStageFlags::VERTEX_SHADER
                             | vk::PipelineStageFlags::FRAGMENT_SHADER,

@@ -565,7 +565,11 @@ pub(super) fn direct_sample(texture: &GxmTexture, surface: &TargetSurface) -> bo
         && descriptor_supported(texture)
         && decode_is_identity(texture)
         && encode_is_identity(kind, surface.format)
-        && texture.gamma == surface.gamma
+        // A byte surface sampled across gamma binds the
+        // opposite view of the same texels, so gamma alone
+        // never forces a materialisation.
+        && (matches!(kind, ColourKind::Unorm8 | ColourKind::Srgb8)
+            || texture.gamma == surface.gamma)
         && !mips_for_texture(texture)
         && guest_bytes_per_pixel(surface.format).is_some_and(|bpp| {
             texture.row_bytes as u64

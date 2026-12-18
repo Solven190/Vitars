@@ -103,11 +103,16 @@ fn direct_sample_is_exact_or_cpu() {
     tex.row_bytes = 32;
     tex.guest_bytes_unwritten = true;
     assert!(direct_sample(tex, &surface));
-    // Each inexactness keeps the CPU reconstruction: gamma,
-    // pitch, a mip chain, a selector swizzle, a window.
+    // Gamma alone binds the opposite view of the same
+    // texels, either way across.
     tex.gamma = true;
-    assert!(!direct_sample(tex, &surface));
+    assert!(direct_sample(tex, &surface));
+    let mut srgb = surface;
+    srgb.gamma = true;
     tex.gamma = false;
+    assert!(direct_sample(tex, &srgb));
+    // Each other inexactness keeps the CPU reconstruction:
+    // pitch, a mip chain, a selector swizzle, a window.
     tex.row_bytes = 64;
     assert!(!direct_sample(tex, &surface));
     tex.row_bytes = 32;
@@ -1095,6 +1100,7 @@ fn in_place_load_gates_and_ownership_takes_are_exact() {
     let colour = |sampleable: bool| ColourRef {
         image: vk::Image::null(),
         view: vk::ImageView::null(),
+        present_view: vk::ImageView::null(),
         sample_views: [vk::ImageView::null(); 2],
         width: 2,
         height: 1,

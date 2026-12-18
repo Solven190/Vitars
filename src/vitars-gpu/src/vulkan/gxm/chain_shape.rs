@@ -604,9 +604,19 @@ pub(super) fn substitute_rendered<'a>(
                     let base = live[index].surface.addr;
                     tex.data_addr >= base && tex.data_addr - base <= TARGET_SAMPLE_SLACK
                 });
-                let overlay = if anchored && (!plane_shaped || at_live_base) {
+                // Judge the overlay on geometry alone first:
+                // materialising a surface the descriptor's
+                // tight rows never touch, or one whose bytes
+                // the overlay then refuses, pays a chain drain
+                // and a full readback for nothing.
+                let geometries: Vec<TargetSurface> =
+                    standing.iter().map(|&index| live[index].surface).collect();
+                let overlay = if anchored
+                    && (!plane_shaped || at_live_base)
+                    && exact_overlay_sample(tex, &geometries)
+                {
                     for &index in &standing {
-                        if overlaps(tex.data_addr, range, &live[index].surface)
+                        if surface_tight_intersects_descriptor(tex, &live[index].surface)
                             && live[index].cpu.is_none()
                             && let Some(gpu) = live[index].gpu
                         {
@@ -696,13 +706,31 @@ pub(super) fn substitute_rendered<'a>(
                             direct.push((draw_index, vertex, bound.unit as u32, gpu));
                             Action::Direct
                         } else {
-                            for key in &held {
-                                let entry =
-                                    retained.images.get_mut(key).expect("key listed");
-                                if entry.cpu.is_none()
-                                    && let Some(gpu) = entry.reference(*key)
-                                {
-                                    entry.cpu = Some(materialize(gpu)?);
+                            // As live: geometry first, and only
+                            // surfaces the tight rows touch.
+                            let geometries: Vec<TargetSurface> = held
+                                .iter()
+                                .map(|key| TargetSurface {
+                                    addr: key.0,
+                                    width: key.1,
+                                    height: key.2,
+                                    stride_px: key.3,
+                                    format: key.4,
+                                    gamma: key.5,
+                                })
+                                .collect();
+                            if exact_overlay_sample(tex, &geometries) {
+                                for (key, surface) in held.iter().zip(&geometries) {
+                                    if !surface_tight_intersects_descriptor(tex, surface) {
+                                        continue;
+                                    }
+                                    let entry =
+                                        retained.images.get_mut(key).expect("key listed");
+                                    if entry.cpu.is_none()
+                                        && let Some(gpu) = entry.reference(*key)
+                                    {
+                                        entry.cpu = Some(materialize(gpu)?);
+                                    }
                                 }
                             }
                             let surfaces: Vec<(TargetSurface, &[u8])> = held
