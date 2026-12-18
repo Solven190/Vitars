@@ -81,6 +81,7 @@ impl GxmSceneRenderer {
                 retain_depth_sample: false,
                 readback: true,
                 retain_colour: false,
+                adopt_colour: false,
             },
         ) {
             Ok(outcome @ GxmSceneOutcome::Drawn(_)) => {
@@ -653,17 +654,47 @@ impl GxmSceneRenderer {
         }
         // Depth this pass loads could be the surface an
         // in-flight pass stores or overwrites, whatever its
-        // draws look like.
+        // draws look like. Both planes count: a colour
+        // write over the stencil plane retires the surface
+        // at its finish, which would destroy an in-place
+        // load's attachment under this pass.
         if scene.depth_addr != 0
             && scene.zls_control & 0x2 != 0
-            && retires(
+            && (retires(
                 if scene.depth_load_addr != 0 {
                     scene.depth_load_addr
                 } else {
                     scene.depth_addr
                 },
                 u64::from(target.width) * u64::from(target.height) * 4,
-            )
+            ) || {
+                // Retirement names the stored entry's
+                // stencil plane, which a later scene may
+                // spell at another address: check every
+                // held surface at this depth address and
+                // extent, plus this scene's own spelling.
+                let load_addr = if scene.depth_load_addr != 0 {
+                    scene.depth_load_addr
+                } else {
+                    scene.depth_addr
+                };
+                let texels =
+                    u64::from(target.width) * u64::from(target.height);
+                let held = self
+                    .state
+                    .pending_depth
+                    .entries
+                    .iter()
+                    .chain(self.state.depth.entries.iter())
+                    .filter(|(key, _)| {
+                        key.0 == load_addr
+                            && key.1 == target.width
+                            && key.2 == target.height
+                    })
+                    .map(|(_, entry)| entry.stencil_addr);
+                held.chain([scene.stencil_addr])
+                    .any(|addr| addr != 0 && retires(addr, texels))
+            })
         {
             return true;
         }
@@ -936,7 +967,7 @@ impl GxmSceneRenderer {
                 self.invalidate_chain(scenes);
                 return Err(error);
             }
-            let start = match self.chain_start(
+            let (start, live_source) = match self.chain_start(
                 device,
                 target,
                 &mut live,
@@ -956,6 +987,11 @@ impl GxmSceneRenderer {
                 retain_depth_sample: retain_depth[index],
                 readback: readbacks[index],
                 retain_colour: retains[index],
+                // A GPU load renders in place where planning
+                // allows it, instead of seeding a fresh
+                // attachment with a whole-surface copy.
+                adopt_colour: retains[index]
+                    && matches!(start, ColourStart::LoadGpu(_)),
             };
             match self.submit_scene_from(device, &substituted, start, intent, &direct) {
                 Ok(Ok(flight)) => {
@@ -976,6 +1012,9 @@ impl GxmSceneRenderer {
                     });
                     let mut slot = LiveColour::new(TargetSurface::from(target));
                     slot.gpu = flight.colour_ref;
+                    if flight.planned.adopt_colour {
+                        slot.adopted_from = live_source;
+                    }
                     live.push(slot);
                     flights.borrow_mut().push((index, flight));
                     ranges.push((
@@ -1076,6 +1115,16 @@ impl GxmSceneRenderer {
         // depth commit behind them retires retained colour
         // in turn, so the later write of the two kinds is
         // the one retained.
+        // An in-place composition rendered into its source
+        // slot's image: ownership moves to the composing
+        // slot and the source records nothing, so the image
+        // is recorded once, as the latest surface.
+        for index in 0..live.len() {
+            if let Some(source) = live[index].adopted_from.take() {
+                live[index].owned = live[source].owned.take();
+                live[source].standing = false;
+            }
+        }
         let destroy_device = self.state.device.clone();
         let mut destroy = |image: DepthImage| image.destroy(&destroy_device);
         let mut destroy_colour =
@@ -1156,8 +1205,8 @@ impl GxmSceneRenderer {
         live: &mut [LiveColour],
         clear: [f32; 4],
         clear_every_frame: bool,
-    ) -> Result<ColourStart, VulkanError> {
-        if let Some(slot) = live.iter_mut().rev().find(|slot| {
+    ) -> Result<(ColourStart, Option<usize>), VulkanError> {
+        if let Some((index, slot)) = live.iter_mut().enumerate().rev().find(|(_, slot)| {
             slot.standing
                 && slot.surface.addr == target.data_addr
                 && slot.surface.width == target.width
@@ -1173,20 +1222,20 @@ impl GxmSceneRenderer {
                     slot.cpu = Some(Self::read_colour_image(device, gpu)?);
                 }
                 if let Some(cpu) = &slot.cpu {
-                    return Ok(ColourStart::LoadCpu(cpu.clone()));
+                    return Ok((ColourStart::LoadCpu(cpu.clone()), None));
                 }
             } else if let Some(gpu) = slot.gpu {
-                return Ok(ColourStart::LoadGpu(gpu));
+                return Ok((ColourStart::LoadGpu(gpu), Some(index)));
             } else if let Some(cpu) = &slot.cpu {
-                return Ok(ColourStart::LoadCpu(cpu.clone()));
+                return Ok((ColourStart::LoadCpu(cpu.clone()), None));
             }
             debug_assert!(false, "a composing surface retained its image");
-            return Ok(ColourStart::Clear(clear));
+            return Ok((ColourStart::Clear(clear), None));
         }
         // Raw64 clears every frame: no cross-frame
         // accumulation of register words.
         if ColourKind::of(target) == ColourKind::Raw64 {
-            return Ok(ColourStart::Clear([0.0; 4]));
+            return Ok((ColourStart::Clear([0.0; 4]), None));
         }
         if alpha_not_stored(target.format) && !clear_every_frame {
             let key = retained_key(target);
@@ -1197,10 +1246,12 @@ impl GxmSceneRenderer {
                 entry.cpu = Some(Self::read_colour_image(device, gpu)?);
             }
         }
-        Ok(self
-            .state
-            .retained
-            .start(retained_key(target), clear, clear_every_frame))
+        Ok((
+            self.state
+                .retained
+                .start(retained_key(target), clear, clear_every_frame),
+            None,
+        ))
     }
 
     /// Recycle every live image a refused or failed chain

@@ -257,6 +257,19 @@ impl GxmSceneRenderer {
             dest_input,
         )?;
         let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
+        // An in-place load renders into the retained image
+        // itself: single-sample, retained again by this
+        // pass, and not also bound as a texture here, which
+        // would be a feedback loop the seed copy hid.
+        let adopt_colour = pass_intent.adopt_colour
+            && samples == 1
+            && pass_intent.retain_colour
+            && matches!(&start, ColourStart::LoadGpu(colour)
+                if !direct.iter().any(|(_, _, _, bound)| bound.image == colour.image));
+        // Depth likewise where the load and the store name
+        // the same surface: the attachment is that image.
+        let adopt_depth = samples == 1
+            && depth_load.is_some_and(|(key, _)| intent.store == Some(key));
 
         let mut planned = PlannedScene {
             width: target.width,
@@ -267,6 +280,8 @@ impl GxmSceneRenderer {
             samples,
             dest_input,
             start,
+            adopt_colour,
+            adopt_depth,
             readback: pass_intent.readback,
             retain_colour: pass_intent.retain_colour,
             depth_load,

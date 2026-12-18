@@ -106,7 +106,9 @@ pub(super) fn scene_needs(
         } else {
             vk::ImageUsageFlags::empty()
         };
-    let seed = planned.samples > 1 && planned.start.loads();
+    let seed = planned.samples > 1
+        && planned.start.loads()
+        && !planned.start.seed_direct(planned.samples);
     let seed_bytes = match &planned.start {
         ColourStart::LoadCpu(pixels) => pixels.len() as u64,
         ColourStart::Clear(_) | ColourStart::LoadGpu(_) => 0,
@@ -135,7 +137,10 @@ pub(super) fn scene_needs(
         .filter_map(|texture| texture.depth_sample.as_ref())
         .map(|sample| sample.spec.needs_depth() as u32 + sample.spec.needs_stencil() as u32)
         .sum();
-    let seed_images = seed as u32;
+    // The seed descriptor set exists even where the
+    // retained image binds directly and no seed image is
+    // created for it.
+    let seed_sets = (planned.samples > 1 && planned.start.loads()) as u32;
     let dest_images = if planned.dest_input {
         0
     } else {
@@ -171,11 +176,11 @@ pub(super) fn scene_needs(
         descriptors: [
             buffer_count(vk::DescriptorType::UNIFORM_BUFFER),
             buffer_count(vk::DescriptorType::STORAGE_BUFFER),
-            image_count + convert_images + seed_images + dest_images,
+            image_count + convert_images + seed_sets + dest_images,
             image_count,
             dest_inputs,
         ],
-        sets: (planned.draws.len() as u32 * 4 + convert_count + seed_images).max(1),
+        sets: (planned.draws.len() as u32 * 4 + convert_count + seed_sets).max(1),
     }
 }
 

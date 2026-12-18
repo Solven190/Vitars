@@ -1127,6 +1127,14 @@ impl ColourStart {
     pub(super) fn loads(&self) -> bool {
         !matches!(self, Self::Clear(_))
     }
+
+    /// A multisampled GPU load whose retained image may
+    /// bind directly as the seed texture, deleting the
+    /// copy into a separate seed image.
+    pub(super) fn seed_direct(&self, samples: u32) -> bool {
+        samples > 1
+            && matches!(self, Self::LoadGpu(colour) if colour.sampleable)
+    }
 }
 
 /// One retained depth-stencil surface's identity: guest depth
@@ -1297,6 +1305,15 @@ impl<T> DepthStore<T> {
         if let Some(entry) = self.entries.get_mut(key) {
             entry.touched = self.frame;
         }
+    }
+
+    /// Remove one surface whole, for an in-place load whose
+    /// pass stores it back under the same key at finish.
+    pub(super) fn take(&mut self, key: &DepthKey) -> Option<T> {
+        self.entries.remove(key).map(|entry| {
+            self.bytes -= entry.bytes;
+            entry.payload
+        })
     }
 
     /// Stage a store inside a chain: replace the same surface
@@ -2124,6 +2141,11 @@ pub(super) struct PassIntent {
     pub(super) retain_depth_sample: bool,
     pub(super) readback: bool,
     pub(super) retain_colour: bool,
+    /// Render a single-sample GPU load in place in the
+    /// retained image instead of seeding a fresh attachment
+    /// with a whole-surface copy. The chain sets this only
+    /// where ownership can transfer at finish or commit.
+    pub(super) adopt_colour: bool,
 }
 
 pub(super) struct PlannedScene {
@@ -2140,6 +2162,15 @@ pub(super) struct PlannedScene {
     /// splitting the pass for a copy.
     pub(super) dest_input: bool,
     pub(super) start: ColourStart,
+    /// The start image is the colour attachment itself:
+    /// the pass loads it in place and ownership transfers
+    /// to this pass at finish (retained store) or commit
+    /// (an earlier live slot), so no seed copy is recorded.
+    pub(super) adopt_colour: bool,
+    /// The depth load image is the depth attachment
+    /// itself, stored back under the same key: no entry
+    /// copy, ownership transfers at finish.
+    pub(super) adopt_depth: bool,
     /// Copy the attachment back to the CPU: the final
     /// picture or a small writeback. Other passes stay on
     /// the GPU and read nothing back.

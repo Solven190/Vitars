@@ -1089,3 +1089,60 @@ fn block_texture_guest_ranges_are_exact() {
     tex.mag_filter_linear = true;
     assert!(!texture_filter_linear(&tex, 1));
 }
+
+#[test]
+fn in_place_load_gates_and_ownership_takes_are_exact() {
+    let colour = |sampleable: bool| ColourRef {
+        image: vk::Image::null(),
+        view: vk::ImageView::null(),
+        sample_views: [vk::ImageView::null(); 2],
+        width: 2,
+        height: 1,
+        kind: ColourKind::Unorm8,
+        guest_format: 0,
+        sampleable,
+    };
+    // Only a multisampled load of a sampleable retained
+    // image binds it directly as the seed texture.
+    assert!(ColourStart::LoadGpu(colour(true)).seed_direct(4));
+    assert!(!ColourStart::LoadGpu(colour(true)).seed_direct(1));
+    assert!(!ColourStart::LoadGpu(colour(false)).seed_direct(4));
+    assert!(!ColourStart::Clear([0.0; 4]).seed_direct(4));
+    assert!(!ColourStart::LoadCpu(Arc::from(&[][..])).seed_direct(4));
+
+    // An in-place load takes its image out of the retained
+    // store by handle, once; the entry's CPU snapshot and
+    // byte accounting stay for commit to replace.
+    let mut retained = RetainedTargets::new();
+    let key = (0x1000, 2, 1, 2, 0, false);
+    retained.record(
+        key,
+        Some(ColourImage {
+            image: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            view: vk::ImageView::null(),
+            present_view: vk::ImageView::null(),
+            sample_views: [vk::ImageView::null(); 2],
+            width: 2,
+            height: 1,
+            kind: ColourKind::Unorm8,
+            sampleable: true,
+            initialized: true,
+        }),
+        Some(Arc::from(&[0u8; 8][..])),
+        8,
+        &mut |_| {},
+    );
+    assert!(retained.take_gpu(vk::Image::null()).is_some());
+    assert!(retained.take_gpu(vk::Image::null()).is_none());
+    assert_eq!(retained.bytes, 8);
+
+    // A depth surface taken for an in-place load leaves
+    // the store whole, bytes included.
+    let mut depth: DepthStore<u32> = DepthStore::new();
+    let depth_key = depth_key(0x2000, 2, 1, vk::Format::D32_SFLOAT);
+    depth.stage(depth_key, 0, 7, 16, &mut |_| {});
+    assert_eq!(depth.take(&depth_key), Some(7));
+    assert_eq!(depth.take(&depth_key), None);
+    assert_eq!(depth.bytes, 0);
+}

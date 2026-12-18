@@ -405,7 +405,26 @@ impl GxmSceneRenderer {
         // view may not be created over a transfer-only image,
         // and sampled usage rides along where the format
         // allows it, for a later conversion to read.
-        if planned.depth_store.is_some() || planned.depth_sample_store.is_some() {
+        if planned.adopt_depth {
+            // The retained depth image is the attachment
+            // itself; only a view is this scene's, and
+            // ownership transfers at finish.
+            let (_, image) = planned.depth_load.expect("adopted depth loads");
+            let info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(planned.depth_format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: depth_aspect(planned.depth_format),
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            // SAFETY: info names the retained image, created
+            // with depth-stencil attachment usage.
+            res.direct_depth_view = unsafe { d.create_image_view(&info, None) }?;
+        } else if planned.depth_store.is_some() || planned.depth_sample_store.is_some() {
             let (image, memory, view) = create_image(
                 device,
                 planned.width,
@@ -432,7 +451,7 @@ impl GxmSceneRenderer {
         // shape where a replaced surface left one, created
         // whole otherwise. Sampled usage rides along where
         // the format allows it, for a direct sample.
-        if planned.retain_colour {
+        if planned.retain_colour && !planned.adopt_colour {
             // A raw64 surface samples through reinterpretation
             // views, so both spellings must sample on this
             // device before a direct bind may name it; where
@@ -606,7 +625,16 @@ impl GxmSceneRenderer {
         // A framebuffer over those views is this scene's alone;
         // the pooled attachments stay for passes retaining
         // nothing.
-        let direct_colour = staged_colour.image.as_ref().map(|image| image.view);
+        let direct_colour = staged_colour
+            .image
+            .as_ref()
+            .map(|image| image.view)
+            .or(match &planned.start {
+                ColourStart::LoadGpu(colour) if planned.adopt_colour => {
+                    Some(colour.view)
+                }
+                _ => None,
+            });
         let direct_depth = (res.direct_depth_view != vk::ImageView::null())
             .then_some(res.direct_depth_view);
         if direct_colour.is_some() || direct_depth.is_some() {
@@ -825,8 +853,19 @@ impl GxmSceneRenderer {
             res.convert_framebuffers.push(framebuffer);
             convert_sets.push(Some((set, framebuffer)));
         }
+        // A sampleable retained image binds as the seed
+        // texture itself; only a CPU seed or an unsampleable
+        // image copies into the pooled seed image first.
+        let seed_view = match &planned.start {
+            ColourStart::LoadGpu(colour)
+                if planned.start.seed_direct(planned.samples) =>
+            {
+                colour.view
+            }
+            _ => res.seed_view,
+        };
         let seed_info = vk::DescriptorImageInfo::default()
-            .image_view(res.seed_view)
+            .image_view(seed_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let seed_set = seed_pipeline.map(|index| (index, sets[next_set]));
         let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
@@ -907,19 +946,40 @@ impl GxmSceneRenderer {
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: the command buffer was just allocated.
         unsafe { d.begin_command_buffer(command, &begin_info) }?;
-        let store_image = staged.image.as_ref().map(|image| image.image);
+        let adopted_colour = match &planned.start {
+            ColourStart::LoadGpu(colour) if planned.adopt_colour => Some(*colour),
+            _ => None,
+        };
+        let store_image = staged
+            .image
+            .as_ref()
+            .map(|image| image.image)
+            .or_else(|| {
+                planned
+                    .adopt_depth
+                    .then(|| planned.depth_load.expect("adopted depth loads").1)
+            });
         let store_colour = staged_colour
             .image
             .as_ref()
-            .map(|image| (image.image, image.initialized));
+            .map(|image| (image.image, image.initialized))
+            .or_else(|| adopted_colour.map(|colour| (colour.image, true)));
         let colour_attachment = staged_colour
             .image
             .as_ref()
-            .map_or(res.colour_image, |image| image.image);
+            .map(|image| image.image)
+            .or_else(|| adopted_colour.map(|colour| colour.image))
+            .unwrap_or(res.colour_image);
         let depth_attachment = staged
             .image
             .as_ref()
-            .map_or(res.depth_image, |image| image.image);
+            .map(|image| image.image)
+            .or_else(|| {
+                planned
+                    .adopt_depth
+                    .then(|| planned.depth_load.expect("adopted depth loads").1)
+            })
+            .unwrap_or(res.depth_image);
         let framebuffer = if res.direct_framebuffer != vk::Framebuffer::null() {
             res.direct_framebuffer
         } else {
@@ -954,7 +1014,8 @@ impl GxmSceneRenderer {
         let colour_ref = staged_colour
             .image
             .as_ref()
-            .map(|image| image.reference(planned.guest_format));
+            .map(|image| image.reference(planned.guest_format))
+            .or(adopted_colour);
         Ok(InFlight {
             planned,
             res,
@@ -1039,11 +1100,55 @@ impl GxmSceneRenderer {
         // it overwrote, sparing this pass's own staged store. A
         // later refusal still discards the staged stores
         // uncommitted and invalidates the named surfaces whole.
+        // In-place loads transfer ownership here, at the
+        // fence, before the retirements below can destroy
+        // the very image this pass rendered into. A
+        // composition source is a live slot, not the
+        // retained store, so its take finds nothing and
+        // commit transfers from that slot instead.
+        let adopted_colour = if planned.adopt_colour {
+            match &planned.start {
+                ColourStart::LoadGpu(colour) => {
+                    self.state.retained.take_gpu(colour.image)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let adopted_depth = if planned.adopt_depth {
+            let (key, image) = planned.depth_load.expect("adopted depth loads");
+            // Take only the store still holding the exact
+            // image this pass rendered into.
+            if self
+                .state
+                .pending_depth
+                .peek(&key)
+                .is_some_and(|held| held.image == image)
+            {
+                self.state.pending_depth.take(&key)
+            } else if self
+                .state
+                .depth
+                .peek(&key)
+                .is_some_and(|held| held.image == image)
+            {
+                self.state.depth.take(&key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        debug_assert!(!planned.adopt_depth || adopted_depth.is_some());
         let destroy_device = d.clone();
         let mut destroy = |old: DepthImage| old.destroy(&destroy_device);
         let mut destroy_colour =
             colour_recycler(&mut self.colour_pool, destroy_device.clone());
-        if let (Some(key), Some(image)) = (planned.depth_store, staged.image.take()) {
+        if let (Some(key), Some(image)) = (
+            planned.depth_store,
+            staged.image.take().or(adopted_depth),
+        ) {
             stage_depth(
                 &mut self.state.pending_depth,
                 &mut self.state.depth,
@@ -1101,7 +1206,7 @@ impl GxmSceneRenderer {
             Vec::new()
         };
         fix_alpha_not_stored(planned.guest_format, &mut pixels);
-        let mut retained = staged_colour.image.take();
+        let mut retained = staged_colour.image.take().or(adopted_colour);
         if let Some(image) = &mut retained {
             image.initialized = true;
         }
@@ -1380,7 +1485,36 @@ impl GxmSceneRenderer {
             // the load pass reads; under multisampling it
             // lands in the seed texture the seed draw writes
             // into every sample inside the pass.
-            if planned.start.loads() {
+            if planned.adopt_colour {
+                // In place: the retained image rests in
+                // transfer-source layout and the load pass
+                // reads it as the attachment directly.
+                colour_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    colour_attachment,
+                );
+            } else if planned.start.seed_direct(planned.samples) {
+                // The retained image binds as the seed
+                // texture itself: shader-readable for the
+                // seed draw, returned after the pass below.
+                if let ColourStart::LoadGpu(colour) = &planned.start {
+                    colour_barrier(
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        colour.image,
+                    );
+                }
+            } else if planned.start.loads() {
                 let multisampled = planned.samples > 1;
                 let image = if multisampled {
                     res.seed_image
@@ -1508,14 +1642,31 @@ impl GxmSceneRenderer {
                         // shader-readable for this pass. The
                         // writer's store barrier states the
                         // write against this read across
-                        // submissions on the same queue.
+                        // submissions on the same queue. A
+                        // directly bound seed image is already
+                        // shader-readable from its seed barrier.
+                        let seeded = planned.start.seed_direct(planned.samples)
+                            && matches!(&planned.start,
+                                ColourStart::LoadGpu(colour) if colour.image == *image);
                         colour_barrier(
-                            vk::PipelineStageFlags::TRANSFER,
+                            if seeded {
+                                vk::PipelineStageFlags::FRAGMENT_SHADER
+                            } else {
+                                vk::PipelineStageFlags::TRANSFER
+                            },
                             vk::PipelineStageFlags::VERTEX_SHADER
                                 | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                            vk::AccessFlags::TRANSFER_READ,
+                            if seeded {
+                                vk::AccessFlags::SHADER_READ
+                            } else {
+                                vk::AccessFlags::TRANSFER_READ
+                            },
                             vk::AccessFlags::SHADER_READ,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            if seeded {
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                            } else {
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                            },
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                             *image,
                         );
@@ -1613,7 +1764,22 @@ impl GxmSceneRenderer {
             // attachment layout for its LOAD operations. The
             // retained image itself stays in transfer-source
             // layout for the next load.
-            if let Some((_, source)) = planned.depth_load {
+            if planned.adopt_depth {
+                // In place, as colour: resting layout to
+                // attachment layout, LOAD reads it there.
+                depth_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    depth_attachment,
+                    depth_aspect(planned.depth_format),
+                );
+            } else if let Some((_, source)) = planned.depth_load {
                 // The retained image rests in transfer-source
                 // layout; this states the store copy's write
                 // against the load copy's read across submissions.
@@ -1965,6 +2131,30 @@ impl GxmSceneRenderer {
                         *image,
                     );
                 }
+            }
+
+            // A directly bound seed image returns to its
+            // resting layout too, unless a direct sample of
+            // the same image already returned it above.
+            if planned.start.seed_direct(planned.samples)
+                && let ColourStart::LoadGpu(colour) = &planned.start
+                && !planned
+                    .textures
+                    .iter()
+                    .zip(&res.textures)
+                    .any(|(texture, (image, _, _))| {
+                        texture.direct && *image == colour.image
+                    })
+            {
+                colour_barrier(
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    colour.image,
+                );
             }
 
             // The colour attachment rests in transfer-source

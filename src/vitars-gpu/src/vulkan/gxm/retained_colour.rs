@@ -131,6 +131,10 @@ pub(super) struct LiveColour {
     pub(super) gpu: Option<ColourRef>,
     pub(super) owned: Option<ColourImage>,
     pub(super) cpu: Option<Arc<[u8]>>,
+    /// This pass rendered in place in an earlier live
+    /// slot's image: that slot's ownership transfers here
+    /// at commit and the earlier slot records nothing.
+    pub(super) adopted_from: Option<usize>,
 }
 
 impl LiveColour {
@@ -141,6 +145,7 @@ impl LiveColour {
             gpu: None,
             owned: None,
             cpu: None,
+            adopted_from: None,
         }
     }
 }
@@ -617,6 +622,20 @@ impl RetainedTargets {
                 seq,
             },
         );
+    }
+
+    /// Take the GPU image held under `key` where it is the
+    /// named handle: an in-place load's ownership transfer
+    /// at its pass's finish, before the colour write
+    /// retires overlapping retained surfaces. The entry
+    /// stays for its CPU snapshot until commit replaces it.
+    pub(super) fn take_gpu(&mut self, image: vk::Image) -> Option<ColourImage> {
+        self.images
+            .values_mut()
+            .find(|entry| {
+                entry.gpu.as_ref().is_some_and(|gpu| gpu.image == image)
+            })
+            .and_then(|entry| entry.gpu.take())
     }
 
     /// Empty the store, destroying every GPU image: the
