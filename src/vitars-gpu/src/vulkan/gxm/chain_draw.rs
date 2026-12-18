@@ -35,6 +35,7 @@ impl GxmSceneRenderer {
             },
             pooled: Vec::new(),
             colour_pool: Vec::new(),
+            chain_timing: (0, std::time::Duration::ZERO, std::time::Duration::ZERO),
         }
     }
 
@@ -897,12 +898,17 @@ impl GxmSceneRenderer {
             }
         }
         // Passes submitted but not yet waited, by target
-        // index: passes queue back to back and their fences
-        // wait together at the chain's end or the first
-        // bookkeeping dependency, instead of stalling the
-        // CPU on every pass in turn. Composition and exact
+        // index: each pass submits as soon as it is recorded,
+        // so the GPU executes it while the CPU plans and
+        // records the next, and their fences wait together
+        // at the chain's end or the first bookkeeping
+        // dependency, instead of stalling the CPU on every
+        // pass in turn. Recording every pass first and
+        // submitting the batch at the end left the GPU idle
+        // for the whole recording. Composition and exact
         // samples queue behind their writer on the GPU.
         let flights: std::cell::RefCell<Vec<(usize, InFlight)>> = std::cell::RefCell::new(Vec::new());
+        let record_started = std::time::Instant::now();
         for (index, scene) in scenes.iter().enumerate() {
             if self.chain_must_drain(scene, &live, &flights.borrow())
                 && let Err(error) =
@@ -1048,6 +1054,24 @@ impl GxmSceneRenderer {
                             slot.standing = standing;
                         }
                     }
+                    // Submit now, not at the chain's end: the
+                    // GPU runs this pass while the CPU plans
+                    // and records the next. Queue order keeps
+                    // every cross-pass barrier edge, and the
+                    // fence still waits at drain.
+                    if let Err(error) =
+                        flush_flights(device, &mut flights.borrow_mut())
+                    {
+                        // A failed submit may never signal its
+                        // fence, so draining could wait forever:
+                        // dropping the flights idles the device
+                        // through their resources instead, before
+                        // anything they name is recycled.
+                        flights.borrow_mut().clear();
+                        self.recycle_live(&mut live);
+                        self.invalidate_chain(scenes);
+                        return Err(error);
+                    }
                 }
                 Ok(Err(reason)) => {
                     if let Err(error) =
@@ -1070,12 +1094,29 @@ impl GxmSceneRenderer {
                 }
             }
         }
+        let recorded = record_started.elapsed();
+        let drain_started = std::time::Instant::now();
         if let Err(error) =
             self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
         {
             self.recycle_live(&mut live);
             self.invalidate_chain(scenes);
             return Err(error);
+        }
+        self.chain_timing.0 += 1;
+        self.chain_timing.1 += recorded;
+        self.chain_timing.2 += drain_started.elapsed();
+        if self.chain_timing.0 >= 30 {
+            let (count, record, drain) = std::mem::replace(
+                &mut self.chain_timing,
+                (0, std::time::Duration::ZERO, std::time::Duration::ZERO),
+            );
+            tracing::info!(
+                target: "vitars::gxm",
+                "gxm vulkan: chain timing over {count} chains: record {:.1}ms drain {:.1}ms avg",
+                record.as_secs_f64() * 1000.0 / f64::from(count),
+                drain.as_secs_f64() * 1000.0 / f64::from(count),
+            );
         }
         // Stored depth-stencil small enough for a CPU reader
         // is read back for guest memory before anything

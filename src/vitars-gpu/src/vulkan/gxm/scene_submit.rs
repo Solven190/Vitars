@@ -290,9 +290,11 @@ pub(super) struct InFlight {
 
 /// Submit every recorded-but-unsubmitted flight in pass order
 /// in one queue submission, fenced by the last: queue order
-/// proves the earlier passes done when that fence signals, so
-/// a chain pays one driver submission instead of one a pass,
-/// and only a CPU materialisation or the chain's end flushes.
+/// proves the earlier passes done when that fence signals.
+/// The chain flushes after each pass it records, so the GPU
+/// executes that pass while the CPU plans the next; a CPU
+/// materialisation flushes first so its copy queues behind
+/// the passes it reads.
 pub(super) fn flush_flights(
     device: &Device,
     flights: &mut [(usize, InFlight)],
@@ -1005,11 +1007,10 @@ impl GxmSceneRenderer {
         // SAFETY: recording continues on the live command buffer.
         unsafe { d.end_command_buffer(command) }?;
 
-        // Recording only: the chain batches its passes into one
-        // queue submission at its first dependency or its end,
-        // instead of a driver submission a pass. `flush_flights`
-        // submits in pass order, so queue order - and every
-        // barrier's cross-submission edge - is unchanged.
+        // Recording only: the caller submits through
+        // `flush_flights` in pass order, so queue order - and
+        // every barrier's cross-submission edge - is unchanged
+        // whether a pass submits at once or with its batch.
         res.command = command;
         let colour_ref = staged_colour
             .image

@@ -376,6 +376,11 @@ pub struct GxmSceneRenderer {
     /// Replaced retained colour images kept for reuse by
     /// shape, so a steady chain allocates none a frame.
     colour_pool: Vec<ColourImage>,
+    /// Chain timing split over the last chains: count,
+    /// planning/recording, final fence drain. Logged every
+    /// 30 chains so a phone log proves whether draw time is
+    /// CPU recording or GPU execution.
+    chain_timing: (u32, std::time::Duration, std::time::Duration),
 }
 
 impl Drop for GxmSceneRenderer {
