@@ -107,10 +107,19 @@ pub(super) struct ColourRef {
 
 /// Whether a guest colour format is F11F11F10, whose
 /// attachment alpha lane is not the surface's: CPU bytes
-/// carry alpha one, so its composition seeds from
-/// materialised bytes rather than the GPU image whole.
+/// carry alpha one, and a composition seed from the GPU
+/// image forces that lane on the GPU instead.
 pub(super) fn alpha_not_stored(guest_format: u32) -> bool {
     guest_format & 0xff80_0000 == 0x2100_0000
+}
+
+/// Whether a GPU seed of `guest_format` held as `kind`
+/// needs its alpha lane forced to one: only the float
+/// attachment spells a lane the guest format never
+/// stored; on a byte attachment the lane is a real byte
+/// the seed carries whole.
+pub(super) fn alpha_fix_needed(guest_format: u32, kind: ColourKind) -> bool {
+    alpha_not_stored(guest_format) && kind == ColourKind::Float16
 }
 
 /// Force the alpha lane CPU bytes of an F11F11F10 surface
@@ -153,14 +162,21 @@ impl LiveColour {
     }
 }
 
-/// A float surface's conversion spelling: its masked colour
-/// base, the colour selector its lanes were packed under,
-/// and the descriptor selector they are read back under.
+/// One surface's conversion spelling: its masked colour
+/// base and the colour selector its lanes were packed
+/// under, the descriptor base format and selector they
+/// are read back under, and whether the retained image
+/// holds halves or bytes. Selectors are normalised at
+/// construction to the values that change the generated
+/// shader, so spellings the shader spells identically
+/// share one cached pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ColourConvertSpec {
     pub(super) surface_base: u32,
     pub(super) colour_selector: u32,
+    pub(super) descriptor_base: u32,
     pub(super) descriptor_selector: u32,
+    pub(super) float_source: bool,
 }
 
 /// One surface's tight rows copied into a byte-view
@@ -180,20 +196,23 @@ pub(super) struct ByteCopy {
 
 /// A sample served by converting retained GPU images in
 /// the consuming scene's own command buffer, queued behind
-/// their writers: a float surface through the conversion
-/// shader that spells its guest quantisation, or a byte
-/// view of identity-encoded surfaces through copies via a
-/// scratch buffer. Neither waits a fence nor crosses to
-/// the CPU, where the overlay reconstruction did both.
+/// their writers: one surface through the conversion
+/// shader that replays its guest encode and the
+/// descriptor's decode, or a byte view of
+/// identity-encoded surfaces through copies via a scratch
+/// buffer, sampled through the descriptor selector's lane
+/// permutation. Neither waits a fence nor crosses to the
+/// CPU, where the overlay reconstruction did both.
 #[derive(Clone)]
 pub(super) enum ConvertBind {
-    Float {
+    Shader {
         spec: ColourConvertSpec,
         source: ColourRef,
     },
     Byte {
         copies: Vec<ByteCopy>,
         row_bytes: u32,
+        selector: u32,
     },
 }
 
@@ -213,7 +232,7 @@ pub(super) enum SampleBind {
 /// a refusal the reconstruction would not have made.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ConvertSupport {
-    pub(super) float: bool,
+    pub(super) shader: bool,
     pub(super) byte: bool,
 }
 
@@ -576,9 +595,8 @@ impl RetainedTargets {
     /// when one is held under that exact identity, and from
     /// `clear` when the image is new or the clear-every-frame
     /// knob asks for the old behaviour. An F11F11F10 surface
-    /// seeds from materialised bytes, whose alpha lane is
-    /// the one its readback always carried; the caller
-    /// materialises those first.
+    /// seeds from the GPU image like any other; the seed
+    /// forces its unstored alpha lane to one on the GPU.
     pub(super) fn start(
         &mut self,
         key: RetainedKey,
@@ -591,12 +609,7 @@ impl RetainedTargets {
         match self.images.get_mut(&key) {
             Some(image) => {
                 image.touched = self.frame;
-                if alpha_not_stored(key.4) {
-                    match &image.cpu {
-                        Some(cpu) => ColourStart::LoadCpu(cpu.clone()),
-                        None => ColourStart::Clear(clear),
-                    }
-                } else if let Some(gpu) = &image.gpu {
+                if let Some(gpu) = &image.gpu {
                     ColourStart::LoadGpu(gpu.reference(key.4))
                 } else if let Some(cpu) = &image.cpu {
                     ColourStart::LoadCpu(cpu.clone())

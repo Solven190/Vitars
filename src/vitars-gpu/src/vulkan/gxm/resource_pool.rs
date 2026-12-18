@@ -131,7 +131,7 @@ pub(super) fn scene_needs(
         .iter()
         .filter(|texture| {
             texture.depth_sample.is_some()
-                || matches!(texture.colour_sample, Some(ColourSamplePlan::Float { .. }))
+                || matches!(texture.colour_sample, Some(ColourSamplePlan::Shader { .. }))
         })
         .count() as u32;
     let convert_images: u32 = planned
@@ -143,7 +143,9 @@ pub(super) fn scene_needs(
         + planned
             .textures
             .iter()
-            .filter(|texture| matches!(texture.colour_sample, Some(ColourSamplePlan::Float { .. })))
+            .filter(|texture| {
+                matches!(texture.colour_sample, Some(ColourSamplePlan::Shader { .. }))
+            })
             .count() as u32;
     // Byte-view conversions stage through the readback
     // buffer before the pass; a readback copy recorded

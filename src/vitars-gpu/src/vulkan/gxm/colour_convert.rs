@@ -1,106 +1,549 @@
-//! Converting a retained float surface to the guest texel
-//! its own texture form declares, on the GPU.
+//! Converting a retained surface to the guest texel a
+//! descriptor declares over it, on the GPU.
 //!
-//! The retained image holds halves whatever the guest
-//! format packed, so no view spells the guest texel and a
+//! The retained image holds halves or bytes whatever the
+//! guest format packed, so no view spells the guest texel
+//! where the format packs, drops or permutes lanes, and a
 //! direct bind would invent values the overlay never
 //! spelled: HDR past one, a garbage alpha lane, lanes the
 //! format drops. The conversion shader instead replays
-//! the overlay's encode-then-decode quantisation exactly -
-//! pack each lane as the guest format packs it, decode it
-//! back, clamp to the byte - so the sampled image is the
-//! reconstruction, produced where the surface already
-//! rests instead of across a fence wait and the CPU.
+//! the overlay per texel exactly - encode the attachment
+//! lane into the surface format's guest bytes as the CPU
+//! encode spells it, decode those bytes under the
+//! descriptor's base format and selector as the CPU
+//! decode spells it, clamp to the byte - so the sampled
+//! image is the reconstruction, produced where the
+//! surface already rests instead of across a fence wait
+//! and the CPU. A byte surface reads through its UNORM
+//! view, so an sRGB surface's raw bytes recover exactly
+//! as the readback held them.
 
 use super::*;
 
-/// The channel routing a conversion writes, as a WGSL
-/// expression over the loaded texel `c`: each lane first
-/// quantised as its guest format spells it, then routed
-/// as the descriptor selector reads it.
-fn colour_convert_routing(spec: ColourConvertSpec) -> String {
+/// Memory-order lanes whose SWIZZLE4 decode is the
+/// attachment's RGBA, as the CPU encode names them.
+fn inverse_swizzle4_lanes(sel: u32) -> [&'static str; 4] {
+    match sel {
+        1 => ["b", "g", "r", "a"],
+        2 => ["a", "b", "g", "r"],
+        3 => ["a", "r", "g", "b"],
+        _ => ["r", "g", "b", "a"],
+    }
+}
+
+/// WGSL statements spelling the low `bytes` of `word` as
+/// the guest bytes `g0` and up, little-endian as guest
+/// memory holds them.
+fn guest_bytes(word: &str, bytes: usize) -> String {
+    let mut out = format!("let w = {word};\n");
+    for i in 0..bytes {
+        if i == 0 {
+            out.push_str("g0 = w & 0xffu;\n");
+        } else {
+            out.push_str(&format!("g{i} = (w >> {}u) & 0xffu;\n", i * 8));
+        }
+    }
+    out
+}
+
+/// The encode half of a conversion: WGSL statements
+/// writing the surface format's guest bytes into `g0`
+/// and up, from the byte lanes `r`..`a` a byte surface
+/// recovered or the halves `c` a float surface loaded,
+/// mirroring the CPU encode table lane for lane.
+fn colour_encode_wgsl(spec: ColourConvertSpec) -> String {
     let cs = spec.colour_selector;
-    let ts = spec.descriptor_selector;
-    // SWIZZLE1 over one quantised lane, as the CPU decode
-    // spells it.
-    let swizzle1 = |lane: &str| match ts {
-        0 => format!("vec4<f32>({lane}, 0.0, 0.0, 1.0)"),
-        1 => format!("vec4<f32>({lane}, 0.0, 0.0, 0.0)"),
-        2 => format!("vec4<f32>({lane}, 1.0, 1.0, 1.0)"),
-        3 => format!("vec4<f32>({lane}, {lane}, {lane}, {lane})"),
-        4 => format!("vec4<f32>({lane}, {lane}, {lane}, 0.0)"),
-        5 => format!("vec4<f32>({lane}, {lane}, {lane}, 1.0)"),
-        6 => format!("vec4<f32>(0.0, 0.0, 0.0, {lane})"),
-        _ => format!("vec4<f32>(1.0, 1.0, 1.0, {lane})"),
-    };
-    // SWIZZLE2 over two quantised lanes.
-    let swizzle2 = |r: &str, g: &str| match ts {
-        1 => format!("vec4<f32>({r}, {g}, 0.0, 0.0)"),
-        2 => format!("vec4<f32>({r}, {r}, {r}, {g})"),
-        3 => format!("vec4<f32>({g}, {g}, {g}, {r})"),
-        4 => format!("vec4<f32>({r}, {g}, {r}, {g})"),
-        5 => format!("vec4<f32>({g}, {r}, 0.0, 0.0)"),
-        _ => format!("vec4<f32>({r}, {g}, 0.0, 1.0)"),
-    };
+    if spec.float_source {
+        return match spec.surface_base {
+            // F16 and F16F16 carry their halves' bits.
+            0xF000_0000 => guest_bytes("half_bits(c.r)", 2),
+            0x0080_0000 => guest_bytes("half_bits(c.r) | (half_bits(c.g) << 16u)", 4),
+            // F32 carries the widened red lane's bits.
+            0x1080_0000 => guest_bytes("bitcast<u32>(c.r)", 4),
+            // F11F11F10: selector 1 puts red in the 10-bit
+            // lane at the top; alpha is not stored.
+            0x2100_0000 => {
+                let (l0, l1, l2) = if cs == 1 {
+                    ("c.b", "c.g", "c.r")
+                } else {
+                    ("c.r", "c.g", "c.b")
+                };
+                guest_bytes(
+                    &format!(
+                        "packed_word({l0}, 6u) | (packed_word({l1}, 6u) << 11u) \
+                         | (packed_word({l2}, 5u) << 22u)"
+                    ),
+                    4,
+                )
+            }
+            // U2F10F10F10 under a 2-bit unorm alpha, red
+            // at the top under selector 1.
+            _ => {
+                let (hi, mid, lo) = if cs == 1 {
+                    ("c.r", "c.g", "c.b")
+                } else {
+                    ("c.b", "c.g", "c.r")
+                };
+                guest_bytes(
+                    &format!(
+                        "(u32(floor(clamped(c.a) * 3.0 + 0.5)) << 30u) \
+                         | (packed_word({hi}, 5u) << 20u) \
+                         | (packed_word({mid}, 5u) << 10u) | packed_word({lo}, 5u)"
+                    ),
+                    4,
+                )
+            }
+        };
+    }
     match spec.surface_base {
-        // F16 and F32 carry the red lane alone.
-        0xF000_0000 | 0x1080_0000 => swizzle1("byte(c.r)"),
-        // F16F16 carries red and green.
-        0x0080_0000 => swizzle2("byte(c.r)", "byte(c.g)"),
-        // F11F11F10: the 10-bit lane is the one the colour
-        // selector put at the top - red under selector 1,
-        // blue otherwise - and the descriptor selector
-        // swaps red and blue back where only one of them
-        // is selector 1, as the CPU encode and decode read
-        // every other selector as the unswapped order.
-        // Alpha is not stored; the guest texel is opaque.
-        0x2100_0000 => {
-            let (r_mant, b_mant) = if cs == 1 { (5, 6) } else { (6, 5) };
-            let r = format!("packed(c.r, {r_mant}u)");
-            let b = format!("packed(c.b, {b_mant}u)");
-            if (cs == 1) == (ts == 1) {
-                format!("vec4<f32>({r}, packed(c.g, 6u), {b}, 1.0)")
+        // Four byte lanes permuted by the selector.
+        0x0000_0000 | 0xD080_0000 | 0xE080_0000 => {
+            let lanes = inverse_swizzle4_lanes(cs);
+            format!(
+                "g0 = {}; g1 = {}; g2 = {}; g3 = {};\n",
+                lanes[0], lanes[1], lanes[2], lanes[3]
+            )
+        }
+        // U8U8U8: BGR at selector 0, RGB at 1.
+        0x1000_0000 => {
+            if cs == 1 {
+                "g0 = b; g1 = g; g2 = r;\n".to_string()
             } else {
-                format!("vec4<f32>({b}, packed(c.g, 6u), {r}, 1.0)")
+                "g0 = r; g1 = g; g2 = b;\n".to_string()
             }
         }
-        // U2F10F10F10: three 10-bit lanes under a 2-bit
-        // unorm alpha, red at the top under selector 1.
-        _ => {
-            let alpha = "floor(clamped(c.a) * 3.0 + 0.5) / 3.0";
-            if (cs == 1) == (ts == 1) {
-                format!("vec4<f32>(packed(c.r, 5u), packed(c.g, 5u), packed(c.b, 5u), {alpha})")
+        // U5U6U5.
+        0x3000_0000 => {
+            let (hi, lo) = if cs == 0 { ("b", "r") } else { ("r", "b") };
+            guest_bytes(
+                &format!(
+                    "(quantise({hi}, 31u) << 11u) | (quantise(g, 63u) << 5u) \
+                     | quantise({lo}, 31u)"
+                ),
+                2,
+            )
+        }
+        // U1U5U5U5.
+        0x4000_0000 => {
+            let (hi, mid, lo) = if cs == 1 {
+                ("r", "g", "b")
             } else {
-                format!("vec4<f32>(packed(c.b, 5u), packed(c.g, 5u), packed(c.r, 5u), {alpha})")
-            }
+                ("b", "g", "r")
+            };
+            guest_bytes(
+                &format!(
+                    "(quantise(a, 1u) << 15u) | (quantise({hi}, 31u) << 10u) \
+                     | (quantise({mid}, 31u) << 5u) | quantise({lo}, 31u)"
+                ),
+                2,
+            )
+        }
+        // U4U4U4U4: nibble lanes in memory order.
+        0x5000_0000 => {
+            let lanes = inverse_swizzle4_lanes(cs);
+            guest_bytes(
+                &format!(
+                    "quantise({}, 15u) | (quantise({}, 15u) << 4u) \
+                     | (quantise({}, 15u) << 8u) | (quantise({}, 15u) << 12u)",
+                    lanes[0], lanes[1], lanes[2], lanes[3]
+                ),
+                2,
+            )
+        }
+        // U8U3U3U2: lanes MSB to LSB 8/3/3/2.
+        0x6000_0000 => {
+            let lanes = inverse_swizzle4_lanes(cs);
+            guest_bytes(
+                &format!(
+                    "({} << 8u) | (quantise({}, 7u) << 5u) \
+                     | (quantise({}, 7u) << 2u) | quantise({}, 3u)",
+                    lanes[3], lanes[2], lanes[1], lanes[0]
+                ),
+                2,
+            )
+        }
+        // The float formats on a byte attachment, the
+        // spelling with float targets turned off.
+        0xF000_0000 => guest_bytes("half_bits(f32(r) / 255.0)", 2),
+        0x0080_0000 => guest_bytes(
+            "half_bits(f32(r) / 255.0) | (half_bits(f32(g) / 255.0) << 16u)",
+            4,
+        ),
+        0x1080_0000 => guest_bytes("bitcast<u32>(f32(r) / 255.0)", 4),
+        // S16 and S16S16: the positive half the decoder
+        // maps back onto the byte range, as `quantise`
+        // spells the CPU's signed-normalised lane.
+        0x2080_0000 => guest_bytes("quantise(r, 32767u)", 2),
+        0x3080_0000 => guest_bytes("quantise(r, 32767u) | (quantise(g, 32767u) << 16u)", 4),
+        // U16 and U16U16.
+        0x4080_0000 => guest_bytes("r * 257u", 2),
+        0x5080_0000 => guest_bytes("(r * 257u) | ((g * 257u) << 16u)", 4),
+        // U2U10U10U10.
+        0x6080_0000 => {
+            let (hi, mid, lo) = if cs == 1 {
+                ("r", "g", "b")
+            } else {
+                ("b", "g", "r")
+            };
+            guest_bytes(
+                &format!(
+                    "(quantise(a, 3u) << 30u) | (quantise({hi}, 1023u) << 20u) \
+                     | (quantise({mid}, 1023u) << 10u) | quantise({lo}, 1023u)"
+                ),
+                4,
+            )
+        }
+        // U8 and S8 take red, in memory order.
+        0x8080_0000 | 0x9080_0000 => "g0 = r;\n".to_string(),
+        // S5S5U6: signed 5-bit lanes over a 6-bit lane.
+        0xA080_0000 => {
+            let (hi, lo) = if cs == 1 { ("r", "b") } else { ("b", "r") };
+            guest_bytes(
+                &format!("(signed5({hi}) << 11u) | (signed5(g) << 6u) | quantise({lo}, 63u)"),
+                2,
+            )
+        }
+        // U8U8 in memory order; S8S8 quantised as the
+        // CPU's signed-normalised byte lane.
+        0xB080_0000 => "g0 = r; g1 = g;\n".to_string(),
+        0xC080_0000 => "g0 = quantise(r, 127u); g1 = quantise(g, 127u);\n".to_string(),
+        // F11F11F10 from bytes.
+        0x2100_0000 => {
+            let (l0, l1, l2) = if cs == 1 {
+                ("b", "g", "r")
+            } else {
+                ("r", "g", "b")
+            };
+            guest_bytes(
+                &format!(
+                    "packed_word(f32({l0}) / 255.0, 6u) \
+                     | (packed_word(f32({l1}) / 255.0, 6u) << 11u) \
+                     | (packed_word(f32({l2}) / 255.0, 5u) << 22u)"
+                ),
+                4,
+            )
+        }
+        // SE5M9M9M9: the finest shared exponent the
+        // largest channel fits, as the CPU encode walks
+        // it, so the decode lands nearest the bytes.
+        0x3100_0000 => {
+            let lanes = if cs == 1 {
+                ["b", "g", "r"]
+            } else {
+                ["r", "g", "b"]
+            };
+            format!(
+                "var se5 = 0u;\n\
+                 for (var exp = 0u; exp <= 31u; exp++) {{\n\
+                     let scale = exp2(24.0 - f32(exp));\n\
+                     let m0 = u32(floor(f32({}) / 255.0 * scale + 0.5));\n\
+                     let m1 = u32(floor(f32({}) / 255.0 * scale + 0.5));\n\
+                     let m2 = u32(floor(f32({}) / 255.0 * scale + 0.5));\n\
+                     if (m0 <= 0x1ffu && m1 <= 0x1ffu && m2 <= 0x1ffu) {{\n\
+                         se5 = (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;\n\
+                         break;\n\
+                     }}\n\
+                 }}\n\
+                 {}",
+                lanes[0],
+                lanes[1],
+                lanes[2],
+                guest_bytes("se5", 4)
+            )
+        }
+        // U2F10F10F10 from bytes: the lane word whose
+        // decode is nearest the byte, ties to the
+        // smaller word, as the CPU tables it.
+        _ => {
+            let (hi, mid, lo) = if cs == 1 {
+                ("r", "g", "b")
+            } else {
+                ("b", "g", "r")
+            };
+            guest_bytes(
+                &format!(
+                    "(quantise(a, 3u) << 30u) | (ten_bit_nearest({hi}) << 20u) \
+                     | (ten_bit_nearest({mid}) << 10u) | ten_bit_nearest({lo})"
+                ),
+                4,
+            )
         }
     }
 }
 
+/// SWIZZLE1 over one decoded lane, as the CPU decode
+/// spells it.
+fn swizzle1_wgsl(lane: &str, sel: u32) -> String {
+    match sel {
+        0 => format!("vec4<u32>({lane}, 0u, 0u, 255u)"),
+        1 => format!("vec4<u32>({lane}, 0u, 0u, 0u)"),
+        2 => format!("vec4<u32>({lane}, 255u, 255u, 255u)"),
+        3 => format!("vec4<u32>({lane}, {lane}, {lane}, {lane})"),
+        4 => format!("vec4<u32>({lane}, {lane}, {lane}, 0u)"),
+        5 => format!("vec4<u32>({lane}, {lane}, {lane}, 255u)"),
+        6 => format!("vec4<u32>(0u, 0u, 0u, {lane})"),
+        _ => format!("vec4<u32>(255u, 255u, 255u, {lane})"),
+    }
+}
+
+/// SWIZZLE2 over two decoded lanes.
+fn swizzle2_wgsl(r: &str, g: &str, sel: u32) -> String {
+    match sel {
+        1 => format!("vec4<u32>({r}, {g}, 0u, 0u)"),
+        2 => format!("vec4<u32>({r}, {r}, {r}, {g})"),
+        3 => format!("vec4<u32>({g}, {g}, {g}, {r})"),
+        4 => format!("vec4<u32>({r}, {g}, {r}, {g})"),
+        5 => format!("vec4<u32>({g}, {r}, 0u, 0u)"),
+        _ => format!("vec4<u32>({r}, {g}, 0u, 255u)"),
+    }
+}
+
+/// SWIZZLE4 over memory-order lanes.
+fn swizzle4_wgsl(lanes: [&str; 4], sel: u32) -> String {
+    let [b0, b1, b2, b3] = lanes;
+    match sel {
+        1 => format!("vec4<u32>({b2}, {b1}, {b0}, {b3})"),
+        2 => format!("vec4<u32>({b3}, {b2}, {b1}, {b0})"),
+        3 => format!("vec4<u32>({b1}, {b2}, {b3}, {b0})"),
+        _ => format!("vec4<u32>({b0}, {b1}, {b2}, {b3})"),
+    }
+}
+
+/// The decode half of a conversion: a WGSL expression
+/// over the guest bytes `g0`..`g3` and their words `w16`
+/// and `w32`, spelling the descriptor texel's bytes as
+/// the CPU decode table spells them, truncations and
+/// roundings included.
+fn colour_decode_wgsl(spec: ColourConvertSpec) -> String {
+    let ts = spec.descriptor_selector;
+    match spec.descriptor_base {
+        // U8U8U8 / S8S8S8: opaque, BGR at selector 0.
+        0x98 | 0x99 => {
+            if ts == 1 {
+                "vec4<u32>(g2, g1, g0, 255u)".to_string()
+            } else {
+                "vec4<u32>(g0, g1, g2, 255u)".to_string()
+            }
+        }
+        // Two 16-bit lanes: U16U16 / S16S16 / F16F16.
+        0x0f..=0x11 => {
+            let lane = |raw: &str| match spec.descriptor_base {
+                0x0f => format!("unorm16_byte({raw})"),
+                0x10 => format!("snorm16_byte({raw})"),
+                _ => format!("clamp_byte(half_value({raw}))"),
+            };
+            swizzle2_wgsl(&lane("w16"), &lane("(w32 >> 16u)"), ts)
+        }
+        // Single 32-bit lane: F32 / F32M / U32 / S32.
+        0x12 | 0x13 | 0x17 | 0x18 => {
+            let lane = match spec.descriptor_base {
+                0x12 => "clamp_byte(bitcast<f32>(w32))",
+                0x13 => "clamp_byte(abs(bitcast<f32>(w32)))",
+                0x17 => "clamp_byte(f32(w32) / 4294967295.0)",
+                _ => "clamp_byte(max(f32(bitcast<i32>(w32)) / 2147483647.0, 0.0))",
+            };
+            swizzle1_wgsl(lane, ts)
+        }
+        // X8U24: stencil byte over 24-bit depth.
+        0x15 => {
+            let d = "u32(floor(f32(w32 & 0xffffffu) / 16777215.0 * 255.0 + 0.5))";
+            if ts == 1 {
+                format!("vec4<u32>({d}, w32 >> 24u, 0u, 255u)")
+            } else {
+                format!("vec4<u32>(w32 >> 24u, {d}, 0u, 255u)")
+            }
+        }
+        // U2U10U10U10, its lanes rounded to the byte.
+        0x0e => {
+            let ten = |sh: u32| {
+                format!("u32(floor(f32((w32 >> {sh}u) & 0x3ffu) / 1023.0 * 255.0 + 0.5))")
+            };
+            let a = "((w32 >> 30u) & 0x3u) * 85u";
+            if ts == 1 {
+                format!("vec4<u32>({}, {}, {}, {a})", ten(20), ten(10), ten(0))
+            } else {
+                format!("vec4<u32>({}, {}, {}, {a})", ten(0), ten(10), ten(20))
+            }
+        }
+        // U2F10F10F10.
+        0x9a => {
+            let ten = |sh: u32| format!("ten_bit_byte((w32 >> {sh}u) & 0x3ffu)");
+            let a = "((w32 >> 30u) & 0x3u) * 85u";
+            if ts == 1 {
+                format!("vec4<u32>({}, {}, {}, {a})", ten(20), ten(10), ten(0))
+            } else {
+                format!("vec4<u32>({}, {}, {}, {a})", ten(0), ten(10), ten(20))
+            }
+        }
+        // F11F11F10: opaque, the 10-bit lane at the top.
+        0x1a => {
+            let c0 = "f11_byte(w32 & 0x7ffu, 6u)";
+            let c1 = "f11_byte((w32 >> 11u) & 0x7ffu, 6u)";
+            let c2 = "f11_byte((w32 >> 22u) & 0x3ffu, 5u)";
+            if ts == 1 {
+                format!("vec4<u32>({c2}, {c1}, {c0}, 255u)")
+            } else {
+                format!("vec4<u32>({c0}, {c1}, {c2}, 255u)")
+            }
+        }
+        // SE5M9M9M9 under its shared exponent.
+        0x19 => {
+            let m = |sh: u32| format!("se5_byte((w32 >> {sh}u) & 0x1ffu, w32 >> 27u)");
+            if ts == 1 {
+                format!("vec4<u32>({}, {}, {}, 255u)", m(18), m(9), m(0))
+            } else {
+                format!("vec4<u32>({}, {}, {}, 255u)", m(0), m(9), m(18))
+            }
+        }
+        // Four byte lanes: U8U8U8U8 and its siblings.
+        0x0c | 0x0d | 0x14 | 0x16 => swizzle4_wgsl(["g0", "g1", "g2", "g3"], ts),
+        // U8U3U3U2, its packed lanes truncated to the byte.
+        0x03 => swizzle4_wgsl(
+            [
+                "((w16 & 0x3u) * 255u) / 3u",
+                "(((w16 >> 2u) & 0x7u) * 255u) / 7u",
+                "(((w16 >> 5u) & 0x7u) * 255u) / 7u",
+                "w16 >> 8u",
+            ],
+            ts,
+        ),
+        // S5S5U6.
+        0x06 => {
+            let hi = "s5_byte((w16 >> 11u) & 0x1fu)";
+            let mid = "s5_byte((w16 >> 6u) & 0x1fu)";
+            let lo = "((w16 & 0x3fu) * 255u) / 63u";
+            if ts == 1 {
+                format!("vec4<u32>({hi}, {mid}, {lo}, 255u)")
+            } else {
+                format!("vec4<u32>({lo}, {mid}, {hi}, 255u)")
+            }
+        }
+        // Two byte lanes: U8U8 / S8S8.
+        0x07 | 0x08 => {
+            if spec.descriptor_base == 0x08 {
+                swizzle2_wgsl("s8_byte(g0)", "s8_byte(g1)", ts)
+            } else {
+                swizzle2_wgsl("g0", "g1", ts)
+            }
+        }
+        // Single 16-bit lane: U16 / S16 / F16.
+        0x09..=0x0b => {
+            let lane = match spec.descriptor_base {
+                0x09 => "unorm16_byte(w16)",
+                0x0a => "snorm16_byte(w16)",
+                _ => "clamp_byte(half_value(w16))",
+            };
+            swizzle1_wgsl(lane, ts)
+        }
+        // U1U5U5U5, its lanes truncated to the byte.
+        0x04 => {
+            let a = "select(0u, 255u, (w16 & 0x8000u) != 0u)";
+            let hi = "(((w16 >> 10u) & 0x1fu) * 255u) / 31u";
+            let mid = "(((w16 >> 5u) & 0x1fu) * 255u) / 31u";
+            let lo = "((w16 & 0x1fu) * 255u) / 31u";
+            if ts == 1 {
+                format!("vec4<u32>({hi}, {mid}, {lo}, {a})")
+            } else {
+                format!("vec4<u32>({lo}, {mid}, {hi}, {a})")
+            }
+        }
+        // U5U6U5, truncated the same way.
+        0x05 => {
+            let hi = "(((w16 >> 11u) & 0x1fu) * 255u) / 31u";
+            let g = "(((w16 >> 5u) & 0x3fu) * 255u) / 63u";
+            let lo = "((w16 & 0x1fu) * 255u) / 31u";
+            if ts == 0 {
+                format!("vec4<u32>({lo}, {g}, {hi}, 255u)")
+            } else {
+                format!("vec4<u32>({hi}, {g}, {lo}, 255u)")
+            }
+        }
+        // U4U4U4U4 nibble lanes in memory order.
+        0x02 => swizzle4_wgsl(
+            [
+                "((w16 & 0xfu) * 255u) / 15u",
+                "(((w16 >> 4u) & 0xfu) * 255u) / 15u",
+                "(((w16 >> 8u) & 0xfu) * 255u) / 15u",
+                "(((w16 >> 12u) & 0xfu) * 255u) / 15u",
+            ],
+            ts,
+        ),
+        // Single byte lane: U8 / S8, the raw byte routed.
+        0x00 | 0x01 => swizzle1_wgsl("g0", ts),
+        // A spelling the eligibility gate never builds:
+        // the CPU decode's own refusal colour.
+        _ => "vec4<u32>(255u, 0u, 255u, 255u)".to_string(),
+    }
+}
+
 /// The conversion shader for one spec: a fullscreen
-/// triangle loading each texel of the retained float
-/// surface and writing the guest texel the binding
-/// declares, quantised as the CPU reconstruction spells
-/// it. Pre-rounding to the byte in the shader makes the
+/// triangle loading each texel of the retained surface
+/// and writing the guest texel the binding declares,
+/// quantised as the CPU reconstruction spells it.
+/// Pre-rounding to the byte in the shader makes the
 /// UNORM store exact whatever the hardware conversion's
 /// tie rule; `floor(x + 0.5)` rounds half away from zero
-/// as the CPU decode does, where WGSL `round` would take
+/// as the CPU tables do, where WGSL `round` would take
 /// ties to even.
 pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
+    // A byte surface's lanes recover exactly from the
+    // normalised load: the byte over 255, scaled back
+    // and rounded, is the byte the readback held.
+    let lanes = if spec.float_source {
+        String::new()
+    } else {
+        "let r = u32(floor(clamped(c.r) * 255.0 + 0.5));\n\
+         let g = u32(floor(clamped(c.g) * 255.0 + 0.5));\n\
+         let b = u32(floor(clamped(c.b) * 255.0 + 0.5));\n\
+         let a = u32(floor(clamped(c.a) * 255.0 + 0.5));\n"
+            .to_string()
+    };
+    // The byte-source U2F10 encode tables its nearest
+    // word per byte, exactly as the CPU encode does: a
+    // search per lane per texel would cost more than the
+    // materialisation the conversion replaces.
+    let ten_table = if !spec.float_source && spec.surface_base == 0x4100_0000 {
+        let words: Vec<String> = ten_bit_nearest()
+            .iter()
+            .map(|word| format!("{word}u"))
+            .collect();
+        format!(
+            "const TEN_BIT_NEAREST: array<u32, 256> = array<u32, 256>({});\n\
+             fn ten_bit_nearest(c: u32) -> u32 {{ return TEN_BIT_NEAREST[c]; }}\n",
+            words.join(", ")
+        )
+    } else {
+        String::new()
+    };
     format!(
         "@group(0) @binding(0) var src_tex: texture_2d<f32>;\n\
+         {ten_table}\
          fn clamped(v: f32) -> f32 {{\n\
              return min(select(0.0, v, v > 0.0), 1.0);\n\
          }}\n\
-         fn byte(v: f32) -> f32 {{\n\
-             return floor(clamped(v) * 255.0 + 0.5) / 255.0;\n\
+         fn clamp_byte(v: f32) -> u32 {{\n\
+             return u32(floor(clamped(v) * 255.0 + 0.5));\n\
          }}\n\
-         fn packed(v: f32, mant: u32) -> f32 {{\n\
-             if (!(v > 0.0)) {{ return 0.0; }}\n\
+         fn quantise(c: u32, max: u32) -> u32 {{\n\
+             return (c * max + 127u) / 255u;\n\
+         }}\n\
+         fn signed5(c: u32) -> u32 {{\n\
+             let x = (f32(c) / 255.0 * 2.0 - 1.0) * 15.0;\n\
+             let s = i32(sign(x) * floor(abs(x) + 0.5));\n\
+             return u32(clamp(s, -15, 15)) & 0x1fu;\n\
+         }}\n\
+         fn half_bits(v: f32) -> u32 {{\n\
+             return pack2x16float(vec2<f32>(v, 0.0)) & 0xffffu;\n\
+         }}\n\
+         fn half_value(bits: u32) -> f32 {{\n\
+             return unpack2x16float(bits).x;\n\
+         }}\n\
+         fn packed_word(v: f32, mant: u32) -> u32 {{\n\
+             if (!(v > 0.0)) {{ return 0u; }}\n\
              let max_finite = (30u << mant) | ((1u << mant) - 1u);\n\
              let bits = bitcast<u32>(v);\n\
              let exp = i32((bits >> 23u) & 0xffu) - 112;\n\
-             if (exp >= 31) {{ return byte(decode_packed(max_finite, mant)); }}\n\
+             if (exp >= 31) {{ return max_finite; }}\n\
              let frac = bits & 0x7fffffu;\n\
              var full: u32;\n\
              var shift: u32;\n\
@@ -109,18 +552,54 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
                  shift = 23u - mant;\n\
              }} else {{\n\
                  let s = i32(23u - mant) + 1 - exp;\n\
-                 if (s >= 32) {{ return 0.0; }}\n\
+                 if (s >= 32) {{ return 0u; }}\n\
                  full = frac | 0x800000u;\n\
                  shift = u32(s);\n\
              }}\n\
-             let u = min((full + (1u << (shift - 1u))) >> shift, max_finite);\n\
-             return byte(decode_packed(u, mant));\n\
+             return min((full + (1u << (shift - 1u))) >> shift, max_finite);\n\
          }}\n\
-         fn decode_packed(u: u32, mant: u32) -> f32 {{\n\
-             let exp = u >> mant;\n\
-             let frac = f32(u & ((1u << mant) - 1u)) / f32(1u << mant);\n\
-             if (exp == 0u) {{ return frac * 0.00006103515625; }}\n\
-             return (1.0 + frac) * exp2(f32(exp) - 15.0);\n\
+         fn ten_bit_byte(bits: u32) -> u32 {{\n\
+             let exp = bits >> 5u;\n\
+             let mant = bits & 0x1fu;\n\
+             var v: f32;\n\
+             if (exp == 0u) {{\n\
+                 v = f32(mant) * exp2(-19.0);\n\
+             }} else {{\n\
+                 v = (1.0 + f32(mant) / 32.0) * exp2(f32(exp) - 15.0);\n\
+             }}\n\
+             return clamp_byte(v);\n\
+         }}\n\
+         fn f11_byte(bits: u32, mant: u32) -> u32 {{\n\
+             let exp = bits >> mant;\n\
+             let frac = f32(bits & ((1u << mant) - 1u)) / f32(1u << mant);\n\
+             var v: f32;\n\
+             if (exp == 0u) {{\n\
+                 v = frac * exp2(-14.0);\n\
+             }} else {{\n\
+                 v = (1.0 + frac) * exp2(f32(exp) - 15.0);\n\
+             }}\n\
+             return clamp_byte(v);\n\
+         }}\n\
+         fn se5_byte(m: u32, exp: u32) -> u32 {{\n\
+             return clamp_byte(f32(m) * exp2(f32(exp) - 24.0));\n\
+         }}\n\
+         fn unorm16_byte(raw: u32) -> u32 {{\n\
+             return (raw * 255u + 32767u) / 65535u;\n\
+         }}\n\
+         fn snorm16_byte(raw: u32) -> u32 {{\n\
+             let v = bitcast<i32>(raw << 16u) >> 16u;\n\
+             if (v <= 0) {{ return 0u; }}\n\
+             return (u32(v) * 255u + 16383u) / 32767u;\n\
+         }}\n\
+         fn s5_byte(v: u32) -> u32 {{\n\
+             var s = i32(v);\n\
+             if ((v & 0x10u) != 0u) {{ s -= 32; }}\n\
+             let x = clamp(f32(s) / 15.0, -1.0, 1.0) * 0.5 + 0.5;\n\
+             return u32(floor(x * 255.0 + 0.5));\n\
+         }}\n\
+         fn s8_byte(b: u32) -> u32 {{\n\
+             let s = bitcast<i32>(b << 24u) >> 24u;\n\
+             return clamp_byte(f32(s) / 127.0);\n\
          }}\n\
          @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
              let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
@@ -128,204 +607,226 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
          }}\n\
          @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
              let c = textureLoad(src_tex, vec2<i32>(pos.xy), 0);\n\
-             return {};\n\
+             {lanes}\
+             var g0 = 0u;\n\
+             var g1 = 0u;\n\
+             var g2 = 0u;\n\
+             var g3 = 0u;\n\
+             {encode}\
+             let w16 = g0 | (g1 << 8u);\n\
+             let w32 = w16 | (g2 << 16u) | (g3 << 24u);\n\
+             return vec4<f32>({decode}) / 255.0;\n\
          }}\n",
-        colour_convert_routing(spec)
+        encode = colour_encode_wgsl(spec),
+        decode = colour_decode_wgsl(spec),
     )
 }
 
 impl GxmSceneRenderer {
     /// The cached conversion pipeline for `spec`, creating
-    /// it on a miss. Creation failure frees exactly what
-    /// was made.
+    /// it on a miss. Substitution probes this first, so by
+    /// planning the pipeline is held and this only answers
+    /// its index.
     pub(super) fn colour_convert(
         &mut self,
         device: &Device,
         spec: ColourConvertSpec,
     ) -> PlanResult<usize> {
-        if let Some(index) = self
-            .state
-            .colour_converts
-            .iter()
-            .position(|convert| convert.spec == spec)
-        {
-            return Ok(index);
+        colour_convert_pipeline(
+            &mut self.state.colour_converts,
+            self.state.pipeline_cache,
+            device,
+            spec,
+        )
+    }
+}
+
+/// The cached conversion pipeline for `spec` in
+/// `converts`, creating it on a miss. Creation failure
+/// frees exactly what was made; the caller at
+/// substitution reads any failure as "keep the CPU
+/// reconstruction", never a refusal the reconstruction
+/// would not have made.
+pub(super) fn colour_convert_pipeline(
+    converts: &mut Vec<CachedColourConvert>,
+    pipeline_cache: vk::PipelineCache,
+    device: &Device,
+    spec: ColourConvertSpec,
+) -> PlanResult<usize> {
+    if let Some(index) = converts.iter().position(|convert| convert.spec == spec) {
+        return Ok(index);
+    }
+    if converts.len() >= 128 {
+        return refuse(IneligibleReason::ResourceLimit);
+    }
+    let words = wgsl_to_spirv(&colour_convert_wgsl(spec))
+        .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+    let d = device.handle().clone();
+    let mut set_layout = vk::DescriptorSetLayout::null();
+    let mut module = vk::ShaderModule::null();
+    let mut layout = vk::PipelineLayout::null();
+    let mut render_pass = vk::RenderPass::null();
+    let built = (|| -> PlanResult<vk::Pipeline> {
+        set_layout = descriptor_layout(
+            &d,
+            &[(
+                0,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                vk::ShaderStageFlags::FRAGMENT,
+            )],
+        )?;
+        let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+        // SAFETY: module_info and the words it borrows outlive the call.
+        module =
+            unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
+        let set_layouts = [set_layout];
+        let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+        // SAFETY: layout_info and the layouts it borrows outlive the call.
+        layout =
+            unsafe { d.create_pipeline_layout(&layout_info, None) }.map_err(VulkanError::from)?;
+        // One RGBA8 attachment, cleared and stored, left
+        // in attachment layout for the caller's barrier
+        // to make it shader-readable, as the depth
+        // conversion leaves its own.
+        let attachments = [vk::AttachmentDescription::default()
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let colour_refs = [vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+        let subpasses = [vk::SubpassDescription::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&colour_refs)];
+        let dependencies = [
+            vk::SubpassDependency::default()
+                .src_subpass(vk::SUBPASS_EXTERNAL)
+                .dst_subpass(0)
+                .src_stage_mask(
+                    vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::TRANSFER
+                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                )
+                .dst_stage_mask(
+                    vk::PipelineStageFlags::FRAGMENT_SHADER
+                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                )
+                .src_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::TRANSFER_WRITE
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                )
+                .dst_access_mask(
+                    vk::AccessFlags::SHADER_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                ),
+            vk::SubpassDependency::default()
+                .src_subpass(0)
+                .dst_subpass(vk::SUBPASS_EXTERNAL)
+                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .dst_stage_mask(
+                    vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                )
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ),
+        ];
+        let pass_info = vk::RenderPassCreateInfo::default()
+            .attachments(&attachments)
+            .subpasses(&subpasses)
+            .dependencies(&dependencies);
+        // SAFETY: pass_info and everything it borrows outlive the call.
+        render_pass =
+            unsafe { d.create_render_pass(&pass_info, None) }.map_err(VulkanError::from)?;
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(module)
+                .name(c"vs"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(module)
+                .name(c"fs"),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+            .depth_test_enable(false)
+            .depth_write_enable(false)
+            .stencil_test_enable(false);
+        let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&input_assembly)
+            .viewport_state(&viewport_state)
+            .rasterization_state(&rasterizer)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil)
+            .color_blend_state(&blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .render_pass(render_pass)
+            .subpass(0);
+        // SAFETY: pipeline_info and everything it borrows
+        // outlive the call.
+        let pipelines =
+            unsafe { d.create_graphics_pipelines(pipeline_cache, &[pipeline_info], None) }
+                .map_err(|(_, e)| VulkanError::from(e))?;
+        Ok(pipelines[0])
+    })();
+    match built {
+        Ok(pipeline) => {
+            converts.push(CachedColourConvert {
+                spec,
+                set_layout,
+                module,
+                layout,
+                pipeline,
+                render_pass,
+            });
+            Ok(converts.len() - 1)
         }
-        if self.state.colour_converts.len() >= 128 {
-            return refuse(IneligibleReason::ResourceLimit);
-        }
-        let words = wgsl_to_spirv(&colour_convert_wgsl(spec))
-            .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
-        let d = device.handle().clone();
-        let mut set_layout = vk::DescriptorSetLayout::null();
-        let mut module = vk::ShaderModule::null();
-        let mut layout = vk::PipelineLayout::null();
-        let mut render_pass = vk::RenderPass::null();
-        let built = (|| -> PlanResult<vk::Pipeline> {
-            set_layout = descriptor_layout(
-                &d,
-                &[(
-                    0,
-                    vk::DescriptorType::SAMPLED_IMAGE,
-                    vk::ShaderStageFlags::FRAGMENT,
-                )],
-            )?;
-            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
-            // SAFETY: module_info and the words it borrows outlive the call.
-            module =
-                unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
-            let set_layouts = [set_layout];
-            let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
-            // SAFETY: layout_info and the layouts it borrows outlive the call.
-            layout = unsafe { d.create_pipeline_layout(&layout_info, None) }
-                .map_err(VulkanError::from)?;
-            // One RGBA8 attachment, cleared and stored, left
-            // in attachment layout for the caller's barrier
-            // to make it shader-readable, as the depth
-            // conversion leaves its own.
-            let attachments = [vk::AttachmentDescription::default()
-                .format(vk::Format::R8G8B8A8_UNORM)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-            let colour_refs = [vk::AttachmentReference::default()
-                .attachment(0)
-                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-            let subpasses = [vk::SubpassDescription::default()
-                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                .color_attachments(&colour_refs)];
-            let dependencies = [
-                vk::SubpassDependency::default()
-                    .src_subpass(vk::SUBPASS_EXTERNAL)
-                    .dst_subpass(0)
-                    .src_stage_mask(
-                        vk::PipelineStageFlags::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags::TRANSFER
-                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    )
-                    .dst_stage_mask(
-                        vk::PipelineStageFlags::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    )
-                    .src_access_mask(
-                        vk::AccessFlags::SHADER_READ
-                            | vk::AccessFlags::TRANSFER_WRITE
-                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    )
-                    .dst_access_mask(
-                        vk::AccessFlags::SHADER_READ
-                            | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    ),
-                vk::SubpassDependency::default()
-                    .src_subpass(0)
-                    .dst_subpass(vk::SUBPASS_EXTERNAL)
-                    .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                    .dst_stage_mask(
-                        vk::PipelineStageFlags::VERTEX_SHADER
-                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    )
-                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
-            ];
-            let pass_info = vk::RenderPassCreateInfo::default()
-                .attachments(&attachments)
-                .subpasses(&subpasses)
-                .dependencies(&dependencies);
-            // SAFETY: pass_info and everything it borrows outlive the call.
-            render_pass =
-                unsafe { d.create_render_pass(&pass_info, None) }.map_err(VulkanError::from)?;
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(module)
-                    .name(c"vs"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(module)
-                    .name(c"fs"),
-            ];
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport_state = vk::PipelineViewportStateCreateInfo::default()
-                .viewport_count(1)
-                .scissor_count(1);
-            let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-                .line_width(1.0);
-            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(false)
-                .depth_write_enable(false)
-                .stencil_test_enable(false);
-            let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(false)
-                .color_write_mask(vk::ColorComponentFlags::RGBA)];
-            let blend =
-                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
-            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic =
-                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-            let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vertex_input)
-                .input_assembly_state(&input_assembly)
-                .viewport_state(&viewport_state)
-                .rasterization_state(&rasterizer)
-                .multisample_state(&multisample)
-                .depth_stencil_state(&depth_stencil)
-                .color_blend_state(&blend)
-                .dynamic_state(&dynamic)
-                .layout(layout)
-                .render_pass(render_pass)
-                .subpass(0);
-            // SAFETY: pipeline_info and everything it borrows
-            // outlive the call.
-            let pipelines = unsafe {
-                d.create_graphics_pipelines(self.state.pipeline_cache, &[pipeline_info], None)
-            }
-            .map_err(|(_, e)| VulkanError::from(e))?;
-            Ok(pipelines[0])
-        })();
-        match built {
-            Ok(pipeline) => {
-                self.state.colour_converts.push(CachedColourConvert {
-                    spec,
-                    set_layout,
-                    module,
-                    layout,
-                    pipeline,
-                    render_pass,
-                });
-                Ok(self.state.colour_converts.len() - 1)
-            }
-            Err(error) => {
-                // SAFETY: creation failed partway; nothing was
-                // submitted naming these handles.
-                unsafe {
-                    if render_pass != vk::RenderPass::null() {
-                        d.destroy_render_pass(render_pass, None);
-                    }
-                    if layout != vk::PipelineLayout::null() {
-                        d.destroy_pipeline_layout(layout, None);
-                    }
-                    if module != vk::ShaderModule::null() {
-                        d.destroy_shader_module(module, None);
-                    }
-                    if set_layout != vk::DescriptorSetLayout::null() {
-                        d.destroy_descriptor_set_layout(set_layout, None);
-                    }
+        Err(error) => {
+            // SAFETY: creation failed partway; nothing was
+            // submitted naming these handles.
+            unsafe {
+                if render_pass != vk::RenderPass::null() {
+                    d.destroy_render_pass(render_pass, None);
                 }
-                Err(error)
+                if layout != vk::PipelineLayout::null() {
+                    d.destroy_pipeline_layout(layout, None);
+                }
+                if module != vk::ShaderModule::null() {
+                    d.destroy_shader_module(module, None);
+                }
+                if set_layout != vk::DescriptorSetLayout::null() {
+                    d.destroy_descriptor_set_layout(set_layout, None);
+                }
             }
+            Err(error)
         }
     }
 }

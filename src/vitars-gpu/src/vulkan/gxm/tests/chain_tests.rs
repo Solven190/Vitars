@@ -183,6 +183,7 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
         &mut [slot()],
         &mut RetainedTargets::new(),
         &|_| panic!("exact sample must not materialise"),
+        &mut |_| false,
         ConvertSupport::default(),
     )
     .expect("exact sample");
@@ -204,6 +205,7 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
             &mut live,
             &mut RetainedTargets::new(),
             &materialize,
+            &mut |_| false,
             ConvertSupport::default(),
         )
         .expect("window sample");
@@ -222,6 +224,7 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
         &mut live,
         &mut RetainedTargets::new(),
         &materialize,
+        &mut |_| false,
         ConvertSupport::default(),
     )
     .expect("twice sample");
@@ -270,8 +273,9 @@ fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
         &mut [slot()],
         &mut RetainedTargets::new(),
         &|_| panic!("converted sample must not materialise"),
+        &mut |_| true,
         ConvertSupport {
-            float: true,
+            shader: true,
             byte: false,
         },
     )
@@ -280,13 +284,15 @@ fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
     assert_eq!(direct.len(), 1);
     assert_eq!((direct[0].0, direct[0].1, direct[0].2), (0, false, 0));
     match &direct[0].3 {
-        SampleBind::Convert(ConvertBind::Float { spec, source }) => {
+        SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
             assert_eq!(
                 *spec,
                 ColourConvertSpec {
                     surface_base: 0x4100_0000,
                     colour_selector: 0,
+                    descriptor_base: 0x9a,
                     descriptor_selector: 0,
+                    float_source: true,
                 }
             );
             assert_eq!((source.width, source.height), (8, 4));
@@ -308,6 +314,7 @@ fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
         &mut [slot()],
         &mut RetainedTargets::new(),
         &|_| Ok(readback.clone()),
+        &mut |_| false,
         ConvertSupport::default(),
     )
     .expect("cpu sample");
@@ -393,8 +400,9 @@ fn logged_byte_view_overlay_converts_on_the_gpu() {
         ],
         &mut RetainedTargets::new(),
         &|_| panic!("byte view must not materialise"),
+        &mut |_| true,
         ConvertSupport {
-            float: false,
+            shader: false,
             byte: true,
         },
     )
@@ -402,7 +410,8 @@ fn logged_byte_view_overlay_converts_on_the_gpu() {
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
     assert_eq!(direct.len(), 1);
     match &direct[0].3 {
-        SampleBind::Convert(ConvertBind::Byte { copies, row_bytes }) => {
+        SampleBind::Convert(ConvertBind::Byte { copies, row_bytes, selector }) => {
+            assert_eq!(*selector, 0);
             assert_eq!(*row_bytes, 5760);
             assert_eq!(copies.len(), 2);
             assert_eq!(
@@ -461,8 +470,9 @@ fn retained_gpu_images_recycle_through_every_retirement() {
         retained.begin_frame(&mut |_| destroyed += 1);
     }
     assert_eq!(destroyed, 3);
-    // The alpha-not-stored kind seeds from materialised
-    // bytes, never the GPU image whose alpha lane differs.
+    // The alpha-not-stored kind seeds from the GPU image:
+    // the seed forces its alpha lane on the GPU, where a
+    // CPU seed once crossed a fence wait for it.
     let f11 = (0x2000, 2, 1, 2, 0x2100_0000, false);
     retained.record(
         f11,
@@ -473,7 +483,7 @@ fn retained_gpu_images_recycle_through_every_retirement() {
     );
     assert!(matches!(
         retained.start(f11, [0.0; 4], false),
-        ColourStart::LoadCpu(_)
+        ColourStart::LoadGpu(_)
     ));
     retained.discard(&mut |_| destroyed += 1);
     assert_eq!(destroyed, 4);

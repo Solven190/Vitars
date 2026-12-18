@@ -1164,7 +1164,7 @@ impl GxmSceneRenderer {
         }
         // A spelling no view binds directly converts from
         // the retained images in this scene's command
-        // buffer: a float surface through the conversion
+        // buffer: one surface through the conversion
         // shader, a byte view through copies. The checks an
         // upload of the reconstructed texels would face
         // still refuse whole, so eligibility does not move.
@@ -1177,11 +1177,11 @@ impl GxmSceneRenderer {
             let target_bytes =
                 surface_bytes(target.stride_px, target.width, target.height, target.format);
             // The image the conversion writes: mutable
-            // UNORM under a float conversion, whose gamma
+            // UNORM under a shader conversion, whose gamma
             // view samples it as sRGB; the binding's own
             // format under a byte view, uploaded whole.
             let (image_format, usage, flags) = match &convert {
-                ConvertBind::Float { .. } => (
+                ConvertBind::Shader { .. } => (
                     vk::Format::R8G8B8A8_UNORM,
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
                     vk::ImageCreateFlags::MUTABLE_FORMAT,
@@ -1223,13 +1223,13 @@ impl GxmSceneRenderer {
                     && planned.format == sample_format
                     && match (&planned.colour_sample, &convert) {
                         (
-                            Some(ColourSamplePlan::Float {
+                            Some(ColourSamplePlan::Shader {
                                 spec,
                                 source,
                                 gamma,
                                 ..
                             }),
-                            ConvertBind::Float {
+                            ConvertBind::Shader {
                                 spec: wanted,
                                 source: wanted_source,
                             },
@@ -1239,13 +1239,19 @@ impl GxmSceneRenderer {
                                 && *gamma == texture.gamma
                         }
                         (
-                            Some(ColourSamplePlan::Byte { copies, row_bytes }),
+                            Some(ColourSamplePlan::Byte {
+                                copies,
+                                row_bytes,
+                                selector,
+                            }),
                             ConvertBind::Byte {
                                 copies: wanted,
                                 row_bytes: wanted_row,
+                                selector: wanted_selector,
                             },
                         ) => {
                             row_bytes == wanted_row
+                                && selector == wanted_selector
                                 && copies.len() == wanted.len()
                                 && copies.iter().zip(wanted).all(|(held, wanted)| {
                                     held.source.image == wanted.source.image
@@ -1261,15 +1267,21 @@ impl GxmSceneRenderer {
                 return Ok(index);
             }
             let colour_sample = match convert {
-                ConvertBind::Float { spec, source } => ColourSamplePlan::Float {
+                ConvertBind::Shader { spec, source } => ColourSamplePlan::Shader {
                     spec,
                     source,
                     gamma: texture.gamma,
                     convert: self.colour_convert(device, spec)?,
                 },
-                ConvertBind::Byte { copies, row_bytes } => {
-                    ColourSamplePlan::Byte { copies, row_bytes }
-                }
+                ConvertBind::Byte {
+                    copies,
+                    row_bytes,
+                    selector,
+                } => ColourSamplePlan::Byte {
+                    copies,
+                    row_bytes,
+                    selector,
+                },
             };
             let index = planned.textures.len();
             planned.textures.push(PlannedTexture {

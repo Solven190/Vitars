@@ -50,6 +50,7 @@ fn substitute_cpu<'a>(
                 "no materialisation in shape tests",
             ))
         },
+        &mut |_| false,
         ConvertSupport::default(),
     ) {
         Ok((scene, _)) => Ok(scene),

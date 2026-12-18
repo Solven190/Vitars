@@ -46,7 +46,7 @@ pub(super) const TARGET_SAMPLE_SLACK: u32 = 4096;
 /// refuses whole rather than allocating first.
 const TARGET_SAMPLE_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
-fn selector(texture: &GxmTexture) -> u32 {
+pub(super) fn selector(texture: &GxmTexture) -> u32 {
     (texture.swizzle >> 12) & 0x7
 }
 
@@ -68,6 +68,19 @@ fn kind_of(
         multisample: 0,
         stride_px,
     })
+}
+
+/// The attachment kind a surface's format and gamma
+/// spell, for a log naming the surface whole.
+pub(super) fn surface_kind(surface: &TargetSurface) -> ColourKind {
+    kind_of(
+        surface.addr,
+        surface.width,
+        surface.height,
+        surface.stride_px,
+        surface.format,
+        surface.gamma,
+    )
 }
 
 /// Guest bytes a pixel of a colour format, or `None` for a
@@ -577,16 +590,69 @@ pub(super) fn direct_sample(texture: &GxmTexture, surface: &TargetSurface) -> bo
         })
 }
 
-/// The conversion spelling for a float surface sampled in
-/// its own texture form, or `None` where the CPU overlay
-/// keeps it: another extent, pitch or format, an offset, a
-/// mip chain, or a square extent a cube sampler could
-/// replicate from reconstructed bytes. The retained image
-/// holds halves whatever the guest format packed, so no
-/// view spells the guest texel; the conversion shader
-/// replays the encode-then-decode quantisation the overlay
-/// would have spelled, byte for byte.
-pub(super) fn float_convert_spec(
+/// The colour selector as the conversion shader spells
+/// it: a value the surface's encode reads identically to
+/// another normalises onto it, so the pipeline cache keys
+/// the generated shader and not the spelling.
+fn normalised_colour_selector(base: u32, sel: u32) -> u32 {
+    match base {
+        // The four-lane permutations: every value routes
+        // the lanes differently.
+        0x0000_0000 | 0x5000_0000 | 0x6000_0000 | 0xD080_0000 | 0xE080_0000 => sel,
+        // Selector 1 alone swaps the outer lanes.
+        0x1000_0000 | 0x4000_0000 | 0x6080_0000 | 0xA080_0000 | 0x2100_0000 | 0x3100_0000
+        | 0x4100_0000 => u32::from(sel == 1),
+        // U5U6U5: selector 0 alone swaps them.
+        0x3000_0000 => u32::from(sel != 0),
+        // One and two lanes in order: no selector at all.
+        _ => 0,
+    }
+}
+
+/// The descriptor selector as the conversion shader
+/// spells it, normalised the same way.
+fn normalised_descriptor_selector(base_format: u32, sel: u32) -> u32 {
+    match base_format {
+        // SWIZZLE1: every value routes differently.
+        0x00 | 0x01 | 0x09..=0x0b | 0x12 | 0x13 | 0x17 | 0x18 => sel,
+        // SWIZZLE2: 0, 6 and 7 are the one routing.
+        0x07 | 0x08 | 0x0f..=0x11 => {
+            if sel <= 5 {
+                sel
+            } else {
+                0
+            }
+        }
+        // SWIZZLE4: past 3 is the identity routing.
+        0x02 | 0x03 | 0x0c | 0x0d | 0x14 | 0x16 => {
+            if sel <= 3 {
+                sel
+            } else {
+                0
+            }
+        }
+        // U5U6U5: selector 0 alone swaps the outer lanes.
+        0x05 => u32::from(sel != 0),
+        // Selector 1 alone swaps or reorders.
+        _ => u32::from(sel == 1),
+    }
+}
+
+/// The conversion spelling for `surface` sampled under
+/// `texture`, or `None` where the CPU overlay keeps it:
+/// another extent, pitch or texel width, an offset, a mip
+/// chain, a square extent a cube sampler could replicate
+/// from reconstructed bytes, or a raw64 surface whose
+/// words no float texture load spells. The descriptor
+/// names the surface's own texels at its own pitch, so
+/// the conversion shader replays the overlay per texel
+/// exactly: encode the attachment lane as the surface
+/// format packs it, decode those guest bytes as the
+/// descriptor format reads them. A texel width that
+/// differs would shift every later texel's bytes across
+/// surface texels, which no per-texel shader spells, so
+/// that spelling keeps the reconstruction whole.
+pub(super) fn convert_spec(
     texture: &GxmTexture,
     surface: &TargetSurface,
 ) -> Option<super::retained_colour::ColourConvertSpec> {
@@ -599,16 +665,8 @@ pub(super) fn float_convert_spec(
         surface.gamma,
     );
     let base = surface.format & 0xF180_0000;
-    let own = match base {
-        0xF000_0000 => 0x0b,
-        0x0080_0000 => 0x11,
-        0x1080_0000 => 0x12,
-        0x2100_0000 => 0x1a,
-        0x4100_0000 => 0x9a,
-        _ => return None,
-    };
-    (kind == ColourKind::Float16
-        && texture.base_format == own
+    (kind != ColourKind::Raw64
+        && encode_supported(kind, surface.format)
         && texture.texel == TexelSeam::Rgba8
         && texture.data_addr == surface.addr
         && texture.width == surface.width
@@ -619,14 +677,28 @@ pub(super) fn float_convert_spec(
         && texture.planar_yuv.is_none()
         && raw_payload_is_identity(texture)
         && descriptor_supported(texture)
+        // A half or float surface's NaN payload does not
+        // survive the texture load and repack the encode
+        // spells, where the CPU encode copies the raw
+        // bits: only a descriptor decoding the same float
+        // lane, whose byte a NaN lands on either way,
+        // converts. Packed float lanes quantise through
+        // packed_word and carry no payload to lose.
+        && !(kind == ColourKind::Float16
+            && matches!(base, 0xF000_0000 | 0x0080_0000 | 0x1080_0000)
+            && !matches!(texture.base_format, 0x0b | 0x11 | 0x12 | 0x13))
         && !mips_for_texture(texture)
         && guest_bytes_per_pixel(surface.format).is_some_and(|bpp| {
-            texture.row_bytes as u64 == surface.stride_px.max(surface.width) as u64 * bpp as u64
+            descriptor_bytes(texture.base_format) == Some(bpp)
+                && texture.row_bytes as u64
+                    == surface.stride_px.max(surface.width) as u64 * bpp as u64
         }))
     .then_some(super::retained_colour::ColourConvertSpec {
         surface_base: base,
-        colour_selector: (surface.format >> 20) & 3,
-        descriptor_selector: selector(texture),
+        colour_selector: normalised_colour_selector(base, (surface.format >> 20) & 3),
+        descriptor_base: texture.base_format,
+        descriptor_selector: normalised_descriptor_selector(texture.base_format, selector(texture)),
+        float_source: kind == ColourKind::Float16,
     })
 }
 
@@ -642,10 +714,12 @@ pub(super) struct ByteViewPart {
 }
 
 /// The copies that build `texture`'s byte view of
-/// `surfaces` on the GPU, or `None` where the CPU overlay
+/// `surfaces` on the GPU and the selector its sample view
+/// permutes lanes by, or `None` where the CPU overlay
 /// keeps it. The descriptor spells the guest byte rows
-/// themselves (the word view of a raw64 surface, selector
-/// zero), every surface it touches encodes as the identity
+/// themselves (the word view of a raw64 surface, under
+/// any SWIZZLE4 selector, which the sample view spells),
+/// every surface it touches encodes as the identity
 /// byte layout at the descriptor's own base, and the
 /// overlay covers it: image-to-buffer-to-image copies then
 /// land each surface's tight rows where the overlay paints
@@ -658,10 +732,9 @@ pub(super) struct ByteViewPart {
 pub(super) fn byte_view_parts(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
-) -> Option<Vec<ByteViewPart>> {
+) -> Option<(Vec<ByteViewPart>, u32)> {
     if !matches!(texture.base_format, 0x0c | 0x0d)
         || texture.texel != TexelSeam::Rgba8
-        || selector(texture) != 0
         || texture.width == texture.height
         || !texture.row_bytes.is_multiple_of(4)
         || mips_for_texture(texture)
@@ -701,7 +774,22 @@ pub(super) fn byte_view_parts(
     if parts.is_empty() {
         return None;
     }
-    Some(parts)
+    // Past 3 the SWIZZLE4 decode is the identity routing.
+    let selector = if selector(texture) <= 3 {
+        selector(texture)
+    } else {
+        0
+    };
+    // Under gamma the image is sRGB and Vulkan decodes
+    // before the view permutes, where the overlay permutes
+    // bytes first: a selector moving alpha across that
+    // boundary spells different lanes, so it keeps the
+    // reconstruction. Selector 1 permutes decoded colour
+    // lanes among themselves and stays exact.
+    if texture.gamma && selector >= 2 {
+        return None;
+    }
+    Some((parts, selector))
 }
 
 /// A zeroed buffer of `bytes`, or `None` when the
@@ -1286,7 +1374,7 @@ fn unsigned_float(v: f32, mant: u32) -> u32 {
 
 /// For each byte, the 10-bit float word whose decode is
 /// nearest it; ties take the smaller word.
-fn ten_bit_nearest() -> &'static [u16; 256] {
+pub(super) fn ten_bit_nearest() -> &'static [u16; 256] {
     static T: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
     T.get_or_init(|| {
         let mut best = [0u16; 256];

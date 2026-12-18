@@ -1425,40 +1425,107 @@ fn conversion_predicates_are_exact_or_cpu() {
     // spelling the shader routes by.
     let tex = byte_view(0x1000, 8, 4, 0x9a, 0, 32);
     assert_eq!(
-        float_convert_spec(&tex, &surface(0x1000, 8, 4, 8, 0x4100_0000)),
+        convert_spec(&tex, &surface(0x1000, 8, 4, 8, 0x4100_0000)),
         Some(ColourConvertSpec {
             surface_base: 0x4100_0000,
             colour_selector: 0,
+            descriptor_base: 0x9a,
             descriptor_selector: 0,
+            float_source: true,
         })
     );
     let padded = byte_view(0x1000, 8, 4, 0x9a, 0, 40);
-    assert!(float_convert_spec(&padded, &surface(0x1000, 8, 4, 10, 0x4100_0000)).is_some());
+    assert!(convert_spec(&padded, &surface(0x1000, 8, 4, 10, 0x4100_0000)).is_some());
     let selected = byte_view(0x1000, 8, 4, 0x9a, 1 << 12, 32);
     assert_eq!(
-        float_convert_spec(&selected, &surface(0x1000, 8, 4, 8, 0x4110_0000)),
+        convert_spec(&selected, &surface(0x1000, 8, 4, 8, 0x4110_0000)),
         Some(ColourConvertSpec {
             surface_base: 0x4100_0000,
             colour_selector: 1,
+            descriptor_base: 0x9a,
             descriptor_selector: 1,
+            float_source: true,
         })
     );
-    // An offset, another pitch, a mip chain, a square
-    // extent and a crossed float format keep the CPU
-    // reconstruction.
+    // An offset, another pitch, a mip chain and a square
+    // extent keep the CPU reconstruction.
     let mut offset = tex.clone();
     offset.data_addr += 4;
-    assert!(float_convert_spec(&offset, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
+    assert!(convert_spec(&offset, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
     let wrong_pitch = byte_view(0x1000, 8, 4, 0x9a, 0, 36);
-    assert!(float_convert_spec(&wrong_pitch, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
+    assert!(convert_spec(&wrong_pitch, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
     let mut mips = tex.clone();
     mips.levels = 2;
-    assert!(float_convert_spec(&mips, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
+    assert!(convert_spec(&mips, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
     let square = byte_view(0x1000, 4, 4, 0x9a, 0, 16);
-    assert!(float_convert_spec(&square, &surface(0x1000, 4, 4, 4, 0x4100_0000)).is_none());
+    assert!(convert_spec(&square, &surface(0x1000, 4, 4, 4, 0x4100_0000)).is_none());
+    // A crossed spelling converts: the shader encodes the
+    // surface's guest bytes and decodes the descriptor's,
+    // whatever pair of formats names the one byte space.
     let crossed = byte_view(0x1000, 8, 4, 0x1a, 0, 32);
-    assert!(float_convert_spec(&crossed, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
-    assert!(float_convert_spec(&tex, &surface(0x1000, 8, 4, 8, 0x2100_0000)).is_none());
+    assert_eq!(
+        convert_spec(&crossed, &surface(0x1000, 8, 4, 8, 0x4100_0000)),
+        Some(ColourConvertSpec {
+            surface_base: 0x4100_0000,
+            colour_selector: 0,
+            descriptor_base: 0x1a,
+            descriptor_selector: 0,
+            float_source: true,
+        })
+    );
+    assert_eq!(
+        convert_spec(&tex, &surface(0x1000, 8, 4, 8, 0x2100_0000)),
+        Some(ColourConvertSpec {
+            surface_base: 0x2100_0000,
+            colour_selector: 0,
+            descriptor_base: 0x9a,
+            descriptor_selector: 0,
+            float_source: true,
+        })
+    );
+    // A byte-kind surface converts from its byte lanes: a
+    // U8 surface under a U8 descriptor, and a packed
+    // U5U6U5 surface under its own descriptor, neither of
+    // which a view spells where the selector permutes.
+    let single = byte_view(0x1000, 8, 4, 0x00, 0x1000, 8);
+    assert_eq!(
+        convert_spec(&single, &surface(0x1000, 8, 4, 8, 0x8080_0000)),
+        Some(ColourConvertSpec {
+            surface_base: 0x8080_0000,
+            colour_selector: 0,
+            descriptor_base: 0x00,
+            descriptor_selector: 1,
+            float_source: false,
+        })
+    );
+    let packed = byte_view(0x1000, 8, 4, 0x05, 0, 16);
+    assert_eq!(
+        convert_spec(&packed, &surface(0x1000, 8, 4, 8, 0x3000_0000)),
+        Some(ColourConvertSpec {
+            surface_base: 0x3000_0000,
+            colour_selector: 0,
+            descriptor_base: 0x05,
+            descriptor_selector: 0,
+            float_source: false,
+        })
+    );
+
+    // A SWIZZLE4 selector past 3 is the identity routing
+    // the CPU decode spells, never selector 3's.
+    let past = byte_view(0x1000, 8, 4, 0x0c, 5 << 12, 32);
+    assert_eq!(
+        convert_spec(&past, &surface(0x1000, 8, 4, 8, 0))
+            .map(|spec| spec.descriptor_selector),
+        Some(0)
+    );
+    // A half surface under a word descriptor keeps the
+    // reconstruction: its NaN payload would not survive
+    // the load and repack. Its own float descriptor
+    // converts.
+    let word = byte_view(0x1000, 8, 4, 0x09, 0, 16);
+    assert!(convert_spec(&word, &surface(0x1000, 8, 4, 8, 0xF000_0000)).is_none());
+    let half = byte_view(0x1000, 8, 4, 0x0b, 0, 16);
+    assert!(convert_spec(&half, &surface(0x1000, 8, 4, 8, 0xF000_0000)).is_some());
 
     // The logged byte view: the reformatted surface's
     // pitch differs from the descriptor's, and that is the
@@ -1468,7 +1535,8 @@ fn conversion_predicates_are_exact_or_cpu() {
     let raw = surface(0x8ac5_fec0, 720, 408, 720, 0x1100_0000);
     let mut reformatted = surface(0x8ac5_fec0, 720, 408, 720, 0);
     reformatted.gamma = true;
-    let parts = byte_view_parts(&word, &[raw, reformatted]).expect("logged byte view");
+    let (parts, selector) = byte_view_parts(&word, &[raw, reformatted]).expect("logged byte view");
+    assert_eq!(selector, 0);
     assert_eq!(
         parts
             .iter()
@@ -1476,13 +1544,50 @@ fn conversion_predicates_are_exact_or_cpu() {
             .collect::<Vec<_>>(),
         [(0, 8, 720, 408), (1, 4, 720, 408)]
     );
-    // A selector, an offset, a mip chain, a square extent,
-    // a float surface in the overlay and a copied row
-    // running past the descriptor's byte space keep the
-    // CPU reconstruction.
+    // A SWIZZLE4 selector rides the sample view's lane
+    // permutation over the same copies.
     let mut selected = word.clone();
     selected.swizzle = 1 << 12;
-    assert!(byte_view_parts(&selected, &[raw, reformatted]).is_none());
+    if let Some(raw) = &mut selected.raw {
+        raw.swizzle = 1;
+    }
+    let (selected_parts, selected_selector) =
+        byte_view_parts(&selected, &[raw, reformatted]).expect("selected byte view");
+    assert_eq!(selected_selector, 1);
+    assert_eq!(selected_parts.len(), parts.len());
+    // Under gamma a selector moving alpha keeps the
+    // reconstruction: Vulkan decodes sRGB before the
+    // view permutes, the overlay permutes bytes first.
+    // Selector 1 and a past-3 identity selector stay
+    // exact under gamma.
+    let mut gamma_two = word.clone();
+    gamma_two.swizzle = 2 << 12;
+    if let Some(raw) = &mut gamma_two.raw {
+        raw.swizzle = 2;
+    }
+    assert!(byte_view_parts(&gamma_two, &[raw, reformatted]).is_none());
+    let mut gamma_one = word.clone();
+    gamma_one.swizzle = 1 << 12;
+    if let Some(raw) = &mut gamma_one.raw {
+        raw.swizzle = 1;
+    }
+    assert_eq!(
+        byte_view_parts(&gamma_one, &[raw, reformatted]).map(|(_, selector)| selector),
+        Some(1)
+    );
+    let mut gamma_past = word.clone();
+    gamma_past.swizzle = 6 << 12;
+    if let Some(raw) = &mut gamma_past.raw {
+        raw.swizzle = 6;
+    }
+    assert_eq!(
+        byte_view_parts(&gamma_past, &[raw, reformatted]).map(|(_, selector)| selector),
+        Some(0)
+    );
+    // An offset, a mip chain, a square extent, a float
+    // surface in the overlay and a copied row running
+    // past the descriptor's byte space keep the CPU
+    // reconstruction.
     let mut offset = word.clone();
     offset.data_addr += 4;
     assert!(byte_view_parts(&offset, &[raw, reformatted]).is_none());
@@ -1499,36 +1604,51 @@ fn conversion_predicates_are_exact_or_cpu() {
 
 #[test]
 fn colour_conversion_shaders_translate() {
-    // Packed lanes swap only where exactly one selector
-    // is 1: selector 2 against 0 keeps the rendered order,
-    // as the CPU encode and decode spell it.
-    let unswapped = colour_convert_wgsl(ColourConvertSpec {
+    // The encode half routes packed lanes by the surface
+    // selector and the decode half by the descriptor
+    // selector, as the CPU encode and decode spell them:
+    // selector 1 swaps the outer lanes, selector 2 keeps
+    // the rendered order.
+    let spec = |colour_selector, descriptor_selector| ColourConvertSpec {
         surface_base: 0x2100_0000,
-        colour_selector: 2,
-        descriptor_selector: 0,
-    });
-    assert!(unswapped.contains("vec4<f32>(packed(c.r, 6u), packed(c.g, 6u), packed(c.b, 5u), 1.0)"));
-    let swapped = colour_convert_wgsl(ColourConvertSpec {
-        surface_base: 0x2100_0000,
-        colour_selector: 2,
-        descriptor_selector: 1,
-    });
-    assert!(swapped.contains("vec4<f32>(packed(c.b, 5u), packed(c.g, 6u), packed(c.r, 6u), 1.0)"));
-    // Every float family, both packed-lane orders and
-    // every descriptor selector: the shader the pipeline
-    // cache builds from the spec must translate whole.
-    for surface_base in [0xF000_0000, 0x0080_0000, 0x1080_0000, 0x2100_0000, 0x4100_0000] {
-        for colour_selector in [0, 1] {
-            for descriptor_selector in 0..=7 {
-                let spec = ColourConvertSpec {
-                    surface_base,
-                    colour_selector,
-                    descriptor_selector,
-                };
-                assert!(
-                    wgsl_to_spirv(&colour_convert_wgsl(spec)).is_ok(),
-                    "conversion for base {surface_base:#x} selectors {colour_selector}/{descriptor_selector} translates"
-                );
+        colour_selector,
+        descriptor_base: 0x1a,
+        descriptor_selector,
+        float_source: true,
+    };
+    let unswapped = colour_convert_wgsl(spec(2, 0));
+    assert!(unswapped.contains("packed_word(c.r, 6u) | (packed_word(c.g, 6u) << 11u)"));
+    assert!(unswapped.contains("vec4<u32>(f11_byte(w32 & 0x7ffu, 6u)"));
+    let swapped = colour_convert_wgsl(spec(1, 1));
+    assert!(swapped.contains("packed_word(c.b, 6u) | (packed_word(c.g, 6u) << 11u)"));
+    assert!(swapped.contains("vec4<u32>(f11_byte((w32 >> 22u) & 0x3ffu, 5u)"));
+    // Every surface family the gate builds, float and
+    // byte, against every descriptor base and selector:
+    // the shader the pipeline cache builds from the spec
+    // must translate whole.
+    let float_surfaces = [0xF000_0000, 0x0080_0000, 0x1080_0000, 0x2100_0000, 0x4100_0000];
+    let byte_surfaces = [
+        0x0000_0000, 0x1000_0000, 0x3000_0000, 0x4000_0000, 0x5000_0000, 0x6000_0000,
+        0xF000_0000, 0x0080_0000, 0x1080_0000, 0x2080_0000, 0x3080_0000, 0x4080_0000,
+        0x5080_0000, 0x6080_0000, 0x8080_0000, 0xA080_0000, 0xB080_0000, 0xC080_0000,
+        0x2100_0000, 0x3100_0000, 0xD080_0000, 0xE080_0000, 0x9080_0000, 0x4100_0000,
+    ];
+    for (surfaces, float_source) in [(&float_surfaces[..], true), (&byte_surfaces[..], false)] {
+        for &surface_base in surfaces {
+            for descriptor_base in (0x00..=0x1f).chain([0x98, 0x99, 0x9a]) {
+                for (colour_selector, descriptor_selector) in [(0, 0), (1, 1), (0, 7), (1, 2)] {
+                        let spec = ColourConvertSpec {
+                            surface_base,
+                            colour_selector,
+                            descriptor_base,
+                            descriptor_selector,
+                            float_source,
+                        };
+                        assert!(
+                            wgsl_to_spirv(&colour_convert_wgsl(spec)).is_ok(),
+                            "conversion for surface {surface_base:#x} descriptor {descriptor_base:#x} selectors {colour_selector}/{descriptor_selector} float {float_source} translates"
+                        );
+                }
             }
         }
     }

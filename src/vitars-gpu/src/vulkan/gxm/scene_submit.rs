@@ -709,7 +709,7 @@ impl GxmSceneRenderer {
             // through the gamma view the binding declares,
             // so its image is mutable-format and the
             // attachment view rides in `convert_views`.
-            if let Some(ColourSamplePlan::Float { gamma, .. }) = &texture.colour_sample {
+            if let Some(ColourSamplePlan::Shader { gamma, .. }) = &texture.colour_sample {
                 let (image, memory, view) = create_image_mutable(
                     device,
                     texture.width,
@@ -755,6 +755,77 @@ impl GxmSceneRenderer {
                 }
                 continue;
             }
+            // A byte view under a SWIZZLE4 selector samples
+            // through the lane permutation the descriptor
+            // declares; the copies land the guest bytes
+            // whole and the view routes them, as the CPU
+            // decode permuted them. The identity view rides
+            // in `convert_views` for destruction.
+            if let Some(ColourSamplePlan::Byte { selector, .. }) = &texture.colour_sample
+                && *selector != 0
+            {
+                let (image, memory, view) = create_image_layers(
+                    device,
+                    texture.width,
+                    texture.height,
+                    texture.levels,
+                    texture.layers,
+                    texture.cube,
+                    texture.format,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageAspectFlags::COLOR,
+                )?;
+                let components = match selector {
+                    1 => vk::ComponentMapping {
+                        r: vk::ComponentSwizzle::B,
+                        g: vk::ComponentSwizzle::G,
+                        b: vk::ComponentSwizzle::R,
+                        a: vk::ComponentSwizzle::A,
+                    },
+                    2 => vk::ComponentMapping {
+                        r: vk::ComponentSwizzle::A,
+                        g: vk::ComponentSwizzle::B,
+                        b: vk::ComponentSwizzle::G,
+                        a: vk::ComponentSwizzle::R,
+                    },
+                    _ => vk::ComponentMapping {
+                        r: vk::ComponentSwizzle::G,
+                        g: vk::ComponentSwizzle::B,
+                        b: vk::ComponentSwizzle::A,
+                        a: vk::ComponentSwizzle::R,
+                    },
+                };
+                let info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(texture.format)
+                    .components(components)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    });
+                // SAFETY: info names the bound image just created.
+                match unsafe { d.create_image_view(&info, None) } {
+                    Ok(sample_view) => {
+                        res.convert_views.push(view);
+                        attach_views.push(None);
+                        res.textures.push((image, memory, sample_view));
+                    }
+                    Err(error) => {
+                        // SAFETY: nothing submitted names the image yet.
+                        unsafe {
+                            d.destroy_image_view(view, None);
+                            d.destroy_image(image, None);
+                            d.free_memory(memory, None);
+                        }
+                        return Err(error.into());
+                    }
+                }
+                continue;
+            }
             attach_views.push(None);
             let usage = if texture.depth_sample.is_some() {
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT
@@ -782,8 +853,35 @@ impl GxmSceneRenderer {
                 planned.samples,
                 planned.depth_format,
                 planned.colour,
+                alpha_fix_needed(planned.guest_format, planned.colour)
+                    && matches!(planned.start, ColourStart::LoadGpu(_)),
                 render_pass,
             )?)
+        } else {
+            None
+        };
+        // A single-sample F11F11F10 GPU seed forces its
+        // unstored alpha lane in a pass of its own before
+        // the guest draws, over the attachment the seed
+        // landed in; the framebuffer rides with the
+        // conversion framebuffers for destruction.
+        let alpha_fix = if planned.samples == 1
+            && alpha_fix_needed(planned.guest_format, planned.colour)
+            && matches!(planned.start, ColourStart::LoadGpu(_))
+        {
+            let (alpha_pass, alpha_pipeline) = self.alpha_fix_pipeline(device)?;
+            let attachments = [direct_colour.unwrap_or(res.colour_view)];
+            let framebuffer_info = vk::FramebufferCreateInfo::default()
+                .render_pass(alpha_pass)
+                .attachments(&attachments)
+                .width(planned.width)
+                .height(planned.height)
+                .layers(1);
+            // SAFETY: framebuffer_info outlives the call and
+            // names the live colour attachment view.
+            let framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
+            res.convert_framebuffers.push(framebuffer);
+            Some((alpha_pass, alpha_pipeline, framebuffer))
         } else {
             None
         };
@@ -798,7 +896,7 @@ impl GxmSceneRenderer {
             .iter()
             .filter(|texture| {
                 texture.depth_sample.is_some()
-                    || matches!(texture.colour_sample, Some(ColourSamplePlan::Float { .. }))
+                    || matches!(texture.colour_sample, Some(ColourSamplePlan::Shader { .. }))
             })
             .count();
         let mut layouts: Vec<vk::DescriptorSetLayout> =
@@ -809,7 +907,7 @@ impl GxmSceneRenderer {
         for texture in &planned.textures {
             if let Some(sample) = &texture.depth_sample {
                 layouts.push(self.state.depth_converts[sample.convert].set_layout);
-            } else if let Some(ColourSamplePlan::Float { convert, .. }) = &texture.colour_sample {
+            } else if let Some(ColourSamplePlan::Shader { convert, .. }) = &texture.colour_sample {
                 layouts.push(self.state.colour_converts[*convert].set_layout);
             }
         }
@@ -873,7 +971,7 @@ impl GxmSceneRenderer {
         let mut convert_writes: Vec<(vk::DescriptorSet, u32, usize)> = Vec::new();
         let mut next_set = planned.draws.len() * 4;
         for (index, texture) in planned.textures.iter().enumerate() {
-            if let Some(ColourSamplePlan::Float {
+            if let Some(ColourSamplePlan::Shader {
                 source, convert, ..
             }) = &texture.colour_sample
             {
@@ -883,7 +981,15 @@ impl GxmSceneRenderer {
                 convert_writes.push((set, 0, convert_infos.len()));
                 convert_infos.push(
                     vk::DescriptorImageInfo::default()
-                        .image_view(source.view)
+                        // An sRGB surface converts from its
+                        // UNORM view: the shader recovers
+                        // the raw bytes, not the decoded
+                        // colour the sRGB view would spell.
+                        .image_view(if source.kind == ColourKind::Srgb8 {
+                            source.present_view
+                        } else {
+                            source.view
+                        })
                         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
                 );
                 let attachments = [attach_views[index].unwrap_or(res.textures[index].2)];
@@ -1103,6 +1209,7 @@ impl GxmSceneRenderer {
             store_colour,
             seed_set,
             resume_pass,
+            alpha_fix,
         );
         // SAFETY: recording continues on the live command buffer.
         unsafe { d.end_command_buffer(command) }?;
@@ -1375,6 +1482,7 @@ impl GxmSceneRenderer {
         store_colour: Option<(vk::Image, bool)>,
         seed_set: Option<(usize, vk::DescriptorSet)>,
         resume_pass: Option<vk::RenderPass>,
+        alpha_fix: Option<(vk::RenderPass, vk::Pipeline, vk::Framebuffer)>,
     ) {
         let d = device.handle();
         // SAFETY: recording on the live command buffer; every resource
@@ -1481,7 +1589,7 @@ impl GxmSceneRenderer {
                     continue;
                 };
                 match sample {
-                    ColourSamplePlan::Float {
+                    ColourSamplePlan::Shader {
                         source, convert, ..
                     } => {
                         let Some((set, framebuffer)) = convert_set else {
@@ -1579,7 +1687,9 @@ impl GxmSceneRenderer {
                             source.image,
                         );
                     }
-                    ColourSamplePlan::Byte { copies, row_bytes } => {
+                    ColourSamplePlan::Byte {
+                        copies, row_bytes, ..
+                    } => {
                         // The byte view through the scratch
                         // buffer, cleared first so bytes only
                         // the zero grace covers read zero:
@@ -2165,6 +2275,56 @@ impl GxmSceneRenderer {
                     depth_attachment,
                     depth_aspect(planned.depth_format),
                 );
+            }
+
+            // The F11F11F10 seed's alpha lane, forced to
+            // one in place before the guest draws compose
+            // onto the surface: the attachment rests in
+            // attachment layout from its seed, and the
+            // alpha-only write mask preserves the RGB
+            // halves exactly.
+            if let Some((alpha_pass, alpha_pipeline, alpha_framebuffer)) = alpha_fix {
+                let clears = [vk::ClearValue {
+                    color: vk::ClearColorValue { float32: [0.0; 4] },
+                }];
+                let pass_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(alpha_pass)
+                    .framebuffer(alpha_framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: planned.width,
+                            height: planned.height,
+                        },
+                    })
+                    .clear_values(&clears);
+                d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
+                d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, alpha_pipeline);
+                d.cmd_set_viewport(
+                    command,
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: planned.width as f32,
+                        height: planned.height as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                d.cmd_set_scissor(
+                    command,
+                    0,
+                    &[vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: planned.width,
+                            height: planned.height,
+                        },
+                    }],
+                );
+                d.cmd_draw(command, 3, 1, 0, 0);
+                d.cmd_end_render_pass(command);
             }
 
             let clears = [

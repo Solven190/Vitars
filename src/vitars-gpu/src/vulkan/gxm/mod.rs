@@ -304,6 +304,23 @@ fn note_refusal(reason: IneligibleReason, detail: String) {
     }
 }
 
+/// Name one diagnostic detail in the log, once per
+/// distinct detail, capped as the refusal set is: a
+/// shape a chain keeps paying for - a materialisation, a
+/// conversion the device cannot carry - is named whole
+/// the first time and never floods the log after.
+fn note_once(detail: String) {
+    use std::sync::Mutex;
+    static LOGGED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    let mut logged = LOGGED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let logged = logged.get_or_insert_with(HashSet::new);
+    if logged.len() < 512 && logged.insert(detail.clone()) {
+        tracing::info!(target: "vitars::gxm", "gxm vulkan: {detail}");
+    }
+}
+
 fn note_texture_refusal(detail: String) {
     note_refusal(IneligibleReason::Texture, detail);
 }
@@ -347,6 +364,7 @@ mod texture_cache;
 mod vertex_cache;
 
 use chain_shape::*;
+use colour_convert::colour_convert_pipeline;
 #[cfg(test)]
 use colour_convert::colour_convert_wgsl;
 use dest_input::*;
@@ -380,10 +398,20 @@ pub struct GxmSceneRenderer {
     /// shape, so a steady chain allocates none a frame.
     colour_pool: Vec<ColourImage>,
     /// Chain timing split over the last chains: count,
-    /// planning/recording, final fence drain. Logged every
-    /// 30 chains so a phone log proves whether draw time is
-    /// CPU recording or GPU execution.
-    chain_timing: (u32, std::time::Duration, std::time::Duration, u64, u64),
+    /// planning/recording, final fence drain, draws,
+    /// materialisations, GPU conversions and F11 seeds.
+    /// Logged every 30 chains so a phone log proves
+    /// whether draw time is CPU recording or GPU
+    /// execution, and what still crosses to the CPU.
+    chain_timing: (
+        u32,
+        std::time::Duration,
+        std::time::Duration,
+        u64,
+        u64,
+        u64,
+        u64,
+    ),
 }
 
 impl Drop for GxmSceneRenderer {

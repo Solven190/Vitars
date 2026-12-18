@@ -412,30 +412,38 @@ pub(super) fn own_surface_sample_refused(texture: &GxmTexture, target_addr: u32,
 }
 
 /// The GPU conversion answering `texture` over `surfaces`
-/// in pass order, where one spells it exactly: a float
-/// surface in its own form through the conversion shader,
-/// judged against the latest surface claiming the
-/// descriptor, or a byte view of identity-encoded surfaces
+/// in pass order, where one spells it exactly: the latest
+/// surface claiming the descriptor through the conversion
+/// shader, or a byte view of identity-encoded surfaces
 /// through copies. `gpus` aligns with `surfaces`; a part
-/// with no GPU image, or a device that cannot carry the
-/// conversion, leaves the CPU overlay to answer.
+/// with no GPU image, a device that cannot carry the
+/// conversion, or a conversion pipeline the cache cannot
+/// build - `convert_ready` probes it here, where the CPU
+/// overlay can still answer - leaves the overlay to it.
 fn convert_bind(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
     gpus: &[Option<ColourRef>],
     claiming: Option<usize>,
     support: ConvertSupport,
+    convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
 ) -> Option<ConvertBind> {
-    if support.float
+    if support.shader
         && let Some(index) = claiming
         && let Some(gpu) = gpus[index]
         && gpu.sampleable
-        && let Some(spec) = float_convert_spec(texture, &surfaces[index])
+        // An sRGB surface converts from its UNORM view, so
+        // the shader recovers the raw bytes the readback
+        // held; without that view the overlay answers.
+        && (gpu.kind != ColourKind::Srgb8
+            || gpu.present_view != vk::ImageView::null())
+        && let Some(spec) = convert_spec(texture, &surfaces[index])
+        && convert_ready(spec)
     {
-        return Some(ConvertBind::Float { spec, source: gpu });
+        return Some(ConvertBind::Shader { spec, source: gpu });
     }
     if support.byte
-        && let Some(parts) = byte_view_parts(texture, surfaces)
+        && let Some((parts, selector)) = byte_view_parts(texture, surfaces)
     {
         let mut copies = Vec::with_capacity(parts.len());
         for part in parts {
@@ -449,9 +457,60 @@ fn convert_bind(
         return Some(ConvertBind::Byte {
             copies,
             row_bytes: texture.row_bytes,
+            selector,
         });
     }
     None
+}
+
+/// One materialisation's shape in the log, once per
+/// distinct shape: the site that paid the fence wait,
+/// the descriptor whole, its offset from the surface it
+/// names, the conversion support the device offered, and
+/// every surface its tight rows touch. A chain still
+/// paying materialisations names exactly which spelling
+/// no GPU path took, instead of a count alone.
+fn note_materialisation(
+    site: &str,
+    texture: &GxmTexture,
+    base_addr: u32,
+    touching: &[TargetSurface],
+    support: ConvertSupport,
+) {
+    let surfaces: Vec<String> = touching
+        .iter()
+        .map(|surface| {
+            format!(
+                "[{:#x} {}x{} stride {} format {:#x} gamma {} kind {:?}]",
+                surface.addr,
+                surface.width,
+                surface.height,
+                surface.stride_px,
+                surface.format,
+                surface.gamma,
+                surface_kind(surface)
+            )
+        })
+        .collect();
+    note_once(format!(
+        "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x}          selector {} texel {:?} faces {} levels {} mip_filter {} gamma {}          unwritten {} support shader {} byte {} surfaces [{}]",
+        texture.data_addr,
+        i64::from(texture.data_addr) - i64::from(base_addr),
+        texture.width,
+        texture.height,
+        texture.row_bytes,
+        texture.base_format,
+        selector(texture),
+        texture.texel,
+        texture.faces,
+        texture.levels,
+        texture.mip_filter,
+        texture.gamma,
+        texture.guest_bytes_unwritten,
+        support.shader,
+        support.byte,
+        surfaces.join(" ")
+    ));
 }
 
 /// `scene` with every texture naming already-drawn targets
@@ -470,6 +529,7 @@ pub(super) fn substitute_rendered<'a>(
     live: &mut [LiveColour],
     retained: &mut RetainedTargets,
     materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
+    convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
     support: ConvertSupport,
 ) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds)> {
     // Standing surfaces in pass order, by live index.
@@ -657,7 +717,8 @@ pub(super) fn substitute_rendered<'a>(
                         standing.iter().map(|&index| live[index].gpu).collect();
                     let claiming_at =
                         claiming.and_then(|index| standing.iter().position(|&held| held == index));
-                    if let Some(convert) = convert_bind(tex, &surfaces, &gpus, claiming_at, support)
+                    if let Some(convert) =
+                        convert_bind(tex, &surfaces, &gpus, claiming_at, support, convert_ready)
                     {
                         let bind = SampleBind::Convert(convert);
                         convert_memo.insert(overlay_key(false, tex), bind.clone());
@@ -707,6 +768,24 @@ pub(super) fn substitute_rendered<'a>(
                     && (!plane_shaped || at_live_base)
                     && exact_overlay_sample(tex, &geometries)
                 {
+                    let touching: Vec<TargetSurface> = standing
+                        .iter()
+                        .map(|&index| live[index].surface)
+                        .filter(|surface| surface_tight_intersects_descriptor(tex, surface))
+                        .collect();
+                    if standing.iter().any(|&index| {
+                        surface_tight_intersects_descriptor(tex, &live[index].surface)
+                            && live[index].cpu.is_none()
+                            && live[index].gpu.is_some()
+                    }) {
+                        note_materialisation(
+                            "live",
+                            tex,
+                            claiming.map_or(tex.data_addr, |index| live[index].surface.addr),
+                            &touching,
+                            support,
+                        );
+                    }
                     for &index in &standing {
                         if surface_tight_intersects_descriptor(tex, &live[index].surface)
                             && live[index].cpu.is_none()
@@ -827,15 +906,40 @@ pub(super) fn substitute_rendered<'a>(
                                         .and_then(|entry| entry.reference(*key))
                                 })
                                 .collect();
-                            if let Some(convert) =
-                                convert_bind(tex, &geometries, &gpus, Some(held.len() - 1), support)
-                            {
+                            if let Some(convert) = convert_bind(
+                                tex,
+                                &geometries,
+                                &gpus,
+                                Some(held.len() - 1),
+                                support,
+                                convert_ready,
+                            ) {
                                 let bind = SampleBind::Convert(convert);
                                 convert_memo.insert(overlay_key(true, tex), bind.clone());
                                 direct.push((draw_index, vertex, bound.unit as u32, bind));
                                 Action::Direct
                             } else {
                                 if exact_overlay_sample(tex, &geometries) {
+                                    let touching: Vec<TargetSurface> = geometries
+                                        .iter()
+                                        .copied()
+                                        .filter(|surface| {
+                                            surface_tight_intersects_descriptor(tex, surface)
+                                        })
+                                        .collect();
+                                    if held.iter().zip(&geometries).any(|(key, surface)| {
+                                        surface_tight_intersects_descriptor(tex, surface)
+                                            && retained.images[key].cpu.is_none()
+                                            && retained.images[key].gpu.is_some()
+                                    }) {
+                                        note_materialisation(
+                                            "retained",
+                                            tex,
+                                            held.last().map_or(tex.data_addr, |key| key.0),
+                                            &touching,
+                                            support,
+                                        );
+                                    }
                                     for (key, surface) in held.iter().zip(&geometries) {
                                         if !surface_tight_intersects_descriptor(tex, surface) {
                                             continue;
@@ -936,6 +1040,21 @@ pub(super) fn substitute_rendered<'a>(
                 if live[index].cpu.is_none()
                     && let Some(gpu) = live[index].gpu
                 {
+                    note_once(format!(
+                        "materialisation window {:#x}+{} offset {} support shader {}                          byte {} surface [{:#x} {}x{} stride {} format {:#x} gamma {} kind {:?}]",
+                        window.0,
+                        window.1.len(),
+                        i64::from(window.0) - i64::from(surface.addr),
+                        support.shader,
+                        support.byte,
+                        surface.addr,
+                        surface.width,
+                        surface.height,
+                        surface.stride_px,
+                        surface.format,
+                        surface.gamma,
+                        surface_kind(&surface)
+                    ));
                     live[index].cpu = Some(materialize(gpu)?);
                 }
                 if let Some(cpu) = &live[index].cpu {

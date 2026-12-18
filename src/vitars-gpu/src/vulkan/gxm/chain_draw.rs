@@ -23,6 +23,7 @@ impl GxmSceneRenderer {
                 samplers: HashMap::new(),
                 render_passes: Vec::new(),
                 seed_pipelines: Vec::new(),
+                alpha_fix: None,
                 clip: ClipVerdict::new(),
                 retained: RetainedTargets::new(),
                 depth: DepthStore::new(),
@@ -36,7 +37,7 @@ impl GxmSceneRenderer {
             },
             pooled: Vec::new(),
             colour_pool: Vec::new(),
-            chain_timing: (0, std::time::Duration::ZERO, std::time::Duration::ZERO, 0, 0),
+            chain_timing: (0, std::time::Duration::ZERO, std::time::Duration::ZERO, 0, 0, 0, 0),
         }
     }
 
@@ -365,8 +366,8 @@ impl GxmSceneRenderer {
 
     /// Materialise one retained colour image's tight bytes
     /// on the CPU, for the consumers that truly need them:
-    /// an inexact sample reconstruction, a raw64 window, an
-    /// F11F11F10 seed. The copy queues behind any in-flight
+    /// an inexact sample reconstruction or a raw64 window.
+    /// The copy queues behind any in-flight
     /// passes on the same queue and its fence proves them
     /// all, so the bytes are the surface as last written;
     /// the image rests in transfer-source layout before and
@@ -646,7 +647,6 @@ impl GxmSceneRenderer {
                 && held.surface.gamma == target.gamma
         });
         if !composes_live
-            && !alpha_not_stored(target.format)
             && self.state.retained.images.keys().any(|key| {
                 *key == retained_key(target)
                     && retires(key.0, surface_bytes(key.3, key.1, key.2, key.4))
@@ -922,7 +922,7 @@ impl GxmSceneRenderer {
             let unorm = features(vk::Format::R8G8B8A8_UNORM);
             let srgb = features(vk::Format::R8G8B8A8_SRGB);
             ConvertSupport {
-                float: features(vk::Format::R16G16B16A16_SFLOAT)
+                shader: features(vk::Format::R16G16B16A16_SFLOAT)
                     .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
                     && unorm.contains(sampled_linear | vk::FormatFeatureFlags::COLOR_ATTACHMENT)
                     && srgb.contains(sampled_linear)
@@ -944,7 +944,13 @@ impl GxmSceneRenderer {
                     .all(|format| features(*format).contains(vk::FormatFeatureFlags::TRANSFER_SRC)),
             }
         };
+        note_once(format!(
+            "conversion support shader {} byte {}",
+            convert_support.shader, convert_support.byte
+        ));
         let materialisations = std::cell::Cell::new(0u64);
+        let conversions = std::cell::Cell::new(0u64);
+        let f11_seeds = std::cell::Cell::new(0u64);
         let record_started = std::time::Instant::now();
         for (index, scene) in scenes.iter().enumerate() {
             if self.chain_must_drain(scene, &live, &flights.borrow())
@@ -963,11 +969,33 @@ impl GxmSceneRenderer {
                 flush_flights(device, &mut flights.borrow_mut())?;
                 Self::read_colour_image(device, colour)
             };
+            // A conversion pipeline is probed at
+            // substitution, where a full cache or a failed
+            // compile still leaves the CPU overlay to
+            // answer the binding instead of refusing the
+            // scene the overlay would have drawn.
+            let converts = &mut self.state.colour_converts;
+            let pipeline_cache = self.state.pipeline_cache;
+            let mut convert_ready = |spec: ColourConvertSpec| {
+                let ready = colour_convert_pipeline(converts, pipeline_cache, device, spec).is_ok();
+                if !ready {
+                    note_once(format!(
+                        "conversion pipeline unavailable spec surface {:#x} colour_selector {}                          descriptor {:#x} descriptor_selector {} float_source {};                          CPU reconstruction answers",
+                        spec.surface_base,
+                        spec.colour_selector,
+                        spec.descriptor_base,
+                        spec.descriptor_selector,
+                        spec.float_source
+                    ));
+                }
+                ready
+            };
             let (substituted, direct) = match substitute_rendered(
                 scene,
                 &mut live,
                 &mut self.state.retained,
                 &materialize,
+                &mut convert_ready,
                 convert_support,
             ) {
                 Ok(pair) => pair,
@@ -993,6 +1021,35 @@ impl GxmSceneRenderer {
                     return Err(error);
                 }
             };
+            {
+                // Distinct conversions this scene executes,
+                // as planning dedupes them: one spelling
+                // bound by many draws converts once.
+                let mut seen: Vec<String> = Vec::new();
+                for (_, _, _, bind) in &direct {
+                    let key = match bind {
+                        SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
+                            format!("shader {spec:?} {:?}", source.image)
+                        }
+                        SampleBind::Convert(ConvertBind::Byte {
+                            copies,
+                            row_bytes,
+                            selector,
+                        }) => format!(
+                            "byte {row_bytes} {selector} {:?}",
+                            copies
+                                .iter()
+                                .map(|copy| (copy.source.image, copy.rows))
+                                .collect::<Vec<_>>()
+                        ),
+                        SampleBind::Direct(_) => continue,
+                    };
+                    if !seen.contains(&key) {
+                        seen.push(key);
+                        conversions.set(conversions.get() + 1);
+                    }
+                }
+            }
             let target = scene.target.as_ref().expect("chain shape checked");
             // Composition loads the target's latest image; a
             // first pass loads the image earlier frames left
@@ -1003,15 +1060,6 @@ impl GxmSceneRenderer {
             // intermediates only: the presented image loads
             // across frames regardless.
             let is_final = Some(target.data_addr) == final_addr;
-            // An F11F11F10 start materialises its seed on the
-            // CPU, queueing a copy that must follow its writer.
-            if alpha_not_stored(target.format)
-                && let Err(error) = flush_flights(device, &mut flights.borrow_mut())
-            {
-                self.recycle_live(&mut live);
-                self.invalidate_chain(scenes);
-                return Err(error);
-            }
             let (start, live_source) = match self.chain_start(
                 device,
                 target,
@@ -1028,6 +1076,11 @@ impl GxmSceneRenderer {
                     return Err(error);
                 }
             };
+            if alpha_fix_needed(target.format, ColourKind::of(target))
+                && matches!(start, ColourStart::LoadGpu(_))
+            {
+                f11_seeds.set(f11_seeds.get() + 1);
+            }
             let intent = PassIntent {
                 retain_depth_sample: retain_depth[index],
                 readback: readbacks[index],
@@ -1147,18 +1200,22 @@ impl GxmSceneRenderer {
         self.chain_timing.2 += drain_started.elapsed();
         self.chain_timing.3 += scenes.iter().map(|scene| scene.draws.len() as u64).sum::<u64>();
         self.chain_timing.4 += materialisations.get();
+        self.chain_timing.5 += conversions.get();
+        self.chain_timing.6 += f11_seeds.get();
         if self.chain_timing.0 >= 30 {
-            let (count, record, drain, draws, materialised) = std::mem::replace(
+            let (count, record, drain, draws, materialised, converted, seeded) = std::mem::replace(
                 &mut self.chain_timing,
-                (0, std::time::Duration::ZERO, std::time::Duration::ZERO, 0, 0),
+                (0, std::time::Duration::ZERO, std::time::Duration::ZERO, 0, 0, 0, 0),
             );
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {count} chains: record {:.1}ms drain {:.1}ms avg, {:.0} draws/chain, {:.1} materialisations/chain, {} pipelines held",
+                "gxm vulkan: chain timing over {count} chains: record {:.1}ms drain {:.1}ms avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain, {:.1} f11-seeds/chain, {} pipelines held",
                 record.as_secs_f64() * 1000.0 / f64::from(count),
                 drain.as_secs_f64() * 1000.0 / f64::from(count),
                 draws as f64 / f64::from(count),
                 materialised as f64 / f64::from(count),
+                converted as f64 / f64::from(count),
+                seeded as f64 / f64::from(count),
                 self.state.pipelines.len(),
             );
         }
@@ -1280,12 +1337,12 @@ impl GxmSceneRenderer {
 
     /// The colour start of one chain pass: the latest live
     /// image of its exact target, the retained image an
-    /// earlier frame left there, or a clear. GPU images seed
-    /// on the GPU; an F11F11F10 surface seeds from
-    /// materialised bytes, whose alpha lane is exact.
+    /// earlier frame left there, or a clear. GPU images
+    /// seed on the GPU, an F11F11F10 surface's unstored
+    /// alpha lane forced there as the seed lands.
     pub(super) fn chain_start(
         &mut self,
-        device: &Device,
+        _device: &Device,
         target: &RttTarget,
         live: &mut [LiveColour],
         clear: [f32; 4],
@@ -1300,16 +1357,7 @@ impl GxmSceneRenderer {
                 && slot.surface.format == target.format
                 && slot.surface.gamma == target.gamma
         }) {
-            if alpha_not_stored(target.format) {
-                if slot.cpu.is_none()
-                    && let Some(gpu) = slot.gpu
-                {
-                    slot.cpu = Some(Self::read_colour_image(device, gpu)?);
-                }
-                if let Some(cpu) = &slot.cpu {
-                    return Ok((ColourStart::LoadCpu(cpu.clone()), None));
-                }
-            } else if let Some(gpu) = slot.gpu {
+            if let Some(gpu) = slot.gpu {
                 return Ok((ColourStart::LoadGpu(gpu), Some(index)));
             } else if let Some(cpu) = &slot.cpu {
                 return Ok((ColourStart::LoadCpu(cpu.clone()), None));
@@ -1321,15 +1369,6 @@ impl GxmSceneRenderer {
         // accumulation of register words.
         if ColourKind::of(target) == ColourKind::Raw64 {
             return Ok((ColourStart::Clear([0.0; 4]), None));
-        }
-        if alpha_not_stored(target.format) && !clear_every_frame {
-            let key = retained_key(target);
-            if let Some(entry) = self.state.retained.images.get_mut(&key)
-                && entry.cpu.is_none()
-                && let Some(gpu) = entry.reference(key)
-            {
-                entry.cpu = Some(Self::read_colour_image(device, gpu)?);
-            }
         }
         Ok((
             self.state
@@ -1744,20 +1783,32 @@ impl GxmSceneRenderer {
         samples: u32,
         depth_format: vk::Format,
         colour: ColourKind,
+        alpha_fix: bool,
         render_pass: vk::RenderPass,
     ) -> Result<usize, VulkanError> {
         if let Some(index) = self.state.seed_pipelines.iter().position(|seed| {
-            seed.samples == samples && seed.depth_format == depth_format && seed.colour == colour
+            seed.samples == samples
+                && seed.depth_format == depth_format
+                && seed.colour == colour
+                && seed.alpha_fix == alpha_fix
         }) {
             return Ok(index);
         }
         // The retained texel, loaded exactly: no filtering can
         // invent a colour the retained image does not hold.
+        // An F11F11F10 seed forces the alpha lane its guest
+        // format never stored, preserving the RGB halves.
         let (tex_ty, out_ty, load) = if colour == ColourKind::Raw64 {
             (
                 "texture_2d<u32>",
                 "vec2<u32>",
                 "textureLoad(seed_tex, vec2<i32>(pos.xy), 0).xy",
+            )
+        } else if alpha_fix {
+            (
+                "texture_2d<f32>",
+                "vec4<f32>",
+                "vec4<f32>(textureLoad(seed_tex, vec2<i32>(pos.xy), 0).rgb, 1.0)",
             )
         } else {
             (
@@ -1861,6 +1912,7 @@ impl GxmSceneRenderer {
                     samples,
                     depth_format,
                     colour,
+                    alpha_fix,
                     set_layout,
                     module,
                     layout,
@@ -1880,6 +1932,177 @@ impl GxmSceneRenderer {
                     }
                     if set_layout != vk::DescriptorSetLayout::null() {
                         d.destroy_descriptor_set_layout(set_layout, None);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The cached alpha-fix pipeline and its render pass,
+    /// created on first use: one float attachment loaded
+    /// and stored in attachment layout, a fullscreen draw
+    /// writing alpha one through an alpha-only mask.
+    /// Creation failure frees exactly what was made.
+    pub(super) fn alpha_fix_pipeline(
+        &mut self,
+        device: &Device,
+    ) -> Result<(vk::RenderPass, vk::Pipeline), VulkanError> {
+        if let Some(alpha_fix) = &self.state.alpha_fix {
+            return Ok((alpha_fix.render_pass, alpha_fix.pipeline));
+        }
+        let words = wgsl_to_spirv(
+            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                 let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+                 return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+             }
+             @fragment fn fs() -> @location(0) vec4<f32> {
+                 return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+             }",
+        )?;
+        let d = device.handle().clone();
+        let mut module = vk::ShaderModule::null();
+        let mut layout = vk::PipelineLayout::null();
+        let mut render_pass = vk::RenderPass::null();
+        let built = (|| -> Result<vk::Pipeline, VulkanError> {
+            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+            // SAFETY: module_info and the words it borrows outlive the call.
+            module = unsafe { d.create_shader_module(&module_info, None) }?;
+            let layout_info = vk::PipelineLayoutCreateInfo::default();
+            // SAFETY: layout_info outlives the call.
+            layout = unsafe { d.create_pipeline_layout(&layout_info, None) }?;
+            let attachments = [vk::AttachmentDescription::default()
+                .format(ColourKind::Float16.format())
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::LOAD)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+            let colour_refs = [vk::AttachmentReference::default()
+                .attachment(0)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+            let subpasses = [vk::SubpassDescription::default()
+                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                .color_attachments(&colour_refs)];
+            let dependencies = [
+                vk::SubpassDependency::default()
+                    .src_subpass(vk::SUBPASS_EXTERNAL)
+                    .dst_subpass(0)
+                    .src_stage_mask(
+                        vk::PipelineStageFlags::TRANSFER
+                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    )
+                    .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(
+                        vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    ),
+                vk::SubpassDependency::default()
+                    .src_subpass(0)
+                    .dst_subpass(vk::SUBPASS_EXTERNAL)
+                    .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    )
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                            | vk::AccessFlags::SHADER_READ,
+                    ),
+            ];
+            let pass_info = vk::RenderPassCreateInfo::default()
+                .attachments(&attachments)
+                .subpasses(&subpasses)
+                .dependencies(&dependencies);
+            // SAFETY: pass_info and everything it borrows outlive the call.
+            render_pass = unsafe { d.create_render_pass(&pass_info, None) }?;
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(module)
+                    .name(c"vs"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(module)
+                    .name(c"fs"),
+            ];
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+            let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                .line_width(1.0);
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(false)
+                .depth_write_enable(false)
+                .stencil_test_enable(false);
+            // Alpha alone: the RGB halves the seed loaded
+            // are the surface, preserved whole.
+            let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(false)
+                .color_write_mask(vk::ColorComponentFlags::A)];
+            let blend =
+                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&rasterizer)
+                .multisample_state(&multisample)
+                .depth_stencil_state(&depth_stencil)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .render_pass(render_pass)
+                .subpass(0);
+            // SAFETY: pipeline_info and everything it borrows
+            // outlive the call.
+            let pipelines = unsafe {
+                d.create_graphics_pipelines(self.state.pipeline_cache, &[pipeline_info], None)
+            }
+            .map_err(|(_, e)| VulkanError::from(e))?;
+            Ok(pipelines[0])
+        })();
+        match built {
+            Ok(pipeline) => {
+                self.state.alpha_fix = Some(CachedAlphaFix {
+                    module,
+                    layout,
+                    pipeline,
+                    render_pass,
+                });
+                Ok((render_pass, pipeline))
+            }
+            Err(error) => {
+                // SAFETY: creation failed partway; nothing was
+                // submitted naming these handles.
+                unsafe {
+                    if render_pass != vk::RenderPass::null() {
+                        d.destroy_render_pass(render_pass, None);
+                    }
+                    if layout != vk::PipelineLayout::null() {
+                        d.destroy_pipeline_layout(layout, None);
+                    }
+                    if module != vk::ShaderModule::null() {
+                        d.destroy_shader_module(module, None);
                     }
                 }
                 Err(error)

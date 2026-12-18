@@ -692,6 +692,10 @@ pub(super) struct CachedSeed {
     pub(super) samples: u32,
     pub(super) depth_format: vk::Format,
     pub(super) colour: ColourKind,
+    /// The seed forces the alpha lane to one: an
+    /// F11F11F10 surface's unstored lane, exact as its
+    /// CPU bytes always carried it.
+    pub(super) alpha_fix: bool,
     pub(super) set_layout: vk::DescriptorSetLayout,
     pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,
@@ -707,6 +711,33 @@ impl CachedSeed {
             device.destroy_pipeline_layout(self.layout, None);
             device.destroy_shader_module(self.module, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+/// The cached alpha-fix pipeline: a fullscreen draw
+/// writing alpha one through an alpha-only write mask
+/// into a single-sample F11F11F10 attachment its seed
+/// loaded, preserving the RGB halves exactly where a
+/// CPU seed once forced the lane across a fence wait.
+/// One entry: the attachment format is the float kind's
+/// own, whatever the depth format beside it.
+pub(super) struct CachedAlphaFix {
+    pub(super) module: vk::ShaderModule,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
+    pub(super) render_pass: vk::RenderPass,
+}
+
+impl CachedAlphaFix {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and every
+        // handle here was created on it by `alpha_fix_pipeline`.
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_shader_module(self.module, None);
+            device.destroy_render_pass(self.render_pass, None);
         }
     }
 }
@@ -1059,12 +1090,12 @@ pub(super) struct DepthSamplePlan {
     pub(super) convert: usize,
 }
 
-/// One colour conversion planned whole: a float surface
-/// through its conversion pipeline, or a byte view through
-/// copies via the scratch buffer, from retained images
-/// resting in transfer-source layout.
+/// One colour conversion planned whole: a surface through
+/// its conversion pipeline, or a byte view through copies
+/// via the scratch buffer, from retained images resting in
+/// transfer-source layout.
 pub(super) enum ColourSamplePlan {
-    Float {
+    Shader {
         spec: ColourConvertSpec,
         source: ColourRef,
         gamma: bool,
@@ -1073,18 +1104,19 @@ pub(super) enum ColourSamplePlan {
     Byte {
         copies: Vec<ByteCopy>,
         row_bytes: u32,
+        selector: u32,
     },
 }
 
 impl ColourSamplePlan {
     /// Scratch bytes the byte-view copies stage through, or
-    /// zero for a float conversion: the descriptor's byte
+    /// zero for a shader conversion: the descriptor's byte
     /// space, or a copy's whole pitched rows where those
     /// run past it by their last row's padding.
     pub(super) fn scratch_bytes(&self, width: u32, height: u32) -> u64 {
         match self {
-            Self::Float { .. } => 0,
-            Self::Byte { copies, row_bytes } => {
+            Self::Shader { .. } => 0,
+            Self::Byte { copies, row_bytes, .. } => {
                 let descriptor =
                     u64::from(height.saturating_sub(1)) * u64::from(*row_bytes) + u64::from(width) * 4;
                 copies
@@ -1186,9 +1218,10 @@ pub(super) struct PlannedDraw {
 
 /// What a scene's colour target starts from: a clear, the
 /// exact image an earlier pass or frame left in that target
-/// copied in on the GPU, or its materialised bytes where
-/// the GPU image cannot seed exactly (an F11F11F10 alpha
-/// lane). Depth and stencil have their own start: a clear,
+/// copied in on the GPU - an F11F11F10 seed forcing its
+/// unstored alpha lane on the GPU as it lands - or its
+/// materialised bytes where only those are held. Depth
+/// and stencil have their own start: a clear,
 /// or the retained surface a FORCE_LOAD scene names (see
 /// `DepthIntent`).
 pub(super) enum ColourStart {
@@ -2337,6 +2370,7 @@ pub(super) struct GxmState {
     pub(super) samplers: HashMap<SamplerKey, vk::Sampler>,
     pub(super) render_passes: Vec<RenderPasses>,
     pub(super) seed_pipelines: Vec<CachedSeed>,
+    pub(super) alpha_fix: Option<CachedAlphaFix>,
     pub(super) clip: ClipVerdict,
     pub(super) retained: RetainedTargets,
     /// Committed depth-stencil surfaces, the pending store a
@@ -2381,6 +2415,9 @@ impl Drop for GxmState {
         }
         for seed in &self.seed_pipelines {
             seed.destroy(device);
+        }
+        if let Some(alpha_fix) = &self.alpha_fix {
+            alpha_fix.destroy(device);
         }
         for convert in &self.depth_converts {
             convert.destroy(device);
