@@ -119,6 +119,26 @@ fn direct_sample_is_exact_or_cpu() {
     tex.swizzle = 0;
     tex.width = 4;
     assert!(!direct_sample(tex, &surface));
+    // A raw64 surface sampled in its own word spelling
+    // binds through a reinterpretation view; the crossed
+    // spelling and the byte view reconstruct on the CPU.
+    tex.width = 8;
+    tex.row_bytes = 64;
+    let mut raw = surface;
+    raw.format = 0x0100_0000;
+    tex.base_format = 0x1b;
+    tex.texel = TexelSeam::Rgba16Float;
+    assert!(direct_sample(tex, &raw));
+    tex.base_format = 0x1e;
+    tex.texel = TexelSeam::Rg32Float;
+    assert!(!direct_sample(tex, &raw));
+    raw.format = 0x1100_0000;
+    assert!(direct_sample(tex, &raw));
+    tex.base_format = 0x0c;
+    tex.texel = TexelSeam::Rgba8;
+    tex.width = 16;
+    tex.row_bytes = 64;
+    assert!(!direct_sample(tex, &raw));
 }
 
 #[test]
@@ -180,6 +200,18 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
         let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
         assert!(tex.rgba.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
     }
+    assert_eq!(calls.get(), 1);
+    // Two draws binding the same inexact descriptor share
+    // the one reconstruction handle, so planning dedupes
+    // them by identity instead of comparing bytes again.
+    let mut twice = window.clone();
+    twice.draws.push(twice.draws[0].clone());
+    let (scene_out, _) =
+        substitute_rendered(&twice, &mut live, &mut RetainedTargets::new(), &materialize)
+            .expect("twice sample");
+    let first = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    let second = &scene_out.draws[1].gxp.as_ref().expect("gxp").textures[0].tex;
+    assert!(first.rgba.same_decode(&second.rgba));
     assert_eq!(calls.get(), 1);
 }
 

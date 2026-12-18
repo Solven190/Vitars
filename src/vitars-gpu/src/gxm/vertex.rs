@@ -970,7 +970,7 @@ pub(super) fn dual_gate_bytes(gxp: &GxpRecompile, source: u32, byte: u32, len: u
     }
 }
 
-pub(super) fn fragment_reads_dest(fprog: &std::sync::Arc<[u8]>) -> bool {
+pub(crate) fn fragment_reads_dest(fprog: &std::sync::Arc<[u8]>) -> bool {
     use std::sync::{Mutex, OnceLock};
     static MEMO: OnceLock<Mutex<HashMap<(usize, usize), bool>>> = OnceLock::new();
     let memo = MEMO.get_or_init(|| Mutex::new(HashMap::default()));

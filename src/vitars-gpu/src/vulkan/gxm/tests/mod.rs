@@ -58,6 +58,7 @@ fn null_colour(width: u32, height: u32) -> ColourImage {
         memory: vk::DeviceMemory::null(),
         view: vk::ImageView::null(),
         present_view: vk::ImageView::null(),
+        sample_views: [vk::ImageView::null(); 2],
         width,
         height,
         kind: ColourKind::Unorm8,

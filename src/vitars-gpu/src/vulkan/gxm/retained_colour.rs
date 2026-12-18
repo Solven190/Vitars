@@ -33,6 +33,10 @@ pub(super) struct ColourImage {
     /// bytes present exactly as the CPU picture held them.
     /// Null when the kind cannot present directly.
     pub(super) present_view: vk::ImageView,
+    /// Reinterpretation views a raw64 surface samples
+    /// through, bit for bit: its words as four halves and
+    /// as two floats. Null for every other kind.
+    pub(super) sample_views: [vk::ImageView; 2],
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) kind: ColourKind,
@@ -54,6 +58,11 @@ impl ColourImage {
             if self.present_view != vk::ImageView::null() && self.present_view != self.view {
                 device.destroy_image_view(self.present_view, None);
             }
+            for sample_view in self.sample_views {
+                if sample_view != vk::ImageView::null() && sample_view != self.view {
+                    device.destroy_image_view(sample_view, None);
+                }
+            }
             device.destroy_image_view(self.view, None);
             device.destroy_image(self.image, None);
             device.free_memory(self.memory, None);
@@ -64,6 +73,7 @@ impl ColourImage {
         ColourRef {
             image: self.image,
             view: self.view,
+            sample_views: self.sample_views,
             width: self.width,
             height: self.height,
             kind: self.kind,
@@ -82,6 +92,9 @@ impl ColourImage {
 pub(super) struct ColourRef {
     pub(super) image: vk::Image,
     pub(super) view: vk::ImageView,
+    /// The raw64 reinterpretation views, as on
+    /// [`ColourImage`].
+    pub(super) sample_views: [vk::ImageView; 2],
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) kind: ColourKind,

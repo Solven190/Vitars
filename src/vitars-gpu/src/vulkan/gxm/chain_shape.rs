@@ -487,9 +487,38 @@ pub(super) fn substitute_rendered<'a>(
     // captured binding standing.
     enum Action {
         Direct,
-        Cpu(Vec<u8>),
+        Cpu(Texels),
         Leave,
     }
+    // One reconstruction per descriptor spelling a scene:
+    // a lighting pass binding the same G-buffer surface in
+    // many draws shares the one Texels handle, so neither
+    // the per-texel reconstruction nor the texture cache's
+    // byte compare repeats per binding. The standing and
+    // retained surfaces do not change during this scan, so
+    // the descriptor fields alone key the result; the tag
+    // separates a live overlay from a retained one.
+    type OverlayKey = [u64; 11];
+    let mut overlay_memo: HashMap<OverlayKey, Texels> = HashMap::new();
+    let overlay_key = |retained: bool, tex: &GxmTexture| -> OverlayKey {
+        [
+            retained as u64,
+            tex.data_addr as u64,
+            tex.width as u64,
+            tex.height as u64,
+            tex.row_bytes as u64,
+            tex.base_format as u64,
+            tex.swizzle as u64,
+            tex.faces as u64,
+            tex.levels as u64,
+            tex.gamma as u64
+                | (tex.guest_bytes_unwritten as u64) << 1
+                | (tex.compressed.is_some() as u64) << 2
+                | (tex.planar_yuv.is_some() as u64) << 3
+                | (tex.raw.is_some() as u64) << 4,
+            tex.texel as u64,
+        ]
+    };
     let mut direct: DirectBinds = Vec::new();
     let mut actions: Vec<(usize, bool, usize, Action)> = Vec::new();
     let mut clone_needed = false;
@@ -542,6 +571,19 @@ pub(super) fn substitute_rendered<'a>(
                     actions.push((draw_index, vertex, binding_index, Action::Direct));
                     continue;
                 }
+                if let Some(bytes) = overlay_memo
+                    .get(&overlay_key(false, tex))
+                    .or_else(|| overlay_memo.get(&overlay_key(true, tex)))
+                {
+                    clone_needed = true;
+                    actions.push((
+                        draw_index,
+                        vertex,
+                        binding_index,
+                        Action::Cpu(bytes.clone()),
+                    ));
+                    continue;
+                }
                 // The live surfaces overlay in pass order: a
                 // later pass overwrites its tight rows and
                 // the earlier bytes remain elsewhere, so a
@@ -576,7 +618,11 @@ pub(super) fn substitute_rendered<'a>(
                     None
                 };
                 let action = match overlay {
-                    Some(bytes) => Action::Cpu(bytes),
+                    Some(bytes) => {
+                        let bytes = Texels::ready(bytes);
+                        overlay_memo.insert(overlay_key(false, tex), bytes.clone());
+                        Action::Cpu(bytes)
+                    }
                     None if !plane_shaped && claiming.is_some() => {
                         let surface = live[claiming.expect("checked")].surface;
                         note_texture_refusal(format!(
@@ -670,7 +716,12 @@ pub(super) fn substitute_rendered<'a>(
                                 })
                                 .collect();
                             match overlay_sample_bytes(tex, &surfaces) {
-                                Some(bytes) => Action::Cpu(bytes),
+                                Some(bytes) => {
+                                    let bytes = Texels::ready(bytes);
+                                    overlay_memo
+                                        .insert(overlay_key(true, tex), bytes.clone());
+                                    Action::Cpu(bytes)
+                                }
                                 None if plane_shaped => Action::Leave,
                                 None => {
                                     let key = held.last().expect("held checked");
@@ -755,7 +806,7 @@ pub(super) fn substitute_rendered<'a>(
                     }
                     Action::Cpu(bytes) => {
                         let tex = &mut bound.tex;
-                        tex.rgba = Texels::ready(bytes.clone());
+                        tex.rgba = bytes.clone();
                         tex.guest_bytes_unwritten = false;
                         tex.row_bytes = tex.width * tex.texel.bytes_per_texel() as u32;
                         // The payloads name the guest bytes

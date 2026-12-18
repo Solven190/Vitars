@@ -544,7 +544,17 @@ pub(super) fn direct_sample(texture: &GxmTexture, surface: &TargetSurface) -> bo
         surface.format,
         surface.gamma,
     );
-    matches!(kind, ColourKind::Unorm8 | ColourKind::Srgb8)
+    (matches!(kind, ColourKind::Unorm8 | ColourKind::Srgb8)
+        // A raw64 surface sampled in its own word spelling
+        // binds through a reinterpretation view of the same
+        // texels: four halves for F16F16F16F16, two floats
+        // for F32F32. Any other spelling reconstructs.
+        || (kind == ColourKind::Raw64
+            && matches!(
+                (surface.format & 0xff80_0000, texture.base_format, texture.texel),
+                (0x0100_0000, 0x1b, TexelSeam::Rgba16Float)
+                    | (0x1100_0000, 0x1e, TexelSeam::Rg32Float)
+            )))
         && texture.data_addr == surface.addr
         && texture.width == surface.width
         && texture.height == surface.height

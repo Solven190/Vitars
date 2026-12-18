@@ -433,9 +433,26 @@ impl GxmSceneRenderer {
         // whole otherwise. Sampled usage rides along where
         // the format allows it, for a direct sample.
         if planned.retain_colour {
-            let sampleable = device
-                .format_features(planned.colour.format())
-                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE);
+            // A raw64 surface samples through reinterpretation
+            // views, so both spellings must sample on this
+            // device before a direct bind may name it; where
+            // one cannot, the CPU reconstruction answers.
+            let sampleable = if planned.colour == ColourKind::Raw64 {
+                [
+                    vk::Format::R16G16B16A16_SFLOAT,
+                    vk::Format::R32G32_SFLOAT,
+                ]
+                .iter()
+                .all(|format| {
+                    device
+                        .format_features(*format)
+                        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                })
+            } else {
+                device
+                    .format_features(planned.colour.format())
+                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+            };
             staged_colour.image = Some(
                 match take_pooled_colour(
                     &mut self.colour_pool,
@@ -462,9 +479,13 @@ impl GxmSceneRenderer {
                                 vk::ImageUsageFlags::empty()
                             };
                         // An sRGB surface presents through a
-                        // UNORM view of the same texels, which
-                        // needs mutable format at creation.
-                        let (image, memory, view) = if planned.colour == ColourKind::Srgb8 {
+                        // UNORM view of the same texels, and a
+                        // raw64 surface samples through half and
+                        // float views of its words; both need
+                        // mutable format at creation.
+                        let (image, memory, view) = if planned.colour == ColourKind::Srgb8
+                            || (planned.colour == ColourKind::Raw64 && sampleable)
+                        {
                             create_image_mutable(
                             device,
                             planned.width,
@@ -521,11 +542,51 @@ impl GxmSceneRenderer {
                         } else {
                             view
                         };
+                        let mut sample_views = [vk::ImageView::null(); 2];
+                        if planned.colour == ColourKind::Raw64 && sampleable {
+                            for (slot, format) in sample_views.iter_mut().zip([
+                                vk::Format::R16G16B16A16_SFLOAT,
+                                vk::Format::R32G32_SFLOAT,
+                            ]) {
+                                let info = vk::ImageViewCreateInfo::default()
+                                    .image(image)
+                                    .view_type(vk::ImageViewType::TYPE_2D)
+                                    .format(format)
+                                    .subresource_range(vk::ImageSubresourceRange {
+                                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                                        base_mip_level: 0,
+                                        level_count: 1,
+                                        base_array_layer: 0,
+                                        layer_count: 1,
+                                    });
+                                // SAFETY: info names the bound image
+                                // just created mutable-format.
+                                match unsafe { d.create_image_view(&info, None) } {
+                                    Ok(created) => *slot = created,
+                                    Err(error) => {
+                                        // SAFETY: nothing submitted
+                                        // names the image yet.
+                                        unsafe {
+                                            for created in sample_views {
+                                                if created != vk::ImageView::null() {
+                                                    d.destroy_image_view(created, None);
+                                                }
+                                            }
+                                            d.destroy_image_view(view, None);
+                                            d.destroy_image(image, None);
+                                            d.free_memory(memory, None);
+                                        }
+                                        return Err(error.into());
+                                    }
+                                }
+                            }
+                        }
                         ColourImage {
                             image,
                             memory,
                             view,
                             present_view,
+                            sample_views,
                             width: planned.width,
                             height: planned.height,
                             kind: planned.colour,
@@ -1580,7 +1641,7 @@ impl GxmSceneRenderer {
                     command,
                     source,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    res.depth_image,
+                    depth_attachment,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     &depth_copy_regions(planned.depth_format, planned.width, planned.height),
                 );

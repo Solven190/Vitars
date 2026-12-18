@@ -64,6 +64,7 @@ use vitars_platform::gpu::{
 
 use crate::gxm::{
     ClipStats, DEPTH_FIT_RECIP_W, NegW, ZFix, attr_fill, build_mip_chain, draw_dual_source,
+    fragment_reads_dest,
     gxm_viewport_depth, inject_clip_fixup, measure_clip, mips_for_texture, no_multisample,
     read_attr_component,
 };

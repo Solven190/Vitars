@@ -236,7 +236,7 @@ impl GxmSceneRenderer {
             && scene.draws.iter().any(|draw| {
                 !skipped(draw)
                     && draw.gxp.as_ref().is_some_and(|gxp| {
-                        vitars_shader::fragment_reads_dest_color(&gxp.fprog)
+                        fragment_reads_dest(&gxp.fprog)
                             && !(device.dual_src_blend() && draw_dual_source(gxp))
                     })
             });
@@ -413,7 +413,7 @@ impl GxmSceneRenderer {
                     && draw_dual_source(gxp),
                 raw_units: 0,
                 raw64_output: planned.colour == ColourKind::Raw64,
-                dest_multisampled: planned.samples > 1 && vitars_shader::fragment_reads_dest_color(&gxp.fprog),
+                dest_multisampled: planned.samples > 1 && fragment_reads_dest(&gxp.fprog),
                 guest_attrs: Vec::new(),
                 colour_output_masked_off: colour_masked_off,
                 alpha_to_red: scene
@@ -1050,21 +1050,41 @@ impl GxmSceneRenderer {
         // sampling the scene's own target - still refuse
         // whole, so eligibility does not move.
         if let Some(colour) = direct {
+            // A raw64 surface binds through the reinterpretation
+            // view its descriptor spells; every other kind
+            // through its own view.
+            let (sample_view, sample_format) = if colour.kind == ColourKind::Raw64 {
+                match texture.base_format {
+                    0x1b => (
+                        colour.sample_views[0],
+                        vk::Format::R16G16B16A16_SFLOAT,
+                    ),
+                    0x1e => (colour.sample_views[1], vk::Format::R32G32_SFLOAT),
+                    _ => (vk::ImageView::null(), colour.kind.format()),
+                }
+            } else {
+                (colour.view, colour.kind.format())
+            };
             let target_bytes =
                 surface_bytes(target.stride_px, target.width, target.height, target.format);
             if cube_sampler
+                || sample_view == vk::ImageView::null()
                 || own_surface_sample_refused(texture, target.data_addr, target_bytes)
                 || address_mode(texture.addr_mode_u).is_none()
                 || address_mode(texture.addr_mode_v).is_none()
                 || !texture_format_usable(
-                    device.format_features(colour.kind.format()),
+                    device.format_features(sample_format),
                     texture_filter_linear(texture, 1),
                 )
                 || !device
                     .image_format_properties(
-                        colour.kind.format(),
+                        sample_format,
                         vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
-                        vk::ImageCreateFlags::empty(),
+                        if colour.kind == ColourKind::Raw64 {
+                            vk::ImageCreateFlags::MUTABLE_FORMAT
+                        } else {
+                            vk::ImageCreateFlags::empty()
+                        },
                     )
                     .is_some_and(|properties| {
                         colour.width <= properties.max_extent.width
@@ -1072,8 +1092,12 @@ impl GxmSceneRenderer {
                     })
             {
                 note_texture_refusal(format!(
-                    "direct retained sample cube {cube_sampler} addr {:#x} {}x{} target {:#x}",
-                    texture.data_addr, texture.width, texture.height, target.data_addr
+                    "direct retained sample cube {cube_sampler} addr {:#x} {}x{} target {:#x} sample_format {sample_format:?} view_null {}",
+                    texture.data_addr,
+                    texture.width,
+                    texture.height,
+                    target.data_addr,
+                    sample_view == vk::ImageView::null()
                 ));
                 return Err(IneligibleReason::Texture.into());
             }
@@ -1081,7 +1105,7 @@ impl GxmSceneRenderer {
                 planned.direct
                     && planned
                         .cached
-                        .is_some_and(|(image, _)| image == colour.image)
+                        .is_some_and(|cached| cached == (colour.image, sample_view))
             }) {
                 return Ok(index);
             }
@@ -1092,13 +1116,13 @@ impl GxmSceneRenderer {
                 levels: 1,
                 layers: 1,
                 cube: false,
-                format: colour.kind.format(),
+                format: sample_format,
                 source: Vec::new(),
                 source_id: None,
                 copies: Vec::new(),
                 depth_sample: None,
                 cache_key: None,
-                cached: Some((colour.image, colour.view)),
+                cached: Some((colour.image, sample_view)),
                 direct: true,
                 upload_bytes: 0,
             });
