@@ -1,0 +1,836 @@
+//! Judging a chain shape and substituting rendered surfaces
+//! a later pass samples or composes onto.
+
+use super::*;
+
+/// A draw's own index count: the GXP count when a shader pair is
+/// present (the fixed-function count stays zero for shader draws in
+/// the live builder), the fixed-function count otherwise.
+pub(super) fn effective_index_count(draw: &GxmDraw) -> u32 {
+    draw.gxp
+        .as_ref()
+        .map_or(draw.index_count, |gxp| gxp.index_count)
+}
+
+/// Whether any draw in `scene` rasterises into a `width` x `height`
+/// target: a scene with none is exactly its clear, which this
+/// renderer never presents or writes back as a drawn target.
+pub(super) fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32) -> bool {
+    scene.draws.iter().any(|draw| {
+        effective_index_count(draw) != 0
+            && !draw
+                .region_clip
+                .rect_in(width, height)
+                .is_some_and(|(_, _, w, h)| w == 0 || h == 0)
+    })
+}
+
+/// The extent a scene's depth and stencil planes cover:
+/// the depth extent it rasterised at, else its colour
+/// target's.
+pub(super) fn plane_extent(scene: &RenderScene) -> (u32, u32) {
+    scene
+        .depth_extent
+        .or_else(|| {
+            scene
+                .target
+                .as_ref()
+                .map(|target| (target.width, target.height))
+        })
+        .unwrap_or((1, 1))
+}
+
+/// The earlier surfaces an overlay judgement weighed, in
+/// pass order with their standing, for a refusal log: the
+/// latest claiming target alone no longer says why a
+/// descriptor the overlay cannot cover refused.
+pub(super) fn overlay_summary(scenes: &[RenderScene], live: &[bool]) -> String {
+    let surfaces: Vec<String> = scenes
+        .iter()
+        .zip(live)
+        .filter_map(|(scene, live)| {
+            scene.target.as_ref().map(|target| {
+                format!(
+                    "[{:#x} {}x{} stride {} format {:#x} gamma {} live {}]",
+                    target.data_addr,
+                    target.width,
+                    target.height,
+                    target.stride_px,
+                    target.format,
+                    target.gamma,
+                    live
+                )
+            })
+        })
+        .collect();
+    format!("[{}]", surfaces.join(" "))
+}
+
+/// Whether a chain's shape is one `draw_chain` carries exactly.
+/// Per-scene eligibility stays with `plan_scene`; this is only what
+/// sequencing the scenes adds: target identity, composition and
+/// sampling an earlier pass.
+pub(super) fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
+    if scenes.is_empty() {
+        return Err(refuse_err(IneligibleReason::NoTarget));
+    }
+    // Which earlier surfaces still stand as their address's
+    // colour, as `draw_chain` marks them: a depth store
+    // overlapping a surface ends its standing, and a sample
+    // the overlay of the live surfaces cannot cover refuses
+    // here rather than reading bytes a store replaced.
+    let mut live: Vec<bool> = Vec::with_capacity(scenes.len());
+    let mut ranges: Vec<(u32, u64)> = Vec::with_capacity(scenes.len());
+    for (index, scene) in scenes.iter().enumerate() {
+        let Some(target) = scene.target.as_ref() else {
+            return Err(refuse_err(IneligibleReason::NoTarget));
+        };
+        // An unnamed target cannot be matched to its sampler or
+        // written back. A pass with no effective draw leaves its
+        // surface untouched on hardware, so clearing it here would
+        // invent pixels - and writing that clear back would corrupt
+        // guest memory.
+        if target.data_addr == 0
+            || !scene_draws_anything(scene, target.width, target.height)
+        {
+            return Err(refuse_err(IneligibleReason::ChainShape));
+        }
+        for earlier in &scenes[..index] {
+            let Some(earlier_target) = earlier.target.as_ref() else {
+                continue;
+            };
+            // Naming that exact surface again composes onto its
+            // image; the sample state may differ, as the image a
+            // composition seeds from is the resolved one either
+            // way. Any other overlap - a sub-rectangle, the same
+            // address at another extent, pitch or format, a shifted
+            // tile - reinterprets the image, and the readback that
+            // seeds a composition names one exact surface.
+            if retained_key(target) == retained_key(earlier_target) {
+                continue;
+            }
+            // Same address, extent and pitch under another
+            // format is a new surface over the same bytes: it
+            // clears (or loads its own retained image), never
+            // composes onto the earlier kind's bytes.
+            if target.data_addr == earlier_target.data_addr
+                && target.width == earlier_target.width
+                && target.height == earlier_target.height
+                && target.stride_px == earlier_target.stride_px
+            {
+                continue;
+            }
+            if ranges_overlap(
+                target.data_addr,
+                surface_bytes(target.stride_px, target.width, target.height, target.format),
+                earlier_target.data_addr,
+                surface_bytes(
+                    earlier_target.stride_px,
+                    earlier_target.width,
+                    earlier_target.height,
+                    earlier_target.format,
+                ),
+            ) {
+                return Err(refuse_err(IneligibleReason::ChainShape));
+            }
+        }
+        for texture in scene
+            .draws
+            .iter()
+            .filter_map(|draw| draw.gxp.as_ref())
+            .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
+            .map(|bound| &bound.tex)
+        {
+            // An earlier surface claims this texture when its
+            // priced range overlaps the texture's: the bytes
+            // may be ones the GPU wrote and guest memory
+            // never held, so a claim substitutes exactly or
+            // refuses whole. Colour surfaces claim together,
+            // as the overlay of the live ones in pass order -
+            // a later pass reformatting an address overwrites
+            // its tight rows and leaves the earlier bytes
+            // elsewhere, which is the measured G-buffer
+            // chain. A neighbouring surface the texture
+            // merely sits beside claims it only through that
+            // priced overlap; the overlay covering the
+            // descriptor's tight rows is what answers it,
+            // whichever pass wrote each byte.
+            let texture_bytes = texture_guest_bytes(texture);
+            let earlier = &scenes[..index];
+            let plane_claim = |scene: &RenderScene| {
+                let (plane_width, plane_height) = plane_extent(scene);
+                let texels = (plane_width as u64).saturating_mul(plane_height as u64);
+                ranges_overlap(
+                    texture.data_addr,
+                    texture_bytes,
+                    scene.depth_addr,
+                    texels.saturating_mul(4),
+                ) || ranges_overlap(texture.data_addr, texture_bytes, scene.stencil_addr, texels)
+            };
+            // An exact depth or stencil plane sample is
+            // served from the retained surface, converted to
+            // the declared format, while no later pass wrote
+            // over the descriptor's bytes: a later plane
+            // claiming them, or a later colour surface whose
+            // tight rows touch them. It is judged before the
+            // colour overlay: a title allocates depth beside
+            // colour, so the plane's address lies inside a
+            // colour surface's range and a range match would
+            // claim it for the colour image.
+            let depth_exact = earlier
+                .iter()
+                .rposition(|scene| exact_depth_sample(texture, scene).is_some())
+                .is_some_and(|at| {
+                    earlier[at + 1..].iter().all(|later| {
+                        !plane_claim(later)
+                            && !later.target.as_ref().is_some_and(|target| {
+                                surface_tight_intersects_descriptor(
+                                    texture,
+                                    &TargetSurface::from(target),
+                                )
+                            })
+                    })
+                });
+            if depth_exact {
+                continue;
+            }
+            let colour_claim = earlier.iter().rev().find_map(|scene| {
+                scene.target.as_ref().filter(|target| {
+                    ranges_overlap(
+                        texture.data_addr,
+                        texture_bytes,
+                        target.data_addr,
+                        surface_bytes(target.stride_px, target.width, target.height, target.format),
+                    )
+                })
+            });
+            let depth_claim = earlier.iter().rev().find(|scene| plane_claim(scene));
+            if colour_claim.is_none() && depth_claim.is_none() {
+                continue;
+            }
+            let live_surfaces: Vec<TargetSurface> = earlier
+                .iter()
+                .zip(&live)
+                .filter(|(_, live)| **live)
+                .filter_map(|(scene, _)| scene.target.as_ref().map(TargetSurface::from))
+                .collect();
+            // A depth or stencil plane whose bytes the
+            // descriptor reads, and no later colour write
+            // overwrote, is not the colour overlay's to
+            // answer, however exactly it covers the rest.
+            let plane_unoverwritten = earlier.iter().enumerate().any(|(at, scene)| {
+                let (plane_width, plane_height) = plane_extent(scene);
+                let texels = (plane_width as u64).saturating_mul(plane_height as u64);
+                [
+                    (scene.depth_addr, texels.saturating_mul(4)),
+                    (scene.stencil_addr, texels),
+                ]
+                .into_iter()
+                .any(|(addr, bytes)| {
+                    descriptor_tight_intersects_range(texture, addr, bytes)
+                        && !descriptor_range_covered_by_surfaces(
+                            texture,
+                            &earlier[at + 1..]
+                                .iter()
+                                .zip(&live[at + 1..])
+                                .filter(|(_, live)| **live)
+                                .filter_map(|(scene, _)| {
+                                    scene.target.as_ref().map(TargetSurface::from)
+                                })
+                                .collect::<Vec<_>>(),
+                            addr,
+                            bytes,
+                        )
+                })
+            });
+            // A plane-shaped descriptor away from every live
+            // colour base names a plane, and substitution
+            // leaves it to the depth conversion: when its
+            // tight rows touch live colour bytes it reads
+            // those bytes, not a plane, so the chain refuses
+            // rather than converting a surface they replaced.
+            let plane_shaped_colour = depth_sample_shape(texture, false).is_some()
+                && !live_surfaces
+                    .iter()
+                    .any(|surface| surface.addr == texture.data_addr)
+                && live_surfaces
+                    .iter()
+                    .any(|surface| surface_tight_intersects_descriptor(texture, surface));
+            if exact_overlay_sample(texture, &live_surfaces)
+                && !plane_unoverwritten
+                && !plane_shaped_colour
+            {
+                continue;
+            }
+            if let Some(scene) =
+                depth_claim.filter(|_| colour_claim.is_none() || plane_unoverwritten)
+            {
+                let (plane_width, plane_height) = plane_extent(scene);
+                note_texture_refusal(format!(
+                    "chain depth overlap tex {:#x} {}x{} faces {} levels {} format {:#x} swizzle {:#x} row {} gamma {} unwritten {} texel {:?} earlier depth {:#x} stencil {:#x} target {:#x} {}x{}",
+                    texture.data_addr,
+                    texture.width,
+                    texture.height,
+                    texture.faces,
+                    texture.levels,
+                    texture.base_format,
+                    texture.swizzle,
+                    texture.row_bytes,
+                    texture.gamma,
+                    texture.guest_bytes_unwritten,
+                    texture.texel,
+                    scene.depth_addr,
+                    scene.stencil_addr,
+                    scene.target.as_ref().map_or(0, |t| t.data_addr),
+                    plane_width,
+                    plane_height
+                ));
+                return Err(IneligibleReason::Texture);
+            }
+            let target = colour_claim.expect("a claim without a plane claim is colour");
+            note_texture_refusal(format!(
+                "{} overlay {}",
+                exact_target_refusal(
+                    "chain target inexact",
+                    texture,
+                    target.data_addr,
+                    target.width,
+                    target.height,
+                    target.stride_px,
+                    target.format,
+                    target.gamma,
+                ),
+                overlay_summary(earlier, &live)
+            ));
+            return Err(IneligibleReason::Texture);
+        }
+        // A memory window naming an earlier pass's surface
+        // reads bytes that pass rendered on the GPU, not the
+        // captured guest bytes - the capture may not even have
+        // read the covered range. A raw64 target's readback
+        // fills it byte for byte in `substitute_rendered`, as
+        // on the wgpu chain; any other surface refuses whole
+        // rather than binding stale bytes.
+        for window in scene
+            .draws
+            .iter()
+            .filter_map(|draw| draw.gxp.as_ref())
+            .flat_map(|gxp| gxp.mem_windows.iter().chain(gxp.frag_mem_windows.iter()))
+        {
+            for earlier in &scenes[..index] {
+                let (plane_width, plane_height) = plane_extent(earlier);
+                let texels = (plane_width as u64).saturating_mul(plane_height as u64);
+                let depth_overlap = window_overlaps(window, earlier.depth_addr, texels * 4)
+                    || window_overlaps(window, earlier.stencil_addr, texels);
+                let colour_overlap = earlier.target.as_ref().is_some_and(|target| {
+                    !vitars_platform::gpu::raw64_color_format(target.format)
+                        && window_overlaps(
+                            window,
+                            target.data_addr,
+                            surface_bytes(
+                                target.stride_px,
+                                target.width,
+                                target.height,
+                                target.format,
+                            ),
+                        )
+                });
+                if depth_overlap || colour_overlap {
+                    note_refusal(
+                        IneligibleReason::MemoryWindow,
+                        format!(
+                            "chain window {:#x}+{} overlaps earlier {} surface depth {:#x} stencil {:#x} target {:#x}",
+                            window.0,
+                            window.1.len(),
+                            if depth_overlap { "depth" } else { "colour" },
+                            earlier.depth_addr,
+                            earlier.stencil_addr,
+                            earlier.target.as_ref().map_or(0, |t| t.data_addr)
+                        ),
+                    );
+                    return Err(IneligibleReason::MemoryWindow);
+                }
+            }
+        }
+        live.push(true);
+        ranges.push((
+            target.data_addr,
+            surface_bytes(target.stride_px, target.width, target.height, target.format),
+        ));
+        if let Some((addr, range)) = depth_store_range(scene, crate::gpu_state::zls_on()) {
+            mark_superseded(&ranges, &mut live, addr, range);
+            mark_superseded(
+                &ranges,
+                &mut live,
+                scene.stencil_addr,
+                (target.width as u64).saturating_mul(target.height as u64),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A surface's guest byte extent, saturating: guest dimensions are
+/// not yet extent-checked when chain shape is judged.
+pub(super) fn surface_bytes(stride_px: u32, width: u32, height: u32, format: u32) -> u64 {
+    let bpp = crate::gpu_state::gxm_color_bytes_per_pixel(format).unwrap_or(4) as u64;
+    (stride_px.max(width) as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(bpp)
+}
+
+pub(super) fn ranges_overlap(a_addr: u32, a_bytes: u64, b_addr: u32, b_bytes: u64) -> bool {
+    if a_addr == 0 || b_addr == 0 {
+        return false;
+    }
+    let (a, b) = (a_addr as u64, b_addr as u64);
+    a < b.saturating_add(b_bytes) && b < a.saturating_add(a_bytes)
+}
+
+/// Whether sampling this texture in its own scene refuses:
+/// unwritten guest bytes name pixels only the GPU holds,
+/// and the scene's colour target is written by its own
+/// draws, so either would bind stale bytes. Overlap with
+/// the scene's depth or stencil plane alone does not: a
+/// written descriptor's decoded snapshot is the guest data
+/// at bind time - a recycled G-buffer allocation now
+/// serving as depth, or a plane guest writeback filled -
+/// and the upload carries that snapshot while the depth
+/// attachment is a separate image.
+pub(super) fn own_surface_sample_refused(texture: &GxmTexture, target_addr: u32, target_bytes: u64) -> bool {
+    // Unwritten bytes alone do not refuse: a placeholder or
+    // not-yet-streamed texture's decoded snapshot is guest
+    // truth, and any surface that could claim the range was
+    // substituted or checked before planning. Only sampling
+    // the scene's own colour target binds stale bytes.
+    ranges_overlap(
+        texture.data_addr,
+        texture_guest_bytes(texture),
+        target_addr,
+        target_bytes,
+    )
+}
+
+/// `scene` with every texture naming already-drawn targets
+/// served from those surfaces instead of the stale guest
+/// bytes: bound directly from the retained GPU image where
+/// the descriptor spells it exactly, and carrying the
+/// overlay of materialised bytes where it spells another
+/// view. A target a later depth store superseded no longer
+/// stands as the surface's colour and does not substitute.
+/// Sampler state - filters, address modes, gamma, declared
+/// levels - is the guest binding's own and stays. The scene
+/// clones only where CPU bytes or a window fill replace
+/// captured state; a direct bind alone borrows it whole.
+pub(super) fn substitute_rendered<'a>(
+    scene: &'a RenderScene,
+    live: &mut [LiveColour],
+    retained: &mut RetainedTargets,
+    materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
+) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds)> {
+    // Standing surfaces in pass order, by live index.
+    let standing: Vec<usize> = live
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.standing)
+        .map(|(index, _)| index)
+        .collect();
+    let surface_of = |slot: &LiveColour| slot.surface;
+    let overlaps = |addr: u32, range: u64, surface: &TargetSurface| {
+        ranges_overlap(
+            addr,
+            range,
+            surface.addr,
+            surface_bytes(surface.stride_px, surface.width, surface.height, surface.format),
+        )
+    };
+    // Clone only when a window or binding could actually
+    // take a substitution (or the inexact-overlay refusal):
+    // a pass sampling nothing this frame rendered and no
+    // retained surface is the scene as captured.
+    let touches = scene.draws.iter().filter_map(|draw| draw.gxp.as_ref()).any(|gxp| {
+        gxp.mem_windows
+            .iter()
+            .chain(gxp.frag_mem_windows.iter())
+            .any(|window| {
+                standing.iter().any(|&index| {
+                    let surface = surface_of(&live[index]);
+                    vitars_platform::gpu::raw64_color_format(surface.format)
+                        && overlaps(window.0, window.1.len() as u64, &surface)
+                })
+            })
+            || gxp
+                .textures
+                .iter()
+                .chain(gxp.vertex_textures.iter())
+                .any(|bound| {
+                    let range = texture_guest_bytes(&bound.tex);
+                    standing
+                        .iter()
+                        .any(|&index| overlaps(bound.tex.data_addr, range, &live[index].surface))
+                        || (bound.tex.guest_bytes_unwritten
+                            && retained.images.keys().any(|key| {
+                                ranges_overlap(
+                                    bound.tex.data_addr,
+                                    range,
+                                    key.0,
+                                    surface_bytes(key.3, key.1, key.2, key.4),
+                                )
+                            }))
+                })
+    });
+    if !touches {
+        return Ok((std::borrow::Cow::Borrowed(scene), Vec::new()));
+    }
+    // One binding's verdict from the scan: bind the GPU
+    // image, substitute reconstructed bytes, or leave the
+    // captured binding standing.
+    enum Action {
+        Direct,
+        Cpu(Vec<u8>),
+        Leave,
+    }
+    let mut direct: DirectBinds = Vec::new();
+    let mut actions: Vec<(usize, bool, usize, Action)> = Vec::new();
+    let mut clone_needed = false;
+    for (draw_index, draw) in scene.draws.iter().enumerate() {
+        let Some(gxp) = draw.gxp.as_ref() else {
+            continue;
+        };
+        if gxp
+            .mem_windows
+            .iter()
+            .chain(gxp.frag_mem_windows.iter())
+            .any(|window| {
+                standing.iter().any(|&index| {
+                    let surface = live[index].surface;
+                    vitars_platform::gpu::raw64_color_format(surface.format)
+                        && overlaps(window.0, window.1.len() as u64, &surface)
+                })
+            })
+        {
+            clone_needed = true;
+        }
+        for (vertex, bound_textures) in [(false, &gxp.textures), (true, &gxp.vertex_textures)] {
+            for (binding_index, bound) in bound_textures.iter().enumerate() {
+                let tex = &bound.tex;
+                // A depth or stencil plane descriptor is a
+                // colour sample only when it names a colour
+                // target exactly, at its base: a U8 surface's
+                // own texture form is the stencil plane's
+                // shape too, and the address is what tells
+                // them apart. Any other plane-shaped
+                // descriptor is the retained surface's to
+                // answer at plan time, converted.
+                let plane_shaped = depth_sample_shape(tex, false).is_some();
+                let range = texture_guest_bytes(tex);
+                // The latest standing surface claiming this
+                // descriptor: an exact spelling of it binds
+                // its GPU image whole, with no readback, no
+                // reconstruction and no upload.
+                let claiming = standing
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&index| overlaps(tex.data_addr, range, &live[index].surface));
+                if let Some(index) = claiming
+                    && let Some(gpu) = live[index].gpu
+                    && gpu.sampleable
+                    && direct_sample(tex, &live[index].surface)
+                {
+                    direct.push((draw_index, vertex, bound.unit as u32, gpu));
+                    actions.push((draw_index, vertex, binding_index, Action::Direct));
+                    continue;
+                }
+                // The live surfaces overlay in pass order: a
+                // later pass overwrites its tight rows and
+                // the earlier bytes remain elsewhere, so a
+                // descriptor naming the old view of a
+                // reformatted address reads both. Their bytes
+                // materialise on demand and cache in the
+                // live slot, so a surface crosses to the CPU
+                // at most once a chain.
+                let at_live_base = standing
+                    .iter()
+                    .any(|&index| live[index].surface.addr == tex.data_addr);
+                let overlay = if !standing.is_empty() && (!plane_shaped || at_live_base) {
+                    for &index in &standing {
+                        if overlaps(tex.data_addr, range, &live[index].surface)
+                            && live[index].cpu.is_none()
+                            && let Some(gpu) = live[index].gpu
+                        {
+                            live[index].cpu = Some(materialize(gpu)?);
+                        }
+                    }
+                    let surfaces: Vec<(TargetSurface, &[u8])> = standing
+                        .iter()
+                        .map(|&index| {
+                            (
+                                live[index].surface,
+                                live[index].cpu.as_deref().unwrap_or(&[]),
+                            )
+                        })
+                        .collect();
+                    overlay_sample_bytes(tex, &surfaces)
+                } else {
+                    None
+                };
+                let action = match overlay {
+                    Some(bytes) => Action::Cpu(bytes),
+                    None if !plane_shaped && claiming.is_some() => {
+                        let surface = live[claiming.expect("checked")].surface;
+                        note_texture_refusal(format!(
+                            "{} overlay [{}]",
+                            exact_target_refusal(
+                                "rendered inexact",
+                                tex,
+                                surface.addr,
+                                surface.width,
+                                surface.height,
+                                surface.stride_px,
+                                surface.format,
+                                surface.gamma,
+                            ),
+                            standing
+                                .iter()
+                                .map(|&index| {
+                                    let surface = live[index].surface;
+                                    format!(
+                                        "[{:#x} {}x{} stride {} format {:#x} gamma {}]",
+                                        surface.addr,
+                                        surface.width,
+                                        surface.height,
+                                        surface.stride_px,
+                                        surface.format,
+                                        surface.gamma
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ));
+                        return refuse(IneligibleReason::Texture);
+                    }
+                    None if tex.guest_bytes_unwritten => {
+                        // Failing a live overlay, the image an
+                        // earlier frame left there answers a
+                        // sample whose guest bytes nothing
+                        // wrote. Retained surfaces overlay in
+                        // record order, as live passes do.
+                        let held = retained.sample_overlay_keys(tex.data_addr, range);
+                        if held.is_empty()
+                            || (plane_shaped
+                                && !held.iter().any(|key| key.0 == tex.data_addr))
+                        {
+                            Action::Leave
+                        } else if let Some(key) = held.last().copied()
+                            && let Some(entry) = retained.images.get(&key)
+                            && let Some(gpu) = entry.reference(key)
+                            && gpu.sampleable
+                            && direct_sample(
+                                tex,
+                                &TargetSurface {
+                                    addr: key.0,
+                                    width: key.1,
+                                    height: key.2,
+                                    stride_px: key.3,
+                                    format: key.4,
+                                    gamma: key.5,
+                                },
+                            )
+                        {
+                            direct.push((draw_index, vertex, bound.unit as u32, gpu));
+                            Action::Direct
+                        } else {
+                            for key in &held {
+                                let entry =
+                                    retained.images.get_mut(key).expect("key listed");
+                                if entry.cpu.is_none()
+                                    && let Some(gpu) = entry.reference(*key)
+                                {
+                                    entry.cpu = Some(materialize(gpu)?);
+                                }
+                            }
+                            let surfaces: Vec<(TargetSurface, &[u8])> = held
+                                .iter()
+                                .map(|key| {
+                                    (
+                                        TargetSurface {
+                                            addr: key.0,
+                                            width: key.1,
+                                            height: key.2,
+                                            stride_px: key.3,
+                                            format: key.4,
+                                            gamma: key.5,
+                                        },
+                                        retained.images[key]
+                                            .cpu
+                                            .as_deref()
+                                            .unwrap_or(&[]),
+                                    )
+                                })
+                                .collect();
+                            match overlay_sample_bytes(tex, &surfaces) {
+                                Some(bytes) => Action::Cpu(bytes),
+                                None if plane_shaped => Action::Leave,
+                                None => {
+                                    let key = held.last().expect("held checked");
+                                    note_texture_refusal(exact_target_refusal(
+                                        "retained inexact",
+                                        tex,
+                                        key.0,
+                                        key.1,
+                                        key.2,
+                                        key.3,
+                                        key.4,
+                                        key.5,
+                                    ));
+                                    return refuse(IneligibleReason::Texture);
+                                }
+                            }
+                        }
+                    }
+                    None => Action::Leave,
+                };
+                if matches!(action, Action::Cpu(_)) {
+                    clone_needed = true;
+                }
+                actions.push((draw_index, vertex, binding_index, action));
+            }
+        }
+    }
+    if !clone_needed {
+        return Ok((std::borrow::Cow::Borrowed(scene), direct));
+    }
+    let mut scene = scene.clone();
+    for (draw_index, draw) in scene.draws.iter_mut().enumerate() {
+        let Some(gxp) = draw.gxp.as_mut() else {
+            continue;
+        };
+        // Memory windows over an earlier raw64 target take
+        // that target's bytes, in pass order so the latest
+        // live pass wins. `chain_shape` already refused a
+        // window over any other earlier surface.
+        for window in gxp
+            .mem_windows
+            .iter_mut()
+            .chain(gxp.frag_mem_windows.iter_mut())
+        {
+            for &index in &standing {
+                let surface = live[index].surface;
+                if !vitars_platform::gpu::raw64_color_format(surface.format)
+                    || !overlaps(window.0, window.1.len() as u64, &surface)
+                {
+                    continue;
+                }
+                if live[index].cpu.is_none()
+                    && let Some(gpu) = live[index].gpu
+                {
+                    live[index].cpu = Some(materialize(gpu)?);
+                }
+                if let Some(cpu) = &live[index].cpu {
+                    fill_window_from_raw(
+                        window,
+                        surface.addr,
+                        surface.width,
+                        surface.height,
+                        surface.stride_px,
+                        cpu,
+                    );
+                }
+            }
+        }
+        for (vertex, bound_textures) in [
+            (false, Arc::make_mut(&mut gxp.textures)),
+            (true, Arc::make_mut(&mut gxp.vertex_textures)),
+        ] {
+            for (binding_index, bound) in bound_textures.iter_mut().enumerate() {
+                let Some((_, _, _, action)) = actions.iter().find(|(draw_at, vertex_at, binding_at, _)| {
+                    *draw_at == draw_index && *vertex_at == vertex && *binding_at == binding_index
+                }) else {
+                    continue;
+                };
+                match action {
+                    Action::Direct => {
+                        bound.tex.guest_bytes_unwritten = false;
+                    }
+                    Action::Cpu(bytes) => {
+                        let tex = &mut bound.tex;
+                        tex.rgba = Texels::ready(bytes.clone());
+                        tex.guest_bytes_unwritten = false;
+                        tex.row_bytes = tex.width * tex.texel.bytes_per_texel() as u32;
+                        // The payloads name the guest bytes
+                        // this image replaces; left standing,
+                        // an expansion downstream would read
+                        // the stale bytes instead.
+                        tex.compressed = None;
+                        tex.raw = None;
+                        tex.planar_yuv = None;
+                    }
+                    Action::Leave => {}
+                }
+            }
+        }
+    }
+    Ok((std::borrow::Cow::Owned(scene), direct))
+}
+
+/// Effective sampler LOD clamp: Vulkan requires `minLod <= maxLod`, so
+/// a guest `lod_min` past the chain's last level clamps to it.
+pub(super) fn effective_lod_min(lod_min: u32, levels: u32) -> u32 {
+    lod_min.min(15).min(levels.saturating_sub(1))
+}
+
+/// The Vulkan viewport rectangle for one draw, or `None` when the
+/// guest viewport is degenerate. Disabled and all-zero viewports cover
+/// the whole target; a non-finite or zero-scale viewport refuses
+/// the scene instead of becoming fullscreen.
+pub(super) fn planned_viewport(gxp: &GxpRecompile, width: u32, height: u32) -> Option<(f32, f32, f32, f32)> {
+    if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED
+        || gxp.viewport.iter().all(|value| *value == 0.0)
+    {
+        return Some((0.0, 0.0, width as f32, height as f32));
+    }
+    if !gxp.viewport.iter().all(|value| value.is_finite())
+        || gxp.viewport[1] <= 0.0
+        || gxp.viewport[3] == 0.0
+    {
+        return None;
+    }
+    // A Vulkan viewport may extend past the framebuffer; the
+    // scissor clips it, so the guest rectangle is exact here
+    // where the wgpu helper must clamp it into the target.
+    // Only a rectangle past every device's viewport bounds
+    // (16384 at the Vulkan floor) refuses.
+    let (x, y) = (
+        gxp.viewport[0] - gxp.viewport[1],
+        gxp.viewport[2] - gxp.viewport[3].abs(),
+    );
+    let (w, h) = (2.0 * gxp.viewport[1], 2.0 * gxp.viewport[3].abs());
+    (x >= -16384.0 && y >= -16384.0 && w <= 16384.0 && h <= 16384.0).then_some((x, y, w, h))
+}
+
+/// Append `bytes` to an arena at `align`, returning the offset.
+pub(super) fn arena_push(arena: &mut Vec<u8>, bytes: &[u8], align: usize) -> PlanResult<u64> {
+    let offset = arena.len().next_multiple_of(align.max(1));
+    let end = offset
+        .checked_add(bytes.len())
+        .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
+    // A generous but finite planning budget: a pathological scene
+    // refuses cleanly instead of exhausting host memory.
+    if end > 512 * 1024 * 1024 {
+        return refuse(IneligibleReason::ResourceLimit);
+    }
+    arena.resize(offset, 0);
+    arena.extend_from_slice(bytes);
+    Ok(offset as u64)
+}
+
+/// SA uniform bytes: the guest's bank, zero-padded or truncated to the
+/// declared lane extent.
+pub(super) fn sa_bytes(source: &[u8], lanes: u32) -> Vec<u8> {
+    let bytes = (lanes.div_ceil(4) as usize) * 16;
+    let mut out = vec![0u8; bytes];
+    let take = source.len().min(bytes);
+    out[..take].copy_from_slice(&source[..take]);
+    out
+}

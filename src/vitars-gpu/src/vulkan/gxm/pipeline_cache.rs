@@ -1,0 +1,345 @@
+//! Cached graphics pipelines and their descriptor layouts.
+
+use super::*;
+
+/// Descriptor layout for one set: uniform bindings and sampled-image /
+/// sampler pairs exactly as the linked module declares them. Empty
+/// groups still get an (empty) layout, so set numbers never shift.
+pub(super) fn descriptor_layout(
+    device: &ash::Device,
+    bindings: &[(u32, vk::DescriptorType, vk::ShaderStageFlags)],
+) -> Result<vk::DescriptorSetLayout, VulkanError> {
+    let entries: Vec<vk::DescriptorSetLayoutBinding> = bindings
+        .iter()
+        .map(|(binding, ty, stages)| {
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(*binding)
+                .descriptor_type(*ty)
+                .descriptor_count(1)
+                .stage_flags(*stages)
+        })
+        .collect();
+    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&entries);
+    // SAFETY: info and its entries outlive the call.
+    Ok(unsafe { device.create_descriptor_set_layout(&info, None) }?)
+}
+
+impl GxmSceneRenderer {
+    /// The cached pipeline for `key`, creating it from the linked
+    /// module on a miss. Creation failure frees exactly what was made.
+    pub(super) fn pipeline(
+        &mut self,
+        device: &Device,
+        key: PipelineKey,
+        linked: &vitars_shader::LinkedProgram,
+        gxp: &GxpRecompile,
+        render_pass: vk::RenderPass,
+    ) -> PlanResult<usize> {
+        if let Some(index) = self.state.pipelines.iter().position(|p| p.key == key) {
+            return Ok(index);
+        }
+        if self.state.pipelines.len() >= 512 {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        // The clip fixup, spelled for Vulkan: the guest viewport depth
+        // mapping, and clip Y negated against the positive-height
+        // viewport (the wgpu path passes `yflip = false` because its
+        // viewport already puts ndc +1 at the top; Vulkan's puts it at
+        // the bottom, so the negation the guest's yScale sense needs
+        // flips sign here). Depth clamping stays in the shader: the
+        // depth-clamp feature is not enabled on this device.
+        let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+            .ok_or_else(|| refuse_err(IneligibleReason::ClipFixup))?;
+        let wgsl = vitars_shader::wgsl::hoist_diagnostics(&wgsl);
+        let words = wgsl_to_spirv(&wgsl).map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+        let d = device.handle().clone();
+
+        let mut layouts = [vk::DescriptorSetLayout::null(); 4];
+        let mut module = vk::ShaderModule::null();
+        let mut layout = vk::PipelineLayout::null();
+        let built = (|| -> PlanResult<vk::Pipeline> {
+            let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+            let vertex = vk::ShaderStageFlags::VERTEX;
+            let fragment = vk::ShaderStageFlags::FRAGMENT;
+            // Set 0/1: the stage's SA uniform at binding 0 when
+            // it has lanes, its memory window at binding 1 when
+            // its program loads guest memory, uniform or storage
+            // as the linked module declared it.
+            let stage_bindings = |lanes: u32, window: Option<bool>, stage| {
+                let mut bindings = Vec::with_capacity(2);
+                if lanes > 0 {
+                    bindings.push((0, uniform, stage));
+                }
+                if let Some(storage) = window {
+                    bindings.push((
+                        1,
+                        if storage {
+                            vk::DescriptorType::STORAGE_BUFFER
+                } else {
+                            uniform
+                },
+                        stage,
+                    ));
+                }
+                bindings
+            };
+            layouts[0] = descriptor_layout(
+                &d,
+                &stage_bindings(key.vsa_lanes, key.mem_windows[0], vertex))?;
+            layouts[1] = descriptor_layout(
+                &d,
+                &stage_bindings(key.fsa_lanes, key.mem_windows[1], fragment))?;
+            let mut sampler_bindings = Vec::with_capacity((key.sampler_units.len() + key.vertex_sampler_units.len()) * 2);
+            for i in 0..key.sampler_units.len() as u32 {
+                sampler_bindings.push((i * 2, vk::DescriptorType::SAMPLED_IMAGE, fragment));
+                sampler_bindings.push((i * 2 + 1, vk::DescriptorType::SAMPLER, fragment));
+            }
+            let vertex_base = key.sampler_units.len() as u32 * 2;
+            for i in 0..key.vertex_sampler_units.len() as u32 {
+                sampler_bindings.push((
+                    vertex_base + i * 2,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    vertex,
+                ));
+                sampler_bindings.push((
+                    vertex_base + i * 2 + 1,
+                    vk::DescriptorType::SAMPLER,
+                    vertex));
+            }
+            layouts[2] = descriptor_layout(&d, &sampler_bindings)?;
+            let mut depth_bindings = vec![(0, uniform, vertex | fragment)];
+            if key.needs_dest {
+                depth_bindings.push((1, vk::DescriptorType::SAMPLED_IMAGE, fragment));
+            }
+            layouts[3] = descriptor_layout(&d, &depth_bindings)?;
+
+            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+            // SAFETY: module_info and the words it borrows outlive the call.
+            module =
+                unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
+            let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+            // SAFETY: layout_info and the layouts it borrows outlive the call.
+            layout = unsafe { d.create_pipeline_layout(&layout_info, None) }
+                .map_err(VulkanError::from)?;
+
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vertex)
+                    .module(module)
+                    .name(c"vs_main"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(fragment)
+                    .module(module)
+                    .name(c"fs_main"),
+            ];
+            // Every attribute repacks to vec4<f32>: the linked module
+            // declares that type (no guest attribute spec was handed to
+            // the link), so one format serves every layout.
+            let stride = (key.vertex_layout.len() as u32 * 16).max(16);
+            let vertex_bindings = [vk::VertexInputBindingDescription::default()
+                .binding(0)
+                .stride(stride)
+                .input_rate(vk::VertexInputRate::VERTEX)];
+            let vertex_attributes: Vec<vk::VertexInputAttributeDescription> = key
+                .vertex_layout
+                .iter()
+                .enumerate()
+                .map(|(i, (location, ..))| {
+                    vk::VertexInputAttributeDescription::default()
+                        .location(*location)
+                        .binding(0)
+                        .format(vk::Format::R32G32B32A32_SFLOAT)
+                        .offset(i as u32 * 16)
+                })
+                .collect();
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&vertex_bindings)
+                .vertex_attribute_descriptions(&vertex_attributes);
+            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(
+                match key.primitive {
+                    // Lines, points and triangle edges rasterise
+                    // as the wgpu chain spells them; the builder
+                    // already expanded strips, fans and edges
+                    // into the index list.
+                    0x0400_0000 | 0x1400_0000 => vk::PrimitiveTopology::LINE_LIST,
+                    0x0800_0000 => vk::PrimitiveTopology::POINT_LIST,
+                    _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+                },
+            );
+            // Viewport, scissor and stencil reference are per-draw.
+            let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+            let has_faces = !matches!(key.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000);
+            let cull = if has_faces {
+                cull_flags(gxp.cull_mode).ok_or_else(|| refuse_err(IneligibleReason::BlendState))?
+            } else {
+                vk::CullModeFlags::NONE
+            };
+            let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(cull)
+                // CLOCKWISE front, so a framebuffer triangle classifies
+                // here exactly as it does under wgpu's counter-clockwise
+                // front with its Y-flipped viewport: the guest cull
+                // mapping, the stencil faces and the shader's
+                // front_facing all keep the measured wgpu sense.
+                .front_face(vk::FrontFace::CLOCKWISE)
+                // Guest (factor, units) spelled as the wgpu path
+                // spells them: slope factor, constant factor.
+                .depth_bias_enable(has_faces && gxp.depth_bias != (0, 0))
+                .depth_bias_constant_factor(gxp.depth_bias.1 as f32)
+                .depth_bias_slope_factor(gxp.depth_bias.0 as f32)
+                .depth_bias_clamp(0.0)
+                .line_width(1.0);
+            // The guest's exact sample count, no alpha-to-coverage
+            // and no per-sample shading: one fragment per pixel,
+            // as on the wgpu path.
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(sample_flags(key.samples));
+            let front = stencil_face(&gxp.stencil, 0);
+            let back = if gxp.two_sided {
+                stencil_face(&gxp.stencil, 7)
+            } else {
+                front
+            };
+            let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(gxp.depth_write)
+                .depth_compare_op(compare_op(gxp.depth_func >> 22))
+                .stencil_test_enable(!stencil_is_default(&gxp.stencil, gxp.two_sided))
+                .front(front)
+                .back(back);
+            let [
+                _mask,
+                color_func,
+                alpha_func,
+                color_src,
+                color_dst,
+                alpha_src,
+                alpha_dst,
+            ] = gxp.blend_state;
+            let (cs, cd, co) = blend_component(color_func, color_src, color_dst)
+                .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
+            let (asrc, adst, ao) = blend_component(alpha_func, alpha_src, alpha_dst)
+                .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
+            // An ALU blend the linker recovered wins over the
+            // guest blend info, as on the wgpu chain: the
+            // shader emits only the source term.
+            let (cs, cd, co, asrc, adst, ao) = match key.dest_blend {
+                Some(blend) => {
+                    let factor = |f: vitars_shader::module::BlendFactor| match f {
+                        vitars_shader::module::BlendFactor::Zero => vk::BlendFactor::ZERO,
+                        vitars_shader::module::BlendFactor::One => vk::BlendFactor::ONE,
+                        vitars_shader::module::BlendFactor::Src => vk::BlendFactor::SRC_COLOR,
+                        vitars_shader::module::BlendFactor::SrcAlpha => {
+                            vk::BlendFactor::SRC_ALPHA
+                        }
+                        vitars_shader::module::BlendFactor::OneMinusSrcAlpha => {
+                            vk::BlendFactor::ONE_MINUS_SRC_ALPHA
+                        }
+                    };
+                    (
+                        factor(blend.color.src),
+                        factor(blend.color.dst),
+                        vk::BlendOp::ADD,
+                        factor(blend.alpha.src),
+                        factor(blend.alpha.dst),
+                        vk::BlendOp::ADD,
+                    )
+                }
+                None => (cs, cd, co, asrc, adst, ao),
+            };
+            // Raw64 words cannot blend; alpha-single blends its
+            // one channel by the guest alpha equation, with
+            // destination alpha read as that channel.
+            let (cs, cd, co, asrc, adst, ao) = if key.alpha_single {
+                let red = |f: vk::BlendFactor| match f {
+                    vk::BlendFactor::DST_ALPHA => vk::BlendFactor::DST_COLOR,
+                    vk::BlendFactor::ONE_MINUS_DST_ALPHA => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+                    other => other,
+                };
+                (red(asrc), red(adst), ao, red(asrc), red(adst), ao)
+            } else {
+                (cs, cd, co, asrc, adst, ao)
+            };
+            let mask = if key.alpha_single {
+                if gxp.fragment_program_enabled && gxp.blend_state[0] & 8 != 0 {
+                    vk::ColorComponentFlags::R
+                } else {
+                    vk::ColorComponentFlags::empty()
+                }
+            } else {
+                colour_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
+            };
+            let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(key.colour != ColourKind::Raw64)
+                .src_color_blend_factor(cs)
+                .dst_color_blend_factor(cd)
+                .color_blend_op(co)
+                .src_alpha_blend_factor(asrc)
+                .dst_alpha_blend_factor(adst)
+                .alpha_blend_op(ao)
+                .color_write_mask(mask)];
+            let blend =
+                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+            let dynamic_states = [
+                vk::DynamicState::VIEWPORT,
+                vk::DynamicState::SCISSOR,
+                vk::DynamicState::STENCIL_REFERENCE,
+            ];
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&rasterizer)
+                .multisample_state(&multisample)
+                .depth_stencil_state(&depth_stencil)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .render_pass(render_pass)
+                .subpass(0);
+            // SAFETY: pipeline_info and everything it borrows outlive
+            // the call; the pass is the cached offscreen pass.
+            let pipelines = unsafe {
+                d.create_graphics_pipelines(self.state.pipeline_cache, &[pipeline_info], None)
+            }
+            .map_err(|(_, e)| VulkanError::from(e))?;
+            Ok(pipelines[0])
+        })();
+        match built {
+            Ok(pipeline) => {
+                self.state.pipelines.push(CachedPipeline {
+                    key,
+                    layouts,
+                    module,
+                    layout,
+                    pipeline,
+                });
+                Ok(self.state.pipelines.len() - 1)
+            }
+            Err(error) => {
+                // SAFETY: nothing here was submitted; destroy exactly
+                // what creation made, in reverse order.
+                unsafe {
+                    if layout != vk::PipelineLayout::null() {
+                        d.destroy_pipeline_layout(layout, None);
+                    }
+                    if module != vk::ShaderModule::null() {
+                        d.destroy_shader_module(module, None);
+                    }
+                    for set_layout in layouts {
+                        if set_layout != vk::DescriptorSetLayout::null() {
+                            d.destroy_descriptor_set_layout(set_layout, None);
+                        }
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+}

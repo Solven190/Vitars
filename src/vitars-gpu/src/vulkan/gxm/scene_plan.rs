@@ -1,0 +1,1312 @@
+//! Planning a scene and its draws before any Vulkan object
+//! for the scene is created.
+
+use super::*;
+
+impl GxmSceneRenderer {
+    /// Plan a whole scene, or refuse it whole. No scene resource is
+    /// created here; pipelines and samplers may enter their caches,
+    /// which is safe whether or not the scene then draws.
+    pub(super) fn plan_scene(
+        &mut self,
+        device: &Device,
+        scene: &RenderScene,
+        start: ColourStart,
+        pass_intent: PassIntent,
+        direct: &DirectBinds,
+    ) -> PlanResult<PlannedScene> {
+        // Cache bounds clear wholesale between scenes, never mid-plan:
+        // planned draws name pipelines by index, and the previous
+        // execution has already waited its fence.
+        if self.state.pipelines.len() >= 512 || self.state.samplers.len() >= 256 {
+            let _queue = device.lock_queue();
+            device.wait_idle()?;
+            for pipeline in &self.state.pipelines {
+                pipeline.destroy(device.handle());
+            }
+            self.state.pipelines.clear();
+            // SAFETY: idled above; nothing submitted uses the samplers.
+            unsafe {
+                for sampler in self.state.samplers.values() {
+                    device.handle().destroy_sampler(*sampler, None);
+                }
+            }
+            self.state.samplers.clear();
+        }
+        let Some(target) = scene.target.as_ref() else {
+            return refuse(IneligibleReason::NoTarget);
+        };
+        if target.width == 0
+            || target.height == 0
+            || target.width > vitars_platform::gpu::MAX_SURFACE_EXTENT
+            || target.height > vitars_platform::gpu::MAX_SURFACE_EXTENT
+        {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        if scene.draws.len() > (u32::MAX / 4) as usize {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        // A draw clipped away whole, or with no indices, contributes
+        // nothing whatever its state; skipping it is exact. A scene
+        // whose draws all skip is exactly its clear, so the gates
+        // below do not refuse it.
+        // The fixed-function count is zero for every shader draw in
+        // the live builder, so the GXP count is the draw's own when
+        // a shader pair is present.
+        let skipped = |draw: &GxmDraw| {
+            effective_index_count(draw) == 0
+                || draw
+                    .region_clip
+                    .rect_in(target.width, target.height)
+                    .is_some_and(|(_, _, w, h)| w == 0 || h == 0)
+        };
+        let draws_anything = !scene.draws.iter().all(&skipped);
+        // The attachments' sample count. A scene that draws
+        // nothing is exactly its clear at any count, so it
+        // stays single-sample and its depth hand-off keeps the
+        // exact single-sample spelling.
+        let mut samples = 1;
+        if draws_anything {
+            if diagnostic_knob_set() {
+                return refuse_detail(IneligibleReason::DiagnosticKnob, "diagnostic knob set".to_string());
+            }
+            samples = if ColourKind::of(target) == ColourKind::Raw64 {
+                1
+            } else {
+                target_sample_count(target.multisample, target.msaa_downscale, no_multisample())
+                    .ok_or_else(|| refuse_err(IneligibleReason::TargetMsaa))?
+            };
+        }
+        check_target_extent(device, target.width, target.height)
+            .map_err(|_| refuse_err(IneligibleReason::ResourceLimit))?;
+        let limits = device.limits();
+        if limits.max_bound_descriptor_sets < 4 {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        // The depth format must attach at the scene's sample
+        // count as well as at all: a multisampled pass whose
+        // preferred format stops at one sample takes the next
+        // format that carries the count, and a device with
+        // none refuses the multisampling by name rather than
+        // rasterising single-sample under a multisampled
+        // target.
+        let depth_candidates = [
+            vk::Format::D32_SFLOAT_S8_UINT,
+            vk::Format::D24_UNORM_S8_UINT,
+            vk::Format::D32_SFLOAT,
+            vk::Format::D16_UNORM,
+        ];
+        let depth_format = choose_gxm_depth_format(
+            &depth_candidates.map(|format| {
+                let features = if samples == 1
+                    || device
+                    .image_sample_counts(format, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+                        .is_some_and(|counts| counts.contains(sample_flags(samples)))
+                {
+                    device.format_features(format)
+                } else {
+                    vk::FormatFeatureFlags::empty()
+                };
+                (format, features)
+        }))
+        .ok_or_else(|| {
+            refuse_err(if samples > 1 {
+            IneligibleReason::TargetMsaa
+        } else {
+            IneligibleReason::ResourceLimit
+        })
+        })?;
+        if samples > 1 {
+            // The colour attachment and its resolve, at the
+            // guest's count: the format's own sample counts and
+            // the framebuffer limits must both carry it.
+            let colour_counts = device.image_sample_counts(
+                ColourKind::of(target).format(),
+                vk::ImageUsageFlags::COLOR_ATTACHMENT,
+            );
+            if !colour_counts.is_some_and(|counts| counts.contains(sample_flags(samples)))
+                || !limits
+                    .framebuffer_color_sample_counts
+                    .contains(sample_flags(samples))
+                || !limits
+                    .framebuffer_depth_sample_counts
+                    .contains(sample_flags(samples))
+                || (has_stencil(depth_format)
+                    && !limits
+                        .framebuffer_stencil_sample_counts
+                        .contains(sample_flags(samples)))
+            {
+                return refuse(IneligibleReason::TargetMsaa);
+            }
+        }
+        // The colour target itself must attach and read back - and
+        // take the seeding copy when composing - and the sampled
+        // formats below must sample; checked per format where used,
+        // this one up front.
+        let colour = ColourKind::of(target);
+        let colour_features = device.format_features(colour.format());
+        let mut colour_required =
+            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC;
+        if colour != ColourKind::Raw64 {
+            colour_required |= vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
+        }
+        if start.loads() {
+            // A single-sample load copies the retained image in;
+            // a multisampled load uploads it as the seed texture
+            // the seed draw loads per texel.
+            colour_required |= vk::FormatFeatureFlags::TRANSFER_DST;
+            if samples > 1 {
+                colour_required |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
+            }
+        }
+        if !colour_features.contains(colour_required) {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        // The depth hand-off this scene asks for. `depth_intent`
+        // carries the wgpu gates: an empty scene produces no
+        // pass and neither loads nor stores, while a scene whose
+        // draws all skip still loads and stores as named even
+        // though its colour is exactly its clear - `chain_shape`
+        // refuses both shapes in a chain, so only `draw_scene`
+        // reaches either. A store, or a load a retained surface
+        // can serve, copies through the depth format, so a
+        // device that cannot transfer that format refuses whole
+        // rather than dropping the surface; a load with nothing
+        // retained needs no copy and starts cleared.
+        let intent = depth_intent(
+            scene,
+            target.width,
+            target.height,
+            depth_format,
+            crate::gpu_state::zls_on(),
+        );
+        let depth_load = intent.load.and_then(|key| {
+            depth_load(&self.state.pending_depth, &self.state.depth, &key)
+                .map(|image| (key, image.image))
+        });
+        // A surface a later pass samples is retained for the
+        // chain whether or not the guest stores it, unless the
+        // store already retains it. An empty scene produces no
+        // pass and retains nothing, as it neither loads nor
+        // stores; a chain refuses empty passes whole, so only
+        // a drawn writer reaches this.
+        let depth_sample_store = (pass_intent.retain_depth_sample
+            && intent.store.is_none()
+            && scene.depth_addr != 0
+            && !scene.draws.is_empty())
+        .then(|| depth_key(scene.depth_addr, target.width, target.height, depth_format));
+        if samples > 1
+            && (intent.store.is_some() || intent.load.is_some() || depth_sample_store.is_some())
+        {
+            // Per-sample depth cannot be retained, loaded or
+            // sampled exactly through the single-sample surface
+            // the hand-off keeps, and Vulkan resolves colour
+            // only. A named load refuses whether or not a surface
+            // is retained: the retained lookup keys by this
+            // scene's depth format, which the sample count may
+            // have changed, so a miss cannot prove nothing is
+            // there to load. The scene refuses whole rather than
+            // storing one sample as if it were the surface, or
+            // clearing over a surface it failed to find.
+            return refuse(IneligibleReason::TargetMsaa);
+        }
+        let depth_features = device.format_features(depth_format);
+        if (intent.store.is_some() || depth_load.is_some() || depth_sample_store.is_some())
+            && !depth_features.contains(
+                vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST,
+            )
+        {
+            return refuse(IneligibleReason::DepthLoad);
+        }
+        // Pipelines plan against the clear pass; the other
+        // variants are compatible with it and created at
+        // execution.
+        let render_pass =
+            self.render_pass(device, depth_format, colour, samples, false, false, false)?;
+        let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
+
+        let mut planned = PlannedScene {
+            width: target.width,
+            height: target.height,
+            colour,
+            guest_format: target.format,
+            depth_format,
+            samples,
+            start,
+            readback: pass_intent.readback,
+            retain_colour: pass_intent.retain_colour,
+            depth_load,
+            depth_store: intent.store,
+            depth_sample_store,
+            stencil_addr: scene.stencil_addr,
+            depth_store_sampleable: depth_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            colour_addr: target.data_addr,
+            colour_range: surface_bytes(
+                target.stride_px,
+                target.width,
+                target.height,
+                target.format,
+            ),
+            writes_colour: !scene.draws.is_empty(),
+            depth_clear: if scene.depth_clear.is_nan() {
+                1.0
+            } else {
+                scene.depth_clear.clamp(0.0, 1.0)
+            },
+            stencil_clear: scene.stencil_clear,
+            draws: Vec::with_capacity(scene.draws.len()),
+            textures: Vec::new(),
+            arena: Vec::new(),
+            staging: Vec::new(),
+        };
+        // Texture images deduplicated by content identity plus every
+        // property that changes the image; sampler state is separate.
+        let mut texture_index: HashMap<(u64, u32, u32, i32, u32, u32), usize> = HashMap::new();
+
+        for (draw_index, draw) in scene.draws.iter().enumerate() {
+            if skipped(draw) {
+                continue;
+            }
+            let planned_draw = self.plan_draw(
+                device,
+                scene,
+                draw,
+                draw_index,
+                direct,
+                depth_format,
+                render_pass,
+                uniform_align,
+                &limits,
+                &mut planned,
+                &mut texture_index,
+            )?;
+            planned.draws.push(planned_draw);
+        }
+        // The clip verdict is measured only once the whole scene has
+        // planned, so a refused scene neither measures nor settles a
+        // verdict. Each draw's depth block was laid out with the
+        // uncorrected sign and reciprocal fit; patch the verdict in.
+        if !planned.draws.is_empty() {
+            let (scene_negw, depth_fit) = self.state.clip.decide(scene);
+            for draw in &planned.draws {
+                let corrected = scene_negw
+                    && self.state.clip.pair_takes(draw.pair_key)
+                    && draw.viewport_enabled;
+                let sign = match (corrected, self.state.clip.mode) {
+                    (false, _) => 1.0f32,
+                    (true, NegW::Negate) => -1.0,
+                    (true, _) => 2.0,
+                };
+                let base = draw.depth_block_offset as usize;
+                planned.arena[base + 8..base + 12].copy_from_slice(&sign.to_le_bytes());
+                planned.arena[base + 16..base + 20].copy_from_slice(&depth_fit.0.to_le_bytes());
+                planned.arena[base + 20..base + 24].copy_from_slice(&depth_fit.1.to_le_bytes());
+            }
+        }
+        Ok(planned)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_draw(
+        &mut self,
+        device: &Device,
+        scene: &RenderScene,
+        draw: &GxmDraw,
+        draw_index: usize,
+        direct: &DirectBinds,
+        depth_format: vk::Format,
+        render_pass: vk::RenderPass,
+        uniform_align: usize,
+        limits: &vk::PhysicalDeviceLimits,
+        planned: &mut PlannedScene,
+        texture_index: &mut HashMap<(u64, u32, u32, i32, u32, u32), usize>,
+    ) -> PlanResult<PlannedDraw> {
+        let Some(gxp) = draw.gxp.as_ref() else {
+            return refuse(IneligibleReason::DrawWithoutGxp);
+        };
+        if !matches!(
+            gxp.primitive,
+            0x0000_0000 | 0x0400_0000 | 0x0800_0000 | 0x0C00_0000 | 0x1000_0000 | 0x1400_0000
+        ) {
+            return refuse_detail(IneligibleReason::Primitive, format!("primitive {:#x}", gxp.primitive));
+        }
+        if !gxp.frag_store_windows.is_empty() {
+            return refuse_detail(IneligibleReason::StoreWindow, format!("{} captured store window(s)", gxp.frag_store_windows.len()));
+        }
+        if !matches!(gxp.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000)
+            && cull_flags(gxp.cull_mode).is_none()
+        {
+            return refuse_detail(IneligibleReason::BlendState, format!("cull mode {}", gxp.cull_mode));
+        }
+        let [
+            _mask,
+            color_func,
+            alpha_func,
+            color_src,
+            color_dst,
+            alpha_src,
+            alpha_dst,
+        ] = gxp.blend_state;
+        if blend_component(color_func, color_src, color_dst).is_none()
+            || blend_component(alpha_func, alpha_src, alpha_dst).is_none()
+        {
+            return refuse_detail(IneligibleReason::BlendState, format!("blend state {:?}", gxp.blend_state));
+        }
+        if !has_stencil(depth_format) && !stencil_is_default(&gxp.stencil, gxp.two_sided) {
+            return refuse(IneligibleReason::StencilState);
+        }
+
+        let colour_masked_off = if gxp.fragment_program_enabled {
+            colour_write_mask(gxp.blend_state[0], true).is_empty()
+        } else {
+            true
+        };
+        // The recovered-blend lowering is pushed into the
+        // shader crate from its knob, as the wgpu pipeline
+        // builder does before linking.
+        let _ = crate::gpu_state::gxp_dest_blend_lowering();
+        let linked = vitars_shader::link_programs_memo(
+            &gxp.vprog,
+            &gxp.fprog,
+            vitars_shader::LinkOptions {
+                dual_source: false,
+                raw_units: 0,
+                raw64_output: planned.colour == ColourKind::Raw64,
+                dest_multisampled: planned.samples > 1 && vitars_shader::fragment_reads_dest_color(&gxp.fprog),
+                guest_attrs: Vec::new(),
+                colour_output_masked_off: colour_masked_off,
+                alpha_to_red: scene
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| planned.colour.alpha_single(target)),
+                patched_against: (!gxp.fprog_patched_vprog.is_empty())
+                    .then(|| gxp.fprog_patched_vprog.clone()),
+            },
+        )
+        .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+        // The wgpu renderer may have enabled native f16 globally; this
+        // device enabled no such feature, so an f16 module refuses
+        // rather than failing shader creation.
+        if linked.wgsl.contains("enable f16") {
+            return refuse_detail(IneligibleReason::LinkFailed, "linked module enables f16".to_string());
+        }
+        // A destination read is served by an attachment copy
+        // bound at set 3 binding 1, split from the pass before
+        // the draw, exactly as the wgpu chain serves it; a
+        // recovered ALU blend blends through the pipeline. The
+        // dual-source lowering is never requested here, so a
+        // program that could take it reads the copy instead.
+        if linked.dual_source {
+            return refuse_detail(
+                IneligibleReason::DestinationBlend,
+                "linked module lowered to dual-source without being asked".to_string(),
+            );
+        }
+        if linked.reads_dest_color
+            && !device.format_features(planned.colour.format()).contains(
+                vk::FormatFeatureFlags::SAMPLED_IMAGE
+                    | vk::FormatFeatureFlags::TRANSFER_DST
+                    | vk::FormatFeatureFlags::TRANSFER_SRC,
+            )
+        {
+            return refuse_detail(
+                IneligibleReason::DestinationBlend,
+                format!(
+                    "colour format {:?} cannot be sampled and copied for a destination read",
+                    planned.colour.format()
+                ),
+            );
+        }
+        if !linked.fragment_bindings.store_windows.is_empty() {
+            return refuse_detail(IneligibleReason::StoreWindow, format!(
+                    "{} linked store window(s)",
+                    linked.fragment_bindings.store_windows.len()
+                ));
+        }
+        // Memory windows bind below, once the pipeline key
+        // names them; a capture/link count disagreement or a
+        // window over this scene's own surfaces refuses there
+        // with the exact shape. A window the link does not
+        // declare is not read, as on the wgpu chain.
+        let mem_specs = [
+            &linked.vertex_bindings.mem_windows,
+            &linked.fragment_bindings.mem_windows,
+        ];
+        let mem_captured = [&gxp.mem_windows, &gxp.frag_mem_windows];
+        for (stage, (spec, captured)) in mem_specs.iter().zip(mem_captured).enumerate() {
+            if !spec.is_empty() && spec.len() != captured.len() {
+            return refuse_detail(IneligibleReason::MemoryWindow, format!(
+                        "stage {stage} link declares {} window(s), capture carried {}",
+                        spec.len(),
+                        captured.len()
+                    ));
+        }
+        }
+
+        // Vertex layout: every linked attribute fed by the guest
+        // attribute at its base lane, repacked to vec4<f32> with the
+        // linker's surplus fill above the guest's component count.
+        let mut vertex_layout = Vec::with_capacity(linked.vertex_bindings.attributes.len());
+        let mut guest_attrs = Vec::with_capacity(linked.vertex_bindings.attributes.len());
+        for attr in &linked.vertex_bindings.attributes {
+            // An integer-fetched attribute repacks through the
+            // float seam exactly (plain integer formats top out
+            // at 65535, exact in f32), and two attributes may
+            // read one guest lane; neither refuses the scene.
+            if attr.location >= limits.max_vertex_input_attributes {
+                return refuse(IneligibleReason::Attribute);
+            }
+            // An attribute the guest never bound reads its
+            // fill on every lane; an overhanging or over-wide
+            // binding clamps and zero-fills through the
+            // bounds-safe component read, as on the wgpu chain.
+            let guest = gxp
+                .attributes
+                .iter()
+                .find(|g| g.reg_index as u32 == attr.base_lane)
+                .copied();
+            if let Some(guest) = guest
+                && !matches!(guest.gxm_format, 0..=10)
+            {
+                return refuse(IneligibleReason::Attribute);
+            }
+            let fill: [f32; 4] =
+                std::array::from_fn(|c| attr_fill(c, attr.surplus_fill[c].value()));
+            vertex_layout.push((
+                attr.location,
+                attr.base_lane,
+                guest.map_or(9, |g| g.gxm_format),
+                guest.map_or(0, |g| g.components.min(4)),
+                fill.map(f32::to_bits),
+            ));
+            guest_attrs.push((guest, fill));
+        }
+        if vertex_layout.len() as u32 > limits.max_vertex_input_attributes {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+
+        // Samplers: 2D and cube, each unit bound exactly once.
+        // A three-coordinate binding the container does not
+        // declare cube is a volume texture, which this slice
+        // does not upload, and a raw binding reads words no
+        // sampled image here spells.
+        let mut sampler_units = Vec::with_capacity(linked.fragment_bindings.samplers.len());
+        for binding in &linked.fragment_bindings.samplers {
+            // Two bindings may name one unit; each slot binds
+            // that unit's texture, as on the wgpu chain.
+            if binding.raw || (binding.coords >= 3 && !binding.cube) {
+                note_texture_refusal(format!(
+                    "binding unit {} raw {} coords {} cube {}",
+                    binding.unit, binding.raw, binding.coords, binding.cube
+                ));
+                return Err(IneligibleReason::Texture.into());
+            }
+            sampler_units.push((binding.unit, binding.cube && binding.coords >= 3));
+        }
+        let mut vertex_sampler_units = Vec::with_capacity(linked.vertex_bindings.samplers.len());
+        for binding in &linked.vertex_bindings.samplers {
+            if binding.raw || (binding.coords >= 3 && !binding.cube) {
+                return refuse_detail(
+                    IneligibleReason::VertexSampler,
+                    format!(
+                        "binding unit {} raw {} coords {} cube {}",
+                        binding.unit, binding.raw, binding.coords, binding.cube
+                    ),
+                );
+            }
+            vertex_sampler_units.push((binding.unit, binding.cube && binding.coords >= 3));
+        }
+        let sampler_total = sampler_units.len() + vertex_sampler_units.len();
+        if sampler_units.len() as u32 > limits.max_per_stage_descriptor_samplers
+            || vertex_sampler_units.len() as u32 > limits.max_per_stage_descriptor_samplers
+            || sampler_units.len() as u32 > limits.max_per_stage_descriptor_sampled_images
+            || vertex_sampler_units.len() as u32 > limits.max_per_stage_descriptor_sampled_images
+            || sampler_total as u32 > limits.max_descriptor_set_samplers
+            || sampler_total as u32 > limits.max_descriptor_set_sampled_images
+            || limits.max_per_stage_descriptor_uniform_buffers < 2
+            || limits.max_descriptor_set_uniform_buffers < 1
+        {
+            return refuse_detail(IneligibleReason::ResourceLimit, format!(
+                    "samplers fragment {} vertex {} per-stage {} set {}",
+                    sampler_units.len(),
+                    vertex_sampler_units.len(),
+                    limits.max_per_stage_descriptor_samplers,
+                    limits.max_descriptor_set_samplers
+                ));
+        }
+
+        let key = PipelineKey {
+            vprog: gxp.vprog.clone(),
+            fprog: gxp.fprog.clone(),
+            patched: gxp.fprog_patched_vprog.clone(),
+            colour_masked_off,
+            vertex_layout,
+            // The programs in the key already state each unit's
+            // dimension; the layout names units alone.
+            sampler_units: sampler_units.iter().map(|(unit, _)| *unit).collect(),
+            vertex_sampler_units: vertex_sampler_units.iter().map(|(unit, _)| *unit).collect(),
+            mem_windows: mem_specs.map(|spec| {
+                (!spec.is_empty()).then(|| vitars_shader::module::mem_window_storage(spec))
+            }),
+            vsa_lanes: linked.vertex_bindings.sa_lane_count,
+            fsa_lanes: linked.fragment_bindings.sa_lane_count,
+            blend_state: gxp.blend_state,
+            fragment_program_enabled: gxp.fragment_program_enabled,
+            depth_write: gxp.depth_write,
+            depth_func: gxp.depth_func,
+            depth_bias: gxp.depth_bias,
+            cull_mode: gxp.cull_mode,
+            stencil: gxp.stencil,
+            two_sided: gxp.two_sided,
+            depth_format,
+            colour: planned.colour,
+            alpha_single: scene
+                .target
+                .as_ref()
+                .is_some_and(|target| planned.colour.alpha_single(target)),
+            samples: planned.samples,
+            needs_dest: linked.reads_dest_color,
+            dest_blend: linked.dest_blend,
+            primitive: gxp.primitive,
+        };
+        let pipeline = self.pipeline(device, key, &linked, gxp, render_pass)?;
+
+        // Vertices, repacked.
+        let guest_stride = gxp.vertex_stride as usize;
+        if guest_stride == 0 {
+            return refuse(IneligibleReason::Attribute);
+        }
+        let vertex_count = gxp.vertices.len() / guest_stride;
+        let packed_stride = (guest_attrs.len() as u32 * 16).max(16);
+        if packed_stride > limits.max_vertex_input_binding_stride
+            || packed_stride - 16 > limits.max_vertex_input_attribute_offset
+        {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        let packed_len = vertex_count
+            .checked_mul(packed_stride as usize)
+            .filter(|len| *len <= u32::MAX as usize)
+            .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
+        let layout_key: Vec<(u32, u8, u8, [u32; 4])> = guest_attrs
+            .iter()
+            .map(|(guest, fill)| {
+                (
+                    guest.map_or(0, |guest| guest.offset as u32),
+                    guest.map_or(9, |guest| guest.gxm_format),
+                    guest.map_or(0, |guest| guest.components),
+                    fill.map(f32::to_bits),
+                )
+            })
+            .collect();
+        let packed = self.state.vertices.packed(
+            &gxp.vertices,
+            gxp.vertex_stride,
+            layout_key,
+            || {
+                let mut packed = Vec::with_capacity(packed_len);
+                for vertex in 0..vertex_count {
+                    let base = vertex * guest_stride;
+                    if guest_attrs.is_empty() {
+                        packed.extend_from_slice(&[0u8; 16]);
+                    }
+                    for (guest, fill) in &guest_attrs {
+                        for component in 0..4 {
+                            let value = match guest {
+                                Some(guest)
+                                    if component < guest.components.min(4) as usize =>
+                                {
+                                    read_attr_component(
+                                        &gxp.vertices,
+                                        base + guest.offset as usize,
+                                        guest.gxm_format,
+                                        component,
+                                    )
+                                }
+                                _ => fill[component],
+                            };
+                            packed.extend_from_slice(&value.to_le_bytes());
+                        }
+                    }
+                }
+                packed
+            },
+        );
+        let vertex_offset = arena_push(&mut planned.arena, &packed, 16)?;
+
+        // Indices: whole triangles, exact bytes, every index in range
+        // (robust buffer access is not enabled on this device).
+        let index_multiple = match gxp.primitive {
+            0x0400_0000 | 0x1400_0000 => 2,
+            0x0800_0000 => 1,
+            _ => 3,
+        };
+        // A trailing partial primitive assembles nothing on
+        // hardware; draw the whole primitives and ignore it.
+        let index_count = gxp.index_count - gxp.index_count % index_multiple;
+        if index_count == 0 {
+            return refuse(IneligibleReason::Index);
+        }
+        let index_bytes = if gxp.index_u32 { 4 } else { 2 };
+        if gxp.indices.len() != gxp.index_count as usize * index_bytes {
+            return refuse(IneligibleReason::Index);
+        }
+        // An index past the captured stream fetches zero
+        // attributes under robust access on the wgpu chain;
+        // clamp it to an appended zero vertex for the same
+        // fetch instead of refusing the scene whole.
+        let (indices, clamped) = self.state.vertices.clamped_indices(
+            &gxp.indices,
+            gxp.index_u32,
+            vertex_count,
+            || {
+                let mut indices = gxp.indices.to_vec();
+                let mut clamped = false;
+                for chunk in indices.chunks_exact_mut(index_bytes) {
+                    let index = if gxp.index_u32 {
+                        u32::from_le_bytes(chunk.try_into().expect("four bytes"))
+                    } else {
+                        u16::from_le_bytes(chunk.try_into().expect("two bytes")) as u32
+                    };
+                    if index as usize >= vertex_count {
+                        clamped = true;
+                        if gxp.index_u32 {
+                            chunk.copy_from_slice(&(vertex_count as u32).to_le_bytes());
+                        } else {
+                            chunk.copy_from_slice(&(vertex_count as u16).to_le_bytes());
+                        }
+                    }
+                }
+                (indices, clamped)
+            },
+        );
+        if clamped {
+            if !gxp.index_u32 && vertex_count > u16::MAX as usize {
+                return refuse(IneligibleReason::Index);
+            }
+            let zero = vec![0u8; packed_stride as usize];
+            arena_push(&mut planned.arena, &zero, 16)?;
+        }
+        let index_offset = arena_push(&mut planned.arena, &indices, 4)?;
+
+        // Uniforms: vertex SA, fragment SA, each stage's
+        // memory window at binding 1, then the depth block.
+        let mut uniforms = Vec::with_capacity(5);
+        for (set, lanes, source) in [
+            (0, linked.vertex_bindings.sa_lane_count, &gxp.vert_sa),
+            (1, linked.fragment_bindings.sa_lane_count, &gxp.frag_sa),
+        ] {
+            if lanes == 0 {
+                continue;
+            }
+            if (lanes.div_ceil(4) as u64) * 16 > limits.max_uniform_buffer_range as u64 {
+                return refuse(IneligibleReason::ResourceLimit);
+            }
+            let bytes = sa_bytes(source, lanes);
+            let offset = arena_push(&mut planned.arena, &bytes, uniform_align)?;
+            uniforms.push((set, 0, offset, bytes.len() as u64,
+                vk::DescriptorType::UNIFORM_BUFFER,
+            ));
+        }
+        for (set, spec, captured) in [
+            (0u32, mem_specs[0], &gxp.mem_windows),
+            (1, mem_specs[1], &gxp.frag_mem_windows),
+        ] {
+            if spec.is_empty() {
+                continue;
+            }
+            // A window over this scene's own colour or depth
+            // surface reads pixels the GPU holds, not the
+            // captured guest bytes; no fill can supply a pass
+            // still in flight, so it refuses whole.
+            let target = scene.target.as_ref().expect("target checked");
+            for window in captured {
+                let overlaps = window_overlaps(
+                    window,
+                    target.data_addr,
+                    surface_bytes(target.stride_px, target.width, target.height, target.format),
+                ) || window_overlaps(
+                    window,
+                    scene.depth_addr,
+                    target.width as u64 * target.height as u64 * 4,
+                ) || window_overlaps(
+                    window,
+                    scene.stencil_addr,
+                    target.width as u64 * target.height as u64,
+                );
+                if overlaps {
+                    return refuse_detail(
+                        IneligibleReason::MemoryWindow,
+                        format!(
+                            "stage {set} window {:#x}+{} overlaps own target {:#x} depth {:#x} stencil {:#x}",
+                            window.0,
+                            window.1.len(),
+                            target.data_addr,
+                            scene.depth_addr,
+                            scene.stencil_addr
+                        ),
+                    );
+                }
+            }
+            let storage = vitars_shader::module::mem_window_storage(spec);
+            if storage
+                && (limits.max_per_stage_descriptor_storage_buffers < 1
+                    || limits.max_descriptor_set_storage_buffers < 1)
+            {
+                return refuse_detail(
+                    IneligibleReason::ResourceLimit,
+                    format!(
+                        "stage {set} storage window, device storage descriptors per-stage {} set {}",
+                        limits.max_per_stage_descriptor_storage_buffers,
+                        limits.max_descriptor_set_storage_buffers
+                    ),
+                );
+            }
+            let max_bytes = if storage {
+                limits.max_storage_buffer_range as u64
+            } else {
+                limits.max_uniform_buffer_range as u64
+            };
+            // A per-draw fragment set is sized from this
+            // draw's own inputs, as on the wgpu chain.
+            let extents = vitars_shader::module::mem_window_per_draw(spec).then(|| {
+                let addrs: Vec<u32> = captured.iter().map(|(addr, _)| *addr).collect();
+                vitars_shader::reach::per_draw_extents(
+                    &gxp.fprog,
+                    spec,
+                    &gxp.frag_sa,
+                    &addrs,
+                    (planned.width, planned.height),
+                )
+            });
+            let Some(block) = pack_windows(spec, captured, extents.as_deref(), max_bytes) else {
+                return refuse_detail(
+                    IneligibleReason::MemoryWindow,
+                    format!(
+                        "stage {set} {} window(s) declared {:?} bytes storage {storage} past {max_bytes}-byte binding range",
+                        spec.len(),
+                        spec.iter().map(|w| w.bytes).collect::<Vec<_>>()
+                    ),
+                );
+            };
+            debug_assert_eq!(block.storage, storage);
+            let align = if storage {
+                uniform_align.max(limits.min_storage_buffer_offset_alignment as usize)
+            } else {
+                uniform_align
+            };
+            let offset = arena_push(&mut planned.arena, &block.bytes, align)?;
+            uniforms.push((
+                set,
+                1,
+                offset,
+                block.bytes.len() as u64,
+                if storage {
+                    vk::DescriptorType::STORAGE_BUFFER
+                } else {
+                    vk::DescriptorType::UNIFORM_BUFFER
+                }));
+        }
+        let pair_key = self.state.clip.pair_key(gxp);
+        // Sign and depth fit are placeholders until `plan_scene`
+        // patches the measured verdict in.
+        let sign = 1.0f32;
+        let depth_fit = DEPTH_FIT_RECIP_W;
+        let (z_scale, z_offset) = gxm_viewport_depth(&gxp.viewport, pair_key);
+        let y_sense = if gxp.viewport[3] > 0.0 { -1.0 } else { 1.0 };
+        let window = if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED {
+            [1.0, 2.0 / planned.width as f32, 2.0 / planned.height as f32]
+        } else {
+            [0.0; 3]
+        };
+        let mut tex_bias = [0f32; 16];
+        for bound in gxp.textures.iter() {
+            if let Some(slot) = tex_bias.get_mut(bound.unit as usize) {
+                *slot = bound.lod_bias;
+            }
+        }
+        let depth_block: Vec<u8> = [
+            scene.depth_min,
+            scene.depth_scale,
+            sign,
+            3.0,
+            depth_fit.0,
+            depth_fit.1,
+            z_scale,
+            z_offset,
+            y_sense,
+            window[0],
+            window[1],
+            window[2],
+        ]
+        .into_iter()
+        .chain(tex_bias)
+        .flat_map(f32::to_le_bytes)
+        .collect();
+        let depth_block_offset = arena_push(&mut planned.arena, &depth_block, uniform_align)?;
+        uniforms.push((3, 0, depth_block_offset, depth_block.len() as u64,
+            vk::DescriptorType::UNIFORM_BUFFER));
+
+        // Textures, in linked sampler order: fragment pairs
+        // first, vertex pairs after them in set 2, as the
+        // linked module declares. A unit the capture left
+        // unbound - its descriptor named unreadable guest
+        // memory - binds the 1x1 zero texel the null-texture
+        // substitute spells, replicated over a cube unit's
+        // faces, instead of refusing the scene whole.
+        let mut textures = Vec::with_capacity(sampler_units.len() + vertex_sampler_units.len());
+        for (stage, units, bound_textures) in [
+            (0usize, &sampler_units, &gxp.textures),
+            (1, &vertex_sampler_units, &gxp.vertex_textures),
+        ] {
+            let base = if stage == 0 {
+                0
+            } else {
+                sampler_units.len() as u32 * 2
+            };
+            for (i, (unit, cube_sampler)) in units.iter().enumerate() {
+                let bound = bound_textures.iter().find(|t| t.unit == *unit);
+                let (texture, key) = match bound {
+                    Some(bound) => {
+                        let direct_colour = direct
+                            .iter()
+                            .find(|(draw_at, vertex_at, unit_at, _)| {
+                                *draw_at == draw_index
+                                    && *vertex_at == (stage == 1)
+                                    && *unit_at == *unit as u32
+                            })
+                            .map(|(_, _, _, colour)| *colour);
+                        let texture = self.plan_texture(
+                            device,
+                            scene,
+                            &bound.tex,
+                            *cube_sampler,
+                            limits,
+                            planned,
+                            texture_index,
+                            direct_colour,
+                        )?;
+                        // The 32-bit float seam binds nearest,
+                        // as on the wgpu chain: it is unfilterable
+                        // there whatever the guest asked.
+                        let nearest = bound.tex.texel == TexelSeam::Rg32Float;
+                        let key = SamplerKey {
+                            min_linear: bound.tex.min_filter_linear && !nearest,
+                            mag_linear: bound.tex.mag_filter_linear && !nearest,
+                            mip_linear: bound.tex.mip_filter != 0 && !nearest,
+                            addr_u: bound.tex.addr_mode_u,
+                            addr_v: bound.tex.addr_mode_v,
+                            lod_min: effective_lod_min(
+                                bound.tex.lod_min,
+                                planned.textures[texture].levels,
+                            ),
+                            max_lod_bits: (planned.textures[texture].levels.saturating_sub(1) as f32)
+                                .to_bits(),
+                        };
+                        (texture, key)
+                    }
+                    None => {
+                        let texture = plan_dummy_texture(planned, *cube_sampler)?;
+                        let key = SamplerKey {
+                            min_linear: false,
+                            mag_linear: false,
+                            mip_linear: false,
+                            addr_u: 2,
+                            addr_v: 2,
+                            lod_min: 0,
+                            max_lod_bits: 0.0f32.to_bits(),
+                        };
+                        (texture, key)
+                    }
+                };
+                let sampler = self.sampler(device, key)?;
+                textures.push((base + i as u32 * 2, texture, sampler));
+        }
+        }
+
+        // Viewport and scissor from the shared guest conventions. The
+        // shared helper returns None both for the whole target and for
+        // a degenerate rectangle; only the former may become fullscreen.
+        let (vx, vy, vw, vh) = match planned_viewport(gxp, planned.width, planned.height) {
+            Some(rect) => rect,
+            None => return refuse(IneligibleReason::Viewport),
+        };
+        let viewport = vk::Viewport {
+            x: vx,
+            y: vy,
+            width: vw,
+            height: vh,
+            min_depth: 0.0,
+            max_depth: 1.0,
+        };
+        let scissor = match draw.region_clip.rect_in(planned.width, planned.height) {
+            Some((x, y, w, h)) => vk::Rect2D {
+                offset: vk::Offset2D {
+                    x: x as i32,
+                    y: y as i32,
+                },
+                extent: vk::Extent2D {
+                    width: w,
+                    height: h,
+                },
+            },
+            None => vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: planned.width,
+                    height: planned.height,
+                },
+            },
+        };
+
+        Ok(PlannedDraw {
+            pipeline,
+            vertex_offset,
+            index_offset,
+            index_count,
+            index_type: if gxp.index_u32 {
+                vk::IndexType::UINT32
+            } else {
+                vk::IndexType::UINT16
+            },
+            uniforms,
+            textures,
+            viewport,
+            scissor,
+            stencil_refs: (
+                gxp.stencil[6] & 0xff,
+                if gxp.two_sided {
+                    gxp.stencil[13] & 0xff
+                } else {
+                    gxp.stencil[6] & 0xff
+                },
+            ),
+            depth_block_offset,
+            pair_key,
+            viewport_enabled: gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED,
+            needs_dest: linked.reads_dest_color,
+        })
+    }
+
+    pub(super) fn plan_texture(
+        &mut self,
+        device: &Device,
+        scene: &RenderScene,
+        texture: &GxmTexture,
+        cube_sampler: bool,
+        limits: &vk::PhysicalDeviceLimits,
+        planned: &mut PlannedScene,
+        texture_index: &mut HashMap<(u64, u32, u32, i32, u32, u32), usize>,
+        direct: Option<ColourRef>,
+    ) -> PlanResult<usize> {
+        let target = scene.target.as_ref().expect("target checked");
+        // A retained colour image this binding names exactly
+        // binds whole: no reconstruction, staging or upload.
+        // The checks an upload of the same texels would face
+        // - sampler spelling, format filtering, image extent,
+        // sampling the scene's own target - still refuse
+        // whole, so eligibility does not move.
+        if let Some(colour) = direct {
+            let target_bytes =
+                surface_bytes(target.stride_px, target.width, target.height, target.format);
+            if cube_sampler
+                || own_surface_sample_refused(texture, target.data_addr, target_bytes)
+                || address_mode(texture.addr_mode_u).is_none()
+                || address_mode(texture.addr_mode_v).is_none()
+                || !texture_format_usable(
+                    device.format_features(colour.kind.format()),
+                    texture_filter_linear(texture, 1),
+                )
+                || !device
+                    .image_format_properties(
+                        colour.kind.format(),
+                        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                        vk::ImageCreateFlags::empty(),
+                    )
+                    .is_some_and(|properties| {
+                        colour.width <= properties.max_extent.width
+                            && colour.height <= properties.max_extent.height
+                    })
+            {
+                note_texture_refusal(format!(
+                    "direct retained sample cube {cube_sampler} addr {:#x} {}x{} target {:#x}",
+                    texture.data_addr, texture.width, texture.height, target.data_addr
+                ));
+                return Err(IneligibleReason::Texture.into());
+            }
+            if let Some(index) = planned.textures.iter().position(|planned| {
+                planned.direct
+                    && planned
+                        .cached
+                        .is_some_and(|(image, _)| image == colour.image)
+            }) {
+                return Ok(index);
+            }
+            let index = planned.textures.len();
+            planned.textures.push(PlannedTexture {
+                width: colour.width,
+                height: colour.height,
+                levels: 1,
+                layers: 1,
+                cube: false,
+                format: colour.kind.format(),
+                source: Vec::new(),
+                source_id: None,
+                copies: Vec::new(),
+                depth_sample: None,
+                cache_key: None,
+                cached: Some((colour.image, colour.view)),
+                direct: true,
+                upload_bytes: 0,
+            });
+            return Ok(index);
+        }
+        // A depth or stencil plane descriptor a retained surface
+        // answers converts from that surface, for a 2D sampler:
+        // the converted image is one face, and binding it to a
+        // cube sampler would name the wrong dimension. One
+        // nothing retained answers falls through to the
+        // ordinary path, which refuses its unwritten guest
+        // bytes whole.
+        if !cube_sampler
+            && let Some(spec) = depth_sample_shape(texture, false)
+            && let Some(index) =
+                self.plan_depth_texture(device, scene, texture, spec, limits, planned)?
+        {
+            return Ok(index);
+        }
+        let target_bytes =
+            surface_bytes(target.stride_px, target.width, target.height, target.format);
+        let Some(shape) = texture_shape(texture, cube_sampler, limits) else {
+            note_texture_refusal(format!(
+                "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
+                texture.width, texture.height, texture.faces, texture.base_format, texture.texel
+            ));
+            return Err(IneligibleReason::Texture.into());
+        };
+        if texture.guest_bytes_unwritten
+            && self.state.retained.images.keys().any(|key| {
+                ranges_overlap(
+                    texture.data_addr,
+                    texture_guest_bytes(texture),
+                    key.0,
+                    surface_bytes(key.3, key.1, key.2, key.4),
+                )
+            })
+        {
+            // A retained surface claims these unwritten bytes
+            // and no substitution served it (the single-scene
+            // path); uploading the snapshot would bind stale
+            // guest bytes over pixels only the GPU holds.
+            note_texture_refusal(format!(
+                "unwritten retained claim addr {:#x} {}x{}",
+                texture.data_addr, texture.width, texture.height
+            ));
+            return Err(IneligibleReason::Texture.into());
+        }
+        if own_surface_sample_refused(texture, target.data_addr, target_bytes) {
+            note_texture_refusal(format!(
+                "unwritten {} addr {:#x} {}x{} faces {} format {:#x} row {} texel {:?} target {:#x} depth {:#x} stencil {:#x}",
+                texture.guest_bytes_unwritten,
+                texture.data_addr,
+                texture.width,
+                texture.height,
+                texture.faces,
+                texture.base_format,
+                texture.row_bytes,
+                texture.texel,
+                target.data_addr,
+                scene.depth_addr,
+                scene.stencil_addr
+            ));
+            return Err(IneligibleReason::Texture.into());
+        }
+        if address_mode(texture.addr_mode_u).is_none()
+            || address_mode(texture.addr_mode_v).is_none()
+        {
+            return refuse_detail(IneligibleReason::SamplerState, format!(
+                    "addr modes {} {} format {:#x}",
+                    texture.addr_mode_u, texture.addr_mode_v, texture.base_format
+                ));
+        }
+        if !texture_format_usable(
+            device.format_features(shape.format),
+            texture_filter_linear(texture, shape.levels),
+        ) {
+            note_texture_refusal(format!(
+                "format {:?} not usable linear {}",
+                shape.format,
+                texture_filter_linear(texture, shape.levels)
+            ));
+            return Err(IneligibleReason::Texture.into());
+        }
+        // The format's own image answer: a cube or float shape the
+        // device cannot create refuses here, not at upload.
+        let flags = if shape.cube {
+            vk::ImageCreateFlags::CUBE_COMPATIBLE
+        } else {
+            vk::ImageCreateFlags::empty()
+        };
+        let fits = device
+            .image_format_properties(
+                shape.format,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                flags,
+            )
+            .is_some_and(|properties| texture_format_fits(&properties, texture, &shape));
+        if !fits {
+            note_texture_refusal(format!(
+                "format {:?} cannot carry {}x{} layers {} levels {}",
+                shape.format, texture.width, texture.height, shape.layers, shape.levels
+            ));
+            return Err(IneligibleReason::Texture.into());
+        }
+        let identity = (
+            texture.key,
+            texture.width,
+            texture.height,
+            shape.format.as_raw(),
+            shape.layers,
+            shape.levels,
+        );
+        if texture.rgba.len() != shape.expected_bytes {
+            note_texture_refusal(format!(
+                "decoded {} bytes, shape expects {} ({}x{} faces {})",
+                texture.rgba.len(),
+                shape.expected_bytes,
+                texture.width,
+                texture.height,
+                texture.faces
+            ));
+            return Err(IneligibleReason::Texture.into());
+        }
+        let cache_key = TextureCacheKey {
+            identity: texture.key,
+            width: texture.width,
+            height: texture.height,
+            format: shape.format.as_raw(),
+            layers: shape.layers,
+            levels: shape.levels,
+        };
+        if let Some(index) = texture_index.get(&identity) {
+            // The key is a hash of identity inputs, not a proof of equal
+            // pixels. Reuse only when the decoded bytes match exactly;
+            // a collision uploads its own image instead. A retained
+            // hit carries no source copy, so it verifies against the
+            // cache entry it names.
+            let existing = &planned.textures[*index];
+            if existing
+                .source_id
+                .as_ref()
+                .is_some_and(|id| id.same_decode(&texture.rgba))
+                || existing.source == texture.rgba.as_slice()
+            {
+                return Ok(*index);
+            }
+            if let Some((_, view)) = existing.cached
+                && self
+                    .state
+                    .textures
+                    .lookup(cache_key, &texture.rgba, Some(&texture.rgba))
+                    .is_some_and(|cached| cached.view == view)
+            {
+                return Ok(*index);
+            }
+        }
+        // A retained image with these exact bytes samples as
+        // it stands: no staging, no mip chain, no upload.
+        // Nothing between planning and execution evicts, and
+        // eviction itself waits for a scene fence, so the
+        // image outlives the submission that names it.
+        if let Some(cached) =
+            self.state
+                .textures
+                .lookup(cache_key, &texture.rgba, Some(&texture.rgba))
+        {
+            let cached = (cached.image, cached.view);
+            let index = planned.textures.len();
+            planned.textures.push(PlannedTexture {
+                width: texture.width,
+                height: texture.height,
+                levels: shape.levels,
+                layers: shape.layers,
+                cube: shape.cube,
+                format: shape.format,
+                source: Vec::new(),
+                source_id: Some(texture.rgba.clone()),
+                copies: Vec::new(),
+                depth_sample: None,
+                cache_key: Some(cache_key),
+                cached: Some(cached),
+                direct: false,
+                upload_bytes: 0,
+            });
+            texture_index.entry(identity).or_insert(index);
+            return Ok(index);
+        }
+        let staging_start = planned.staging.len();
+        // A mip chain is built only for a single RGBA8 face;
+        // every other shape uploads its decoded source as
+        // stacked layers, one copy per face.
+        let mut copies = Vec::with_capacity((shape.levels * shape.layers) as usize);
+        if shape.levels > 1 {
+            let (chain, chain_levels) =
+                build_mip_chain(texture.width, texture.height, 1, &texture.rgba);
+            debug_assert_eq!(chain_levels, shape.levels);
+            let mut cursor = 0usize;
+            for level in 0..shape.levels {
+                let w = (texture.width >> level).max(1);
+                let h = (texture.height >> level).max(1);
+                let bytes = w as usize * h as usize * shape.bytes_per_texel;
+                let offset = arena_push(
+                    &mut planned.staging,
+                    &chain[cursor..cursor + bytes],
+                    shape.bytes_per_texel,
+                )?;
+                copies.push(PlannedCopy {
+                    offset,
+                    width: w,
+                    height: h,
+                    level,
+                    layer: 0,
+                });
+                cursor += bytes;
+            }
+        } else {
+            let face_bytes = shape.expected_bytes / shape.faces as usize;
+            for layer in 0..shape.layers {
+                let start = (layer % shape.faces) as usize * face_bytes;
+                let offset = arena_push(
+                    &mut planned.staging,
+                    &texture.rgba[start..start + face_bytes],
+                    shape.bytes_per_texel,
+                )?;
+                copies.push(PlannedCopy {
+                    offset,
+                    width: texture.width,
+                    height: texture.height,
+                    level: 0,
+                    layer,
+                });
+            }
+        }
+        let index = planned.textures.len();
+        planned.textures.push(PlannedTexture {
+            width: texture.width,
+            height: texture.height,
+            levels: shape.levels,
+            layers: shape.layers,
+            cube: shape.cube,
+            format: shape.format,
+            source: texture.rgba.to_vec(),
+            source_id: Some(texture.rgba.clone()),
+            copies,
+            depth_sample: None,
+            cache_key: Some(cache_key),
+            cached: None,
+            direct: false,
+            upload_bytes: (planned.staging.len() - staging_start) as u64,
+        });
+        texture_index.entry(identity).or_insert(index);
+        Ok(index)
+    }
+}

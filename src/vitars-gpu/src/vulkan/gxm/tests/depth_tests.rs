@@ -1,0 +1,882 @@
+use super::*;
+
+/// A guest multisampled target rasterises at its exact
+/// count and resolves: a diagonal edge blends where the
+/// single-sample pass steps, a composition pass seeds its
+/// samples from the retained image so uncovered texels keep
+/// it, and the shapes this path cannot carry exact -
+/// raw-sample storage, an unknown mode, a depth hand-off -
+/// refuse by name. Hosts without Vulkan, or without the
+/// count, skip the drawing half.
+#[test]
+fn multisampled_targets_resolve_and_seed_on_vulkan() {
+    assert_eq!(target_sample_count(0, false, false), Some(1));
+    assert_eq!(target_sample_count(0, true, false), Some(1));
+    assert_eq!(target_sample_count(1, true, false), Some(2));
+    assert_eq!(target_sample_count(2, true, false), Some(4));
+    assert_eq!(target_sample_count(1, false, false), None);
+    assert_eq!(target_sample_count(2, false, false), None);
+    assert_eq!(target_sample_count(3, true, false), None);
+    assert_eq!(target_sample_count(2, false, true), Some(1));
+    // The retained image is the resolved one either way, so
+    // its identity does not split on the sample state.
+    let plain = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut sampled = plain.clone();
+    {
+        let target = sampled.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    assert_eq!(
+        retained_key(plain.target.as_ref().expect("target")),
+        retained_key(sampled.target.as_ref().expect("target"))
+    );
+    assert_eq!(chain_shape(&[plain, sampled]), Ok(()));
+
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // The shapes with no exact spelling refuse whole.
+    let mut raw = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    raw.target.as_mut().expect("target").multisample = 2;
+    assert_eq!(
+        renderer.draw_scene(&device, &raw, clear).expect("raw scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+    );
+    let mut unknown = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    {
+        let target = unknown.target.as_mut().expect("target");
+        target.multisample = 3;
+        target.msaa_downscale = true;
+    }
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &unknown, clear)
+            .expect("unknown mode scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+    );
+    let mut stored = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    {
+        let target = stored.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    stored.depth_addr = 0x4000;
+    stored.zls_control = 0x4;
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &stored, clear)
+            .expect("msaa depth store scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
+    );
+
+    // A diagonal half-plane: its edge crosses texels, so a
+    // resolved pass blends them and a single-sample pass
+    // cannot.
+    let diagonal = |colour: [f32; 4]| {
+        let mut draw = draw(colour);
+        draw.gxp.as_mut().expect("gxp").vertices = vertices_at(
+            [
+                [-1.0, -1.0, 0.0, 1.0],
+                [1.0, -1.0, 0.0, 1.0],
+                [-1.0, 1.0, 0.0, 1.0],
+            ],
+            colour,
+        )
+        .into();
+        draw
+    };
+    let mut msaa = scene(vec![diagonal([1.0, 0.0, 0.0, 1.0])]);
+    {
+        let target = msaa.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    let pixels = match renderer
+        .draw_scene(&device, &msaa, clear)
+        .expect("msaa scene")
+    {
+        GxmSceneOutcome::Drawn(pixels) => pixels,
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa) => {
+            eprintln!("device cannot attach 4x - skipping");
+            return;
+        }
+        GxmSceneOutcome::Ineligible(reason) => {
+            panic!("msaa scene refused: {}", reason.as_str())
+        }
+    };
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .any(|t| t[0] > 0 && t[0] < 255 && t[1] == 0 && t[3] == 255),
+        "a resolved edge texel blends: {pixels:?}"
+    );
+    assert!(pixels.chunks_exact(4).any(|t| t == [255, 0, 0, 255]));
+    assert!(pixels.chunks_exact(4).any(|t| t == [0, 0, 0, 255]));
+    // The same pair at one sample is another pipeline: the
+    // cache key names the count.
+    let single = scene(vec![diagonal([1.0, 0.0, 0.0, 1.0])]);
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &single, clear)
+            .expect("single scene"),
+    );
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .all(|t| t == [255, 0, 0, 255] || t == [0, 0, 0, 255]),
+        "a single-sample edge steps: {pixels:?}"
+    );
+    assert_eq!(renderer.cached_pipelines(), 2);
+
+    // Composition: a red multisampled pass, then a green
+    // diagonal into the same target. The second pass seeds
+    // its samples from the retained red, so uncovered
+    // texels stay red and the edge blends red into green.
+    let mut red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut green = scene(vec![diagonal([0.0, 1.0, 0.0, 1.0])]);
+    for scene in [&mut red, &mut green] {
+        let target = scene.target.as_mut().expect("target");
+        target.multisample = 1;
+        target.msaa_downscale = true;
+    }
+    // Vulkan guarantees 4x framebuffer counts, not 2x, so a
+    // device without 2x skips only this half.
+    match renderer
+        .draw_chain(&device, &[red, green], clear, 0)
+        .expect("msaa composition chain")
+    {
+        GxmChainOutcome::Drawn(targets) => {
+            let pixels = &targets[1].rgba;
+            assert!(pixels.chunks_exact(4).any(|t| t == [255, 0, 0, 255]));
+            assert!(pixels.chunks_exact(4).any(|t| t == [0, 255, 0, 255]));
+            assert!(
+                pixels
+                    .chunks_exact(4)
+                    .any(|t| t[0] > 0 && t[0] < 255 && t[1] > 0 && t[1] < 255),
+                "a seeded edge texel blends red into green: {pixels:?}"
+            );
+        }
+        GxmChainOutcome::Ineligible(IneligibleReason::TargetMsaa) => {
+            eprintln!("device cannot attach 2x - skipping composition half");
+        }
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("msaa composition refused: {}", reason.as_str())
+        }
+    }
+
+}
+
+/// A small FORCE_STORE depth-stencil surface is read back
+/// in guest plane form for the caller to write into guest
+/// memory; over the cap it stays on the GPU alone.
+#[test]
+fn stored_depth_stencil_reads_back_for_guest_memory() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // A near strip over the left half, marking stencil 255
+    // there; the rest keeps the cleared depth and stencil.
+    let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
+    strip.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 3, 3],
+    };
+    {
+        let gxp = strip.gxp.as_mut().expect("gxp");
+        gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 0xff, 0, 2, 0, 0, 0xff, 0xff, 0xff];
+    }
+    let mut writer = scene(vec![strip]);
+    writer.depth_addr = 0x4000;
+    writer.stencil_addr = 0x5000;
+    // DF32_S8, linear, stride 32, FORCE_STORE.
+    writer.zls_control = 0x0006_6000 | 0x4;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[writer.clone()], clear, 65536)
+            .expect("depth writeback chain"),
+    );
+    let writeback = targets[0]
+        .depth_writeback
+        .as_ref()
+        .expect("stored surface reads back");
+    assert_eq!(
+        (
+            writeback.depth_addr,
+            writeback.stencil_addr,
+            writeback.width,
+            writeback.height,
+            writeback.stride_samples,
+            writeback.depth_sample_bytes
+        ),
+        (0x4000, 0x5000, 8, 4, 32, 4)
+    );
+    let depth_at = |x: usize, y: usize| {
+        let at = (y * 8 + x) * 4;
+        f32::from_le_bytes(writeback.depth[at..at + 4].try_into().expect("depth texel"))
+    };
+    assert!(depth_at(0, 0) < 0.5, "strip depth {}", depth_at(0, 0));
+    assert_eq!(depth_at(7, 0), 1.0, "cleared depth beside the strip");
+    assert_eq!(writeback.stencil[0], 255);
+    assert_eq!(writeback.stencil[7], 0);
+    // Over the cap nothing is read back.
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[writer], clear, 31)
+            .expect("capped depth chain"),
+    );
+    assert_eq!(targets[0].depth_writeback, None);
+}
+
+#[test]
+fn retained_targets_load_across_frames() {
+    let mut retained = RetainedTargets::new();
+    let key = (0x1000, 2, 1, 2, 0, false);
+    // A new image clears; the drawn pass is then kept whole.
+    assert!(matches!(
+        retained.start(key, [1.0, 0.0, 0.0, 1.0], false),
+        ColourStart::Clear([1.0, 0.0, 0.0, 1.0])
+    ));
+    record_cpu(&mut retained, key, [255, 0, 0, 255, 0, 255, 0, 255].into());
+    // The next frame's first pass loads it, so a spinner-only
+    // frame keeps the card earlier frames drew.
+    retained.begin_frame(&mut |_| {});
+    match retained.start(key, [0.0; 4], false) {
+        ColourStart::LoadCpu(rgba) => {
+            assert_eq!(&*rgba, [255, 0, 0, 255, 0, 255, 0, 255]);
+        }
+         _ => panic!("retained image must load"),
+    }
+    // The clear-every-frame A/B knob restores clearing, and a
+    // different extent or pitch at the same address is a new
+    // image, not a reinterpretation of the retained one.
+    assert!(matches!(
+        retained.start(key, [0.0; 4], true),
+        ColourStart::Clear(_)
+    ));
+    assert!(matches!(
+        retained.start((0x1000, 2, 2, 2, 0, false), [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    assert!(matches!(
+        retained.start((0x1000, 2, 1, 4, 0, false), [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    // Recording an overlapping surface keeps the older image
+    // for a descriptor still naming its view: both overlay in
+    // record order, while a load under the older identity
+    // clears rather than resurrecting overwritten rows.
+    // Invalidating a named target drops what a refused
+    // frame's other writer replaced.
+    record_cpu(&mut retained, (0x1000, 2, 2, 2, 0, false), [0; 16].into());
+    assert!(matches!(
+        retained.start(key, [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    let held = retained.sample_overlay_keys(0x1000, 16);
+    assert_eq!(held.len(), 2);
+    assert_eq!(held[0], key);
+    assert_eq!(held[1], (0x1000, 2, 2, 2, 0, false));
+    retained.invalidate(&RttTarget {
+        data_addr: 0x1000,
+        width: 2,
+        height: 2,
+        format: 0,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: 2,
+    }, &mut |_| {});
+    assert_eq!(retained.bytes, 0);
+    // Re-recording replaces without double-counting bytes, and
+    // past the cap the store clears wholesale rather than
+    // growing without bound.
+    record_cpu(&mut retained, key, [0; 8].into());
+    record_cpu(&mut retained, key, [0; 8].into());
+    assert_eq!(retained.bytes, 8);
+    let big = vec![0u8; RETAINED_CAP];
+    record_cpu(&mut retained, (0x2000, 4096, 4096, 4096, 0, false), big.into());
+    assert_eq!(retained.bytes, RETAINED_CAP);
+    assert!(matches!(
+        retained.start(key, [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    // An image larger than the cap is never kept.
+    record_cpu(
+        &mut retained,
+        (0x3000, 8192, 4096, 8192, 0, false),
+        vec![0u8; RETAINED_CAP + 4].into(),
+    );
+    assert!(matches!(
+        retained.start((0x3000, 8192, 4096, 8192, 0, false), [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    // An image nothing touches past the reclaim horizon ages
+    // out instead of resurrecting at a recycled address.
+    record_cpu(&mut retained, key, [0; 8].into());
+    for _ in 0..=RETAINED_TTL_FRAMES {
+        retained.begin_frame(&mut |_| {});
+    }
+    assert!(matches!(
+        retained.start(key, [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+}
+
+#[test]
+fn depth_writeback_plan_and_encode_are_exact() {
+    let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    scene.depth_addr = 0x8000;
+    scene.stencil_addr = 0x9000;
+    // DF32_S8, linear, stride 32 samples, FORCE_STORE.
+    scene.zls_control = 0x0006_6000 | 0x4;
+    let plan = depth_writeback_plan(&scene, true, 65536).expect("df32_s8 plan");
+    assert_eq!(
+        (plan.width, plan.height, plan.stride_samples),
+        (8, 4, 32)
+    );
+    assert!(plan.write_depth && plan.write_stencil);
+    // The cap, the store bit, tiled layout and an unknown
+    // format each hold the writeback back whole.
+    assert_eq!(depth_writeback_plan(&scene, true, 31), None);
+    assert_eq!(depth_writeback_plan(&scene, true, 0), None);
+    assert_eq!(depth_writeback_plan(&scene, false, 65536), None);
+    let mut no_store = scene.clone();
+    no_store.zls_control &= !0x4;
+    assert_eq!(depth_writeback_plan(&no_store, true, 65536), None);
+    let mut tiled = scene.clone();
+    tiled.zls_control |= 0x0001_0000;
+    assert_eq!(depth_writeback_plan(&tiled, true, 65536), None);
+    let mut unknown = scene.clone();
+    unknown.zls_control = 0x4;
+    assert_eq!(depth_writeback_plan(&unknown, true, 65536), None);
+    // Every published format plans in its own form.
+    for (format, depth, stencil) in [
+        (0x0004_4000, true, false),
+        (0x0002_2000, false, true),
+        (0x0006_6000, true, true),
+        (0x000C_C000, true, false),
+        (0x000E_E000, true, true),
+        (0x0126_6000, true, true),
+        (0x0244_4000, true, false),
+    ] {
+        let mut shaped = scene.clone();
+        shaped.zls_control = format | 0x4;
+        let plan = depth_writeback_plan(&shaped, true, 65536).expect("format plan");
+        assert_eq!((plan.write_depth, plan.write_stencil), (depth, stencil));
+    }
+    // Encode: float copies whole, unorm widens, packed and
+    // D16 quantise, a short copy writes nothing.
+    let half = 0.5f32.to_le_bytes();
+    assert_eq!(
+        encode_guest_depth(0x0004_4000, vk::Format::D32_SFLOAT, &half, &[], 1),
+        Some(half.to_vec())
+    );
+    assert_eq!(
+        encode_guest_depth(
+            0x0126_6000,
+            vk::Format::D24_UNORM_S8_UINT,
+            &0x00ff_ffffu32.to_le_bytes(),
+            &[0x5a],
+            1
+        ),
+        Some(0x5aff_ffffu32.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        encode_guest_depth(0x0244_4000, vk::Format::D32_SFLOAT, &half, &[], 1),
+        Some(32768u16.to_le_bytes().to_vec())
+    );
+    assert_eq!(
+        encode_guest_depth(0x0004_4000, vk::Format::D32_SFLOAT, &half[..2], &[], 1),
+        None
+    );
+    // A later store whose strided rows reach the earlier
+    // plane supersedes it even when its tight extent only
+    // touches, and a later depth plane over the earlier
+    // stencil plane supersedes across planes.
+    let plan = depth_writeback_plan(&scene, true, 65536).expect("plan");
+    let mut later = scene.clone();
+    later.depth_addr = 0x8000 - 0x800;
+    later.stencil_addr = 0;
+    // Stride 256 samples: rows write through 0x8000.
+    later.zls_control = 0x0004_4000 | 0x4 | (7 << 3);
+    assert!(depth_writeback_superseded(&[later], true, &plan));
+    let mut cross = scene.clone();
+    cross.depth_addr = 0x9000;
+    cross.stencil_addr = 0;
+    cross.zls_control = 0x0004_4000 | 0x4;
+    assert!(depth_writeback_superseded(&[cross], true, &plan));
+    let mut clear = scene.clone();
+    clear.depth_addr = 0x2_0000;
+    clear.stencil_addr = 0x3_0000;
+    assert!(!depth_writeback_superseded(&[clear], true, &plan));
+}
+
+#[test]
+fn depth_intent_mirrors_the_wgpu_hand_off() {
+    let format = vk::Format::D32_SFLOAT_S8_UINT;
+    let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    scene.depth_addr = 0x8000;
+    // Neither bit: depth clears and nothing is kept.
+    assert_eq!(
+        depth_intent(&scene, 8, 4, format, true),
+        DepthIntent {
+            load: None,
+            store: None
+        }
+    );
+    // Load and store name the scene's own surface.
+    scene.zls_control = 0x2 | 0x4;
+    let key = depth_key(0x8000, 8, 4, format);
+    assert_eq!(
+        depth_intent(&scene, 8, 4, format, true),
+        DepthIntent {
+            load: Some(key),
+            store: Some(key)
+        }
+    );
+    // A split load surface loads from its own address and
+    // still stores to the scene's.
+    scene.depth_load_addr = 0x9000;
+    assert_eq!(
+        depth_intent(&scene, 8, 4, format, true),
+        DepthIntent {
+            load: Some(depth_key(0x9000, 8, 4, format)),
+            store: Some(key),
+        }
+    );
+    // No depth surface named: both bits are no-ops, the load
+    // address included, exactly as the wgpu gates spell it.
+    scene.depth_addr = 0;
+    assert_eq!(
+        depth_intent(&scene, 8, 4, format, true),
+        DepthIntent {
+            load: None,
+            store: None
+        }
+    );
+    // The A/B knob off is the wgpu arm back: clear, keep
+    // nothing.
+    scene.depth_addr = 0x8000;
+    assert_eq!(
+        depth_intent(&scene, 8, 4, format, false),
+        DepthIntent {
+            load: None,
+            store: None
+        }
+    );
+    // An empty scene produces no pass on the wgpu chain, so
+    // neither bit acts; a scene whose draws all skip still
+    // begins and ends its pass there and loads and stores
+    // as named. `chain_shape` refuses both in a chain, so
+    // this distinction is `draw_scene`'s contract alone.
+    let mut empty = scene.clone();
+    empty.draws.clear();
+    empty.depth_addr = 0x8000;
+    empty.depth_load_addr = 0;
+    empty.zls_control = 0x2 | 0x4;
+    assert_eq!(
+        depth_intent(&empty, 8, 4, format, true),
+        DepthIntent {
+            load: None,
+            store: None
+        }
+    );
+    assert_eq!(depth_store_range(&empty, true), None);
+    let mut skipped = scene.clone();
+    skipped.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
+    skipped.depth_addr = 0x8000;
+    skipped.depth_load_addr = 0;
+    skipped.zls_control = 0x2 | 0x4;
+    assert!(!scene_draws_anything(&skipped, 8, 4));
+    assert_eq!(
+        depth_intent(&skipped, 8, 4, format, true),
+        DepthIntent {
+            load: Some(key),
+            store: Some(key)
+        }
+    );
+    assert_eq!(depth_store_range(&skipped, true), Some((0x8000, 8 * 4 * 4)));
+    // Extent and format are part of the identity: another
+    // extent or format at the address is another surface.
+    assert_ne!(depth_key(0x8000, 8, 8, format), key);
+    assert_ne!(depth_key(0x8000, 8, 4, vk::Format::D24_UNORM_S8_UINT), key);
+    assert_eq!(depth_bytes(8, 4), 8 * 4 * 8);
+}
+
+#[test]
+fn retained_depth_store_bookkeeping_is_exact() {
+    let format = vk::Format::D32_SFLOAT_S8_UINT;
+    let key = depth_key(0x1000, 8, 4, format);
+    let mut destroyed: Vec<u32> = Vec::new();
+    let mut pending: DepthStore<u32> = DepthStore::new();
+    // Staging replaces the same surface, destroying the image
+    // it supersedes, without double-counting bytes.
+    pending.stage(key, 0, 1, 256, &mut |p| destroyed.push(p));
+    pending.stage(key, 0, 2, 256, &mut |p| destroyed.push(p));
+    assert_eq!(destroyed, [1]);
+    assert_eq!(pending.bytes, 256);
+    assert_eq!(pending.peek(&key), Some(&2));
+    // Staging an overlapping surface invalidates the older
+    // one; an adjacent surface is untouched.
+    let overlap = depth_key(0x1040, 8, 4, format);
+    pending.stage(overlap, 0, 3, 256, &mut |p| destroyed.push(p));
+    assert_eq!(destroyed, [1, 2]);
+    assert_eq!(pending.peek(&key), None);
+    let adjacent = depth_key(0x10c0, 8, 4, format);
+    pending.stage(adjacent, 0, 4, 256, &mut |p| destroyed.push(p));
+    assert_eq!(pending.peek(&overlap), Some(&3));
+    assert_eq!(pending.bytes, 512);
+    // Discarding pending destroys everything staged and
+    // leaves nothing to commit.
+    pending.discard(&mut |p| destroyed.push(p));
+    destroyed.sort_unstable();
+    assert_eq!(destroyed, [1, 2, 3, 4]);
+    assert_eq!(pending.bytes, 0);
+    assert!(pending.entries.is_empty());
+
+    // Commit moves staged surfaces into the retained store.
+    let mut retained: DepthStore<u32> = DepthStore::new();
+    pending.stage(key, 0, 5, 256, &mut |p| destroyed.push(p));
+    for (staged_key, entry) in pending.drain() {
+        retained.record(
+            staged_key,
+            entry.stencil_addr,
+            entry.payload,
+            entry.bytes,
+            &mut |p| destroyed.push(p),
+        );
+    }
+    assert_eq!(retained.peek(&key), Some(&5));
+    assert_eq!(pending.bytes, 0);
+    // Invalidating a named range drops what overlaps it and
+    // keeps the adjacent surface.
+    retained.record(adjacent, 0, 6, 256, &mut |p| destroyed.push(p));
+    retained.invalidate_range(0x1000, 128, &mut |p| destroyed.push(p));
+    assert_eq!(retained.peek(&key), None);
+    assert_eq!(retained.peek(&adjacent), Some(&6));
+    assert_eq!(destroyed.last(), Some(&5));
+    // An untouched surface ages out past the reclaim horizon.
+    for _ in 0..=RETAINED_TTL_FRAMES {
+        retained.begin_frame(&mut |p| destroyed.push(p));
+    }
+    assert_eq!(retained.peek(&adjacent), None);
+    assert_eq!(retained.bytes, 0);
+    // Past the cap the store clears wholesale at record time,
+    // and a surface larger than the cap is never kept.
+    retained.record(key, 0, 7, DEPTH_RETAINED_CAP, &mut |p| destroyed.push(p));
+    retained.record(adjacent, 0, 8, 256, &mut |p| destroyed.push(p));
+    assert_eq!(retained.peek(&key), None);
+    assert_eq!(retained.peek(&adjacent), Some(&8));
+    assert_eq!(retained.bytes, 256);
+    retained.record(key, 0, 9, DEPTH_RETAINED_CAP + 8, &mut |p| {
+        destroyed.push(p)
+    });
+    assert_eq!(retained.peek(&key), None);
+    assert_eq!(destroyed.last(), Some(&9));
+    // The oversize record still invalidated what it
+    // overwrote: the adjacent surface stands, the same-key
+    // surface does not resurrect.
+    retained.record(adjacent, 0, 10, 256, &mut |p| destroyed.push(p));
+    retained.record(adjacent, 0, 11, DEPTH_RETAINED_CAP + 8, &mut |p| {
+        destroyed.push(p)
+    });
+    assert_eq!(retained.peek(&adjacent), None);
+    assert!(destroyed.contains(&10) && destroyed.contains(&11));
+    // A commit drains in staging order, a restaged surface
+    // taking its latest pass's place, never hash order.
+    let mut pending: DepthStore<u32> = DepthStore::new();
+    for (addr, payload) in [(0x2000, 20), (0x3000, 30), (0x4000, 40), (0x2000, 21)] {
+        pending.stage(depth_key(addr, 8, 4, format), 0, payload, 256, &mut |p| {
+            destroyed.push(p)
+        });
+    }
+    let drained: Vec<u32> = pending
+        .drain()
+        .into_iter()
+        .map(|(_, entry)| entry.payload)
+        .collect();
+    assert_eq!(drained, [30, 40, 21]);
+}
+
+#[test]
+fn cross_surface_invalidation_is_exact() {
+    let format = vk::Format::D32_SFLOAT_S8_UINT;
+    let key_a = depth_key(0x1000, 8, 4, format);
+    let key_b = depth_key(0x1040, 8, 4, format);
+    let mut destroyed: Vec<u32> = Vec::new();
+    let mut pending: DepthStore<u32> = DepthStore::new();
+    let mut committed: DepthStore<u32> = DepthStore::new();
+    let mut sampled: DepthStore<u32> = DepthStore::new();
+    let mut retained = RetainedTargets::new();
+    // A staged store overlapping a committed surface retires
+    // it at stage time: a later load of the committed key in
+    // the same chain starts cleared, never resurrecting the
+    // shadow the store overwrote.
+    committed.record(key_a, 0, 10, 256, &mut |p| destroyed.push(p));
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        key_b,
+        0,
+        11,
+        256,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    assert_eq!(depth_load(&pending, &committed, &key_a), None);
+    assert_eq!(depth_load(&pending, &committed, &key_b), Some(&11));
+    assert_eq!(destroyed, [10]);
+    // Staging the committed key itself shadows it without
+    // destroying it, and a later overlapping store then
+    // retires both: the committed surface does not resurrect
+    // behind the staged one it was shadowed by.
+    pending.discard(&mut |p| destroyed.push(p));
+    committed.record(key_a, 0, 12, 256, &mut |p| destroyed.push(p));
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        key_a,
+        0,
+        13,
+        256,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    assert_eq!(depth_load(&pending, &committed, &key_a), Some(&13));
+    assert_eq!(committed.peek(&key_a), Some(&12));
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        key_b,
+        0,
+        14,
+        256,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    assert_eq!(depth_load(&pending, &committed, &key_a), None);
+    assert_eq!(depth_load(&pending, &committed, &key_b), Some(&14));
+    assert!(destroyed.contains(&12) && destroyed.contains(&13));
+    pending.discard(&mut |p| destroyed.push(p));
+
+    // A depth store retires retained colour it overlaps at
+    // stage time and leaves an adjacent image standing.
+    let colour = (0x2000, 8, 4, 8, 0, false);
+    let adjacent_colour = (0x20c0, 8, 4, 8, 0, false);
+    record_cpu(&mut retained, colour, [255, 0, 0, 255].repeat(32).into());
+    record_cpu(&mut retained, adjacent_colour, [0, 255, 0, 255].repeat(32).into());
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        depth_key(0x2040, 8, 4, format),
+        0,
+        15,
+        256,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    assert!(matches!(
+        retained.start(colour, [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    assert!(matches!(
+        retained.start(adjacent_colour, [0.0; 4], false),
+        ColourStart::LoadCpu(_)
+    ));
+    // Colour recorded at commit from a pass the store
+    // followed is retired by the depth commit behind it,
+    // while the adjacent image and the depth both stand.
+    record_cpu(&mut retained, colour, [255, 0, 0, 255].repeat(32).into());
+    commit_depth(
+        &mut pending,
+        &mut committed,
+        &mut retained,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    assert!(matches!(
+        retained.start(colour, [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    assert!(matches!(
+        retained.start(adjacent_colour, [0.0; 4], false),
+        ColourStart::LoadCpu(_)
+    ));
+    assert_eq!(
+        committed.peek(&depth_key(0x2040, 8, 4, format)),
+        Some(&15)
+    );
+
+    // A colour write retires pending and committed depth
+    // and retained colour it overlaps, sparing only the
+    // same pass's staged store.
+    record_cpu(&mut retained, (0x3000, 8, 4, 8, 0, false), [255, 0, 0, 255].repeat(32).into());
+    record_cpu(&mut retained, (0x3080, 8, 4, 8, 0, false), [0, 255, 0, 255].repeat(32).into());
+    let key_c = depth_key(0x3000, 2, 4, format);
+    let key_d = depth_key(0x3040, 8, 4, format);
+    committed.record(key_c, 0, 16, 256, &mut |p| destroyed.push(p));
+    pending.stage(key_d, 0, 17, 256, &mut |p| destroyed.push(p));
+    colour_written(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        0x3000,
+        128,
+        Some(key_d),
+        None,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    assert_eq!(depth_load(&pending, &committed, &key_c), None);
+    assert_eq!(depth_load(&pending, &committed, &key_d), Some(&17));
+    assert!(matches!(
+        retained.start((0x3000, 8, 4, 8, 0, false), [0.0; 4], false),
+        ColourStart::Clear(_)
+    ));
+    assert!(matches!(
+        retained.start((0x3080, 8, 4, 8, 0, false), [0.0; 4], false),
+        ColourStart::LoadCpu(_)
+    ));
+    colour_written(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        0x3000,
+        128,
+        None,
+        None,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    assert_eq!(depth_load(&pending, &committed, &key_d), None);
+
+    // Recording colour at commit retires committed depth it
+    // overlaps and leaves an adjacent surface standing; a
+    // pending store staged after the colour pass is the
+    // later write and survives the record.
+    committed.record(key_c, 0, 18, 256, &mut |p| destroyed.push(p));
+    let adjacent_depth = depth_key(0x3080, 8, 4, format);
+    committed.record(adjacent_depth, 0, 19, 256, &mut |p| destroyed.push(p));
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        depth_key(0x4000, 8, 4, format),
+        0,
+        20,
+        256,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    record_colour(
+        &mut retained,
+        &mut committed,
+        (0x3000, 8, 4, 8, 0, false),
+        None,
+        Some([255, 0, 0, 255].repeat(32).into()),
+        128,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    assert_eq!(committed.peek(&key_c), None);
+    assert_eq!(committed.peek(&adjacent_depth), Some(&19));
+    assert_eq!(
+        depth_load(&pending, &committed, &depth_key(0x4000, 8, 4, format)),
+        Some(&20)
+    );
+    // A depth store marks the chain colour images it
+    // overlaps superseded, its own pass's included, and
+    // leaves an adjacent image live.
+    let ranges = [(0x5000, 128), (0x50c0, 128), (0x5040, 128)];
+    let mut live = [true, true, true];
+    mark_superseded(&ranges, &mut live, 0x5040, 128);
+    assert_eq!(live, [false, true, false]);
+}
+
+#[test]
+fn guest_state_tables_map_exactly() {
+    assert_eq!(compare_op(0), vk::CompareOp::NEVER);
+    assert_eq!(compare_op(3), vk::CompareOp::LESS_OR_EQUAL);
+    assert_eq!(compare_op(7), vk::CompareOp::ALWAYS);
+    assert_eq!(stencil_op(2), vk::StencilOp::REPLACE);
+    assert_eq!(stencil_op(6), vk::StencilOp::INCREMENT_AND_WRAP);
+    assert_eq!(blend_factor(10), Some(vk::BlendFactor::SRC_ALPHA_SATURATE));
+    assert_eq!(blend_factor(11), None);
+    assert_eq!(
+        blend_component(0, 11, 11),
+        Some((
+            vk::BlendFactor::ONE,
+            vk::BlendFactor::ZERO,
+            vk::BlendOp::ADD
+        ))
+    );
+    assert_eq!(
+        blend_component(4, 11, 11),
+        Some((vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::MIN))
+    );
+    assert_eq!(blend_component(6, 1, 1), None);
+    // Alpha is the low colour-mask bit.
+    assert_eq!(colour_write_mask(0x1, true), vk::ColorComponentFlags::A);
+    assert_eq!(
+        colour_write_mask(0xe, true),
+        vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B
+    );
+    assert_eq!(
+        colour_write_mask(0xf, false),
+        vk::ColorComponentFlags::empty()
+    );
+    assert_eq!(cull_flags(1), Some(vk::CullModeFlags::BACK));
+    assert_eq!(cull_flags(2), Some(vk::CullModeFlags::FRONT));
+    assert_eq!(cull_flags(3), None);
+    assert_eq!(
+        address_mode(1),
+        Some(vk::SamplerAddressMode::MIRRORED_REPEAT)
+    );
+    // Border modes clamp or repeat like the wgpu path; only an
+    // out-of-range mode refuses.
+    assert_eq!(address_mode(4), Some(vk::SamplerAddressMode::REPEAT));
+    assert_eq!(address_mode(5), Some(vk::SamplerAddressMode::CLAMP_TO_EDGE));
+    assert_eq!(address_mode(8), None);
+    let attach = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
+    assert_eq!(
+        choose_gxm_depth_format(&[
+            (vk::Format::D32_SFLOAT, attach),
+            (vk::Format::D24_UNORM_S8_UINT, attach),
+        ]),
+        Some(vk::Format::D24_UNORM_S8_UINT)
+    );
+}

@@ -1,0 +1,350 @@
+//! Planning depth and stencil plane samples and their
+//! conversion from the retained surface.
+
+use super::*;
+
+impl GxmSceneRenderer {
+    /// Plan a depth or stencil plane sample against the
+    /// retained surface it names, or `None` when no retained
+    /// surface answers it. The converted image carries the
+    /// guest texel exactly: a float image for a depth lane -
+    /// 32-bit where the device filters it or the binding
+    /// points, half float where linear filtering needs it, as
+    /// on the wgpu chain - and RGBA8 for a stencil byte.
+    pub(super) fn plan_depth_texture(
+        &mut self,
+        device: &Device,
+        scene: &RenderScene,
+        texture: &GxmTexture,
+        spec: DepthSampleSpec,
+        limits: &vk::PhysicalDeviceLimits,
+        planned: &mut PlannedScene,
+    ) -> PlanResult<Option<usize>> {
+        let Some((source, key, image)) = depth_sample_lookup(
+            &self.state.sampled_depth,
+            &self.state.pending_depth,
+            &self.state.depth,
+            texture.data_addr,
+            texture.width,
+            texture.height,
+            spec.plane,
+        )
+        .map(|(source, key, image)| (source, key, image.image)) else {
+            return Ok(None);
+        };
+        // A surface this chain wrote answers whatever guest
+        // memory holds; one only an earlier frame retained
+        // needs the unwritten witness, or a recycled
+        // allocation the guest wrote would sample stale depth.
+        if source == DepthSampleSource::Committed && !texture.guest_bytes_unwritten {
+            return Ok(None);
+        }
+        let target = scene.target.as_ref().expect("target checked");
+        // The conversion snapshots the retained surface before
+        // the pass, so sampling the depth this pass also loads
+        // and tests against is exact. Writing colour over the
+        // plane being sampled, or naming the pass's other
+        // plane, is not: which surface the binding means stops
+        // being provable, so the scene refuses whole.
+        let texture_bytes = (texture.row_bytes as u64).saturating_mul(texture.height as u64);
+        let other_plane = match spec.plane {
+            DepthPlane::Depth => scene.stencil_addr,
+            DepthPlane::Stencil => scene.depth_addr,
+        };
+        if texture.width > limits.max_image_dimension2_d
+            || texture.height > limits.max_image_dimension2_d
+            || ranges_overlap(
+                texture.data_addr,
+                texture_bytes,
+                target.data_addr,
+                surface_bytes(target.stride_px, target.width, target.height, target.format),
+            )
+            || (other_plane != 0 && texture.data_addr == other_plane)
+        {
+            note_texture_refusal(format!(
+                "depth sample overlap tex {:#x} {}x{} target {:#x} other plane {:#x}",
+                texture.data_addr, texture.width, texture.height, target.data_addr, other_plane
+            ));
+            return Err(IneligibleReason::Texture.into());
+        }
+        let source_format = vk::Format::from_raw(key.3);
+        if !device
+            .format_features(source_format)
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+        {
+            return refuse(IneligibleReason::DepthLoad);
+        }
+        if spec.needs_stencil() && !has_stencil(source_format) {
+            return refuse(IneligibleReason::StencilState);
+        }
+        let linear =
+            texture.min_filter_linear || texture.mag_filter_linear || texture.mip_filter != 0;
+        let candidates: &[vk::Format] = match spec.plane {
+            DepthPlane::Stencil => &[vk::Format::R8G8B8A8_UNORM],
+            DepthPlane::Depth => &[
+                vk::Format::R32G32B32A32_SFLOAT,
+                vk::Format::R16G16B16A16_SFLOAT,
+            ],
+        };
+        let format = candidates
+            .iter()
+            .copied()
+            .find(|format| {
+                let features = device.format_features(*format);
+                features.contains(
+                    vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                        | vk::FormatFeatureFlags::SAMPLED_IMAGE,
+                ) && (!linear
+                    || features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR))
+            })
+            .ok_or_else(|| {
+                note_texture_refusal(format!(
+                    "depth convert format none linear {linear} plane {:?}",
+                    spec.plane
+                ));
+                IneligibleReason::Texture
+            })?;
+        if let Some(index) = planned.textures.iter().position(|planned| {
+            planned.format == format
+                && planned
+                    .depth_sample
+                    .as_ref()
+                    .is_some_and(|sample| sample.spec == spec && sample.source == image)
+        }) {
+            return Ok(Some(index));
+        }
+        let convert = self.depth_convert(device, spec, format)?;
+        match source {
+            DepthSampleSource::Sampled => self.state.sampled_depth.touch(&key),
+            DepthSampleSource::Pending => self.state.pending_depth.touch(&key),
+            DepthSampleSource::Committed => self.state.depth.touch(&key),
+        }
+        let index = planned.textures.len();
+        planned.textures.push(PlannedTexture {
+            width: texture.width,
+            height: texture.height,
+            levels: 1,
+            layers: 1,
+            cube: false,
+            format,
+            source: Vec::new(),
+            source_id: None,
+            copies: Vec::new(),
+            depth_sample: Some(DepthSamplePlan {
+                spec,
+                source: image,
+                source_format,
+                convert,
+            }),
+            cache_key: None,
+            cached: None,
+            direct: false,
+            upload_bytes: 0,
+        });
+        Ok(Some(index))
+    }
+
+    /// The cached conversion pipeline for `spec` writing
+    /// `format`, creating it on a miss. Creation failure frees
+    /// exactly what was made.
+    pub(super) fn depth_convert(
+        &mut self,
+        device: &Device,
+        spec: DepthSampleSpec,
+        format: vk::Format,
+    ) -> PlanResult<usize> {
+        if let Some(index) = self
+            .state
+            .depth_converts
+            .iter()
+            .position(|convert| convert.spec == spec && convert.format == format)
+        {
+            return Ok(index);
+        }
+        if self.state.depth_converts.len() >= 128 {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        let words =
+            wgsl_to_spirv(&depth_convert_wgsl(spec)).map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+        let d = device.handle().clone();
+        let mut set_layout = vk::DescriptorSetLayout::null();
+        let mut module = vk::ShaderModule::null();
+        let mut layout = vk::PipelineLayout::null();
+        let mut render_pass = vk::RenderPass::null();
+        let built = (|| -> PlanResult<vk::Pipeline> {
+            let mut bindings = Vec::with_capacity(2);
+            if spec.needs_depth() {
+                bindings.push((
+                    0,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ));
+            }
+            if spec.needs_stencil() {
+                bindings.push((
+                    1,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    vk::ShaderStageFlags::FRAGMENT,
+                ));
+            }
+            set_layout = descriptor_layout(&d, &bindings)?;
+            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+            // SAFETY: module_info and the words it borrows outlive the call.
+            module =
+                unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
+            let set_layouts = [set_layout];
+            let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+            // SAFETY: layout_info and the layouts it borrows outlive the call.
+            layout = unsafe { d.create_pipeline_layout(&layout_info, None) }
+                .map_err(VulkanError::from)?;
+            // One colour attachment, cleared and stored, left in
+            // attachment layout for the caller's barrier to make
+            // it shader-readable. Entry and exit dependencies
+            // state the edges the explicit barriers also state:
+            // the retained surface's last write against the
+            // fragment read, and the conversion write against
+            // the sampling pass.
+            let attachments = [vk::AttachmentDescription::default()
+                .format(format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+            let colour_refs = [vk::AttachmentReference::default()
+                .attachment(0)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+            let subpasses = [vk::SubpassDescription::default()
+                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                .color_attachments(&colour_refs)];
+            let dependencies = [
+                vk::SubpassDependency::default()
+                    .src_subpass(vk::SUBPASS_EXTERNAL)
+                    .dst_subpass(0)
+                    .src_stage_mask(
+                        vk::PipelineStageFlags::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags::TRANSFER
+                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    )
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    )
+                    .src_access_mask(
+                        vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::TRANSFER_WRITE
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    ),
+                vk::SubpassDependency::default()
+                    .src_subpass(0)
+                    .dst_subpass(vk::SUBPASS_EXTERNAL)
+                    .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
+            ];
+            let pass_info = vk::RenderPassCreateInfo::default()
+                .attachments(&attachments)
+                .subpasses(&subpasses)
+                .dependencies(&dependencies);
+            // SAFETY: pass_info and everything it borrows outlive the call.
+            render_pass =
+                unsafe { d.create_render_pass(&pass_info, None) }.map_err(VulkanError::from)?;
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(module)
+                    .name(c"vs"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(module)
+                    .name(c"fs"),
+            ];
+            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+            let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+                .viewport_count(1)
+                .scissor_count(1);
+            let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                .line_width(1.0);
+            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(false)
+                .depth_write_enable(false)
+                .stencil_test_enable(false);
+            let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(false)
+                .color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let blend =
+                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dynamic =
+                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+            let pipeline_info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly)
+                .viewport_state(&viewport_state)
+                .rasterization_state(&rasterizer)
+                .multisample_state(&multisample)
+                .depth_stencil_state(&depth_stencil)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic)
+                .layout(layout)
+                .render_pass(render_pass)
+                .subpass(0);
+            // SAFETY: pipeline_info and everything it borrows
+            // outlive the call.
+            let pipelines = unsafe {
+                d.create_graphics_pipelines(self.state.pipeline_cache, &[pipeline_info], None)
+            }
+            .map_err(|(_, e)| VulkanError::from(e))?;
+            Ok(pipelines[0])
+        })();
+        match built {
+            Ok(pipeline) => {
+                self.state.depth_converts.push(CachedDepthConvert {
+                    spec,
+                    format,
+                    set_layout,
+                    module,
+                    layout,
+                    pipeline,
+                    render_pass,
+                });
+                Ok(self.state.depth_converts.len() - 1)
+            }
+            Err(error) => {
+                // SAFETY: creation failed partway; nothing was
+                // submitted naming these handles.
+                unsafe {
+                    if render_pass != vk::RenderPass::null() {
+                        d.destroy_render_pass(render_pass, None);
+                    }
+                    if layout != vk::PipelineLayout::null() {
+                        d.destroy_pipeline_layout(layout, None);
+                    }
+                    if module != vk::ShaderModule::null() {
+                        d.destroy_shader_module(module, None);
+                    }
+                    if set_layout != vk::DescriptorSetLayout::null() {
+                        d.destroy_descriptor_set_layout(set_layout, None);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+}

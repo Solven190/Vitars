@@ -1,0 +1,1828 @@
+//! Scene resources, command recording, submission and
+//! finishing a submitted scene.
+
+use super::*;
+
+/// The retained image a scene's depth store copies into, owned
+/// until execution stages it in the pending store. Declared
+/// before `SceneResources` in `execute`, so on an error path the
+/// resources drop first - idling the device when a submission
+/// may still name this image - and only then is it destroyed.
+pub(super) struct StagedDepthImage {
+    pub(super) device: ash::Device,
+    pub(super) image: Option<DepthImage>,
+}
+
+impl Drop for StagedDepthImage {
+    fn drop(&mut self) {
+        if let Some(image) = &self.image {
+            image.destroy(&self.device);
+        }
+    }
+}
+
+/// The retained image a scene's colour copies into, owned
+/// until its fence hands it to the chain's live slot. As
+/// the depth guard, it drops after the scene resources, so
+/// an error path idles before it destroys.
+pub(super) struct StagedColourImage {
+    pub(super) device: ash::Device,
+    pub(super) image: Option<ColourImage>,
+}
+
+impl Drop for StagedColourImage {
+    fn drop(&mut self) {
+        if let Some(image) = &self.image {
+            image.destroy(&self.device);
+        }
+    }
+}
+
+/// Everything one scene execution holds, destroyed in reverse order
+/// on drop after an idle if a submission may still be running.
+/// A set that drew whole returns to the renderer's pool instead.
+pub(super) struct SceneResources {
+    pub(super) device: ash::Device,
+    pub(super) colour_image: vk::Image,
+    pub(super) colour_memory: vk::DeviceMemory,
+    pub(super) colour_view: vk::ImageView,
+    /// The multisampled colour attachment a multisampled pass
+    /// rasterises into, resolving into `colour_image`; null at
+    /// one sample, where `colour_image` is the attachment.
+    pub(super) msaa_image: vk::Image,
+    pub(super) msaa_memory: vk::DeviceMemory,
+    pub(super) msaa_view: vk::ImageView,
+    /// The retained colour uploaded for the seed draw of a
+    /// multisampled composition load; null otherwise.
+    pub(super) seed_image: vk::Image,
+    pub(super) seed_memory: vk::DeviceMemory,
+    pub(super) seed_view: vk::ImageView,
+    /// The destination copy a destination-reading draw binds;
+    /// null when no draw reads the destination.
+    pub(super) dest_image: vk::Image,
+    pub(super) dest_memory: vk::DeviceMemory,
+    pub(super) dest_view: vk::ImageView,
+    pub(super) depth_image: vk::Image,
+    pub(super) depth_memory: vk::DeviceMemory,
+    pub(super) depth_view: vk::ImageView,
+    pub(super) framebuffer: vk::Framebuffer,
+    pub(super) arena_buffer: vk::Buffer,
+    pub(super) arena_memory: vk::DeviceMemory,
+    pub(super) staging_buffer: vk::Buffer,
+    pub(super) staging_memory: vk::DeviceMemory,
+    pub(super) readback_buffer: vk::Buffer,
+    pub(super) readback_memory: vk::DeviceMemory,
+    /// Persistent host mappings of the arena, staging and
+    /// readback memories, as addresses (0 when unmapped):
+    /// mapping and unmapping three buffers a pass was driver
+    /// work a pooled set never needed to repeat. Unmapped in
+    /// drop before the memories are freed.
+    pub(super) mapped: [usize; 3],
+    pub(super) textures: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    /// Which texture entries the retained cache owns - a hit
+    /// it already held, or a miss handed to it after the
+    /// fence - and this struct must therefore not destroy.
+    pub(super) cached_textures: Vec<bool>,
+    /// Views over retained depth-stencil surfaces and the
+    /// framebuffers conversions draw into, destroyed before
+    /// the converted textures they name.
+    pub(super) convert_views: Vec<vk::ImageView>,
+    pub(super) convert_framebuffers: Vec<vk::Framebuffer>,
+    pub(super) descriptor_pool: vk::DescriptorPool,
+    pub(super) command_pool: vk::CommandPool,
+    pub(super) fence: vk::Fence,
+    pub(super) submitted: bool,
+    /// The pooled shape and capacities, once created whole.
+    pub(super) meta: Option<ScenePoolMeta>,
+}
+
+impl SceneResources {
+    pub(super) fn new(device: &ash::Device) -> Self {
+        Self {
+            device: device.clone(),
+            colour_image: vk::Image::null(),
+            colour_memory: vk::DeviceMemory::null(),
+            colour_view: vk::ImageView::null(),
+            msaa_image: vk::Image::null(),
+            msaa_memory: vk::DeviceMemory::null(),
+            msaa_view: vk::ImageView::null(),
+            seed_image: vk::Image::null(),
+            seed_memory: vk::DeviceMemory::null(),
+            seed_view: vk::ImageView::null(),
+            dest_image: vk::Image::null(),
+            dest_memory: vk::DeviceMemory::null(),
+            dest_view: vk::ImageView::null(),
+            depth_image: vk::Image::null(),
+            depth_memory: vk::DeviceMemory::null(),
+            depth_view: vk::ImageView::null(),
+            framebuffer: vk::Framebuffer::null(),
+            arena_buffer: vk::Buffer::null(),
+            arena_memory: vk::DeviceMemory::null(),
+            staging_buffer: vk::Buffer::null(),
+            staging_memory: vk::DeviceMemory::null(),
+            readback_buffer: vk::Buffer::null(),
+            readback_memory: vk::DeviceMemory::null(),
+            mapped: [0; 3],
+            textures: Vec::new(),
+            cached_textures: Vec::new(),
+            convert_views: Vec::new(),
+            convert_framebuffers: Vec::new(),
+            descriptor_pool: vk::DescriptorPool::null(),
+            command_pool: vk::CommandPool::null(),
+            fence: vk::Fence::null(),
+            submitted: false,
+            meta: None,
+        }
+    }
+}
+
+impl Drop for SceneResources {
+    fn drop(&mut self) {
+        if self.submitted {
+            // SAFETY: the device is live; its owner outlives this struct.
+            let _ = unsafe { self.device.device_wait_idle() };
+        }
+        // SAFETY: every non-null handle was created on this device by
+        // the execution that owns this struct, and nothing submitted
+        // is still running (fence waited, idled above, or never sent).
+        unsafe {
+            let d = &self.device;
+            if self.fence != vk::Fence::null() {
+                d.destroy_fence(self.fence, None);
+            }
+            if self.command_pool != vk::CommandPool::null() {
+                d.destroy_command_pool(self.command_pool, None);
+            }
+            if self.descriptor_pool != vk::DescriptorPool::null() {
+                d.destroy_descriptor_pool(self.descriptor_pool, None);
+            }
+            for framebuffer in &self.convert_framebuffers {
+                d.destroy_framebuffer(*framebuffer, None);
+            }
+            for view in &self.convert_views {
+                d.destroy_image_view(*view, None);
+            }
+            for ((image, memory, view), cached) in
+                self.textures.iter().zip(&self.cached_textures)
+            {
+                if *cached {
+                    continue;
+                }
+                d.destroy_image_view(*view, None);
+                d.destroy_image(*image, None);
+                d.free_memory(*memory, None);
+            }
+            if self.framebuffer != vk::Framebuffer::null() {
+                d.destroy_framebuffer(self.framebuffer, None);
+            }
+            for (buffer, memory, mapped) in [
+                (self.readback_buffer, self.readback_memory, self.mapped[2]),
+                (self.staging_buffer, self.staging_memory, self.mapped[1]),
+                (self.arena_buffer, self.arena_memory, self.mapped[0]),
+            ] {
+                if mapped != 0 {
+                    d.unmap_memory(memory);
+                }
+                if buffer != vk::Buffer::null() {
+                    d.destroy_buffer(buffer, None);
+                }
+                if memory != vk::DeviceMemory::null() {
+                    d.free_memory(memory, None);
+                }
+            }
+            if self.depth_view != vk::ImageView::null() {
+                d.destroy_image_view(self.depth_view, None);
+            }
+            if self.depth_image != vk::Image::null() {
+                d.destroy_image(self.depth_image, None);
+            }
+            if self.depth_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.depth_memory, None);
+            }
+            if self.dest_view != vk::ImageView::null() {
+                d.destroy_image_view(self.dest_view, None);
+            }
+            if self.dest_image != vk::Image::null() {
+                d.destroy_image(self.dest_image, None);
+            }
+            if self.dest_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.dest_memory, None);
+            }
+            if self.seed_view != vk::ImageView::null() {
+                d.destroy_image_view(self.seed_view, None);
+            }
+            if self.seed_image != vk::Image::null() {
+                d.destroy_image(self.seed_image, None);
+            }
+            if self.seed_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.seed_memory, None);
+            }
+            if self.msaa_view != vk::ImageView::null() {
+                d.destroy_image_view(self.msaa_view, None);
+            }
+            if self.msaa_image != vk::Image::null() {
+                d.destroy_image(self.msaa_image, None);
+            }
+            if self.msaa_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.msaa_memory, None);
+            }
+            if self.colour_view != vk::ImageView::null() {
+                d.destroy_image_view(self.colour_view, None);
+            }
+            if self.colour_image != vk::Image::null() {
+                d.destroy_image(self.colour_image, None);
+            }
+            if self.colour_memory != vk::DeviceMemory::null() {
+                d.free_memory(self.colour_memory, None);
+            }
+        }
+    }
+}
+
+/// Copy `bytes` into a persistent host mapping at `offset`.
+/// The mapping is host-visible and coherent and sized for the
+/// write by the pool shape that created it, and nothing
+/// submitted reads it yet (or, for readback, the fence proved
+/// the copy finished).
+pub(super) fn write_mapped(mapped: usize, offset: usize, bytes: &[u8]) {
+    debug_assert!(mapped != 0);
+    // SAFETY: as above; the caller owns the mapping's buffer
+    // and no submission names it while this runs.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (mapped as *mut u8).add(offset),
+            bytes.len(),
+        );
+    }
+}
+
+/// One submitted scene whose fence has not been waited yet:
+/// its plan, resources and staged depth stay alive until
+/// `finish_scene` proves the submission done and applies the
+/// bookkeeping a waited scene always applied, in pass order.
+pub(super) struct InFlight {
+    pub(super) planned: PlannedScene,
+    pub(super) res: SceneResources,
+    pub(super) staged: StagedDepthImage,
+    pub(super) staged_colour: StagedColourImage,
+    /// The retained colour image's handle, known at
+    /// submission so a later pass can compose onto or
+    /// sample it before this fence is waited.
+    pub(super) colour_ref: Option<ColourRef>,
+    pub(super) readback_size: u64,
+}
+
+impl GxmSceneRenderer {
+    /// Create the scene's resources, record uploads and draws,
+    /// and submit without waiting: the caller decides when the
+    /// fence is waited, so a chain's independent passes overlap
+    /// the CPU planning of the next instead of stalling on
+    /// every pass's readback in turn.
+    pub(super) fn submit_scene(
+        &mut self,
+        device: &Device,
+        planned: PlannedScene,
+    ) -> Result<InFlight, VulkanError> {
+        // A multisampled composition load clears its samples
+        // and seeds them inside the pass, so it takes the clear
+        // variant; only a single-sample load loads its image.
+        let needs_dest = planned.draws.iter().any(|draw| draw.needs_dest);
+        let render_pass = self.render_pass_preserving(
+            device,
+            planned.depth_format,
+            planned.colour,
+            planned.samples,
+            planned.start.loads() && planned.samples == 1,
+            planned.depth_load.is_some(),
+            planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
+            needs_dest,
+        )?;
+        // The resumed pass after a destination copy loads both
+        // attachments exactly as the split left them.
+        let resume_pass = if needs_dest {
+            Some(self.render_pass_preserving(
+                device,
+                planned.depth_format,
+                planned.colour,
+                planned.samples,
+                true,
+                true,
+                planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
+                true,
+            )?)
+        } else {
+            None
+        };
+        let d = device.handle().clone();
+        let mut staged = StagedDepthImage {
+            device: d.clone(),
+            image: None,
+        };
+        let mut staged_colour = StagedColourImage {
+            device: d.clone(),
+            image: None,
+        };
+        // The fixed resources come from the pool when a set of
+        // this exact shape already drew whole, and are created
+        // whole otherwise; either way they are this scene's
+        // alone until it recycles or drops them.
+        let needs = scene_needs(&planned, render_pass, needs_dest);
+        let mut res = match self
+            .pooled
+            .iter()
+            .position(|held| held.meta.is_some_and(|meta| meta.fits(&needs)))
+        {
+            Some(index) => self.pooled.swap_remove(index),
+            None => create_scene_resources(device, &planned, &needs)?,
+        };
+        // The image this scene's depth-stencil is retained in,
+        // for a hand-off store or a later sample alike. The
+        // creation helper binds a view copies never use, so it
+        // goes at once; the attachment usage stays because a
+        // view may not be created over a transfer-only image,
+        // and sampled usage rides along where the format
+        // allows it, for a later conversion to read.
+        if planned.depth_store.is_some() || planned.depth_sample_store.is_some() {
+            let (image, memory, view) = create_image(
+                device,
+                planned.width,
+                planned.height,
+                planned.depth_format,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | if planned.depth_store_sampleable {
+                        vk::ImageUsageFlags::SAMPLED
+                    } else {
+                        vk::ImageUsageFlags::empty()
+                    },
+                depth_aspect(planned.depth_format),
+            )?;
+            // SAFETY: the view was just created and nothing names
+            // it; the image outlives it in the guard.
+            unsafe { d.destroy_image_view(view, None) };
+            staged.image = Some(DepthImage { image, memory });
+        }
+        // The image this scene's colour is retained in, for
+        // composition, sampling or the next frame: pooled by
+        // shape where a replaced surface left one, created
+        // whole otherwise. Sampled usage rides along where
+        // the format allows it, for a direct sample.
+        if planned.retain_colour {
+            let sampleable = device
+                .format_features(planned.colour.format())
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE);
+            staged_colour.image = Some(
+                match take_pooled_colour(
+                    &mut self.colour_pool,
+                    planned.width,
+                    planned.height,
+                    planned.colour,
+                    sampleable,
+                ) {
+                    Some(image) => image,
+                    None => {
+                        let (image, memory, view) = create_image(
+                            device,
+                            planned.width,
+                            planned.height,
+                            planned.colour.format(),
+                            vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::TRANSFER_DST
+                                | if sampleable {
+                                    vk::ImageUsageFlags::SAMPLED
+                                } else {
+                                    vk::ImageUsageFlags::empty()
+                                },
+                            vk::ImageAspectFlags::COLOR,
+                        )?;
+                        ColourImage {
+                            image,
+                            memory,
+                            view,
+                            width: planned.width,
+                            height: planned.height,
+                            kind: planned.colour,
+                            sampleable,
+                            initialized: false,
+                        }
+                    }
+                },
+            );
+        }
+        if !planned.arena.is_empty() {
+            write_mapped(res.mapped[0], 0, &planned.arena);
+        }
+        // Texture staging first, then the composition seed: the
+        // record step copies it from this offset into the colour
+        // target before the load pass begins.
+        let seed_offset = planned.staging.len() as u64;
+        let seed_bytes: &[u8] = match &planned.start {
+            ColourStart::LoadCpu(pixels) => pixels,
+            ColourStart::Clear(_) | ColourStart::LoadGpu(_) => &[],
+        };
+        if !planned.staging.is_empty() {
+            write_mapped(res.mapped[1], 0, &planned.staging);
+        }
+        if !seed_bytes.is_empty() {
+            write_mapped(res.mapped[1], seed_offset as usize, seed_bytes);
+        }
+        let readback_size = needs.buffers[2];
+
+        for texture in &planned.textures {
+            if let Some((image, view)) = texture.cached {
+                res.textures.push((image, vk::DeviceMemory::null(), view));
+                res.cached_textures.push(true);
+                continue;
+            }
+            res.cached_textures.push(false);
+            // A converted depth image is a colour attachment
+            // first and a sampled image after; an uploaded one
+            // is a transfer destination first.
+            let usage = if texture.depth_sample.is_some() {
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT
+            } else {
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST
+            };
+            res.textures.push(create_image_layers(
+                device,
+                texture.width,
+                texture.height,
+                texture.levels,
+                texture.layers,
+                texture.cube,
+                texture.format,
+                usage,
+                vk::ImageAspectFlags::COLOR,
+            )?);
+        }
+
+        // The composition seed of a multisampled load: its
+        // pipeline from the cache and one sampled-image set.
+        let seed_pipeline = if planned.samples > 1 && planned.start.loads() {
+            Some(self.seed_pipeline(
+                device,
+                planned.samples,
+                planned.depth_format,
+                planned.colour,
+                render_pass,
+            )?)
+        } else {
+            None
+        };
+        // Every descriptor set the scene binds, allocated in
+        // one call and written in one update: per draw, an
+        // allocate and an update apiece was hundreds of driver
+        // calls a frame for state the pool already held.
+        // Layout order: four sets a draw, one a conversion,
+        // one the seed.
+        let convert_count = planned
+            .textures
+            .iter()
+            .filter(|texture| texture.depth_sample.is_some())
+            .count();
+        let mut layouts: Vec<vk::DescriptorSetLayout> =
+            Vec::with_capacity(planned.draws.len() * 4 + convert_count + 1);
+        for draw in &planned.draws {
+            layouts.extend_from_slice(&self.state.pipelines[draw.pipeline].layouts);
+        }
+        for texture in &planned.textures {
+            if let Some(sample) = &texture.depth_sample {
+                layouts.push(self.state.depth_converts[sample.convert].set_layout);
+            }
+        }
+        if let Some(index) = seed_pipeline {
+            layouts.push(self.state.seed_pipelines[index].set_layout);
+        }
+        let sets = if layouts.is_empty() {
+            Vec::new()
+        } else {
+            let set_info = vk::DescriptorSetAllocateInfo::default()
+                .descriptor_pool(res.descriptor_pool)
+                .set_layouts(&layouts);
+            // SAFETY: set_info outlives the call; the pool holds
+            // at least these sets and descriptors.
+            unsafe { d.allocate_descriptor_sets(&set_info) }?
+        };
+        let draw_sets: Vec<[vk::DescriptorSet; 4]> = sets
+            .chunks_exact(4)
+            .take(planned.draws.len())
+            .map(|sets| [sets[0], sets[1], sets[2], sets[3]])
+            .collect();
+        let mut convert_sets: Vec<Option<(vk::DescriptorSet, vk::Framebuffer)>> =
+            Vec::with_capacity(planned.textures.len());
+        // Infos first, whole, so the writes below can borrow
+        // them without a reallocation moving what they name.
+        let mut buffer_infos: Vec<vk::DescriptorBufferInfo> = Vec::new();
+        let mut image_infos: Vec<vk::DescriptorImageInfo> = Vec::new();
+        for draw in &planned.draws {
+            for (_, _, offset, range, _) in &draw.uniforms {
+                buffer_infos.push(
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(res.arena_buffer)
+                        .offset(*offset)
+                        .range(*range),
+                );
+            }
+            for (_, texture, sampler) in &draw.textures {
+                image_infos.push(
+                    vk::DescriptorImageInfo::default()
+                        .sampler(*sampler)
+                        .image_view(res.textures[*texture].2)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                );
+            }
+        }
+        let dest_info = vk::DescriptorImageInfo::default()
+            .image_view(res.dest_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        // Conversion source views and framebuffers, aligned
+        // with `planned.textures`; their infos join the batch.
+        let mut convert_infos: Vec<vk::DescriptorImageInfo> = Vec::new();
+        let mut convert_writes: Vec<(vk::DescriptorSet, u32, usize)> = Vec::new();
+        let mut next_set = planned.draws.len() * 4;
+        for (index, texture) in planned.textures.iter().enumerate() {
+            let Some(sample) = &texture.depth_sample else {
+                convert_sets.push(None);
+                continue;
+            };
+            let convert = &self.state.depth_converts[sample.convert];
+            let set = sets[next_set];
+            next_set += 1;
+            for (binding, aspect, wanted) in [
+                (0, vk::ImageAspectFlags::DEPTH, sample.spec.needs_depth()),
+                (
+                    1,
+                    vk::ImageAspectFlags::STENCIL,
+                    sample.spec.needs_stencil(),
+                ),
+            ] {
+                if !wanted {
+                    continue;
+                }
+                let view_info = vk::ImageViewCreateInfo::default()
+                    .image(sample.source)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(sample.source_format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: aspect,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    });
+                // SAFETY: view_info outlives the call and names
+                // the retained surface, which outlives the
+                // submission through the depth stores.
+                let view = unsafe { d.create_image_view(&view_info, None) }?;
+                res.convert_views.push(view);
+                convert_writes.push((set, binding, convert_infos.len()));
+                convert_infos.push(
+                    vk::DescriptorImageInfo::default()
+                        .image_view(view)
+                        .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+                );
+            }
+            let attachments = [res.textures[index].2];
+            let framebuffer_info = vk::FramebufferCreateInfo::default()
+                .render_pass(convert.render_pass)
+                .attachments(&attachments)
+                .width(texture.width)
+                .height(texture.height)
+                .layers(1);
+            // SAFETY: framebuffer_info outlives the call and
+            // names the converted texture's live view.
+            let framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
+            res.convert_framebuffers.push(framebuffer);
+            convert_sets.push(Some((set, framebuffer)));
+        }
+        let seed_info = vk::DescriptorImageInfo::default()
+            .image_view(res.seed_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let seed_set = seed_pipeline.map(|index| (index, sets[next_set]));
+        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
+        let (mut buffer_at, mut image_at) = (0usize, 0usize);
+        for (draw, sets) in planned.draws.iter().zip(&draw_sets) {
+            for (set, binding, _, _, ty) in &draw.uniforms {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[*set as usize])
+                        .dst_binding(*binding)
+                        .descriptor_type(*ty)
+                        .buffer_info(std::slice::from_ref(&buffer_infos[buffer_at])),
+                );
+                buffer_at += 1;
+            }
+            for (binding, _, _) in &draw.textures {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[2])
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(&image_infos[image_at])),
+                );
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[2])
+                        .dst_binding(binding + 1)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(std::slice::from_ref(&image_infos[image_at])),
+                );
+                image_at += 1;
+            }
+            if draw.needs_dest {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(sets[3])
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(&dest_info)),
+                );
+            }
+        }
+        for (set, binding, info) in &convert_writes {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(*set)
+                    .dst_binding(*binding)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(std::slice::from_ref(&convert_infos[*info])),
+            );
+        }
+        if let Some((_, set)) = seed_set {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(std::slice::from_ref(&seed_info)),
+            );
+        }
+        if !writes.is_empty() {
+            // SAFETY: writes and the infos they borrow outlive
+            // the call, and the sets are not in use yet.
+            unsafe { d.update_descriptor_sets(&writes, &[]) };
+        }
+
+        let command_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(res.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: command_info outlives the call.
+        let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
+        let begin_info = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: the command buffer was just allocated.
+        unsafe { d.begin_command_buffer(command, &begin_info) }?;
+        let store_image = staged.image.as_ref().map(|image| image.image);
+        let store_colour = staged_colour
+            .image
+            .as_ref()
+            .map(|image| (image.image, image.initialized));
+        self.record(
+            device,
+            &planned,
+            &res,
+            render_pass,
+            command,
+            &draw_sets,
+            &convert_sets,
+            seed_offset,
+            store_image,
+            store_colour,
+            seed_set,
+            resume_pass,
+        );
+        // SAFETY: recording continues on the live command buffer.
+        unsafe { d.end_command_buffer(command) }?;
+
+        let commands = [command];
+        let submit = vk::SubmitInfo::default().command_buffers(&commands);
+        {
+            let _queue = device.lock_queue();
+            res.submitted = true;
+            // SAFETY: submit outlives the call; the queue lock is held
+            // and everything recorded outlives the fence wait in
+            // `finish_scene`, which owns the resources until then.
+            unsafe { d.queue_submit(device.graphics_queue(), &[submit], res.fence) }?;
+        }
+        let colour_ref = staged_colour
+            .image
+            .as_ref()
+            .map(|image| image.reference(planned.guest_format));
+        Ok(InFlight {
+            planned,
+            res,
+            staged,
+            staged_colour,
+            colour_ref,
+            readback_size,
+        })
+    }
+
+    /// Wait one submitted scene's fence (unless the caller
+    /// already waited every fence together) and apply its
+    /// bookkeeping in the order a waited scene always did:
+    /// texture retention, depth staging, retirement, readback.
+    pub(super) fn finish_scene(
+        &mut self,
+        device: &Device,
+        flight: InFlight,
+        waited: bool,
+    ) -> Result<(Vec<u8>, Option<ColourImage>), VulkanError> {
+        let InFlight {
+            mut planned,
+            mut res,
+            mut staged,
+            mut staged_colour,
+            colour_ref: _,
+            readback_size,
+        } = flight;
+        let d = device.handle().clone();
+        if !waited {
+            // SAFETY: the fence was submitted on this device and
+            // nothing has waited or reset it since.
+            unsafe { d.wait_for_fences(&[res.fence], true, u64::MAX) }?;
+        }
+        res.submitted = false;
+        // The fence proves nothing submitted still reads a
+        // texture, so this scene's uploads move into the
+        // retained cache and whatever they evict - including
+        // a hit this very scene sampled - destroys now. A
+        // scene that failed before the fence retains nothing:
+        // its uploads die with `res` as they always did.
+        for (index, texture) in planned.textures.iter_mut().enumerate() {
+            let Some(key) = texture.cache_key else {
+                continue;
+            };
+            if texture.cached.is_some() {
+                continue;
+            }
+            let (image, memory, view) = res.textures[index];
+            res.cached_textures[index] = true;
+            let evicted = self.state.textures.insert(
+                key,
+                std::mem::take(&mut texture.source),
+                texture.source_id.take(),
+                texture.upload_bytes,
+                CachedTextureImage {
+                    image,
+                    memory,
+                    view,
+                },
+            );
+            for old in evicted {
+                old.destroy(&d);
+            }
+        }
+        // The fence proves both depth copies finished: the store
+        // stages for the rest of the chain, retiring the older
+        // depth and colour surfaces it supersedes (destroyed now
+        // that nothing submitted names them), a surface kept
+        // only for a later sample stages in the sampled store
+        // without retiring the hand-off surfaces it never
+        // overwrote in guest memory, the load marks its surface
+        // used, and the colour write retires the depth surfaces
+        // it overwrote, sparing this pass's own staged store. A
+        // later refusal still discards the staged stores
+        // uncommitted and invalidates the named surfaces whole.
+        let destroy_device = d.clone();
+        let mut destroy = |old: DepthImage| old.destroy(&destroy_device);
+        let mut destroy_colour =
+            colour_recycler(&mut self.colour_pool, destroy_device.clone());
+        if let (Some(key), Some(image)) = (planned.depth_store, staged.image.take()) {
+            stage_depth(
+                &mut self.state.pending_depth,
+                &mut self.state.depth,
+                &mut self.state.sampled_depth,
+                &mut self.state.retained,
+                key,
+                planned.stencil_addr,
+                image,
+                depth_bytes(planned.width, planned.height),
+                &mut destroy,
+                &mut destroy_colour,
+            );
+        } else if let (Some(key), Some(image)) = (planned.depth_sample_store, staged.image.take()) {
+            self.state.sampled_depth.stage(
+                key,
+                planned.stencil_addr,
+                image,
+                depth_bytes(planned.width, planned.height),
+                &mut destroy,
+            );
+        }
+        if let Some((key, _)) = planned.depth_load {
+            self.state.pending_depth.touch(&key);
+            self.state.depth.touch(&key);
+        }
+        if planned.writes_colour {
+            colour_written(
+                &mut self.state.pending_depth,
+                &mut self.state.depth,
+                &mut self.state.sampled_depth,
+                &mut self.state.retained,
+                planned.colour_addr,
+                planned.colour_range,
+                planned.depth_store,
+                planned.depth_sample_store,
+                &mut destroy,
+                &mut destroy_colour,
+            );
+        }
+        // Only a pass the chain marked for the CPU reads
+        // back; the rest hand their retained image on and
+        // their pixels never cross.
+        let mut pixels = if planned.readback {
+            // SAFETY: the readback mapping is host-visible
+            // and coherent, sized for the copy, and the
+            // fence proves the copy finished.
+            unsafe {
+                std::slice::from_raw_parts(
+                    res.mapped[2] as *const u8,
+                    readback_size as usize,
+                )
+                .to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        fix_alpha_not_stored(planned.guest_format, &mut pixels);
+        let mut retained = staged_colour.image.take();
+        if let Some(image) = &mut retained {
+            image.initialized = true;
+        }
+        recycle_scene_resources(&d, &mut self.pooled, res);
+        Ok((pixels, retained))
+    }
+
+    /// Wait every in-flight fence together, then finish the
+    /// passes in submission order into their target entries.
+    /// One wait for the chain instead of one a pass: the GPU
+    /// runs the passes back to back while the CPU planned
+    /// ahead, and only a pass that needs an earlier pass's
+    /// bytes or bookkeeping forces this early.
+    pub(super) fn drain_flights(
+        &mut self,
+        device: &Device,
+        flights: &mut Vec<(usize, InFlight)>,
+        targets: &mut [GxmChainTarget],
+        live: &mut [LiveColour],
+    ) -> Result<(), VulkanError> {
+        if flights.is_empty() {
+            return Ok(());
+        }
+        let fences: Vec<vk::Fence> = flights.iter().map(|(_, flight)| flight.res.fence).collect();
+        // SAFETY: every fence was submitted on this device and
+        // none has been waited or reset since.
+        unsafe {
+            device
+                .handle()
+                .wait_for_fences(&fences, true, u64::MAX)
+        }?;
+        for (index, flight) in flights.drain(..) {
+            let (pixels, retained) = self.finish_scene(device, flight, true)?;
+            if !pixels.is_empty() {
+                targets[index].rgba = pixels.into();
+                live[index].cpu = Some(targets[index].rgba.clone());
+            }
+            live[index].owned = retained;
+        }
+        Ok(())
+    }
+
+    pub(super) fn record(
+        &self,
+        device: &Device,
+        planned: &PlannedScene,
+        res: &SceneResources,
+        render_pass: vk::RenderPass,
+        command: vk::CommandBuffer,
+        draw_sets: &[[vk::DescriptorSet; 4]],
+        convert_sets: &[Option<(vk::DescriptorSet, vk::Framebuffer)>],
+        seed_offset: u64,
+        store_image: Option<vk::Image>,
+        store_colour: Option<(vk::Image, bool)>,
+        seed_set: Option<(usize, vk::DescriptorSet)>,
+        resume_pass: Option<vk::RenderPass>,
+    ) {
+        let d = device.handle();
+        // SAFETY: recording on the live command buffer; every resource
+        // named outlives the submission through `res`, the pipeline
+        // cache, the sampler cache, the conversion cache and the
+        // depth stores - the load and conversion sources rest in
+        // transfer-source layout, their last write made visible
+        // by the store barrier and the fence every scene waits,
+        // and the store image is held by the caller's guard
+        // until it stages.
+        unsafe {
+            // One depth-stencil layout transition, both aspects
+            // of the named format.
+            let depth_barrier = |src_stage,
+                                 dst_stage,
+                                 src_access,
+                                 dst_access,
+                                 old_layout,
+                                 new_layout,
+                                 image,
+                                 aspect| {
+                d.cmd_pipeline_barrier(
+                    command,
+                    src_stage,
+                    dst_stage,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(src_access)
+                        .dst_access_mask(dst_access)
+                        .old_layout(old_layout)
+                        .new_layout(new_layout)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: aspect,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })],
+                );
+            };
+            // One colour layout transition, for retained
+            // images resting in transfer-source layout.
+            let colour_barrier = |src_stage,
+                                  dst_stage,
+                                  src_access,
+                                  dst_access,
+                                  old_layout,
+                                  new_layout,
+                                  image| {
+                d.cmd_pipeline_barrier(
+                    command,
+                    src_stage,
+                    dst_stage,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(src_access)
+                        .dst_access_mask(dst_access)
+                        .old_layout(old_layout)
+                        .new_layout(new_layout)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })],
+                );
+            };
+            // Depth conversions first: the retained surface is
+            // read in read-only layout and restored to its
+            // resting transfer-source layout, so a depth load
+            // later in this command buffer and every later
+            // scene find it where they expect. The converted
+            // image is made shader-readable for the pass.
+            for ((texture, (image, _, _)), convert_set) in
+                planned.textures.iter().zip(&res.textures).zip(convert_sets)
+            {
+                let (Some(sample), Some((set, framebuffer))) = (&texture.depth_sample, convert_set)
+                else {
+                    continue;
+                };
+                let convert = &self.state.depth_converts[sample.convert];
+                depth_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    sample.source,
+                    depth_aspect(sample.source_format),
+                );
+                let colour_range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::empty())
+                        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(*image)
+                        .subresource_range(colour_range)],
+                );
+                let clears = [vk::ClearValue {
+                    color: vk::ClearColorValue { float32: [0.0; 4] },
+                }];
+                let pass_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(convert.render_pass)
+                    .framebuffer(*framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: texture.width,
+                            height: texture.height,
+                        },
+                    })
+                    .clear_values(&clears);
+                d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
+                d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, convert.pipeline);
+                d.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    convert.layout,
+                    0,
+                    &[*set],
+                    &[],
+                );
+                d.cmd_set_viewport(
+                    command,
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: texture.width as f32,
+                        height: texture.height as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                d.cmd_set_scissor(
+                    command,
+                    0,
+                    &[vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: texture.width,
+                            height: texture.height,
+                        },
+                    }],
+                );
+                d.cmd_draw(command, 3, 1, 0, 0);
+                d.cmd_end_render_pass(command);
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(*image)
+                        .subresource_range(colour_range)],
+                );
+                depth_barrier(
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    sample.source,
+                    depth_aspect(sample.source_format),
+                );
+            }
+            // Composition seed: the target's earlier image,
+            // copied in whole before the pass, from its
+            // retained GPU image or, for an F11F11F10 alpha
+            // lane, from materialised bytes in staging. At
+            // one sample it lands in the colour attachment
+            // the load pass reads; under multisampling it
+            // lands in the seed texture the seed draw writes
+            // into every sample inside the pass.
+            if planned.start.loads() {
+                let multisampled = planned.samples > 1;
+                let image = if multisampled {
+                    res.seed_image
+                } else {
+                    res.colour_image
+                };
+                colour_barrier(
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    image,
+                );
+                match &planned.start {
+                    ColourStart::LoadGpu(colour) => {
+                        // The retained image rests in
+                        // transfer-source layout; this states
+                        // its store copy's write against the
+                        // seed copy's read across submissions.
+                        colour_barrier(
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::TRANSFER_READ,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            colour.image,
+                        );
+                        d.cmd_copy_image(
+                            command,
+                            colour.image,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[vk::ImageCopy::default()
+                                .src_subresource(vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                })
+                                .dst_subresource(vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                })
+                                .extent(vk::Extent3D {
+                                    width: planned.width,
+                                    height: planned.height,
+                                    depth: 1,
+                                })],
+                        );
+                    }
+                    _ => {
+                        d.cmd_copy_buffer_to_image(
+                            command,
+                            res.staging_buffer,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[vk::BufferImageCopy::default()
+                                .buffer_offset(seed_offset)
+                                .image_subresource(vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                })
+                                .image_extent(vk::Extent3D {
+                                    width: planned.width,
+                                    height: planned.height,
+                                    depth: 1,
+                                })],
+                        );
+                    }
+                }
+                colour_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    if multisampled {
+                        vk::PipelineStageFlags::FRAGMENT_SHADER
+                    } else {
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    },
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    if multisampled {
+                        vk::AccessFlags::SHADER_READ
+                    } else {
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    },
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    if multisampled {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                    },
+                    image,
+                );
+            }
+
+            // The seed copy precedes the texture barriers:
+            // a pass may sample the very surface it composes
+            // onto, and the copy must read that image in its
+            // resting layout before a direct bind moves it
+            // to shader-read.
+            // Texture uploads: host staging to transfer, copy every
+            // level of every layer, then make them shader-readable.
+            for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
+                if texture.depth_sample.is_some() {
+                    continue;
+                }
+                let range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: texture.levels,
+                    base_array_layer: 0,
+                    layer_count: texture.layers,
+                };
+                if texture.cached.is_some() {
+                    if texture.direct {
+                        // A retained colour image rests in
+                        // transfer-source layout; make it
+                        // shader-readable for this pass. The
+                        // writer's store barrier states the
+                        // write against this read across
+                        // submissions on the same queue.
+                        colour_barrier(
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::VERTEX_SHADER
+                                | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::SHADER_READ,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            *image,
+                        );
+                        continue;
+                    }
+                    // A retained image rests shader-readable
+                    // from its upload submission, whose fence
+                    // was waited; this barrier orders this
+                    // scene's reads after that work.
+                    d.cmd_pipeline_barrier(
+                        command,
+                        vk::PipelineStageFlags::VERTEX_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::VERTEX_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_READ)
+                            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                            .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(*image)
+                            .subresource_range(range)],
+                    );
+                    continue;
+                }
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(*image)
+                        .subresource_range(range)],
+                );
+                let copies: Vec<vk::BufferImageCopy> = texture
+                    .copies
+                    .iter()
+                    .map(|copy| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset(copy.offset)
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: copy.level,
+                                base_array_layer: copy.layer,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: copy.width,
+                                height: copy.height,
+                                depth: 1,
+                            })
+                    })
+                    .collect();
+                d.cmd_copy_buffer_to_image(
+                    command,
+                    res.staging_buffer,
+                    *image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &copies,
+                );
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(*image)
+                        .subresource_range(range)],
+                );
+            }
+
+            // Depth load: the retained surface copied into the
+            // attachment whole, then handed to the pass in
+            // attachment layout for its LOAD operations. The
+            // retained image itself stays in transfer-source
+            // layout for the next load.
+            if let Some((_, source)) = planned.depth_load {
+                // The retained image rests in transfer-source
+                // layout; this states the store copy's write
+                // against the load copy's read across submissions.
+                depth_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    source,
+                    depth_aspect(planned.depth_format),
+                );
+                depth_barrier(
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    res.depth_image,
+                    depth_aspect(planned.depth_format),
+                );
+                d.cmd_copy_image(
+                    command,
+                    source,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    res.depth_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &depth_copy_regions(planned.depth_format, planned.width, planned.height),
+                );
+                depth_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    res.depth_image,
+                    depth_aspect(planned.depth_format),
+                );
+            }
+
+            let clears = [
+                vk::ClearValue {
+                    color: if planned.colour == ColourKind::Raw64 {
+                        vk::ClearColorValue { uint32: [0; 4] }
+                    } else {
+                        vk::ClearColorValue {
+                        // Ignored under LOAD; named only for CLEAR.
+                        float32: match planned.start {
+                            ColourStart::Clear(clear) => clear,
+                            ColourStart::LoadGpu(_) | ColourStart::LoadCpu(_) => [0.0; 4],
+                        },
+                        }
+                    },
+                },
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: planned.depth_clear,
+                        stencil: planned.stencil_clear as u32,
+                    },
+                },
+            ];
+            let pass_begin = vk::RenderPassBeginInfo::default()
+                .render_pass(render_pass)
+                .framebuffer(res.framebuffer)
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: vk::Extent2D {
+                        width: planned.width,
+                        height: planned.height,
+                    },
+                })
+                .clear_values(&clears);
+            d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
+            // The multisampled composition seed: every sample
+            // starts from the retained texel, so the guest draws
+            // compose onto it and the resolve returns uncovered
+            // texels exactly as retained.
+            if let Some((index, set)) = seed_set {
+                let seed = &self.state.seed_pipelines[index];
+                d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, seed.pipeline);
+                d.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    seed.layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_set_viewport(
+                    command,
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: planned.width as f32,
+                        height: planned.height as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                d.cmd_set_scissor(
+                    command,
+                    0,
+                    &[vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: planned.width,
+                            height: planned.height,
+                        },
+                    }],
+                );
+                d.cmd_draw(command, 3, 1, 0, 0);
+            }
+            // Destination reads split the pass: the attachment
+            // as it stands before such a draw is copied whole
+            // into the destination image the draw binds, then
+            // the pass resumes loading both attachments. The
+            // clear, load and seed make the first segment dirty
+            // too, and every draw dirties the copy again.
+            let mut dest_dirty = true;
+            let mut dest_copied = false;
+            // Dynamic state already bound: a run of draws
+            // through one pipeline at one viewport rebinds
+            // only its descriptor sets and buffers.
+            let mut bound_pipeline: Option<usize> = None;
+            let mut bound_viewport: Option<[u32; 6]> = None;
+            let mut bound_scissor: Option<vk::Rect2D> = None;
+            let mut bound_stencil: Option<(u32, u32)> = None;
+            for (draw, sets) in planned.draws.iter().zip(draw_sets) {
+                if draw.needs_dest && dest_dirty {
+                    let resume = resume_pass.expect("planned with a destination read");
+                    d.cmd_end_render_pass(command);
+                    let colour_range = vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    let source = if planned.samples > 1 {
+                        res.msaa_image
+                    } else {
+                        res.colour_image
+                    };
+                    let barrier = |src_stage, dst_stage, src_access, dst_access, old, new, image| {
+                        d.cmd_pipeline_barrier(
+                            command,
+                            src_stage,
+                            dst_stage,
+                            vk::DependencyFlags::empty(),
+                            &[],
+                            &[],
+                            &[vk::ImageMemoryBarrier::default()
+                                .src_access_mask(src_access)
+                                .dst_access_mask(dst_access)
+                                .old_layout(old)
+                                .new_layout(new)
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .image(image)
+                                .subresource_range(colour_range)],
+                        );
+                    };
+                    barrier(
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        source,
+                    );
+                    barrier(
+                        if dest_copied {
+                            vk::PipelineStageFlags::FRAGMENT_SHADER
+                        } else {
+                            vk::PipelineStageFlags::TOP_OF_PIPE
+                        },
+                        vk::PipelineStageFlags::TRANSFER,
+                        if dest_copied {
+                            vk::AccessFlags::SHADER_READ
+                        } else {
+                            vk::AccessFlags::empty()
+                        },
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        if dest_copied {
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        } else {
+                            vk::ImageLayout::UNDEFINED
+                        },
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        res.dest_image,
+                    );
+                    d.cmd_copy_image(
+                        command,
+                        source,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        res.dest_image,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[vk::ImageCopy::default()
+                            .src_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .dst_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .extent(vk::Extent3D {
+                                width: planned.width,
+                                height: planned.height,
+                                depth: 1,
+                            })],
+                    );
+                    barrier(
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        res.dest_image,
+                    );
+                    barrier(
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        source,
+                    );
+                    let resume_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(resume)
+                        .framebuffer(res.framebuffer)
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: planned.width,
+                                height: planned.height,
+                            },
+                        })
+                        .clear_values(&clears);
+                    d.cmd_begin_render_pass(command, &resume_begin, vk::SubpassContents::INLINE);
+                    dest_copied = true;
+                }
+                let cached = &self.state.pipelines[draw.pipeline];
+                if bound_pipeline != Some(draw.pipeline) {
+                    d.cmd_bind_pipeline(
+                        command,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        cached.pipeline,
+                    );
+                    bound_pipeline = Some(draw.pipeline);
+                }
+                d.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    cached.layout,
+                    0,
+                    sets,
+                    &[],
+                );
+                let viewport = [
+                    draw.viewport.x.to_bits(),
+                    draw.viewport.y.to_bits(),
+                    draw.viewport.width.to_bits(),
+                    draw.viewport.height.to_bits(),
+                    draw.viewport.min_depth.to_bits(),
+                    draw.viewport.max_depth.to_bits(),
+                ];
+                if bound_viewport != Some(viewport) {
+                    d.cmd_set_viewport(command, 0, &[draw.viewport]);
+                    bound_viewport = Some(viewport);
+                }
+                if bound_scissor != Some(draw.scissor) {
+                    d.cmd_set_scissor(command, 0, &[draw.scissor]);
+                    bound_scissor = Some(draw.scissor);
+                }
+                if bound_stencil != Some(draw.stencil_refs) {
+                    d.cmd_set_stencil_reference(
+                        command,
+                        vk::StencilFaceFlags::FRONT,
+                        draw.stencil_refs.0,
+                    );
+                    d.cmd_set_stencil_reference(
+                        command,
+                        vk::StencilFaceFlags::BACK,
+                        draw.stencil_refs.1,
+                    );
+                    bound_stencil = Some(draw.stencil_refs);
+                }
+                d.cmd_bind_vertex_buffers(command, 0, &[res.arena_buffer], &[draw.vertex_offset]);
+                d.cmd_bind_index_buffer(
+                    command,
+                    res.arena_buffer,
+                    draw.index_offset,
+                    draw.index_type,
+                );
+                d.cmd_draw_indexed(command, draw.index_count, 1, 0, 0, 0);
+                dest_dirty = true;
+            }
+            d.cmd_end_render_pass(command);
+
+            // Direct samples return their retained image to
+            // its resting transfer-source layout, so the
+            // next composition, sample or materialisation
+            // finds it where it expects.
+            for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
+                if texture.direct {
+                    colour_barrier(
+                        vk::PipelineStageFlags::VERTEX_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        *image,
+                    );
+                }
+            }
+
+            // The colour attachment copied out whole: into
+            // its retained GPU image for composition,
+            // sampling or the next frame, and to the CPU
+            // only where the final picture or a small
+            // writeback needs the bytes. A pass neither
+            // retains nor reads back copies nothing.
+            if planned.readback || store_colour.is_some() {
+                colour_barrier(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    res.colour_image,
+                );
+                if let Some((retained, initialized)) = store_colour {
+                    colour_barrier(
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        if initialized {
+                            vk::AccessFlags::TRANSFER_READ
+                        } else {
+                            vk::AccessFlags::empty()
+                        },
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        if initialized {
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                        } else {
+                            vk::ImageLayout::UNDEFINED
+                        },
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        retained,
+                    );
+                    d.cmd_copy_image(
+                        command,
+                        res.colour_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        retained,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[vk::ImageCopy::default()
+                            .src_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .dst_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .extent(vk::Extent3D {
+                                width: planned.width,
+                                height: planned.height,
+                                depth: 1,
+                            })],
+                    );
+                    colour_barrier(
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        retained,
+                    );
+                }
+                if planned.readback {
+                    d.cmd_copy_image_to_buffer(
+                        command,
+                        res.colour_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        res.readback_buffer,
+                        &[vk::BufferImageCopy::default()
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: planned.width,
+                                height: planned.height,
+                                depth: 1,
+                            })],
+                    );
+                }
+            }
+
+            // Depth store: the attachment copied whole into the
+            // retained image, which then rests in transfer-source
+            // layout for a later load. The first barrier carries
+            // the fragment tests' writes to the transfer read;
+            // the pass's exit dependency states the same edge for
+            // the attachment as a whole.
+            if let Some(retained) = store_image {
+                depth_barrier(
+                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    res.depth_image,
+                    depth_aspect(planned.depth_format),
+                );
+                depth_barrier(
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    retained,
+                    depth_aspect(planned.depth_format),
+                );
+                d.cmd_copy_image(
+                    command,
+                    res.depth_image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    retained,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &depth_copy_regions(planned.depth_format, planned.width, planned.height),
+                );
+                depth_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    retained,
+                    depth_aspect(planned.depth_format),
+                );
+            }
+        }
+    }
+}

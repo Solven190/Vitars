@@ -1,0 +1,958 @@
+use super::*;
+
+#[test]
+fn chain_readbacks_name_only_final_and_small_writebacks() {
+    let at = |addr: u32, width: u32, height: u32| {
+        let mut pass = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        let target = pass.target.as_mut().expect("target");
+        target.data_addr = addr;
+        target.width = width;
+        target.height = height;
+        target.stride_px = width;
+        pass
+    };
+    // No cap: the final picture alone crosses.
+    let chain = [at(0x1000, 8, 4), at(0x2000, 8, 4), at(0x3000, 8, 4)];
+    assert_eq!(chain_readbacks(&chain, 0), [false, false, true]);
+    // A cap covering each target names every latest surface.
+    assert_eq!(chain_readbacks(&chain, 32), [true, true, true]);
+    // A superseded surface at one address does not read
+    // back behind its replacement; the replacement does.
+    let chain = [at(0x1000, 8, 4), at(0x1000, 8, 4), at(0x3000, 8, 4)];
+    assert_eq!(chain_readbacks(&chain, 32), [false, true, true]);
+    // A large target painting only a small clipped region
+    // is a region writeback candidate; painting it whole
+    // is not.
+    let mut strip = draw([0.0, 1.0, 0.0, 1.0]);
+    strip.region_clip = RegionClip {
+        mode: RegionClip::OUTSIDE,
+        rect: [0, 0, 7, 3],
+    };
+    let mut large = scene(vec![strip]);
+    {
+        let target = large.target.as_mut().expect("target");
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+    }
+    let chain = [large, at(0x3000, 8, 4)];
+    assert_eq!(chain_readbacks(&chain, 32), [true, true]);
+    let mut whole = at(0x1000, 720, 408);
+    whole.draws[0].gxp.as_mut().expect("gxp").viewport = [360.0, 360.0, 204.0, -204.0, 0.5, 0.5];
+    let chain = [whole, at(0x3000, 8, 4)];
+    assert_eq!(chain_readbacks(&chain, 32), [false, true]);
+}
+
+#[test]
+fn chain_retains_name_standing_and_later_read_surfaces() {
+    let mut final_pass = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    final_pass.target.as_mut().expect("target").data_addr = 0x3000;
+    // A depth store over its own colour supersedes the
+    // surface: unread behind it, no image is retained.
+    let mut stored = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    stored.depth_addr = 0x1000;
+    stored.zls_control = 0x4;
+    assert_eq!(
+        chain_retains(&[stored.clone(), final_pass.clone()]),
+        [false, true]
+    );
+    // A later pass sampling the superseded surface reads
+    // it, so its image is retained for the sample.
+    let mut reader_draw = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut reader_draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.guest_bytes_unwritten = true;
+    }
+    let mut reader = scene(vec![reader_draw]);
+    reader.target.as_mut().expect("target").data_addr = 0x3000;
+    assert_eq!(chain_retains(&[stored, reader]), [true, true]);
+    // Standing surfaces retain whether or not a later pass
+    // reads them: the next frame composes onto them.
+    let first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    assert_eq!(chain_retains(&[first, final_pass]), [true, true]);
+}
+
+#[test]
+fn direct_sample_is_exact_or_cpu() {
+    let surface = TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 4,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
+    };
+    let mut draw = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x1000;
+    tex.width = 8;
+    tex.height = 4;
+    tex.base_format = 0x0c;
+    tex.row_bytes = 32;
+    tex.guest_bytes_unwritten = true;
+    assert!(direct_sample(tex, &surface));
+    // Each inexactness keeps the CPU reconstruction: gamma,
+    // pitch, a mip chain, a selector swizzle, a window.
+    tex.gamma = true;
+    assert!(!direct_sample(tex, &surface));
+    tex.gamma = false;
+    tex.row_bytes = 64;
+    assert!(!direct_sample(tex, &surface));
+    tex.row_bytes = 32;
+    tex.levels = 2;
+    assert!(!direct_sample(tex, &surface));
+    tex.levels = 1;
+    tex.swizzle = 0x1000;
+    assert!(!direct_sample(tex, &surface));
+    tex.swizzle = 0;
+    tex.width = 4;
+    assert!(!direct_sample(tex, &surface));
+}
+
+#[test]
+fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
+    let reader = |width: u32, row_bytes: u32| {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = width;
+        tex.height = 4;
+        tex.base_format = 0x0c;
+        tex.row_bytes = row_bytes;
+        tex.rgba = Texels::ready(vec![0; (width * 4 * 4) as usize]);
+        tex.guest_bytes_unwritten = true;
+        let mut reader = scene(vec![bound]);
+        reader.target.as_mut().expect("target").data_addr = 0x3000;
+        reader
+    };
+    let slot = || {
+        let mut slot = LiveColour::new(TargetSurface {
+            addr: 0x1000,
+            width: 8,
+            height: 4,
+            stride_px: 8,
+            format: 0,
+            gamma: false,
+        });
+        slot.standing = true;
+        slot.gpu = Some(null_colour(8, 4).reference(0));
+        slot
+    };
+    // Exact: the retained image binds directly, the scene
+    // is borrowed whole, and nothing crosses to the CPU.
+    let exact = reader(8, 32);
+    let (scene_out, direct) = substitute_rendered(
+        &exact,
+        &mut [slot()],
+        &mut RetainedTargets::new(),
+        &|_| panic!("exact sample must not materialise"),
+    )
+    .expect("exact sample");
+    assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(direct.len(), 1);
+    assert_eq!((direct[0].0, direct[0].1, direct[0].2), (0, false, 0));
+    // Inexact window: bytes materialise once and cache on
+    // the live surface, so a second reader reuses them.
+    let window = reader(4, 16);
+    let mut live = [slot()];
+    let calls = std::cell::Cell::new(0);
+    let materialize = |_: ColourRef| {
+        calls.set(calls.get() + 1);
+        Ok::<Arc<[u8]>, VulkanError>([255, 0, 0, 255].repeat(32).into())
+    };
+    for _ in 0..2 {
+        let (scene_out, direct) =
+            substitute_rendered(&window, &mut live, &mut RetainedTargets::new(), &materialize)
+                .expect("window sample");
+        assert!(direct.is_empty());
+        let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+        assert!(tex.rgba.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    }
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn retained_gpu_images_recycle_through_every_retirement() {
+    let mut destroyed = 0;
+    let mut retained = RetainedTargets::new();
+    let key = (0x1000, 2, 1, 2, 0, false);
+    retained.record(key, Some(null_colour(2, 1)), None, 8, &mut |_| {
+        destroyed += 1;
+    });
+    // The held image seeds composition on the GPU.
+    assert!(matches!(
+        retained.start(key, [0.0; 4], false),
+        ColourStart::LoadGpu(_)
+    ));
+    // Re-recording retires the replaced image exactly once.
+    retained.record(key, Some(null_colour(2, 1)), None, 8, &mut |_| {
+        destroyed += 1;
+    });
+    assert_eq!(destroyed, 1);
+    // Invalidation retires what it drops.
+    retained.invalidate(
+        &RttTarget {
+            data_addr: 0x1000,
+            width: 2,
+            height: 1,
+            format: 0,
+            gamma: false,
+            msaa_downscale: false,
+            multisample: 0,
+            stride_px: 2,
+        },
+        &mut |_| destroyed += 1,
+    );
+    assert_eq!(destroyed, 2);
+    assert_eq!(retained.bytes, 0);
+    // An untouched image ages out through the same path.
+    retained.record(key, Some(null_colour(2, 1)), None, 8, &mut |_| {
+        destroyed += 1;
+    });
+    for _ in 0..=RETAINED_TTL_FRAMES {
+        retained.begin_frame(&mut |_| destroyed += 1);
+    }
+    assert_eq!(destroyed, 3);
+    // The alpha-not-stored kind seeds from materialised
+    // bytes, never the GPU image whose alpha lane differs.
+    let f11 = (0x2000, 2, 1, 2, 0x2100_0000, false);
+    retained.record(
+        f11,
+        Some(null_colour(2, 1)),
+        Some([0; 16].into()),
+        16,
+        &mut |_| destroyed += 1,
+    );
+    assert!(matches!(
+        retained.start(f11, [0.0; 4], false),
+        ColourStart::LoadCpu(_)
+    ));
+    retained.discard(&mut |_| destroyed += 1);
+    assert_eq!(destroyed, 4);
+}
+
+#[test]
+fn pipeline_key_equality_is_exact() {
+    let key = |vprog: Arc<[u8]>, samples: u32| PipelineKey {
+        vprog,
+        fprog: Arc::from([2u8; 8]),
+        patched: Arc::from([]),
+        colour_masked_off: false,
+        vertex_layout: vec![(0, 0, 1, 4, [0; 4])],
+        sampler_units: vec![0],
+        vertex_sampler_units: Vec::new(),
+        mem_windows: [None, None],
+        vsa_lanes: 4,
+        fsa_lanes: 4,
+        blend_state: [0; 7],
+        fragment_program_enabled: true,
+        depth_write: true,
+        depth_func: 0,
+        depth_bias: (0, 0),
+        cull_mode: 0,
+        stencil: [0; 14],
+        two_sided: false,
+        depth_format: vk::Format::D32_SFLOAT_S8_UINT,
+        colour: ColourKind::Unorm8,
+        alpha_single: false,
+        needs_dest: false,
+        dest_blend: None,
+        primitive: 0,
+        samples,
+    };
+    let shared: Arc<[u8]> = Arc::from([1u8; 64]);
+    // Same shared blob, same state: equal. Equal content in
+    // another allocation: still equal. A scalar difference
+    // or different content: not equal.
+    assert!(key(shared.clone(), 1) == key(shared, 1));
+    assert!(key(Arc::from([1u8; 64]), 1) == key(Arc::from([1u8; 64]), 1));
+    assert!(key(Arc::from([1u8; 64]), 1) != key(Arc::from([1u8; 64]), 2));
+    assert!(key(Arc::from([1u8; 64]), 1) != key(Arc::from([9u8; 64]), 1));
+}
+
+/// Independent passes queue back to back and a composing
+/// pass seeds from the retained GPU image: intermediate
+/// targets read nothing back, and the final picture is
+/// exactly the composition.
+#[test]
+fn independent_chain_passes_pipeline_and_compose() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut green = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    green.target.as_mut().expect("target").data_addr = 0x2000;
+    // Composes onto the first target from its retained
+    // GPU image, queued behind the writer.
+    let mut blue_draw = draw([0.0, 0.0, 1.0, 1.0]);
+    blue_draw.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 3, 3],
+    };
+    let blue = scene(vec![blue_draw]);
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[red, green, blue], clear, 0)
+            .expect("pipelined chain"),
+    );
+    assert_eq!(targets.len(), 3);
+    // No writeback cap was named, so only the final
+    // picture crossed to the CPU.
+    assert!(targets[0].rgba.is_empty());
+    assert!(targets[1].rgba.is_empty());
+    assert_eq!(targets[2].rgba.len(), 8 * 4 * 4);
+    assert!(
+        targets[2]
+            .rgba
+            .chunks_exact(4)
+            .any(|t| t == [255, 0, 0, 255])
+    );
+    assert!(
+        targets[2]
+            .rgba
+            .chunks_exact(4)
+            .any(|t| t == [0, 0, 255, 255])
+    );
+}
+
+#[test]
+fn viewport_past_the_target_is_exact() {
+    // A viewport extending past the target draws: Vulkan
+    // clips it by scissor, so the guest rectangle stands
+    // instead of refusing the scene whole.
+    let mut gxp = draw([1.0, 0.0, 0.0, 1.0]).gxp.expect("gxp");
+    gxp.viewport = [2.0, 4.0, 2.0, -4.0, 0.5, 0.5];
+    assert_eq!(
+        planned_viewport(&gxp, 8, 4),
+        Some((-2.0, -2.0, 8.0, 8.0))
+    );
+    gxp.viewport = [4.0, 0.0, 2.0, -2.0, 0.5, 0.5];
+    assert_eq!(planned_viewport(&gxp, 8, 4), None);
+}
+
+#[test]
+fn cube_and_float_texture_shapes_are_exact() {
+    let limits = vk::PhysicalDeviceLimits {
+        max_image_dimension2_d: 4096,
+        max_image_dimension_cube: 4096,
+        max_image_array_layers: 256,
+        ..Default::default()
+    };
+    let mut tex = textured_draw(2, 0.0, 1.0)
+        .gxp
+        .expect("gxp")
+        .textures[0]
+        .tex
+        .clone();
+    // A cube: six square RGBA8 faces stacked in the source,
+    // one level whatever chain the guest declared.
+    tex.width = 4;
+    tex.height = 4;
+    tex.faces = 6;
+    tex.levels = 3;
+    tex.rgba = Texels::ready(vec![0; 4 * 4 * 4 * 6]);
+    let shape = texture_shape(&tex, true, &limits).expect("cube shape");
+    assert_eq!(shape.format, vk::Format::R8G8B8A8_UNORM);
+    assert_eq!((shape.layers, shape.cube, shape.levels), (6, true, 1));
+    assert_eq!(shape.expected_bytes, 4 * 4 * 4 * 6);
+    // The same texture on a 2D sampler binds face 0; a
+    // non-square cube and another face count refuse. A flat
+    // square texture on a cube sampler replicates into six
+    // faces, as on the wgpu path: the source carries one
+    // face, the image six.
+    let shape = texture_shape(&tex, false, &limits).expect("cube face 0 shape");
+    assert_eq!((shape.layers, shape.faces, shape.cube), (1, 6, false));
+    let mut flat = tex.clone();
+    flat.faces = 1;
+    flat.rgba = Texels::ready(vec![0; 4 * 4 * 4]);
+    let shape = texture_shape(&flat, true, &limits).expect("flat cube shape");
+    assert_eq!((shape.layers, shape.faces, shape.cube), (6, 1, true));
+    assert_eq!(shape.expected_bytes, 4 * 4 * 4);
+    let mut oblong = tex.clone();
+    oblong.height = 2;
+    assert!(texture_shape(&oblong, true, &limits).is_none());
+    let mut three = tex.clone();
+    three.faces = 3;
+    assert!(texture_shape(&three, true, &limits).is_none());
+    // The float seams upload at eight bytes a texel, one
+    // level, in their exact Vulkan formats.
+    for (seam, format) in [
+        (TexelSeam::Rgba16Float, vk::Format::R16G16B16A16_SFLOAT),
+        (TexelSeam::Rg32Float, vk::Format::R32G32_SFLOAT),
+    ] {
+        let mut float = flat.clone();
+        float.width = 2;
+        float.height = 1;
+        float.levels = 1;
+        float.texel = seam;
+        float.rgba = Texels::ready(vec![0; 2 * 8]);
+        let shape = texture_shape(&float, false, &limits).expect("float shape");
+        assert_eq!(shape.format, format);
+        assert_eq!((shape.layers, shape.cube, shape.levels), (1, false, 1));
+        assert_eq!(shape.bytes_per_texel, 8);
+        assert_eq!(shape.expected_bytes, 16);
+    }
+    // Gamma still selects the sRGB spelling for RGBA8 alone.
+    let mut gamma = flat.clone();
+    gamma.gamma = true;
+    assert_eq!(
+        texture_shape(&gamma, false, &limits).expect("gamma").format,
+        vk::Format::R8G8B8A8_SRGB
+    );
+    // Linear filtering is required only where it can happen:
+    // a mip-linear sampler clamped to one level filters
+    // nothing between levels.
+    let mut mip_linear = flat.clone();
+    mip_linear.mip_filter = 1;
+    assert!(!texture_filter_linear(&mip_linear, 1));
+    assert!(texture_filter_linear(&mip_linear, 2));
+    mip_linear.mag_filter_linear = true;
+    assert!(texture_filter_linear(&mip_linear, 1));
+    // Format features: sampled and transfer-destination
+    // always, linear filtering only when asked.
+    let plain = vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::TRANSFER_DST;
+    assert!(texture_format_usable(plain, false));
+    assert!(!texture_format_usable(plain, true));
+    assert!(texture_format_usable(
+        plain | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+        true
+    ));
+    assert!(!texture_format_usable(
+        vk::FormatFeatureFlags::SAMPLED_IMAGE,
+        false
+    ));
+    // Image properties must carry the whole shape: a cube
+    // past the format's layer cap refuses at planning.
+    let properties = vk::ImageFormatProperties {
+        max_extent: vk::Extent3D {
+            width: 4096,
+            height: 4096,
+            depth: 1,
+        },
+        max_mip_levels: 1,
+        max_array_layers: 6,
+        ..Default::default()
+    };
+    assert!(texture_format_fits(&properties, &tex, &shape));
+    let capped = vk::ImageFormatProperties {
+        max_array_layers: 1,
+        ..properties
+    };
+    assert!(!texture_format_fits(&capped, &tex, &shape));
+}
+
+/// The real loader, where the host has one: a cube map
+/// samples the face its direction names, and the float
+/// seams sample their exact texels. Hosts without Vulkan
+/// skip; a device that cannot sample a float format
+/// skips that seam alone.
+#[test]
+fn the_host_draws_cube_and_float_textures() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    for (direction, face) in [
+        ([1.0, 0.0, 0.0], [255, 0, 0, 255]),
+        ([-1.0, 0.0, 0.0], [0, 255, 0, 255]),
+        ([0.0, 0.0, -1.0], [255, 0, 255, 255]),
+    ] {
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![cube_draw(direction)]), clear)
+                .expect("cube scene"),
+        );
+        assert!(
+            pixels.chunks_exact(4).all(|t| t == face),
+            "direction {direction:?} sampled another face"
+        );
+    }
+    // A flat texture on the cube sampler refuses whole.
+    let mut flat = cube_draw([1.0, 0.0, 0.0]);
+    Arc::make_mut(&mut flat.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .faces = 1;
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &scene(vec![flat]), clear)
+            .expect("flat on cube"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::Texture)
+    );
+    // Both float seams: left texel red, right green, at
+    // eight bytes a texel.
+    let half = |value: u16| value.to_le_bytes();
+    let seams: [(TexelSeam, Vec<u8>); 2] = [
+        (
+            TexelSeam::Rgba16Float,
+            [
+                half(0x3c00),
+                half(0),
+                half(0),
+                half(0x3c00),
+                half(0),
+                half(0x3c00),
+                half(0),
+                half(0x3c00),
+            ]
+            .concat(),
+        ),
+        (
+            TexelSeam::Rg32Float,
+            [1.0f32, 0.0, 0.0, 1.0]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect(),
+        ),
+    ];
+    for (seam, bytes) in seams {
+        let mut draw = textured_draw(2, 0.25, 0.75);
+        let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.texel = seam;
+        tex.row_bytes = 16;
+        tex.rgba = Texels::ready(bytes);
+        match renderer.draw_scene(&device, &scene(vec![draw]), clear) {
+            Ok(GxmSceneOutcome::Drawn(pixels)) => {
+                assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255], "{seam:?}");
+                assert_eq!(texel(&pixels, 7, 0), [0, 255, 0, 255], "{seam:?}");
+            }
+            Ok(GxmSceneOutcome::Ineligible(IneligibleReason::Texture)) => {
+                eprintln!("device cannot sample {seam:?} - skipping that seam");
+            }
+            other => panic!("float scene failed: {other:?}"),
+        }
+    }
+}
+
+/// The authored window/sampler pairs link to the bindings the
+/// Vulkan layouts spell: window at group 0/1 binding 1, vertex
+/// samplers in group 2 after the fragment pairs, and the
+/// module compiles to SPIR-V whole. This runs where the host
+/// draw below cannot.
+#[test]
+fn authored_window_and_sampler_pairs_link_to_their_bindings() {
+    let linked = vitars_shader::link_programs_memo(
+        &mem_vertex_program(),
+        &mem_fragment_program(),
+        vitars_shader::LinkOptions {
+            dual_source: false,
+            raw_units: 0,
+            raw64_output: false,
+            dest_multisampled: false,
+            guest_attrs: Vec::new(),
+            colour_output_masked_off: false,
+            alpha_to_red: false,
+            patched_against: None,
+        },
+    )
+    .expect("window pair links");
+    assert_eq!(linked.vertex_bindings.mem_windows.len(), 1);
+    assert_eq!(linked.vertex_bindings.mem_windows[0].bytes, 64);
+    assert_eq!(linked.fragment_bindings.mem_windows.len(), 1);
+    assert!(linked.wgsl.contains("@group(0) @binding(1)"));
+    assert!(linked.wgsl.contains("@group(1) @binding(1)"));
+    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+        .expect("clip fixup");
+    wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl)).expect("window module compiles");
+    let linked = vitars_shader::link_programs_memo(
+        &sampler_vertex_program(),
+        &texture_fragment(),
+        vitars_shader::LinkOptions {
+            dual_source: false,
+            raw_units: 0,
+            raw64_output: false,
+            dest_multisampled: false,
+            guest_attrs: Vec::new(),
+            colour_output_masked_off: false,
+            alpha_to_red: false,
+            patched_against: None,
+        },
+    )
+    .expect("sampler pair links");
+    assert_eq!(linked.fragment_bindings.samplers.len(), 1);
+    assert_eq!(linked.vertex_bindings.samplers.len(), 1);
+    assert_eq!(linked.vertex_bindings.samplers[0].unit, 0);
+    for binding in 0..4 {
+        assert!(
+            linked
+                .wgsl
+                .contains(&format!("@group(2) @binding({binding})")),
+            "group 2 binding {binding} declared"
+        );
+    }
+    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+        .expect("clip fixup");
+    wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl)).expect("sampler module compiles");
+}
+
+/// An authored destination-reading pair links to the
+/// destination texture at group 3 binding 1 and compiles to
+/// SPIR-V whole; the host draw below is the device proof.
+#[test]
+fn authored_destination_pair_links_to_its_binding() {
+    let linked = vitars_shader::link_programs_memo(
+        &vertex_program(),
+        &dest_fragment(),
+        vitars_shader::LinkOptions {
+            dual_source: false,
+            raw_units: 0,
+            raw64_output: false,
+            dest_multisampled: false,
+            guest_attrs: Vec::new(),
+            colour_output_masked_off: false,
+            alpha_to_red: false,
+            patched_against: None,
+        },
+    )
+    .expect("destination pair links");
+    assert!(linked.reads_dest_color);
+    assert!(!linked.dual_source);
+    assert!(linked.dest_blend.is_none());
+    assert!(linked.wgsl.contains("@group(3) @binding(1)"));
+    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+        .expect("clip fixup");
+    wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl))
+        .expect("destination module compiles");
+}
+
+/// A destination-reading draw composites over the attachment
+/// as the earlier draw left it: red, then destination plus
+/// green, is yellow. Before the copy existed the whole scene
+/// refused by name. Hosts without Vulkan skip.
+#[test]
+fn the_host_draws_destination_reads() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let red = draw([1.0, 0.0, 0.0, 1.0]);
+    let mut over = draw([0.0, 1.0, 0.0, 0.0]);
+    over.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![red, over]), clear)
+            .expect("destination scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 255, 0, 255]));
+}
+
+/// Guest-memory windows and vertex samplers draw on the real
+/// loader: a vertex window, a fragment window, a vertex
+/// sampler, and an unbound fragment unit's zero texel. Each
+/// refused whole before - memory window and vertex sampler by
+/// name - so a drawn readback is the pass-after proof. Hosts
+/// without Vulkan skip.
+#[test]
+fn the_host_draws_memory_windows_and_vertex_samplers() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let window = |colour: [f32; 4]| {
+        let mut bytes = vec![0u8; 64];
+        for (i, value) in colour.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        vec![(0x8000u32, Arc::from(bytes.as_slice()))]
+    };
+    // Vertex window: green from guest memory, not the attribute.
+    let mut vertex_window = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = vertex_window.gxp.as_mut().expect("gxp");
+        gxp.vprog = mem_vertex_program().into();
+        gxp.mem_windows = window([0.0, 1.0, 0.0, 1.0]);
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![vertex_window]), clear)
+            .expect("vertex window scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 255, 0, 255]));
+    // Fragment window: blue from its own table.
+    let mut fragment_window = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = fragment_window.gxp.as_mut().expect("gxp");
+        gxp.fprog = mem_fragment_program().into();
+        gxp.frag_mem_windows = window([0.0, 0.0, 1.0, 1.0]);
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![fragment_window]), clear)
+            .expect("fragment window scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+    // A capture that carried no window bytes refuses whole
+    // rather than feeding the loads zeroes.
+    let mut missing = draw([1.0, 0.0, 0.0, 1.0]);
+    missing.gxp.as_mut().expect("gxp").vprog = mem_vertex_program().into();
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &scene(vec![missing]), clear)
+            .expect("missing window scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::MemoryWindow)
+    );
+    // Vertex sampler: the colour attribute's xy names the
+    // green texel of the two-texel texture.
+    let mut vertex_sampler = textured_draw(2, 0.75, 0.75);
+    {
+        let gxp = vertex_sampler.gxp.as_mut().expect("gxp");
+        gxp.vprog = sampler_vertex_program().into();
+        gxp.fprog = colour_fragment().into();
+        gxp.vertex_textures = gxp.textures.clone();
+        gxp.textures = Arc::from([]);
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![vertex_sampler]), clear)
+            .expect("vertex sampler scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 255, 0, 255]));
+    // An unbound fragment unit - the unreadable descriptor the
+    // builder left empty - binds the zero texel and draws.
+    let mut unbound = textured_draw(2, 0.25, 0.75);
+    unbound.gxp.as_mut().expect("gxp").textures = Arc::from([]);
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![unbound]), clear)
+            .expect("unbound unit scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 0, 0]));
+}
+
+#[test]
+fn eligibility_predicates_are_exact() {
+    let kind = |format, gamma| {
+        ColourKind::of(&RttTarget {
+            data_addr: 0x1000,
+            width: 8,
+            height: 4,
+            format,
+            gamma,
+            msaa_downscale: false,
+            multisample: 0,
+            stride_px: 8,
+        })
+    };
+    assert_eq!(kind(0, false), ColourKind::Unorm8);
+    assert_eq!(kind(0, true), ColourKind::Srgb8);
+    assert_eq!(kind(0x4100_0000, false), ColourKind::Float16);
+    assert_eq!(kind(0x1100_0000, false), ColourKind::Raw64);
+    assert_eq!(kind(0x0100_0000, false), ColourKind::Raw64);
+    // The readback is the attachment's own bytes: eight a
+    // texel for the float and raw64 kinds, four for the
+    // byte kinds. Sizing it at four for every kind truncated
+    // the logged 720x408 half-float target's readback to
+    // half its surface, and its exact sample then refused
+    // on length alone.
+    assert_eq!(kind(0, false).readback_size(720, 408), 1_175_040);
+    assert_eq!(kind(0, true).readback_size(720, 408), 1_175_040);
+    assert_eq!(kind(0x4100_0000, false).readback_size(720, 408), 2_350_080);
+    assert_eq!(kind(0x0100_0000, false).readback_size(720, 408), 2_350_080);
+    assert_eq!(kind(0x1100_0000, false).readback_size(720, 408), 2_350_080);
+    assert_eq!(effective_lod_min(15, 1), 0);
+    assert_eq!(effective_lod_min(2, 4), 2);
+    assert_eq!(effective_lod_min(15, 4), 3);
+}
+
+/// Memory-window packing is the wgpu chain's layout exactly:
+/// headers, placements, storage past a uniform binding,
+/// per-draw union sharing, and the raw-target fill that keeps
+/// row padding. A count disagreement or an over-range block
+/// packs nothing, so planning refuses whole.
+#[test]
+fn memory_window_blocks_pack_exactly() {
+    use vitars_shader::module::MemWindow;
+    let spec = |bytes, per_draw| MemWindow {
+        buffer_index: 0,
+        bytes,
+        base_sa: 20,
+        base_offset: 0,
+        per_draw,
+    };
+    let captured = vec![
+        (0x8000u32, Arc::from([1u8; 64].as_slice())),
+        (0x9000, Arc::from([2u8; 32].as_slice())),
+    ];
+    let block = pack_windows(&[spec(64, false), spec(32, false)], &captured, None, 65536)
+        .expect("fixed block");
+    assert!(!block.storage);
+    assert_eq!(block.bytes.len(), 32 + 64 + 32);
+    assert_eq!(&block.bytes[0..4], &0x8000u32.to_le_bytes());
+    assert_eq!(&block.bytes[16..20], &0x9000u32.to_le_bytes());
+    assert!(block.bytes[32..96].iter().all(|b| *b == 1));
+    assert!(block.bytes[96..128].iter().all(|b| *b == 2));
+    // Count disagreement and an over-range block pack nothing.
+    assert!(pack_windows(&[spec(64, false)], &captured, None, 65536).is_none());
+    assert!(pack_windows(&[spec(64, false)], &captured[..1], None, 32).is_none());
+    // Past 64 KiB the linked module declares storage.
+    let big = vec![(0x8000u32, Arc::from(vec![7u8; 70000].as_slice()))];
+    let block = pack_windows(&[spec(70000, false)], &big, None, 1 << 20).expect("storage");
+    assert!(block.storage);
+    // Per-draw: overlapping windows share one union copy, and
+    // each header names its words and first word.
+    let overlapping = vec![
+        (0x1000u32, Arc::from([3u8; 64].as_slice())),
+        (0x1010, Arc::from([4u8; 64].as_slice())),
+    ];
+    let block = pack_windows(
+        &[spec(1 << 20, true), spec(1 << 20, true)],
+        &overlapping,
+        Some(&[64, 64]),
+        1 << 20,
+    )
+    .expect("per-draw block");
+    assert!(block.storage);
+    assert_eq!(block.bytes.len(), 32 + 80);
+    let header = |i: usize| {
+        let at = i * 16;
+        [
+            u32::from_le_bytes(block.bytes[at..at + 4].try_into().expect("base")),
+            u32::from_le_bytes(block.bytes[at + 4..at + 8].try_into().expect("words")),
+            u32::from_le_bytes(block.bytes[at + 8..at + 12].try_into().expect("first")),
+        ]
+    };
+    assert_eq!(header(0), [0x1000, 16, 8]);
+    assert_eq!(header(1), [0x1010, 16, 12]);
+    // The second window's bytes win where they overlap the
+    // first's, as one snapshot of the same memory.
+    assert!(block.bytes[32..48].iter().all(|b| *b == 3));
+    assert!(block.bytes[48..112].iter().all(|b| *b == 4));
+    // Raw fill: texel rows land, pitch padding keeps its bytes.
+    let mut window = (0x2000u32, Arc::from([9u8; 64].as_slice()));
+    let readback: Vec<u8> = (0..32).collect();
+    assert!(fill_window_from_raw(
+        &mut window,
+        0x2000,
+        2,
+        2,
+        4,
+        &readback
+    ));
+    assert_eq!(&window.1[0..16], &readback[0..16]);
+    assert!(window.1[16..32].iter().all(|b| *b == 9));
+    assert_eq!(&window.1[32..48], &readback[16..32]);
+    assert!(window.1[48..64].iter().all(|b| *b == 9));
+    assert!(!fill_window_from_raw(
+        &mut window,
+        0x8000,
+        2,
+        2,
+        4,
+        &readback
+    ));
+}
+
+/// A block texture's guest range is its blocks, not its decoded
+/// seam: pricing PVRTC/BC per texel row claimed four to eight
+/// times the bytes and refused by false overlap with a nearby
+/// surface. Border modes spell as the wgpu chain spells them,
+/// and the float seam never demands linear filtering.
+#[test]
+fn block_texture_guest_ranges_are_exact() {
+    let mut tex = textured_draw(2, 0.0, 1.0).gxp.expect("gxp").textures[0]
+        .tex
+        .clone();
+    // PVRTC 4bpp 512x512: 128x128 blocks of 8 bytes.
+    tex.base_format = 0x83;
+    tex.width = 512;
+    tex.height = 512;
+    tex.row_bytes = 1024;
+    tex.levels = 1;
+    assert_eq!(texture_guest_bytes(&tex), 128 * 128 * 8);
+    // Its chain adds each level's blocks, not a seam estimate.
+    tex.levels = 3;
+    assert_eq!(
+        texture_guest_bytes(&tex),
+        (128 * 128 + 64 * 64 + 32 * 32) * 8
+    );
+    // BC3 256x256: 64x64 blocks of 16 bytes.
+    tex.base_format = 0x87;
+    tex.width = 256;
+    tex.height = 256;
+    tex.row_bytes = 1024;
+    tex.levels = 1;
+    assert_eq!(texture_guest_bytes(&tex), 64 * 64 * 16);
+    // A strided RGBA8 window keeps its wider pitch.
+    tex.base_format = 0x0c;
+    tex.width = 64;
+    tex.height = 32;
+    tex.row_bytes = 512;
+    assert_eq!(texture_guest_bytes(&tex), 512 * 32);
+    // The measured G-buffer neighbours: a 720x408 depth
+    // plane at stride 736 and the 720x408 half-float target
+    // beside it. Both pitches sit under the Morton-padded
+    // stride (1024 texels), so both are linear and priced
+    // at their rows; Morton pricing claimed the next
+    // allocation and refused the chain whole.
+    tex.base_format = 0x15;
+    tex.width = 720;
+    tex.height = 408;
+    tex.row_bytes = 2944;
+    assert_eq!(texture_guest_bytes(&tex), 2944 * 408);
+    tex.base_format = 0x1b;
+    tex.row_bytes = 5760;
+    assert_eq!(texture_guest_bytes(&tex), 5760 * 408);
+    // A pitch at the padded stride can spell the swizzled
+    // layout, so it keeps the Morton price.
+    tex.base_format = 0x15;
+    tex.row_bytes = 4096;
+    assert_eq!(texture_guest_bytes(&tex), 1024 * 512 * 4);
+    for (mode, want) in [
+        (4, vk::SamplerAddressMode::REPEAT),
+        (5, vk::SamplerAddressMode::CLAMP_TO_EDGE),
+        (6, vk::SamplerAddressMode::CLAMP_TO_EDGE),
+        (7, vk::SamplerAddressMode::CLAMP_TO_EDGE),
+    ] {
+        assert_eq!(address_mode(mode), Some(want), "mode {mode}");
+    }
+    assert_eq!(address_mode(8), None);
+    tex.texel = TexelSeam::Rg32Float;
+    tex.min_filter_linear = true;
+    tex.mag_filter_linear = true;
+    assert!(!texture_filter_linear(&tex, 1));
+}

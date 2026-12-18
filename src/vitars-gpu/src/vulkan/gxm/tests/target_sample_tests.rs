@@ -1,0 +1,1406 @@
+use super::*;
+
+#[test]
+fn chain_shape_and_substitution_are_exact() {
+    let first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    // A second pass into the exact same target composes onto
+    // the first pass's image instead of clearing over it.
+    let same = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    assert_eq!(chain_shape(&[first.clone(), same]), Ok(()));
+    // The same address under a different extent or pitch
+    // reinterprets the image: refused. Under another format at
+    // the same extent and pitch it is a new surface over the
+    // same bytes and clears instead of composing.
+    for mutate in [
+        (|target: &mut RttTarget| target.height = 2) as fn(&mut RttTarget),
+        |target: &mut RttTarget| target.stride_px = 16,
+    ] {
+        let mut reinterpreted = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+        mutate(reinterpreted.target.as_mut().expect("target"));
+        assert_eq!(
+            chain_shape(&[first.clone(), reinterpreted]),
+            Err(IneligibleReason::ChainShape)
+        );
+    }
+    let mut reformatted = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    reformatted.target.as_mut().expect("target").format = 0x1100_0000;
+    assert_eq!(chain_shape(&[first.clone(), reformatted]), Ok(()));
+    // The measured reinterpreted samples: a 720-wide raw64
+    // surface read as 1440 RGBA8 texels, and a 720-wide raw64
+    // surface at stride 736 read as 720 RGBA16F texels.
+    let sample = |width: u32, texel: TexelSeam, row: u32| {
+        let mut draw = textured_draw(2, 0.25, 0.75);
+        let mut tex = Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0]
+            .tex
+            .clone();
+        tex.data_addr = 0x1000;
+        tex.width = width;
+        tex.height = 408;
+        tex.texel = texel;
+        tex.base_format = match texel {
+            TexelSeam::Rgba8 => 0x0c,
+            TexelSeam::Rgba16Float => 0x1b,
+            TexelSeam::Rg32Float => 0x1e,
+        };
+        tex.row_bytes = row;
+        tex.guest_bytes_unwritten = true;
+        tex
+    };
+    assert!(exact_sample(
+        &sample(1440, TexelSeam::Rgba8, 5760),
+        0x1000,
+        720,
+        408,
+        720,
+        0x1100_0000,
+        false
+    ));
+    assert!(exact_sample(
+        &sample(720, TexelSeam::Rgba16Float, 5760),
+        0x1000,
+        720,
+        408,
+        720,
+        0x0100_0000,
+        false
+    ));
+    // At a padded guest pitch the descriptor's row is that
+    // pitch, and the tight rows still match.
+    assert!(exact_sample(
+        &sample(720, TexelSeam::Rgba16Float, 5888),
+        0x1000,
+        720,
+        408,
+        736,
+        0x0100_0000,
+        false
+    ));
+    // A narrower window of the surface is exact too; a row
+    // pitch under the descriptor's own tight row is not a
+    // spelling of anything and refuses.
+    assert!(exact_sample(
+        &sample(720, TexelSeam::Rgba8, 2880),
+        0x1000,
+        720,
+        408,
+        720,
+        0x1100_0000,
+        false
+    ));
+    assert!(!exact_sample(
+        &sample(720, TexelSeam::Rgba8, 1440),
+        0x1000,
+        720,
+        408,
+        720,
+        0x1100_0000,
+        false
+    ));
+    // An empty intermediate pass leaves its surface untouched on
+    // hardware; clearing it here would invent pixels.
+    let mut empty = scene(vec![]);
+    empty.target.as_mut().expect("target").data_addr = 0x3000;
+    assert_eq!(
+        chain_shape(&[empty, first.clone()]),
+        Err(IneligibleReason::ChainShape)
+    );
+    // Sampling the earlier target substitutes an exact
+    // spelling of it - the whole surface or a window of it.
+    // Written guest bytes do not refuse: the earlier pass
+    // in this chain rendered the surface, so the chain
+    // proves which surface the address names.
+    let composite = |width: u32, height: u32, unwritten: bool| {
+        let mut draw = textured_draw(2, 0.25, 0.75);
+        let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = width;
+        tex.height = height;
+        tex.rgba = Texels::ready(vec![0; width as usize * height as usize * 4]);
+        tex.guest_bytes_unwritten = unwritten;
+        tex.base_format = 0x0c;
+        tex.row_bytes = width * 4;
+        tex.gamma = true;
+        let mut scene = scene(vec![draw]);
+        scene.target.as_mut().expect("target").data_addr = 0x3000;
+        scene
+    };
+    assert_eq!(chain_shape(&[first.clone(), composite(2, 1, true)]), Ok(()));
+    assert_eq!(
+        chain_shape(&[first.clone(), composite(8, 4, false)]),
+        Ok(())
+    );
+    let chain = [first.clone(), composite(8, 4, true)];
+    assert_eq!(chain_shape(&chain), Ok(()));
+    // Substitution carries the rendered pixels and clears the
+    // stale-bytes witness, keeping the binding's gamma mode.
+    let rendered = [GxmChainTarget {
+        data_addr: 0x1000,
+        width: 8,
+        height: 4,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
+        rgba: [255, 0, 0, 255].repeat(32).into(),
+        depth_writeback: None,
+    }];
+    let substituted =
+        substitute_cpu(&chain[1], &rendered, &[true], &mut RetainedTargets::new())
+            .expect("exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert_eq!(&tex.rgba[..4], &[255, 0, 0, 255]);
+    assert!(!tex.guest_bytes_unwritten);
+    assert!(tex.gamma);
+    // A target composed into twice substitutes its latest
+    // image, never the first pass's.
+    let composed = [
+        rendered[0].clone(),
+        GxmChainTarget {
+            rgba: [0, 255, 0, 255].repeat(32).into(),
+            ..rendered[0].clone()
+        },
+    ];
+    let substituted = substitute_cpu(
+        &chain[1],
+        &composed,
+        &[true, true],
+        &mut RetainedTargets::new(),
+    )
+            .expect("exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert_eq!(&tex.rgba[..4], &[0, 255, 0, 255]);
+    // A later pass reformatting the same address overwrites
+    // its tight rows over the older surface: a spelling of
+    // the older format reads the overlay, the reformatted
+    // pass's bytes where it wrote and the older bytes
+    // elsewhere, never the replaced image whole.
+    let reformatted_rendered = [
+        rendered[0].clone(),
+        GxmChainTarget {
+            format: 0x1100_0000,
+            rgba: [0, 255, 0, 255, 9, 9, 9, 9].repeat(32).into(),
+            ..rendered[0].clone()
+        },
+    ];
+    let substituted = substitute_cpu(
+        &chain[1],
+        &reformatted_rendered,
+        &[true, true],
+        &mut RetainedTargets::new(),
+    )
+    .expect("overlay exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert_eq!(&tex.rgba[..], &[0, 255, 0, 255, 9, 9, 9, 9].repeat(16)[..]);
+    // A target a later depth store superseded no longer
+    // substitutes: the sample keeps its guest bytes rather
+    // than the image the depth write replaced.
+    let substituted =
+        substitute_cpu(&chain[1], &rendered, &[false], &mut RetainedTargets::new())
+    .expect("exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert!(tex.rgba.iter().all(|byte| *byte == 0));
+    assert!(tex.guest_bytes_unwritten);
+    // Across frames, a sample of a target an earlier frame
+    // rendered substitutes its retained image when the guest
+    // bytes were never written; written guest bytes stand.
+    let mut retained = RetainedTargets::new();
+    record_cpu(&mut retained, (0x1000, 8, 4, 8, 0, false), [0, 0, 255, 255].repeat(32).into());
+    let substituted = substitute_cpu(&chain[1], &[], &[], &mut retained).expect("exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert_eq!(&tex.rgba[..4], &[0, 0, 255, 255]);
+    assert!(!tex.guest_bytes_unwritten);
+    let written = composite(8, 4, false);
+    let substituted = substitute_cpu(&written, &[], &[], &mut retained).expect("exact");
+    assert!(
+        substituted.draws[0]
+            .gxp
+            .as_ref()
+            .expect("gxp")
+            .textures[0]
+            .tex
+            .rgba
+            .iter()
+            .all(|byte| *byte == 0)
+    );
+    // The measured G-buffer chain: a raw64 pass with its
+    // depth plane, the half-float target allocated beside
+    // that plane, then a pass sampling both. Neither sample
+    // is claimed by the neighbouring surface allocated after
+    // it; the latest pass that claims each texture is the
+    // one that answers it exactly.
+    let mut gbuffer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    {
+        let target = gbuffer.target.as_mut().expect("target");
+        target.data_addr = 0x8ac5_fec0;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+        target.format = 0x1100_0000;
+    }
+    gbuffer.depth_addr = 0x8a8d_ee00;
+    let mut neighbour = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    {
+        let target = neighbour.target.as_mut().expect("target");
+        target.data_addr = 0x8aa0_9e00;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 736;
+        target.format = 0x0100_0000;
+    }
+    let mut reader = composite(720, 408, true);
+    reader.target.as_mut().expect("target").data_addr = 0x8a1c_0000;
+    {
+        let gxp = reader.draws[0].gxp.as_mut().expect("gxp");
+        let mut textures = gxp.textures.to_vec();
+        let depth_tex = &mut textures[0].tex;
+        depth_tex.data_addr = 0x8a8d_ee00;
+        depth_tex.base_format = 0x15;
+        depth_tex.row_bytes = 2944;
+        depth_tex.gamma = false;
+        let mut colour = textures[0].clone();
+        colour.tex.data_addr = 0x8aa0_9e00;
+        colour.tex.base_format = 0x1b;
+        colour.tex.texel = TexelSeam::Rgba16Float;
+        colour.tex.row_bytes = 5760;
+        textures.push(colour);
+        gxp.textures = textures.into();
+    }
+    assert_eq!(chain_shape(&[gbuffer, neighbour, reader]), Ok(()));
+    // Sampling an earlier depth plane through a colour
+    // descriptor is not the plane sample: refused.
+    let mut depth_first = first.clone();
+    depth_first.depth_addr = 0x4000;
+    let mut depth_sample = composite(8, 4, true);
+    Arc::make_mut(&mut depth_sample.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .data_addr = 0x4000;
+    assert_eq!(
+        chain_shape(&[depth_first, depth_sample]),
+        Err(IneligibleReason::Texture)
+    );
+    // A texture offset into the earlier depth plane refuses too.
+    let mut depth_offset = composite(8, 4, true);
+    Arc::make_mut(&mut depth_offset.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .data_addr = 0x4040;
+    let mut depth_first = first.clone();
+    depth_first.depth_addr = 0x4000;
+    assert_eq!(
+        chain_shape(&[depth_first, depth_offset]),
+        Err(IneligibleReason::Texture)
+    );
+    // Distinct but overlapping targets compose: refused.
+    let mut tile = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    tile.target.as_mut().expect("target").data_addr = 0x1040;
+    assert_eq!(
+        chain_shape(&[first.clone(), tile]),
+        Err(IneligibleReason::ChainShape)
+    );
+    // A swizzled spelling reconstructs through the guest
+    // byte space: the selector permutes the decoded lanes,
+    // and a swizzle word whose selector is zero is the
+    // identity spelling whatever its other bits hold.
+    for swizzle in [1, 1 << 12] {
+        let mut reinterpreted = composite(8, 4, true);
+        Arc::make_mut(&mut reinterpreted.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+            .tex
+            .swizzle = swizzle;
+        assert_eq!(
+            chain_shape(&[first.clone(), reinterpreted]),
+            Ok(()),
+            "swizzle {swizzle:#x}"
+        );
+    }
+    // A narrower base format is a spelling of the same
+    // bytes at another texel width, and a padded
+    // descriptor pitch walks the guest byte space: both
+    // exact while their span stays in the surface. A row
+    // pitch under the descriptor's tight row, or a span
+    // past the surface and one guest row, names bytes the
+    // target does not hold. Refused.
+    let mut narrower = composite(8, 4, true);
+    Arc::make_mut(&mut narrower.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .base_format = 0x07;
+    assert_eq!(chain_shape(&[first.clone(), narrower]), Ok(()));
+    let mut padded = composite(8, 4, true);
+    Arc::make_mut(&mut padded.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .row_bytes = 40;
+    assert_eq!(chain_shape(&[first.clone(), padded]), Ok(()));
+    for mutate in [
+        (|tex: &mut GxmTexture| tex.row_bytes = 64) as fn(&mut GxmTexture),
+        |tex: &mut GxmTexture| tex.row_bytes = 16,
+    ] {
+        let mut bound = composite(8, 4, true);
+        mutate(&mut Arc::make_mut(&mut bound.draws[0].gxp.as_mut().expect("gxp").textures)[0].tex);
+        assert_eq!(
+            chain_shape(&[first.clone(), bound]),
+            Err(IneligibleReason::Texture)
+        );
+    }
+    // A scene whose draws all skip is exactly its clear and is
+    // never drawn or written back as a target.
+    let mut skipped = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    skipped.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
+    assert_eq!(
+        chain_shape(&[skipped]),
+        Err(IneligibleReason::ChainShape)
+    );
+    // The live builder leaves the fixed-function count at zero
+    // for shader draws; the GXP count is the draw's own.
+    assert_eq!(effective_index_count(&first.draws[0]), 3);
+    assert!(scene_draws_anything(&first, 8, 4));
+}
+
+/// One surface's exact spelling, through the overlay
+/// predicate the chain judges with.
+fn exact_sample(
+    texture: &GxmTexture,
+    addr: u32,
+    width: u32,
+    height: u32,
+    stride_px: u32,
+    format: u32,
+    gamma: bool,
+) -> bool {
+    exact_overlay_sample(
+        texture,
+        &[TargetSurface {
+            addr,
+            width,
+            height,
+            stride_px,
+            format,
+            gamma,
+        }],
+    )
+}
+
+/// The descriptor the core builder actually builds for the
+/// measured word view of a 720x408 F32F32 G-buffer: a
+/// 1440x408 U8U8U8U8 texture at the surface's address and
+/// pitch. Every field is the builder's, not an idealised
+/// spelling: `decoded_texture_shape` gives the extent and
+/// the RGBA8 seam for base format 0x0c, `row_bytes` is the
+/// capture stride, `compressed` and `planar_yuv` are `None`
+/// because 0x0c is neither a block/PVRTC nor a YUV format,
+/// and `raw` is the identity linear expansion `raw_source`
+/// attaches to every single-face 0x0c texture - guest bytes
+/// in, same bytes out, at the descriptor's own pitch.
+fn builder_word_view() -> GxmTexture {
+    let mut tex = textured_draw(2, 0.25, 0.75).gxp.expect("gxp").textures[0]
+        .tex
+        .clone();
+    tex.data_addr = 0x8ac5_fec0;
+    tex.width = 1440;
+    tex.height = 408;
+    tex.faces = 1;
+    tex.rgba = Texels::ready(vec![0; 1440 * 408 * 4]);
+    tex.texel = TexelSeam::Rgba8;
+    tex.base_format = 0x0c;
+    tex.swizzle = 0;
+    tex.guest_bytes_unwritten = true;
+    tex.row_bytes = 5760;
+    tex.gamma = false;
+    tex.levels = 1;
+    tex.mip_filter = 0;
+    tex.compressed = None;
+    tex.planar_yuv = None;
+    tex.raw = Some(GpuRawExpand {
+        src: vec![0; 5760 * 408].into(),
+        width: 1440,
+        height: 408,
+        levels: 1,
+        swizzle: 0,
+        src_levels: vec![SrcLevel {
+            byte_offset: 0,
+            width: 1440,
+            height: 408,
+            blocks_x: 5760 / 4,
+            blocks_y: 408,
+            padded_x: 1440,
+            padded_y: 408,
+            swizzled: false,
+        }],
+        codec: None,
+    });
+    tex
+}
+
+#[test]
+fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
+    // The logged chain: a 720x408 raw64 pass, a later pass
+    // reformatting the same address, extent and stride as
+    // gamma U8U8U8U8, then a reader sampling the old
+    // 1440x408 word view. The reformatted pass overwrites
+    // the first half of the guest byte space; the raw64
+    // bytes remain in the second half, and the descriptor
+    // reads the overlay of the two in pass order.
+    let surface = |format: u32, gamma: bool| {
+        let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        let target = scene.target.as_mut().expect("target");
+        target.data_addr = 0x8ac5_fec0;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+        target.format = format;
+        target.gamma = gamma;
+        scene
+    };
+    let raw = surface(0x1100_0000, false);
+    let reformatted = surface(0, true);
+    let mut reader_draw = textured_draw(2, 0.25, 0.75);
+    let mut tex = builder_word_view();
+    tex.gamma = true;
+    Arc::make_mut(&mut reader_draw.gxp.as_mut().expect("gxp").textures)[0].tex = tex;
+    let mut reader = scene(vec![reader_draw]);
+    reader.target.as_mut().expect("target").data_addr = 0x8a1c_0000;
+    assert_eq!(
+        chain_shape(&[raw.clone(), reformatted.clone(), reader.clone()]),
+        Ok(())
+    );
+    // Without the raw64 pass under it the descriptor's
+    // second half names bytes no surface wrote: refused.
+    assert_eq!(
+        chain_shape(&[reformatted.clone(), reader.clone()]),
+        Err(IneligibleReason::Texture)
+    );
+    let raw_bytes: Vec<u8> = (0..720 * 408 * 8).map(|i| (i * 7 + 3) as u8).collect();
+    let reformatted_bytes: Vec<u8> = (0..720 * 408 * 4).map(|i| (i * 5 + 1) as u8).collect();
+    let rendered = [
+        GxmChainTarget {
+            data_addr: 0x8ac5_fec0,
+            width: 720,
+            height: 408,
+            stride_px: 720,
+            format: 0x1100_0000,
+            gamma: false,
+            rgba: raw_bytes.clone().into(),
+            depth_writeback: None,
+        },
+        GxmChainTarget {
+            data_addr: 0x8ac5_fec0,
+            width: 720,
+            height: 408,
+            stride_px: 720,
+            format: 0,
+            gamma: true,
+            rgba: reformatted_bytes.clone().into(),
+            depth_writeback: None,
+        },
+    ];
+    let substituted = substitute_cpu(
+        &reader,
+        &rendered,
+        &[true, true],
+        &mut RetainedTargets::new(),
+    )
+    .expect("overlay exact");
+    let tex = &substituted.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    let mut expected = reformatted_bytes;
+    expected.extend_from_slice(&raw_bytes[720 * 408 * 4..]);
+    assert_eq!(&tex.rgba[..], &expected[..]);
+    assert!(!tex.guest_bytes_unwritten);
+    // The reformatted surface alone cannot answer the
+    // descriptor, in substitution as in chain shape.
+    assert!(matches!(
+        substitute_cpu(
+            &reader,
+            &rendered[1..],
+            &[true],
+            &mut RetainedTargets::new()
+        ),
+        Err(IneligibleReason::Texture)
+    ));
+}
+
+#[test]
+fn overlay_keeps_earlier_bytes_where_a_later_surface_did_not_write() {
+    // An 8x2 surface, then a narrower 4x2 surface at the
+    // same address and pitch: the later tight rows cover
+    // the first half of each guest row, and the earlier
+    // bytes remain in the second half, which is the later
+    // surface's pitch padding.
+    let tex = byte_view(0x1000, 8, 2, 0x0c, 0, 32);
+    let earlier = TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 2,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
+    };
+    let later = TargetSurface {
+        width: 4,
+        ..earlier
+    };
+    assert!(exact_overlay_sample(&tex, &[earlier, later]));
+    let earlier_bytes: Vec<u8> = (0..64).collect();
+    let later_bytes: Vec<u8> = (200..232).collect();
+    let bytes = overlay_sample_bytes(
+        &tex,
+        &[(earlier, &earlier_bytes), (later, &later_bytes)],
+    )
+    .expect("overlay exact");
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&later_bytes[..16]);
+    expected.extend_from_slice(&earlier_bytes[16..32]);
+    expected.extend_from_slice(&later_bytes[16..]);
+    expected.extend_from_slice(&earlier_bytes[48..]);
+    assert_eq!(bytes, expected);
+    // A descriptor reaching past every surface and the one
+    // guest row of zero grace past each end names bytes
+    // nothing wrote: refused, in predicate and bytes alike.
+    let mut taller = tex.clone();
+    taller.height = 4;
+    assert!(!exact_overlay_sample(&taller, &[earlier, later]));
+    assert!(overlay_sample_bytes(
+        &taller,
+        &[(earlier, &earlier_bytes), (later, &later_bytes)]
+    )
+    .is_none());
+    // Written guest bytes are the overlay's to replace:
+    // the surfaces are this chain's own earlier passes.
+    let mut written = tex;
+    written.guest_bytes_unwritten = false;
+    assert!(exact_overlay_sample(&written, &[earlier, later]));
+}
+
+#[test]
+fn a_float_target_sample_needs_its_whole_readback() {
+    // The logged neighbour: a 720x408 F16F16F16F16 surface
+    // at stride 736, sampled as 720 RGBA16F texels at a
+    // tight row. Its attachment is eight bytes a texel, so
+    // the readback the sample reconstructs from is the
+    // whole 2,350,080 bytes; half of it, the size a
+    // four-byte assumption allocated, is not its surface.
+    let tex = byte_view(0x8aa0_9e00, 720, 408, 0x1b, 0, 5760);
+    assert!(exact_sample(
+        &tex, 0x8aa0_9e00, 720, 408, 736, 0x0100_0000, false
+    ));
+    let readback: Vec<u8> = (0..720 * 408 * 8).map(|i| (i * 3 + 1) as u8).collect();
+    let bytes = target_sample_bytes(
+        &tex,
+        0x8aa0_9e00,
+        720,
+        408,
+        736,
+        0x0100_0000,
+        false,
+        &readback,
+    )
+    .expect("whole readback");
+    // The descriptor's tight rows walk the guest pitch:
+    // row one reads the first row's padding as zero, then
+    // the second row, as the single-surface spelling has.
+    assert_eq!(&bytes[..5760], &readback[..5760]);
+    assert!(bytes[5760..5760 + 128].iter().all(|byte| *byte == 0));
+    assert_eq!(&bytes[5760 + 128..5760 * 2], &readback[5760..5760 + 5632]);
+    assert!(target_sample_bytes(
+        &tex,
+        0x8aa0_9e00,
+        720,
+        408,
+        736,
+        0x0100_0000,
+        false,
+        &readback[..720 * 408 * 4],
+    )
+    .is_none());
+}
+
+#[test]
+fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
+    let tex = builder_word_view();
+    // The F32F32 surface it views: 720x408 at stride 720,
+    // eight guest bytes a pixel, so its guest pitch and the
+    // texture's row are the same 5760 bytes.
+    assert!(exact_sample(
+        &tex,
+        0x8ac5_fec0,
+        720,
+        408,
+        720,
+        0x1100_0000,
+        false
+    ));
+    // The same view at a padded pitch against a surface
+    // pitch that holds its span: the descriptor's rows run
+    // at their own pitch through the guest byte space, and
+    // reconstruction maps each byte to the surface row and
+    // column it names.
+    let mut padded = tex.clone();
+    padded.row_bytes = 8192;
+    padded.raw.as_mut().expect("raw").src_levels[0].blocks_x = 8192 / 4;
+    assert!(exact_sample(
+        &padded,
+        0x8ac5_fec0,
+        720,
+        408,
+        1024,
+        0x1100_0000,
+        false
+    ));
+    // Against the tighter surface pitch the same padded
+    // descriptor spans past the surface and one guest row:
+    // its later rows name memory the target does not hold,
+    // so it refuses rather than inventing zeroes for them.
+    assert!(!exact_sample(
+        &padded,
+        0x8ac5_fec0,
+        720,
+        408,
+        720,
+        0x1100_0000,
+        false
+    ));
+    assert!(exact_sample(
+        &tex,
+        0x8ac5_fec0,
+        720,
+        408,
+        1024,
+        0x1100_0000,
+        false
+    ));
+    // The two spellings a phone log refused whole: the
+    // second word of the same G-buffer at base+4, spelled
+    // S8S8S8S8, and the float view at a tight row against
+    // the surface's padded guest pitch.
+    let mut word = tex.clone();
+    word.data_addr += 4;
+    word.base_format = 0x0d;
+    assert!(exact_sample(
+        &word,
+        0x8ac5_fec0,
+        720,
+        408,
+        720,
+        0x1100_0000,
+        false
+    ));
+    let mut float = tex.clone();
+    float.width = 720;
+    float.texel = TexelSeam::Rgba16Float;
+    float.base_format = 0x1b;
+    float.raw = None;
+    assert!(exact_sample(
+        &float,
+        0x8ac5_fec0,
+        720,
+        408,
+        736,
+        0x0100_0000,
+        false
+    ));
+    // Past the slack, or wider in bytes than the surface, is
+    // another allocation, not this target.
+    let mut far = word.clone();
+    far.data_addr += TARGET_SAMPLE_SLACK;
+    assert!(!exact_sample(
+        &far,
+        0x8ac5_fec0,
+        720,
+        408,
+        720,
+        0x1100_0000,
+        false
+    ));
+    // A raw payload spelling anything but the identity
+    // linear layout refuses: Morton addressing, a channel
+    // permutation, or a block codec would each read the
+    // surface's bytes as different texels.
+    for mutate in [
+        (|tex: &mut GxmTexture| {
+            tex.raw.as_mut().expect("raw").src_levels[0].swizzled = true;
+        }) as fn(&mut GxmTexture),
+        |tex: &mut GxmTexture| tex.raw.as_mut().expect("raw").swizzle = 1,
+        |tex: &mut GxmTexture| {
+            tex.raw.as_mut().expect("raw").codec = Some(SourceCodec::Bc { base_format: 0x85 });
+        },
+        |tex: &mut GxmTexture| tex.raw.as_mut().expect("raw").src_levels[0].blocks_x = 720,
+    ] {
+        let mut bound = tex.clone();
+        mutate(&mut bound);
+        assert!(!exact_sample(
+            &bound,
+            0x8ac5_fec0,
+            720,
+            408,
+            720,
+            0x1100_0000,
+            false
+        ));
+    }
+    // Substitution replaces the guest-byte payloads with
+    // the rendered image: nothing downstream may expand
+    // the stale guest bytes the raw plan still names.
+    let mut draw = textured_draw(2, 0.25, 0.75);
+    Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex = tex;
+    let mut composite = scene(vec![draw]);
+    composite.target.as_mut().expect("target").data_addr = 0x3000;
+    let rendered = [GxmChainTarget {
+        data_addr: 0x8ac5_fec0,
+        width: 720,
+        height: 408,
+        stride_px: 720,
+        format: 0x1100_0000,
+        gamma: false,
+        rgba: vec![7; 720 * 408 * 8].into(),
+        depth_writeback: None,
+    }];
+    let substituted =
+        substitute_cpu(&composite, &rendered, &[true], &mut RetainedTargets::new())
+            .expect("exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert!(tex.raw.is_none());
+    assert!(tex.compressed.is_none());
+    assert!(tex.planar_yuv.is_none());
+    assert_eq!(tex.rgba.len(), 1440 * 408 * 4);
+    assert!(tex.rgba.iter().all(|byte| *byte == 7));
+    assert_eq!(tex.row_bytes, 5760);
+}
+
+#[test]
+fn target_sample_bytes_reconstructs_offset_and_padded_views() {
+    // A 4x2 raw64 surface, tight rows of 32 bytes.
+    let readback: Vec<u8> = (0..64).collect();
+    let mut word = builder_word_view();
+    word.data_addr = 0x1004;
+    word.width = 8;
+    word.height = 2;
+    word.base_format = 0x0d;
+    word.row_bytes = 32;
+    let raw = word.raw.as_mut().expect("raw");
+    raw.width = 8;
+    raw.height = 2;
+    raw.src_levels[0].width = 8;
+    raw.src_levels[0].height = 2;
+    raw.src_levels[0].blocks_x = 8;
+    raw.src_levels[0].blocks_y = 2;
+    raw.src_levels[0].padded_x = 8;
+    raw.src_levels[0].padded_y = 2;
+    // At base+4 each row is the surface row shifted one
+    // texel, its last texel the next row's first word; the
+    // final texel lies past the surface and reads zero.
+    let bytes = target_sample_bytes(&word, 0x1000, 4, 2, 4, 0x1100_0000, false, &readback)
+        .expect("word view");
+    let mut expected: Vec<u8> = (4..36).collect();
+    expected.extend(36..64);
+    expected.extend([0; 4]);
+    assert_eq!(bytes, expected);
+    // The float view at a tight row against a padded guest
+    // pitch (stride 5, pitch 40): its second row reads the
+    // first row's padding as zero, then the second row.
+    let mut float = word.clone();
+    float.data_addr = 0x1000;
+    float.width = 4;
+    float.texel = TexelSeam::Rgba16Float;
+    float.base_format = 0x1b;
+    float.raw = None;
+    let bytes = target_sample_bytes(&float, 0x1000, 4, 2, 5, 0x0100_0000, false, &readback)
+        .expect("float view");
+    let mut expected: Vec<u8> = (0..32).collect();
+    expected.extend([0; 8]);
+    expected.extend(32..56);
+    assert_eq!(bytes, expected);
+}
+
+/// A descriptor over `addr` with the builder's fields,
+/// spelled as the arguments name it and carrying no raw
+/// plan: the shapes the byte-space reconstruction serves
+/// beyond the identity word view.
+fn byte_view(
+    addr: u32,
+    width: u32,
+    height: u32,
+    base_format: u32,
+    swizzle: u32,
+    row_bytes: u32,
+) -> GxmTexture {
+    let mut tex = builder_word_view();
+    tex.data_addr = addr;
+    tex.width = width;
+    tex.height = height;
+    tex.base_format = base_format;
+    tex.swizzle = swizzle;
+    tex.row_bytes = row_bytes;
+    tex.texel = match base_format {
+        0x1b => TexelSeam::Rgba16Float,
+        0x1e => TexelSeam::Rg32Float,
+        _ => TexelSeam::Rgba8,
+    };
+    tex.raw = None;
+    tex
+}
+
+#[test]
+fn target_sample_bytes_reconstructs_the_logged_shapes() {
+    // A 720x408 U2F10F10F10 target sampled as its own
+    // texture form: the guest pixel is four bytes under an
+    // eight-byte float attachment, so the identity readback
+    // could never spell it. The attachment holds
+    // (x parity, 1/2, 1/4, 1) in halves; the packed guest
+    // word decodes back to those values as bytes.
+    let tex = byte_view(0x8a7c_0000, 720, 408, 0x9a, 0, 2880);
+    assert!(exact_sample(
+        &tex, 0x8a7c_0000, 720, 408, 720, 0x4100_0000, false
+    ));
+    let mut readback = Vec::with_capacity(720 * 408 * 8);
+    for _y in 0..408 {
+        for x in 0..720 {
+            let r: u16 = if x % 2 == 0 { 0x3c00 } else { 0 };
+            for half in [r, 0x3800, 0x3400, 0x3c00] {
+                readback.extend_from_slice(&half.to_le_bytes());
+            }
+        }
+    }
+    let bytes = target_sample_bytes(
+        &tex, 0x8a7c_0000, 720, 408, 720, 0x4100_0000, false, &readback,
+    )
+    .expect("packed float view");
+    let mut expected = Vec::with_capacity(720 * 408 * 4);
+    for _y in 0..408 {
+        for x in 0..720 {
+            expected.extend_from_slice(&[if x % 2 == 0 { 255 } else { 0 }, 128, 64, 255]);
+        }
+    }
+    assert_eq!(bytes, expected);
+
+    // The same packed-float view at quarter extent with
+    // written guest bytes: an earlier pass in this chain
+    // rendered the surface, so the chain proves which
+    // surface the address names and the stale guest bytes
+    // (a previous frame's writeback) do not refuse it.
+    let mut tex = byte_view(0x8b22_27c0, 180, 102, 0x9a, 0, 736);
+    tex.guest_bytes_unwritten = false;
+    assert!(exact_sample(
+        &tex, 0x8b22_27c0, 180, 102, 184, 0x4100_0000, false
+    ));
+
+    // A 360x204 U8 target sampled as U8 with selector 1
+    // (000R): one guest byte a pixel under a four-byte
+    // attachment, the value in red and zero elsewhere.
+    // Only the attachment's red channel is the guest byte;
+    // the other channels are not part of the surface.
+    let tex = byte_view(0x8b21_08c0, 360, 204, 0x00, 0x1000, 360);
+    assert!(exact_sample(
+        &tex, 0x8b21_08c0, 360, 204, 360, 0x8080_0000, false
+    ));
+    let mut readback = Vec::with_capacity(360 * 204 * 4);
+    for y in 0..204u32 {
+        for x in 0..360u32 {
+            readback.extend_from_slice(&[((x + y) % 256) as u8, 9, 9, 9]);
+        }
+    }
+    let bytes = target_sample_bytes(
+        &tex, 0x8b21_08c0, 360, 204, 360, 0x8080_0000, false, &readback,
+    )
+    .expect("single channel view");
+    let mut expected = Vec::with_capacity(360 * 204 * 4);
+    for y in 0..204u32 {
+        for x in 0..360u32 {
+            expected.extend_from_slice(&[((x + y) % 256) as u8, 0, 0, 0]);
+        }
+    }
+    assert_eq!(bytes, expected);
+}
+
+#[test]
+fn target_sample_bytes_crosses_texel_widths_and_swizzles() {
+    // Wider descriptor texels than guest pixels: an 8x2 U8
+    // surface read as 2x2 U8U8U8U8, each texel four
+    // consecutive guest bytes.
+    let tex = byte_view(0x1000, 2, 2, 0x0c, 0, 8);
+    let readback: Vec<u8> = (1..=16).flat_map(|v| [v, 0, 0, 255]).collect();
+    let bytes = target_sample_bytes(&tex, 0x1000, 8, 2, 8, 0x8080_0000, false, &readback)
+        .expect("wide view");
+    assert_eq!(
+        bytes,
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+    );
+    // Narrower descriptor texels: a 2x1 U8U8U8U8 surface
+    // read as 8x1 U8 RRRR, each guest byte its own texel.
+    let tex = byte_view(0x1000, 8, 1, 0x00, 3 << 12, 8);
+    let readback = vec![10, 20, 30, 40, 50, 60, 70, 80];
+    let bytes = target_sample_bytes(&tex, 0x1000, 2, 1, 2, 0, false, &readback)
+        .expect("narrow view");
+    let expected: Vec<u8> = [10, 20, 30, 40, 50, 60, 70, 80]
+        .iter()
+        .flat_map(|v| [*v, *v, *v, *v])
+        .collect();
+    assert_eq!(bytes, expected);
+    // SWIZZLE4 permutes the decoded lanes: selector 1
+    // (ARGB) swaps red and blue of the guest bytes.
+    let tex = byte_view(0x1000, 2, 1, 0x0c, 1 << 12, 8);
+    let bytes = target_sample_bytes(&tex, 0x1000, 2, 1, 2, 0, false, &readback)
+        .expect("swizzled view");
+    assert_eq!(bytes, [30, 20, 10, 40, 70, 60, 50, 80]);
+    // The colour selector permutes the guest bytes the
+    // other way: an ARGB surface's memory is BGRA order,
+    // so its own texture form reads the rendered colour
+    // and the ABGR form reads it swapped.
+    let readback = vec![10, 20, 30, 40];
+    let argb = 0x0010_0000;
+    let tex = byte_view(0x1000, 1, 1, 0x0c, 1 << 12, 4);
+    let bytes = target_sample_bytes(&tex, 0x1000, 1, 1, 1, argb, false, &readback)
+        .expect("argb surface, argb view");
+    assert_eq!(bytes, [10, 20, 30, 40]);
+    let tex = byte_view(0x1000, 1, 1, 0x0c, 0, 4);
+    let bytes = target_sample_bytes(&tex, 0x1000, 1, 1, 1, argb, false, &readback)
+        .expect("argb surface, abgr view");
+    assert_eq!(bytes, [30, 20, 10, 40]);
+    // The three-byte surface: U8U8U8 at a 12-byte guest
+    // pitch, sampled as its own texture form.
+    let tex = byte_view(0x1000, 4, 2, 0x98, 0, 12);
+    let readback: Vec<u8> = (0..8).flat_map(|i| [i * 3, i * 3 + 1, i * 3 + 2, 9]).collect();
+    let bytes =
+        target_sample_bytes(&tex, 0x1000, 4, 2, 4, 0x1000_0000, false, &readback)
+            .expect("three byte view");
+    let expected: Vec<u8> = (0..8).flat_map(|i| [i * 3, i * 3 + 1, i * 3 + 2, 255]).collect();
+    assert_eq!(bytes, expected);
+    // A descriptor taller than the surface whose span
+    // still fits: the row past the surface reads zero.
+    let tex = byte_view(0x1000, 8, 5, 0x0c, 0, 32);
+    let readback = vec![7u8; 8 * 4 * 4];
+    let bytes = target_sample_bytes(&tex, 0x1000, 8, 4, 8, 0, false, &readback)
+        .expect("taller view");
+    assert_eq!(&bytes[..8 * 4 * 4], &readback[..]);
+    assert!(bytes[8 * 4 * 4..].iter().all(|byte| *byte == 0));
+    // Any byte offset within the slack, not only a texel
+    // boundary: one byte into the surface.
+    let tex = byte_view(0x1001, 1, 1, 0x0c, 0, 4);
+    let bytes = target_sample_bytes(&tex, 0x1000, 2, 1, 2, 0, false, &[10, 20, 30, 40, 50, 60, 70, 80])
+        .expect("offset view");
+    assert_eq!(bytes, [20, 30, 40, 50]);
+}
+
+#[test]
+fn exact_target_sample_refuses_what_reconstruction_cannot_honour() {
+    // The base spelling every mutation breaks: 8x4
+    // U8U8U8U8 over the same surface.
+    let base = byte_view(0x1000, 8, 4, 0x0c, 0, 32);
+    assert!(exact_sample(&base, 0x1000, 8, 4, 8, 0, false));
+    for mutate in [
+        // A cube, a pitch under the tight row.
+        (|tex: &mut GxmTexture| tex.faces = 6) as fn(&mut GxmTexture),
+        |tex: &mut GxmTexture| tex.row_bytes = 16,
+        // A span past the surface and one guest row.
+        |tex: &mut GxmTexture| tex.height = 6,
+        // Block, paletted, planar and unknown descriptor
+        // formats are not a byte space.
+        |tex: &mut GxmTexture| tex.base_format = 0x85,
+        |tex: &mut GxmTexture| tex.base_format = 0x94,
+        |tex: &mut GxmTexture| tex.base_format = 0x90,
+        |tex: &mut GxmTexture| tex.base_format = 0x20,
+        // A seam the builder never decodes the format onto.
+        |tex: &mut GxmTexture| tex.texel = TexelSeam::Rgba16Float,
+        |tex: &mut GxmTexture| {
+            tex.base_format = 0x1b;
+            tex.row_bytes = 64;
+        },
+        |tex: &mut GxmTexture| {
+            tex.base_format = 0x1e;
+            tex.texel = TexelSeam::Rg32Float;
+            tex.swizzle = 1 << 12;
+            tex.row_bytes = 64;
+        },
+    ] {
+        let mut bound = base.clone();
+        mutate(&mut bound);
+        assert!(
+            !exact_sample(&bound, 0x1000, 8, 4, 8, 0, false),
+            "format {:#x} faces {} row {} height {}",
+            bound.base_format,
+            bound.faces,
+            bound.row_bytes,
+            bound.height
+        );
+    }
+    // An unknown colour format has no guest layout to
+    // encode into.
+    assert!(!exact_sample(
+        &base, 0x1000, 8, 4, 8, 0x2000_0000, false
+    ));
+    // The slack's edge: a 1x1 view a full slack into a
+    // surface that holds it is exact, one byte further is
+    // another allocation.
+    let mut edge = byte_view(0x1000 + TARGET_SAMPLE_SLACK, 1, 1, 0x00, 0, 1);
+    assert!(exact_sample(
+        &edge, 0x1000, 720, 408, 720, 0x1100_0000, false
+    ));
+    edge.data_addr += 1;
+    assert!(!exact_sample(
+        &edge, 0x1000, 720, 408, 720, 0x1100_0000, false
+    ));
+    // A raw plan carrying the descriptor's own selector is
+    // the builder's identity plan; one carrying another
+    // selector would permute differently and refuses.
+    let mut swizzled = byte_view(0x1000, 8, 4, 0x0c, 1 << 12, 32);
+    swizzled.raw = Some(GpuRawExpand {
+        src: vec![0; 32 * 4].into(),
+        width: 8,
+        height: 4,
+        levels: 1,
+        swizzle: 1,
+        src_levels: vec![SrcLevel {
+            byte_offset: 0,
+            width: 8,
+            height: 4,
+            blocks_x: 8,
+            blocks_y: 4,
+            padded_x: 8,
+            padded_y: 4,
+            swizzled: false,
+        }],
+        codec: None,
+    });
+    assert!(exact_sample(&swizzled, 0x1000, 8, 4, 8, 0, false));
+    swizzled.raw.as_mut().expect("raw").swizzle = 0;
+    assert!(!exact_sample(&swizzled, 0x1000, 8, 4, 8, 0, false));
+}
+
+#[test]
+fn a_plane_shaped_colour_sample_substitutes_its_target() {
+    // The logged single-channel shape in a chain: a U8
+    // descriptor is the stencil plane's shape too, but at
+    // the colour target's own address it names that
+    // surface, and substitution must claim it there rather
+    // than leaving it for a depth conversion that holds
+    // no such plane.
+    let mut textured = textured_draw(2, 0.25, 0.75);
+    let tex = &mut Arc::make_mut(&mut textured.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x1000;
+    tex.width = 8;
+    tex.height = 4;
+    tex.base_format = 0x00;
+    tex.swizzle = 0x1000;
+    tex.row_bytes = 8;
+    tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+    tex.guest_bytes_unwritten = true;
+    tex.raw = None;
+    tex.compressed = None;
+    tex.planar_yuv = None;
+    let mut composite = scene(vec![textured]);
+    composite.target.as_mut().expect("target").data_addr = 0x3000;
+    let mut first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    first.target.as_mut().expect("target").format = 0x8080_0000;
+    assert_eq!(chain_shape(&[first, composite.clone()]), Ok(()));
+    let rendered = [GxmChainTarget {
+        data_addr: 0x1000,
+        width: 8,
+        height: 4,
+        stride_px: 8,
+        format: 0x8080_0000,
+        gamma: false,
+        rgba: (0..32).flat_map(|v| [v, 9, 9, 9]).collect::<Vec<u8>>().into(),
+        depth_writeback: None,
+    }];
+    let substituted =
+        substitute_cpu(&composite, &rendered, &[true], &mut RetainedTargets::new())
+            .expect("exact");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert!(!tex.guest_bytes_unwritten);
+    let expected: Vec<u8> = (0..32).flat_map(|v| [v, 0, 0, 0]).collect();
+    assert_eq!(&tex.rgba[..], &expected[..]);
+    // The same descriptor at another address is a plane
+    // sample again: substitution leaves it for the depth
+    // conversion, guest bytes unwritten and all.
+    let mut plane = composite;
+    Arc::make_mut(&mut plane.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .data_addr = 0x1010;
+    let substituted =
+        substitute_cpu(&plane, &rendered, &[true], &mut RetainedTargets::new())
+            .expect("plane");
+    let tex = &substituted.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert!(tex.guest_bytes_unwritten);
+    assert!(tex.rgba.iter().all(|byte| *byte == 0));
+}
+
+#[test]
+fn depth_sampling_shape_and_conversion_are_exact() {
+    // A reader naming the writer's planes by exact descriptor.
+    let plane_draw = |addr: u32, base_format: u32, selector: u32, row_bytes: u32| {
+        let mut draw = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = 8;
+        tex.height = 4;
+        tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        tex.guest_bytes_unwritten = true;
+        tex.base_format = base_format;
+        tex.swizzle = selector << 12;
+        tex.row_bytes = row_bytes;
+        draw
+    };
+    let reader = |draw: GxmDraw| {
+        let mut scene = scene(vec![draw]);
+        scene.target.as_mut().expect("target").data_addr = 0x3000;
+        scene
+    };
+    let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    writer.depth_addr = 0x4000;
+    writer.stencil_addr = 0x5000;
+    // F32 and F32M depth, X8U24 depth-stencil and a U8
+    // stencil plane each sample exactly.
+    for (addr, base, selector, row) in [
+        (0x4000, 0x12, 0, 32),
+        (0x4000, 0x13, 5, 32),
+        (0x4000, 0x15, 1, 32),
+        (0x5000, 0x00, 5, 8),
+    ] {
+        assert_eq!(
+            chain_shape(&[
+                writer.clone(),
+                reader(plane_draw(addr, base, selector, row))
+            ]),
+            Ok(()),
+            "base {base:#x} selector {selector}"
+        );
+    }
+    // A padded pitch is the plane's own stride spelling: the
+    // guest rows carry padding the tight converted image
+    // replaces, so the texel grid is still exact. Written
+    // guest bytes do not refuse a sample of a plane an
+    // earlier pass in this chain wrote: the chain itself
+    // proves which surface the address names, whatever an
+    // earlier frame or allocation left in guest memory.
+    for mutate in [
+        (|tex: &mut GxmTexture| tex.guest_bytes_unwritten = false) as fn(&mut GxmTexture),
+        |tex: &mut GxmTexture| tex.row_bytes = 64,
+    ] {
+        let mut bound = plane_draw(0x4000, 0x15, 1, 32);
+        mutate(&mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex);
+        assert_eq!(
+            chain_shape(&[writer.clone(), reader(bound)]),
+            Ok(())
+        );
+    }
+    // Every inexact spelling refuses whole: gamma decode, a
+    // mip chain, a cube, a pitch narrower than the extent,
+    // an unestablished X8U24 selector, another extent, and
+    // a colour format at the plane.
+    for mutate in [
+        (|tex: &mut GxmTexture| tex.gamma = true) as fn(&mut GxmTexture),
+        |tex: &mut GxmTexture| tex.levels = 2,
+        |tex: &mut GxmTexture| tex.faces = 6,
+        |tex: &mut GxmTexture| tex.row_bytes = 16,
+        |tex: &mut GxmTexture| tex.height = 2,
+        |tex: &mut GxmTexture| tex.base_format = 0x0c,
+    ] {
+        let mut bound = plane_draw(0x4000, 0x12, 0, 32);
+        mutate(&mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex);
+        assert_eq!(
+            chain_shape(&[writer.clone(), reader(bound)]),
+            Err(IneligibleReason::Texture)
+        );
+    }
+    assert_eq!(
+        chain_shape(&[writer.clone(), reader(plane_draw(0x4000, 0x15, 2, 32))]),
+        Err(IneligibleReason::Texture)
+    );
+    // The plane address inside the writer's colour range
+    // still samples the plane: exact depth identity is
+    // judged before the colour range that contains it.
+    let mut beside = writer.clone();
+    beside.depth_addr = 0x1040;
+    assert_eq!(
+        chain_shape(&[beside, reader(plane_draw(0x1040, 0x12, 0, 32))]),
+        Ok(())
+    );
+    // Colour and depth at one address is ambiguous and
+    // refuses, whichever image the binding meant.
+    let mut aliased = writer.clone();
+    aliased.depth_addr = 0x1000;
+    assert_eq!(
+        chain_shape(&[aliased, reader(plane_draw(0x1000, 0x12, 0, 32))]),
+        Err(IneligibleReason::Texture)
+    );
+    // The spec table itself: plane, format and selector are
+    // read off the descriptor, nothing else.
+    let bound = plane_draw(0x5000, 0x00, 7, 8);
+    assert_eq!(
+        depth_sample_shape(&bound.gxp.as_ref().expect("gxp").textures[0].tex, true),
+        Some(DepthSampleSpec {
+            plane: DepthPlane::Stencil,
+            base_format: 0x00,
+            selector: 7,
+        })
+    );
+    // Every conversion shader translates, and the routing
+    // spells the guest texel: SWIZZLE1 for the single lanes,
+    // SD/DS over a 24-bit depth for X8U24.
+    for (plane, base, selector, routing) in [
+        (DepthPlane::Depth, 0x12, 0, "vec4<f32>(d, 0.0, 0.0, 1.0)"),
+        (DepthPlane::Depth, 0x13, 5, "vec4<f32>(d, d, d, 1.0)"),
+        (DepthPlane::Depth, 0x15, 0, "vec4<f32>(s, d24, 0.0, 1.0)"),
+        (DepthPlane::Depth, 0x15, 1, "vec4<f32>(d24, s, 0.0, 1.0)"),
+        (DepthPlane::Stencil, 0x00, 6, "vec4<f32>(0.0, 0.0, 0.0, s)"),
+    ] {
+        let spec = DepthSampleSpec {
+            plane,
+            base_format: base,
+            selector,
+        };
+        assert_eq!(depth_convert_routing(spec), routing);
+        assert!(
+            wgsl_to_spirv(&depth_convert_wgsl(spec)).is_ok(),
+            "conversion for base {base:#x} selector {selector} translates"
+        );
+    }
+}
+
+#[test]
+fn sampled_depth_lookup_and_invalidation_are_exact() {
+    let format = vk::Format::D32_SFLOAT_S8_UINT;
+    let key = depth_key(0x4000, 8, 4, format);
+    let mut destroyed: Vec<u32> = Vec::new();
+    let mut sampled: DepthStore<u32> = DepthStore::new();
+    let mut pending: DepthStore<u32> = DepthStore::new();
+    let mut committed: DepthStore<u32> = DepthStore::new();
+    let mut retained = RetainedTargets::new();
+    committed.record(key, 0x5000, 3, 256, &mut |p| destroyed.push(p));
+    pending.stage(key, 0x5000, 2, 256, &mut |p| destroyed.push(p));
+    sampled.stage(key, 0x5000, 1, 256, &mut |p| destroyed.push(p));
+    // Newest first: the sampled surface, then the staged
+    // store, then the committed one, by either plane.
+    for plane in [DepthPlane::Depth, DepthPlane::Stencil] {
+        let addr = if plane == DepthPlane::Depth {
+            0x4000
+        } else {
+            0x5000
+        };
+        assert_eq!(
+            depth_sample_lookup(&sampled, &pending, &committed, addr, 8, 4, plane)
+                .map(|(source, _, payload)| (source, *payload)),
+            Some((DepthSampleSource::Sampled, 1))
+        );
+    }
+    // Another extent at the plane is another surface.
+    assert_eq!(
+        depth_sample_lookup(
+            &sampled,
+            &pending,
+            &committed,
+            0x4000,
+            4,
+            4,
+            DepthPlane::Depth
+        ),
+        None
+    );
+    sampled.discard(&mut |p| destroyed.push(p));
+    assert_eq!(
+        depth_sample_lookup(
+            &sampled,
+            &pending,
+            &committed,
+            0x4000,
+            8,
+            4,
+            DepthPlane::Depth
+        )
+        .map(|(source, _, payload)| (source, *payload)),
+        Some((DepthSampleSource::Pending, 2))
+    );
+    // A colour write over the stencil plane alone retires
+    // every store's surface, so no older depth resurrects
+    // behind the plane the colour replaced.
+    colour_written(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        0x5000,
+        32,
+        None,
+        None,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    assert_eq!(
+        depth_sample_lookup(
+            &sampled,
+            &pending,
+            &committed,
+            0x4000,
+            8,
+            4,
+            DepthPlane::Depth
+        ),
+        None
+    );
+    // Keeping a surface for a sample does not retire the
+    // committed hand-off at its address, and a later store
+    // retires the sampled surface it supersedes.
+    committed.record(key, 0x5000, 3, 256, &mut |p| destroyed.push(p));
+    sampled.stage(key, 0x5000, 1, 256, &mut |p| destroyed.push(p));
+    assert_eq!(committed.peek(&key), Some(&3));
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        key,
+        0x5000,
+        4,
+        256,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    assert_eq!(sampled.peek(&key), None);
+    assert_eq!(
+        depth_sample_lookup(
+            &sampled,
+            &pending,
+            &committed,
+            0x5000,
+            8,
+            4,
+            DepthPlane::Stencil
+        )
+        .map(|(source, _, payload)| (source, *payload)),
+        Some((DepthSampleSource::Pending, 4))
+    );
+}
