@@ -391,10 +391,11 @@ impl GxmSceneRenderer {
             },
         )
         .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
-        // The wgpu renderer may have enabled native f16 globally; this
-        // device enabled no such feature, so an f16 module refuses
-        // rather than failing shader creation.
-        if linked.wgsl.contains("enable f16") {
+        // A module linked for the native f16 arm refuses on
+        // a device without the feature rather than failing
+        // shader creation; the memo keys on the arm, so
+        // this only fires if the arm changed under us.
+        if !device.shader_float16() && linked.wgsl.contains("enable f16") {
             return refuse_detail(IneligibleReason::LinkFailed, "linked module enables f16".to_string());
         }
         // A destination read the dual-source lowering did

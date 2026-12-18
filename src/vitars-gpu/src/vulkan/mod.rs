@@ -226,7 +226,10 @@ fn open_instance(extensions: &[&'static CStr]) -> Result<Instance, VulkanError> 
         .application_name(app_name)
         .application_version(vk::make_api_version(0, 0, 1, 0))
         .engine_name(app_name)
-        .api_version(vk::API_VERSION_1_0);
+        // Declare the newest version this code uses that the
+        // loader offers: features2 queries need 1.1, and
+        // declaring past the loader fails instance creation.
+        .api_version(loader_version.min(vk::API_VERSION_1_3));
     let create_info = vk::InstanceCreateInfo::default()
         .application_info(&app_info)
         .enabled_extension_names(&extension_names);
@@ -316,6 +319,11 @@ pub struct Device {
     /// by the knob: a destination-reading draw then blends in
     /// the ROP instead of splitting the pass for a copy.
     dual_src_blend: bool,
+    /// Native shader float16 enabled on this device and
+    /// allowed by the knob: f16 stores narrow through the
+    /// language's own conversion instead of the portable
+    /// bit arithmetic inlined at every store.
+    shader_float16: bool,
 }
 
 impl Device {
@@ -344,23 +352,24 @@ impl Device {
         let graphics_family = candidate
             .graphics_family
             .expect("selection only picks a graphics family");
-        if !extensions.is_empty() {
-            // SAFETY: physical came from this instance's enumeration.
-            let offered = match unsafe {
-                instance.instance.enumerate_device_extension_properties(physical)
-            } {
-                Ok(offered) => offered,
-                Err(error) => return Err((Box::new(instance), error.into())),
-            };
-            if let Err(error) = require_extensions(
-                offered.iter().map(|p| p.extension_name_as_c_str().unwrap_or(c"")),
-                extensions,
-            ) {
-                return Err((Box::new(instance), error));
-            }
+        // SAFETY: physical came from this instance's enumeration.
+        let offered = match unsafe {
+            instance.instance.enumerate_device_extension_properties(physical)
+        } {
+            Ok(offered) => offered,
+            Err(error) => return Err((Box::new(instance), error.into())),
+        };
+        if let Err(error) = require_extensions(
+            offered.iter().map(|p| p.extension_name_as_c_str().unwrap_or(c"")),
+            extensions,
+        ) {
+            return Err((Box::new(instance), error));
         }
-        let extension_names: Vec<*const std::ffi::c_char> =
-            extensions.iter().map(|name| name.as_ptr()).collect();
+        let offers = |name: &CStr| {
+            offered
+                .iter()
+                .any(|p| p.extension_name_as_c_str().is_ok_and(|n| n == name))
+        };
 
         // Dual-source blending, where the device offers it:
         // the wgpu chain lowers a linear destination read to
@@ -382,6 +391,53 @@ impl Device {
             && vitars_platform::knobs::var("VITARS_GXP_DUAL_SOURCE")
                 .map(|v| v.trim() != "0")
                 .unwrap_or(true);
+        // Native shader float16, where the device offers
+        // it: guest fragment programs are mostly f16, and
+        // without the feature every f16 store narrows
+        // through portable bit arithmetic inlined per
+        // store, where the wgpu chain uses the language's
+        // own conversion. The feature query needs
+        // Vulkan 1.1; below 1.2 it also needs its
+        // extension enabled. The knob is the wgpu chain's
+        // own arm back to the portable narrowing.
+        // The usable version is the lesser of what the
+        // instance declared and what the device offers:
+        // the 1.2 promotion only counts where both reach it.
+        let effective_version = instance
+            .loader_version
+            .min(vk::API_VERSION_1_3)
+            .min(candidate.api_version);
+        let float16_offered = effective_version >= vk::API_VERSION_1_1
+            && (effective_version >= vk::API_VERSION_1_2
+                || offers(vk::KHR_SHADER_FLOAT16_INT8_NAME))
+            && {
+                let mut float16 =
+                    vk::PhysicalDeviceShaderFloat16Int8Features::default();
+                let mut features2 = vk::PhysicalDeviceFeatures2::default()
+                    .push_next(&mut float16);
+                // SAFETY: physical came from this instance's
+                // enumeration, the instance declared 1.1 or
+                // newer above, and features2 with its chain
+                // outlives the call.
+                unsafe {
+                    instance
+                        .instance
+                        .get_physical_device_features2(physical, &mut features2)
+                };
+                float16.shader_float16 == vk::TRUE
+            };
+        let shader_float16 = float16_offered
+            && vitars_platform::knobs::var("VITARS_GXP_NATIVE_F16")
+                .map(|v| v.trim() != "0")
+                .unwrap_or(true);
+        let mut extension_names: Vec<*const std::ffi::c_char> =
+            extensions.iter().map(|name| name.as_ptr()).collect();
+        if shader_float16 && effective_version < vk::API_VERSION_1_2 {
+            extension_names.push(vk::KHR_SHADER_FLOAT16_INT8_NAME.as_ptr());
+        }
+        let mut float16_features =
+            vk::PhysicalDeviceShaderFloat16Int8Features::default()
+                .shader_float16(shader_float16);
         let enabled = vk::PhysicalDeviceFeatures::default()
             .dual_src_blend(dual_src_blend);
         let priorities = [1.0f32];
@@ -389,10 +445,17 @@ impl Device {
             .queue_family_index(graphics_family)
             .queue_priorities(&priorities);
         let queue_infos = [queue_info];
-        let create_info = vk::DeviceCreateInfo::default()
+        let mut create_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&extension_names)
             .enabled_features(&enabled);
+        // Chain the feature struct only where it is valid:
+        // core at effective 1.2, or behind the extension
+        // enabled above. Elsewhere its mere presence in
+        // the chain is invalid, feature off or not.
+        if shader_float16 {
+            create_info = create_info.push_next(&mut float16_features);
+        }
         // SAFETY: physical came from this instance's enumeration, and
         // create_info with everything it borrows outlives the call. On
         // failure the instance returns to the caller, still alive.
@@ -414,6 +477,24 @@ impl Device {
             // is built.
             vitars_shader::module::set_dual_source_blend(true);
         }
+        // The f16 narrowing arm, set before any program is
+        // linked on this device: the link memo keys on the
+        // arm, so a module linked for the other arm is
+        // never served here. Set either way, so falling
+        // back to a device without the feature cannot
+        // inherit this one's arm.
+        vitars_shader::wgsl::set_native_f16(shader_float16);
+        tracing::info!(
+            target: "vitars::gxm",
+            "gxm vulkan: shader float16 {}",
+            if shader_float16 {
+                "ON (native f16 narrowing)"
+            } else if float16_offered {
+                "OFF (knob)"
+            } else {
+                "OFF (no feature)"
+            }
+        );
         Ok(Self {
             device,
             instance,
@@ -425,6 +506,7 @@ impl Device {
             format_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             features_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             dual_src_blend,
+            shader_float16,
         })
     }
 
@@ -439,6 +521,11 @@ impl Device {
     /// Whether this device blends from a second source.
     pub(crate) fn dual_src_blend(&self) -> bool {
         self.dual_src_blend
+    }
+
+    /// Whether this device narrows f16 stores natively.
+    pub(crate) fn shader_float16(&self) -> bool {
+        self.shader_float16
     }
 
     pub fn loader_version(&self) -> u32 {

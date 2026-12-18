@@ -232,7 +232,15 @@ pub(crate) fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, VulkanError> {
     .validate(&module)
     .map_err(|e| VulkanError::Shader(e.to_string()))?;
     let mut options = naga::back::spv::Options {
-        lang_version: (1, 0),
+        // Float16 types need SPIR-V 1.3, which a device
+        // offering shader float16 (Vulkan 1.1 or newer)
+        // accepts; everything else stays at the 1.0 floor
+        // every device here was opened against.
+        lang_version: if wgsl.contains("enable f16") {
+            (1, 3)
+        } else {
+            (1, 0)
+        },
         ..Default::default()
     };
     options
@@ -2052,6 +2060,25 @@ mod tests {
         assert!(
             words.windows(4).any(|w| w[0] >> 16 == 4 && w[0] & 0xffff == 71 && w[2] == 32 && w[3] == 1),
             "no Index 1 decoration in {words:x?}"
+        );
+    }
+
+    #[test]
+    fn f16_wgsl_carries_the_float16_capability() {
+        // The native narrowing arm is only usable if the
+        // module the driver gets declares Float16; without
+        // the capability the feature enablement is inert.
+        let words = wgsl_to_spirv(
+            "enable f16;\n\
+             @vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+             @fragment fn fs_main(@location(0) v: f32) -> @location(0) vec4<f32> { \
+                 return vec4<f32>(f32(f16(v))); }",
+        )
+        .expect("f16 WGSL translates");
+        // OpCapability (17), capability Float16 (9).
+        assert!(
+            words.windows(2).any(|w| w[0] >> 16 == 2 && w[0] & 0xffff == 17 && w[1] == 9),
+            "no Float16 capability in {words:x?}"
         );
     }
 

@@ -427,7 +427,11 @@ pub struct PatcherPair {
     pub attrs: Vec<(u32, u8, u8)>,
 }
 
-pub(super) type MemoEntry = (std::sync::Arc<[u8]>, std::sync::Arc<[u8]>, LinkOptions, Result<std::sync::Arc<LinkedProgram>, LinkError>);
+/// The last key field is the native-f16 arm the module was
+/// linked under: the arm is a global the renderer sets from
+/// its device, and a module linked for one arm must never
+/// be served to a device on the other.
+pub(super) type MemoEntry = (std::sync::Arc<[u8]>, std::sync::Arc<[u8]>, LinkOptions, bool, Result<std::sync::Arc<LinkedProgram>, LinkError>);
 
 /// Translations by `(vertex blob, fragment blob, options)` - see [`link_programs_memo`].
 pub(super) static LINK_MEMO: std::sync::Mutex<Option<std::collections::HashMap<(u64, u64), Vec<MemoEntry>>>> =
@@ -465,10 +469,10 @@ pub(super) fn blob_hash(b: &[u8]) -> u64 {
 pub(super) fn memo_find(v: &[u8], f: &[u8], opts: &LinkOptions) -> Option<Result<std::sync::Arc<LinkedProgram>, LinkError>> {
     let key = (blob_hash(v), blob_hash(f));
     let g = LINK_MEMO.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref()?.get(&key)?.iter().find(|e| &*e.0 == v && &*e.1 == f && &e.2 == opts).map(|e| e.3.clone())
+    g.as_ref()?.get(&key)?.iter().find(|e| &*e.0 == v && &*e.1 == f && &e.2 == opts && e.3 == crate::wgsl::native_f16_arm()).map(|e| e.4.clone())
 }
 
-pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, r: Result<std::sync::Arc<LinkedProgram>, LinkError>) {
+pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, arm: bool, r: Result<std::sync::Arc<LinkedProgram>, LinkError>) {
     let key = (blob_hash(v), blob_hash(f));
     let mut g = LINK_MEMO.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(Default::default);
@@ -477,10 +481,10 @@ pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, r: Result<std::s
         LINK_MEMO_LEN.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     let bucket = map.entry(key).or_default();
-    if bucket.iter().any(|e| &*e.0 == v && &*e.1 == f && e.2 == opts) {
+    if bucket.iter().any(|e| &*e.0 == v && &*e.1 == f && e.2 == opts && e.3 == arm) {
         return;
     }
-    bucket.push((v.into(), f.into(), opts, r));
+    bucket.push((v.into(), f.into(), opts, arm, r));
     LINK_MEMO_LEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -502,8 +506,14 @@ pub fn link_programs_memo(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Re
         MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return r;
     }
+    // The arm emission will read, captured before linking:
+    // if a device creation flips it mid-link, the module
+    // may mix arms and must not be memoised under either.
+    let arm = crate::wgsl::native_f16_arm();
     let r = link_programs_with(vbytes, fbytes, opts.clone()).map(std::sync::Arc::new);
-    memo_store(vbytes, fbytes, opts, r.clone());
+    if crate::wgsl::native_f16_arm() == arm {
+        memo_store(vbytes, fbytes, opts, arm, r.clone());
+    }
     r
 }
 
@@ -516,10 +526,13 @@ pub fn prelink(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions, now_ms: fn() -> 
         return;
     }
     let t0 = now_ms();
+    let arm = crate::wgsl::native_f16_arm();
     let r = link_programs_with(vbytes, fbytes, opts.clone()).map(std::sync::Arc::new);
     PRELINK_US.fetch_add(((now_ms() - t0).max(0.0) * 1000.0) as u64, std::sync::atomic::Ordering::Relaxed);
     PRELINK_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    memo_store(vbytes, fbytes, opts, r);
+    if crate::wgsl::native_f16_arm() == arm {
+        memo_store(vbytes, fbytes, opts, arm, r);
+    }
 }
 
 /// Why a draw-time lookup for these inputs would MISS: `None` on a hit, else either "never
