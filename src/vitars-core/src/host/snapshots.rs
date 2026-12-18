@@ -115,7 +115,9 @@ impl TextureSnapshots {
             if untouched
                 && stamp_verify()
                 && let Some(p) = retained.as_ref()
-                && ctx.borrow_bytes(addr, len).is_some_and(|live| live != &p[..])
+                && ctx
+                    .borrow_bytes(addr, len)
+                    .is_some_and(|live| live != &p[..])
             {
                 report_unstamped_change(ctx, addr, len, p);
             }
@@ -130,7 +132,7 @@ impl TextureSnapshots {
                 // of 1 and decline to renumber every time - MEASURED: 3 wraps and 0
                 // renumberings per 30-present window, with the whole mechanism inert.
                 let current = retained.clone().expect("set whenever an entry exists");
-                self.restamp(addr, len);
+                self.restamp(ctx, addr, len);
                 return current;
             }
             dirty_page_census(ctx, addr, len, &self.stamps);
@@ -150,14 +152,14 @@ impl TextureSnapshots {
             if let Some(current) = self.reread_dirty_runs(ctx, addr, len, retained.as_ref()) {
                 match current {
                     Reread::Unchanged(p) => {
-                        self.restamp(addr, len);
+                        self.restamp(ctx, addr, len);
                         return p;
                     }
                     Reread::Changed(bytes) => {
                         self.mutable.insert((addr, len));
                         crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
                         self.insert(addr, len, bytes.clone());
-                        self.restamp(addr, len);
+                        self.restamp(ctx, addr, len);
                         return bytes;
                     }
                 }
@@ -186,7 +188,7 @@ impl TextureSnapshots {
                     // so stamp them: without this the shortcut above could never take
                     // hold for a texture whose stamp was dropped (a wrapped epoch, a
                     // cleared cache), and it would pay the full compare for ever.
-                    self.restamp(addr, len);
+                    self.restamp(ctx, addr, len);
                     return current;
                 }
                 // Seen to change ONCE is enough to keep it on the per-scene cadence for
@@ -225,13 +227,13 @@ impl TextureSnapshots {
         if let Some(p) = retained
             && bytes_eq(&raw, &p)
         {
-            self.restamp(addr, len);
+            self.restamp(ctx, addr, len);
             return p;
         }
         let bytes: Arc<[u8]> = raw;
         crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
         self.insert(addr, len, bytes.clone());
-        self.restamp(addr, len);
+        self.restamp(ctx, addr, len);
         bytes
     }
 
@@ -352,9 +354,10 @@ impl TextureSnapshots {
         })
     }
 
-    pub(super) fn restamp(&mut self, addr: u32, len: usize) {
+    pub(super) fn restamp(&mut self, ctx: &GuestCtx, addr: u32, len: usize) {
         if self.scene_stamp != 0 {
             self.stamps.insert((addr, len), self.scene_stamp);
+            ctx.protect_range(addr, len);
         }
     }
 
@@ -402,8 +405,19 @@ impl TextureSnapshots {
                 self.stamps.clear();
                 self.vertex_stamps.clear();
                 self.index_stamps.clear();
+                self.gather_memo.clear();
+                self.gather_memo_bytes = 0;
+                self.instanced_memo.clear();
+                self.instanced_memo_bytes = 0;
+                self.window_entries.clear();
+                self.window_bytes = 0;
+                // The scene's armed stamp predates the wrap:
+                // recording it again would name an epoch no
+                // later store can reach. Re-arm on next use.
+                self.scene_stamp = 0;
             }
             self.stamps.insert((addr, len), stamp);
+            ctx.protect_range(addr, len);
         }
     }
 
@@ -508,6 +522,7 @@ impl TextureSnapshots {
     /// only on the rarer path that actually memoises, and clones itself there.
     pub(super) fn gather_spans_into(
         out: &mut Vec<(u32, usize, u32, u32)>,
+        layout: &RowLayout,
         streams: &[VertexStreamInfo],
         bound_streams: &[u32],
         base: &[u32],
@@ -523,12 +538,20 @@ impl TextureSnapshots {
                 .map(|(si, st)| {
                     let buf = bound_streams.get(si).copied().unwrap_or(0);
                     let dst = base.get(si).copied().unwrap_or(0);
+                    // A row read covers the attribute extent, which
+                    // can pass the stride and the column.
+                    let row_len = Self::pieces_of(layout.pieces(), si)
+                        .iter()
+                        .map(|p| p.src as usize + p.len as usize)
+                        .max()
+                        .unwrap_or(0)
+                        .max(st.column as usize);
                     if st.per_instance || st.stride == 0 {
-                        (buf, st.column as usize, dst, st.column)
+                        (buf, row_len, dst, st.column)
                     } else {
                         (
                             buf.wrapping_add(first.wrapping_mul(st.stride)),
-                            (last - first) as usize * st.stride as usize + st.column as usize,
+                            (last - first) as usize * st.stride as usize + row_len,
                             dst,
                             st.column,
                         )
@@ -541,7 +564,9 @@ impl TextureSnapshots {
     /// proves the guest has not written it since, else re-read - handing back the SAME buffer
     /// when the bytes are unchanged, so everything keyed on the window's identity downstream
     /// (the renderer's per-pass push memo) keeps hitting.
-    pub(super) fn get_or_read_window(&mut self, ctx: &GuestCtx, addr: u32, len: usize) -> Arc<[u8]> {
+    pub(super) fn get_or_read_window(
+        &mut self, ctx: &GuestCtx, addr: u32, len: usize,
+    ) -> Arc<[u8]> {
         if len == 0 {
             return Arc::from(&[][..]);
         }
@@ -562,6 +587,7 @@ impl TextureSnapshots {
             && bytes_eq(live, held)
         {
             *st = self.scene_stamp;
+            ctx.protect_range(addr, len);
             crate::perf::note_hit(crate::perf::Phase::WindowHitCompare);
             return held.clone();
         }
@@ -572,10 +598,12 @@ impl TextureSnapshots {
         if let Some((held, st)) = self.window_entries.get_mut(&key) {
             if bytes_eq(&raw, held) {
                 *st = stamp;
+                ctx.protect_range(addr, len);
                 return held.clone();
             }
             *held = raw.clone();
             *st = stamp;
+            ctx.protect_range(addr, len);
             return raw;
         }
         // Bounded by the vertex budget, shed whole: windows are kilobytes and a clear costs
@@ -586,6 +614,7 @@ impl TextureSnapshots {
         }
         self.window_bytes += len;
         self.window_entries.insert(key, (raw.clone(), stamp));
+        ctx.protect_range(addr, len);
         raw
     }
 
@@ -630,15 +659,19 @@ impl TextureSnapshots {
     /// Held per `(addr, len)` and handed back as the SAME buffer while the cover and the
     /// uncovered bytes are unchanged, so a repeat costs a compare of the uncovered bytes - none,
     /// for a window wholly on the target.
-    pub(super) fn get_or_read_covered_window(&mut self, ctx: &GuestCtx, addr: u32, len: usize, cover: &[(u32, u32)]) -> Arc<[u8]> {
+    pub(super) fn get_or_read_covered_window(
+        &mut self, ctx: &GuestCtx, addr: u32, len: usize, cover: &[(u32, u32)],
+    ) -> Arc<[u8]> {
         if len == 0 {
             return Arc::from(&[][..]);
         }
         if let Some(e) = self.covered_windows.get(&(addr, len))
             && e.cover == cover
-            && uncovered(len, cover).all(|(s, t)| match ctx.borrow_bytes(addr.wrapping_add(s as u32), t - s) {
+            && uncovered(len, cover).all(|(s, t)| {
+                match ctx.borrow_bytes(addr.wrapping_add(s as u32), t - s) {
                 Some(live) => live == &e.bytes[s..t],
                 None => ctx.read_bytes(addr.wrapping_add(s as u32), t - s) == e.bytes[s..t],
+                }
             })
         {
             return e.bytes.clone();
@@ -659,17 +692,21 @@ impl TextureSnapshots {
         }
         if let Some(old) = self.covered_windows.insert(
             (addr, len),
-            CoveredWindow { cover: cover.to_vec(), bytes: bytes.clone(), blank },
+            CoveredWindow { cover: cover.to_vec(), bytes: bytes.clone(), blank,
+            },
         ) {
             self.covered_by_ptr.remove(&(old.bytes.as_ptr() as usize));
         }
-        self.covered_by_ptr.insert(bytes.as_ptr() as usize, (addr, len));
+        self.covered_by_ptr
+            .insert(bytes.as_ptr() as usize, (addr, len));
         bytes
     }
 
     /// [`Self::get_or_read_covered_window`]'s read, without the memo: `cover` zero, the rest
     /// read from guest memory.
-    pub(super) fn read_covered_window(ctx: &GuestCtx, addr: u32, len: usize, cover: &[(u32, u32)]) -> Arc<[u8]> {
+    pub(super) fn read_covered_window(
+        ctx: &GuestCtx, addr: u32, len: usize, cover: &[(u32, u32)],
+    ) -> Arc<[u8]> {
         let mut arc = unsafe {
             // SAFETY: a zeroed byte is an initialised byte.
             Arc::<[std::mem::MaybeUninit<u8>]>::assume_init(Arc::new_zeroed_slice(len))
@@ -697,7 +734,9 @@ impl TextureSnapshots {
     /// The resolve's re-read of a covered window: its uncovered bytes again when they were
     /// blank at the draw (the rule [`window_wants_reread`] applies to every window), else the
     /// same buffer. `None` for a window that is not a covered one.
-    pub(super) fn reread_covered_window(&mut self, ctx: &GuestCtx, bytes: &Arc<[u8]>) -> Option<Arc<[u8]>> {
+    pub(super) fn reread_covered_window(
+        &mut self, ctx: &GuestCtx, bytes: &Arc<[u8]>,
+    ) -> Option<Arc<[u8]>> {
         let (addr, len) = self.covered_window_entry(bytes)?;
         let e = self.covered_windows.get(&(addr, len))?;
         if !e.blank {
@@ -727,7 +766,11 @@ impl TextureSnapshots {
     /// File a gather under `key`, stamped with the current scene epoch, evicting the coldest
     /// entries past the vertex budget. Nothing is filed without a scene stamp: without the
     /// dirty map there is no proof to offer later.
-    pub(super) fn gather_memo_file(&mut self, key: GatherKey, gather: Option<Arc<[u32]>>, result: Arc<[u8]>) {
+    pub(super) fn gather_memo_file(
+        &mut self,
+        ctx: &GuestCtx,
+        key: GatherKey, gather: Option<Arc<[u32]>>, result: Arc<[u8]>,
+    ) {
         if self.scene_stamp == 0 {
             return;
         }
@@ -750,6 +793,9 @@ impl TextureSnapshots {
             }
         }
         let stamp = self.scene_stamp;
+        for &(a, l, _, _) in &key.spans {
+            ctx.protect_range(a, l);
+        }
         let stamps = key
             .spans
             .iter()
@@ -876,7 +922,7 @@ impl TextureSnapshots {
             // out of `self` and put back because the memo probe below borrows `self` mutably;
             // the guest cannot run inside a host call, so nothing can observe the gap.
             let mut key = std::mem::take(&mut self.gather_key_scratch);
-            Self::gather_spans_into(&mut key.spans, streams, bound_streams, base, rows);
+            Self::gather_spans_into(&mut key.spans, layout, streams, bound_streams, base, rows);
             key.stride = stride;
             key.layout = layout.key;
             key.gather = (gather.as_ptr() as usize, gather.len());
@@ -895,7 +941,7 @@ impl TextureSnapshots {
                 });
             self.interleave_scratch = vertices;
             if seen_before {
-                self.gather_memo_file(key.clone(), Some(gather.clone()), interned.clone());
+                self.gather_memo_file(ctx, key.clone(), Some(gather.clone()), interned.clone());
             }
             self.gather_key_scratch = key;
             return interned;
@@ -919,7 +965,7 @@ impl TextureSnapshots {
         }
         let rows = (idx.first_vertex, idx.first_vertex + idx.vertex_count - 1);
         let mut key = std::mem::take(&mut self.gather_key_scratch);
-        Self::gather_spans_into(&mut key.spans, streams, bound_streams, base, rows);
+        Self::gather_spans_into(&mut key.spans, layout, streams, bound_streams, base, rows);
         key.stride = stride;
         key.layout = layout.key;
         key.gather = (0, 0);
@@ -951,7 +997,7 @@ impl TextureSnapshots {
             });
         self.interleave_scratch = vertices;
         if seen_before {
-            self.gather_memo_file(key.clone(), None, interned.clone());
+            self.gather_memo_file(ctx, key.clone(), None, interned.clone());
         }
         self.gather_key_scratch = key;
         interned
@@ -1194,6 +1240,9 @@ impl TextureSnapshots {
                     self.instanced_memo.remove(&k);
                     self.instanced_memo_bytes = self.instanced_memo_bytes.saturating_sub(c);
                 }
+            }
+            for &(a, l, _) in &stamps {
+                ctx.protect_range(a, l);
             }
             let prev = self.instanced_memo.insert(
                 key.clone(),
@@ -1573,7 +1622,9 @@ impl TextureSnapshots {
         vertices
     }
 
-    pub(super) fn get_or_read_vertices(&mut self, ctx: &GuestCtx, addr: u32, len: usize) -> Arc<[u8]> {
+    pub(super) fn get_or_read_vertices(
+        &mut self, ctx: &GuestCtx, addr: u32, len: usize,
+    ) -> Arc<[u8]> {
         let _owner = vitars_platform::heap::owner_scope(vitars_platform::heap::Owner::GeometrySnapshot);
         if len == 0 {
             return Arc::from(&[][..]);
@@ -1605,7 +1656,7 @@ impl TextureSnapshots {
             && bytes_eq(live, p)
         {
             let same = p.clone();
-            self.stamp_vertices(addr, len);
+            self.stamp_vertices(ctx, addr, len);
             return same;
         }
         // Straight into an `Arc` - see `read_bytes_arc` for the pass this saves on a path
@@ -1620,7 +1671,7 @@ impl TextureSnapshots {
             && bytes_eq(&raw, p)
         {
             let same = p.clone();
-            self.stamp_vertices(addr, len);
+            self.stamp_vertices(ctx, addr, len);
             return same;
         }
         // ...and the same bytes held under a DIFFERENT address, which is what a title that
@@ -1712,7 +1763,7 @@ impl TextureSnapshots {
             }
             self.vertex_content_bytes += bytes.len();
         }
-        self.stamp_vertices(addr, len);
+        self.stamp_vertices(ctx, addr, len);
         bytes
     }
 
@@ -1785,6 +1836,10 @@ impl TextureSnapshots {
                     })
             });
             if unchanged {
+                if self.scene_stamp != 0 {
+                    self.index_stamps.insert(key, self.scene_stamp);
+                    ctx.protect_range(addr, len);
+                }
                 return v.clone();
             }
         }
@@ -1863,6 +1918,7 @@ impl TextureSnapshots {
         self.index_bytes += value.held_bytes();
         if self.scene_stamp != 0 {
             self.index_stamps.insert(key, self.scene_stamp);
+            ctx.protect_range(addr, len);
         }
         value
     }
@@ -1872,7 +1928,9 @@ impl TextureSnapshots {
     /// leave a range out of its table when the read it would feed is never going to happen.
     /// `ctx.dirty_since` here must be the OVERLAY's (answered from the stamp copy), or every
     /// probe is the crossing the table exists to avoid.
-    pub(super) fn indices_cached(&self, ctx: &GuestCtx, addr: u32, len: usize, elem: usize) -> bool {
+    pub(super) fn indices_cached(
+        &self, ctx: &GuestCtx, addr: u32, len: usize, elem: usize,
+    ) -> bool {
         let key = (addr, len, elem);
         self.index_entries.contains_key(&key)
             && matches!(self.index_stamps.get(&key), Some(&s) if ctx.dirty_since(addr, len, s) == Some(false))
@@ -1900,9 +1958,10 @@ impl TextureSnapshots {
     }
 
     /// Record that a vertex snapshot's bytes are current as of this scene. See [`Self::restamp`].
-    pub(super) fn stamp_vertices(&mut self, addr: u32, len: usize) {
+    pub(super) fn stamp_vertices(&mut self, ctx: &GuestCtx, addr: u32, len: usize) {
         if self.scene_stamp != 0 {
             self.vertex_stamps.insert((addr, len), self.scene_stamp);
+            ctx.protect_range(addr, len);
         }
     }
 
@@ -2770,7 +2829,9 @@ mod covered_window_tests {
         let gaps = |len, cover: &[(u32, u32)]| uncovered(len, cover).collect::<Vec<_>>();
         assert_eq!(gaps(100, &[]), vec![(0, 100)]);
         assert_eq!(gaps(100, &[(0, 100)]), vec![]);
-        assert_eq!(gaps(100, &[(8, 16), (40, 48)]), vec![(0, 8), (16, 40), (48, 100)]);
+        assert_eq!(
+            gaps(100, &[(8, 16), (40, 48)]), vec![(0, 8), (16, 40), (48, 100)]
+        );
         assert_eq!(gaps(100, &[(0, 60), (60, 200)]), vec![]);
         assert_eq!(gaps(100, &[(20, 200)]), vec![(0, 20)]);
     }

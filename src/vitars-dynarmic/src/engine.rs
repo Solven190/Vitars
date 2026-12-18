@@ -46,10 +46,10 @@
 //! callback-only model unchanged.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use vitars_core::host_calls::{GuestMemory as RuntimeMemory, SliceMemory};
+use vitars_core::host_calls::{GuestMemory as RuntimeMemory, SliceMemory, dirty_runs_from_pages};
 use vitars_core::sched::{FiberEnd, GuestEngine, GuestThread, Stop, ThreadHandle, ThreadStep};
 use vitars_core::{ImportDispatch, Reentry, SvcOutcome};
 
@@ -185,6 +185,119 @@ fn touches_code_page(code_pages: &[AtomicU64], base: u32, addr: u32, len: usize)
     })
 }
 
+/// Guest-store tracking for the snapshot layer: one epoch byte
+/// per guest page, the same map the core's `GuestMemory` stamp
+/// contract describes. Guest stores through the page table
+/// bypass every callback, so a range the host has proved
+/// current is protected by unmapping its pages; the first
+/// access to a protected page stamps it at the current epoch
+/// and remaps it (a load stamps too - conservative, and the
+/// re-read it costs is one page). Pages never protected need
+/// no stamp: no proof covers them. Host writes stamp directly.
+struct DirtyTracker {
+    stamps: Vec<AtomicU8>,
+    protected: Vec<AtomicBool>,
+    epoch: AtomicU8,
+}
+
+impl DirtyTracker {
+    fn new(mem_len: usize) -> Self {
+        let pages = mem_len.div_ceil(CODE_PAGE_BYTES);
+        Self {
+            stamps: (0..pages).map(|_| AtomicU8::new(0)).collect(),
+            protected: (0..pages).map(|_| AtomicBool::new(false)).collect(),
+            epoch: AtomicU8::new(1),
+        }
+    }
+
+    fn page_range(&self, off: usize, len: usize) -> Option<(usize, usize)> {
+        if len == 0 || self.stamps.is_empty() {
+            return None;
+        }
+        let first = off / CODE_PAGE_BYTES;
+        let last = ((off + len - 1) / CODE_PAGE_BYTES).min(self.stamps.len() - 1);
+        (first <= last).then_some((first, last))
+    }
+
+    fn stamp_range(&self, off: usize, len: usize) {
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        if let Some((first, last)) = self.page_range(off, len) {
+            for page in first..=last {
+                self.stamps[page].store(epoch, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
+        if len == 0 {
+            return Some(false);
+        }
+        let (first, last) = self.page_range(off, len)?;
+        // One page below too: a store stamps the page it starts
+        // in and may reach into the next.
+        let first = first.saturating_sub(1);
+        Some(
+            self.stamps[first..=last]
+                .iter()
+                .any(|s| s.load(Ordering::Relaxed) >= stamp),
+        )
+    }
+
+    fn dirty_runs_since(
+        &self,
+        off: usize,
+        len: usize,
+        stamp: u8,
+        out: &mut Vec<(usize, usize)>,
+    ) -> Option<()> {
+        if len == 0 {
+            return Some(());
+        }
+        let (first, last) = self.page_range(off, len)?;
+        dirty_runs_from_pages(
+            first,
+            last,
+            off,
+            len,
+            stamp,
+            |page| {
+                self.stamps
+                    .get(page)
+                    .map_or(0, |s| s.load(Ordering::Relaxed))
+            },
+            out,
+        );
+        Some(())
+    }
+
+    fn bump_epoch(&self) -> Option<(u8, bool)> {
+        let next = self.epoch.load(Ordering::Relaxed).wrapping_add(1);
+        if next == 0 || next == u8::MAX {
+            for s in &self.stamps {
+                s.store(0, Ordering::Relaxed);
+            }
+            self.epoch.store(1, Ordering::Relaxed);
+            return Some((1, true));
+        }
+        self.epoch.store(next, Ordering::Relaxed);
+        Some((next, false))
+    }
+
+    fn rebase_epoch(&self, floor: u8) -> Option<u8> {
+        for s in &self.stamps {
+            let v = s.load(Ordering::Relaxed);
+            s.store(
+                if v >= floor { v - floor + 1 } else { 0 },
+                Ordering::Relaxed,
+            );
+        }
+        let cur = self.epoch.load(Ordering::Relaxed);
+        let next = if cur >= floor { cur - floor + 1 } else { 1 };
+        self.epoch.store(next, Ordering::Relaxed);
+        Some(next)
+    }
+}
+
 struct Shared<H> {
     host: Arc<Mutex<H>>,
     mem: Mutex<Vec<u8>>,
@@ -200,6 +313,11 @@ struct Shared<H> {
     /// allocated once and never resized, and every backend holds
     /// an `Arc` clone so the table outlives its Jit.
     page_table: Option<Arc<PageTable>>,
+    /// Guest-store stamps and page protection (see
+    /// [`DirtyTracker`]). Without a page table every access
+    /// already callbacks, and the tracker still answers: the
+    /// callback stamps protected pages the same way.
+    dirty: DirtyTracker,
     externs: HashMap<u32, u32>,
     redirects: HashMap<u32, (u32, bool)>,
     thumb_entries: bool,
@@ -238,6 +356,25 @@ impl<H> Shared<H> {
         self.with_handles(|h| h.clear_cache());
     }
 
+    /// Protect rebased `[off, off + len)` for the snapshot
+    /// layer: unmap its whole pages so the next guest access
+    /// callbacks and stamps. Code pages stay unmapped already
+    /// and are never remapped; a partial last page is already
+    /// unmapped. Without a page table nothing to unmap - the
+    /// callback path stamps protected pages itself.
+    fn protect_range(&self, off: usize, len: usize) {
+        let Some((first, last)) = self.dirty.page_range(off, len) else {
+            return;
+        };
+        for page in first..=last {
+            self.dirty.protected[page].store(true, Ordering::Relaxed);
+            if let Some(table) = &self.page_table {
+                let guest = self.base.wrapping_add((page * CODE_PAGE_BYTES) as u32);
+                table.unmap(guest);
+            }
+        }
+    }
+
     /// Apply the writes tracked since the last boundary. The common
     /// case (no code page touched) takes no lock at all.
     fn invalidate_dirty(&self, dirty: DirtyRanges) {
@@ -266,21 +403,65 @@ struct MemView<'a> {
     redirects: &'a HashMap<u32, (u32, bool)>,
     code_pages: &'a [AtomicU64],
     page_table: Option<&'a PageTable>,
+    dirty: &'a DirtyTracker,
     /// Writes to code pages this run; invalidated by the caller
     /// when the run returns, before anything executes again.
-    dirty: DirtyRanges,
+    code_dirty: DirtyRanges,
 }
 
 impl MemView<'_> {
+    /// First access to a protected page: stamp it at the
+    /// current epoch and remap it, unless it is a code page
+    /// (those stay unmapped so stores keep recording dirty
+    /// ranges; the stamp still lands on every access).
+    fn note_access(&self, off: usize, len: usize) {
+        let Some((first, last)) = self.dirty.page_range(off, len) else {
+            return;
+        };
+        for page in first..=last {
+            if !self.dirty.protected[page].load(Ordering::Relaxed) {
+                continue;
+            }
+            self.dirty.stamps[page]
+                .store(self.dirty.epoch.load(Ordering::Relaxed), Ordering::Relaxed);
+            let code = self
+                .code_pages
+                .get(page / 64)
+                .is_some_and(|w| w.load(Ordering::Relaxed) >> (page % 64) & 1 != 0);
+            if code {
+                continue;
+            }
+            self.dirty.protected[page].store(false, Ordering::Relaxed);
+            if let Some(table) = self.page_table {
+                let guest = self.base.wrapping_add((page * CODE_PAGE_BYTES) as u32);
+                // SAFETY: a whole page inside the guest region,
+                // which outlives every backend (see `new`); a
+                // partial last page was never mapped and its
+                // accesses keep faulting in the callbacks.
+                if (page + 1) * CODE_PAGE_BYTES <= self.bytes.len() {
+                    unsafe {
+                        table.map(
+                            guest,
+                            self.bytes.as_ptr().add(page * CODE_PAGE_BYTES) as *mut u8,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn slice(&self, addr: u32, len: usize) -> Result<&[u8], MemFault> {
         let off = addr.checked_sub(self.base).ok_or(MemFault)? as usize;
-        self.bytes.get(off..off + len).ok_or(MemFault)
+        let slice = self.bytes.get(off..off + len).ok_or(MemFault)?;
+        self.note_access(off, len);
+        Ok(slice)
     }
     fn slice_mut(&mut self, addr: u32, len: usize) -> Result<&mut [u8], MemFault> {
         let off = addr.checked_sub(self.base).ok_or(MemFault)? as usize;
+        self.note_access(off, len);
         let slice = self.bytes.get_mut(off..off + len).ok_or(MemFault)?;
         if touches_code_page(self.code_pages, self.base, addr, len) {
-            self.dirty.record(addr, len);
+            self.code_dirty.record(addr, len);
         }
         Ok(slice)
     }
@@ -295,15 +476,23 @@ struct HostMem<'a> {
     inner: SliceMemory<'a>,
     base: u32,
     code_pages: &'a [AtomicU64],
+    tracker: &'a DirtyTracker,
+    protect: &'a dyn Fn(usize, usize),
     dirty: DirtyRanges,
 }
 
 impl<'a> HostMem<'a> {
-    fn new(bytes: &'a mut [u8], base: u32, code_pages: &'a [AtomicU64]) -> Self {
+    fn new(
+        bytes: &'a mut [u8], base: u32, code_pages: &'a [AtomicU64],
+        tracker: &'a DirtyTracker,
+        protect: &'a dyn Fn(usize, usize),
+    ) -> Self {
         Self {
             inner: SliceMemory(bytes),
             base,
             code_pages,
+            tracker,
+            protect,
             dirty: DirtyRanges::default(),
         }
     }
@@ -318,6 +507,7 @@ impl RuntimeMemory for HostMem<'_> {
     }
     fn write(&mut self, off: usize, bytes: &[u8]) {
         self.inner.write(off, bytes);
+        self.tracker.stamp_range(off, bytes.len());
         if let Some(addr) = (off as u64)
             .checked_add(self.base as u64)
             .and_then(|a| u32::try_from(a).ok())
@@ -330,7 +520,31 @@ impl RuntimeMemory for HostMem<'_> {
         self.inner.borrow(off, len)
     }
     fn stamp_dirty_pages(&self, off: usize, len: usize) {
-        self.inner.stamp_dirty_pages(off, len);
+        self.tracker.stamp_range(off, len);
+    }
+    fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
+        self.tracker.dirty_since(off, len, stamp)
+    }
+    fn dirty_runs_since(
+        &self,
+        off: usize,
+        len: usize,
+        stamp: u8,
+        out: &mut Vec<(usize, usize)>,
+    ) -> Option<()> {
+        self.tracker.dirty_runs_since(off, len, stamp, out)
+    }
+    fn bump_dirty_epoch(&self) -> Option<(u8, bool)> {
+        self.tracker.bump_epoch()
+    }
+    fn dirty_epoch(&self) -> Option<u8> {
+        Some(self.tracker.epoch.load(Ordering::Relaxed))
+    }
+    fn rebase_dirty_epoch(&self, floor: u8) -> Option<u8> {
+        self.tracker.rebase_epoch(floor)
+    }
+    fn protect_range(&self, off: usize, len: usize) {
+        (self.protect)(off, len);
     }
 }
 
@@ -524,6 +738,9 @@ impl<H> DynarmicEngine<H> {
         };
         {
             let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+            // Stamp before the bytes land, under the lock, so no
+            // snapshot can take a clean proof over the new bytes.
+            self.shared.dirty.stamp_range(off, bytes.len());
             if let Some(dst) = mem.get_mut(off..off + bytes.len()) {
                 dst.copy_from_slice(bytes);
             } else {
@@ -661,6 +878,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 mem_len: mem.len(),
                 code_pages: (0..code_page_words).map(|_| AtomicU64::new(0)).collect(),
                 page_table,
+                dirty: DirtyTracker::new(mem.len()),
                 mem: Mutex::new(mem),
                 base,
                 externs: extern_map,
@@ -807,6 +1025,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 && dst.checked_add(len).is_some_and(|end| end <= mem.len())
             {
                 mem.copy_within(src..src + len, dst);
+                self.shared.dirty.stamp_range(dst, len);
                 drop(mem);
                 // Host write like any other: no thread may keep
                 // compiled blocks over the copied bytes.
@@ -1010,7 +1229,12 @@ impl<H: ImportDispatch> DynarmicThread<H> {
         let outcome = {
             let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
             host.set_current_thread(self.thid);
-            let mut slice = HostMem::new(mem_bytes, self.shared.base, &self.shared.code_pages);
+            let protect = |off: usize, len: usize| self.shared.protect_range(off, len);
+            let mut slice = HostMem::new(
+                mem_bytes, self.shared.base, &self.shared.code_pages,
+                &self.shared.dirty,
+                &protect,
+            );
             let outcome = host.dispatch(index, &mut regs, &mut vfp, &mut slice, self.shared.base);
             // Before the guest runs again: blocks covering anything
             // the service wrote into a code page are stale.
@@ -1164,7 +1388,8 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     redirects: &shared.redirects,
                     code_pages: &shared.code_pages,
                     page_table: shared.page_table.as_deref(),
-                    dirty: DirtyRanges::default(),
+                    dirty: &shared.dirty,
+                    code_dirty: DirtyRanges::default(),
                 };
                 let exit = self
                     .backend
@@ -1174,7 +1399,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                 // Guest stores into code pages this run: drop the
                 // stale blocks on every thread before the exit is
                 // handled and anything executes again.
-                shared.invalidate_dirty(view.dirty);
+                shared.invalidate_dirty(view.code_dirty);
                 exit
             };
             if !shared.first_exit_logged.load(Ordering::Relaxed)
@@ -1311,10 +1536,14 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         let mut regs = saved.regs;
                         regs[13] = self.stack_top;
                         {
+                            let protect =
+                                |off: usize, len: usize| self.shared.protect_range(off, len);
                             let mut slice = HostMem::new(
                                 &mut mem_guard,
                                 self.shared.base,
                                 &self.shared.code_pages,
+                                &self.shared.dirty,
+                                &protect,
                             );
                             call.seed(&mut regs, &mut slice, self.shared.base);
                             self.shared.invalidate_dirty(slice.dirty);
@@ -1473,8 +1702,13 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                 let saved = backend.state().clone();
                 let mut regs = saved.regs;
                 {
+                    let protect = |off: usize, len: usize| self.shared.protect_range(off, len);
                     let mut slice =
-                        HostMem::new(mem_bytes, self.shared.base, &self.shared.code_pages);
+                        HostMem::new(
+                        mem_bytes, self.shared.base, &self.shared.code_pages,
+                        &self.shared.dirty,
+                        &protect,
+                    );
                     call.seed(&mut regs, &mut slice, self.shared.base);
                     self.shared.invalidate_dirty(slice.dirty);
                 }

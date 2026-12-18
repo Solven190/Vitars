@@ -321,6 +321,20 @@ pub trait GuestMemory {
     /// nothing here would silently serve a stale stack buffer. A census of 13 titles found no
     /// GXM snapshot reading guest data on a stack, but the guarantee is this method, not that.
     fn stamp_dirty_pages(&self, off: usize, len: usize);
+
+    /// Watch rebased `[off, off + len)` for guest stores from now
+    /// on: the caller has just proved the bytes current and
+    /// recorded the epoch, and the next `dirty_since` answer
+    /// must account for every store the guest makes after this
+    /// call. A backing whose stores stamp themselves as they go
+    /// needs nothing here; one whose guest stores bypass its
+    /// callbacks (a JIT page table) arms its trap here. The
+    /// default does nothing, which is exact only for the first
+    /// kind - a backing that provides stamps must override it
+    /// or its answers are a lie.
+    fn protect_range(&self, off: usize, len: usize) {
+        let _ = (off, len);
+    }
 }
 
 /// Dirty-map page size exponent: a page is `1 << DIRTY_SHIFT` bytes. The host that
@@ -560,6 +574,9 @@ impl GuestMemory for PrefetchedMemory<'_> {
     }
     fn rebase_dirty_epoch(&self, floor: u8) -> Option<u8> {
         self.base.rebase_dirty_epoch(floor)
+    }
+    fn protect_range(&self, off: usize, len: usize) {
+        self.base.protect_range(off, len)
     }
 }
 
@@ -904,6 +921,14 @@ impl<'a> GuestCtx<'a> {
     pub fn stamp_dirty_pages(&self, addr: u32, len: usize) {
         if let Some(o) = self.offset(addr) {
             self.mem.stamp_dirty_pages(o, len);
+        }
+    }
+
+    /// Watch `[addr, addr + len)` for guest stores - see
+    /// [`GuestMemory::protect_range`].
+    pub fn protect_range(&self, addr: u32, len: usize) {
+        if let Some(o) = self.offset(addr) {
+            self.mem.protect_range(o, len);
         }
     }
 

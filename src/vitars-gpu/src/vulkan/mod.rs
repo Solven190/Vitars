@@ -33,7 +33,7 @@ mod swapchain;
 
 pub use draw::{draw_solid_colour, draw_textured_scene, SceneVertex};
 pub use gxm::{
-    GxmChainOutcome, GxmChainTarget, GxmDepthWriteback, GxmSceneOutcome, GxmSceneRenderer, IneligibleReason,
+    GxmChainOutcome, GxmChainTarget, GxmDepthWriteback, GxmFinalImage, GxmSceneOutcome, GxmSceneRenderer, IneligibleReason,
 };
 pub use swapchain::{PresentOutcome, PresentTransform, Presentation, Swapchain};
 

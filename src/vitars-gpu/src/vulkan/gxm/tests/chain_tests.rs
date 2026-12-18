@@ -39,8 +39,16 @@ fn chain_readbacks_name_only_final_and_small_writebacks() {
     assert_eq!(chain_readbacks(&chain, 32), [true, true]);
     let mut whole = at(0x1000, 720, 408);
     whole.draws[0].gxp.as_mut().expect("gxp").viewport = [360.0, 360.0, 204.0, -204.0, 0.5, 0.5];
+    whole.draws[0].viewport = [360.0, 360.0, 204.0, -204.0, 0.5, 0.5];
     let chain = [whole, at(0x3000, 8, 4)];
     assert_eq!(chain_readbacks(&chain, 32), [false, true]);
+    // A fixed-function draw carries its viewport on the draw
+    // itself; a small one is a region candidate too.
+    let mut fixed = at(0x1000, 720, 408);
+    fixed.draws[0].gxp = None;
+    fixed.draws[0].viewport = [4.0, 4.0, 2.0, -2.0, 0.5, 0.5];
+    let chain = [fixed, at(0x3000, 8, 4)];
+    assert_eq!(chain_readbacks(&chain, 32), [true, true]);
 }
 
 #[test]

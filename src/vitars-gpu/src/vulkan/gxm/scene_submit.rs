@@ -252,7 +252,7 @@ pub(super) fn write_mapped(mapped: usize, offset: usize, bytes: &[u8]) {
         std::ptr::copy_nonoverlapping(
             bytes.as_ptr(),
             (mapped as *mut u8).add(offset),
-            bytes.len(),
+            bytes.len()
         );
     }
 }
@@ -383,24 +383,78 @@ impl GxmSceneRenderer {
                 ) {
                     Some(image) => image,
                     None => {
-                        let (image, memory, view) = create_image(
+                        let usage = vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | if sampleable {
+                                vk::ImageUsageFlags::SAMPLED
+                            } else {
+                                vk::ImageUsageFlags::empty()
+                            };
+                        // An sRGB surface presents through a
+                        // UNORM view of the same texels, which
+                        // needs mutable format at creation.
+                        let (image, memory, view) = if planned.colour == ColourKind::Srgb8 {
+                            create_image_mutable(
                             device,
                             planned.width,
                             planned.height,
                             planned.colour.format(),
-                            vk::ImageUsageFlags::TRANSFER_SRC
-                                | vk::ImageUsageFlags::TRANSFER_DST
-                                | if sampleable {
-                                    vk::ImageUsageFlags::SAMPLED
-                                } else {
-                                    vk::ImageUsageFlags::empty()
-                                },
+
+                                usage,
+
+
+
+
+
                             vk::ImageAspectFlags::COLOR,
-                        )?;
+                        )?
+                        } else {
+                            create_image(
+                                device,
+                                planned.width,
+                                planned.height,
+                                planned.colour.format(),
+                                usage,
+                                vk::ImageAspectFlags::COLOR,
+                            )?
+                        };
+                        let present_view = if !sampleable || planned.colour == ColourKind::Raw64 {
+                            vk::ImageView::null()
+                        } else if planned.colour == ColourKind::Srgb8 {
+                            let info = vk::ImageViewCreateInfo::default()
+                                .image(image)
+                                .view_type(vk::ImageViewType::TYPE_2D)
+                                .format(vk::Format::R8G8B8A8_UNORM)
+                                .subresource_range(vk::ImageSubresourceRange {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    base_mip_level: 0,
+                                    level_count: 1,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                });
+                            // SAFETY: info names the bound image
+                            // just created mutable-format.
+                            match unsafe { d.create_image_view(&info, None) } {
+                                Ok(view) => view,
+                                Err(error) => {
+                                    // SAFETY: nothing submitted
+                                    // names the image yet.
+                                    unsafe {
+                                        d.destroy_image_view(view, None);
+                                        d.destroy_image(image, None);
+                                        d.free_memory(memory, None);
+                                    }
+                                    return Err(error.into());
+                                }
+                            }
+                        } else {
+                            view
+                        };
                         ColourImage {
                             image,
                             memory,
                             view,
+                            present_view,
                             width: planned.width,
                             height: planned.height,
                             kind: planned.colour,
@@ -841,7 +895,7 @@ impl GxmSceneRenderer {
             unsafe {
                 std::slice::from_raw_parts(
                     res.mapped[2] as *const u8,
-                    readback_size as usize,
+                    readback_size as usize
                 )
                 .to_vec()
             }
@@ -1612,7 +1666,7 @@ impl GxmSceneRenderer {
                     d.cmd_bind_pipeline(
                         command,
                         vk::PipelineBindPoint::GRAPHICS,
-                        cached.pipeline,
+                        cached.pipeline
                     );
                     bound_pipeline = Some(draw.pipeline);
                 }

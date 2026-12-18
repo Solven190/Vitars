@@ -4,13 +4,15 @@
 
 use std::sync::{Arc, Mutex};
 
-use vitars_dynarmic::backend::DEFAULT_CODE_CACHE;
-use vitars_dynarmic::engine::DynarmicEngine;
-use vitars_core::host_calls::GuestMemory as RuntimeMemory;
+use
+
+ vitars_core::host_calls::GuestMemory as RuntimeMemory;
 use vitars_core::sched::{
-    FiberEnd, GuestEngine, GuestThread, RunReport, Scheduler, ThreadStep,
+    FiberEnd, GuestEngine, GuestThread, RunReport, Scheduler, ThreadStep
 };
 use vitars_core::{GuestCall, ImportDispatch, Reentry, SvcOutcome};
+use vitars_dynarmic::backend::DEFAULT_CODE_CACHE;
+use vitars_dynarmic::engine::DynarmicEngine;
 
 const BASE: u32 = 0x1_0000;
 const STUB: u32 = 0x2_0000;
@@ -1706,4 +1708,97 @@ fn page_table_data_access_and_boundary_fault() {
         .spawn_main(BASE + 2, STACK_TOP, 0x40, 0xA0)
         .expect("main");
     assert_eq!(run_to_finish(&mut main), 42, "callback-only fallback runs");
+}
+
+#[derive(Default)]
+struct DirtyMock {
+    stamp: u8,
+    answers: Vec<(Option<bool>, Option<bool>)>,
+}
+
+impl ImportDispatch for DirtyMock {
+    fn dispatch(
+        &mut self,
+        index: u32,
+        regs: &mut [u32; 16],
+        _vfp: &mut [u32; 16],
+        mem: &mut dyn RuntimeMemory,
+        _base: u32,
+    ) -> SvcOutcome {
+        // The texture page at rebased 0x8000, an untouched
+        // neighbour at 0xa000.
+        match index {
+            0 => {
+                let (stamp, wrapped) = mem.bump_dirty_epoch().expect("stamps provided");
+                assert!(!wrapped);
+                self.stamp = stamp;
+                mem.protect_range(0x8000, 0x1000);
+                mem.protect_range(0xa000, 0x1000);
+                // Clean before the guest runs again.
+                self.answers.push((
+                    mem.dirty_since(0x8000, 0x1000, stamp),
+                    mem.dirty_since(0xa000, 0x1000, stamp),
+                ));
+            }
+            1 => {
+                self.answers.push((
+                    mem.dirty_since(0x8000, 0x1000, self.stamp),
+                    mem.dirty_since(0xa000, 0x1000, self.stamp),
+                ));
+                // Host writes stamp too.
+                mem.write(0xa004, &[7]);
+                self.answers.push((
+                    mem.dirty_since(0x8000, 0x1000, self.stamp),
+                    mem.dirty_since(0xa000, 0x1000, self.stamp),
+                ));
+            }
+            _ => {}
+        }
+        regs[0] = 0;
+        SvcOutcome::Continue
+    }
+}
+
+#[test]
+fn protected_page_guest_store_stamps_dirty() {
+    let mut code = vec![0u8; 0x200];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE92D_4000); // push {lr}
+    put(0x04, bl(BASE + 4, STUB)); // import 0: arm + protect
+    put(0x08, 0xE59F_1010); // ldr r1, [pc, #0x10] -> BASE+0x8000
+    put(0x0C, 0xE3A0_205A); // mov r2, #0x5a
+    put(0x10, 0xE581_2000); // str r2, [r1] (through the page table)
+    put(0x14, bl(BASE + 0x14, STUB + 4)); // import 1: check
+    put(0x18, 0xE3A0_0007); // mov r0, #7
+    put(0x1C, 0xE8BD_8000); // pop {pc}
+    put(0x20, BASE + 0x8000);
+    let host = Arc::new(Mutex::new(DirtyMock::default()));
+    let engine = DynarmicEngine::with_defaults(
+        &code,
+        BASE,
+        0x4_0000,
+        &[(STUB, 0), (STUB + 4, 1)],
+        &[],
+        host.clone(),
+    )
+    .expect("engine");
+    let main = engine
+        .spawn_main(BASE, BASE + 0x3_0000, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine, host.clone(), main);
+    assert_eq!(
+        scheduler.run_frames(u64::MAX, 10_000),
+        RunReport::Finished(7)
+    );
+    assert_eq!(
+        host.lock().unwrap().answers,
+        vec![
+            (Some(false), Some(false)),
+            (Some(true), Some(false)),
+            (Some(true), Some(true)),
+        ],
+        "guest store and host write both stamp; untouched page stays clean"
+    );
 }

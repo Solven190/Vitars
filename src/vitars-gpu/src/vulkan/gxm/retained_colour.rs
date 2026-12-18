@@ -28,6 +28,11 @@ pub(super) struct ColourImage {
     pub(super) image: vk::Image,
     pub(super) memory: vk::DeviceMemory,
     pub(super) view: vk::ImageView,
+    /// View the present quad samples: the image's own, or a
+    /// UNORM reinterpretation of an sRGB surface so its
+    /// bytes present exactly as the CPU picture held them.
+    /// Null when the kind cannot present directly.
+    pub(super) present_view: vk::ImageView,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) kind: ColourKind,
@@ -46,6 +51,9 @@ impl ColourImage {
         // that held it, or idled the device, and it was
         // created on this device.
         unsafe {
+            if self.present_view != vk::ImageView::null() && self.present_view != self.view {
+                device.destroy_image_view(self.present_view, None);
+            }
             device.destroy_image_view(self.view, None);
             device.destroy_image(self.image, None);
             device.free_memory(self.memory, None);
@@ -226,7 +234,9 @@ pub(super) fn chain_readbacks(scenes: &[RenderScene], cap_texels: u32) -> Vec<bo
 /// Whether the last draw into `target` painted a region
 /// within the cap, by its region clip or viewport: the
 /// shape a region writeback of a large target takes.
-fn painted_region_small(scenes: &[RenderScene], target: &RttTarget, cap_texels: u32) -> bool {
+pub(super) fn painted_region_small(
+    scenes: &[RenderScene], target: &RttTarget, cap_texels: u32,
+) -> bool {
     let Some(draw) = scenes
         .iter()
         .rev()
@@ -256,13 +266,10 @@ fn painted_region_small(scenes: &[RenderScene], target: &RttTarget, cap_texels: 
             return true;
         }
     }
-    let Some(gxp) = draw.gxp.as_ref() else {
-        return false;
-    };
-    if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED {
+    if draw.viewport_enable == SCE_GXM_VIEWPORT_DISABLED {
         return false;
     }
-    let [xo, xs, yo, ys, ..] = gxp.viewport;
+    let [xo, xs, yo, ys, ..] = draw.viewport;
     if ![xo, xs, yo, ys].iter().all(|value| value.is_finite()) {
         return false;
     }

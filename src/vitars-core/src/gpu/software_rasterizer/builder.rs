@@ -1607,7 +1607,7 @@ impl RenderSceneBuilder {
             width,
             height,
             faces: t.faces.max(1),
-            rgba: vitars_platform::gpu::Texels::lazy(move || {
+            rgba: vitars_platform::gpu::Texels::lazy_with_id(key, move || {
                 // The per-format byte tallies are charged HERE, where the work happens, rather
                 // than to the `BuildWork` of whichever scene happened to capture the texture -
                 // by the time this runs that scene is long finished. `DECODE_BY_FORMAT` was

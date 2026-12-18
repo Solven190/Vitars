@@ -320,6 +320,12 @@ struct TexelsInner {
     ready: std::sync::OnceLock<Vec<u8>>,
     /// The decode itself. `None` is an already-materialised buffer (see [`Texels::ready`]).
     make: Option<Box<dyn Fn() -> Vec<u8> + Send + Sync>>,
+    /// The builder's decode identity, when it minted one: two
+    /// decodes of the one guest texture carry the same identity
+    /// even after the first was evicted and rebuilt, so a cache
+    /// can prove equality without comparing every byte. Zero
+    /// names no identity.
+    decode_id: u64,
 }
 
 impl Texels {
@@ -328,15 +334,23 @@ impl Texels {
     pub fn ready(v: Vec<u8>) -> Self {
         let cell = std::sync::OnceLock::new();
         let _ = cell.set(v);
-        Texels(std::sync::Arc::new(TexelsInner { ready: cell, make: None }))
+        Texels(std::sync::Arc::new(TexelsInner { ready: cell, make: None,
+            decode_id: 0,
+        }))
     }
 
     /// Texels that will be produced by `f` if anything reads them. `f` runs AT MOST once, and
     /// every clone of this handle shares the one result.
     pub fn lazy(f: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Self {
+        Self::lazy_with_id(0, f)
+    }
+
+    /// [`Texels::lazy`] carrying the builder's decode identity.
+    pub fn lazy_with_id(decode_id: u64, f: impl Fn() -> Vec<u8> + Send + Sync + 'static) -> Self {
         Texels(std::sync::Arc::new(TexelsInner {
             ready: std::sync::OnceLock::new(),
             make: Some(Box::new(f)),
+            decode_id,
         }))
     }
 
@@ -356,6 +370,7 @@ impl Texels {
     /// without comparing a whole texture.
     pub fn same_decode(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.decode_id != 0 && self.0.decode_id == other.0.decode_id)
     }
 }
 

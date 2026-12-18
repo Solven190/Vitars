@@ -29,7 +29,7 @@ use vitars_core::capture::{DisplayFrame, Scene};
 use vitars_core::software_rasterizer::RenderSceneBuilder;
 use vitars_gpu::present_scale::Scaler;
 use vitars_gpu::vulkan::{
-    GxmChainOutcome, GxmChainTarget, GxmSceneRenderer, IneligibleReason, PresentOutcome,
+    GxmChainOutcome, GxmChainTarget, GxmFinalImage, GxmSceneRenderer, IneligibleReason, PresentOutcome,
     PresentTransform, Presentation, SceneVertex,
 };
 use vitars_gpu::{depth_format, device_limits, note_device_error, wanted_features};
@@ -727,6 +727,7 @@ impl Gfx {
                     renderer,
                     adapter_name,
                     last_picture: None,
+                    last_image: None,
                     picture_seq: 0,
                     scene_builder: RenderSceneBuilder::new(),
                     ineligible_logged: HashSet::new(),
@@ -978,6 +979,11 @@ pub(crate) struct VulkanGfx {
     /// software-rendered GXM: one field, so precedence between them
     /// is structural.
     last_picture: Option<DisplayFrame>,
+    /// The latest picture still on the GPU, when the drawn
+    /// chain's final image presents directly. Mutually
+    /// exclusive with `last_picture`: whichever is set is
+    /// the retained picture a scene-less present repeats.
+    last_image: Option<GxmFinalImage>,
     /// Identity of `last_picture`, bumped for every new
     /// picture and kept for a retained re-present, so the
     /// presentation can skip re-uploading an unchanged frame.
@@ -1062,12 +1068,21 @@ impl VulkanGfx {
             self.scene_builder.begin_frame();
         }
         let path = frame_path(scenes, fresh, cpu_frame.is_some());
-        self.last_picture = match path {
+        match path {
             FramePath::EligibleScenes => {
-                Some(self.draw_eligible_scenes(scenes, display, read_guest, write_guest)?)
+                self.last_picture =
+                    self.draw_eligible_scenes(scenes, display, read_guest, write_guest)?;
+                if self.last_picture.is_some() {
+                    self.last_image = None;
+                }
             }
-            _ => choose_picture(self.last_picture.take(), scenes, display, fresh, cpu_frame),
-        };
+            FramePath::Retained => {}
+            _ => {
+                self.last_image = None;
+                self.last_picture =
+                    choose_picture(self.last_picture.take(), scenes, display, fresh, cpu_frame);
+            }
+        }
         if path != FramePath::Retained {
             self.picture_seq = self.picture_seq.wrapping_add(1);
         }
@@ -1104,13 +1119,13 @@ impl VulkanGfx {
         display: (u32, u32),
         read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
         write_guest: &mut impl FnMut(u32, &[u8]),
-    ) -> Result<DisplayFrame, String> {
+    ) -> Result<Option<DisplayFrame>, String> {
         if scenes.is_empty() {
             // The decision above only routes a fresh frame with scenes
             // here; anything else keeps the whole-frame software
             // picture rather than drawing a part of the frame on
             // Vulkan.
-            return Ok(render_gxm_frame(scenes, display));
+            return Ok(Some(render_gxm_frame(scenes, display)));
         }
         if self.presentation.is_none() {
             return Err("Vulkan presentation was released".to_string());
@@ -1122,6 +1137,17 @@ impl VulkanGfx {
             .iter()
             .map(|scene| self.scene_builder.build(scene))
             .collect();
+        // The previous direct present sampled a retained
+        // image this chain may evict or overwrite: wait its
+        // fence now, after the builder work above overlapped
+        // the present quad on the GPU.
+        if self.last_image.is_some() {
+            self.presentation
+                .as_ref()
+                .expect("presentation checked above")
+                .wait_presented()
+                .map_err(|error| format!("Vulkan present wait failed: {error}"))?;
+        }
         let presentation = self
             .presentation
             .as_ref()
@@ -1138,8 +1164,42 @@ impl VulkanGfx {
         ) {
             Ok(GxmChainOutcome::Drawn(targets)) => {
                 let last = targets.last().expect("a drawn chain has targets");
-                match drawn_picture(Some((last.width, last.height)), last.rgba.to_vec()) {
-                    Some(frame) => {
+                let direct = last.final_image;
+                let picture = if direct.is_some() {
+                    None
+                } else {
+                    drawn_picture(Some((last.width, last.height)), last.rgba.to_vec())
+                };
+                match (direct, picture) {
+                    (Some(image), _) => {
+                        if !self.drawn_logged {
+                            self.drawn_logged = true;
+                            tracing::info!(
+                                target: "vitars::gxm",
+                                "direct Vulkan presentation drew an eligible {}-scene \
+                                 GXM frame on Vulkan pipelines ({}x{}); presenting \
+                                 its retained image directly",
+                                scenes.len(),
+                                image.width,
+                                image.height
+                            );
+                        }
+                        let writebacks = select_writebacks(&targets, scenes);
+                        if !writebacks.is_empty() {
+                            apply_rtt_writebacks(
+                                &writebacks,
+                                scenes,
+                                read_guest,
+                                &mut *write_guest,
+                            );
+                        }
+                        if !vitars_core::rtt_writeback::writeback_skips_write() {
+                            apply_depth_writebacks(&targets, write_guest);
+                        }
+                        self.last_image = Some(image);
+                        Ok(None)
+                    }
+                    (None, Some(frame)) => {
                         if !self.drawn_logged {
                             self.drawn_logged = true;
                             tracing::info!(
@@ -1154,14 +1214,16 @@ impl VulkanGfx {
                         }
                         let writebacks = select_writebacks(&targets, scenes);
                         if !writebacks.is_empty() {
-                            apply_rtt_writebacks(&writebacks, scenes, read_guest, &mut *write_guest);
+                            apply_rtt_writebacks(
+                                &writebacks, scenes, read_guest, &mut *write_guest,
+                            );
                         }
                         if !vitars_core::rtt_writeback::writeback_skips_write() {
                             apply_depth_writebacks(&targets, write_guest);
                         }
-                        Ok(frame)
+                        Ok(Some(frame))
                     }
-                    None => {
+                    (None, None) => {
                         if !self.malformed_logged {
                             self.malformed_logged = true;
                             tracing::warn!(
@@ -1171,7 +1233,7 @@ impl VulkanGfx {
                                  the whole frame"
                             );
                         }
-                        Ok(render_gxm_frame(scenes, display))
+                        Ok(Some(render_gxm_frame(scenes, display)))
                     }
                 }
             }
@@ -1184,7 +1246,7 @@ impl VulkanGfx {
                         reason.as_str()
                     );
                 }
-                Ok(render_gxm_frame(scenes, display))
+                Ok(Some(render_gxm_frame(scenes, display)))
             }
             Err(error) => Err(format!("Vulkan GXM chain draw failed: {error}")),
         }
@@ -1219,6 +1281,13 @@ impl VulkanGfx {
             })
             .unwrap_or(((self.width, self.height), PresentTransform::Identity));
         let clear = clear_colour();
+        if let Some(image) = self.last_image {
+            let rect = scale_rect(self.scaling, (image.width, image.height), extent);
+            let quad = quad_vertices(rect, extent, transform);
+            return presentation
+                .present_image(clear, &quad, image)
+                .map_err(|error| format!("Vulkan final image present failed: {error}"));
+        }
         if let Some(cpu) = self.last_picture.as_ref() {
             let (dw, dh) = (cpu.width.max(1), cpu.height.max(1));
             let whole = (dw as usize)
@@ -1413,7 +1482,7 @@ fn select_writebacks(
 /// shear the guest surface.
 fn apply_depth_writebacks(
     targets: &[GxmChainTarget],
-    write_guest: &mut impl FnMut(u32, &[u8]),
+    write_guest: &mut impl FnMut(u32, &[u8])
 ) {
     for target in targets {
         let Some(writeback) = &target.depth_writeback else {
@@ -1503,7 +1572,8 @@ fn render_gxm_frame(scenes: &[Scene], display: (u32, u32)) -> DisplayFrame {
     for px in fb.rgba.chunks_exact_mut(4) {
         px[3] = 255;
     }
-    DisplayFrame { base: 0, width: fb.width, height: fb.height, rgba: fb.rgba }
+    DisplayFrame { base: 0, width: fb.width, height: fb.height, rgba: fb.rgba,
+    }
 }
 
 fn scene_frame_extent(display: (u32, u32)) -> (u32, u32) {
@@ -1649,7 +1719,9 @@ mod tests {
         assert_eq!(backend_choice(false, Some(true)), BackendChoice::Wgpu);
         assert_eq!(backend_choice(true, Some(true)), BackendChoice::Vulkan);
         // A failed Vulkan open is a wgpu window, never no backend.
-        assert_eq!(backend_choice(true, Some(false)), BackendChoice::WgpuFallback);
+        assert_eq!(
+            backend_choice(true, Some(false)), BackendChoice::WgpuFallback
+        );
         assert_eq!(backend_choice(true, None), BackendChoice::Wgpu);
     }
 
@@ -1737,8 +1809,10 @@ mod tests {
             vertices: vertices.into(),
             vertex_stride: 16,
             attributes: vec![
-                VertexAttribute { stream_index: 0, offset: 0, format: 9, component_count: 3, reg_index: 0 },
-                VertexAttribute { stream_index: 0, offset: 12, format: 4, component_count: 4, reg_index: 1 },
+                VertexAttribute { stream_index: 0, offset: 0, format: 9, component_count: 3, reg_index: 0,
+                },
+                VertexAttribute { stream_index: 0, offset: 12, format: 4, component_count: 4, reg_index: 1,
+                },
             ]
             .into(),
             indices: [0u16, 1, 2, 0, 2, 3]
@@ -1754,7 +1828,9 @@ mod tests {
             fragment_program_header: 0,
             exposure: 1.0,
             material: FragmentMaterial::default(),
-            world: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            world: [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
             vprog: vitars_core::capture::no_program(),
             fprog: vitars_core::capture::no_program(),
             fprog_patched_vprog: vitars_core::capture::no_program(),
@@ -1773,7 +1849,10 @@ mod tests {
         assert_eq!((frame.width, frame.height), (4, 2));
         assert_eq!(frame.rgba.len(), 4 * 2 * 4);
         assert!(
-            frame.rgba.chunks_exact(4).any(|px| px[0] > 200 && px[1] < 60),
+            frame
+                .rgba
+                .chunks_exact(4)
+                .any(|px| px[0] > 200 && px[1] < 60),
             "completed-early scene painted red, not CLEAR: {:?}",
             &frame.rgba[..16]
         );
@@ -1804,7 +1883,9 @@ mod tests {
         let scene = Scene::default();
         let two = [Scene::default(), Scene::default()];
         // A CPU frame that arrived wins, whatever scenes ride along.
-        assert_eq!(frame_path(std::slice::from_ref(&scene), true, true), FramePath::Cpu);
+        assert_eq!(
+            frame_path(std::slice::from_ref(&scene), true, true), FramePath::Cpu
+        );
         assert_eq!(frame_path(&two, true, true), FramePath::Cpu);
         assert_eq!(frame_path(&[], false, true), FramePath::Cpu);
         // No new picture retains, even with scenes in the take.
@@ -1859,6 +1940,7 @@ mod tests {
                 gamma: false,
                 rgba: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
                 depth_writeback: None,
+                final_image: None,
             },
             GxmChainTarget {
                 data_addr: 0x2000,
@@ -1869,6 +1951,7 @@ mod tests {
                 gamma: false,
                 rgba: vec![0; 960 * 544 * 4].into(),
                 depth_writeback: None,
+                final_image: None,
             },
         ];
         assert_eq!(
@@ -1887,6 +1970,7 @@ mod tests {
                 gamma: false,
                 rgba: vec![9, 9, 9, 9, 9, 9, 9, 9].into(),
                 depth_writeback: None,
+                final_image: None,
             },
             targets[0].clone(),
         ];
@@ -1905,6 +1989,7 @@ mod tests {
             gamma: false,
             rgba: vec![9, 9, 9, 9].into(),
             depth_writeback: None,
+            final_image: None,
         }];
         assert!(select_writebacks(&wrong, &scenes).is_empty());
     }
@@ -1930,6 +2015,7 @@ mod tests {
                 depth: (0..16).collect(),
                 stencil: vec![9, 8, 7, 6],
             }),
+            final_image: None,
         }];
         let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
         apply_depth_writebacks(&targets, &mut |addr, bytes| {
@@ -1977,8 +2063,14 @@ mod tests {
 
     #[test]
     fn scale_rect_letterboxes_and_stretches() {
-        assert_eq!(scale_rect(Scaling::Fit, (960, 544), (1920, 1088)), (0, 0, 1920, 1088));
-        assert_eq!(scale_rect(Scaling::Stretch, (960, 544), (1000, 1000)), (0, 0, 1000, 1000));
-        assert_eq!(scale_rect(Scaling::Integer, (960, 544), (1920, 1200)), (0, 56, 1920, 1088));
+        assert_eq!(
+            scale_rect(Scaling::Fit, (960, 544), (1920, 1088)), (0, 0, 1920, 1088)
+        );
+        assert_eq!(
+            scale_rect(Scaling::Stretch, (960, 544), (1000, 1000)), (0, 0, 1000, 1000)
+        );
+        assert_eq!(
+            scale_rect(Scaling::Integer, (960, 544), (1920, 1200)), (0, 56, 1920, 1088)
+        );
     }
 }

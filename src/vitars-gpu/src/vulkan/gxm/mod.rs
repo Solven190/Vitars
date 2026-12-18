@@ -64,7 +64,8 @@ use crate::gxm::{
 };
 
 use super::draw::{
-    check_target_extent, create_image, create_image_layers, create_image_samples, host_buffer,
+    check_target_extent, create_image, create_image_layers, create_image_mutable,
+    create_image_samples, host_buffer,
     wgsl_to_spirv,
 };
 use super::{Device, VulkanError};
@@ -192,6 +193,24 @@ pub struct GxmChainTarget {
     /// chain overwrote it. `None` otherwise: the surface
     /// stays retained on the GPU alone, as before.
     pub depth_writeback: Option<GxmDepthWriteback>,
+    /// The final pass's retained GPU image, when it can be
+    /// presented directly with no CPU roundtrip: set only
+    /// on the chain's last target. The image rests in
+    /// transfer-source layout and stays owned by the
+    /// renderer; the caller must wait the present fence
+    /// before the next chain may evict or overwrite it.
+    pub final_image: Option<GxmFinalImage>,
+}
+
+/// A drawn chain's final picture still on the GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GxmFinalImage {
+    pub image: ash::vk::Image,
+    /// View to sample: byte-exact for the surface kind
+    /// (UNORM reinterpretation for an sRGB surface).
+    pub view: ash::vk::ImageView,
+    pub width: u32,
+    pub height: u32,
 }
 
 /// One stored depth-stencil surface read back in guest plane
@@ -270,7 +289,9 @@ fn note_refusal(reason: IneligibleReason, detail: String) {
     use std::sync::Mutex;
     static LOGGED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
     let key = format!("{}: {detail}", reason.as_str());
-    let mut logged = LOGGED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut logged = LOGGED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let logged = logged.get_or_insert_with(HashSet::new);
     if logged.len() < 512 && logged.insert(key.clone()) {
         tracing::warn!(target: "vitars::gxm", "gxm vulkan: refusal: {key}");

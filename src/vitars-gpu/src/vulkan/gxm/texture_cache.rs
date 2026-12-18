@@ -84,6 +84,32 @@ impl<T> TextureCache<T> {
         }
     }
 
+    /// The entry for `key` holding `source`: identity first,
+    /// so an older same-key entry never pays a full byte
+    /// compare in front of the decode that names itself, and
+    /// bytes only where no identity answers.
+    fn find(
+        &self,
+        key: TextureCacheKey,
+        source: &[u8],
+        source_id: Option<&Texels>,
+    ) -> Option<usize> {
+        if let Some(wanted) = source_id
+            && let Some(index) = self.entries.iter().position(|entry| {
+                entry.key == key
+                    && entry
+                        .source_id
+                        .as_ref()
+                        .is_some_and(|held| held.same_decode(wanted))
+            })
+        {
+            return Some(index);
+        }
+        self.entries
+            .iter()
+            .position(|entry| entry.key == key && entry.source == source)
+    }
+
     /// The retained payload for `key`, only when its stored
     /// bytes match `source` exactly; a hit counts as used.
     pub(super) fn lookup(
@@ -92,13 +118,11 @@ impl<T> TextureCache<T> {
         source: &[u8],
         source_id: Option<&Texels>,
     ) -> Option<&T> {
-        let index = self.entries.iter().position(|entry| {
-            entry.key == key
-                && (match (&entry.source_id, source_id) {
-                    (Some(held), Some(wanted)) => held.same_decode(wanted),
-                    _ => false,
-                } || entry.source == source)
-        })?;
+        let index = self.find(key, source, source_id
+
+
+
+        )?;
         self.clock += 1;
         self.entries[index].last_used = self.clock;
         Some(&self.entries[index].payload)
@@ -123,13 +147,12 @@ impl<T> TextureCache<T> {
             return vec![payload];
         }
         let mut evicted = Vec::new();
-        if let Some(index) = self.entries.iter().position(|entry| {
-            entry.key == key
-                && (match (&entry.source_id, &source_id) {
-                    (Some(held), Some(wanted)) => held.same_decode(wanted),
-                    _ => false,
-                } || entry.source == source)
-        }) {
+        if let Some(index) = self.find(
+            key
+                  , &source, source_id.as_ref()
+
+
+        ) {
             let old = self.entries.remove(index);
             self.bytes -= old.bytes;
             evicted.push(old.payload);
@@ -218,6 +241,22 @@ mod tests {
         assert_eq!(cache.lookup(key(1), &[8; 16], Some(&changed)), None);
         let same = Texels::ready(vec![7; 16]);
         assert_eq!(cache.lookup(key(1), &[7; 16], Some(&same)), Some(&"a"));
+        // A rebuilt decode carrying the builder identity hits
+        // the retained entry without a byte compare, and an
+        // older same-key entry never shadows it.
+        let first = Texels::lazy_with_id(41, || vec![9; 16]);
+        let rebuilt = Texels::lazy_with_id(41, || vec![9; 16]);
+        assert!(
+            cache
+                .insert(key(2), vec![7; 16], None, 16, "old")
+                .is_empty()
+        );
+        assert!(
+            cache
+                .insert(key(2), vec![9; 16], Some(first), 16, "new")
+                .is_empty()
+        );
+        assert_eq!(cache.lookup(key(2), &[7; 16], Some(&rebuilt)), Some(&"new"));
     }
 
     #[test]

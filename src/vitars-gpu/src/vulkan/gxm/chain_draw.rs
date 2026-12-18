@@ -373,7 +373,10 @@ impl GxmSceneRenderer {
         device: &Device,
         colour: ColourRef,
     ) -> Result<Arc<[u8]>, VulkanError> {
-        let size = colour.kind.readback_size(colour.width, colour.height).max(16);
+        let size = colour
+            .kind
+            .readback_size(colour.width, colour.height)
+            .max(16);
         let d = device.handle().clone();
         let (buffer, memory) = host_buffer(device, size, vk::BufferUsageFlags::TRANSFER_DST)?;
         let family = device
@@ -488,7 +491,7 @@ impl GxmSceneRenderer {
                     d.free_memory(memory, None);
                 }
                 bytes.truncate(
-                    colour.kind.readback_size(colour.width, colour.height) as usize,
+                    colour.kind.readback_size(colour.width, colour.height) as usize
                 );
                 fix_alpha_not_stored(colour.guest_format, &mut bytes);
                 Ok(bytes.into())
@@ -554,9 +557,9 @@ impl GxmSceneRenderer {
             ColourStart::LoadCpu(pixels) => scene.target.as_ref().is_some_and(|target| {
                 (target.width as usize)
                     .checked_mul(target.height as usize)
-                    .and_then(|texels| {
+                    .and_then(|texels|
                         texels.checked_mul(ColourKind::of(target).bytes_per_texel())
-                    })
+                    )
                     .is_some_and(|bytes| bytes == pixels.len())
             }),
             ColourStart::LoadGpu(colour) => scene.target.as_ref().is_some_and(|target| {
@@ -664,7 +667,11 @@ impl GxmSceneRenderer {
         {
             return true;
         }
-        scene.draws.iter().filter_map(|draw| draw.gxp.as_ref()).any(|gxp| {
+        scene
+            .draws
+            .iter()
+            .filter_map(|draw| draw.gxp.as_ref())
+            .any(|gxp| {
             gxp.textures
                 .iter()
                 .chain(gxp.vertex_textures.iter())
@@ -683,9 +690,9 @@ impl GxmSceneRenderer {
                                     held.surface.width,
                                     held.surface.height,
                                     held.surface.format,
-                                ),
-                            )
-                    });
+                                    ),
+                                )
+                        });
                     (!live_claim
                         && bound.tex.guest_bytes_unwritten
                         && self.state.retained.images.keys().any(|key| {
@@ -769,7 +776,11 @@ impl GxmSceneRenderer {
         let scenes: &[RenderScene] = if scenes.iter().all(&draws) {
             scenes
         } else {
-            filtered = scenes.iter().filter(|scene| draws(scene)).cloned().collect();
+            filtered = scenes
+                .iter()
+                .filter(|scene| draws(scene))
+                .cloned()
+                .collect();
             &filtered
         };
         if scenes.is_empty() || !named.last().is_some_and(&draws) {
@@ -808,11 +819,52 @@ impl GxmSceneRenderer {
                 })
             })
             .collect();
-        // Only the final picture and small writebacks cross
-        // to the CPU; every surface a later pass or frame
-        // reads retains on the GPU instead.
-        let readbacks = chain_readbacks(scenes, depth_writeback_texels);
+        // Only small writebacks cross to the CPU; every
+        // surface a later pass or frame reads retains on
+        // the GPU instead, and the final picture presents
+        // from its retained image where its kind allows
+        // byte-exact sampling. A raw64 final, or a format
+        // the device cannot sample, keeps the readback
+        // picture. The final readback also stays when a
+        // small writeback could name the final target.
+        let mut readbacks = chain_readbacks(scenes, depth_writeback_texels);
         let retains = chain_retains(scenes);
+        let final_kind = scenes
+            .last()
+            .and_then(|scene| scene.target.as_ref())
+            .map(ColourKind::of);
+        // A final a depth store superseded does not stand
+        // at commit, so its picture must cross by readback.
+        let presentable = retains.last().copied().unwrap_or(false)
+            && final_kind.is_some_and(|kind| {
+                kind != ColourKind::Raw64
+                    && device
+                        .format_features(kind.format())
+                        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                    // An image over the retained cap is destroyed
+                    // at commit, so its picture must cross by
+                    // readback instead of vanishing.
+                    && scenes.last().is_some_and(|scene| {
+                        scene.target.as_ref().is_some_and(|target| {
+                            kind.readback_size(target.width, target.height) <= RETAINED_CAP as u64
+                        })
+                    })
+            });
+        if presentable {
+            let small_writeback = scenes.last().is_some_and(|scene| {
+                scene.target.as_ref().is_some_and(|target| {
+                    depth_writeback_texels != 0
+                        && ((target.width as u64).saturating_mul(target.height as u64)
+                            <= depth_writeback_texels as u64
+                            || painted_region_small(scenes, target, depth_writeback_texels))
+                })
+            });
+            if !small_writeback
+                && let Some(readback) = readbacks.last_mut()
+            {
+                *readback = false;
+            }
+        }
         // Passes submitted but not yet waited, by target
         // index: passes queue back to back and their fences
         // wait together at the chain's end or the first
@@ -834,7 +886,7 @@ impl GxmSceneRenderer {
                 scene,
                 &mut live,
                 &mut self.state.retained,
-                &materialize,
+                &materialize
             ) {
                 Ok(pair) => pair,
                 Err(PlanError::Ineligible(reason)) => {
@@ -905,6 +957,7 @@ impl GxmSceneRenderer {
                         // colour stayed on the GPU.
                         rgba: Arc::from(&[][..]),
                         depth_writeback: None,
+                        final_image: None,
                     });
                     let mut slot = LiveColour::new(TargetSurface::from(target));
                     slot.gpu = flight.colour_ref;
@@ -916,7 +969,7 @@ impl GxmSceneRenderer {
                             target.stride_px,
                             target.width,
                             target.height,
-                            target.format,
+                            target.format
                         ),
                     ));
                     // This pass's depth store is the later
@@ -1020,9 +1073,12 @@ impl GxmSceneRenderer {
                 continue;
             }
             let target = scene.target.as_ref().expect("chain shape checked");
-            let cpu = slot.cpu.clone().or_else(|| {
+            let cpu = slot
+                .cpu
+                .clone()
+                .or_else(||
                 (!drawn.rgba.is_empty()).then(|| drawn.rgba.clone())
-            });
+            );
             let bytes = ColourKind::of(target).readback_size(target.width, target.height)
                 as usize;
             debug_assert!(slot.owned.is_some() || cpu.is_some());
@@ -1039,6 +1095,37 @@ impl GxmSceneRenderer {
         }
         drop(destroy_colour);
         self.commit_pending_depth();
+        // The final picture, still on the GPU, when its
+        // retained image survived commit standing and
+        // sampleable. Commit may have retired it (a depth
+        // store over it, the cap): then the caller falls
+        // back to the readback bytes, which is why a
+        // non-standing final kept its readback above only
+        // through the small-writeback rule - a superseded
+        // final with no readback and no image would leave
+        // no picture, so it is checked here against the
+        // retained store rather than assumed.
+        if presentable
+            && let Some(last) = targets.last_mut()
+            && last.rgba.is_empty()
+        {
+            let key = scenes
+                .last()
+                .and_then(|scene| scene.target.as_ref())
+                .map(retained_key);
+            if let Some(gpu) = key
+                .and_then(|key| self.state.retained.images.get(&key))
+                .and_then(|entry| entry.gpu.as_ref())
+                .filter(|gpu| gpu.present_view != vk::ImageView::null() && gpu.initialized)
+            {
+                last.final_image = Some(GxmFinalImage {
+                    image: gpu.image,
+                    view: gpu.present_view,
+                    width: gpu.width,
+                    height: gpu.height,
+                });
+            }
+        }
         Ok(GxmChainOutcome::Drawn(targets))
     }
 
@@ -1431,13 +1518,15 @@ impl GxmSceneRenderer {
                 vk::SamplerMipmapMode::NEAREST
             })
             .address_mode_u(address_mode(key.addr_u).ok_or_else(|| {
-                note_refusal(IneligibleReason::SamplerState,
+                note_refusal(
+                    IneligibleReason::SamplerState,
                     format!("addr modes {} {}", key.addr_u, key.addr_v),
                 );
                 IneligibleReason::SamplerState
             })?)
             .address_mode_v(address_mode(key.addr_v).ok_or_else(|| {
-                note_refusal(IneligibleReason::SamplerState,
+                note_refusal(
+                    IneligibleReason::SamplerState,
                     format!("addr modes {} {}", key.addr_u, key.addr_v),
                 );
                 IneligibleReason::SamplerState

@@ -142,6 +142,7 @@ fn chain_shape_and_substitution_are_exact() {
         gamma: false,
         rgba: [255, 0, 0, 255].repeat(32).into(),
         depth_writeback: None,
+        final_image: None,
     }];
     let substituted =
         substitute_cpu(&chain[1], &rendered, &[true], &mut RetainedTargets::new())
@@ -502,6 +503,7 @@ fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
             gamma: false,
             rgba: raw_bytes.clone().into(),
             depth_writeback: None,
+            final_image: None,
         },
         GxmChainTarget {
             data_addr: 0x8ac5_fec0,
@@ -512,6 +514,7 @@ fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
             gamma: true,
             rgba: reformatted_bytes.clone().into(),
             depth_writeback: None,
+            final_image: None,
         },
     ];
     let substituted = substitute_cpu(
@@ -773,6 +776,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
         gamma: false,
         rgba: vec![7; 720 * 408 * 8].into(),
         depth_writeback: None,
+        final_image: None,
     }];
     let substituted =
         substitute_cpu(&composite, &rendered, &[true], &mut RetainedTargets::new())
@@ -1125,6 +1129,7 @@ fn a_plane_shaped_colour_sample_substitutes_its_target() {
         gamma: false,
         rgba: (0..32).flat_map(|v| [v, 9, 9, 9]).collect::<Vec<u8>>().into(),
         depth_writeback: None,
+        final_image: None,
     }];
     let substituted =
         substitute_cpu(&composite, &rendered, &[true], &mut RetainedTargets::new())

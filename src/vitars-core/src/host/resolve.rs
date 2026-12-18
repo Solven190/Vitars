@@ -521,6 +521,7 @@ pub(super) fn compute_resolve_job(snaps: &mut TextureSnapshots, ctx: &GuestCtx, 
                 };
                 TextureSnapshots::gather_spans_into(
                     &mut key.spans,
+                    &g.layout,
                     &g.streams,
                     &g.bound_streams,
                     &g.base,

@@ -16,6 +16,7 @@ use super::draw::{
     SceneDraw, ScenePipeline, check_scene, create_image, create_scene, create_scene_pipeline,
     device_depth_format,
 };
+use super::gxm::GxmFinalImage;
 use super::{Device, VulkanError, choose_index, enumerate, open_instance};
 
 /// What one acquire and present cycle concluded. `Suboptimal` presented
@@ -66,20 +67,19 @@ impl PresentTransform {
             Self::Rotate180 => vk::SurfaceTransformFlagsKHR::ROTATE_180,
             Self::Rotate270 => vk::SurfaceTransformFlagsKHR::ROTATE_270,
             Self::Mirror => vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR,
-            Self::MirrorRotate90 => {
-                vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_90
-            }
-            Self::MirrorRotate180 => {
-                vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_180
-            }
-            Self::MirrorRotate270 => {
-                vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_270
-            }
+            Self::MirrorRotate90 =>
+                vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_90,
+            Self::MirrorRotate180 =>
+                vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_180,
+            Self::MirrorRotate270 =>
+                vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR_ROTATE_270,
         }
     }
 
     fn from_flag(flag: vk::SurfaceTransformFlagsKHR) -> Option<Self> {
-        Self::ALL.into_iter().find(|transform| transform.flag() == flag)
+        Self::ALL
+            .into_iter()
+            .find(|transform| transform.flag() == flag)
     }
 
     /// Whether the transform exchanges the image's axes, so the
@@ -336,17 +336,16 @@ fn desktop_surface(
         {
             Ok(DesktopSurface::Xlib)
         }
-        (D::Xcb(display), W::Xcb(_)) if display.connection.is_some() => {
-            Ok(DesktopSurface::Xcb)
-        }
+        (D::Xcb(display), W::Xcb(_)) if display.connection.is_some() =>
+            Ok(DesktopSurface::Xcb),
         (D::Wayland(_), W::Wayland(_)) => Ok(DesktopSurface::Wayland),
-        (D::AppKit(_), _) | (_, W::AppKit(_)) => {
-            Err(VulkanError::UnsupportedWindow("AppKit"))
-        }
+        (D::AppKit(_), _) | (_, W::AppKit(_)) =>
+            Err(VulkanError::UnsupportedWindow("AppKit")),
         (D::UiKit(_), _) | (_, W::UiKit(_)) => Err(VulkanError::UnsupportedWindow("UIKit")),
-        (D::Android(_), _) | (_, W::AndroidNdk(_)) => {
-            Err(VulkanError::UnsupportedWindow("Android through the desktop opener"))
-        }
+        (D::Android(_), _) | (_, W::AndroidNdk(_)) =>
+            Err(VulkanError::UnsupportedWindow(
+            "Android through the desktop opener",
+        )),
         _ => Err(VulkanError::UnsupportedWindow(
             "this display/window handle pair",
         )),
@@ -582,6 +581,11 @@ impl Presentation {
             ),
         };
         let upload = !(picture.is_some() && picture == held);
+        // A direct final-image present may have left the
+        // descriptor naming that image; bind the scene's
+        // own texture back before sampling it.
+        let own = scene.own_view();
+        scene.bind_view(own);
         scene.rewrite(vertices, upload.then_some(texture_rgba));
         // From here a submission may use the scene; it is stored
         // either way and rewritten only after a fence wait.
@@ -609,6 +613,120 @@ impl Presentation {
         };
         self.present_slot = Some((scene, held));
         presented
+    }
+
+    /// Present a drawn chain's final image directly: the
+    /// quad samples the retained GPU image, with no CPU
+    /// picture and no upload. The image rests in
+    /// transfer-source layout and returns to it. The
+    /// caller waits [`Self::wait_presented`] before the
+    /// renderer may evict or overwrite the image.
+    pub fn present_image(
+        &mut self,
+        clear_colour: [f32; 4],
+        vertices: &[super::SceneVertex],
+        image: GxmFinalImage,
+    ) -> Result<PresentOutcome, VulkanError> {
+        if !clear_colour.iter().all(|channel| channel.is_finite())
+            || vertices.is_empty()
+            || !vertices.len().is_multiple_of(3)
+            || image.width == 0
+            || image.height == 0
+        {
+            return Err(VulkanError::InvalidDraw("final image present is malformed"));
+        }
+        let Some(swapchain) = self.swapchain.as_ref() else {
+            return Ok(PresentOutcome::OutOfDate);
+        };
+        let extent = swapchain.extent;
+        let render_pass = swapchain.render_pass;
+        if self
+            .frame
+            .as_ref()
+            .expect("frame lives with the presentation")
+            .broken
+        {
+            return Err(VulkanError::InvalidDraw(
+                "presentation frame could not recover; reopen it",
+            ));
+        }
+        let cache_hit = self
+            .scene_pipeline
+            .as_ref()
+            .is_some_and(|cache| cache.matches(extent, render_pass));
+        if !cache_hit {
+            self.wait_frame_fence()?;
+            self.retire_scene_after_idle();
+            self.scene_pipeline = Some(create_scene_pipeline(&self.device, extent, render_pass)?);
+        }
+        self.wait_frame_fence()?;
+        let cache = self.scene_pipeline.as_ref().expect("pipeline cached above");
+        let (mut scene, held) = match self.present_slot.take() {
+            Some((mut scene, held)) if scene.reusable_external(cache, vertices.len()) => {
+                scene.submitted = false;
+                (scene, held)
+            }
+            Some((mut scene, _)) => {
+                scene.submitted = false;
+                drop(scene);
+                (
+                    create_scene(
+                        &self.device,
+                        extent,
+                        render_pass,
+                        vertices,
+                        1,
+                        1,
+                        &[0, 0, 0, 255],
+                        Some(cache),
+                    )?,
+                    None,
+                )
+            }
+            None => (
+                create_scene(
+                    &self.device,
+                    extent,
+                    render_pass,
+                    vertices,
+                    1,
+                    1,
+                    &[0, 0, 0, 255],
+                    Some(cache),
+                )?,
+                None,
+            ),
+        };
+        scene.rewrite(vertices, None);
+        scene.bind_view(image.view);
+        scene.submitted = true;
+        let presented = self.present_frame(|device, command, render_pass, framebuffer, extent| {
+            scene.record_image(
+                device,
+                command,
+                render_pass,
+                framebuffer,
+                extent,
+                clear_colour,
+                image.image,
+            );
+            Ok(())
+        });
+        // The retained texture no longer holds the CPU
+        // picture the identity named; a later CPU present
+        // uploads again rather than sampling this image.
+        let _ = held;
+        self.present_slot = Some((scene, None));
+        presented
+    }
+
+    /// Wait the last present's fence: after this, nothing
+    /// submitted names the final image it sampled, so the
+    /// renderer may evict, recycle or overwrite it. Guest
+    /// and builder work before this call overlaps the
+    /// present quad on the GPU.
+    pub fn wait_presented(&self) -> Result<(), VulkanError> {
+        self.wait_frame_fence()
     }
 
     /// Wait the one frame's fence: the previous submit is done, so
@@ -813,7 +931,7 @@ impl Presentation {
                     let create_info = vk::Win32SurfaceCreateInfoKHR::default()
                         .hinstance(
                             handle.hinstance.expect("checked by desktop_surface").get()
-                                as vk::HINSTANCE,
+                                as vk::HINSTANCE
                         )
                         .hwnd(handle.hwnd.get() as vk::HWND);
                     loader.create_win32_surface(&create_info, None)
@@ -821,21 +939,23 @@ impl Presentation {
                 (DesktopSurface::Xlib, D::Xlib(display), W::Xlib(window)) => {
                     let loader = ash::khr::xlib_surface::Instance::new(
                         &instance._entry,
-                        &instance.instance,
+                        &instance.instance
                     );
                     let create_info = vk::XlibSurfaceCreateInfoKHR::default()
-                        .dpy(display
+                        .dpy(
+                            display
                             .display
                             .expect("checked by desktop_surface")
                             .as_ptr()
-                            .cast::<vk::Display>())
+                            .cast::<vk::Display>(),
+                        )
                         .window(window.window);
                     loader.create_xlib_surface(&create_info, None)
                 }
                 (DesktopSurface::Xcb, D::Xcb(display), W::Xcb(window)) => {
                     let loader = ash::khr::xcb_surface::Instance::new(
                         &instance._entry,
-                        &instance.instance,
+                        &instance.instance
                     );
                     let create_info = vk::XcbSurfaceCreateInfoKHR::default()
                         .connection(
@@ -960,9 +1080,11 @@ impl Presentation {
                         return Err(error.into());
                     }
                 };
-                if !offered.iter().any(|p| {
-                    p.extension_name_as_c_str().unwrap_or(c"") == vk::KHR_SWAPCHAIN_NAME
-                }) {
+                if !offered
+                    .iter()
+                    .any(|p|
+                    p.extension_name_as_c_str().unwrap_or(c"") == vk::KHR_SWAPCHAIN_NAME)
+                 {
                     present_family = None;
                 }
             }
@@ -1085,8 +1207,12 @@ fn create_swapchain(
     let modes =
         unsafe { surface_loader.get_physical_device_surface_present_modes(physical, surface) }
             .map_err(|e| (false, e.into()))?;
-    if !caps.supported_usage_flags.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
-        return Err((false, VulkanError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT)));
+    if !caps
+        .supported_usage_flags
+        .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) {
+        return Err((
+            false, VulkanError::Vulkan(vk::Result::ERROR_FEATURE_NOT_PRESENT),
+        ));
     }
     let Some(transform) = choose_transform(&caps) else {
         return Err((false, VulkanError::UnsupportedTransform));
@@ -1532,7 +1658,8 @@ fn choose_extents(
 ) -> (vk::Extent2D, vk::Extent2D) {
     let turned = |extent: vk::Extent2D| {
         if transform.swaps_axes() {
-            vk::Extent2D { width: extent.height, height: extent.width }
+            vk::Extent2D { width: extent.height, height: extent.width,
+            }
         } else {
             extent
         }
@@ -1584,7 +1711,8 @@ mod tests {
     use super::*;
 
     fn surface_format(format: vk::Format) -> vk::SurfaceFormatKHR {
-        vk::SurfaceFormatKHR { format, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR }
+        vk::SurfaceFormatKHR { format, color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+        }
     }
 
     #[test]
@@ -1597,7 +1725,9 @@ mod tests {
         let any = [surface_format(vk::Format::UNDEFINED)];
         assert_eq!(choose_format(&any).format, vk::Format::R8G8B8A8_UNORM);
         let other = [surface_format(vk::Format::A2B10G10R10_UNORM_PACK32)];
-        assert_eq!(choose_format(&other).format, vk::Format::A2B10G10R10_UNORM_PACK32);
+        assert_eq!(
+            choose_format(&other).format, vk::Format::A2B10G10R10_UNORM_PACK32
+        );
     }
 
     #[test]
@@ -1610,14 +1740,18 @@ mod tests {
     #[test]
     fn current_extent_wins_and_the_sentinel_clamps() {
         let mut caps = vk::SurfaceCapabilitiesKHR {
-            current_extent: vk::Extent2D { width: 1920, height: 1080 },
-            min_image_extent: vk::Extent2D { width: 64, height: 64 },
-            max_image_extent: vk::Extent2D { width: 4096, height: 4096 },
+            current_extent: vk::Extent2D { width: 1920, height: 1080,
+            },
+            min_image_extent: vk::Extent2D { width: 64, height: 64,
+            },
+            max_image_extent: vk::Extent2D { width: 4096, height: 4096,
+            },
             ..Default::default()
         };
         let (image, _) = choose_extents(&caps, 800, 600, PresentTransform::Identity);
         assert_eq!(image.width, 1920);
-        caps.current_extent = vk::Extent2D { width: u32::MAX, height: u32::MAX };
+        caps.current_extent = vk::Extent2D { width: u32::MAX, height: u32::MAX,
+        };
         let (clamped, _) = choose_extents(&caps, 10, 9999, PresentTransform::Identity);
         assert_eq!((clamped.width, clamped.height), (64, 4096));
         let (inside, _) = choose_extents(&caps, 960, 544, PresentTransform::Identity);
@@ -1705,7 +1839,7 @@ mod tests {
             (
                 RawDisplayHandle::Windows(WindowsDisplayHandle::new()),
                 RawWindowHandle::Win32(Win32WindowHandle::new(
-                    NonZeroIsize::new(1).unwrap(),
+                    NonZeroIsize::new(1).unwrap()
                 )),
                 None,
             ),
@@ -1733,7 +1867,9 @@ mod tests {
                     Err(VulkanError::UnsupportedWindow(_))
                 )),
                 Some(extension) => {
-                    assert_eq!(desktop_surface(display, window).unwrap().extension(), extension)
+                    assert_eq!(
+                        desktop_surface(display, window).unwrap().extension(), extension
+                    )
                 }
             }
         }
@@ -1750,11 +1886,13 @@ mod tests {
             vk::KHR_WIN32_SURFACE_NAME
         );
         // A mismatched pair is refused, never opened from one half.
-        assert!(desktop_surface(
+        assert!(
+            desktop_surface(
             RawDisplayHandle::Wayland(WaylandDisplayHandle::new(ptr)),
             RawWindowHandle::Xcb(XcbWindowHandle::new(NonZeroU32::new(1).unwrap())),
         )
-        .is_err());
+        .is_err()
+        );
         // AppKit needs a CAMetalLayer slice, not a view-pointer cast.
         assert!(matches!(
             desktop_surface(
@@ -1833,9 +1971,12 @@ mod tests {
     #[test]
     fn rotated_extents_swap_between_image_and_display() {
         let mut caps = vk::SurfaceCapabilitiesKHR {
-            current_extent: vk::Extent2D { width: 2400, height: 1080 },
-            min_image_extent: vk::Extent2D { width: 64, height: 64 },
-            max_image_extent: vk::Extent2D { width: 4096, height: 4096 },
+            current_extent: vk::Extent2D { width: 2400, height: 1080,
+            },
+            min_image_extent: vk::Extent2D { width: 64, height: 64,
+            },
+            max_image_extent: vk::Extent2D { width: 4096, height: 4096,
+            },
             ..Default::default()
         };
         // Identity and half turns keep the logical extent; quarter
@@ -1848,7 +1989,8 @@ mod tests {
         assert_eq!((display.width, display.height), (2400, 1080));
         // The sentinel clamps in image space, and the display
         // extent is the clamped image turned back.
-        caps.current_extent = vk::Extent2D { width: u32::MAX, height: u32::MAX };
+        caps.current_extent = vk::Extent2D { width: u32::MAX, height: u32::MAX,
+        };
         let (image, display) = choose_extents(&caps, 9999, 10, PresentTransform::MirrorRotate270);
         assert_eq!((image.width, image.height), (64, 4096));
         assert_eq!((display.width, display.height), (4096, 64));

@@ -68,7 +68,8 @@ fn vs_main(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> Vert
 
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-    return textureSample(tex, samp, uv);
+    let c = textureSample(tex, samp, uv);
+    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 ";
 
@@ -522,7 +523,9 @@ pub(crate) fn host_buffer(
 
 /// Refuse a target extent the device cannot frame, before anything is
 /// created for it.
-pub(crate) fn check_target_extent(device: &Device, width: u32, height: u32) -> Result<(), VulkanError> {
+pub(crate) fn check_target_extent(
+    device: &Device, width: u32, height: u32,
+) -> Result<(), VulkanError> {
     if width == 0 || height == 0 {
         return Err(VulkanError::InvalidExtent);
     }
@@ -564,6 +567,32 @@ pub(crate) fn create_image(
     create_image_levels(device, width, height, 1, format, usage, aspect)
 }
 
+/// [`create_image`] with mutable format, so a second view may
+/// reinterpret the texels (an sRGB surface presented through
+/// a UNORM view, byte for byte).
+pub(crate) fn create_image_mutable(
+    device: &Device,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    create_image_full(
+        device,
+        width,
+        height,
+        1,
+        1,
+        false,
+        format,
+        usage,
+        aspect,
+        vk::SampleCountFlags::TYPE_1,
+        vk::ImageCreateFlags::MUTABLE_FORMAT,
+    )
+}
+
 /// [`create_image`] at a multisample count: one level, as a
 /// multisampled attachment has no mip chain to sample.
 pub(crate) fn create_image_samples(
@@ -575,7 +604,10 @@ pub(crate) fn create_image_samples(
     aspect: vk::ImageAspectFlags,
     samples: vk::SampleCountFlags,
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
-    create_image_full(device, width, height, 1, 1, false, format, usage, aspect, samples)
+    create_image_full(
+        device, width, height, 1, 1, false, format, usage, aspect, samples,
+        vk::ImageCreateFlags::empty(),
+    )
 }
 
 /// [`create_image`] with a mip chain: the view covers every level, as a
@@ -600,6 +632,7 @@ pub(crate) fn create_image_levels(
         usage,
         aspect,
         vk::SampleCountFlags::TYPE_1,
+        vk::ImageCreateFlags::empty(),
     )
 }
 
@@ -634,6 +667,7 @@ pub(crate) fn create_image_layers(
         usage,
         aspect,
         vk::SampleCountFlags::TYPE_1,
+        vk::ImageCreateFlags::empty(),
     )
 }
 
@@ -649,14 +683,18 @@ fn create_image_full(
     usage: vk::ImageUsageFlags,
     aspect: vk::ImageAspectFlags,
     samples: vk::SampleCountFlags,
+    flags: vk::ImageCreateFlags,
 ) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
     let d = device.handle();
     let image_info = vk::ImageCreateInfo::default()
-        .flags(if cube {
+        .flags(
+            flags
+                | if cube {
             vk::ImageCreateFlags::CUBE_COMPATIBLE
         } else {
             vk::ImageCreateFlags::empty()
-        })
+                },
+        )
         .image_type(vk::ImageType::TYPE_2D)
         .format(format)
         .extent(vk::Extent3D {
@@ -721,7 +759,9 @@ fn create_image_full(
 
 /// Write `bytes` into host-visible coherent memory sized for exactly
 /// them, once, before submission.
-pub(crate) fn write_host(device: &Device, memory: vk::DeviceMemory, bytes: &[u8]) -> Result<(), VulkanError> {
+pub(crate) fn write_host(
+    device: &Device, memory: vk::DeviceMemory, bytes: &[u8],
+) -> Result<(), VulkanError> {
     let d = device.handle();
     // SAFETY: the memory is host-visible and coherent, sized for exactly
     // these bytes by its creator, and nothing else maps it.
@@ -1070,6 +1110,11 @@ pub(crate) struct SceneDraw {
     vertex_capacity: usize,
     texture_width: u32,
     texture_height: u32,
+    /// The view the descriptor currently names: the scene's
+    /// own texture, or an external final image presented
+    /// without a CPU roundtrip.
+    bound_view: vk::ImageView,
+    sampler: vk::Sampler,
     pub(crate) submitted: bool,
 }
 
@@ -1441,6 +1486,7 @@ pub(crate) fn create_scene(
         }
     };
 
+    let texture_view = res.texture_view;
     Ok(SceneDraw {
         res,
         pipeline,
@@ -1450,6 +1496,8 @@ pub(crate) fn create_scene(
         vertex_capacity: packed.len(),
         texture_width,
         texture_height,
+        bound_view: texture_view,
+        sampler,
         submitted: false,
     })
 }
@@ -1479,6 +1527,50 @@ impl SceneDraw {
     /// `texture_rgba` is given. The caller waited the fence
     /// of the last submission naming this scene, so nothing
     /// submitted reads either buffer while this runs.
+    /// Whether this scene can present external images through
+    /// `cache`: pipeline and vertex room only, as the sampled
+    /// view is rewritten per present.
+    pub(crate) fn reusable_external(&self, cache: &ScenePipeline, vertices: usize) -> bool {
+        self.pipeline == cache.pipeline
+            && self.pipeline_layout == cache.pipeline_layout
+            && vertices * VERTEX_STRIDE as usize <= self.vertex_capacity
+    }
+
+    /// Point the descriptor at `view` (or back at the scene's
+    /// own texture when it is that view). The caller waited
+    /// the fence of the last submission naming this scene.
+    pub(crate) fn bind_view(&mut self, view: vk::ImageView) {
+        // Always rewrite: a destroyed view's handle value can be
+        // recycled by the next final image, and equality would
+        // leave the descriptor naming the destroyed view.
+        let image_infos = [vk::DescriptorImageInfo::default()
+            .sampler(self.sampler)
+            .image_view(view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.descriptor_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&image_infos),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.descriptor_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&image_infos),
+        ];
+        // SAFETY: writes outlive the call; the set is not in
+        // use (fence waited by the caller).
+        unsafe { self.res.device.update_descriptor_sets(&writes, &[]) };
+        self.bound_view = view;
+    }
+
+    /// The scene's own texture view, to bind back after an
+    /// external present.
+    pub(crate) fn own_view(&self) -> vk::ImageView {
+        self.res.texture_view
+    }
+
     pub(crate) fn rewrite(&mut self, vertices: &[SceneVertex], texture_rgba: Option<&[u8]>) {
         write_mapped(self.res.vertex_mapped, &pack_vertices(vertices));
         self.vertex_count = vertices.len() as u32;
@@ -1609,6 +1701,88 @@ impl SceneDraw {
             d.cmd_bind_vertex_buffers(command, 0, &[self.res.vertex_buffer], &[0]);
             d.cmd_draw(command, self.vertex_count, 1, 0, 0);
             d.cmd_end_render_pass(command);
+        }
+    }
+
+    /// Record presenting an external image that rests in
+    /// transfer-source layout: transition it to shader-read,
+    /// draw the quad sampling it (the descriptor already
+    /// names its view), and transition it back, so its owner
+    /// finds the resting layout it expects.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_image(
+        &self,
+        device: &Device,
+        command: vk::CommandBuffer,
+        render_pass: vk::RenderPass,
+        framebuffer: vk::Framebuffer,
+        extent: vk::Extent2D,
+        clear_colour: [f32; 4],
+        image: vk::Image,
+    ) {
+        let d = device.handle();
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let barrier = |old, new, src_access, dst_access| {
+            vk::ImageMemoryBarrier::default()
+                .src_access_mask(src_access)
+                .dst_access_mask(dst_access)
+                .old_layout(old)
+                .new_layout(new)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range)
+        };
+        // SAFETY: recording on the live command buffer; the
+        // image outlives the submission through its owner,
+        // whose next use waits this present's fence.
+        unsafe {
+            d.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier(
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::SHADER_READ,
+                )],
+            );
+        }
+        self.record(
+            device,
+            command,
+            render_pass,
+            framebuffer,
+            extent,
+            clear_colour,
+            false,
+        );
+        // SAFETY: as above.
+        unsafe {
+            d.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[barrier(
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::TRANSFER_READ,
+                )],
+            );
         }
     }
 }
