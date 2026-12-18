@@ -380,7 +380,7 @@ pub struct GxmSceneRenderer {
     /// planning/recording, final fence drain. Logged every
     /// 30 chains so a phone log proves whether draw time is
     /// CPU recording or GPU execution.
-    chain_timing: (u32, std::time::Duration, std::time::Duration),
+    chain_timing: (u32, std::time::Duration, std::time::Duration, u64, u64),
 }
 
 impl Drop for GxmSceneRenderer {

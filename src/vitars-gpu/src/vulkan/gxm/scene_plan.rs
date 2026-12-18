@@ -305,7 +305,17 @@ impl GxmSceneRenderer {
             stencil_clear: scene.stencil_clear,
             draws: Vec::with_capacity(scene.draws.len()),
             textures: Vec::new(),
-            arena: Vec::new(),
+            // Reserve the geometry volume up front: growing
+            // by doubling recopied the whole arena per scene.
+            arena: Vec::with_capacity(
+                scene
+                    .draws
+                    .iter()
+                    .filter_map(|draw| draw.gxp.as_ref())
+                    .map(|gxp| gxp.vertices.len() * 2 + gxp.indices.len())
+                    .sum::<usize>()
+                    .min(64 << 20),
+            ),
             staging: Vec::new(),
         };
         // Texture images deduplicated by content identity plus every

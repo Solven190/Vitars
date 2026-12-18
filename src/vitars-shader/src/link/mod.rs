@@ -499,7 +499,8 @@ pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, arm: bool, r: Re
 /// On the console the equivalent work happens when the title calls
 /// `sceGxmShaderPatcherCreateFragmentProgram`, during its own load; [`prelink`] does ours there.
 pub fn link_programs_memo(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Result<std::sync::Arc<LinkedProgram>, LinkError> {
-    if std::env::var_os("VITARS_LINK_NO_MEMO").is_some() {
+    static NO_MEMO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *NO_MEMO.get_or_init(|| std::env::var_os("VITARS_LINK_NO_MEMO").is_some()) {
         return link_programs_with(vbytes, fbytes, opts).map(std::sync::Arc::new);
     }
     if let Some(r) = memo_find(vbytes, fbytes, &opts) {

@@ -35,7 +35,7 @@ impl GxmSceneRenderer {
             },
             pooled: Vec::new(),
             colour_pool: Vec::new(),
-            chain_timing: (0, std::time::Duration::ZERO, std::time::Duration::ZERO),
+            chain_timing: (0, std::time::Duration::ZERO, std::time::Duration::ZERO, 0, 0),
         }
     }
 
@@ -908,6 +908,9 @@ impl GxmSceneRenderer {
         // for the whole recording. Composition and exact
         // samples queue behind their writer on the GPU.
         let flights: std::cell::RefCell<Vec<(usize, InFlight)>> = std::cell::RefCell::new(Vec::new());
+        // Counted for the timing line: a record figure with
+        // no draw or materialisation count cannot be split.
+        let materialisations = std::cell::Cell::new(0u64);
         let record_started = std::time::Instant::now();
         for (index, scene) in scenes.iter().enumerate() {
             if self.chain_must_drain(scene, &live, &flights.borrow())
@@ -922,6 +925,7 @@ impl GxmSceneRenderer {
             // queue, so the passes it reads must be submitted
             // first: flush the batch on demand, only then.
             let materialize = |colour: ColourRef| {
+                materialisations.set(materialisations.get() + 1);
                 flush_flights(device, &mut flights.borrow_mut())?;
                 Self::read_colour_image(device, colour)
             };
@@ -1106,16 +1110,21 @@ impl GxmSceneRenderer {
         self.chain_timing.0 += 1;
         self.chain_timing.1 += recorded;
         self.chain_timing.2 += drain_started.elapsed();
+        self.chain_timing.3 += scenes.iter().map(|scene| scene.draws.len() as u64).sum::<u64>();
+        self.chain_timing.4 += materialisations.get();
         if self.chain_timing.0 >= 30 {
-            let (count, record, drain) = std::mem::replace(
+            let (count, record, drain, draws, materialised) = std::mem::replace(
                 &mut self.chain_timing,
-                (0, std::time::Duration::ZERO, std::time::Duration::ZERO),
+                (0, std::time::Duration::ZERO, std::time::Duration::ZERO, 0, 0),
             );
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {count} chains: record {:.1}ms drain {:.1}ms avg",
+                "gxm vulkan: chain timing over {count} chains: record {:.1}ms drain {:.1}ms avg, {:.0} draws/chain, {:.1} materialisations/chain, {} pipelines held",
                 record.as_secs_f64() * 1000.0 / f64::from(count),
                 drain.as_secs_f64() * 1000.0 / f64::from(count),
+                draws as f64 / f64::from(count),
+                materialised as f64 / f64::from(count),
+                self.state.pipelines.len(),
             );
         }
         // Stored depth-stencil small enough for a CPU reader

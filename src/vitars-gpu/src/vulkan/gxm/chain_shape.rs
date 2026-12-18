@@ -595,7 +595,16 @@ pub(super) fn substitute_rendered<'a>(
                 let at_live_base = standing
                     .iter()
                     .any(|&index| live[index].surface.addr == tex.data_addr);
-                let overlay = if !standing.is_empty() && (!plane_shaped || at_live_base) {
+                // The overlay can only answer a descriptor
+                // anchored at a standing surface's base (or
+                // within the alias slack past it); every other
+                // binding skips the attempt whole instead of
+                // allocating its geometry per draw.
+                let anchored = standing.iter().any(|&index| {
+                    let base = live[index].surface.addr;
+                    tex.data_addr >= base && tex.data_addr - base <= TARGET_SAMPLE_SLACK
+                });
+                let overlay = if anchored && (!plane_shaped || at_live_base) {
                     for &index in &standing {
                         if overlaps(tex.data_addr, range, &live[index].surface)
                             && live[index].cpu.is_none()
@@ -752,6 +761,10 @@ pub(super) fn substitute_rendered<'a>(
     if !clone_needed {
         return Ok((std::borrow::Cow::Borrowed(scene), direct));
     }
+    let action_index: std::collections::HashMap<(usize, bool, usize), &Action> = actions
+        .iter()
+        .map(|(draw_at, vertex_at, binding_at, action)| ((*draw_at, *vertex_at, *binding_at), action))
+        .collect();
     let mut scene = scene.clone();
     for (draw_index, draw) in scene.draws.iter_mut().enumerate() {
         let Some(gxp) = draw.gxp.as_mut() else {
@@ -795,9 +808,7 @@ pub(super) fn substitute_rendered<'a>(
             (true, Arc::make_mut(&mut gxp.vertex_textures)),
         ] {
             for (binding_index, bound) in bound_textures.iter_mut().enumerate() {
-                let Some((_, _, _, action)) = actions.iter().find(|(draw_at, vertex_at, binding_at, _)| {
-                    *draw_at == draw_index && *vertex_at == vertex && *binding_at == binding_index
-                }) else {
+                let Some(action) = action_index.get(&(draw_index, vertex, binding_index)) else {
                     continue;
                 };
                 match action {
