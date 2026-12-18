@@ -601,6 +601,11 @@ pub(super) struct PipelineKey {
     /// The fragment declares the destination texture at set 3
     /// binding 1, so the layout carries it.
     pub(super) needs_dest: bool,
+    /// The scene serves destination reads through the colour
+    /// attachment itself as an input attachment, so its
+    /// pipelines are built against that pass variant and a
+    /// destination reader's shader reads in place.
+    pub(super) dest_input: bool,
     /// The fragment emits a second blend source, so the
     /// pipeline blends `G + dst * F` in the ROP.
     pub(super) dual_source: bool,
@@ -643,6 +648,7 @@ impl PartialEq for PipelineKey {
             && self.colour == other.colour
             && self.alpha_single == other.alpha_single
             && self.needs_dest == other.needs_dest
+            && self.dest_input == other.dest_input
             && self.dual_source == other.dual_source
             && self.dest_blend == other.dest_blend
             && self.primitive == other.primitive
@@ -2129,6 +2135,10 @@ pub(super) struct PlannedScene {
     /// The attachments' sample count: 1, or the guest's exact
     /// 2x/4x, resolving into the retained colour image.
     pub(super) samples: u32,
+    /// Destination reads in this scene read the colour
+    /// attachment as an input attachment instead of
+    /// splitting the pass for a copy.
+    pub(super) dest_input: bool,
     pub(super) start: ColourStart,
     /// Copy the attachment back to the CPU: the final
     /// picture or a small writeback. Other passes stay on
@@ -2194,7 +2204,7 @@ pub(super) struct RenderPasses {
     pub(super) depth_format: vk::Format,
     pub(super) colour: ColourKind,
     pub(super) samples: u32,
-    pub(super) passes: [[[[Option<vk::RenderPass>; 2]; 2]; 2]; 2],
+    pub(super) passes: [[[[[Option<vk::RenderPass>; 2]; 2]; 2]; 2]; 2],
 }
 
 impl RenderPasses {
@@ -2202,7 +2212,7 @@ impl RenderPasses {
         // SAFETY: the owner idled the device first, and every pass
         // was created on it by `render_pass`.
         unsafe {
-            for pass in self.passes.iter().flatten().flatten().flatten().flatten() {
+            for pass in self.passes.iter().flatten().flatten().flatten().flatten().flatten() {
                 device.destroy_render_pass(*pass, None);
             }
         }

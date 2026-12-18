@@ -341,7 +341,13 @@ impl GxmSceneRenderer {
         // A multisampled composition load clears its samples
         // and seeds them inside the pass, so it takes the clear
         // variant; only a single-sample load loads its image.
-        let needs_dest = planned.draws.iter().any(|draw| draw.needs_dest);
+        // Only a destination read the input attachment does
+        // not serve splits the pass and pays the preserve
+        // stores; an input-attachment scene draws in one
+        // pass and discards what nothing later reads, as an
+        // ordinary scene does.
+        let needs_dest =
+            !planned.dest_input && planned.draws.iter().any(|draw| draw.needs_dest);
         let render_pass = self.render_pass_preserving(
             device,
             planned.depth_format,
@@ -351,6 +357,7 @@ impl GxmSceneRenderer {
             planned.depth_load.is_some(),
             planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
             needs_dest,
+            planned.dest_input,
         )?;
         // The resumed pass after a destination copy loads both
         // attachments exactly as the split left them.
@@ -364,6 +371,7 @@ impl GxmSceneRenderer {
                 true,
                 planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
                 true,
+                false,
             )?)
         } else {
             None
@@ -441,6 +449,13 @@ impl GxmSceneRenderer {
                         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
                             | vk::ImageUsageFlags::TRANSFER_SRC
                             | vk::ImageUsageFlags::TRANSFER_DST
+                            | if planned.colour != ColourKind::Raw64
+                                && dest_input_format(device, planned.colour)
+                            {
+                                vk::ImageUsageFlags::INPUT_ATTACHMENT
+                            } else {
+                                vk::ImageUsageFlags::empty()
+                            }
                             | if sampleable {
                                 vk::ImageUsageFlags::SAMPLED
                             } else {
@@ -677,9 +692,18 @@ impl GxmSceneRenderer {
                 );
             }
         }
-        let dest_info = vk::DescriptorImageInfo::default()
-            .image_view(res.dest_view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        // The destination binding: the copied attachment on
+        // the split path, the colour attachment itself in
+        // its general layout on the input-attachment path.
+        let dest_info = if planned.dest_input {
+            vk::DescriptorImageInfo::default()
+                .image_view(direct_colour.unwrap_or(res.colour_view))
+                .image_layout(vk::ImageLayout::GENERAL)
+        } else {
+            vk::DescriptorImageInfo::default()
+                .image_view(res.dest_view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        };
         // Conversion source views and framebuffers, aligned
         // with `planned.textures`; their infos join the batch.
         let mut convert_infos: Vec<vk::DescriptorImageInfo> = Vec::new();
@@ -779,7 +803,11 @@ impl GxmSceneRenderer {
                     vk::WriteDescriptorSet::default()
                         .dst_set(sets[3])
                         .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .descriptor_type(if planned.dest_input {
+                            vk::DescriptorType::INPUT_ATTACHMENT
+                        } else {
+                            vk::DescriptorType::SAMPLED_IMAGE
+                        })
                         .image_info(std::slice::from_ref(&dest_info)),
                 );
             }
@@ -1659,7 +1687,27 @@ impl GxmSceneRenderer {
             let mut bound_scissor: Option<vk::Rect2D> = None;
             let mut bound_stencil: Option<(u32, u32)> = None;
             for (draw, sets) in planned.draws.iter().zip(draw_sets) {
-                if draw.needs_dest && dest_dirty {
+                if draw.needs_dest && planned.dest_input {
+                    // The input attachment reads the colour
+                    // earlier draws wrote, in tile memory: a
+                    // by-region barrier under the pass's
+                    // self-dependency orders those writes
+                    // before this fragment read, with no pass
+                    // split and no surface copy.
+                    let barrier = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ);
+                    d.cmd_pipeline_barrier(
+                        command,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::DependencyFlags::BY_REGION,
+                        &[barrier],
+                        &[],
+                        &[],
+                    );
+                }
+                if draw.needs_dest && !planned.dest_input && dest_dirty {
                     let resume = resume_pass.expect("planned with a destination read");
                     d.cmd_end_render_pass(command);
                     let colour_range = vk::ImageSubresourceRange {

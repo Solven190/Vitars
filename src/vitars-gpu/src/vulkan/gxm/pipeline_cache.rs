@@ -52,6 +52,18 @@ impl GxmSceneRenderer {
             .ok_or_else(|| refuse_err(IneligibleReason::ClipFixup))?;
         let wgsl = vitars_shader::wgsl::hoist_diagnostics(&wgsl);
         let words = wgsl_to_spirv(&wgsl).map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+        // A destination reader in an input-attachment scene
+        // reads the colour attachment in place: its sampled
+        // destination declaration becomes a subpass input.
+        // A module the rewrite does not recognise refuses
+        // whole rather than binding a guessed shader.
+        let words = if key.needs_dest && key.dest_input {
+            dest_input_spirv(&words, key.samples > 1).ok_or_else(|| {
+                refuse_err(IneligibleReason::LinkFailed)
+            })?
+        } else {
+            words
+        };
         let d = device.handle().clone();
 
         let mut layouts = [vk::DescriptorSetLayout::null(); 4];
@@ -109,7 +121,15 @@ impl GxmSceneRenderer {
             layouts[2] = descriptor_layout(&d, &sampler_bindings)?;
             let mut depth_bindings = vec![(0, uniform, vertex | fragment)];
             if key.needs_dest {
-                depth_bindings.push((1, vk::DescriptorType::SAMPLED_IMAGE, fragment));
+                depth_bindings.push((
+                    1,
+                    if key.dest_input {
+                        vk::DescriptorType::INPUT_ATTACHMENT
+                    } else {
+                        vk::DescriptorType::SAMPLED_IMAGE
+                    },
+                    fragment,
+                ));
             }
             layouts[3] = descriptor_layout(&d, &depth_bindings)?;
 

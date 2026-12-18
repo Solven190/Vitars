@@ -268,6 +268,7 @@ fn pipeline_key_equality_is_exact() {
         colour: ColourKind::Unorm8,
         alpha_single: false,
         needs_dest: false,
+        dest_input: false,
         dual_source: false,
         dest_blend: None,
         primitive: 0,
@@ -645,8 +646,51 @@ fn authored_destination_pair_links_to_its_binding() {
     assert!(linked.wgsl.contains("@group(3) @binding(1)"));
     let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
         .expect("clip fixup");
-    wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl))
+    let words = wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl))
         .expect("destination module compiles");
+    // The same module rewrites to a subpass input whole:
+    // the input-attachment serving takes the exact shape
+    // the linker declares, Pack and all.
+    assert!(dest_input_spirv(&words, false).is_some());
+}
+
+/// A non-linear destination read (the Pack shape) draws
+/// through the input attachment: red, then destination
+/// plus green packed, is yellow, with no pass split or
+/// attachment copy. Hosts without Vulkan skip.
+#[test]
+fn the_host_draws_destination_reads_through_the_input_attachment() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let red = draw([1.0, 0.0, 0.0, 1.0]);
+    let mut over = draw([0.0, 1.0, 0.0, 0.0]);
+    over.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![red, over]), clear)
+            .expect("destination scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 255, 0, 255]));
+    assert!(
+        renderer
+            .state
+            .pipelines
+            .iter()
+            .any(|p| p.key.needs_dest && p.key.dest_input),
+        "input-attachment pipeline built"
+    );
 }
 
 /// The same pair asked for the dual-source lowering links

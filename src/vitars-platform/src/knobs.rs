@@ -228,6 +228,9 @@ pub const OVERRIDABLE: &[&str] = &[
     // `0`: a frame whose last scene is not a flipped (display) buffer shows that LAST SCENE
     // (an offscreen pass) - the old rule. See `GxmRenderer::display_choice`.
     "VITARS_GXM_HOLD_FLIP",
+    // Destination reads split the pass for an attachment copy again,
+    // instead of reading the colour attachment as an input attachment.
+    "VITARS_GXM_NO_INPUT_DEST",
     "VITARS_GXM_NO_MULTISAMPLE",
     // Restores the pre-2026-09-12 behaviour in which the frame's FIRST pass into an offscreen
     // render target CLEARED it, discarding what earlier frames had rendered there. The default

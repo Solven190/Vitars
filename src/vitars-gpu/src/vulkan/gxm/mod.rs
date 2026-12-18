@@ -45,10 +45,13 @@
 //! program that reads the destination colour linearly
 //! blends from a second source in the ROP where the device
 //! offers it, as the wgpu chain lowers it; any other such
-//! program splits the pass: the attachment as it stands
-//! before the draw is copied whole and bound at set 3
-//! binding 1, and an ALU blend the linker recovered as
-//! pipeline state blends through the ROP instead.
+//! program reads the colour attachment as an input
+//! attachment in place, under a by-region self-dependency,
+//! where the shape allows it - single-sample, a blending
+//! colour kind - and splits the pass for a whole-attachment
+//! copy bound at set 3 binding 1 where it does not. An ALU
+//! blend the linker recovered as pipeline state blends
+//! through the ROP instead.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -329,6 +332,7 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
 mod chain_draw;
 mod chain_shape;
 mod depth_plan;
+mod dest_input;
 mod mem_window;
 mod pipeline_cache;
 mod resource_pool;
@@ -341,6 +345,7 @@ mod texture_cache;
 mod vertex_cache;
 
 use chain_shape::*;
+use dest_input::*;
 use mem_window::*;
 use pipeline_cache::*;
 use resource_pool::*;

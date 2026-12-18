@@ -1283,6 +1283,7 @@ impl GxmSceneRenderer {
         load_colour: bool,
         load_depth: bool,
         store_depth: bool,
+        dest_input: bool,
     ) -> Result<vk::RenderPass, VulkanError> {
         self.render_pass_preserving(
             device,
@@ -1293,6 +1294,7 @@ impl GxmSceneRenderer {
             load_depth,
             store_depth,
             false,
+            dest_input,
         )
     }
 
@@ -1313,24 +1315,26 @@ impl GxmSceneRenderer {
         load_depth: bool,
         store_depth: bool,
         preserve: bool,
+        dest_input: bool,
     ) -> Result<vk::RenderPass, VulkanError> {
         let variant = [
             load_colour as usize,
             load_depth as usize,
             store_depth as usize,
             preserve as usize,
+            dest_input as usize,
         ];
         // The clear variant is the set's anchor: pipelines are
         // planned against it, so it exists before another variant
         // joins it.
-        if variant != [0, 0, 0, 0]
+        if variant[..4] != [0, 0, 0, 0]
             && !self.state.render_passes.iter().any(|passes| {
                 passes.depth_format == depth_format
                     && passes.colour == colour
                     && passes.samples == samples
             })
         {
-            self.render_pass(device, depth_format, colour, samples, false, false, false)?;
+            self.render_pass(device, depth_format, colour, samples, false, false, false, dest_input)?;
         }
         if let Some(pass) = self
             .state
@@ -1341,7 +1345,7 @@ impl GxmSceneRenderer {
                     && passes.colour == colour
                     && passes.samples == samples
             })
-            .and_then(|passes| passes.passes[variant[0]][variant[1]][variant[2]][variant[3]])
+            .and_then(|passes| passes.passes[variant[0]][variant[1]][variant[2]][variant[3]][variant[4]])
         {
             return Ok(pass);
         }
@@ -1411,9 +1415,24 @@ impl GxmSceneRenderer {
                     .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
             );
         }
+        // A destination-reading scene names the colour
+        // attachment as its own input attachment too: both
+        // references take the general layout, the one layout
+        // a feedback loop may spell without an extension,
+        // and the self-dependency below lets a by-region
+        // barrier order earlier colour writes before the
+        // fragment read that consumes them in tile memory.
+        let colour_layout = if dest_input {
+            vk::ImageLayout::GENERAL
+        } else {
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+        };
         let colour_refs = [vk::AttachmentReference::default()
             .attachment(0)
-            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
+            .layout(colour_layout)];
+        let input_refs = [vk::AttachmentReference::default()
+            .attachment(0)
+            .layout(colour_layout)];
         let resolve_refs = [vk::AttachmentReference::default()
             .attachment(2)
             .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
@@ -1427,6 +1446,9 @@ impl GxmSceneRenderer {
         if multisampled {
             subpass = subpass.resolve_attachments(&resolve_refs);
         }
+        if dest_input {
+            subpass = subpass.input_attachments(&input_refs);
+        }
         let subpasses = [subpass];
         // Entry: texture uploads (fragment reads), the seeding
         // copies (transfer writes) and any earlier use of the
@@ -1435,7 +1457,7 @@ impl GxmSceneRenderer {
         // be visible to whatever reads them next, the readback
         // and store copies' transfer reads included - the depth
         // store copy reads exactly what the fragment tests wrote.
-        let dependencies = [
+        let mut dependencies = vec![
             vk::SubpassDependency::default()
                 .src_subpass(vk::SUBPASS_EXTERNAL)
                 .dst_subpass(0)
@@ -1480,6 +1502,25 @@ impl GxmSceneRenderer {
                 )
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::SHADER_READ),
         ];
+        if dest_input {
+            dependencies.push(
+                vk::SubpassDependency::default()
+                    .src_subpass(0)
+                    .dst_subpass(0)
+                    .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    )
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::INPUT_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    )
+                    .dependency_flags(vk::DependencyFlags::BY_REGION),
+            );
+        }
         let pass_info = vk::RenderPassCreateInfo::default()
             .attachments(&attachments)
             .subpasses(&subpasses)
@@ -1497,16 +1538,16 @@ impl GxmSceneRenderer {
                     depth_format,
                     colour,
                     samples,
-                    passes: [[[[None; 2]; 2]; 2]; 2],
+                    passes: [[[[[None; 2]; 2]; 2]; 2]; 2],
                 });
                 self.state.render_passes.len() - 1
             }
         };
         let passes = &mut self.state.render_passes[index];
         debug_assert!(
-            passes.passes[variant[0]][variant[1]][variant[2]][variant[3]].is_none()
+            passes.passes[variant[0]][variant[1]][variant[2]][variant[3]][variant[4]].is_none()
         );
-        passes.passes[variant[0]][variant[1]][variant[2]][variant[3]] = Some(pass);
+        passes.passes[variant[0]][variant[1]][variant[2]][variant[3]][variant[4]] = Some(pass);
         Ok(pass)
     }
 

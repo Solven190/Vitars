@@ -39,7 +39,7 @@ pub(super) struct SceneShape {
 pub(super) struct SceneNeeds {
     pub(super) shape: SceneShape,
     pub(super) buffers: [u64; 3],
-    pub(super) descriptors: [u32; 4],
+    pub(super) descriptors: [u32; 5],
     pub(super) sets: u32,
 }
 
@@ -48,7 +48,7 @@ pub(super) struct SceneNeeds {
 pub(super) struct ScenePoolMeta {
     pub(super) shape: SceneShape,
     pub(super) buffers: [u64; 3],
-    pub(super) descriptors: [u32; 4],
+    pub(super) descriptors: [u32; 5],
     pub(super) sets: u32,
 }
 
@@ -83,6 +83,13 @@ pub(super) fn scene_needs(
     let colour_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
         | vk::ImageUsageFlags::TRANSFER_SRC
         | vk::ImageUsageFlags::SAMPLED
+        | if planned.dest_input {
+            // A destination-reading scene may name this
+            // image as its own input attachment.
+            vk::ImageUsageFlags::INPUT_ATTACHMENT
+        } else {
+            vk::ImageUsageFlags::empty()
+        }
         | if planned.start.loads() && planned.samples == 1 {
             vk::ImageUsageFlags::TRANSFER_DST
         } else {
@@ -129,7 +136,16 @@ pub(super) fn scene_needs(
         .map(|sample| sample.spec.needs_depth() as u32 + sample.spec.needs_stencil() as u32)
         .sum();
     let seed_images = seed as u32;
-    let dest_images = planned.draws.iter().filter(|draw| draw.needs_dest).count() as u32;
+    let dest_images = if planned.dest_input {
+        0
+    } else {
+        planned.draws.iter().filter(|draw| draw.needs_dest).count() as u32
+    };
+    let dest_inputs = if planned.dest_input {
+        planned.draws.iter().filter(|draw| draw.needs_dest).count() as u32
+    } else {
+        0
+    };
     SceneNeeds {
         shape: SceneShape {
             width: planned.width,
@@ -157,6 +173,7 @@ pub(super) fn scene_needs(
             buffer_count(vk::DescriptorType::STORAGE_BUFFER),
             image_count + convert_images + seed_images + dest_images,
             image_count,
+            dest_inputs,
         ],
         sets: (planned.draws.len() as u32 * 4 + convert_count + seed_images).max(1),
     }
@@ -270,6 +287,7 @@ pub(super) fn create_scene_resources(
         (vk::DescriptorType::STORAGE_BUFFER, needs.descriptors[1]),
         (vk::DescriptorType::SAMPLED_IMAGE, needs.descriptors[2]),
         (vk::DescriptorType::SAMPLER, needs.descriptors[3]),
+        (vk::DescriptorType::INPUT_ATTACHMENT, needs.descriptors[4]),
     ]
     .into_iter()
     .filter(|(_, count)| *count > 0)

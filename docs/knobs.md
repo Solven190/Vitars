@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-483 knobs.
+484 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -143,6 +143,7 @@ during boot.
 | `VITARS_GXM_FLOAT_TARGETS_WIDE` | src/vitars-platform/src/gpu.rs | Whether a guest `SceGxmColorFormat` is F11F11F10, the packed FLOATING-POINT format a title renders HDR light and exposure into. |
 | `VITARS_GXM_GUEST_STENCIL` | src/vitars-gpu/src/gpu_state.rs | Whether a scene whose depth-stencil surface FORCE_LOADs a separate STENCIL plane that a fragment program's guest-memory stores wrote loads that plane from the renderer's mirror of the memory, and whether a FORCE_STORE of such a plane writes the mirror back (see `GxmRenderer::load_guest_stencil`). |
 | `VITARS_GXM_HOLD_FLIP` | src/vitars-gpu/src/gpu_state.rs | `VITARS_GXM_HOLD_FLIP=0` is the old rule. |
+| `VITARS_GXM_NO_INPUT_DEST` | src/vitars-gpu/src/vulkan/gxm/dest_input.rs | Whether destination reads take the input-attachment path at all: the opt-out knob restores the split-and-copy serving whole, for a device whose feedback loop misbehaves. |
 | `VITARS_GXM_NO_MULTISAMPLE` | src/vitars-gpu/src/gxm/rtt.rs | A/B instrument: force every pass to ONE sample, whatever the guest asked for. |
 | `VITARS_GXM_RTT_CLEAR_EVERY_FRAME` | src/vitars-gpu/src/gpu_state.rs | `VITARS_GXM_RTT_CLEAR_EVERY_FRAME=1` - restore the pre-2026-09-12 behaviour, in which the frame's FIRST pass into an offscreen render target cleared it to transparent black even though earlier frames had rendered into it. |
 | `VITARS_GXM_RTT_WRITEBACK` | src/vitars-core/src/gpu/rtt_writeback.rs | `VITARS_GXM_RTT_WRITEBACK=<max texels>` - the size cap on a written-back target, in texels. |
@@ -267,7 +268,7 @@ during boot.
 | `VITARS_GXP_REAL_PAIRS` | src/vitars-shader/tests/corpus/link.rs | `VITARS_GXP_REAL_PAIRS` points at a file of `vprog hash <h>, fprog hash <h>` lines - exactly what a run prints with `VITARS_GXP_PAIRS=1` - and only those pairings are compared. |
 | `VITARS_GXP_RECOMPILE` | src/vitars-core/src/host/state_resolve.rs | - |
 | `VITARS_GXP_RETURN` | src/vitars-gpu/src/gxm/clip.rs | Diagnostic knobs that would change the picture the wgpu path draws for this scene. |
-| `VITARS_GXP_RETURN_KEYS` | src/vitars-gpu/src/vulkan/gxm.rs | Diagnostic knobs that would change the picture the wgpu path draws for this scene. |
+| `VITARS_GXP_RETURN_KEYS` | src/vitars-gpu/src/vulkan/gxm/state.rs | Diagnostic knobs that would change the picture the wgpu path draws for this scene. |
 | `VITARS_GXP_SA` | src/vitars-gpu/src/gxm/inputs.rs | Diagnostic (`VITARS_GXP_SA=<key>:<v/f>:<reg>=<hexword>[,...]`): replace a default-uniform register with a chosen 32-bit word before the draw is submitted. |
 | `VITARS_GXP_SA_DIRECT` | src/vitars-shader/src/link/emit.rs | `0` restores the SA copy loop, `unroll` the constant-subscript copy - see [`resolve_sa_init`]. |
 | `VITARS_GXP_SA_LITERAL_ALWAYS` | src/vitars-shader/src/link/emit.rs | Is a container literal laid down for EVERY read that names its register (`VITARS_GXP_SA_LITERAL_ALWAYS=0` is the arm back to suppressing it wherever the secondary program writes the register at all)? |

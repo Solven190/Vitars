@@ -218,11 +218,44 @@ impl GxmSceneRenderer {
         {
             return refuse(IneligibleReason::DepthLoad);
         }
+        // A scene whose destination readers the dual-source
+        // lowering does not take reads the colour attachment
+        // as an input attachment where the shape allows it:
+        // single-sample (a multisampled read keeps its
+        // per-sample copy), a colour kind that blends (raw64
+        // words keep theirs), and a device that binds input
+        // attachments at all. Judged before planning, so
+        // every pipeline in the scene is built against the
+        // pass variant the scene will draw in.
+        let dest_input = dest_input_enabled()
+            && samples == 1
+            && colour != ColourKind::Raw64
+            && dest_input_format(device, colour)
+            && limits.max_per_stage_descriptor_input_attachments >= 1
+            && limits.max_descriptor_set_input_attachments >= 1
+            && scene.draws.iter().any(|draw| {
+                !skipped(draw)
+                    && draw.gxp.as_ref().is_some_and(|gxp| {
+                        vitars_shader::fragment_reads_dest_color(&gxp.fprog)
+                            && !(device.dual_src_blend() && draw_dual_source(gxp))
+                    })
+            });
+        if dest_input {
+            note_dest_input();
+        }
         // Pipelines plan against the clear pass; the other
         // variants are compatible with it and created at
         // execution.
-        let render_pass =
-            self.render_pass(device, depth_format, colour, samples, false, false, false)?;
+        let render_pass = self.render_pass(
+            device,
+            depth_format,
+            colour,
+            samples,
+            false,
+            false,
+            false,
+            dest_input,
+        )?;
         let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
 
         let mut planned = PlannedScene {
@@ -232,6 +265,7 @@ impl GxmSceneRenderer {
             guest_format: target.format,
             depth_format,
             samples,
+            dest_input,
             start,
             readback: pass_intent.readback,
             retain_colour: pass_intent.retain_colour,
@@ -410,6 +444,7 @@ impl GxmSceneRenderer {
             );
         }
         if linked.reads_dest_color
+            && !planned.dest_input
             && !device.format_features(planned.colour.format()).contains(
                 vk::FormatFeatureFlags::SAMPLED_IMAGE
                     | vk::FormatFeatureFlags::TRANSFER_DST
@@ -573,6 +608,7 @@ impl GxmSceneRenderer {
                 .is_some_and(|target| planned.colour.alpha_single(target)),
             samples: planned.samples,
             needs_dest: linked.reads_dest_color,
+            dest_input: planned.dest_input,
             dual_source: linked.dual_source,
             dest_blend: linked.dest_blend,
             primitive: gxp.primitive,
