@@ -136,6 +136,7 @@ impl GxmSceneRenderer {
                 source_format,
                 convert,
             }),
+            colour_sample: None,
             cache_key: None,
             cached: None,
             direct: false,

@@ -153,11 +153,75 @@ impl LiveColour {
     }
 }
 
-/// Direct GPU samples one scene binds, by
+/// A float surface's conversion spelling: its masked colour
+/// base, the colour selector its lanes were packed under,
+/// and the descriptor selector they are read back under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct ColourConvertSpec {
+    pub(super) surface_base: u32,
+    pub(super) colour_selector: u32,
+    pub(super) descriptor_selector: u32,
+}
+
+/// One surface's tight rows copied into a byte-view
+/// conversion buffer, in pass order over the surfaces
+/// around it: the retained image, its guest bytes a pixel,
+/// its guest pitch in pixels (the copy's row length in its
+/// own texels, so its rows land where they sit in guest
+/// memory), and how many of its rows the descriptor's byte
+/// space can touch.
+#[derive(Clone, Copy)]
+pub(super) struct ByteCopy {
+    pub(super) source: ColourRef,
+    pub(super) guest_bpp: u32,
+    pub(super) pitch_px: u32,
+    pub(super) rows: u32,
+}
+
+/// A sample served by converting retained GPU images in
+/// the consuming scene's own command buffer, queued behind
+/// their writers: a float surface through the conversion
+/// shader that spells its guest quantisation, or a byte
+/// view of identity-encoded surfaces through copies via a
+/// scratch buffer. Neither waits a fence nor crosses to
+/// the CPU, where the overlay reconstruction did both.
+#[derive(Clone)]
+pub(super) enum ConvertBind {
+    Float {
+        spec: ColourConvertSpec,
+        source: ColourRef,
+    },
+    Byte {
+        copies: Vec<ByteCopy>,
+        row_bytes: u32,
+    },
+}
+
+/// How one binding samples an earlier surface on the GPU:
+/// the retained image bound whole where the descriptor
+/// spells it exactly, or a conversion of it where it
+/// spells another view the GPU can still produce exactly.
+#[derive(Clone)]
+pub(super) enum SampleBind {
+    Direct(ColourRef),
+    Convert(ConvertBind),
+}
+
+/// Which GPU conversions this device can carry, judged
+/// once a chain from its format answers: a conversion the
+/// device cannot carry keeps the CPU reconstruction, never
+/// a refusal the reconstruction would not have made.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ConvertSupport {
+    pub(super) float: bool,
+    pub(super) byte: bool,
+}
+
+/// GPU samples one scene binds, by
 /// `(draw index, vertex stage, sampler unit)`: the retained
-/// image a binding names exactly, bound instead of an upload
-/// of reconstructed bytes.
-pub(super) type DirectBinds = Vec<(usize, bool, u32, ColourRef)>;
+/// image or conversion a binding names, instead of an
+/// upload of reconstructed bytes.
+pub(super) type DirectBinds = Vec<(usize, bool, u32, SampleBind)>;
 
 /// Pooled retained images kept for reuse by shape, by
 /// count and by bytes: a steady chain reuses a handful,

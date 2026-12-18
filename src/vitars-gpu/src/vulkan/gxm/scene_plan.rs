@@ -265,7 +265,9 @@ impl GxmSceneRenderer {
             && samples == 1
             && pass_intent.retain_colour
             && matches!(&start, ColourStart::LoadGpu(colour)
-                if !direct.iter().any(|(_, _, _, bound)| bound.image == colour.image));
+            if !direct.iter().any(|(_, _, _, bound)| {
+                matches!(bound, SampleBind::Direct(bound) if bound.image == colour.image)
+            }));
         // Depth likewise where the load and the store name
         // the same surface: the attachment is that image.
         let adopt_depth = samples == 1
@@ -507,7 +509,7 @@ impl GxmSceneRenderer {
                         spec.len(),
                         captured.len()
                     ));
-        }
+            }
         }
 
         // Vertex layout: every linked attribute fed by the guest
@@ -672,32 +674,32 @@ impl GxmSceneRenderer {
             gxp.vertex_stride,
             layout_key,
             || {
-                let mut packed = Vec::with_capacity(packed_len);
-                for vertex in 0..vertex_count {
-                    let base = vertex * guest_stride;
-                    if guest_attrs.is_empty() {
-                        packed.extend_from_slice(&[0u8; 16]);
-                    }
-                    for (guest, fill) in &guest_attrs {
-                        for component in 0..4 {
-                            let value = match guest {
+                    let mut packed = Vec::with_capacity(packed_len);
+                    for vertex in 0..vertex_count {
+                        let base = vertex * guest_stride;
+                        if guest_attrs.is_empty() {
+                            packed.extend_from_slice(&[0u8; 16]);
+                        }
+                        for (guest, fill) in &guest_attrs {
+                            for component in 0..4 {
+                                let value = match guest {
                                 Some(guest)
                                     if component < guest.components.min(4) as usize =>
                                 {
-                                    read_attr_component(
-                                        &gxp.vertices,
-                                        base + guest.offset as usize,
-                                        guest.gxm_format,
-                                        component,
-                                    )
-                                }
-                                _ => fill[component],
-                            };
-                            packed.extend_from_slice(&value.to_le_bytes());
+                                        read_attr_component(
+                                            &gxp.vertices,
+                                            base + guest.offset as usize,
+                                            guest.gxm_format,
+                                            component,
+                                        )
+                                    }
+                                    _ => fill[component],
+                                };
+                                packed.extend_from_slice(&value.to_le_bytes());
+                            }
                         }
                     }
-                }
-                packed
+                    packed
             },
         );
         let vertex_offset = arena_push(&mut planned.arena, &packed, 16)?;
@@ -728,24 +730,24 @@ impl GxmSceneRenderer {
             gxp.index_u32,
             vertex_count,
             || {
-                let mut indices = gxp.indices.to_vec();
-                let mut clamped = false;
-                for chunk in indices.chunks_exact_mut(index_bytes) {
-                    let index = if gxp.index_u32 {
-                        u32::from_le_bytes(chunk.try_into().expect("four bytes"))
-                    } else {
-                        u16::from_le_bytes(chunk.try_into().expect("two bytes")) as u32
-                    };
-                    if index as usize >= vertex_count {
-                        clamped = true;
-                        if gxp.index_u32 {
-                            chunk.copy_from_slice(&(vertex_count as u32).to_le_bytes());
+                    let mut indices = gxp.indices.to_vec();
+                    let mut clamped = false;
+                    for chunk in indices.chunks_exact_mut(index_bytes) {
+                        let index = if gxp.index_u32 {
+                            u32::from_le_bytes(chunk.try_into().expect("four bytes"))
                         } else {
-                            chunk.copy_from_slice(&(vertex_count as u16).to_le_bytes());
+                            u16::from_le_bytes(chunk.try_into().expect("two bytes")) as u32
+                        };
+                        if index as usize >= vertex_count {
+                            clamped = true;
+                            if gxp.index_u32 {
+                                chunk.copy_from_slice(&(vertex_count as u32).to_le_bytes());
+                            } else {
+                                chunk.copy_from_slice(&(vertex_count as u16).to_le_bytes());
+                            }
                         }
                     }
-                }
-                (indices, clamped)
+                    (indices, clamped)
             },
         );
         if clamped {
@@ -873,7 +875,8 @@ impl GxmSceneRenderer {
                     vk::DescriptorType::STORAGE_BUFFER
                 } else {
                     vk::DescriptorType::UNIFORM_BUFFER
-                }));
+                },
+            ));
         }
         let pair_key = self.state.clip.pair_key(gxp);
         // Sign and depth fit are placeholders until `plan_scene`
@@ -943,7 +946,7 @@ impl GxmSceneRenderer {
                                     && *vertex_at == (stage == 1)
                                     && *unit_at == *unit as u32
                             })
-                            .map(|(_, _, _, colour)| *colour);
+                            .map(|(_, _, _, colour)| colour.clone());
                         let texture = self.plan_texture(
                             device,
                             scene,
@@ -1065,7 +1068,7 @@ impl GxmSceneRenderer {
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
         texture_index: &mut HashMap<(u64, u32, u32, i32, u32, u32), usize>,
-        direct: Option<ColourRef>,
+        direct: Option<SampleBind>,
     ) -> PlanResult<usize> {
         let target = scene.target.as_ref().expect("target checked");
         // A retained colour image this binding names exactly
@@ -1074,7 +1077,8 @@ impl GxmSceneRenderer {
         // - sampler spelling, format filtering, image extent,
         // sampling the scene's own target - still refuse
         // whole, so eligibility does not move.
-        if let Some(colour) = direct {
+        if let Some(SampleBind::Direct(colour)) = &direct {
+            let colour = *colour;
             // A raw64 surface binds through the reinterpretation
             // view its descriptor spells; every other kind
             // through its own view.
@@ -1150,9 +1154,139 @@ impl GxmSceneRenderer {
                 source_id: None,
                 copies: Vec::new(),
                 depth_sample: None,
+                colour_sample: None,
                 cache_key: None,
                 cached: Some((colour.image, sample_view)),
                 direct: true,
+                upload_bytes: 0,
+            });
+            return Ok(index);
+        }
+        // A spelling no view binds directly converts from
+        // the retained images in this scene's command
+        // buffer: a float surface through the conversion
+        // shader, a byte view through copies. The checks an
+        // upload of the reconstructed texels would face
+        // still refuse whole, so eligibility does not move.
+        if let Some(SampleBind::Convert(convert)) = direct {
+            let sample_format = if texture.gamma {
+                vk::Format::R8G8B8A8_SRGB
+            } else {
+                vk::Format::R8G8B8A8_UNORM
+            };
+            let target_bytes =
+                surface_bytes(target.stride_px, target.width, target.height, target.format);
+            // The image the conversion writes: mutable
+            // UNORM under a float conversion, whose gamma
+            // view samples it as sRGB; the binding's own
+            // format under a byte view, uploaded whole.
+            let (image_format, usage, flags) = match &convert {
+                ConvertBind::Float { .. } => (
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageCreateFlags::MUTABLE_FORMAT,
+                ),
+                ConvertBind::Byte { .. } => (
+                    sample_format,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageCreateFlags::empty(),
+                ),
+            };
+            if cube_sampler
+                || texture.width > limits.max_image_dimension2_d
+                || texture.height > limits.max_image_dimension2_d
+                || own_surface_sample_refused(texture, target.data_addr, target_bytes)
+                || address_mode(texture.addr_mode_u).is_none()
+                || address_mode(texture.addr_mode_v).is_none()
+                || !texture_format_usable(
+                    device.format_features(sample_format),
+                    texture_filter_linear(texture, 1),
+                )
+                || !device
+                    .image_format_properties(image_format, usage, flags)
+                    .is_some_and(|properties| {
+                        texture.width <= properties.max_extent.width
+                            && texture.height <= properties.max_extent.height
+                    })
+            {
+                note_texture_refusal(format!(
+                    "converted retained sample cube {cube_sampler} addr {:#x} {}x{} target {:#x} sample_format {sample_format:?}",
+                    texture.data_addr, texture.width, texture.height, target.data_addr
+                ));
+                return Err(IneligibleReason::Texture.into());
+            }
+            // One conversion a scene however many draws bind
+            // the spelling: the sources and spec name it.
+            let same = |planned: &PlannedTexture| {
+                planned.width == texture.width
+                    && planned.height == texture.height
+                    && planned.format == sample_format
+                    && match (&planned.colour_sample, &convert) {
+                        (
+                            Some(ColourSamplePlan::Float {
+                                spec,
+                                source,
+                                gamma,
+                                ..
+                            }),
+                            ConvertBind::Float {
+                                spec: wanted,
+                                source: wanted_source,
+                            },
+                        ) => {
+                            spec == wanted
+                                && source.image == wanted_source.image
+                                && *gamma == texture.gamma
+                        }
+                        (
+                            Some(ColourSamplePlan::Byte { copies, row_bytes }),
+                            ConvertBind::Byte {
+                                copies: wanted,
+                                row_bytes: wanted_row,
+                            },
+                        ) => {
+                            row_bytes == wanted_row
+                                && copies.len() == wanted.len()
+                                && copies.iter().zip(wanted).all(|(held, wanted)| {
+                                    held.source.image == wanted.source.image
+                                        && held.guest_bpp == wanted.guest_bpp
+                                        && held.pitch_px == wanted.pitch_px
+                                        && held.rows == wanted.rows
+                                })
+                        }
+                        _ => false,
+                    }
+            };
+            if let Some(index) = planned.textures.iter().position(same) {
+                return Ok(index);
+            }
+            let colour_sample = match convert {
+                ConvertBind::Float { spec, source } => ColourSamplePlan::Float {
+                    spec,
+                    source,
+                    gamma: texture.gamma,
+                    convert: self.colour_convert(device, spec)?,
+                },
+                ConvertBind::Byte { copies, row_bytes } => {
+                    ColourSamplePlan::Byte { copies, row_bytes }
+                }
+            };
+            let index = planned.textures.len();
+            planned.textures.push(PlannedTexture {
+                width: texture.width,
+                height: texture.height,
+                levels: 1,
+                layers: 1,
+                cube: false,
+                format: sample_format,
+                source: Vec::new(),
+                source_id: None,
+                copies: Vec::new(),
+                depth_sample: None,
+                colour_sample: Some(colour_sample),
+                cache_key: None,
+                cached: None,
+                direct: false,
                 upload_bytes: 0,
             });
             return Ok(index);
@@ -1220,10 +1354,13 @@ impl GxmSceneRenderer {
         if address_mode(texture.addr_mode_u).is_none()
             || address_mode(texture.addr_mode_v).is_none()
         {
-            return refuse_detail(IneligibleReason::SamplerState, format!(
+            return refuse_detail(
+                IneligibleReason::SamplerState,
+                format!(
                     "addr modes {} {} format {:#x}",
                     texture.addr_mode_u, texture.addr_mode_v, texture.base_format
-                ));
+                ),
+            );
         }
         if !texture_format_usable(
             device.format_features(shape.format),
@@ -1332,6 +1469,7 @@ impl GxmSceneRenderer {
                 source_id: Some(texture.rgba.clone()),
                 copies: Vec::new(),
                 depth_sample: None,
+                colour_sample: None,
                 cache_key: Some(cache_key),
                 cached: Some(cached),
                 direct: false,
@@ -1398,6 +1536,7 @@ impl GxmSceneRenderer {
             source_id: Some(texture.rgba.clone()),
             copies,
             depth_sample: None,
+            colour_sample: None,
             cache_key: Some(cache_key),
             cached: None,
             direct: false,

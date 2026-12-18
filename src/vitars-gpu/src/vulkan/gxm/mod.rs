@@ -332,6 +332,7 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
 
 mod chain_draw;
 mod chain_shape;
+mod colour_convert;
 mod depth_plan;
 mod dest_input;
 mod mem_window;
@@ -346,6 +347,8 @@ mod texture_cache;
 mod vertex_cache;
 
 use chain_shape::*;
+#[cfg(test)]
+use colour_convert::colour_convert_wgsl;
 use dest_input::*;
 use mem_window::*;
 use pipeline_cache::*;

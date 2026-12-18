@@ -411,6 +411,49 @@ pub(super) fn own_surface_sample_refused(texture: &GxmTexture, target_addr: u32,
     )
 }
 
+/// The GPU conversion answering `texture` over `surfaces`
+/// in pass order, where one spells it exactly: a float
+/// surface in its own form through the conversion shader,
+/// judged against the latest surface claiming the
+/// descriptor, or a byte view of identity-encoded surfaces
+/// through copies. `gpus` aligns with `surfaces`; a part
+/// with no GPU image, or a device that cannot carry the
+/// conversion, leaves the CPU overlay to answer.
+fn convert_bind(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    gpus: &[Option<ColourRef>],
+    claiming: Option<usize>,
+    support: ConvertSupport,
+) -> Option<ConvertBind> {
+    if support.float
+        && let Some(index) = claiming
+        && let Some(gpu) = gpus[index]
+        && gpu.sampleable
+        && let Some(spec) = float_convert_spec(texture, &surfaces[index])
+    {
+        return Some(ConvertBind::Float { spec, source: gpu });
+    }
+    if support.byte
+        && let Some(parts) = byte_view_parts(texture, surfaces)
+    {
+        let mut copies = Vec::with_capacity(parts.len());
+        for part in parts {
+            copies.push(ByteCopy {
+                source: gpus[part.index]?,
+                guest_bpp: part.guest_bpp,
+                pitch_px: part.pitch_px,
+                rows: part.rows,
+            });
+        }
+        return Some(ConvertBind::Byte {
+            copies,
+            row_bytes: texture.row_bytes,
+        });
+    }
+    None
+}
+
 /// `scene` with every texture naming already-drawn targets
 /// served from those surfaces instead of the stale guest
 /// bytes: bound directly from the retained GPU image where
@@ -427,6 +470,7 @@ pub(super) fn substitute_rendered<'a>(
     live: &mut [LiveColour],
     retained: &mut RetainedTargets,
     materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
+    support: ConvertSupport,
 ) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds)> {
     // Standing surfaces in pass order, by live index.
     let standing: Vec<usize> = live
@@ -449,22 +493,22 @@ pub(super) fn substitute_rendered<'a>(
     // a pass sampling nothing this frame rendered and no
     // retained surface is the scene as captured.
     let touches = scene.draws.iter().filter_map(|draw| draw.gxp.as_ref()).any(|gxp| {
-        gxp.mem_windows
-            .iter()
-            .chain(gxp.frag_mem_windows.iter())
-            .any(|window| {
-                standing.iter().any(|&index| {
-                    let surface = surface_of(&live[index]);
-                    vitars_platform::gpu::raw64_color_format(surface.format)
-                        && overlaps(window.0, window.1.len() as u64, &surface)
-                })
-            })
-            || gxp
-                .textures
+            gxp.mem_windows
                 .iter()
-                .chain(gxp.vertex_textures.iter())
-                .any(|bound| {
-                    let range = texture_guest_bytes(&bound.tex);
+                .chain(gxp.frag_mem_windows.iter())
+                .any(|window| {
+                    standing.iter().any(|&index| {
+                        let surface = surface_of(&live[index]);
+                        vitars_platform::gpu::raw64_color_format(surface.format)
+                            && overlaps(window.0, window.1.len() as u64, &surface)
+                    })
+                })
+                || gxp
+                    .textures
+                    .iter()
+                    .chain(gxp.vertex_textures.iter())
+                    .any(|bound| {
+                        let range = texture_guest_bytes(&bound.tex);
                     standing
                         .iter()
                         .any(|&index| overlaps(bound.tex.data_addr, range, &live[index].surface))
@@ -500,6 +544,10 @@ pub(super) fn substitute_rendered<'a>(
     // separates a live overlay from a retained one.
     type OverlayKey = [u64; 11];
     let mut overlay_memo: HashMap<OverlayKey, Texels> = HashMap::new();
+    // Conversions memoise the same way: one spelling a
+    // scene converts once however many draws bind it, and
+    // planning dedupes the converted image by its sources.
+    let mut convert_memo: HashMap<OverlayKey, SampleBind> = HashMap::new();
     let overlay_key = |retained: bool, tex: &GxmTexture| -> OverlayKey {
         [
             retained as u64,
@@ -515,7 +563,9 @@ pub(super) fn substitute_rendered<'a>(
                 | (tex.guest_bytes_unwritten as u64) << 1
                 | (tex.compressed.is_some() as u64) << 2
                 | (tex.planar_yuv.is_some() as u64) << 3
-                | (tex.raw.is_some() as u64) << 4,
+                | (tex.raw.is_some() as u64) << 4
+                | (raw_payload_is_identity(tex) as u64) << 5
+                | (tex.mip_filter as u64) << 6,
             tex.texel as u64,
         ]
     };
@@ -567,9 +617,54 @@ pub(super) fn substitute_rendered<'a>(
                     && gpu.sampleable
                     && direct_sample(tex, &live[index].surface)
                 {
-                    direct.push((draw_index, vertex, bound.unit as u32, gpu));
+                    direct.push((
+                        draw_index,
+                        vertex,
+                        bound.unit as u32,
+                        SampleBind::Direct(gpu),
+                    ));
                     actions.push((draw_index, vertex, binding_index, Action::Direct));
                     continue;
+                }
+                let at_live_base = standing
+                    .iter()
+                    .any(|&index| live[index].surface.addr == tex.data_addr);
+                // A memoised conversion answers only where a
+                // fresh one could: a plane-shaped descriptor
+                // away from a live base is the retained
+                // depth surface's to answer, however an
+                // identical spelling converted before.
+                if (!plane_shaped || at_live_base)
+                    && let Some(bind) = convert_memo
+                        .get(&overlay_key(false, tex))
+                        .or_else(|| convert_memo.get(&overlay_key(true, tex)))
+                {
+                    direct.push((draw_index, vertex, bound.unit as u32, bind.clone()));
+                    actions.push((draw_index, vertex, binding_index, Action::Direct));
+                    continue;
+                }
+                // A spelling no view binds directly may still
+                // convert on the GPU: a float surface in its
+                // own form, or the byte view of the surfaces
+                // under it. Either queues behind the writers
+                // in this scene's command buffer, where the
+                // overlay reconstruction waited a fence and
+                // crossed to the CPU.
+                if !plane_shaped || at_live_base {
+                    let surfaces: Vec<TargetSurface> =
+                        standing.iter().map(|&index| live[index].surface).collect();
+                    let gpus: Vec<Option<ColourRef>> =
+                        standing.iter().map(|&index| live[index].gpu).collect();
+                    let claiming_at =
+                        claiming.and_then(|index| standing.iter().position(|&held| held == index));
+                    if let Some(convert) = convert_bind(tex, &surfaces, &gpus, claiming_at, support)
+                    {
+                        let bind = SampleBind::Convert(convert);
+                        convert_memo.insert(overlay_key(false, tex), bind.clone());
+                        direct.push((draw_index, vertex, bound.unit as u32, bind));
+                        actions.push((draw_index, vertex, binding_index, Action::Direct));
+                        continue;
+                    }
                 }
                 if let Some(bytes) = overlay_memo
                     .get(&overlay_key(false, tex))
@@ -592,9 +687,6 @@ pub(super) fn substitute_rendered<'a>(
                 // materialise on demand and cache in the
                 // live slot, so a surface crosses to the CPU
                 // at most once a chain.
-                let at_live_base = standing
-                    .iter()
-                    .any(|&index| live[index].surface.addr == tex.data_addr);
                 // The overlay can only answer a descriptor
                 // anchored at a standing surface's base (or
                 // within the alias slack past it); every other
@@ -703,7 +795,12 @@ pub(super) fn substitute_rendered<'a>(
                                 },
                             )
                         {
-                            direct.push((draw_index, vertex, bound.unit as u32, gpu));
+                            direct.push((
+                                draw_index,
+                                vertex,
+                                bound.unit as u32,
+                                SampleBind::Direct(gpu),
+                            ));
                             Action::Direct
                         } else {
                             // As live: geometry first, and only
@@ -719,60 +816,80 @@ pub(super) fn substitute_rendered<'a>(
                                     gamma: key.5,
                                 })
                                 .collect();
-                            if exact_overlay_sample(tex, &geometries) {
-                                for (key, surface) in held.iter().zip(&geometries) {
-                                    if !surface_tight_intersects_descriptor(tex, surface) {
-                                        continue;
-                                    }
-                                    let entry =
-                                        retained.images.get_mut(key).expect("key listed");
-                                    if entry.cpu.is_none()
-                                        && let Some(gpu) = entry.reference(*key)
-                                    {
-                                        entry.cpu = Some(materialize(gpu)?);
-                                    }
-                                }
-                            }
-                            let surfaces: Vec<(TargetSurface, &[u8])> = held
+                            // As live, a conversion answers
+                            // before any byte materialises.
+                            let gpus: Vec<Option<ColourRef>> = held
                                 .iter()
                                 .map(|key| {
-                                    (
-                                        TargetSurface {
-                                            addr: key.0,
-                                            width: key.1,
-                                            height: key.2,
-                                            stride_px: key.3,
-                                            format: key.4,
-                                            gamma: key.5,
-                                        },
+                                    retained
+                                        .images
+                                        .get(key)
+                                        .and_then(|entry| entry.reference(*key))
+                                })
+                                .collect();
+                            if let Some(convert) =
+                                convert_bind(tex, &geometries, &gpus, Some(held.len() - 1), support)
+                            {
+                                let bind = SampleBind::Convert(convert);
+                                convert_memo.insert(overlay_key(true, tex), bind.clone());
+                                direct.push((draw_index, vertex, bound.unit as u32, bind));
+                                Action::Direct
+                            } else {
+                                if exact_overlay_sample(tex, &geometries) {
+                                    for (key, surface) in held.iter().zip(&geometries) {
+                                        if !surface_tight_intersects_descriptor(tex, surface) {
+                                            continue;
+                                        }
+                                        let entry =
+                                            retained.images.get_mut(key).expect("key listed");
+                                        if entry.cpu.is_none()
+                                            && let Some(gpu) = entry.reference(*key)
+                                        {
+                                            entry.cpu = Some(materialize(gpu)?);
+                                        }
+                                    }
+                                }
+                                let surfaces: Vec<(TargetSurface, &[u8])> = held
+                                    .iter()
+                                    .map(|key| {
+                                        (
+                                            TargetSurface {
+                                                addr: key.0,
+                                                width: key.1,
+                                                height: key.2,
+                                                stride_px: key.3,
+                                                format: key.4,
+                                                gamma: key.5,
+                                            },
                                         retained.images[key]
                                             .cpu
                                             .as_deref()
                                             .unwrap_or(&[]),
-                                    )
-                                })
-                                .collect();
-                            match overlay_sample_bytes(tex, &surfaces) {
-                                Some(bytes) => {
-                                    let bytes = Texels::ready(bytes);
+                                        )
+                                    })
+                                    .collect();
+                                match overlay_sample_bytes(tex, &surfaces) {
+                                    Some(bytes) => {
+                                        let bytes = Texels::ready(bytes);
                                     overlay_memo
                                         .insert(overlay_key(true, tex), bytes.clone());
-                                    Action::Cpu(bytes)
-                                }
-                                None if plane_shaped => Action::Leave,
-                                None => {
-                                    let key = held.last().expect("held checked");
-                                    note_texture_refusal(exact_target_refusal(
-                                        "retained inexact",
-                                        tex,
-                                        key.0,
-                                        key.1,
-                                        key.2,
-                                        key.3,
-                                        key.4,
-                                        key.5,
-                                    ));
-                                    return refuse(IneligibleReason::Texture);
+                                        Action::Cpu(bytes)
+                                    }
+                                    None if plane_shaped => Action::Leave,
+                                    None => {
+                                        let key = held.last().expect("held checked");
+                                        note_texture_refusal(exact_target_refusal(
+                                            "retained inexact",
+                                            tex,
+                                            key.0,
+                                            key.1,
+                                            key.2,
+                                            key.3,
+                                            key.4,
+                                            key.5,
+                                        ));
+                                        return refuse(IneligibleReason::Texture);
+                                    }
                                 }
                             }
                         }
@@ -791,7 +908,9 @@ pub(super) fn substitute_rendered<'a>(
     }
     let action_index: std::collections::HashMap<(usize, bool, usize), &Action> = actions
         .iter()
-        .map(|(draw_at, vertex_at, binding_at, action)| ((*draw_at, *vertex_at, *binding_at), action))
+        .map(|(draw_at, vertex_at, binding_at, action)| {
+            ((*draw_at, *vertex_at, *binding_at), action)
+        })
         .collect();
     let mut scene = scene.clone();
     for (draw_index, draw) in scene.draws.iter_mut().enumerate() {
@@ -874,7 +993,11 @@ pub(super) fn effective_lod_min(lod_min: u32, levels: u32) -> u32 {
 /// guest viewport is degenerate. Disabled and all-zero viewports cover
 /// the whole target; a non-finite or zero-scale viewport refuses
 /// the scene instead of becoming fullscreen.
-pub(super) fn planned_viewport(gxp: &GxpRecompile, width: u32, height: u32) -> Option<(f32, f32, f32, f32)> {
+pub(super) fn planned_viewport(
+    gxp: &GxpRecompile,
+    width: u32,
+    height: u32,
+) -> Option<(f32, f32, f32, f32)> {
     if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED
         || gxp.viewport.iter().all(|value| *value == 0.0)
     {

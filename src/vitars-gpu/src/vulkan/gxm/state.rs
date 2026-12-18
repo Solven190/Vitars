@@ -757,6 +757,10 @@ pub(super) struct PlannedTexture {
     /// The retained depth-stencil surface this image is converted
     /// from before the pass, when the binding samples one.
     pub(super) depth_sample: Option<DepthSamplePlan>,
+    /// The retained colour surface this image is converted
+    /// from before the pass, when the binding samples one
+    /// under a spelling no view binds directly.
+    pub(super) colour_sample: Option<ColourSamplePlan>,
     /// The retained-image cache entry this texture uploads
     /// into, or `None` for a depth conversion and the dummy
     /// texel, which are never retained.
@@ -1035,6 +1039,7 @@ pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> Plan
         source_id: None,
         copies,
         depth_sample: None,
+        colour_sample: None,
         cache_key: None,
         cached: None,
         direct: false,
@@ -1052,6 +1057,75 @@ pub(super) struct DepthSamplePlan {
     pub(super) source: vk::Image,
     pub(super) source_format: vk::Format,
     pub(super) convert: usize,
+}
+
+/// One colour conversion planned whole: a float surface
+/// through its conversion pipeline, or a byte view through
+/// copies via the scratch buffer, from retained images
+/// resting in transfer-source layout.
+pub(super) enum ColourSamplePlan {
+    Float {
+        spec: ColourConvertSpec,
+        source: ColourRef,
+        gamma: bool,
+        convert: usize,
+    },
+    Byte {
+        copies: Vec<ByteCopy>,
+        row_bytes: u32,
+    },
+}
+
+impl ColourSamplePlan {
+    /// Scratch bytes the byte-view copies stage through, or
+    /// zero for a float conversion: the descriptor's byte
+    /// space, or a copy's whole pitched rows where those
+    /// run past it by their last row's padding.
+    pub(super) fn scratch_bytes(&self, width: u32, height: u32) -> u64 {
+        match self {
+            Self::Float { .. } => 0,
+            Self::Byte { copies, row_bytes } => {
+                let descriptor =
+                    u64::from(height.saturating_sub(1)) * u64::from(*row_bytes) + u64::from(width) * 4;
+                copies
+                    .iter()
+                    .map(|copy| {
+                        u64::from(copy.rows) * u64::from(copy.pitch_px) * u64::from(copy.guest_bpp)
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    .max(descriptor)
+            }
+        }
+    }
+}
+
+/// One cached colour-conversion pipeline, by spec: its
+/// descriptor layout, module, layout, pipeline and the
+/// single-attachment render pass it draws through. The
+/// output is always RGBA8 UNORM; gamma samples it through
+/// an sRGB view of the same texels.
+pub(super) struct CachedColourConvert {
+    pub(super) spec: ColourConvertSpec,
+    pub(super) set_layout: vk::DescriptorSetLayout,
+    pub(super) module: vk::ShaderModule,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
+    pub(super) render_pass: vk::RenderPass,
+}
+
+impl CachedColourConvert {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and every
+        // handle here was created on it by `colour_convert`.
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_shader_module(self.module, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+            device.destroy_render_pass(self.render_pass, None);
+        }
+    }
 }
 
 /// One cached depth-conversion pipeline, by spec and output
@@ -2273,6 +2347,7 @@ pub(super) struct GxmState {
     pub(super) pending_depth: DepthStore<DepthImage>,
     pub(super) sampled_depth: DepthStore<DepthImage>,
     pub(super) depth_converts: Vec<CachedDepthConvert>,
+    pub(super) colour_converts: Vec<CachedColourConvert>,
     /// Uploaded texture images retained across scenes.
     pub(super) textures: TextureCache<CachedTextureImage>,
     /// Repacked vertices and clamped indices retained
@@ -2308,6 +2383,9 @@ impl Drop for GxmState {
             seed.destroy(device);
         }
         for convert in &self.depth_converts {
+            convert.destroy(device);
+        }
+        for convert in &self.colour_converts {
             convert.destroy(device);
         }
         for texture in self.textures.drain() {

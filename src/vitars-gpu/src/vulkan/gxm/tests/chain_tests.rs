@@ -183,6 +183,7 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
         &mut [slot()],
         &mut RetainedTargets::new(),
         &|_| panic!("exact sample must not materialise"),
+        ConvertSupport::default(),
     )
     .expect("exact sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
@@ -198,9 +199,14 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
         Ok::<Arc<[u8]>, VulkanError>([255, 0, 0, 255].repeat(32).into())
     };
     for _ in 0..2 {
-        let (scene_out, direct) =
-            substitute_rendered(&window, &mut live, &mut RetainedTargets::new(), &materialize)
-                .expect("window sample");
+        let (scene_out, direct) = substitute_rendered(
+            &window,
+            &mut live,
+            &mut RetainedTargets::new(),
+            &materialize,
+            ConvertSupport::default(),
+        )
+        .expect("window sample");
         assert!(direct.is_empty());
         let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
         assert!(tex.rgba.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
@@ -211,13 +217,206 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
     // them by identity instead of comparing bytes again.
     let mut twice = window.clone();
     twice.draws.push(twice.draws[0].clone());
-    let (scene_out, _) =
-        substitute_rendered(&twice, &mut live, &mut RetainedTargets::new(), &materialize)
-            .expect("twice sample");
+    let (scene_out, _) = substitute_rendered(
+        &twice,
+        &mut live,
+        &mut RetainedTargets::new(),
+        &materialize,
+        ConvertSupport::default(),
+    )
+    .expect("twice sample");
     let first = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
     let second = &scene_out.draws[1].gxp.as_ref().expect("gxp").textures[0].tex;
     assert!(first.rgba.same_decode(&second.rgba));
     assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
+    // A U2F10F10F10 surface sampled in its own form: no
+    // view of the half attachment spells the packed guest
+    // texel, so the conversion shader answers where the
+    // overlay reconstruction materialised the surface.
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.base_format = 0x9a;
+        tex.row_bytes = 32;
+        tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        tex.guest_bytes_unwritten = true;
+    }
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x3000;
+    let slot = || {
+        let mut slot = LiveColour::new(TargetSurface {
+            addr: 0x1000,
+            width: 8,
+            height: 4,
+            stride_px: 8,
+            format: 0x4100_0000,
+            gamma: false,
+        });
+        slot.standing = true;
+        let mut gpu = null_colour(8, 4).reference(0x4100_0000);
+        gpu.kind = ColourKind::Float16;
+        slot.gpu = Some(gpu);
+        slot
+    };
+    let (scene_out, direct) = substitute_rendered(
+        &reader,
+        &mut [slot()],
+        &mut RetainedTargets::new(),
+        &|_| panic!("converted sample must not materialise"),
+        ConvertSupport {
+            float: true,
+            byte: false,
+        },
+    )
+    .expect("converted sample");
+    assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(direct.len(), 1);
+    assert_eq!((direct[0].0, direct[0].1, direct[0].2), (0, false, 0));
+    match &direct[0].3 {
+        SampleBind::Convert(ConvertBind::Float { spec, source }) => {
+            assert_eq!(
+                *spec,
+                ColourConvertSpec {
+                    surface_base: 0x4100_0000,
+                    colour_selector: 0,
+                    descriptor_selector: 0,
+                }
+            );
+            assert_eq!((source.width, source.height), (8, 4));
+            assert_eq!(source.kind, ColourKind::Float16);
+        }
+        _ => panic!("float sample binds a conversion"),
+    }
+    // Without device support the same spelling keeps the
+    // CPU reconstruction whole: the materialised halves
+    // encode and decode to the guest bytes.
+    let readback: Arc<[u8]> = [0x3c00u16, 0x3800, 0x3400, 0x3c00]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>()
+        .repeat(32)
+        .into();
+    let (scene_out, direct) = substitute_rendered(
+        &reader,
+        &mut [slot()],
+        &mut RetainedTargets::new(),
+        &|_| Ok(readback.clone()),
+        ConvertSupport::default(),
+    )
+    .expect("cpu sample");
+    assert!(matches!(scene_out, std::borrow::Cow::Owned(_)));
+    assert!(direct.is_empty());
+    let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    assert_eq!(tex.rgba.len(), 8 * 4 * 4);
+    assert!(
+        tex.rgba
+            .chunks_exact(4)
+            .all(|texel| texel == [255, 128, 64, 255])
+    );
+}
+
+#[test]
+fn logged_byte_view_overlay_converts_on_the_gpu() {
+    // The logged chain: a 720x408 raw64 pass, a later pass
+    // reformatting the same address as gamma U8U8U8U8, then
+    // the 1440x408 word view. The reformatted surface's
+    // pitch is half the descriptor's, so its rows overwrite
+    // the first half of the guest byte space contiguously;
+    // the copies spell that by landing each surface at its
+    // own pitch, in pass order, with no materialisation.
+    let mut bound = textured_draw(2, 0.25, 0.75);
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x8ac5_fec0;
+        tex.width = 1440;
+        tex.height = 408;
+        tex.faces = 1;
+        tex.rgba = Texels::ready(vec![0; 1440 * 408 * 4]);
+        tex.texel = TexelSeam::Rgba8;
+        tex.base_format = 0x0c;
+        tex.swizzle = 0;
+        tex.guest_bytes_unwritten = true;
+        tex.row_bytes = 5760;
+        tex.gamma = true;
+        tex.levels = 1;
+        tex.mip_filter = 0;
+        tex.compressed = None;
+        tex.planar_yuv = None;
+        tex.raw = Some(GpuRawExpand {
+            src: vec![0; 5760 * 408].into(),
+            width: 1440,
+            height: 408,
+            levels: 1,
+            swizzle: 0,
+            src_levels: vec![SrcLevel {
+                byte_offset: 0,
+                width: 1440,
+                height: 408,
+                blocks_x: 5760 / 4,
+                blocks_y: 408,
+                padded_x: 1440,
+                padded_y: 408,
+                swizzled: false,
+            }],
+            codec: None,
+        });
+    }
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x8a1c_0000;
+    let slot = |format: u32, gamma: bool, kind: ColourKind| {
+        let mut slot = LiveColour::new(TargetSurface {
+            addr: 0x8ac5_fec0,
+            width: 720,
+            height: 408,
+            stride_px: 720,
+            format,
+            gamma,
+        });
+        slot.standing = true;
+        let mut gpu = null_colour(720, 408).reference(format);
+        gpu.kind = kind;
+        slot.gpu = Some(gpu);
+        slot
+    };
+    let (scene_out, direct) = substitute_rendered(
+        &reader,
+        &mut [
+            slot(0x1100_0000, false, ColourKind::Raw64),
+            slot(0, true, ColourKind::Srgb8),
+        ],
+        &mut RetainedTargets::new(),
+        &|_| panic!("byte view must not materialise"),
+        ConvertSupport {
+            float: false,
+            byte: true,
+        },
+    )
+    .expect("byte view sample");
+    assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(direct.len(), 1);
+    match &direct[0].3 {
+        SampleBind::Convert(ConvertBind::Byte { copies, row_bytes }) => {
+            assert_eq!(*row_bytes, 5760);
+            assert_eq!(copies.len(), 2);
+            assert_eq!(
+                copies
+                    .iter()
+                    .map(|copy| (copy.guest_bpp, copy.pitch_px, copy.rows))
+                    .collect::<Vec<_>>(),
+                [(8, 720, 408), (4, 720, 408)]
+            );
+            assert_eq!(copies[0].source.kind, ColourKind::Raw64);
+            assert_eq!(copies[1].source.kind, ColourKind::Srgb8);
+        }
+        _ => panic!("byte view binds a conversion"),
+    }
 }
 
 #[test]

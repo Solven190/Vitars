@@ -577,6 +577,133 @@ pub(super) fn direct_sample(texture: &GxmTexture, surface: &TargetSurface) -> bo
         })
 }
 
+/// The conversion spelling for a float surface sampled in
+/// its own texture form, or `None` where the CPU overlay
+/// keeps it: another extent, pitch or format, an offset, a
+/// mip chain, or a square extent a cube sampler could
+/// replicate from reconstructed bytes. The retained image
+/// holds halves whatever the guest format packed, so no
+/// view spells the guest texel; the conversion shader
+/// replays the encode-then-decode quantisation the overlay
+/// would have spelled, byte for byte.
+pub(super) fn float_convert_spec(
+    texture: &GxmTexture,
+    surface: &TargetSurface,
+) -> Option<super::retained_colour::ColourConvertSpec> {
+    let kind = kind_of(
+        surface.addr,
+        surface.width,
+        surface.height,
+        surface.stride_px,
+        surface.format,
+        surface.gamma,
+    );
+    let base = surface.format & 0xF180_0000;
+    let own = match base {
+        0xF000_0000 => 0x0b,
+        0x0080_0000 => 0x11,
+        0x1080_0000 => 0x12,
+        0x2100_0000 => 0x1a,
+        0x4100_0000 => 0x9a,
+        _ => return None,
+    };
+    (kind == ColourKind::Float16
+        && texture.base_format == own
+        && texture.texel == TexelSeam::Rgba8
+        && texture.data_addr == surface.addr
+        && texture.width == surface.width
+        && texture.height == surface.height
+        && texture.width != texture.height
+        && texture.faces == 1
+        && texture.compressed.is_none()
+        && texture.planar_yuv.is_none()
+        && raw_payload_is_identity(texture)
+        && descriptor_supported(texture)
+        && !mips_for_texture(texture)
+        && guest_bytes_per_pixel(surface.format).is_some_and(|bpp| {
+            texture.row_bytes as u64 == surface.stride_px.max(surface.width) as u64 * bpp as u64
+        }))
+    .then_some(super::retained_colour::ColourConvertSpec {
+        surface_base: base,
+        colour_selector: (surface.format >> 20) & 3,
+        descriptor_selector: selector(texture),
+    })
+}
+
+/// One surface's part in a byte-view conversion: its index
+/// in the surfaces judged, its guest bytes a pixel, its
+/// guest pitch in pixels, and the rows of it the
+/// descriptor's byte space can touch.
+pub(super) struct ByteViewPart {
+    pub(super) index: usize,
+    pub(super) guest_bpp: u32,
+    pub(super) pitch_px: u32,
+    pub(super) rows: u32,
+}
+
+/// The copies that build `texture`'s byte view of
+/// `surfaces` on the GPU, or `None` where the CPU overlay
+/// keeps it. The descriptor spells the guest byte rows
+/// themselves (the word view of a raw64 surface, selector
+/// zero), every surface it touches encodes as the identity
+/// byte layout at the descriptor's own base, and the
+/// overlay covers it: image-to-buffer-to-image copies then
+/// land each surface's tight rows where the overlay paints
+/// them, in pass order, each at its own guest pitch - a
+/// surface reformatted over a wider-pitched one overwrites
+/// the first part of the byte space contiguously, not the
+/// first part of every descriptor row. A surface whose
+/// last copied row would run past the descriptor's byte
+/// space keeps the CPU overlay, as does an offset view.
+pub(super) fn byte_view_parts(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+) -> Option<Vec<ByteViewPart>> {
+    if !matches!(texture.base_format, 0x0c | 0x0d)
+        || texture.texel != TexelSeam::Rgba8
+        || selector(texture) != 0
+        || texture.width == texture.height
+        || !texture.row_bytes.is_multiple_of(4)
+        || mips_for_texture(texture)
+        || !exact_overlay_sample(texture, surfaces)
+    {
+        return None;
+    }
+    // The descriptor's byte space the scratch buffer holds:
+    // every tight row at its pitch, the last row tight only.
+    let scratch = (texture.height as u128 - 1) * texture.row_bytes as u128
+        + texture.width as u128 * 4;
+    let mut parts = Vec::new();
+    for (index, surface) in surfaces.iter().enumerate() {
+        if !surface_tight_intersects_descriptor(texture, surface) {
+            continue;
+        }
+        let geometry = SurfaceGeometry::new(*surface)?;
+        if surface.addr != texture.data_addr
+            || !encode_is_identity(geometry.kind, surface.format)
+        {
+            return None;
+        }
+        // Rows starting inside the byte space, capped by the
+        // surface's own height: a narrower-pitched surface
+        // contributes more rows than the descriptor has.
+        let rows = ((scratch - 1) / geometry.pitch + 1).min(surface.height as u128);
+        if (rows - 1) * geometry.pitch + geometry.tight > scratch {
+            return None;
+        }
+        parts.push(ByteViewPart {
+            index,
+            guest_bpp: geometry.guest_bpp as u32,
+            pitch_px: surface.stride_px.max(surface.width),
+            rows: u32::try_from(rows).ok()?,
+        });
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts)
+}
+
 /// A zeroed buffer of `bytes`, or `None` when the
 /// allocation cannot be made: a descriptor at the byte
 /// budget refuses whole rather than aborting the process.
@@ -749,7 +876,7 @@ fn decode_is_identity(texture: &GxmTexture) -> bool {
 /// descriptor's, a Morton addressing or a block codec
 /// inside it would read the surface's bytes as different
 /// texels, so those refuse.
-fn raw_payload_is_identity(texture: &GxmTexture) -> bool {
+pub(super) fn raw_payload_is_identity(texture: &GxmTexture) -> bool {
     let Some(raw) = &texture.raw else {
         return true;
     };

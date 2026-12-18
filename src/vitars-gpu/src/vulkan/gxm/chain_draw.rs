@@ -29,6 +29,7 @@ impl GxmSceneRenderer {
                 pending_depth: DepthStore::new(),
                 sampled_depth: DepthStore::new(),
                 depth_converts: Vec::new(),
+                colour_converts: Vec::new(),
                 textures: TextureCache::new(TEXTURE_CACHE_CAP_BYTES),
                 vertices: VertexCache::new(),
                 pipeline_cache,
@@ -910,6 +911,39 @@ impl GxmSceneRenderer {
         let flights: std::cell::RefCell<Vec<(usize, InFlight)>> = std::cell::RefCell::new(Vec::new());
         // Counted for the timing line: a record figure with
         // no draw or materialisation count cannot be split.
+        // Which GPU conversions this device carries, from
+        // its format answers alone: a conversion it cannot
+        // carry keeps the CPU reconstruction in substitution,
+        // never a refusal the reconstruction would not make.
+        let convert_support = {
+            let features = |format| device.format_features(format);
+            let sampled_linear = vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+            let unorm = features(vk::Format::R8G8B8A8_UNORM);
+            let srgb = features(vk::Format::R8G8B8A8_SRGB);
+            ConvertSupport {
+                float: features(vk::Format::R16G16B16A16_SFLOAT)
+                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                    && unorm.contains(sampled_linear | vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+                    && srgb.contains(sampled_linear)
+                    && device
+                        .image_format_properties(
+                            vk::Format::R8G8B8A8_UNORM,
+                            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                            vk::ImageCreateFlags::MUTABLE_FORMAT,
+                        )
+                        .is_some(),
+                byte: unorm.contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
+                    && srgb.contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
+                    && [
+                        vk::Format::R32G32_UINT,
+                        vk::Format::R8G8B8A8_UNORM,
+                        vk::Format::R8G8B8A8_SRGB,
+                    ]
+                    .iter()
+                    .all(|format| features(*format).contains(vk::FormatFeatureFlags::TRANSFER_SRC)),
+            }
+        };
         let materialisations = std::cell::Cell::new(0u64);
         let record_started = std::time::Instant::now();
         for (index, scene) in scenes.iter().enumerate() {
@@ -933,7 +967,8 @@ impl GxmSceneRenderer {
                 scene,
                 &mut live,
                 &mut self.state.retained,
-                &materialize
+                &materialize,
+                convert_support,
             ) {
                 Ok(pair) => pair,
                 Err(PlanError::Ineligible(reason)) => {

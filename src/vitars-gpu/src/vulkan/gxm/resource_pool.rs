@@ -129,14 +129,37 @@ pub(super) fn scene_needs(
     let convert_count = planned
         .textures
         .iter()
-        .filter(|texture| texture.depth_sample.is_some())
+        .filter(|texture| {
+            texture.depth_sample.is_some()
+                || matches!(texture.colour_sample, Some(ColourSamplePlan::Float { .. }))
+        })
         .count() as u32;
     let convert_images: u32 = planned
         .textures
         .iter()
         .filter_map(|texture| texture.depth_sample.as_ref())
         .map(|sample| sample.spec.needs_depth() as u32 + sample.spec.needs_stencil() as u32)
-        .sum();
+        .sum::<u32>()
+        + planned
+            .textures
+            .iter()
+            .filter(|texture| matches!(texture.colour_sample, Some(ColourSamplePlan::Float { .. })))
+            .count() as u32;
+    // Byte-view conversions stage through the readback
+    // buffer before the pass; a readback copy recorded
+    // after it overwrites the scratch whole, so one buffer
+    // serves both in sequence.
+    let scratch_bytes = planned
+        .textures
+        .iter()
+        .filter_map(|texture| {
+            texture
+                .colour_sample
+                .as_ref()
+                .map(|sample| sample.scratch_bytes(texture.width, texture.height))
+        })
+        .max()
+        .unwrap_or(0);
     // The seed descriptor set exists even where the
     // retained image binds directly and no seed image is
     // created for it.
@@ -167,11 +190,13 @@ pub(super) fn scene_needs(
         buffers: [
             (planned.arena.len() as u64).max(16),
             (planned.staging.len() as u64 + seed_bytes).max(16),
-            if planned.readback {
+            (if planned.readback {
                 planned.colour.readback_size(planned.width, planned.height)
             } else {
                 16
-            },
+            })
+            .max(scratch_bytes)
+            .max(16),
         ],
         descriptors: [
             buffer_count(vk::DescriptorType::UNIFORM_BUFFER),
@@ -271,8 +296,11 @@ pub(super) fn create_scene_resources(
     )?;
     (res.staging_buffer, res.staging_memory) =
         host_buffer(device, needs.buffers[1], vk::BufferUsageFlags::TRANSFER_SRC)?;
-    (res.readback_buffer, res.readback_memory) =
-        host_buffer(device, needs.buffers[2], vk::BufferUsageFlags::TRANSFER_DST)?;
+    (res.readback_buffer, res.readback_memory) = host_buffer(
+        device,
+        needs.buffers[2],
+        vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
+    )?;
     // Map the three host buffers once for the set's life: a
     // pooled set then writes and reads them with no map or
     // unmap call a pass. On failure the partial set drops and

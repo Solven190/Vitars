@@ -41,9 +41,17 @@ fn substitute_cpu<'a>(
             slot
         })
         .collect();
-    match substitute_rendered(scene, &mut slots, retained, &|_| {
-        Err(VulkanError::InvalidDraw("no materialisation in shape tests"))
-    }) {
+    match substitute_rendered(
+        scene,
+        &mut slots,
+        retained,
+        &|_| {
+            Err(VulkanError::InvalidDraw(
+                "no materialisation in shape tests",
+            ))
+        },
+        ConvertSupport::default(),
+    ) {
         Ok((scene, _)) => Ok(scene),
         Err(PlanError::Ineligible(reason)) => Err(reason),
         Err(PlanError::Vulkan(error)) => panic!("materialisation refused: {error}"),
