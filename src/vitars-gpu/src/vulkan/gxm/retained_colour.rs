@@ -1,0 +1,653 @@
+//! GPU-resident retained colour surfaces.
+//!
+//! A drawn pass copies its colour attachment into a retained
+//! image in the same submission, as a depth store copies into
+//! its retained surface. Composition, an exact sample and the
+//! next frame's load then read that image on the GPU, so no
+//! pass waits a fence to read its pixels back to the CPU and
+//! no later pass uploads them again. CPU bytes exist only
+//! where a consumer truly needs them: the final picture, a
+//! small writeback, a raw64 window fill, or an inexact sample
+//! reconstruction, each materialised on demand and cached in
+//! the entry it came from.
+//!
+//! Retained images rest in transfer-source layout. A direct
+//! sample transitions one to shader-readable for its pass and
+//! back afterwards; every other reader copies out of it.
+//! Destruction happens only where no submission can still
+//! name the image: a waited fence, a drained chain, or the
+//! renderer's drop after its idle. Replaced images recycle
+//! into a small pool by shape, so a steady chain allocates
+//! no retained image a frame either.
+
+use super::*;
+
+/// One retained colour image and the shape it was created
+/// for, so a pooled image is only reused whole.
+pub(super) struct ColourImage {
+    pub(super) image: vk::Image,
+    pub(super) memory: vk::DeviceMemory,
+    pub(super) view: vk::ImageView,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) kind: ColourKind,
+    /// Created with sampled usage, so a later pass may bind
+    /// it directly where the descriptor spells it exactly.
+    pub(super) sampleable: bool,
+    /// Written at least once: it rests in transfer-source
+    /// layout, where a fresh image is still undefined.
+    pub(super) initialized: bool,
+}
+
+impl ColourImage {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner waited the fence of the last
+        // submission naming this image, drained the chain
+        // that held it, or idled the device, and it was
+        // created on this device.
+        unsafe {
+            device.destroy_image_view(self.view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+
+    pub(super) fn reference(&self, guest_format: u32) -> ColourRef {
+        ColourRef {
+            image: self.image,
+            view: self.view,
+            width: self.width,
+            height: self.height,
+            kind: self.kind,
+            guest_format,
+            sampleable: self.sampleable,
+        }
+    }
+}
+
+/// A retained colour image named by handle: a composition
+/// seed, a direct sample, or a CPU materialisation. The
+/// owner - a live chain slot, the retained store, or an
+/// in-flight staged image - outlives every submission that
+/// names it, which the chain's drain rules prove.
+#[derive(Clone, Copy)]
+pub(super) struct ColourRef {
+    pub(super) image: vk::Image,
+    pub(super) view: vk::ImageView,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) kind: ColourKind,
+    pub(super) guest_format: u32,
+    pub(super) sampleable: bool,
+}
+
+/// Whether a guest colour format is F11F11F10, whose
+/// attachment alpha lane is not the surface's: CPU bytes
+/// carry alpha one, so its composition seeds from
+/// materialised bytes rather than the GPU image whole.
+pub(super) fn alpha_not_stored(guest_format: u32) -> bool {
+    guest_format & 0xff80_0000 == 0x2100_0000
+}
+
+/// Force the alpha lane CPU bytes of an F11F11F10 surface
+/// carry, as its readback always has.
+pub(super) fn fix_alpha_not_stored(guest_format: u32, pixels: &mut [u8]) {
+    if alpha_not_stored(guest_format) {
+        for px in pixels.chunks_exact_mut(8) {
+            px[6..8].copy_from_slice(&0x3c00u16.to_le_bytes());
+        }
+    }
+}
+
+/// One live surface of a chain in progress: its identity,
+/// whether it still stands as its address's colour, the GPU
+/// image its pass retained (handle known at submission,
+/// ownership arriving at its fence), and CPU bytes only
+/// once a consumer materialised them.
+pub(super) struct LiveColour {
+    pub(super) surface: TargetSurface,
+    pub(super) standing: bool,
+    pub(super) gpu: Option<ColourRef>,
+    pub(super) owned: Option<ColourImage>,
+    pub(super) cpu: Option<Arc<[u8]>>,
+}
+
+impl LiveColour {
+    pub(super) fn new(surface: TargetSurface) -> Self {
+        Self {
+            surface,
+            standing: true,
+            gpu: None,
+            owned: None,
+            cpu: None,
+        }
+    }
+}
+
+/// Direct GPU samples one scene binds, by
+/// `(draw index, vertex stage, sampler unit)`: the retained
+/// image a binding names exactly, bound instead of an upload
+/// of reconstructed bytes.
+pub(super) type DirectBinds = Vec<(usize, bool, u32, ColourRef)>;
+
+/// Pooled retained images kept for reuse by shape, by
+/// count and by bytes: a steady chain reuses a handful,
+/// and a title rendering into ever-new large targets does
+/// not pin the pool's whole history.
+const COLOUR_POOL_CAP: usize = 12;
+const COLOUR_POOL_BYTES: u64 = 32 << 20;
+
+/// Return a replaced retained image to the pool for a later
+/// pass of the same shape, or destroy it past the cap. The
+/// caller proved nothing submitted still names it.
+pub(super) fn recycle_colour(
+    pool: &mut Vec<ColourImage>,
+    device: &ash::Device,
+    image: ColourImage,
+) {
+    let held: u64 = pool
+        .iter()
+        .map(|held| held.kind.readback_size(held.width, held.height))
+        .sum();
+    if pool.len() >= COLOUR_POOL_CAP
+        || held + image.kind.readback_size(image.width, image.height) > COLOUR_POOL_BYTES
+    {
+        image.destroy(device);
+    } else {
+        pool.push(image);
+    }
+}
+
+/// The destroy callback retained colour removals go
+/// through, recycling by shape.
+pub(super) fn colour_recycler<'a>(
+    pool: &'a mut Vec<ColourImage>,
+    device: ash::Device,
+) -> impl FnMut(ColourImage) + 'a {
+    move |image| recycle_colour(pool, &device, image)
+}
+
+/// Take a pooled retained image of exactly this shape, when
+/// one is held.
+pub(super) fn take_pooled_colour(
+    pool: &mut Vec<ColourImage>,
+    width: u32,
+    height: u32,
+    kind: ColourKind,
+    sampleable: bool,
+) -> Option<ColourImage> {
+    let index = pool.iter().position(|held| {
+        held.width == width
+            && held.height == height
+            && held.kind == kind
+            && held.sampleable == sampleable
+    })?;
+    Some(pool.swap_remove(index))
+}
+
+/// Which passes of a chain read their colour back to the
+/// CPU: the final picture, and the latest pass at each
+/// address a small writeback could name - whole within the
+/// texel cap, or a large target whose last painted region
+/// is within it, which the caller's region rule may write
+/// back in part. Every other pass stays on the GPU; an
+/// over-inclusive region judgement here only costs a
+/// readback the caller then declines.
+pub(super) fn chain_readbacks(scenes: &[RenderScene], cap_texels: u32) -> Vec<bool> {
+    let mut readbacks = vec![false; scenes.len()];
+    if let Some(last) = readbacks.last_mut() {
+        *last = true;
+    }
+    if cap_texels == 0 {
+        return readbacks;
+    }
+    for (index, scene) in scenes.iter().enumerate() {
+        let Some(target) = scene.target.as_ref() else {
+            continue;
+        };
+        // Only the latest pass at an address is its final
+        // contents, which is what a writeback writes.
+        if scenes[index + 1..].iter().any(|later| {
+            later
+                .target
+                .as_ref()
+                .is_some_and(|t| t.data_addr == target.data_addr)
+        }) {
+            continue;
+        }
+        let texels = (target.width as u64).saturating_mul(target.height as u64);
+        if texels <= cap_texels as u64 || painted_region_small(scenes, target, cap_texels) {
+            readbacks[index] = true;
+        }
+    }
+    readbacks
+}
+
+/// Whether the last draw into `target` painted a region
+/// within the cap, by its region clip or viewport: the
+/// shape a region writeback of a large target takes.
+fn painted_region_small(scenes: &[RenderScene], target: &RttTarget, cap_texels: u32) -> bool {
+    let Some(draw) = scenes
+        .iter()
+        .rev()
+        .find(|scene| {
+            scene
+                .target
+                .as_ref()
+                .is_some_and(|t| t.data_addr == target.data_addr)
+        })
+        .and_then(|scene| scene.draws.last())
+    else {
+        return false;
+    };
+    let small = |width: u64, height: u64| width.saturating_mul(height) <= cap_texels as u64;
+    // The caller's region rule names the OUTSIDE mode's
+    // rectangle; INSIDE bounds the paint the same way, so
+    // either small rectangle reads back.
+    if matches!(
+        draw.region_clip.mode,
+        vitars_platform::gpu::RegionClip::OUTSIDE | vitars_platform::gpu::RegionClip::INSIDE
+    ) {
+        let [x0, y0, x1, y1] = draw.region_clip.rect;
+        if small(
+            (x1.saturating_sub(x0) as u64).saturating_add(1),
+            (y1.saturating_sub(y0) as u64).saturating_add(1),
+        ) {
+            return true;
+        }
+    }
+    let Some(gxp) = draw.gxp.as_ref() else {
+        return false;
+    };
+    if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED {
+        return false;
+    }
+    let [xo, xs, yo, ys, ..] = gxp.viewport;
+    if ![xo, xs, yo, ys].iter().all(|value| value.is_finite()) {
+        return false;
+    }
+    let span = |offset: f32, scale: f32| {
+        let lo = (offset - scale.abs()).max(0.0);
+        let hi = (offset + scale.abs()).max(0.0).ceil();
+        (hi - lo).max(0.0) as u64
+    };
+    small(span(xo, xs), span(yo, ys))
+}
+
+/// Which passes retain their colour on the GPU: one a later
+/// pass composes onto, samples or fills a window from, and
+/// one still standing at the chain's end, which becomes a
+/// retained surface for the next frame. A pass nothing
+/// later reads and a depth store supersedes pays no copy.
+pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
+    // Standing at the end, as `draw_chain` marks it: a depth
+    // store overlapping a surface ends its standing.
+    let mut standing = vec![true; scenes.len()];
+    let mut ranges: Vec<(u32, u64)> = Vec::with_capacity(scenes.len());
+    for scene in scenes {
+        let Some(target) = scene.target.as_ref() else {
+            ranges.push((0, 0));
+            continue;
+        };
+        ranges.push((
+            target.data_addr,
+            surface_bytes(target.stride_px, target.width, target.height, target.format),
+        ));
+        if let Some((addr, range)) = depth_store_range(scene, crate::gpu_state::zls_on()) {
+            let mut live: Vec<bool> = standing[..ranges.len()].to_vec();
+            mark_superseded(&ranges, &mut live, addr, range);
+            mark_superseded(
+                &ranges,
+                &mut live,
+                scene.stencil_addr,
+                (target.width as u64).saturating_mul(target.height as u64),
+            );
+            standing[..ranges.len()].copy_from_slice(&live);
+        }
+    }
+    scenes
+        .iter()
+        .enumerate()
+        .map(|(index, scene)| {
+            if standing[index] {
+                return true;
+            }
+            let Some(target) = scene.target.as_ref() else {
+                return false;
+            };
+            let range = surface_bytes(target.stride_px, target.width, target.height, target.format);
+            scenes[index + 1..].iter().any(|later| {
+                later
+                    .target
+                    .as_ref()
+                    .is_some_and(|t| retained_key(t) == retained_key(target))
+                    || later
+                        .draws
+                        .iter()
+                        .filter_map(|draw| draw.gxp.as_ref())
+                        .any(|gxp| {
+                            gxp.textures
+                                .iter()
+                                .chain(gxp.vertex_textures.iter())
+                                .any(|bound| {
+                                    ranges_overlap(
+                                        bound.tex.data_addr,
+                                        texture_guest_bytes(&bound.tex),
+                                        target.data_addr,
+                                        range,
+                                    )
+                                })
+                                || gxp
+                                    .mem_windows
+                                    .iter()
+                                    .chain(gxp.frag_mem_windows.iter())
+                                    .any(|window| {
+                                        ranges_overlap(
+                                            window.0,
+                                            window.1.len() as u64,
+                                            target.data_addr,
+                                            range,
+                                        )
+                                    })
+                        })
+            })
+        })
+        .collect()
+}
+
+/// Colour surfaces kept across frames, keyed by the target's
+/// whole identity - address, extent, pitch, format and
+/// gamma - because any of those changing at the address is
+/// a reinterpretation, not the same surface. The tiler loads
+/// the colour surface at `sceGxmBeginScene`, so a target a
+/// title accumulates into keeps what earlier frames put
+/// there; clearing its first pass every frame is the one
+/// loss nothing later can recover. The image is GPU-resident;
+/// CPU bytes ride along only once materialised.
+///
+/// Records commit only when a whole chain drew: a refused
+/// frame is drawn by the software chain instead, another
+/// writer of these surfaces, so its named targets are
+/// invalidated rather than left holding a pre-software or
+/// intermediate image. Bounded by a byte cap (past it the
+/// store clears wholesale, at chain end, never under a live
+/// frame) and by age, so an address recycled long after its
+/// last draw does not resurrect. Every removal destroys the
+/// GPU image through the caller's callback, which recycles
+/// it by shape; callers remove only where no submission can
+/// still name it.
+pub(super) struct RetainedTargets {
+    pub(super) images: HashMap<RetainedKey, RetainedImage>,
+    pub(super) bytes: usize,
+    pub(super) frame: u64,
+    seq: u64,
+}
+
+/// One retained surface's identity: address, extent, pitch,
+/// format and gamma. The sample state is not part of it:
+/// what is kept is the resolved image either way, so a title
+/// whose multisampled world pass and single-sample overlay
+/// pass share an address composes onto the same surface
+/// across the change.
+pub(super) type RetainedKey = (u32, u32, u32, u32, u32, bool);
+
+pub(super) struct RetainedImage {
+    pub(super) gpu: Option<ColourImage>,
+    pub(super) cpu: Option<Arc<[u8]>>,
+    /// Tight attachment bytes, the cap accounting.
+    pub(super) bytes: usize,
+    pub(super) touched: u64,
+    /// Record order: a reformatted address keeps every
+    /// surface drawn over it, and a later sample overlays
+    /// them in this order, as live passes overlay within a
+    /// frame.
+    pub(super) seq: u64,
+}
+
+impl RetainedImage {
+    pub(super) fn reference(&self, key: RetainedKey) -> Option<ColourRef> {
+        self.gpu.as_ref().map(|gpu| gpu.reference(key.4))
+    }
+}
+
+pub(super) fn retained_key(target: &RttTarget) -> RetainedKey {
+    (
+        target.data_addr,
+        target.width,
+        target.height,
+        target.stride_px,
+        target.format,
+        target.gamma,
+    )
+}
+
+/// Retained colour cap: three 960x544 frames are about
+/// 6 MiB, so this holds display buffers plus accumulation
+/// atlases without letting a title that renders into
+/// ever-new addresses grow the store without bound.
+pub(super) const RETAINED_CAP: usize = 64 << 20;
+
+/// Frames an untouched retained image survives.
+pub(super) const RETAINED_TTL_FRAMES: u64 = 1800;
+
+impl RetainedTargets {
+    pub(super) fn new() -> Self {
+        Self {
+            images: HashMap::new(),
+            bytes: 0,
+            frame: 0,
+            seq: 0,
+        }
+    }
+
+    /// A new frame chain: age the store and drop images
+    /// nothing has touched past the reclaim horizon.
+    pub(super) fn begin_frame(&mut self, destroy: &mut dyn FnMut(ColourImage)) {
+        self.frame += 1;
+        let frame = self.frame;
+        let expired: Vec<RetainedKey> = self
+            .images
+            .iter()
+            .filter(|(_, image)| frame - image.touched > RETAINED_TTL_FRAMES)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            if let Some(image) = self.images.remove(&key) {
+                self.bytes -= image.bytes;
+                if let Some(gpu) = image.gpu {
+                    destroy(gpu);
+                }
+            }
+        }
+    }
+
+    /// Whether the latest surface overlapping `key` is `key`
+    /// itself, so a first pass into it loads its own image
+    /// rather than a reformatted neighbour's.
+    fn latest_is(&self, key: RetainedKey) -> bool {
+        let range = surface_bytes(key.3, key.1, key.2, key.4);
+        self.images
+            .iter()
+            .filter(|(other, _)| {
+                ranges_overlap(
+                    key.0,
+                    range,
+                    other.0,
+                    surface_bytes(other.3, other.1, other.2, other.4),
+                )
+            })
+            .max_by_key(|(_, image)| image.seq)
+            .is_some_and(|(other, _)| *other == key)
+    }
+
+    /// A first pass into `key` starts from the retained image
+    /// when one is held under that exact identity, and from
+    /// `clear` when the image is new or the clear-every-frame
+    /// knob asks for the old behaviour. An F11F11F10 surface
+    /// seeds from materialised bytes, whose alpha lane is
+    /// the one its readback always carried; the caller
+    /// materialises those first.
+    pub(super) fn start(
+        &mut self,
+        key: RetainedKey,
+        clear: [f32; 4],
+        clear_every_frame: bool,
+    ) -> ColourStart {
+        if clear_every_frame || !self.latest_is(key) {
+            return ColourStart::Clear(clear);
+        }
+        match self.images.get_mut(&key) {
+            Some(image) => {
+                image.touched = self.frame;
+                if alpha_not_stored(key.4) {
+                    match &image.cpu {
+                        Some(cpu) => ColourStart::LoadCpu(cpu.clone()),
+                        None => ColourStart::Clear(clear),
+                    }
+                } else if let Some(gpu) = &image.gpu {
+                    ColourStart::LoadGpu(gpu.reference(key.4))
+                } else if let Some(cpu) = &image.cpu {
+                    ColourStart::LoadCpu(cpu.clone())
+                } else {
+                    ColourStart::Clear(clear)
+                }
+            }
+            None => ColourStart::Clear(clear),
+        }
+    }
+
+    /// Every retained surface overlapping a sample's guest
+    /// range, in record order: the address may have been
+    /// reformatted since an earlier frame drew the wider
+    /// surface a descriptor still names, and the overlay of
+    /// both is what guest memory holds, exactly as live
+    /// passes overlay within a frame.
+    pub(super) fn sample_overlay_keys(&mut self, addr: u32, range: u64) -> Vec<RetainedKey> {
+        let mut keys: Vec<RetainedKey> = self
+            .images
+            .keys()
+            .filter(|key| {
+                ranges_overlap(
+                    addr,
+                    range,
+                    key.0,
+                    surface_bytes(key.3, key.1, key.2, key.4),
+                )
+            })
+            .copied()
+            .collect();
+        keys.sort_by_key(|key| self.images[key].seq);
+        for key in &keys {
+            self.images.get_mut(key).expect("key listed").touched = self.frame;
+        }
+        keys
+    }
+
+    /// Keep a drawn pass's retained image as its target's
+    /// surface for the next frame. An overlapping surface
+    /// under another identity stays: a later descriptor may
+    /// still name the wider view, and the overlay in record
+    /// order is what guest memory holds. An image larger
+    /// than the whole cap is not kept, and returns through
+    /// `destroy` like a replaced one.
+    pub(super) fn record(
+        &mut self,
+        key: RetainedKey,
+        gpu: Option<ColourImage>,
+        cpu: Option<Arc<[u8]>>,
+        bytes: usize,
+        destroy: &mut dyn FnMut(ColourImage),
+    ) {
+        if bytes > RETAINED_CAP {
+            if let Some(old) = self.images.remove(&key) {
+                self.bytes -= old.bytes;
+                if let Some(old_gpu) = old.gpu {
+                    destroy(old_gpu);
+                }
+            }
+            if let Some(gpu) = gpu {
+                destroy(gpu);
+            }
+            return;
+        }
+        let replaced = self.images.get(&key).map_or(0, |image| image.bytes);
+        if self.bytes - replaced + bytes > RETAINED_CAP {
+            for (_, old) in self.images.drain() {
+                if let Some(old_gpu) = old.gpu {
+                    destroy(old_gpu);
+                }
+            }
+            self.bytes = 0;
+        } else if let Some(old) = self.images.remove(&key) {
+            self.bytes -= old.bytes;
+            if let Some(old_gpu) = old.gpu {
+                destroy(old_gpu);
+            }
+        }
+        self.bytes += bytes;
+        self.seq += 1;
+        let seq = self.seq;
+        self.images.insert(
+            key,
+            RetainedImage {
+                gpu,
+                cpu,
+                bytes,
+                touched: self.frame,
+                seq,
+            },
+        );
+    }
+
+    /// Empty the store, destroying every GPU image: the
+    /// renderer's drop, after its idle.
+    pub(super) fn discard(&mut self, destroy: &mut dyn FnMut(ColourImage)) {
+        self.bytes = 0;
+        for (_, image) in self.images.drain() {
+            if let Some(gpu) = image.gpu {
+                destroy(gpu);
+            }
+        }
+    }
+
+    /// Drop every retained surface overlapping a named
+    /// target: a frame this renderer refused was drawn by
+    /// another writer, so nothing retained under its targets
+    /// is still the surface.
+    pub(super) fn invalidate(&mut self, target: &RttTarget, destroy: &mut dyn FnMut(ColourImage)) {
+        let range = surface_bytes(target.stride_px, target.width, target.height, target.format);
+        self.invalidate_range(target.data_addr, range, destroy);
+    }
+
+    /// Drop every retained surface overlapping a guest range:
+    /// a refused frame's depth surface is another writer of
+    /// that memory too.
+    pub(super) fn invalidate_range(
+        &mut self,
+        addr: u32,
+        range: u64,
+        destroy: &mut dyn FnMut(ColourImage),
+    ) {
+        let dropped: Vec<RetainedKey> = self
+            .images
+            .keys()
+            .filter(|key| {
+                ranges_overlap(
+                    addr,
+                    range,
+                    key.0,
+                    surface_bytes(key.3, key.1, key.2, key.4),
+                )
+            })
+            .copied()
+            .collect();
+        for key in dropped {
+            if let Some(image) = self.images.remove(&key) {
+                self.bytes -= image.bytes;
+                if let Some(gpu) = image.gpu {
+                    destroy(gpu);
+                }
+            }
+        }
+    }
+}

@@ -11,7 +11,10 @@
 //! draws an eligible frame - one scene, or a chain whose later
 //! passes sample or compose onto earlier targets - through this
 //! renderer and presents the last target read back here as its
-//! picture; every other frame keeps the whole-frame software
+//! picture; intermediate targets stay GPU-resident in retained
+//! images a later pass composes onto or samples directly, and
+//! only the final picture and small writebacks cross to the
+//! CPU. Every other frame keeps the whole-frame software
 //! picture. Colour targets and depth-stencil surfaces are both
 //! retained across frames, so a pass composing onto an earlier
 //! target and a pass loading an earlier depth hand-off start
@@ -165,9 +168,10 @@ impl IneligibleReason {
     }
 }
 
-/// One chain target read back: its guest colour address, extent and
-/// attachment bytes in tight rows. The caller presents the last one
-/// and writes the small ones back to guest memory.
+/// One chain target: its guest colour address and extent, with
+/// attachment bytes in tight rows only where the CPU needs
+/// them. The caller presents the last one and writes the
+/// small ones back to guest memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GxmChainTarget {
     pub data_addr: u32,
@@ -177,9 +181,10 @@ pub struct GxmChainTarget {
     pub format: u32,
     pub gamma: bool,
     /// Attachment bytes, tight rows: RGBA8, RGBA16F halves or
-    /// raw64 register words by the surface's kind. Shared:
-    /// composition, sampling overlays and the retained store
-    /// all name the same readback without copying it.
+    /// raw64 register words by the surface's kind. Filled for
+    /// the final target and for a latest target a small
+    /// writeback could name; empty for every other pass,
+    /// whose colour stayed in its retained GPU image.
     pub rgba: Arc<[u8]>,
     /// This pass's stored depth-stencil read back for guest
     /// memory, when it FORCE_STOREd a small surface in an
@@ -232,6 +237,7 @@ pub enum GxmSceneOutcome {
     Ineligible(IneligibleReason),
 }
 
+#[derive(Debug)]
 enum PlanError {
     Ineligible(IneligibleReason),
     Vulkan(VulkanError),
@@ -298,6 +304,7 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
 }
 
 mod mem_window;
+mod retained_colour;
 mod vertex_cache;
 mod resource_pool;
 mod state;
@@ -305,6 +312,7 @@ mod target_sample;
 mod texture_cache;
 
 use mem_window::*;
+use retained_colour::*;
 use vertex_cache::VertexCache;
 use resource_pool::*;
 
@@ -328,6 +336,22 @@ pub struct GxmSceneRenderer {
     /// destroying them per pass was the frame's steady cost:
     /// five allocations and a dozen objects a pass, every pass.
     pooled: Vec<SceneResources>,
+    /// Replaced retained colour images kept for reuse by
+    /// shape, so a steady chain allocates none a frame.
+    colour_pool: Vec<ColourImage>,
+}
+
+impl Drop for GxmSceneRenderer {
+    fn drop(&mut self) {
+        let device = self.state.device.clone();
+        // SAFETY: dropped before the device, as the caches
+        // contract states; the idle proves nothing submitted
+        // still names a pooled image.
+        let _ = unsafe { device.device_wait_idle() };
+        for image in self.colour_pool.drain(..) {
+            image.destroy(&device);
+        }
+    }
 }
 
 impl GxmSceneRenderer {
@@ -361,6 +385,7 @@ impl GxmSceneRenderer {
                 pipeline_cache,
             },
             pooled: Vec::new(),
+            colour_pool: Vec::new(),
         }
     }
 
@@ -399,7 +424,16 @@ impl GxmSceneRenderer {
         clear: [f32; 4],
     ) -> Result<GxmSceneOutcome, VulkanError> {
         self.begin_depth_frame();
-        match self.draw_scene_from(device, scene, ColourStart::Clear(clear), false) {
+        match self.draw_scene_from(
+            device,
+            scene,
+            ColourStart::Clear(clear),
+            PassIntent {
+                retain_depth_sample: false,
+                readback: true,
+                retain_colour: false,
+            },
+        ) {
             Ok(outcome @ GxmSceneOutcome::Drawn(_)) => {
                 self.commit_pending_depth();
                 Ok(outcome)
@@ -438,11 +472,13 @@ impl GxmSceneRenderer {
     fn commit_pending_depth(&mut self) {
         let device = self.state.device.clone();
         let mut destroy = |image: DepthImage| image.destroy(&device);
+        let mut destroy_colour = colour_recycler(&mut self.colour_pool, device.clone());
         commit_depth(
             &mut self.state.pending_depth,
             &mut self.state.depth,
             &mut self.state.retained,
             &mut destroy,
+            &mut destroy_colour,
         );
         self.state.sampled_depth.discard(&mut destroy);
     }
@@ -675,22 +711,173 @@ impl GxmSceneRenderer {
         }))
     }
 
+    /// Materialise one retained colour image's tight bytes
+    /// on the CPU, for the consumers that truly need them:
+    /// an inexact sample reconstruction, a raw64 window, an
+    /// F11F11F10 seed. The copy queues behind any in-flight
+    /// passes on the same queue and its fence proves them
+    /// all, so the bytes are the surface as last written;
+    /// the image rests in transfer-source layout before and
+    /// after. Callers cache the bytes in the entry they
+    /// came from, so a surface crosses at most once.
+    fn read_colour_image(
+        device: &Device,
+        colour: ColourRef,
+    ) -> Result<Arc<[u8]>, VulkanError> {
+        let size = colour.kind.readback_size(colour.width, colour.height).max(16);
+        let d = device.handle().clone();
+        let (buffer, memory) = host_buffer(device, size, vk::BufferUsageFlags::TRANSFER_DST)?;
+        let family = device
+            .candidate()
+            .graphics_family
+            .expect("selection only picks a graphics family");
+        let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
+        // SAFETY: pool_info outlives the call.
+        let pool = unsafe { d.create_command_pool(&pool_info, None) }?;
+        let fence_info = vk::FenceCreateInfo::default();
+        // SAFETY: fence_info outlives the call.
+        let fence = match unsafe { d.create_fence(&fence_info, None) } {
+            Ok(fence) => fence,
+            Err(error) => {
+                // SAFETY: nothing was submitted naming these.
+                unsafe {
+                    d.destroy_command_pool(pool, None);
+                    d.destroy_buffer(buffer, None);
+                    d.free_memory(memory, None);
+                }
+                return Err(error.into());
+            }
+        };
+        let run = (|| -> Result<Vec<u8>, VulkanError> {
+            let command_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            // SAFETY: command_info outlives the call.
+            let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
+            let begin_info = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // SAFETY: the command buffer was just allocated.
+            unsafe { d.begin_command_buffer(command, &begin_info) }?;
+            // SAFETY: recording on the live command buffer;
+            // the retained image rests in transfer-source
+            // layout and its owner outlives this submission,
+            // whose fence is waited below.
+            unsafe {
+                let range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                        .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(colour.image)
+                        .subresource_range(range)],
+                );
+                d.cmd_copy_image_to_buffer(
+                    command,
+                    colour.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buffer,
+                    &[vk::BufferImageCopy::default()
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: colour.width,
+                            height: colour.height,
+                            depth: 1,
+                        })],
+                );
+                d.end_command_buffer(command)?;
+            }
+            let commands = [command];
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            {
+                let _queue = device.lock_queue();
+                // SAFETY: submit outlives the call and the
+                // queue lock is held.
+                unsafe { d.queue_submit(device.graphics_queue(), &[submit], fence) }?;
+            }
+            // SAFETY: the fence was submitted above.
+            unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }?;
+            // SAFETY: host-visible coherent memory, sized
+            // for the copy the fence proved finished.
+            let bytes = unsafe {
+                let mapped = d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())?;
+                let bytes =
+                    std::slice::from_raw_parts(mapped.cast::<u8>(), size as usize).to_vec();
+                d.unmap_memory(memory);
+                bytes
+            };
+            Ok(bytes)
+        })();
+        match run {
+            Ok(mut bytes) => {
+                // SAFETY: the fence proved the copy finished.
+                unsafe {
+                    d.destroy_fence(fence, None);
+                    d.destroy_command_pool(pool, None);
+                    d.destroy_buffer(buffer, None);
+                    d.free_memory(memory, None);
+                }
+                bytes.truncate(
+                    colour.kind.readback_size(colour.width, colour.height) as usize,
+                );
+                fix_alpha_not_stored(colour.guest_format, &mut bytes);
+                Ok(bytes.into())
+            }
+            Err(error) => {
+                // A failed submit or wait may leave the copy
+                // in flight: idle before destroying, and leak
+                // rather than destroy in flight if even that
+                // fails.
+                // SAFETY: device_wait_idle is valid here.
+                if unsafe { d.device_wait_idle() }.is_ok() {
+                    // SAFETY: the device is idle.
+                    unsafe {
+                        d.destroy_fence(fence, None);
+                        d.destroy_command_pool(pool, None);
+                        d.destroy_buffer(buffer, None);
+                        d.free_memory(memory, None);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
     /// `draw_scene` from a named colour start: the chain's
-    /// composition pass loads its target's earlier image instead of
-    /// clearing it. The load bytes are that image's readback in
-    /// tight rows at the target extent. `retain_depth_sample`
-    /// keeps this pass's depth-stencil for a later pass in the
-    /// chain to sample, whether or not the guest stores it.
+    /// composition pass loads its target's earlier image
+    /// instead of clearing it, on the GPU where the image
+    /// spells it exactly.
     fn draw_scene_from(
         &mut self,
         device: &Device,
         scene: &RenderScene,
         start: ColourStart,
-        retain_depth_sample: bool,
+        intent: PassIntent,
     ) -> Result<GxmSceneOutcome, VulkanError> {
-        match self.submit_scene_from(device, scene, start, retain_depth_sample)? {
+        match self.submit_scene_from(device, scene, start, intent, &DirectBinds::new())? {
             Ok(flight) => Ok(GxmSceneOutcome::Drawn(
-                self.finish_scene(device, flight, false)?,
+                self.finish_scene(device, flight, false)?.0,
             )),
             Err(reason) => Ok(GxmSceneOutcome::Ineligible(reason)),
         }
@@ -705,32 +892,41 @@ impl GxmSceneRenderer {
         device: &Device,
         scene: &RenderScene,
         start: ColourStart,
-        retain_depth_sample: bool,
+        pass_intent: PassIntent,
+        direct: &DirectBinds,
     ) -> Result<Result<InFlight, IneligibleReason>, VulkanError> {
         if let ColourStart::Clear(clear) = &start
             && !clear.iter().all(|channel| channel.is_finite())
         {
             return Err(VulkanError::InvalidDraw("clear colour is not finite"));
         }
-        if let ColourStart::Load(pixels) = &start {
-            let whole = scene.target.as_ref().is_some_and(|target| {
+        let whole = match &start {
+            ColourStart::Clear(_) => true,
+            ColourStart::LoadCpu(pixels) => scene.target.as_ref().is_some_and(|target| {
                 (target.width as usize)
                     .checked_mul(target.height as usize)
-                    .and_then(|texels| texels.checked_mul(ColourKind::of(target).bytes_per_texel()))
+                    .and_then(|texels| {
+                        texels.checked_mul(ColourKind::of(target).bytes_per_texel())
+                    })
                     .is_some_and(|bytes| bytes == pixels.len())
-            });
-            if !whole {
-                return Err(VulkanError::InvalidDraw(
-                    "loaded colour image does not match the target extent",
-                ));
-            }
+            }),
+            ColourStart::LoadGpu(colour) => scene.target.as_ref().is_some_and(|target| {
+                colour.width == target.width
+                    && colour.height == target.height
+                    && colour.kind == ColourKind::of(target)
+            }),
+        };
+        if !whole {
+            return Err(VulkanError::InvalidDraw(
+                "loaded colour image does not match the target extent",
+            ));
         }
         if self.state.device.handle() != device.handle().handle() {
             return Err(VulkanError::InvalidDraw(
                 "scene renderer caches belong to another Vulkan device",
             ));
         }
-        let planned = match self.plan_scene(device, scene, start, retain_depth_sample) {
+        let planned = match self.plan_scene(device, scene, start, pass_intent, direct) {
             Ok(planned) => planned,
             Err(PlanError::Ineligible(reason)) => return Ok(Err(reason)),
             Err(PlanError::Vulkan(error)) => return Err(error),
@@ -739,23 +935,21 @@ impl GxmSceneRenderer {
     }
 
     /// Whether planning `scene` must wait the in-flight
-    /// passes first: it composes onto, samples or fills a
-    /// window from a live surface whose readback is still in
-    /// flight; it loads retained colour or samples retained
-    /// surfaces an in-flight pass's bookkeeping could retire;
-    /// it loads or samples depth an in-flight store or colour
-    /// write could replace; or planning would clear a full
-    /// pipeline or sampler cache, destroying objects the
-    /// in-flight submissions still name. Anything else plans
-    /// and submits while the GPU works: creating pipelines,
-    /// samplers and images beside running submissions is
-    /// legal, and a texture an in-flight pass uploaded simply
-    /// uploads again rather than sampling stale pixels.
+    /// passes first. Composition onto, an exact sample of,
+    /// and even a CPU materialisation of a live surface all
+    /// queue behind its writer on the same queue, ordered
+    /// by barriers, so none of them drains: the retained
+    /// image is GPU-resident and its handle is known at
+    /// submission. What drains is naming a retained image
+    /// an in-flight pass's finish could retire and destroy
+    /// under this pass, loading or sampling depth such a
+    /// finish could replace, and planning past a full
+    /// pipeline or sampler cache, whose clear destroys
+    /// objects in-flight submissions still name.
     fn chain_must_drain(
         &self,
         scene: &RenderScene,
-        targets: &[GxmChainTarget],
-        live: &[bool],
+        live: &[LiveColour],
         flights: &[(usize, InFlight)],
     ) -> bool {
         if flights.is_empty() {
@@ -764,10 +958,9 @@ impl GxmSceneRenderer {
         if self.state.pipelines.len() >= 512 || self.state.samplers.len() >= 256 {
             return true;
         }
-        let in_flight = |index: usize| flights.iter().any(|(held, _)| *held == index);
         // Whether an in-flight pass's finish could retire a
-        // retained or depth surface over this guest range: its
-        // colour write, or its depth store's two planes.
+        // retained or depth surface over this guest range:
+        // its colour write, or its depth store's two planes.
         let retires = |addr: u32, range: u64| {
             flights.iter().any(|(_, flight)| {
                 let planned = &flight.planned;
@@ -786,26 +979,24 @@ impl GxmSceneRenderer {
         let Some(target) = scene.target.as_ref() else {
             return true;
         };
-        // Composition onto an in-flight surface, or a retained
-        // load its bookkeeping could retire.
-        if targets.iter().zip(live).enumerate().any(|(index, (drawn, live))| {
-            *live
-                && in_flight(index)
-                && drawn.data_addr == target.data_addr
-                && drawn.width == target.width
-                && drawn.height == target.height
-                && drawn.stride_px == target.stride_px
-                && drawn.format == target.format
-                && drawn.gamma == target.gamma
-        }) || self.state.retained.images.keys().any(|key| {
-            let held = surface_bytes(key.3, key.1, key.2, key.4);
-            ranges_overlap(
-                target.data_addr,
-                surface_bytes(target.stride_px, target.width, target.height, target.format),
-                key.0,
-                held,
-            ) && retires(key.0, held)
-        }) {
+        // A first pass loading retained colour names that
+        // image; a composition pass names the live one.
+        let composes_live = live.iter().any(|held| {
+            held.standing
+                && held.surface.addr == target.data_addr
+                && held.surface.width == target.width
+                && held.surface.height == target.height
+                && held.surface.stride_px == target.stride_px
+                && held.surface.format == target.format
+                && held.surface.gamma == target.gamma
+        });
+        if !composes_live
+            && !alpha_not_stored(target.format)
+            && self.state.retained.images.keys().any(|key| {
+                *key == retained_key(target)
+                    && retires(key.0, surface_bytes(key.3, key.1, key.2, key.4))
+            })
+        {
             return true;
         }
         // Depth this pass loads could be the surface an
@@ -825,51 +1016,40 @@ impl GxmSceneRenderer {
             return true;
         }
         scene.draws.iter().filter_map(|draw| draw.gxp.as_ref()).any(|gxp| {
-            // A window or binding over an in-flight live
-            // surface needs its readback bytes.
-            let over_flight = |addr: u32, range: u64| {
-                targets.iter().zip(live).enumerate().any(|(index, (drawn, live))| {
-                    *live
-                        && in_flight(index)
-                        && ranges_overlap(
-                            addr,
-                            range,
-                            drawn.data_addr,
-                            surface_bytes(
-                                drawn.stride_px,
-                                drawn.width,
-                                drawn.height,
-                                drawn.format,
-                            ),
-                        )
-                })
-            };
-            gxp.mem_windows
+            gxp.textures
                 .iter()
-                .chain(gxp.frag_mem_windows.iter())
-                .any(|window| over_flight(window.0, window.1.len() as u64))
-                || gxp
-                    .textures
-                    .iter()
-                    .chain(gxp.vertex_textures.iter())
-                    .any(|bound| {
-                        let range = texture_guest_bytes(&bound.tex);
-                        over_flight(bound.tex.data_addr, range)
-                            // Retained state an in-flight finish
-                            // could retire under this binding.
-                            || (bound.tex.guest_bytes_unwritten
-                                && self.state.retained.images.keys().any(|key| {
-                                    let held =
-                                        surface_bytes(key.3, key.1, key.2, key.4);
-                                    ranges_overlap(bound.tex.data_addr, range, key.0, held)
-                                        && retires(key.0, held)
-                                }))
-                            // Depth this pass loads or samples
-                            // could be the surface an in-flight
-                            // pass stores or overwrites.
-                            || (depth_sample_shape(&bound.tex, false).is_some()
-                                && retires(bound.tex.data_addr, range))
-                    })
+                .chain(gxp.vertex_textures.iter())
+                .any(|bound| {
+                    let range = texture_guest_bytes(&bound.tex);
+                    // A retained sample names that image only
+                    // where no live surface answers first.
+                    let live_claim = live.iter().any(|held| {
+                        held.standing
+                            && ranges_overlap(
+                                bound.tex.data_addr,
+                                range,
+                                held.surface.addr,
+                                surface_bytes(
+                                    held.surface.stride_px,
+                                    held.surface.width,
+                                    held.surface.height,
+                                    held.surface.format,
+                                ),
+                            )
+                    });
+                    (!live_claim
+                        && bound.tex.guest_bytes_unwritten
+                        && self.state.retained.images.keys().any(|key| {
+                            let held = surface_bytes(key.3, key.1, key.2, key.4);
+                            ranges_overlap(bound.tex.data_addr, range, key.0, held)
+                                && retires(key.0, held)
+                        }))
+                        // Depth this pass samples could be the
+                        // surface an in-flight pass stores or
+                        // overwrites.
+                        || (depth_sample_shape(&bound.tex, false).is_some()
+                            && retires(bound.tex.data_addr, range))
+                })
         })
     }
 
@@ -890,10 +1070,12 @@ impl GxmSceneRenderer {
     /// other kind their guest ranges overlap, within the chain
     /// and at commit alike, so a later pass never loads a
     /// surface an earlier write replaced. A pass sampling an
-    /// earlier target by its guest address samples the overlay
-    /// of the live surfaces' readbacks in pass order - a later
-    /// surface overwrites its tight rows, earlier bytes remain
-    /// elsewhere - never the stale guest bytes, and a pass
+    /// earlier target by its guest address samples its
+    /// retained GPU image where the descriptor is exact, and
+    /// otherwise the overlay of the live surfaces in pass
+    /// order - a later surface overwrites its tight rows,
+    /// earlier bytes remain elsewhere - never the stale
+    /// guest bytes, and a pass
     /// sampling an earlier depth or
     /// stencil plane by its exact descriptor samples that
     /// surface converted to the declared format: the writer
@@ -912,7 +1094,12 @@ impl GxmSceneRenderer {
         clear: [f32; 4],
         depth_writeback_texels: u32,
     ) -> Result<GxmChainOutcome, VulkanError> {
-        self.state.retained.begin_frame();
+        {
+            let device_handle = self.state.device.clone();
+            let mut destroy_colour =
+                colour_recycler(&mut self.colour_pool, device_handle);
+            self.state.retained.begin_frame(&mut destroy_colour);
+        }
         self.begin_depth_frame();
         // A pass with no target, an unnamed target or no
         // effective draw leaves its surface untouched on
@@ -949,18 +1136,16 @@ impl GxmSceneRenderer {
             .and_then(|scene| scene.target.as_ref())
             .map(|target| target.data_addr);
         let mut targets: Vec<GxmChainTarget> = Vec::with_capacity(scenes.len());
-        // Which readbacks still stand as their surface's current
-        // colour, and the guest range each names: a depth store
-        // overlapping one ends its standing without removing it
-        // from the outcome.
-        let mut live: Vec<bool> = Vec::with_capacity(scenes.len());
+        // The chain's live surfaces, GPU-resident: a depth
+        // store overlapping one ends its standing without
+        // removing it from the outcome.
+        let mut live: Vec<LiveColour> = Vec::with_capacity(scenes.len());
         let mut ranges: Vec<(u32, u64)> = Vec::with_capacity(scenes.len());
-        // Which passes a later pass samples the depth or stencil
-        // of, by exact descriptor: the writer retains its
-        // surface for the chain even when the guest never
-        // stores it, as the wgpu chain converts it after the
-        // pass that filled it.
-        let retain: Vec<bool> = scenes
+        // Which passes a later pass samples the depth or
+        // stencil of, by exact descriptor: the writer retains
+        // its surface for the chain even when the guest never
+        // stores it.
+        let retain_depth: Vec<bool> = scenes
             .iter()
             .enumerate()
             .map(|(index, scene)| {
@@ -974,73 +1159,89 @@ impl GxmSceneRenderer {
                 })
             })
             .collect();
+        // Only the final picture and small writebacks cross
+        // to the CPU; every surface a later pass or frame
+        // reads retains on the GPU instead.
+        let readbacks = chain_readbacks(scenes, depth_writeback_texels);
+        let retains = chain_retains(scenes);
         // Passes submitted but not yet waited, by target
-        // index: independent passes queue back to back and
-        // their fences wait together at the first dependency
-        // or the chain's end, instead of stalling the CPU on
-        // every pass's readback in turn.
+        // index: passes queue back to back and their fences
+        // wait together at the chain's end or the first
+        // bookkeeping dependency, instead of stalling the
+        // CPU on every pass in turn. Composition and exact
+        // samples queue behind their writer on the GPU.
         let mut flights: Vec<(usize, InFlight)> = Vec::new();
         for (index, scene) in scenes.iter().enumerate() {
-            if self.chain_must_drain(scene, &targets, &live, &flights)
-                && let Err(error) = self.drain_flights(device, &mut flights, &mut targets)
+            if self.chain_must_drain(scene, &live, &flights)
+                && let Err(error) =
+                    self.drain_flights(device, &mut flights, &mut targets, &mut live)
             {
+                self.recycle_live(&mut live);
                 self.invalidate_chain(scenes);
                 return Err(error);
             }
-            let substituted =
-                match substitute_rendered(scene, &targets, &live, &mut self.state.retained) {
-                    Ok(substituted) => substituted,
-                    Err(reason) => {
-                        // Earlier passes finish first, as they
-                        // did when each waited its own fence,
-                        // before the chain invalidates whole.
-                        if let Err(error) =
-                            self.drain_flights(device, &mut flights, &mut targets)
-                        {
-                            self.invalidate_chain(scenes);
-                            return Err(error);
-                        }
+            let materialize = |colour: ColourRef| Self::read_colour_image(device, colour);
+            let (substituted, direct) = match substitute_rendered(
+                scene,
+                &mut live,
+                &mut self.state.retained,
+                &materialize,
+            ) {
+                Ok(pair) => pair,
+                Err(PlanError::Ineligible(reason)) => {
+                    // Earlier passes finish first before the
+                    // chain invalidates whole.
+                    if let Err(error) =
+                        self.drain_flights(device, &mut flights, &mut targets, &mut live)
+                    {
+                        self.recycle_live(&mut live);
                         self.invalidate_chain(scenes);
-                        return Ok(GxmChainOutcome::Ineligible(reason));
+                        return Err(error);
                     }
-                };
-            let target = scene.target.as_ref().expect("chain shape checked");
-            // Composition loads the target's latest image; a first
-            // pass loads the image earlier frames left in this
-            // exact target, clearing only when it is new - the
-            // tiler loads the surface at scene begin, and a title
-            // that wants a clear draws one. The clear-every-frame
-            // knob gates intermediates only, as on the wgpu chain:
-            // the presented image loads across frames regardless.
-            let is_final = Some(target.data_addr) == final_addr;
-            let start = match targets
-                .iter()
-                .zip(&live)
-                .rev()
-                .find(|(drawn, live)| {
-                    **live
-                        && drawn.data_addr == target.data_addr
-                        && drawn.width == target.width
-                        && drawn.height == target.height
-                        && drawn.stride_px == target.stride_px
-                        && drawn.format == target.format
-                        && drawn.gamma == target.gamma
-                })
-                .map(|(drawn, _)| drawn)
-            {
-                Some(drawn) => ColourStart::Load(drawn.rgba.clone()),
-                // Raw64 clears every frame, as on the wgpu chain:
-                // no cross-frame accumulation of register words.
-                None if ColourKind::of(target) == ColourKind::Raw64 =>
-                    ColourStart::Clear([0.0; 4])
-                ,
-                None => self.state.retained.start(
-                    retained_key(target),
-                    if is_final { clear } else { [0.0, 0.0, 0.0, 0.0] },
-                    !is_final && crate::gpu_state::rtt_clear_every_frame(),
-                ),
+                    self.recycle_live(&mut live);
+                    self.invalidate_chain(scenes);
+                    return Ok(GxmChainOutcome::Ineligible(reason));
+                }
+                Err(PlanError::Vulkan(error)) => {
+                    let _ =
+                        self.drain_flights(device, &mut flights, &mut targets, &mut live);
+                    self.recycle_live(&mut live);
+                    self.invalidate_chain(scenes);
+                    return Err(error);
+                }
             };
-            match self.submit_scene_from(device, &substituted, start, retain[index]) {
+            let target = scene.target.as_ref().expect("chain shape checked");
+            // Composition loads the target's latest image; a
+            // first pass loads the image earlier frames left
+            // in this exact target, clearing only when it is
+            // new - the tiler loads the surface at scene
+            // begin, and a title that wants a clear draws
+            // one. The clear-every-frame knob gates
+            // intermediates only: the presented image loads
+            // across frames regardless.
+            let is_final = Some(target.data_addr) == final_addr;
+            let start = match self.chain_start(
+                device,
+                target,
+                &mut live,
+                if is_final { clear } else { [0.0, 0.0, 0.0, 0.0] },
+                !is_final && crate::gpu_state::rtt_clear_every_frame(),
+            ) {
+                Ok(start) => start,
+                Err(error) => {
+                    let _ =
+                        self.drain_flights(device, &mut flights, &mut targets, &mut live);
+                    self.recycle_live(&mut live);
+                    self.invalidate_chain(scenes);
+                    return Err(error);
+                }
+            };
+            let intent = PassIntent {
+                retain_depth_sample: retain_depth[index],
+                readback: readbacks[index],
+                retain_colour: retains[index],
+            };
+            match self.submit_scene_from(device, &substituted, start, intent, &direct) {
                 Ok(Ok(flight)) => {
                     let target = scene.target.as_ref().expect("chain shape checked");
                     targets.push(GxmChainTarget {
@@ -1050,62 +1251,84 @@ impl GxmSceneRenderer {
                         stride_px: target.stride_px,
                         format: target.format,
                         gamma: target.gamma,
-                        // Filled by `drain_flights` once the
-                        // fence proves the readback; nothing
-                        // reads it before a dependency drains.
+                        // Filled by `drain_flights` where this
+                        // pass reads back; empty where its
+                        // colour stayed on the GPU.
                         rgba: Arc::from(&[][..]),
                         depth_writeback: None,
                     });
+                    let mut slot = LiveColour::new(TargetSurface::from(target));
+                    slot.gpu = flight.colour_ref;
+                    live.push(slot);
                     flights.push((index, flight));
-                    live.push(true);
                     ranges.push((
                         target.data_addr,
-                        surface_bytes(target.stride_px, target.width, target.height, target.format),
+                        surface_bytes(
+                            target.stride_px,
+                            target.width,
+                            target.height,
+                            target.format,
+                        ),
                     ));
-                    // This pass's depth store is the later write
-                    // over any colour image it overlaps, its own
-                    // included: none of them is the surface a
-                    // later pass composes onto or samples.
+                    // This pass's depth store is the later
+                    // write over any colour image it overlaps,
+                    // its own included: none of them is the
+                    // surface a later pass composes onto or
+                    // samples.
                     if let Some((addr, range)) =
                         depth_store_range(scene, crate::gpu_state::zls_on())
                     {
-                        mark_superseded(&ranges, &mut live, addr, range);
+                        let mut standing: Vec<bool> =
+                            live.iter().map(|slot| slot.standing).collect();
+                        mark_superseded(&ranges, &mut standing, addr, range);
                         // The store writes the stencil plane too.
                         mark_superseded(
                             &ranges,
-                            &mut live,
+                            &mut standing,
                             scene.stencil_addr,
                             (target.width as u64).saturating_mul(target.height as u64),
                         );
+                        for (slot, standing) in live.iter_mut().zip(standing) {
+                            slot.standing = standing;
+                        }
                     }
                 }
                 Ok(Err(reason)) => {
-                    if let Err(error) = self.drain_flights(device, &mut flights, &mut targets) {
+                    if let Err(error) =
+                        self.drain_flights(device, &mut flights, &mut targets, &mut live)
+                    {
+                        self.recycle_live(&mut live);
                         self.invalidate_chain(scenes);
                         return Err(error);
                     }
+                    self.recycle_live(&mut live);
                     self.invalidate_chain(scenes);
                     return Ok(GxmChainOutcome::Ineligible(reason));
                 }
                 Err(error) => {
-                    let _ = self.drain_flights(device, &mut flights, &mut targets);
+                    let _ =
+                        self.drain_flights(device, &mut flights, &mut targets, &mut live);
+                    self.recycle_live(&mut live);
                     self.invalidate_chain(scenes);
                     return Err(error);
                 }
             }
         }
-        if let Err(error) = self.drain_flights(device, &mut flights, &mut targets) {
+        if let Err(error) =
+            self.drain_flights(device, &mut flights, &mut targets, &mut live)
+        {
+            self.recycle_live(&mut live);
             self.invalidate_chain(scenes);
             return Err(error);
         }
-        // Stored depth-stencil small enough for a CPU reader is
-        // read back for guest memory before anything commits,
-        // latest store only: a later pass writing colour or
-        // depth over either plane is the surface's final
-        // contents, not this store. Reading first means the
-        // retained cap can never evict the surface under the
-        // readback, and a readback error invalidates the chain
-        // like any other, since another writer redraws it.
+        // Stored depth-stencil small enough for a CPU reader
+        // is read back for guest memory before anything
+        // commits, latest store only: a later pass writing
+        // colour or depth over either plane is the surface's
+        // final contents, not this store. Reading first means
+        // the retained cap can never evict the surface under
+        // the readback, and a readback error invalidates the
+        // chain like any other.
         let zls_on = crate::gpu_state::zls_on();
         for index in 0..scenes.len() {
             let Some(plan) = depth_writeback_plan(&scenes[index], zls_on, depth_writeback_texels)
@@ -1118,39 +1341,127 @@ impl GxmSceneRenderer {
             match self.read_depth_writeback(device, plan) {
                 Ok(writeback) => targets[index].depth_writeback = writeback,
                 Err(error) => {
+                    self.recycle_live(&mut live);
                     self.invalidate_chain(scenes);
                     return Err(error);
                 }
             }
         }
-        // The whole chain drew: only now do its live images
-        // become the retained surfaces, in pass order so a
-        // composed target's latest image is the one kept and cap
-        // eviction can never fire under a live frame. An image a
-        // depth store superseded is not recorded even when a
-        // later colour write retired that store before commit:
-        // recording it would resurrect colour the depth write
-        // already replaced. Each record retires committed depth
-        // its target overwrites; the depth commit behind them
-        // retires retained colour in turn, so the later write of
-        // the two kinds is the one retained.
+        // The whole chain drew: only now do its standing
+        // images become the retained surfaces, in pass order
+        // so a composed target's latest image is the one kept
+        // and cap eviction can never fire under a live frame.
+        // An image a depth store superseded is not recorded
+        // even when a later colour write retired that store
+        // before commit: recording it would resurrect colour
+        // the depth write already replaced. Each record
+        // retires committed depth its target overwrites; the
+        // depth commit behind them retires retained colour
+        // in turn, so the later write of the two kinds is
+        // the one retained.
         let destroy_device = self.state.device.clone();
         let mut destroy = |image: DepthImage| image.destroy(&destroy_device);
-        for ((scene, drawn), live) in scenes.iter().zip(&targets).zip(&live) {
-            if !live {
+        let mut destroy_colour =
+            colour_recycler(&mut self.colour_pool, destroy_device.clone());
+        for ((scene, drawn), slot) in scenes.iter().zip(&targets).zip(&mut live) {
+            if !slot.standing {
+                if let Some(image) = slot.owned.take() {
+                    destroy_colour(image);
+                }
                 continue;
             }
             let target = scene.target.as_ref().expect("chain shape checked");
+            let cpu = slot.cpu.clone().or_else(|| {
+                (!drawn.rgba.is_empty()).then(|| drawn.rgba.clone())
+            });
+            let bytes = ColourKind::of(target).readback_size(target.width, target.height)
+                as usize;
+            debug_assert!(slot.owned.is_some() || cpu.is_some());
             record_colour(
                 &mut self.state.retained,
                 &mut self.state.depth,
                 retained_key(target),
-                &drawn.rgba,
+                slot.owned.take(),
+                cpu,
+                bytes,
                 &mut destroy,
+                &mut destroy_colour,
             );
         }
+        drop(destroy_colour);
         self.commit_pending_depth();
         Ok(GxmChainOutcome::Drawn(targets))
+    }
+
+    /// The colour start of one chain pass: the latest live
+    /// image of its exact target, the retained image an
+    /// earlier frame left there, or a clear. GPU images seed
+    /// on the GPU; an F11F11F10 surface seeds from
+    /// materialised bytes, whose alpha lane is exact.
+    fn chain_start(
+        &mut self,
+        device: &Device,
+        target: &RttTarget,
+        live: &mut [LiveColour],
+        clear: [f32; 4],
+        clear_every_frame: bool,
+    ) -> Result<ColourStart, VulkanError> {
+        if let Some(slot) = live.iter_mut().rev().find(|slot| {
+            slot.standing
+                && slot.surface.addr == target.data_addr
+                && slot.surface.width == target.width
+                && slot.surface.height == target.height
+                && slot.surface.stride_px == target.stride_px
+                && slot.surface.format == target.format
+                && slot.surface.gamma == target.gamma
+        }) {
+            if alpha_not_stored(target.format) {
+                if slot.cpu.is_none()
+                    && let Some(gpu) = slot.gpu
+                {
+                    slot.cpu = Some(Self::read_colour_image(device, gpu)?);
+                }
+                if let Some(cpu) = &slot.cpu {
+                    return Ok(ColourStart::LoadCpu(cpu.clone()));
+                }
+            } else if let Some(gpu) = slot.gpu {
+                return Ok(ColourStart::LoadGpu(gpu));
+            } else if let Some(cpu) = &slot.cpu {
+                return Ok(ColourStart::LoadCpu(cpu.clone()));
+            }
+            debug_assert!(false, "a composing surface retained its image");
+            return Ok(ColourStart::Clear(clear));
+        }
+        // Raw64 clears every frame: no cross-frame
+        // accumulation of register words.
+        if ColourKind::of(target) == ColourKind::Raw64 {
+            return Ok(ColourStart::Clear([0.0; 4]));
+        }
+        if alpha_not_stored(target.format) && !clear_every_frame {
+            let key = retained_key(target);
+            if let Some(entry) = self.state.retained.images.get_mut(&key)
+                && entry.cpu.is_none()
+                && let Some(gpu) = entry.reference(key)
+            {
+                entry.cpu = Some(Self::read_colour_image(device, gpu)?);
+            }
+        }
+        Ok(self
+            .state
+            .retained
+            .start(retained_key(target), clear, clear_every_frame))
+    }
+
+    /// Recycle every live image a refused or failed chain
+    /// still owns. Callers drained the flights first, so
+    /// nothing submitted names them.
+    fn recycle_live(&mut self, live: &mut [LiveColour]) {
+        let device = self.state.device.clone();
+        for slot in live {
+            if let Some(image) = slot.owned.take() {
+                recycle_colour(&mut self.colour_pool, &device, image);
+            }
+        }
     }
 
     /// A refused chain is drawn whole by the software chain, so
@@ -1162,11 +1473,12 @@ impl GxmSceneRenderer {
     fn invalidate_chain(&mut self, scenes: &[RenderScene]) {
         let device = self.state.device.clone();
         let mut destroy = |image: DepthImage| image.destroy(&device);
+        let mut destroy_colour = colour_recycler(&mut self.colour_pool, device.clone());
         self.state.pending_depth.discard(&mut destroy);
         self.state.sampled_depth.discard(&mut destroy);
         for scene in scenes {
             if let Some(target) = &scene.target {
-                self.state.retained.invalidate(target);
+                self.state.retained.invalidate(target, &mut destroy_colour);
                 let range =
                     surface_bytes(target.stride_px, target.width, target.height, target.format);
                 self.state
@@ -1188,7 +1500,9 @@ impl GxmSceneRenderer {
                 (scene.stencil_addr, texels),
             ] {
                 if addr != 0 {
-                    self.state.retained.invalidate_range(addr, range);
+                    self.state
+                        .retained
+                        .invalidate_range(addr, range, &mut destroy_colour);
                     self.state.depth.invalidate_range(addr, range, &mut destroy);
                 }
             }
@@ -2395,62 +2709,51 @@ fn own_surface_sample_refused(texture: &GxmTexture, target_addr: u32, target_byt
 }
 
 /// `scene` with every texture naming already-drawn targets
-/// carrying the overlay of their readbacks instead of the
-/// stale guest bytes. A target a later depth store
-/// superseded (`live` false) no longer stands as the
-/// surface's colour and does not substitute. Sampler state
-/// - filters, address modes, gamma, declared levels - is
-/// the guest binding's own and stays.
+/// served from those surfaces instead of the stale guest
+/// bytes: bound directly from the retained GPU image where
+/// the descriptor spells it exactly, and carrying the
+/// overlay of materialised bytes where it spells another
+/// view. A target a later depth store superseded no longer
+/// stands as the surface's colour and does not substitute.
+/// Sampler state - filters, address modes, gamma, declared
+/// levels - is the guest binding's own and stays. The scene
+/// clones only where CPU bytes or a window fill replace
+/// captured state; a direct bind alone borrows it whole.
 fn substitute_rendered<'a>(
     scene: &'a RenderScene,
-    rendered: &[GxmChainTarget],
-    live: &[bool],
+    live: &mut [LiveColour],
     retained: &mut RetainedTargets,
-) -> Result<std::borrow::Cow<'a, RenderScene>, IneligibleReason> {
-    // The live surfaces overlay in pass order, judged once
-    // for the whole scene rather than rebuilt per binding.
-    let live_surfaces: Vec<(TargetSurface, &[u8])> = rendered
+    materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
+) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds)> {
+    // Standing surfaces in pass order, by live index.
+    let standing: Vec<usize> = live
         .iter()
-        .zip(live)
-        .filter(|(_, live)| **live)
-        .map(|(target, _)| {
-            (
-                TargetSurface {
-                    addr: target.data_addr,
-                    width: target.width,
-                    height: target.height,
-                    stride_px: target.stride_px,
-                    format: target.format,
-                    gamma: target.gamma,
-                },
-                &*target.rgba,
-            )
-        })
+        .enumerate()
+        .filter(|(_, slot)| slot.standing)
+        .map(|(index, _)| index)
         .collect();
+    let surface_of = |slot: &LiveColour| slot.surface;
+    let overlaps = |addr: u32, range: u64, surface: &TargetSurface| {
+        ranges_overlap(
+            addr,
+            range,
+            surface.addr,
+            surface_bytes(surface.stride_px, surface.width, surface.height, surface.format),
+        )
+    };
     // Clone only when a window or binding could actually
     // take a substitution (or the inexact-overlay refusal):
     // a pass sampling nothing this frame rendered and no
-    // retained surface is the scene as captured, and cloning
-    // its whole draw list per pass was pure CPU.
+    // retained surface is the scene as captured.
     let touches = scene.draws.iter().filter_map(|draw| draw.gxp.as_ref()).any(|gxp| {
         gxp.mem_windows
             .iter()
             .chain(gxp.frag_mem_windows.iter())
             .any(|window| {
-                rendered.iter().zip(live).any(|(target, live)| {
-                    *live
-                        && vitars_platform::gpu::raw64_color_format(target.format)
-                        && ranges_overlap(
-                            window.0,
-                            window.1.len() as u64,
-                            target.data_addr,
-                            surface_bytes(
-                                target.stride_px,
-                                target.width,
-                                target.height,
-                                target.format,
-                            ),
-                        )
+                standing.iter().any(|&index| {
+                    let surface = surface_of(&live[index]);
+                    vitars_platform::gpu::raw64_color_format(surface.format)
+                        && overlaps(window.0, window.1.len() as u64, &surface)
                 })
             })
             || gxp
@@ -2459,171 +2762,170 @@ fn substitute_rendered<'a>(
                 .chain(gxp.vertex_textures.iter())
                 .any(|bound| {
                     let range = texture_guest_bytes(&bound.tex);
-                    live_surfaces.iter().any(|(surface, _)| {
-                        ranges_overlap(
-                            bound.tex.data_addr,
-                            range,
-                            surface.addr,
-                            surface_bytes(
-                                surface.stride_px,
-                                surface.width,
-                                surface.height,
-                                surface.format,
-                            ),
-                        )
-                    }) || (bound.tex.guest_bytes_unwritten
-                        && retained.images.keys().any(|key| {
-                            ranges_overlap(
-                                bound.tex.data_addr,
-                                range,
-                                key.0,
-                                surface_bytes(key.3, key.1, key.2, key.4),
-                            )
-                        }))
+                    standing
+                        .iter()
+                        .any(|&index| overlaps(bound.tex.data_addr, range, &live[index].surface))
+                        || (bound.tex.guest_bytes_unwritten
+                            && retained.images.keys().any(|key| {
+                                ranges_overlap(
+                                    bound.tex.data_addr,
+                                    range,
+                                    key.0,
+                                    surface_bytes(key.3, key.1, key.2, key.4),
+                                )
+                            }))
                 })
     });
     if !touches {
-        return Ok(std::borrow::Cow::Borrowed(scene));
+        return Ok((std::borrow::Cow::Borrowed(scene), Vec::new()));
     }
-    let mut scene = scene.clone();
-    for draw in &mut scene.draws {
-        let Some(gxp) = draw.gxp.as_mut() else {
+    // One binding's verdict from the scan: bind the GPU
+    // image, substitute reconstructed bytes, or leave the
+    // captured binding standing.
+    enum Action {
+        Direct,
+        Cpu(Vec<u8>),
+        Leave,
+    }
+    let mut direct: DirectBinds = Vec::new();
+    let mut actions: Vec<(usize, bool, usize, Action)> = Vec::new();
+    let mut clone_needed = false;
+    for (draw_index, draw) in scene.draws.iter().enumerate() {
+        let Some(gxp) = draw.gxp.as_ref() else {
             continue;
         };
-        // Memory windows over an earlier raw64 target take
-        // that target's readback bytes, in pass order so the
-        // latest live pass wins, exactly the fill the wgpu chain copies on
-        // the GPU. `chain_shape` already refused a window
-        // over any other earlier surface.
-        for window in gxp
+        if gxp
             .mem_windows
-            .iter_mut()
-            .chain(gxp.frag_mem_windows.iter_mut())
-        {
-            for (target, live) in rendered.iter().zip(live) {
-                if *live && vitars_platform::gpu::raw64_color_format(target.format) {
-                    fill_window_from_raw(
-                        window,
-                        target.data_addr,
-                        target.width,
-                        target.height,
-                        target.stride_px,
-                        &target.rgba,
-                    );
-                }
-            }
-        }
-        for bound in Arc::make_mut(&mut gxp.textures)
-            .iter_mut()
-            .chain(Arc::make_mut(&mut gxp.vertex_textures).iter_mut())
-        {
-            // A depth or stencil plane descriptor is a colour
-            // sample only when it names a colour target
-            // exactly, at its base: a U8 surface's own texture
-            // form is the stencil plane's shape too, and the
-            // address is what tells them apart. Any other
-            // plane-shaped descriptor is the retained
-            // surface's to answer at plan time, converted,
-            // and substituting colour bytes here would claim
-            // the plane for an image.
-            let plane_shaped = depth_sample_shape(&bound.tex, false).is_some();
-            // The live surfaces overlay in pass order: a
-            // later pass overwrites its tight rows and the
-            // earlier bytes remain elsewhere, so a descriptor
-            // naming the old view of a reformatted address
-            // reads both. Failing an exact overlay, the image
-            // an earlier frame left there answers a sample
-            // whose guest bytes nothing wrote - the display
-            // buffer a later frame samples is the measured
-            // case. Only an exact spelling substitutes,
-            // reconstructed byte for byte, the same rule
-            // `chain_shape` enforces within a frame: a
-            // spelling reconstruction cannot honour over a
-            // live surface's range is another surface, and
-            // drawing it would invent pixels, so the chain
-            // refuses whole instead.
-            let at_live_base = live_surfaces
-                .iter()
-                .any(|(surface, _)| surface.addr == bound.tex.data_addr);
-            let overlay = if !live_surfaces.is_empty() && (!plane_shaped || at_live_base) {
-                overlay_sample_bytes(&bound.tex, &live_surfaces)
-            } else {
-                None
-            };
-            let claiming = live_surfaces
-                .iter()
-                .rev()
-                .find(|(surface, _)| {
-                    ranges_overlap(
-                        bound.tex.data_addr,
-                        texture_guest_bytes(&bound.tex),
-                        surface.addr,
-                        surface_bytes(
-                            surface.stride_px,
-                            surface.width,
-                            surface.height,
-                            surface.format,
-                        ),
-                    )
+            .iter()
+            .chain(gxp.frag_mem_windows.iter())
+            .any(|window| {
+                standing.iter().any(|&index| {
+                    let surface = live[index].surface;
+                    vitars_platform::gpu::raw64_color_format(surface.format)
+                        && overlaps(window.0, window.1.len() as u64, &surface)
                 })
-                .map(|(surface, _)| *surface);
-            let rgba = match overlay {
-                Some(bytes) => bytes,
-                None if !plane_shaped && claiming.is_some() => {
-                    let surface = claiming.expect("checked");
-                    note_texture_refusal(format!(
-                        "{} overlay [{}]",
-                        exact_target_refusal(
-                            "rendered inexact",
-                            &bound.tex,
-                            surface.addr,
-                            surface.width,
-                            surface.height,
-                            surface.stride_px,
-                            surface.format,
-                            surface.gamma,
-                        ),
-                        live_surfaces
-                            .iter()
-                            .map(|(surface, _)| {
-                                format!(
-                                    "[{:#x} {}x{} stride {} format {:#x} gamma {}]",
-                                    surface.addr,
-                                    surface.width,
-                                    surface.height,
-                                    surface.stride_px,
-                                    surface.format,
-                                    surface.gamma
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    ));
-                    return Err(IneligibleReason::Texture);
+            })
+        {
+            clone_needed = true;
+        }
+        for (vertex, bound_textures) in [(false, &gxp.textures), (true, &gxp.vertex_textures)] {
+            for (binding_index, bound) in bound_textures.iter().enumerate() {
+                let tex = &bound.tex;
+                // A depth or stencil plane descriptor is a
+                // colour sample only when it names a colour
+                // target exactly, at its base: a U8 surface's
+                // own texture form is the stencil plane's
+                // shape too, and the address is what tells
+                // them apart. Any other plane-shaped
+                // descriptor is the retained surface's to
+                // answer at plan time, converted.
+                let plane_shaped = depth_sample_shape(tex, false).is_some();
+                let range = texture_guest_bytes(tex);
+                // The latest standing surface claiming this
+                // descriptor: an exact spelling of it binds
+                // its GPU image whole, with no readback, no
+                // reconstruction and no upload.
+                let claiming = standing
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&index| overlaps(tex.data_addr, range, &live[index].surface));
+                if let Some(index) = claiming
+                    && let Some(gpu) = live[index].gpu
+                    && gpu.sampleable
+                    && direct_sample(tex, &live[index].surface)
+                {
+                    direct.push((draw_index, vertex, bound.unit as u32, gpu));
+                    actions.push((draw_index, vertex, binding_index, Action::Direct));
+                    continue;
                 }
-                None if bound.tex.guest_bytes_unwritten => {
-                    // Retained surfaces overlay in record order,
-                    // as live passes do: an address reformatted
-                    // since the wider surface was drawn still
-                    // holds both, and a descriptor naming the
-                    // old view reads the overlay.
-                    let held = retained.sample_overlay(
-                        bound.tex.data_addr,
-                        texture_guest_bytes(&bound.tex),
-                    );
-                    if held.is_empty() {
-                        continue;
+                // The live surfaces overlay in pass order: a
+                // later pass overwrites its tight rows and
+                // the earlier bytes remain elsewhere, so a
+                // descriptor naming the old view of a
+                // reformatted address reads both. Their bytes
+                // materialise on demand and cache in the
+                // live slot, so a surface crosses to the CPU
+                // at most once a chain.
+                let at_live_base = standing
+                    .iter()
+                    .any(|&index| live[index].surface.addr == tex.data_addr);
+                let overlay = if !standing.is_empty() && (!plane_shaped || at_live_base) {
+                    for &index in &standing {
+                        if overlaps(tex.data_addr, range, &live[index].surface)
+                            && live[index].cpu.is_none()
+                            && let Some(gpu) = live[index].gpu
+                        {
+                            live[index].cpu = Some(materialize(gpu)?);
+                        }
                     }
-                    if plane_shaped
-                        && !held.iter().any(|(key, _)| key.0 == bound.tex.data_addr)
-                    {
-                        continue;
-                    }
-                    let surfaces: Vec<(TargetSurface, &[u8])> = held
+                    let surfaces: Vec<(TargetSurface, &[u8])> = standing
                         .iter()
-                        .map(|(key, image)| {
+                        .map(|&index| {
                             (
-                                TargetSurface {
+                                live[index].surface,
+                                live[index].cpu.as_deref().unwrap_or(&[]),
+                            )
+                        })
+                        .collect();
+                    overlay_sample_bytes(tex, &surfaces)
+                } else {
+                    None
+                };
+                let action = match overlay {
+                    Some(bytes) => Action::Cpu(bytes),
+                    None if !plane_shaped && claiming.is_some() => {
+                        let surface = live[claiming.expect("checked")].surface;
+                        note_texture_refusal(format!(
+                            "{} overlay [{}]",
+                            exact_target_refusal(
+                                "rendered inexact",
+                                tex,
+                                surface.addr,
+                                surface.width,
+                                surface.height,
+                                surface.stride_px,
+                                surface.format,
+                                surface.gamma,
+                            ),
+                            standing
+                                .iter()
+                                .map(|&index| {
+                                    let surface = live[index].surface;
+                                    format!(
+                                        "[{:#x} {}x{} stride {} format {:#x} gamma {}]",
+                                        surface.addr,
+                                        surface.width,
+                                        surface.height,
+                                        surface.stride_px,
+                                        surface.format,
+                                        surface.gamma
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ));
+                        return refuse(IneligibleReason::Texture);
+                    }
+                    None if tex.guest_bytes_unwritten => {
+                        // Failing a live overlay, the image an
+                        // earlier frame left there answers a
+                        // sample whose guest bytes nothing
+                        // wrote. Retained surfaces overlay in
+                        // record order, as live passes do.
+                        let held = retained.sample_overlay_keys(tex.data_addr, range);
+                        if held.is_empty()
+                            || (plane_shaped
+                                && !held.iter().any(|key| key.0 == tex.data_addr))
+                        {
+                            Action::Leave
+                        } else if let Some(key) = held.last().copied()
+                            && let Some(entry) = retained.images.get(&key)
+                            && let Some(gpu) = entry.reference(key)
+                            && gpu.sampleable
+                            && direct_sample(
+                                tex,
+                                &TargetSurface {
                                     addr: key.0,
                                     width: key.1,
                                     height: key.2,
@@ -2631,44 +2933,142 @@ fn substitute_rendered<'a>(
                                     format: key.4,
                                     gamma: key.5,
                                 },
-                                &**image,
                             )
-                        })
-                        .collect();
-                    match overlay_sample_bytes(&bound.tex, &surfaces) {
-                        Some(bytes) => bytes,
-                        None if plane_shaped => continue,
-                        None => {
-                            let key = held.last().expect("held checked").0;
-                            note_texture_refusal(exact_target_refusal(
-                                "retained inexact",
-                                &bound.tex,
-                                key.0,
-                                key.1,
-                                key.2,
-                                key.3,
-                                key.4,
-                                key.5,
-                            ));
-                            return Err(IneligibleReason::Texture);
+                        {
+                            direct.push((draw_index, vertex, bound.unit as u32, gpu));
+                            Action::Direct
+                        } else {
+                            for key in &held {
+                                let entry =
+                                    retained.images.get_mut(key).expect("key listed");
+                                if entry.cpu.is_none()
+                                    && let Some(gpu) = entry.reference(*key)
+                                {
+                                    entry.cpu = Some(materialize(gpu)?);
+                                }
+                            }
+                            let surfaces: Vec<(TargetSurface, &[u8])> = held
+                                .iter()
+                                .map(|key| {
+                                    (
+                                        TargetSurface {
+                                            addr: key.0,
+                                            width: key.1,
+                                            height: key.2,
+                                            stride_px: key.3,
+                                            format: key.4,
+                                            gamma: key.5,
+                                        },
+                                        retained.images[key]
+                                            .cpu
+                                            .as_deref()
+                                            .unwrap_or(&[]),
+                                    )
+                                })
+                                .collect();
+                            match overlay_sample_bytes(tex, &surfaces) {
+                                Some(bytes) => Action::Cpu(bytes),
+                                None if plane_shaped => Action::Leave,
+                                None => {
+                                    let key = held.last().expect("held checked");
+                                    note_texture_refusal(exact_target_refusal(
+                                        "retained inexact",
+                                        tex,
+                                        key.0,
+                                        key.1,
+                                        key.2,
+                                        key.3,
+                                        key.4,
+                                        key.5,
+                                    ));
+                                    return refuse(IneligibleReason::Texture);
+                                }
+                            }
                         }
                     }
+                    None => Action::Leave,
+                };
+                if matches!(action, Action::Cpu(_)) {
+                    clone_needed = true;
                 }
-                None => continue,
-            };
-            let tex = &mut bound.tex;
-            tex.rgba = Texels::ready(rgba);
-            tex.guest_bytes_unwritten = false;
-            tex.row_bytes = tex.width * tex.texel.bytes_per_texel() as u32;
-            // The payloads name the guest bytes this image
-            // replaces; left standing, an expansion downstream
-            // would read the stale bytes instead.
-            tex.compressed = None;
-            tex.raw = None;
-            tex.planar_yuv = None;
+                actions.push((draw_index, vertex, binding_index, action));
+            }
         }
     }
-    Ok(std::borrow::Cow::Owned(scene))
+    if !clone_needed {
+        return Ok((std::borrow::Cow::Borrowed(scene), direct));
+    }
+    let mut scene = scene.clone();
+    for (draw_index, draw) in scene.draws.iter_mut().enumerate() {
+        let Some(gxp) = draw.gxp.as_mut() else {
+            continue;
+        };
+        // Memory windows over an earlier raw64 target take
+        // that target's bytes, in pass order so the latest
+        // live pass wins. `chain_shape` already refused a
+        // window over any other earlier surface.
+        for window in gxp
+            .mem_windows
+            .iter_mut()
+            .chain(gxp.frag_mem_windows.iter_mut())
+        {
+            for &index in &standing {
+                let surface = live[index].surface;
+                if !vitars_platform::gpu::raw64_color_format(surface.format)
+                    || !overlaps(window.0, window.1.len() as u64, &surface)
+                {
+                    continue;
+                }
+                if live[index].cpu.is_none()
+                    && let Some(gpu) = live[index].gpu
+                {
+                    live[index].cpu = Some(materialize(gpu)?);
+                }
+                if let Some(cpu) = &live[index].cpu {
+                    fill_window_from_raw(
+                        window,
+                        surface.addr,
+                        surface.width,
+                        surface.height,
+                        surface.stride_px,
+                        cpu,
+                    );
+                }
+            }
+        }
+        for (vertex, bound_textures) in [
+            (false, Arc::make_mut(&mut gxp.textures)),
+            (true, Arc::make_mut(&mut gxp.vertex_textures)),
+        ] {
+            for (binding_index, bound) in bound_textures.iter_mut().enumerate() {
+                let Some((_, _, _, action)) = actions.iter().find(|(draw_at, vertex_at, binding_at, _)| {
+                    *draw_at == draw_index && *vertex_at == vertex && *binding_at == binding_index
+                }) else {
+                    continue;
+                };
+                match action {
+                    Action::Direct => {
+                        bound.tex.guest_bytes_unwritten = false;
+                    }
+                    Action::Cpu(bytes) => {
+                        let tex = &mut bound.tex;
+                        tex.rgba = Texels::ready(bytes.clone());
+                        tex.guest_bytes_unwritten = false;
+                        tex.row_bytes = tex.width * tex.texel.bytes_per_texel() as u32;
+                        // The payloads name the guest bytes
+                        // this image replaces; left standing,
+                        // an expansion downstream would read
+                        // the stale bytes instead.
+                        tex.compressed = None;
+                        tex.raw = None;
+                        tex.planar_yuv = None;
+                    }
+                    Action::Leave => {}
+                }
+            }
+        }
+    }
+    Ok((std::borrow::Cow::Owned(scene), direct))
 }
 
 /// Effective sampler LOD clamp: Vulkan requires `minLod <= maxLod`, so
@@ -2741,7 +3141,8 @@ impl GxmSceneRenderer {
         device: &Device,
         scene: &RenderScene,
         start: ColourStart,
-        retain_depth_sample: bool,
+        pass_intent: PassIntent,
+        direct: &DirectBinds,
     ) -> PlanResult<PlannedScene> {
         // Cache bounds clear wholesale between scenes, never mid-plan:
         // planned draws name pipelines by index, and the previous
@@ -2918,7 +3319,7 @@ impl GxmSceneRenderer {
         // pass and retains nothing, as it neither loads nor
         // stores; a chain refuses empty passes whole, so only
         // a drawn writer reaches this.
-        let depth_sample_store = (retain_depth_sample
+        let depth_sample_store = (pass_intent.retain_depth_sample
             && intent.store.is_none()
             && scene.depth_addr != 0
             && !scene.draws.is_empty())
@@ -2961,6 +3362,8 @@ impl GxmSceneRenderer {
             depth_format,
             samples,
             start,
+            readback: pass_intent.readback,
+            retain_colour: pass_intent.retain_colour,
             depth_load,
             depth_store: intent.store,
             depth_sample_store,
@@ -2989,7 +3392,7 @@ impl GxmSceneRenderer {
         // property that changes the image; sampler state is separate.
         let mut texture_index: HashMap<(u64, u32, u32, i32, u32, u32), usize> = HashMap::new();
 
-        for draw in &scene.draws {
+        for (draw_index, draw) in scene.draws.iter().enumerate() {
             if skipped(draw) {
                 continue;
             }
@@ -2997,6 +3400,8 @@ impl GxmSceneRenderer {
                 device,
                 scene,
                 draw,
+                draw_index,
+                direct,
                 depth_format,
                 render_pass,
                 uniform_align,
@@ -3036,6 +3441,8 @@ impl GxmSceneRenderer {
         device: &Device,
         scene: &RenderScene,
         draw: &GxmDraw,
+        draw_index: usize,
+        direct: &DirectBinds,
         depth_format: vk::Format,
         render_pass: vk::RenderPass,
         uniform_align: usize,
@@ -3589,6 +3996,14 @@ impl GxmSceneRenderer {
                 let bound = bound_textures.iter().find(|t| t.unit == *unit);
                 let (texture, key) = match bound {
                     Some(bound) => {
+                        let direct_colour = direct
+                            .iter()
+                            .find(|(draw_at, vertex_at, unit_at, _)| {
+                                *draw_at == draw_index
+                                    && *vertex_at == (stage == 1)
+                                    && *unit_at == *unit as u32
+                            })
+                            .map(|(_, _, _, colour)| *colour);
                         let texture = self.plan_texture(
                             device,
                             scene,
@@ -3597,6 +4012,7 @@ impl GxmSceneRenderer {
                             limits,
                             planned,
                             texture_index,
+                            direct_colour,
                         )?;
                         // The 32-bit float seam binds nearest,
                         // as on the wgpu chain: it is unfilterable
@@ -3709,8 +4125,70 @@ impl GxmSceneRenderer {
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
         texture_index: &mut HashMap<(u64, u32, u32, i32, u32, u32), usize>,
+        direct: Option<ColourRef>,
     ) -> PlanResult<usize> {
         let target = scene.target.as_ref().expect("target checked");
+        // A retained colour image this binding names exactly
+        // binds whole: no reconstruction, staging or upload.
+        // The checks an upload of the same texels would face
+        // - sampler spelling, format filtering, image extent,
+        // sampling the scene's own target - still refuse
+        // whole, so eligibility does not move.
+        if let Some(colour) = direct {
+            let target_bytes =
+                surface_bytes(target.stride_px, target.width, target.height, target.format);
+            if cube_sampler
+                || own_surface_sample_refused(texture, target.data_addr, target_bytes)
+                || address_mode(texture.addr_mode_u).is_none()
+                || address_mode(texture.addr_mode_v).is_none()
+                || !texture_format_usable(
+                    device.format_features(colour.kind.format()),
+                    texture_filter_linear(texture, 1),
+                )
+                || !device
+                    .image_format_properties(
+                        colour.kind.format(),
+                        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                        vk::ImageCreateFlags::empty(),
+                    )
+                    .is_some_and(|properties| {
+                        colour.width <= properties.max_extent.width
+                            && colour.height <= properties.max_extent.height
+                    })
+            {
+                note_texture_refusal(format!(
+                    "direct retained sample cube {cube_sampler} addr {:#x} {}x{} target {:#x}",
+                    texture.data_addr, texture.width, texture.height, target.data_addr
+                ));
+                return Err(IneligibleReason::Texture.into());
+            }
+            if let Some(index) = planned.textures.iter().position(|planned| {
+                planned.direct
+                    && planned
+                        .cached
+                        .is_some_and(|(image, _)| image == colour.image)
+            }) {
+                return Ok(index);
+            }
+            let index = planned.textures.len();
+            planned.textures.push(PlannedTexture {
+                width: colour.width,
+                height: colour.height,
+                levels: 1,
+                layers: 1,
+                cube: false,
+                format: colour.kind.format(),
+                source: Vec::new(),
+                source_id: None,
+                copies: Vec::new(),
+                depth_sample: None,
+                cache_key: None,
+                cached: Some((colour.image, colour.view)),
+                direct: true,
+                upload_bytes: 0,
+            });
+            return Ok(index);
+        }
         // A depth or stencil plane descriptor a retained surface
         // answers converts from that surface, for a 2D sampler:
         // the converted image is one face, and binding it to a
@@ -3888,6 +4366,7 @@ impl GxmSceneRenderer {
                 depth_sample: None,
                 cache_key: Some(cache_key),
                 cached: Some(cached),
+                direct: false,
                 upload_bytes: 0,
             });
             texture_index.entry(identity).or_insert(index);
@@ -3953,6 +4432,7 @@ impl GxmSceneRenderer {
             depth_sample: None,
             cache_key: Some(cache_key),
             cached: None,
+            direct: false,
             upload_bytes: (planned.staging.len() - staging_start) as u64,
         });
         texture_index.entry(identity).or_insert(index);
@@ -4095,6 +4575,7 @@ impl GxmSceneRenderer {
             }),
             cache_key: None,
             cached: None,
+            direct: false,
             upload_bytes: 0,
         });
         Ok(Some(index))
@@ -4316,6 +4797,23 @@ struct StagedDepthImage {
 }
 
 impl Drop for StagedDepthImage {
+    fn drop(&mut self) {
+        if let Some(image) = &self.image {
+            image.destroy(&self.device);
+        }
+    }
+}
+
+/// The retained image a scene's colour copies into, owned
+/// until its fence hands it to the chain's live slot. As
+/// the depth guard, it drops after the scene resources, so
+/// an error path idles before it destroys.
+struct StagedColourImage {
+    device: ash::Device,
+    image: Option<ColourImage>,
+}
+
+impl Drop for StagedColourImage {
     fn drop(&mut self) {
         if let Some(image) = &self.image {
             image.destroy(&self.device);
@@ -4550,6 +5048,11 @@ struct InFlight {
     planned: PlannedScene,
     res: SceneResources,
     staged: StagedDepthImage,
+    staged_colour: StagedColourImage,
+    /// The retained colour image's handle, known at
+    /// submission so a later pass can compose onto or
+    /// sample it before this fence is waited.
+    colour_ref: Option<ColourRef>,
     readback_size: u64,
 }
 
@@ -4599,6 +5102,10 @@ impl GxmSceneRenderer {
             device: d.clone(),
             image: None,
         };
+        let mut staged_colour = StagedColourImage {
+            device: d.clone(),
+            image: None,
+        };
         // The fixed resources come from the pool when a set of
         // this exact shape already drew whole, and are created
         // whole otherwise; either way they are this scene's
@@ -4640,6 +5147,53 @@ impl GxmSceneRenderer {
             unsafe { d.destroy_image_view(view, None) };
             staged.image = Some(DepthImage { image, memory });
         }
+        // The image this scene's colour is retained in, for
+        // composition, sampling or the next frame: pooled by
+        // shape where a replaced surface left one, created
+        // whole otherwise. Sampled usage rides along where
+        // the format allows it, for a direct sample.
+        if planned.retain_colour {
+            let sampleable = device
+                .format_features(planned.colour.format())
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE);
+            staged_colour.image = Some(
+                match take_pooled_colour(
+                    &mut self.colour_pool,
+                    planned.width,
+                    planned.height,
+                    planned.colour,
+                    sampleable,
+                ) {
+                    Some(image) => image,
+                    None => {
+                        let (image, memory, view) = create_image(
+                            device,
+                            planned.width,
+                            planned.height,
+                            planned.colour.format(),
+                            vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::TRANSFER_DST
+                                | if sampleable {
+                                    vk::ImageUsageFlags::SAMPLED
+                                } else {
+                                    vk::ImageUsageFlags::empty()
+                                },
+                            vk::ImageAspectFlags::COLOR,
+                        )?;
+                        ColourImage {
+                            image,
+                            memory,
+                            view,
+                            width: planned.width,
+                            height: planned.height,
+                            kind: planned.colour,
+                            sampleable,
+                            initialized: false,
+                        }
+                    }
+                },
+            );
+        }
         if !planned.arena.is_empty() {
             write_mapped(res.mapped[0], 0, &planned.arena);
         }
@@ -4648,8 +5202,8 @@ impl GxmSceneRenderer {
         // target before the load pass begins.
         let seed_offset = planned.staging.len() as u64;
         let seed_bytes: &[u8] = match &planned.start {
-            ColourStart::Load(pixels) => pixels,
-            ColourStart::Clear(_) => &[],
+            ColourStart::LoadCpu(pixels) => pixels,
+            ColourStart::Clear(_) | ColourStart::LoadGpu(_) => &[],
         };
         if !planned.staging.is_empty() {
             write_mapped(res.mapped[1], 0, &planned.staging);
@@ -4905,6 +5459,10 @@ impl GxmSceneRenderer {
         // SAFETY: the command buffer was just allocated.
         unsafe { d.begin_command_buffer(command, &begin_info) }?;
         let store_image = staged.image.as_ref().map(|image| image.image);
+        let store_colour = staged_colour
+            .image
+            .as_ref()
+            .map(|image| (image.image, image.initialized));
         self.record(
             device,
             &planned,
@@ -4915,6 +5473,7 @@ impl GxmSceneRenderer {
             &convert_sets,
             seed_offset,
             store_image,
+            store_colour,
             seed_set,
             resume_pass,
         );
@@ -4931,10 +5490,16 @@ impl GxmSceneRenderer {
             // `finish_scene`, which owns the resources until then.
             unsafe { d.queue_submit(device.graphics_queue(), &[submit], res.fence) }?;
         }
+        let colour_ref = staged_colour
+            .image
+            .as_ref()
+            .map(|image| image.reference(planned.guest_format));
         Ok(InFlight {
             planned,
             res,
             staged,
+            staged_colour,
+            colour_ref,
             readback_size,
         })
     }
@@ -4948,11 +5513,13 @@ impl GxmSceneRenderer {
         device: &Device,
         flight: InFlight,
         waited: bool,
-    ) -> Result<Vec<u8>, VulkanError> {
+    ) -> Result<(Vec<u8>, Option<ColourImage>), VulkanError> {
         let InFlight {
             mut planned,
             mut res,
             mut staged,
+            mut staged_colour,
+            colour_ref: _,
             readback_size,
         } = flight;
         let d = device.handle().clone();
@@ -5005,6 +5572,8 @@ impl GxmSceneRenderer {
         // uncommitted and invalidates the named surfaces whole.
         let destroy_device = d.clone();
         let mut destroy = |old: DepthImage| old.destroy(&destroy_device);
+        let mut destroy_colour =
+            colour_recycler(&mut self.colour_pool, destroy_device.clone());
         if let (Some(key), Some(image)) = (planned.depth_store, staged.image.take()) {
             stage_depth(
                 &mut self.state.pending_depth,
@@ -5016,6 +5585,7 @@ impl GxmSceneRenderer {
                 image,
                 depth_bytes(planned.width, planned.height),
                 &mut destroy,
+                &mut destroy_colour,
             );
         } else if let (Some(key), Some(image)) = (planned.depth_sample_store, staged.image.take()) {
             self.state.sampled_depth.stage(
@@ -5041,27 +5611,33 @@ impl GxmSceneRenderer {
                 planned.depth_store,
                 planned.depth_sample_store,
                 &mut destroy,
+                &mut destroy_colour,
             );
         }
-        // SAFETY: the readback mapping is host-visible and
-        // coherent, sized for the copy, and the fence proves
-        // the copy finished.
-        let mut pixels = unsafe {
-            std::slice::from_raw_parts(
-                res.mapped[2] as *const u8,
-                readback_size as usize,
-            )
-            .to_vec()
-        };
-        // F11F11F10 has no alpha channel: a later sample reads
-        // alpha 1.0 whatever the fragment wrote.
-        if planned.guest_format & 0xff80_0000 == 0x2100_0000 {
-            for px in pixels.chunks_exact_mut(8) {
-                px[6..8].copy_from_slice(&0x3c00u16.to_le_bytes());
+        // Only a pass the chain marked for the CPU reads
+        // back; the rest hand their retained image on and
+        // their pixels never cross.
+        let mut pixels = if planned.readback {
+            // SAFETY: the readback mapping is host-visible
+            // and coherent, sized for the copy, and the
+            // fence proves the copy finished.
+            unsafe {
+                std::slice::from_raw_parts(
+                    res.mapped[2] as *const u8,
+                    readback_size as usize,
+                )
+                .to_vec()
             }
+        } else {
+            Vec::new()
+        };
+        fix_alpha_not_stored(planned.guest_format, &mut pixels);
+        let mut retained = staged_colour.image.take();
+        if let Some(image) = &mut retained {
+            image.initialized = true;
         }
         recycle_scene_resources(&d, &mut self.pooled, res);
-        Ok(pixels)
+        Ok((pixels, retained))
     }
 
     /// Wait every in-flight fence together, then finish the
@@ -5075,6 +5651,7 @@ impl GxmSceneRenderer {
         device: &Device,
         flights: &mut Vec<(usize, InFlight)>,
         targets: &mut [GxmChainTarget],
+        live: &mut [LiveColour],
     ) -> Result<(), VulkanError> {
         if flights.is_empty() {
             return Ok(());
@@ -5088,7 +5665,12 @@ impl GxmSceneRenderer {
                 .wait_for_fences(&fences, true, u64::MAX)
         }?;
         for (index, flight) in flights.drain(..) {
-            targets[index].rgba = self.finish_scene(device, flight, true)?.into();
+            let (pixels, retained) = self.finish_scene(device, flight, true)?;
+            if !pixels.is_empty() {
+                targets[index].rgba = pixels.into();
+                live[index].cpu = Some(targets[index].rgba.clone());
+            }
+            live[index].owned = retained;
         }
         Ok(())
     }
@@ -5104,6 +5686,7 @@ impl GxmSceneRenderer {
         convert_sets: &[Option<(vk::DescriptorSet, vk::Framebuffer)>],
         seed_offset: u64,
         store_image: Option<vk::Image>,
+        store_colour: Option<(vk::Image, bool)>,
         seed_set: Option<(usize, vk::DescriptorSet)>,
         resume_pass: Option<vk::RenderPass>,
     ) {
@@ -5144,6 +5727,39 @@ impl GxmSceneRenderer {
                         .image(image)
                         .subresource_range(vk::ImageSubresourceRange {
                             aspect_mask: aspect,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })],
+                );
+            };
+            // One colour layout transition, for retained
+            // images resting in transfer-source layout.
+            let colour_barrier = |src_stage,
+                                  dst_stage,
+                                  src_access,
+                                  dst_access,
+                                  old_layout,
+                                  new_layout,
+                                  image| {
+                d.cmd_pipeline_barrier(
+                    command,
+                    src_stage,
+                    dst_stage,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[vk::ImageMemoryBarrier::default()
+                        .src_access_mask(src_access)
+                        .dst_access_mask(dst_access)
+                        .old_layout(old_layout)
+                        .new_layout(new_layout)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
                             base_mip_level: 0,
                             level_count: 1,
                             base_array_layer: 0,
@@ -5276,6 +5892,122 @@ impl GxmSceneRenderer {
                     depth_aspect(sample.source_format),
                 );
             }
+            // Composition seed: the target's earlier image,
+            // copied in whole before the pass, from its
+            // retained GPU image or, for an F11F11F10 alpha
+            // lane, from materialised bytes in staging. At
+            // one sample it lands in the colour attachment
+            // the load pass reads; under multisampling it
+            // lands in the seed texture the seed draw writes
+            // into every sample inside the pass.
+            if planned.start.loads() {
+                let multisampled = planned.samples > 1;
+                let image = if multisampled {
+                    res.seed_image
+                } else {
+                    res.colour_image
+                };
+                colour_barrier(
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    image,
+                );
+                match &planned.start {
+                    ColourStart::LoadGpu(colour) => {
+                        // The retained image rests in
+                        // transfer-source layout; this states
+                        // its store copy's write against the
+                        // seed copy's read across submissions.
+                        colour_barrier(
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::TRANSFER_READ,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            colour.image,
+                        );
+                        d.cmd_copy_image(
+                            command,
+                            colour.image,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[vk::ImageCopy::default()
+                                .src_subresource(vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                })
+                                .dst_subresource(vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                })
+                                .extent(vk::Extent3D {
+                                    width: planned.width,
+                                    height: planned.height,
+                                    depth: 1,
+                                })],
+                        );
+                    }
+                    _ => {
+                        d.cmd_copy_buffer_to_image(
+                            command,
+                            res.staging_buffer,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[vk::BufferImageCopy::default()
+                                .buffer_offset(seed_offset)
+                                .image_subresource(vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                })
+                                .image_extent(vk::Extent3D {
+                                    width: planned.width,
+                                    height: planned.height,
+                                    depth: 1,
+                                })],
+                        );
+                    }
+                }
+                colour_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    if multisampled {
+                        vk::PipelineStageFlags::FRAGMENT_SHADER
+                    } else {
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                    },
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    if multisampled {
+                        vk::AccessFlags::SHADER_READ
+                    } else {
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    },
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    if multisampled {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    } else {
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                    },
+                    image,
+                );
+            }
+
+            // The seed copy precedes the texture barriers:
+            // a pass may sample the very surface it composes
+            // onto, and the copy must read that image in its
+            // resting layout before a direct bind moves it
+            // to shader-read.
             // Texture uploads: host staging to transfer, copy every
             // level of every layer, then make them shader-readable.
             for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
@@ -5290,6 +6022,25 @@ impl GxmSceneRenderer {
                     layer_count: texture.layers,
                 };
                 if texture.cached.is_some() {
+                    if texture.direct {
+                        // A retained colour image rests in
+                        // transfer-source layout; make it
+                        // shader-readable for this pass. The
+                        // writer's store barrier states the
+                        // write against this read across
+                        // submissions on the same queue.
+                        colour_barrier(
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::VERTEX_SHADER
+                                | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::SHADER_READ,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            *image,
+                        );
+                        continue;
+                    }
                     // A retained image rests shader-readable
                     // from its upload submission, whose fence
                     // was waited; this barrier orders this
@@ -5377,93 +6128,6 @@ impl GxmSceneRenderer {
                 );
             }
 
-            // Composition seed: the target's earlier image, copied
-            // in whole before the pass. At one sample it lands in
-            // the colour attachment the load pass reads; under
-            // multisampling it lands in the seed texture the seed
-            // draw writes into every sample inside the pass.
-            if planned.start.loads() {
-                let multisampled = planned.samples > 1;
-                let image = if multisampled {
-                    res.seed_image
-                } else {
-                    res.colour_image
-                };
-                let range = vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                };
-                d.cmd_pipeline_barrier(
-                    command,
-                    vk::PipelineStageFlags::HOST,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[vk::ImageMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .old_layout(vk::ImageLayout::UNDEFINED)
-                        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(image)
-                        .subresource_range(range)],
-                );
-                d.cmd_copy_buffer_to_image(
-                    command,
-                    res.staging_buffer,
-                    image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[vk::BufferImageCopy::default()
-                        .buffer_offset(seed_offset)
-                        .image_subresource(vk::ImageSubresourceLayers {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            mip_level: 0,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        })
-                        .image_extent(vk::Extent3D {
-                            width: planned.width,
-                            height: planned.height,
-                            depth: 1,
-                        })],
-                );
-                d.cmd_pipeline_barrier(
-                    command,
-                    vk::PipelineStageFlags::TRANSFER,
-                    if multisampled {
-                        vk::PipelineStageFlags::FRAGMENT_SHADER
-                    } else {
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                    },
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[vk::ImageMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(if multisampled {
-                            vk::AccessFlags::SHADER_READ
-                        } else {
-                            vk::AccessFlags::COLOR_ATTACHMENT_READ
-                                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                        })
-                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                        .new_layout(if multisampled {
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                        } else {
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-                        })
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(image)
-                        .subresource_range(range)],
-                );
-            }
-
             // Depth load: the retained surface copied into the
             // attachment whole, then handed to the pass in
             // attachment layout for its LOAD operations. The
@@ -5524,7 +6188,7 @@ impl GxmSceneRenderer {
                         // Ignored under LOAD; named only for CLEAR.
                         float32: match planned.start {
                             ColourStart::Clear(clear) => clear,
-                            ColourStart::Load(_) => [0.0; 4],
+                            ColourStart::LoadGpu(_) | ColourStart::LoadCpu(_) => [0.0; 4],
                         },
                         }
                     },
@@ -5784,48 +6448,115 @@ impl GxmSceneRenderer {
             }
             d.cmd_end_render_pass(command);
 
-            // Colour attachment to transfer source for the readback.
-            d.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(res.colour_image)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })],
-            );
-            d.cmd_copy_image_to_buffer(
-                command,
-                res.colour_image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                res.readback_buffer,
-                &[vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: planned.width,
-                        height: planned.height,
-                        depth: 1,
-                    })],
-            );
+            // Direct samples return their retained image to
+            // its resting transfer-source layout, so the
+            // next composition, sample or materialisation
+            // finds it where it expects.
+            for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
+                if texture.direct {
+                    colour_barrier(
+                        vk::PipelineStageFlags::VERTEX_SHADER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        *image,
+                    );
+                }
+            }
+
+            // The colour attachment copied out whole: into
+            // its retained GPU image for composition,
+            // sampling or the next frame, and to the CPU
+            // only where the final picture or a small
+            // writeback needs the bytes. A pass neither
+            // retains nor reads back copies nothing.
+            if planned.readback || store_colour.is_some() {
+                colour_barrier(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    res.colour_image,
+                );
+                if let Some((retained, initialized)) = store_colour {
+                    colour_barrier(
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        if initialized {
+                            vk::AccessFlags::TRANSFER_READ
+                        } else {
+                            vk::AccessFlags::empty()
+                        },
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        if initialized {
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                        } else {
+                            vk::ImageLayout::UNDEFINED
+                        },
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        retained,
+                    );
+                    d.cmd_copy_image(
+                        command,
+                        res.colour_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        retained,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &[vk::ImageCopy::default()
+                            .src_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .dst_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .extent(vk::Extent3D {
+                                width: planned.width,
+                                height: planned.height,
+                                depth: 1,
+                            })],
+                    );
+                    colour_barrier(
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        retained,
+                    );
+                }
+                if planned.readback {
+                    d.cmd_copy_image_to_buffer(
+                        command,
+                        res.colour_image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        res.readback_buffer,
+                        &[vk::BufferImageCopy::default()
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: planned.width,
+                                height: planned.height,
+                                depth: 1,
+                            })],
+                    );
+                }
+            }
 
             // Depth store: the attachment copied whole into the
             // retained image, which then rests in transfer-source

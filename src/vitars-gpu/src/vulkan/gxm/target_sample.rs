@@ -33,7 +33,7 @@
 use vitars_platform::gpu::{GxmTexture, RttTarget, TexelSeam};
 
 use super::state::ColourKind;
-use crate::gxm::{f32_to_half, half_to_f32};
+use crate::gxm::{f32_to_half, half_to_f32, mips_for_texture};
 
 /// How far past a target's base a sampled texture may start
 /// and still be that target, matching the wgpu chain's alias
@@ -525,6 +525,42 @@ pub(super) fn descriptor_range_covered_by_surfaces(
 /// texture here.
 pub(super) fn exact_overlay_sample(texture: &GxmTexture, surfaces: &[TargetSurface]) -> bool {
     overlay_shape(texture, surfaces).is_some_and(|shape| overlay_covers(&shape, surfaces))
+}
+
+/// Whether `texture` names `surface` so exactly that the
+/// retained GPU image binds as the texture whole: same
+/// base, extent and pitch, an encode and a decode that are
+/// both the identity byte layout, the same gamma spelling,
+/// one face and no generated mip chain. Anything else
+/// reconstructs from materialised bytes as before, so a
+/// direct bind can never invent or quantise a texel the
+/// overlay would have spelled differently.
+pub(super) fn direct_sample(texture: &GxmTexture, surface: &TargetSurface) -> bool {
+    let kind = kind_of(
+        surface.addr,
+        surface.width,
+        surface.height,
+        surface.stride_px,
+        surface.format,
+        surface.gamma,
+    );
+    matches!(kind, ColourKind::Unorm8 | ColourKind::Srgb8)
+        && texture.data_addr == surface.addr
+        && texture.width == surface.width
+        && texture.height == surface.height
+        && texture.faces == 1
+        && texture.compressed.is_none()
+        && texture.planar_yuv.is_none()
+        && raw_payload_is_identity(texture)
+        && descriptor_supported(texture)
+        && decode_is_identity(texture)
+        && encode_is_identity(kind, surface.format)
+        && texture.gamma == surface.gamma
+        && !mips_for_texture(texture)
+        && guest_bytes_per_pixel(surface.format).is_some_and(|bpp| {
+            texture.row_bytes as u64
+                == surface.stride_px.max(surface.width) as u64 * bpp as u64
+        })
 }
 
 /// A zeroed buffer of `bytes`, or `None` when the

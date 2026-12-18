@@ -9,6 +9,297 @@ use vitars_shader::gxpwrite::{
 use vitars_shader::ir::Bank;
 use vitars_shader::usse::asm::{self, Dest, Src};
 
+/// Record a retained surface from CPU bytes alone, as the
+/// bookkeeping tests spell it: no GPU image is held.
+fn record_cpu(retained: &mut RetainedTargets, key: RetainedKey, rgba: Arc<[u8]>) {
+    let bytes = rgba.len();
+    retained.record(key, None, Some(rgba), bytes, &mut |_| {});
+}
+
+/// Substitution over live surfaces carrying CPU bytes, as
+/// the shape tests spell it: nothing materialises.
+fn substitute_cpu<'a>(
+    scene: &'a RenderScene,
+    rendered: &[GxmChainTarget],
+    live: &[bool],
+    retained: &mut RetainedTargets,
+) -> Result<std::borrow::Cow<'a, RenderScene>, IneligibleReason> {
+    let mut slots: Vec<LiveColour> = rendered
+        .iter()
+        .zip(live)
+        .map(|(target, live)| {
+            let mut slot = LiveColour::new(TargetSurface {
+                addr: target.data_addr,
+                width: target.width,
+                height: target.height,
+                stride_px: target.stride_px,
+                format: target.format,
+                gamma: target.gamma,
+            });
+            slot.standing = *live;
+            slot.cpu = Some(target.rgba.clone());
+            slot
+        })
+        .collect();
+    match substitute_rendered(scene, &mut slots, retained, &|_| {
+        Err(VulkanError::InvalidDraw("no materialisation in shape tests"))
+    }) {
+        Ok((scene, _)) => Ok(scene),
+        Err(PlanError::Ineligible(reason)) => Err(reason),
+        Err(PlanError::Vulkan(error)) => panic!("materialisation refused: {error}"),
+    }
+}
+
+/// A retained GPU image with null handles: bookkeeping
+/// tests count its destruction, never call Vulkan on it.
+fn null_colour(width: u32, height: u32) -> ColourImage {
+    ColourImage {
+        image: vk::Image::null(),
+        memory: vk::DeviceMemory::null(),
+        view: vk::ImageView::null(),
+        width,
+        height,
+        kind: ColourKind::Unorm8,
+        sampleable: true,
+        initialized: true,
+    }
+}
+
+#[test]
+fn chain_readbacks_name_only_final_and_small_writebacks() {
+    let at = |addr: u32, width: u32, height: u32| {
+        let mut pass = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        let target = pass.target.as_mut().expect("target");
+        target.data_addr = addr;
+        target.width = width;
+        target.height = height;
+        target.stride_px = width;
+        pass
+    };
+    // No cap: the final picture alone crosses.
+    let chain = [at(0x1000, 8, 4), at(0x2000, 8, 4), at(0x3000, 8, 4)];
+    assert_eq!(chain_readbacks(&chain, 0), [false, false, true]);
+    // A cap covering each target names every latest surface.
+    assert_eq!(chain_readbacks(&chain, 32), [true, true, true]);
+    // A superseded surface at one address does not read
+    // back behind its replacement; the replacement does.
+    let chain = [at(0x1000, 8, 4), at(0x1000, 8, 4), at(0x3000, 8, 4)];
+    assert_eq!(chain_readbacks(&chain, 32), [false, true, true]);
+    // A large target painting only a small clipped region
+    // is a region writeback candidate; painting it whole
+    // is not.
+    let mut strip = draw([0.0, 1.0, 0.0, 1.0]);
+    strip.region_clip = RegionClip {
+        mode: RegionClip::OUTSIDE,
+        rect: [0, 0, 7, 3],
+    };
+    let mut large = scene(vec![strip]);
+    {
+        let target = large.target.as_mut().expect("target");
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+    }
+    let chain = [large, at(0x3000, 8, 4)];
+    assert_eq!(chain_readbacks(&chain, 32), [true, true]);
+    let mut whole = at(0x1000, 720, 408);
+    whole.draws[0].gxp.as_mut().expect("gxp").viewport = [360.0, 360.0, 204.0, -204.0, 0.5, 0.5];
+    let chain = [whole, at(0x3000, 8, 4)];
+    assert_eq!(chain_readbacks(&chain, 32), [false, true]);
+}
+
+#[test]
+fn chain_retains_name_standing_and_later_read_surfaces() {
+    let mut final_pass = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    final_pass.target.as_mut().expect("target").data_addr = 0x3000;
+    // A depth store over its own colour supersedes the
+    // surface: unread behind it, no image is retained.
+    let mut stored = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    stored.depth_addr = 0x1000;
+    stored.zls_control = 0x4;
+    assert_eq!(
+        chain_retains(&[stored.clone(), final_pass.clone()]),
+        [false, true]
+    );
+    // A later pass sampling the superseded surface reads
+    // it, so its image is retained for the sample.
+    let mut reader_draw = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut reader_draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 32;
+        tex.guest_bytes_unwritten = true;
+    }
+    let mut reader = scene(vec![reader_draw]);
+    reader.target.as_mut().expect("target").data_addr = 0x3000;
+    assert_eq!(chain_retains(&[stored, reader]), [true, true]);
+    // Standing surfaces retain whether or not a later pass
+    // reads them: the next frame composes onto them.
+    let first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    assert_eq!(chain_retains(&[first, final_pass]), [true, true]);
+}
+
+#[test]
+fn direct_sample_is_exact_or_cpu() {
+    let surface = TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 4,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
+    };
+    let mut draw = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x1000;
+    tex.width = 8;
+    tex.height = 4;
+    tex.base_format = 0x0c;
+    tex.row_bytes = 32;
+    tex.guest_bytes_unwritten = true;
+    assert!(direct_sample(tex, &surface));
+    // Each inexactness keeps the CPU reconstruction: gamma,
+    // pitch, a mip chain, a selector swizzle, a window.
+    tex.gamma = true;
+    assert!(!direct_sample(tex, &surface));
+    tex.gamma = false;
+    tex.row_bytes = 64;
+    assert!(!direct_sample(tex, &surface));
+    tex.row_bytes = 32;
+    tex.levels = 2;
+    assert!(!direct_sample(tex, &surface));
+    tex.levels = 1;
+    tex.swizzle = 0x1000;
+    assert!(!direct_sample(tex, &surface));
+    tex.swizzle = 0;
+    tex.width = 4;
+    assert!(!direct_sample(tex, &surface));
+}
+
+#[test]
+fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
+    let reader = |width: u32, row_bytes: u32| {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = width;
+        tex.height = 4;
+        tex.base_format = 0x0c;
+        tex.row_bytes = row_bytes;
+        tex.rgba = Texels::ready(vec![0; (width * 4 * 4) as usize]);
+        tex.guest_bytes_unwritten = true;
+        let mut reader = scene(vec![bound]);
+        reader.target.as_mut().expect("target").data_addr = 0x3000;
+        reader
+    };
+    let slot = || {
+        let mut slot = LiveColour::new(TargetSurface {
+            addr: 0x1000,
+            width: 8,
+            height: 4,
+            stride_px: 8,
+            format: 0,
+            gamma: false,
+        });
+        slot.standing = true;
+        slot.gpu = Some(null_colour(8, 4).reference(0));
+        slot
+    };
+    // Exact: the retained image binds directly, the scene
+    // is borrowed whole, and nothing crosses to the CPU.
+    let exact = reader(8, 32);
+    let (scene_out, direct) = substitute_rendered(
+        &exact,
+        &mut [slot()],
+        &mut RetainedTargets::new(),
+        &|_| panic!("exact sample must not materialise"),
+    )
+    .expect("exact sample");
+    assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(direct.len(), 1);
+    assert_eq!((direct[0].0, direct[0].1, direct[0].2), (0, false, 0));
+    // Inexact window: bytes materialise once and cache on
+    // the live surface, so a second reader reuses them.
+    let window = reader(4, 16);
+    let mut live = [slot()];
+    let calls = std::cell::Cell::new(0);
+    let materialize = |_: ColourRef| {
+        calls.set(calls.get() + 1);
+        Ok::<Arc<[u8]>, VulkanError>([255, 0, 0, 255].repeat(32).into())
+    };
+    for _ in 0..2 {
+        let (scene_out, direct) =
+            substitute_rendered(&window, &mut live, &mut RetainedTargets::new(), &materialize)
+                .expect("window sample");
+        assert!(direct.is_empty());
+        let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+        assert!(tex.rgba.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    }
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn retained_gpu_images_recycle_through_every_retirement() {
+    let mut destroyed = 0;
+    let mut retained = RetainedTargets::new();
+    let key = (0x1000, 2, 1, 2, 0, false);
+    retained.record(key, Some(null_colour(2, 1)), None, 8, &mut |_| {
+        destroyed += 1;
+    });
+    // The held image seeds composition on the GPU.
+    assert!(matches!(
+        retained.start(key, [0.0; 4], false),
+        ColourStart::LoadGpu(_)
+    ));
+    // Re-recording retires the replaced image exactly once.
+    retained.record(key, Some(null_colour(2, 1)), None, 8, &mut |_| {
+        destroyed += 1;
+    });
+    assert_eq!(destroyed, 1);
+    // Invalidation retires what it drops.
+    retained.invalidate(
+        &RttTarget {
+            data_addr: 0x1000,
+            width: 2,
+            height: 1,
+            format: 0,
+            gamma: false,
+            msaa_downscale: false,
+            multisample: 0,
+            stride_px: 2,
+        },
+        &mut |_| destroyed += 1,
+    );
+    assert_eq!(destroyed, 2);
+    assert_eq!(retained.bytes, 0);
+    // An untouched image ages out through the same path.
+    retained.record(key, Some(null_colour(2, 1)), None, 8, &mut |_| {
+        destroyed += 1;
+    });
+    for _ in 0..=RETAINED_TTL_FRAMES {
+        retained.begin_frame(&mut |_| destroyed += 1);
+    }
+    assert_eq!(destroyed, 3);
+    // The alpha-not-stored kind seeds from materialised
+    // bytes, never the GPU image whose alpha lane differs.
+    let f11 = (0x2000, 2, 1, 2, 0x2100_0000, false);
+    retained.record(
+        f11,
+        Some(null_colour(2, 1)),
+        Some([0; 16].into()),
+        16,
+        &mut |_| destroyed += 1,
+    );
+    assert!(matches!(
+        retained.start(f11, [0.0; 4], false),
+        ColourStart::LoadCpu(_)
+    ));
+    retained.discard(&mut |_| destroyed += 1);
+    assert_eq!(destroyed, 4);
+}
+
 #[test]
 fn pipeline_key_equality_is_exact() {
     let key = |vprog: Arc<[u8]>, samples: u32| PipelineKey {
@@ -49,8 +340,9 @@ fn pipeline_key_equality_is_exact() {
 }
 
 /// Independent passes queue back to back and a composing
-/// pass drains them first: every target still reads back
-/// exactly what its pass drew, in order.
+/// pass seeds from the retained GPU image: intermediate
+/// targets read nothing back, and the final picture is
+/// exactly the composition.
 #[test]
 fn independent_chain_passes_pipeline_and_compose() {
     let device = match Device::open() {
@@ -70,8 +362,8 @@ fn independent_chain_passes_pipeline_and_compose() {
     let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     let mut green = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     green.target.as_mut().expect("target").data_addr = 0x2000;
-    // Composes onto the first target: its readback must be
-    // waited before this pass seeds from it.
+    // Composes onto the first target from its retained
+    // GPU image, queued behind the writer.
     let mut blue_draw = draw([0.0, 0.0, 1.0, 1.0]);
     blue_draw.region_clip = RegionClip {
         mode: RegionClip::INSIDE,
@@ -84,18 +376,11 @@ fn independent_chain_passes_pipeline_and_compose() {
             .expect("pipelined chain"),
     );
     assert_eq!(targets.len(), 3);
-    assert!(
-        targets[0]
-            .rgba
-            .chunks_exact(4)
-            .all(|t| t == [255, 0, 0, 255])
-    );
-    assert!(
-        targets[1]
-            .rgba
-            .chunks_exact(4)
-            .all(|t| t == [0, 255, 0, 255])
-    );
+    // No writeback cap was named, so only the final
+    // picture crossed to the CPU.
+    assert!(targets[0].rgba.is_empty());
+    assert!(targets[1].rgba.is_empty());
+    assert_eq!(targets[2].rgba.len(), 8 * 4 * 4);
     assert!(
         targets[2]
             .rgba
@@ -996,15 +1281,15 @@ fn retained_targets_load_across_frames() {
         retained.start(key, [1.0, 0.0, 0.0, 1.0], false),
         ColourStart::Clear([1.0, 0.0, 0.0, 1.0])
     ));
-    retained.record(key, &[255, 0, 0, 255, 0, 255, 0, 255].into());
+    record_cpu(&mut retained, key, [255, 0, 0, 255, 0, 255, 0, 255].into());
     // The next frame's first pass loads it, so a spinner-only
     // frame keeps the card earlier frames drew.
-    retained.begin_frame();
+    retained.begin_frame(&mut |_| {});
     match retained.start(key, [0.0; 4], false) {
-        ColourStart::Load(rgba) => {
+        ColourStart::LoadCpu(rgba) => {
             assert_eq!(&*rgba, [255, 0, 0, 255, 0, 255, 0, 255]);
         }
-        ColourStart::Clear(_) => panic!("retained image must load"),
+         _ => panic!("retained image must load"),
     }
     // The clear-every-frame A/B knob restores clearing, and a
     // different extent or pitch at the same address is a new
@@ -1027,15 +1312,15 @@ fn retained_targets_load_across_frames() {
     // clears rather than resurrecting overwritten rows.
     // Invalidating a named target drops what a refused
     // frame's other writer replaced.
-    retained.record((0x1000, 2, 2, 2, 0, false), &[0; 16].into());
+    record_cpu(&mut retained, (0x1000, 2, 2, 2, 0, false), [0; 16].into());
     assert!(matches!(
         retained.start(key, [0.0; 4], false),
         ColourStart::Clear(_)
     ));
-    let held = retained.sample_overlay(0x1000, 16);
+    let held = retained.sample_overlay_keys(0x1000, 16);
     assert_eq!(held.len(), 2);
-    assert_eq!(held[0].0, key);
-    assert_eq!(held[1].0, (0x1000, 2, 2, 2, 0, false));
+    assert_eq!(held[0], key);
+    assert_eq!(held[1], (0x1000, 2, 2, 2, 0, false));
     retained.invalidate(&RttTarget {
         data_addr: 0x1000,
         width: 2,
@@ -1045,25 +1330,26 @@ fn retained_targets_load_across_frames() {
         msaa_downscale: false,
         multisample: 0,
         stride_px: 2,
-    });
+    }, &mut |_| {});
     assert_eq!(retained.bytes, 0);
     // Re-recording replaces without double-counting bytes, and
     // past the cap the store clears wholesale rather than
     // growing without bound.
-    retained.record(key, &[0; 8].into());
-    retained.record(key, &[0; 8].into());
+    record_cpu(&mut retained, key, [0; 8].into());
+    record_cpu(&mut retained, key, [0; 8].into());
     assert_eq!(retained.bytes, 8);
     let big = vec![0u8; RETAINED_CAP];
-    retained.record((0x2000, 4096, 4096, 4096, 0, false), &big.into());
+    record_cpu(&mut retained, (0x2000, 4096, 4096, 4096, 0, false), big.into());
     assert_eq!(retained.bytes, RETAINED_CAP);
     assert!(matches!(
         retained.start(key, [0.0; 4], false),
         ColourStart::Clear(_)
     ));
     // An image larger than the cap is never kept.
-    retained.record(
+    record_cpu(
+        &mut retained,
         (0x3000, 8192, 4096, 8192, 0, false),
-        &vec![0u8; RETAINED_CAP + 4].into(),
+        vec![0u8; RETAINED_CAP + 4].into(),
     );
     assert!(matches!(
         retained.start((0x3000, 8192, 4096, 8192, 0, false), [0.0; 4], false),
@@ -1071,9 +1357,9 @@ fn retained_targets_load_across_frames() {
     ));
     // An image nothing touches past the reclaim horizon ages
     // out instead of resurrecting at a recycled address.
-    retained.record(key, &[0; 8].into());
+    record_cpu(&mut retained, key, [0; 8].into());
     for _ in 0..=RETAINED_TTL_FRAMES {
-        retained.begin_frame();
+        retained.begin_frame(&mut |_| {});
     }
     assert!(matches!(
         retained.start(key, [0.0; 4], false),
@@ -1382,6 +1668,7 @@ fn cross_surface_invalidation_is_exact() {
         11,
         256,
         &mut |p| destroyed.push(p),
+        &mut |_| {},
     );
     assert_eq!(depth_load(&pending, &committed, &key_a), None);
     assert_eq!(depth_load(&pending, &committed, &key_b), Some(&11));
@@ -1402,6 +1689,7 @@ fn cross_surface_invalidation_is_exact() {
         13,
         256,
         &mut |p| destroyed.push(p),
+        &mut |_| {},
     );
     assert_eq!(depth_load(&pending, &committed, &key_a), Some(&13));
     assert_eq!(committed.peek(&key_a), Some(&12));
@@ -1415,6 +1703,7 @@ fn cross_surface_invalidation_is_exact() {
         14,
         256,
         &mut |p| destroyed.push(p),
+        &mut |_| {},
     );
     assert_eq!(depth_load(&pending, &committed, &key_a), None);
     assert_eq!(depth_load(&pending, &committed, &key_b), Some(&14));
@@ -1425,8 +1714,8 @@ fn cross_surface_invalidation_is_exact() {
     // stage time and leaves an adjacent image standing.
     let colour = (0x2000, 8, 4, 8, 0, false);
     let adjacent_colour = (0x20c0, 8, 4, 8, 0, false);
-    retained.record(colour, &[255, 0, 0, 255].repeat(32).into());
-    retained.record(adjacent_colour, &[0, 255, 0, 255].repeat(32).into());
+    record_cpu(&mut retained, colour, [255, 0, 0, 255].repeat(32).into());
+    record_cpu(&mut retained, adjacent_colour, [0, 255, 0, 255].repeat(32).into());
     stage_depth(
         &mut pending,
         &mut committed,
@@ -1437,6 +1726,7 @@ fn cross_surface_invalidation_is_exact() {
         15,
         256,
         &mut |p| destroyed.push(p),
+        &mut |_| {},
     );
     assert!(matches!(
         retained.start(colour, [0.0; 4], false),
@@ -1444,22 +1734,26 @@ fn cross_surface_invalidation_is_exact() {
     ));
     assert!(matches!(
         retained.start(adjacent_colour, [0.0; 4], false),
-        ColourStart::Load(_)
+        ColourStart::LoadCpu(_)
     ));
     // Colour recorded at commit from a pass the store
     // followed is retired by the depth commit behind it,
     // while the adjacent image and the depth both stand.
-    retained.record(colour, &[255, 0, 0, 255].repeat(32).into());
-    commit_depth(&mut pending, &mut committed, &mut retained, &mut |p| {
-        destroyed.push(p)
-    });
+    record_cpu(&mut retained, colour, [255, 0, 0, 255].repeat(32).into());
+    commit_depth(
+        &mut pending,
+        &mut committed,
+        &mut retained,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
     assert!(matches!(
         retained.start(colour, [0.0; 4], false),
         ColourStart::Clear(_)
     ));
     assert!(matches!(
         retained.start(adjacent_colour, [0.0; 4], false),
-        ColourStart::Load(_)
+        ColourStart::LoadCpu(_)
     ));
     assert_eq!(
         committed.peek(&depth_key(0x2040, 8, 4, format)),
@@ -1469,8 +1763,8 @@ fn cross_surface_invalidation_is_exact() {
     // A colour write retires pending and committed depth
     // and retained colour it overlaps, sparing only the
     // same pass's staged store.
-    retained.record((0x3000, 8, 4, 8, 0, false), &[255, 0, 0, 255].repeat(32).into());
-    retained.record((0x3080, 8, 4, 8, 0, false), &[0, 255, 0, 255].repeat(32).into());
+    record_cpu(&mut retained, (0x3000, 8, 4, 8, 0, false), [255, 0, 0, 255].repeat(32).into());
+    record_cpu(&mut retained, (0x3080, 8, 4, 8, 0, false), [0, 255, 0, 255].repeat(32).into());
     let key_c = depth_key(0x3000, 2, 4, format);
     let key_d = depth_key(0x3040, 8, 4, format);
     committed.record(key_c, 0, 16, 256, &mut |p| destroyed.push(p));
@@ -1485,6 +1779,7 @@ fn cross_surface_invalidation_is_exact() {
         Some(key_d),
         None,
         &mut |p| destroyed.push(p),
+        &mut |_| {},
     );
     assert_eq!(depth_load(&pending, &committed, &key_c), None);
     assert_eq!(depth_load(&pending, &committed, &key_d), Some(&17));
@@ -1494,7 +1789,7 @@ fn cross_surface_invalidation_is_exact() {
     ));
     assert!(matches!(
         retained.start((0x3080, 8, 4, 8, 0, false), [0.0; 4], false),
-        ColourStart::Load(_)
+        ColourStart::LoadCpu(_)
     ));
     colour_written(
         &mut pending,
@@ -1506,6 +1801,7 @@ fn cross_surface_invalidation_is_exact() {
         None,
         None,
         &mut |p| destroyed.push(p),
+        &mut |_| {},
     );
     assert_eq!(depth_load(&pending, &committed, &key_d), None);
 
@@ -1526,13 +1822,17 @@ fn cross_surface_invalidation_is_exact() {
         20,
         256,
         &mut |p| destroyed.push(p),
+        &mut |_| {},
     );
     record_colour(
         &mut retained,
         &mut committed,
         (0x3000, 8, 4, 8, 0, false),
-        &[255, 0, 0, 255].repeat(32).into(),
+        None,
+        Some([255, 0, 0, 255].repeat(32).into()),
+        128,
         &mut |p| destroyed.push(p),
+        &mut |_| {},
     );
     assert_eq!(committed.peek(&key_c), None);
     assert_eq!(committed.peek(&adjacent_depth), Some(&19));
@@ -1747,7 +2047,7 @@ fn chain_shape_and_substitution_are_exact() {
         depth_writeback: None,
     }];
     let substituted =
-        substitute_rendered(&chain[1], &rendered, &[true], &mut RetainedTargets::new())
+        substitute_cpu(&chain[1], &rendered, &[true], &mut RetainedTargets::new())
             .expect("exact");
     let tex = &substituted.draws[0]
         .gxp
@@ -1767,7 +2067,7 @@ fn chain_shape_and_substitution_are_exact() {
             ..rendered[0].clone()
         },
     ];
-    let substituted = substitute_rendered(
+    let substituted = substitute_cpu(
         &chain[1],
         &composed,
         &[true, true],
@@ -1794,7 +2094,7 @@ fn chain_shape_and_substitution_are_exact() {
             ..rendered[0].clone()
         },
     ];
-    let substituted = substitute_rendered(
+    let substituted = substitute_cpu(
         &chain[1],
         &reformatted_rendered,
         &[true, true],
@@ -1812,7 +2112,7 @@ fn chain_shape_and_substitution_are_exact() {
     // substitutes: the sample keeps its guest bytes rather
     // than the image the depth write replaced.
     let substituted =
-        substitute_rendered(&chain[1], &rendered, &[false], &mut RetainedTargets::new())
+        substitute_cpu(&chain[1], &rendered, &[false], &mut RetainedTargets::new())
     .expect("exact");
     let tex = &substituted.draws[0]
         .gxp
@@ -1826,8 +2126,8 @@ fn chain_shape_and_substitution_are_exact() {
     // rendered substitutes its retained image when the guest
     // bytes were never written; written guest bytes stand.
     let mut retained = RetainedTargets::new();
-    retained.record((0x1000, 8, 4, 8, 0, false), &[0, 0, 255, 255].repeat(32).into());
-    let substituted = substitute_rendered(&chain[1], &[], &[], &mut retained).expect("exact");
+    record_cpu(&mut retained, (0x1000, 8, 4, 8, 0, false), [0, 0, 255, 255].repeat(32).into());
+    let substituted = substitute_cpu(&chain[1], &[], &[], &mut retained).expect("exact");
     let tex = &substituted.draws[0]
         .gxp
         .as_ref()
@@ -1837,7 +2137,7 @@ fn chain_shape_and_substitution_are_exact() {
     assert_eq!(&tex.rgba[..4], &[0, 0, 255, 255]);
     assert!(!tex.guest_bytes_unwritten);
     let written = composite(8, 4, false);
-    let substituted = substitute_rendered(&written, &[], &[], &mut retained).expect("exact");
+    let substituted = substitute_cpu(&written, &[], &[], &mut retained).expect("exact");
     assert!(
         substituted.draws[0]
             .gxp
@@ -2117,7 +2417,7 @@ fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
             depth_writeback: None,
         },
     ];
-    let substituted = substitute_rendered(
+    let substituted = substitute_cpu(
         &reader,
         &rendered,
         &[true, true],
@@ -2132,7 +2432,7 @@ fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
     // The reformatted surface alone cannot answer the
     // descriptor, in substitution as in chain shape.
     assert!(matches!(
-        substitute_rendered(
+        substitute_cpu(
             &reader,
             &rendered[1..],
             &[true],
@@ -2378,7 +2678,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
         depth_writeback: None,
     }];
     let substituted =
-        substitute_rendered(&composite, &rendered, &[true], &mut RetainedTargets::new())
+        substitute_cpu(&composite, &rendered, &[true], &mut RetainedTargets::new())
             .expect("exact");
     let tex = &substituted.draws[0]
         .gxp
@@ -2730,7 +3030,7 @@ fn a_plane_shaped_colour_sample_substitutes_its_target() {
         depth_writeback: None,
     }];
     let substituted =
-        substitute_rendered(&composite, &rendered, &[true], &mut RetainedTargets::new())
+        substitute_cpu(&composite, &rendered, &[true], &mut RetainedTargets::new())
             .expect("exact");
     let tex = &substituted.draws[0]
         .gxp
@@ -2749,7 +3049,7 @@ fn a_plane_shaped_colour_sample_substitutes_its_target() {
         .tex
         .data_addr = 0x1010;
     let substituted =
-        substitute_rendered(&plane, &rendered, &[true], &mut RetainedTargets::new())
+        substitute_cpu(&plane, &rendered, &[true], &mut RetainedTargets::new())
             .expect("plane");
     let tex = &substituted.draws[0]
         .gxp
@@ -2960,6 +3260,7 @@ fn sampled_depth_lookup_and_invalidation_are_exact() {
         None,
         None,
         &mut |p| destroyed.push(p),
+        &mut |_| {},
     );
     assert_eq!(
         depth_sample_lookup(
@@ -2989,6 +3290,7 @@ fn sampled_depth_lookup_and_invalidation_are_exact() {
         4,
         256,
         &mut |p| destroyed.push(p),
+        &mut |_| {},
     );
     assert_eq!(sampled.peek(&key), None);
     assert_eq!(
@@ -4202,9 +4504,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         GxmChainOutcome::Drawn(targets) => {
             assert_eq!(targets.len(), 3);
             assert_eq!(targets[1].data_addr, 0x1000);
-            assert_eq!(texel(&targets[1].rgba, 0, 0), [0, 255, 0, 255]);
-            assert_eq!(texel(&targets[1].rgba, 2, 0), [0, 0, 255, 255]);
-            assert_eq!(texel(&targets[1].rgba, 7, 0), [255, 0, 0, 255]);
+            assert!(targets[0].rgba.is_empty() && targets[1].rgba.is_empty());
             assert_eq!(texel(&targets[2].rgba, 0, 0), [0, 255, 0, 255]);
             assert_eq!(texel(&targets[2].rgba, 2, 0), [0, 0, 255, 255]);
             assert_eq!(texel(&targets[2].rgba, 7, 0), [255, 0, 0, 255]);

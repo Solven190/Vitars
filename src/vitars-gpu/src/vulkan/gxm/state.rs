@@ -750,6 +750,10 @@ pub(super) struct PlannedTexture {
     /// instead of uploading: `source` and `copies` are then
     /// empty, and the image rests in shader-read-only layout.
     pub(super) cached: Option<(vk::Image, vk::ImageView)>,
+    /// A retained colour image bound directly: `cached`
+    /// names it, it rests in transfer-source layout rather
+    /// than shader-readable, and the pass returns it there.
+    pub(super) direct: bool,
     /// Staging bytes the upload copies, for the cache's
     /// byte accounting once the image is retained.
     pub(super) upload_bytes: u64,
@@ -1018,6 +1022,7 @@ pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> Plan
         depth_sample: None,
         cache_key: None,
         cached: None,
+        direct: false,
         upload_bytes: 0,
     });
     Ok(index)
@@ -1090,238 +1095,22 @@ pub(super) struct PlannedDraw {
     pub(super) needs_dest: bool,
 }
 
-/// What a scene's colour target starts from: a clear, or the exact
-/// image an earlier pass in the same chain left in that target,
-/// seeded back in so the scene composes onto it. Depth and stencil
-/// have their own start: a clear, or the retained surface a
-/// FORCE_LOAD scene names (see `DepthIntent`).
+/// What a scene's colour target starts from: a clear, the
+/// exact image an earlier pass or frame left in that target
+/// copied in on the GPU, or its materialised bytes where
+/// the GPU image cannot seed exactly (an F11F11F10 alpha
+/// lane). Depth and stencil have their own start: a clear,
+/// or the retained surface a FORCE_LOAD scene names (see
+/// `DepthIntent`).
 pub(super) enum ColourStart {
     Clear([f32; 4]),
-    /// Shared with the retained store or the earlier pass:
-    /// seeding copies it into staging once, and no clone of
-    /// a whole surface rides along to get there.
-    Load(Arc<[u8]>),
+    LoadGpu(ColourRef),
+    LoadCpu(Arc<[u8]>),
 }
 
 impl ColourStart {
     pub(super) fn loads(&self) -> bool {
-        matches!(self, Self::Load(_))
-    }
-}
-
-/// Colour images kept across frames, keyed by the target's whole
-/// identity - address, extent, pitch, format, gamma and multisample
-/// state - because any of those changing at the address is a
-/// reinterpretation, not the same surface. The tiler loads the
-/// colour surface at `sceGxmBeginScene`, so a target a title
-/// accumulates into - a loading card behind a spinner quad, an
-/// ambient atlas painted a slot per frame - keeps what earlier
-/// frames put there; clearing its first pass every frame is the
-/// one loss nothing later can recover. This mirrors the wgpu
-/// chain's kept display and render-target images, cleared only
-/// when the image is new. The readback of each drawn pass is the
-/// retained image, so no extra GPU copy is kept.
-///
-/// Records commit only when a whole chain drew: a refused frame is
-/// drawn by the software chain instead, another writer of these
-/// surfaces, so its named targets are invalidated rather than left
-/// holding a pre-software or intermediate image. Bounded by a
-/// byte cap (past it the store clears wholesale, at chain end,
-/// never under a live frame) and by age, matching the wgpu
-/// reclaim, so an address recycled long after its last draw does
-/// not resurrect.
-pub(super) struct RetainedTargets {
-    pub(super) images: HashMap<RetainedKey, RetainedImage>,
-    pub(super) bytes: usize,
-    pub(super) frame: u64,
-    seq: u64,
-}
-
-/// One retained surface's identity: address, extent, pitch, format
-/// and gamma. The sample state is not part of it: what is kept is
-/// the resolved image either way, so a title whose multisampled
-/// world pass and single-sample overlay pass share an address
-/// composes onto the same surface across the change, as on the
-/// wgpu chain.
-pub(super) type RetainedKey = (u32, u32, u32, u32, u32, bool);
-
-pub(super) struct RetainedImage {
-    pub(super) rgba: Arc<[u8]>,
-    pub(super) touched: u64,
-    /// Record order: a reformatted address keeps every surface
-    /// drawn over it, and a later sample overlays them in this
-    /// order, as live passes overlay within a frame.
-    pub(super) seq: u64,
-}
-
-pub(super) fn retained_key(target: &RttTarget) -> RetainedKey {
-    (
-        target.data_addr,
-        target.width,
-        target.height,
-        target.stride_px,
-        target.format,
-        target.gamma,
-    )
-}
-
-/// Retained colour cap: three 960x544 frames are about 6 MiB, so
-/// this holds display buffers plus accumulation atlases without
-/// letting a title that renders into ever-new addresses grow the
-/// store without bound.
-pub(super) const RETAINED_CAP: usize = 64 << 20;
-
-/// Frames an untouched retained image survives, as on the wgpu
-/// chain's reclaim.
-pub(super) const RETAINED_TTL_FRAMES: u64 = 1800;
-
-impl RetainedTargets {
-    pub(super) fn new() -> Self {
-        Self {
-            images: HashMap::new(),
-            bytes: 0,
-            frame: 0,
-            seq: 0,
-        }
-    }
-
-    /// A new frame chain: age the store and drop images nothing
-    /// has touched past the reclaim horizon.
-    pub(super) fn begin_frame(&mut self) {
-        self.frame += 1;
-        let frame = self.frame;
-        let count = self.images.len();
-        self.images
-            .retain(|_, image| frame - image.touched <= RETAINED_TTL_FRAMES);
-        if self.images.len() != count {
-            self.bytes = self.images.values().map(|image| image.rgba.len()).sum();
-        }
-    }
-
-    /// A first pass into `key` starts from the retained image when
-    /// one is held under that exact identity, and from `clear`
-    /// when the image is new or the clear-every-frame A/B knob
-    /// asks for the old behaviour.
-    pub(super) fn start(
-        &mut self,
-        key: RetainedKey,
-        clear: [f32; 4],
-        clear_every_frame: bool,
-    ) -> ColourStart {
-        let range = surface_bytes(key.3, key.1, key.2, key.4);
-        let latest = self
-            .images
-            .iter()
-            .filter(|(other, _)| {
-                ranges_overlap(
-                    key.0,
-                    range,
-                    other.0,
-                    surface_bytes(other.3, other.1, other.2, other.4),
-                )
-            })
-            .max_by_key(|(_, image)| image.seq)
-            .map(|(other, _)| *other);
-        match self.images.get_mut(&key) {
-            Some(image) if !clear_every_frame && latest == Some(key) => {
-                image.touched = self.frame;
-                ColourStart::Load(image.rgba.clone())
-            }
-            _ => ColourStart::Clear(clear),
-        }
-    }
-
-    /// Every retained surface overlapping a sample's guest
-    /// range, in record order: the address may have been
-    /// reformatted since an earlier frame drew the wider
-    /// surface a descriptor still names, and the overlay of
-    /// both is what guest memory holds, exactly as live
-    /// passes overlay within a frame.
-    pub(super) fn sample_overlay(
-        &mut self,
-        addr: u32,
-        range: u64,
-    ) -> Vec<(RetainedKey, Arc<[u8]>)> {
-        let mut keys: Vec<RetainedKey> = self
-            .images
-            .keys()
-            .filter(|key| {
-                ranges_overlap(
-                    addr,
-                    range,
-                    key.0,
-                    surface_bytes(key.3, key.1, key.2, key.4),
-                )
-            })
-            .copied()
-            .collect();
-        keys.sort_by_key(|key| self.images[key].seq);
-        keys.into_iter()
-            .map(|key| {
-                let image = self.images.get_mut(&key).expect("key listed");
-                image.touched = self.frame;
-                (key, image.rgba.clone())
-            })
-            .collect()
-    }
-
-    /// Keep a drawn pass's readback as its target's image for
-    /// the next frame. An overlapping surface under another
-    /// identity stays: a later descriptor may still name the
-    /// wider view, and the overlay in record order is what
-    /// guest memory holds. An image larger than the whole cap
-    /// is not kept.
-    pub(super) fn record(&mut self, key: RetainedKey, rgba: &Arc<[u8]>) {
-        if rgba.len() > RETAINED_CAP {
-            if let Some(old) = self.images.remove(&key) {
-                self.bytes -= old.rgba.len();
-            }
-            return;
-        }
-        let replaced = self.images.get(&key).map_or(0, |image| image.rgba.len());
-        if self.bytes - replaced + rgba.len() > RETAINED_CAP {
-            self.images.clear();
-            self.bytes = 0;
-        } else {
-            self.bytes -= replaced;
-        }
-        self.bytes += rgba.len();
-        self.seq += 1;
-        let seq = self.seq;
-        self.images.insert(
-            key,
-            RetainedImage {
-                rgba: rgba.clone(),
-                touched: self.frame,
-                seq,
-            },
-        );
-    }
-
-    /// Drop every retained surface overlapping a named target: a
-    /// frame this renderer refused was drawn by another writer, so
-    /// nothing retained under its targets is still the surface.
-    pub(super) fn invalidate(&mut self, target: &RttTarget) {
-        let range = surface_bytes(target.stride_px, target.width, target.height, target.format);
-        self.invalidate_range(target.data_addr, range);
-    }
-
-    /// Drop every retained surface overlapping a guest range: a
-    /// refused frame's depth surface is another writer of that
-    /// memory too.
-    pub(super) fn invalidate_range(&mut self, addr: u32, range: u64) {
-        self.images.retain(|key, image| {
-            let keep = !ranges_overlap(
-                addr,
-                range,
-                key.0,
-                surface_bytes(key.3, key.1, key.2, key.4),
-            );
-            if !keep {
-                self.bytes -= image.rgba.len();
-            }
-            keep
-        });
+        !matches!(self, Self::Clear(_))
     }
 }
 
@@ -1691,6 +1480,7 @@ pub(super) fn stage_depth<T>(
     payload: T,
     bytes: usize,
     destroy: &mut dyn FnMut(T),
+    destroy_colour: &mut dyn FnMut(ColourImage),
 ) {
     pending.stage(key, stencil_addr, payload, bytes, destroy);
     committed.invalidate_overlapping(key, stencil_addr, destroy);
@@ -1698,8 +1488,8 @@ pub(super) fn stage_depth<T>(
     // surface kept only for a sample there no longer answers.
     sampled.invalidate_range(key.0, depth_guest_bytes(key), destroy);
     sampled.invalidate_range(stencil_addr, stencil_guest_bytes(key), destroy);
-    retained.invalidate_range(key.0, depth_guest_bytes(key));
-    retained.invalidate_range(stencil_addr, stencil_guest_bytes(key));
+    retained.invalidate_range(key.0, depth_guest_bytes(key), destroy_colour);
+    retained.invalidate_range(stencil_addr, stencil_guest_bytes(key), destroy_colour);
 }
 
 /// Retire the surfaces a drawn colour target overwrites:
@@ -1725,11 +1515,12 @@ pub(super) fn colour_written<T>(
     keep_pending: Option<DepthKey>,
     keep_sampled: Option<DepthKey>,
     destroy: &mut dyn FnMut(T),
+    destroy_colour: &mut dyn FnMut(ColourImage),
 ) {
     pending.invalidate_range_except(addr, range, keep_pending, destroy);
     committed.invalidate_range(addr, range, destroy);
     sampled.invalidate_range_except(addr, range, keep_sampled, destroy);
-    retained.invalidate_range(addr, range);
+    retained.invalidate_range(addr, range, destroy_colour);
 }
 
 /// Record one drawn pass's colour at chain commit, retiring
@@ -1742,10 +1533,13 @@ pub(super) fn record_colour<T>(
     retained: &mut RetainedTargets,
     committed: &mut DepthStore<T>,
     key: RetainedKey,
-    rgba: &Arc<[u8]>,
+    gpu: Option<ColourImage>,
+    cpu: Option<Arc<[u8]>>,
+    bytes: usize,
     destroy: &mut dyn FnMut(T),
+    destroy_colour: &mut dyn FnMut(ColourImage),
 ) {
-    retained.record(key, rgba);
+    retained.record(key, gpu, cpu, bytes, destroy_colour);
     committed.invalidate_range(key.0, surface_bytes(key.3, key.1, key.2, key.4), destroy);
 }
 
@@ -1760,10 +1554,11 @@ pub(super) fn commit_depth<T>(
     committed: &mut DepthStore<T>,
     retained: &mut RetainedTargets,
     destroy: &mut dyn FnMut(T),
+    destroy_colour: &mut dyn FnMut(ColourImage),
 ) {
     for (key, entry) in pending.drain() {
-        retained.invalidate_range(key.0, depth_guest_bytes(key));
-        retained.invalidate_range(entry.stencil_addr, stencil_guest_bytes(key));
+        retained.invalidate_range(key.0, depth_guest_bytes(key), destroy_colour);
+        retained.invalidate_range(entry.stencil_addr, stencil_guest_bytes(key), destroy_colour);
         committed.record(key, entry.stencil_addr, entry.payload, entry.bytes, destroy);
     }
 }
@@ -2307,6 +2102,15 @@ impl DepthImage {
     }
 }
 
+/// What one chain pass asks of colour retention and CPU
+/// readback, judged from the whole chain before it draws.
+#[derive(Clone, Copy)]
+pub(super) struct PassIntent {
+    pub(super) retain_depth_sample: bool,
+    pub(super) readback: bool,
+    pub(super) retain_colour: bool,
+}
+
 pub(super) struct PlannedScene {
     pub(super) width: u32,
     pub(super) height: u32,
@@ -2317,6 +2121,14 @@ pub(super) struct PlannedScene {
     /// 2x/4x, resolving into the retained colour image.
     pub(super) samples: u32,
     pub(super) start: ColourStart,
+    /// Copy the attachment back to the CPU: the final
+    /// picture or a small writeback. Other passes stay on
+    /// the GPU and read nothing back.
+    pub(super) readback: bool,
+    /// Copy the attachment into a retained GPU image in
+    /// this submission, for composition, sampling or the
+    /// next frame.
+    pub(super) retain_colour: bool,
     /// The retained surface this scene loads depth-stencil from,
     /// when a FORCE_LOAD names one that is held: its key, for
     /// touching, and its image, resting in transfer-source
@@ -2455,6 +2267,7 @@ impl Drop for GxmState {
             // SAFETY: created on this device and idled above.
             unsafe { device.destroy_pipeline_cache(self.pipeline_cache, None) };
         }
+        self.retained.discard(&mut |image| image.destroy(device));
         self.depth.discard(&mut |image| image.destroy(device));
         self.pending_depth
             .discard(&mut |image| image.destroy(device));

@@ -101,8 +101,8 @@ pub(super) fn scene_needs(
         };
     let seed = planned.samples > 1 && planned.start.loads();
     let seed_bytes = match &planned.start {
-        ColourStart::Load(pixels) => pixels.len() as u64,
-        ColourStart::Clear(_) => 0,
+        ColourStart::LoadCpu(pixels) => pixels.len() as u64,
+        ColourStart::Clear(_) | ColourStart::LoadGpu(_) => 0,
     };
     let buffer_count = |ty: vk::DescriptorType| {
         planned
@@ -146,7 +146,11 @@ pub(super) fn scene_needs(
         buffers: [
             (planned.arena.len() as u64).max(16),
             (planned.staging.len() as u64 + seed_bytes).max(16),
-            planned.colour.readback_size(planned.width, planned.height),
+            if planned.readback {
+                planned.colour.readback_size(planned.width, planned.height)
+            } else {
+                16
+            },
         ],
         descriptors: [
             buffer_count(vk::DescriptorType::UNIFORM_BUFFER),
