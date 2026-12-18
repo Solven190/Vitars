@@ -431,7 +431,7 @@ impl GxmSceneRenderer {
                     &[],
                     &[],
                     &[vk::ImageMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .src_access_mask(vk::AccessFlags::TRANSFER_READ)
                         .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
                         .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
                         .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
@@ -871,17 +871,23 @@ impl GxmSceneRenderer {
         // bookkeeping dependency, instead of stalling the
         // CPU on every pass in turn. Composition and exact
         // samples queue behind their writer on the GPU.
-        let mut flights: Vec<(usize, InFlight)> = Vec::new();
+        let flights: std::cell::RefCell<Vec<(usize, InFlight)>> = std::cell::RefCell::new(Vec::new());
         for (index, scene) in scenes.iter().enumerate() {
-            if self.chain_must_drain(scene, &live, &flights)
+            if self.chain_must_drain(scene, &live, &flights.borrow())
                 && let Err(error) =
-                    self.drain_flights(device, &mut flights, &mut targets, &mut live)
+                    self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
             {
                 self.recycle_live(&mut live);
                 self.invalidate_chain(scenes);
                 return Err(error);
             }
-            let materialize = |colour: ColourRef| Self::read_colour_image(device, colour);
+            // A CPU materialisation queues its copy on the same
+            // queue, so the passes it reads must be submitted
+            // first: flush the batch on demand, only then.
+            let materialize = |colour: ColourRef| {
+                flush_flights(device, &mut flights.borrow_mut())?;
+                Self::read_colour_image(device, colour)
+            };
             let (substituted, direct) = match substitute_rendered(
                 scene,
                 &mut live,
@@ -893,7 +899,7 @@ impl GxmSceneRenderer {
                     // Earlier passes finish first before the
                     // chain invalidates whole.
                     if let Err(error) =
-                        self.drain_flights(device, &mut flights, &mut targets, &mut live)
+                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
                     {
                         self.recycle_live(&mut live);
                         self.invalidate_chain(scenes);
@@ -905,7 +911,7 @@ impl GxmSceneRenderer {
                 }
                 Err(PlanError::Vulkan(error)) => {
                     let _ =
-                        self.drain_flights(device, &mut flights, &mut targets, &mut live);
+                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live);
                     self.recycle_live(&mut live);
                     self.invalidate_chain(scenes);
                     return Err(error);
@@ -921,6 +927,15 @@ impl GxmSceneRenderer {
             // intermediates only: the presented image loads
             // across frames regardless.
             let is_final = Some(target.data_addr) == final_addr;
+            // An F11F11F10 start materialises its seed on the
+            // CPU, queueing a copy that must follow its writer.
+            if alpha_not_stored(target.format)
+                && let Err(error) = flush_flights(device, &mut flights.borrow_mut())
+            {
+                self.recycle_live(&mut live);
+                self.invalidate_chain(scenes);
+                return Err(error);
+            }
             let start = match self.chain_start(
                 device,
                 target,
@@ -931,7 +946,7 @@ impl GxmSceneRenderer {
                 Ok(start) => start,
                 Err(error) => {
                     let _ =
-                        self.drain_flights(device, &mut flights, &mut targets, &mut live);
+                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live);
                     self.recycle_live(&mut live);
                     self.invalidate_chain(scenes);
                     return Err(error);
@@ -962,7 +977,7 @@ impl GxmSceneRenderer {
                     let mut slot = LiveColour::new(TargetSurface::from(target));
                     slot.gpu = flight.colour_ref;
                     live.push(slot);
-                    flights.push((index, flight));
+                    flights.borrow_mut().push((index, flight));
                     ranges.push((
                         target.data_addr,
                         surface_bytes(
@@ -997,7 +1012,7 @@ impl GxmSceneRenderer {
                 }
                 Ok(Err(reason)) => {
                     if let Err(error) =
-                        self.drain_flights(device, &mut flights, &mut targets, &mut live)
+                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
                     {
                         self.recycle_live(&mut live);
                         self.invalidate_chain(scenes);
@@ -1009,7 +1024,7 @@ impl GxmSceneRenderer {
                 }
                 Err(error) => {
                     let _ =
-                        self.drain_flights(device, &mut flights, &mut targets, &mut live);
+                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live);
                     self.recycle_live(&mut live);
                     self.invalidate_chain(scenes);
                     return Err(error);
@@ -1017,7 +1032,7 @@ impl GxmSceneRenderer {
             }
         }
         if let Err(error) =
-            self.drain_flights(device, &mut flights, &mut targets, &mut live)
+            self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
         {
             self.recycle_live(&mut live);
             self.invalidate_chain(scenes);

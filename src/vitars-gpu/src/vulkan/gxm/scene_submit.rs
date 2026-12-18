@@ -66,6 +66,12 @@ pub(super) struct SceneResources {
     pub(super) depth_memory: vk::DeviceMemory,
     pub(super) depth_view: vk::ImageView,
     pub(super) framebuffer: vk::Framebuffer,
+    /// Framebuffer over the retained colour/depth attachments
+    /// this scene renders directly into; null when it renders
+    /// into the pooled attachments `framebuffer` names.
+    pub(super) direct_framebuffer: vk::Framebuffer,
+    pub(super) direct_depth_view: vk::ImageView,
+    pub(super) command: vk::CommandBuffer,
     pub(super) arena_buffer: vk::Buffer,
     pub(super) arena_memory: vk::DeviceMemory,
     pub(super) staging_buffer: vk::Buffer,
@@ -116,6 +122,9 @@ impl SceneResources {
             depth_memory: vk::DeviceMemory::null(),
             depth_view: vk::ImageView::null(),
             framebuffer: vk::Framebuffer::null(),
+            direct_framebuffer: vk::Framebuffer::null(),
+            direct_depth_view: vk::ImageView::null(),
+            command: vk::CommandBuffer::null(),
             arena_buffer: vk::Buffer::null(),
             arena_memory: vk::DeviceMemory::null(),
             staging_buffer: vk::Buffer::null(),
@@ -171,6 +180,12 @@ impl Drop for SceneResources {
                 d.destroy_image_view(*view, None);
                 d.destroy_image(*image, None);
                 d.free_memory(*memory, None);
+            }
+            if self.direct_framebuffer != vk::Framebuffer::null() {
+                d.destroy_framebuffer(self.direct_framebuffer, None);
+            }
+            if self.direct_depth_view != vk::ImageView::null() {
+                d.destroy_image_view(self.direct_depth_view, None);
             }
             if self.framebuffer != vk::Framebuffer::null() {
                 d.destroy_framebuffer(self.framebuffer, None);
@@ -273,6 +288,45 @@ pub(super) struct InFlight {
     pub(super) readback_size: u64,
 }
 
+/// Submit every recorded-but-unsubmitted flight in pass order
+/// in one queue submission, fenced by the last: queue order
+/// proves the earlier passes done when that fence signals, so
+/// a chain pays one driver submission instead of one a pass,
+/// and only a CPU materialisation or the chain's end flushes.
+pub(super) fn flush_flights(
+    device: &Device,
+    flights: &mut [(usize, InFlight)],
+) -> Result<(), VulkanError> {
+    let pending: Vec<usize> = flights
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, flight))| !flight.res.submitted)
+        .map(|(index, _)| index)
+        .collect();
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let commands: Vec<[vk::CommandBuffer; 1]> =
+        pending.iter().map(|&i| [flights[i].1.res.command]).collect();
+    let submits: Vec<vk::SubmitInfo> = commands
+        .iter()
+        .map(|command| vk::SubmitInfo::default().command_buffers(command))
+        .collect();
+    let fence = flights[*pending.last().expect("pending checked")].1.res.fence;
+    for &i in &pending {
+        flights[i].1.res.submitted = true;
+    }
+    let _queue = device.lock_queue();
+    // SAFETY: submits and the command buffers they name outlive
+    // the call; the queue lock is held and every resource the
+    // recordings name outlives the fence wait in
+    // `drain_flights`, which owns the flights until then. On
+    // error some batches may have submitted, which `submitted`
+    // already states, so drops idle before destroying.
+    unsafe { device.handle().queue_submit(device.graphics_queue(), &submits, fence) }?;
+    Ok(())
+}
+
 impl GxmSceneRenderer {
     /// Create the scene's resources, record uploads and draws,
     /// and submit without waiting: the caller decides when the
@@ -359,9 +413,10 @@ impl GxmSceneRenderer {
                     },
                 depth_aspect(planned.depth_format),
             )?;
-            // SAFETY: the view was just created and nothing names
-            // it; the image outlives it in the guard.
-            unsafe { d.destroy_image_view(view, None) };
+            // The view is the depth attachment this scene
+            // renders directly into; it dies with `res` after
+            // the fence, the image stages on without it.
+            res.direct_depth_view = view;
             staged.image = Some(DepthImage { image, memory });
         }
         // The image this scene's colour is retained in, for
@@ -383,7 +438,8 @@ impl GxmSceneRenderer {
                 ) {
                     Some(image) => image,
                     None => {
-                        let usage = vk::ImageUsageFlags::TRANSFER_SRC
+                        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            | vk::ImageUsageFlags::TRANSFER_SRC
                             | vk::ImageUsageFlags::TRANSFER_DST
                             | if sampleable {
                                 vk::ImageUsageFlags::SAMPLED
@@ -464,6 +520,39 @@ impl GxmSceneRenderer {
                     }
                 },
             );
+        }
+        // Render directly into the retained images: the colour
+        // attachment (or the multisample resolve target) is the
+        // retained colour image itself and the depth attachment
+        // is the staged retained depth, so no pass copies its
+        // surface out whole after drawing - on a tiler each such
+        // copy stored every tile, copied it and loaded it again.
+        // A framebuffer over those views is this scene's alone;
+        // the pooled attachments stay for passes retaining
+        // nothing.
+        let direct_colour = staged_colour.image.as_ref().map(|image| image.view);
+        let direct_depth = (res.direct_depth_view != vk::ImageView::null())
+            .then_some(res.direct_depth_view);
+        if direct_colour.is_some() || direct_depth.is_some() {
+            let colour_view = direct_colour.unwrap_or(res.colour_view);
+            let depth_view = direct_depth.unwrap_or(res.depth_view);
+            let views: Vec<vk::ImageView> = if planned.samples > 1 {
+                vec![res.msaa_view, depth_view, colour_view]
+            } else {
+                vec![colour_view, depth_view]
+            };
+            let framebuffer_info = vk::FramebufferCreateInfo::default()
+                .render_pass(render_pass)
+                .attachments(&views)
+                .width(planned.width)
+                .height(planned.height)
+                .layers(1);
+            // SAFETY: framebuffer_info outlives the call and
+            // names live views of the pass's formats and counts;
+            // the resume pass differs only in load/store ops, so
+            // it is compatible with this framebuffer as it is
+            // with the pooled one.
+            res.direct_framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
         }
         if !planned.arena.is_empty() {
             write_mapped(res.mapped[0], 0, &planned.arena);
@@ -734,11 +823,27 @@ impl GxmSceneRenderer {
             .image
             .as_ref()
             .map(|image| (image.image, image.initialized));
+        let colour_attachment = staged_colour
+            .image
+            .as_ref()
+            .map_or(res.colour_image, |image| image.image);
+        let depth_attachment = staged
+            .image
+            .as_ref()
+            .map_or(res.depth_image, |image| image.image);
+        let framebuffer = if res.direct_framebuffer != vk::Framebuffer::null() {
+            res.direct_framebuffer
+        } else {
+            res.framebuffer
+        };
         self.record(
             device,
             &planned,
             &res,
             render_pass,
+            framebuffer,
+            colour_attachment,
+            depth_attachment,
             command,
             &draw_sets,
             &convert_sets,
@@ -751,16 +856,12 @@ impl GxmSceneRenderer {
         // SAFETY: recording continues on the live command buffer.
         unsafe { d.end_command_buffer(command) }?;
 
-        let commands = [command];
-        let submit = vk::SubmitInfo::default().command_buffers(&commands);
-        {
-            let _queue = device.lock_queue();
-            res.submitted = true;
-            // SAFETY: submit outlives the call; the queue lock is held
-            // and everything recorded outlives the fence wait in
-            // `finish_scene`, which owns the resources until then.
-            unsafe { d.queue_submit(device.graphics_queue(), &[submit], res.fence) }?;
-        }
+        // Recording only: the chain batches its passes into one
+        // queue submission at its first dependency or its end,
+        // instead of a driver submission a pass. `flush_flights`
+        // submits in pass order, so queue order - and every
+        // barrier's cross-submission edge - is unchanged.
+        res.command = command;
         let colour_ref = staged_colour
             .image
             .as_ref()
@@ -794,6 +895,14 @@ impl GxmSceneRenderer {
             readback_size,
         } = flight;
         let d = device.handle().clone();
+        if !res.submitted {
+            res.submitted = true;
+            let commands = [res.command];
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            let _queue = device.lock_queue();
+            // SAFETY: as `flush_flights`, for this one scene.
+            unsafe { d.queue_submit(device.graphics_queue(), &[submit], res.fence) }?;
+        }
         if !waited {
             // SAFETY: the fence was submitted on this device and
             // nothing has waited or reset it since.
@@ -927,13 +1036,21 @@ impl GxmSceneRenderer {
         if flights.is_empty() {
             return Ok(());
         }
-        let fences: Vec<vk::Fence> = flights.iter().map(|(_, flight)| flight.res.fence).collect();
-        // SAFETY: every fence was submitted on this device and
-        // none has been waited or reset since.
+        flush_flights(device, flights)?;
+        // Only the last fence was submitted with the batch;
+        // queue order proves every earlier pass done with it.
+        let fence = flights
+            .last()
+            .expect("flights checked non-empty")
+            .1
+            .res
+            .fence;
+        // SAFETY: the fence was submitted on this device and
+        // has not been waited or reset since.
         unsafe {
             device
                 .handle()
-                .wait_for_fences(&fences, true, u64::MAX)
+                .wait_for_fences(&[fence], true, u64::MAX)
         }?;
         for (index, flight) in flights.drain(..) {
             let (pixels, retained) = self.finish_scene(device, flight, true)?;
@@ -952,6 +1069,9 @@ impl GxmSceneRenderer {
         planned: &PlannedScene,
         res: &SceneResources,
         render_pass: vk::RenderPass,
+        framebuffer: vk::Framebuffer,
+        colour_attachment: vk::Image,
+        depth_attachment: vk::Image,
         command: vk::CommandBuffer,
         draw_sets: &[[vk::DescriptorSet; 4]],
         convert_sets: &[Option<(vk::DescriptorSet, vk::Framebuffer)>],
@@ -1176,7 +1296,7 @@ impl GxmSceneRenderer {
                 let image = if multisampled {
                     res.seed_image
                 } else {
-                    res.colour_image
+                    colour_attachment
                 };
                 colour_barrier(
                     vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -1196,7 +1316,7 @@ impl GxmSceneRenderer {
                         colour_barrier(
                             vk::PipelineStageFlags::TRANSFER,
                             vk::PipelineStageFlags::TRANSFER,
-                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::TRANSFER_READ,
                             vk::AccessFlags::TRANSFER_READ,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -1304,7 +1424,7 @@ impl GxmSceneRenderer {
                             vk::PipelineStageFlags::TRANSFER,
                             vk::PipelineStageFlags::VERTEX_SHADER
                                 | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::TRANSFER_READ,
                             vk::AccessFlags::SHADER_READ,
                             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                             vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -1425,7 +1545,7 @@ impl GxmSceneRenderer {
                     vk::AccessFlags::TRANSFER_WRITE,
                     vk::ImageLayout::UNDEFINED,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    res.depth_image,
+                    depth_attachment,
                     depth_aspect(planned.depth_format),
                 );
                 d.cmd_copy_image(
@@ -1445,7 +1565,7 @@ impl GxmSceneRenderer {
                         | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                    res.depth_image,
+                    depth_attachment,
                     depth_aspect(planned.depth_format),
                 );
             }
@@ -1473,7 +1593,7 @@ impl GxmSceneRenderer {
             ];
             let pass_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(render_pass)
-                .framebuffer(res.framebuffer)
+                .framebuffer(framebuffer)
                 .render_area(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent: vk::Extent2D {
@@ -1552,7 +1672,7 @@ impl GxmSceneRenderer {
                     let source = if planned.samples > 1 {
                         res.msaa_image
                     } else {
-                        res.colour_image
+                        colour_attachment
                     };
                     let barrier = |src_stage, dst_stage, src_access, dst_access, old, new, image| {
                         d.cmd_pipeline_barrier(
@@ -1649,7 +1769,7 @@ impl GxmSceneRenderer {
                     );
                     let resume_begin = vk::RenderPassBeginInfo::default()
                         .render_pass(resume)
-                        .framebuffer(res.framebuffer)
+                        .framebuffer(framebuffer)
                         .render_area(vk::Rect2D {
                             offset: vk::Offset2D { x: 0, y: 0 },
                             extent: vk::Extent2D {
@@ -1738,10 +1858,11 @@ impl GxmSceneRenderer {
                 }
             }
 
-            // The colour attachment copied out whole: into
-            // its retained GPU image for composition,
-            // sampling or the next frame, and to the CPU
-            // only where the final picture or a small
+            // The colour attachment rests in transfer-source
+            // layout for composition, sampling or the next
+            // frame: it is the retained image itself where the
+            // pass retained, so nothing copies out whole; to
+            // the CPU only where the final picture or a small
             // writeback needs the bytes. A pass neither
             // retains nor reads back copies nothing.
             if planned.readback || store_colour.is_some() {
@@ -1752,9 +1873,11 @@ impl GxmSceneRenderer {
                     vk::AccessFlags::TRANSFER_READ,
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    res.colour_image,
+                    colour_attachment,
                 );
-                if let Some((retained, initialized)) = store_colour {
+                if let Some((retained, initialized)) = store_colour
+                    && retained != colour_attachment
+                {
                     colour_barrier(
                         vk::PipelineStageFlags::TRANSFER,
                         vk::PipelineStageFlags::TRANSFER,
@@ -1774,7 +1897,7 @@ impl GxmSceneRenderer {
                     );
                     d.cmd_copy_image(
                         command,
-                        res.colour_image,
+                        colour_attachment,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         retained,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1810,7 +1933,7 @@ impl GxmSceneRenderer {
                 if planned.readback {
                     d.cmd_copy_image_to_buffer(
                         command,
-                        res.colour_image,
+                        colour_attachment,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         res.readback_buffer,
                         &[vk::BufferImageCopy::default()
@@ -1829,12 +1952,12 @@ impl GxmSceneRenderer {
                 }
             }
 
-            // Depth store: the attachment copied whole into the
-            // retained image, which then rests in transfer-source
-            // layout for a later load. The first barrier carries
-            // the fragment tests' writes to the transfer read;
-            // the pass's exit dependency states the same edge for
-            // the attachment as a whole.
+            // Depth store: the attachment is the retained image
+            // itself, resting in transfer-source layout for a
+            // later load after this barrier; the copy below is
+            // only for a pass whose attachment was not retained.
+            // The barrier carries the fragment tests' writes to
+            // the transfer read.
             if let Some(retained) = store_image {
                 depth_barrier(
                     vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
@@ -1845,9 +1968,12 @@ impl GxmSceneRenderer {
                     vk::AccessFlags::TRANSFER_READ,
                     vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    res.depth_image,
+                    depth_attachment,
                     depth_aspect(planned.depth_format),
                 );
+                if retained == depth_attachment {
+                    // Already resting where a later load expects.
+                } else {
                 depth_barrier(
                     vk::PipelineStageFlags::TOP_OF_PIPE,
                     vk::PipelineStageFlags::TRANSFER,
@@ -1860,7 +1986,7 @@ impl GxmSceneRenderer {
                 );
                 d.cmd_copy_image(
                     command,
-                    res.depth_image,
+                    depth_attachment,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                     retained,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -1876,6 +2002,7 @@ impl GxmSceneRenderer {
                     retained,
                     depth_aspect(planned.depth_format),
                 );
+                }
             }
         }
     }

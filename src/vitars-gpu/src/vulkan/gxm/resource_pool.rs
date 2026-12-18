@@ -309,6 +309,15 @@ pub(super) fn recycle_scene_resources(
     // SAFETY: the scene's fence was waited before this call, so
     // nothing submitted still names these objects or pools.
     unsafe {
+        if res.direct_framebuffer != vk::Framebuffer::null() {
+            device.destroy_framebuffer(res.direct_framebuffer, None);
+            res.direct_framebuffer = vk::Framebuffer::null();
+        }
+        if res.direct_depth_view != vk::ImageView::null() {
+            device.destroy_image_view(res.direct_depth_view, None);
+            res.direct_depth_view = vk::ImageView::null();
+        }
+        res.command = vk::CommandBuffer::null();
         for framebuffer in res.convert_framebuffers.drain(..) {
             device.destroy_framebuffer(framebuffer, None);
         }
