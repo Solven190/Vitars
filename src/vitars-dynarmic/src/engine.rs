@@ -204,6 +204,8 @@ struct Shared<H> {
     redirects: HashMap<u32, (u32, bool)>,
     thumb_entries: bool,
     handles: Mutex<Vec<JitHandle>>,
+    /// Finished threads' backends, code cache warm, for the next spawn.
+    backend_pool: Mutex<Vec<DynarmicBackend>>,
     monitor: Monitor,
     quantum_ticks: u64,
     code_cache_size: usize,
@@ -665,6 +667,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 redirects: redirect_map,
                 thumb_entries,
                 handles: Mutex::new(Vec::new()),
+                backend_pool: Mutex::new(Vec::new()),
                 monitor,
                 quantum_ticks,
                 code_cache_size,
@@ -748,11 +751,21 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
     ) -> Option<DynarmicThread<H>> {
         let (&first, rest) = entries.split_first()?;
         let last = rest.is_empty();
-        let mut backend = DynarmicBackend::new(
-            &self.shared.monitor,
-            self.shared.code_cache_size,
-            self.shared.page_table.clone(),
-        )?;
+        let pooled = self
+            .shared
+            .backend_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
+        let reused = pooled.is_some();
+        let mut backend = match pooled {
+            Some(b) => b,
+            None => DynarmicBackend::new(
+                &self.shared.monitor,
+                self.shared.code_cache_size,
+                self.shared.page_table.clone(),
+            )?,
+        };
         let mut state = CpuState::default();
         state.regs[..4].copy_from_slice(if last { &args } else { &[0; 4] });
         state.regs[13] = stack_top;
@@ -765,7 +778,11 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         // block seeded on first handout, so failing construction
         // after it would leave a fallback engine an unseeded block.
         // TPIDRURO is filled in below; `run` syncs state to the JIT.
-        if !backend.reset(state) {
+        if !(if reused {
+            backend.reset_keep_cache(state)
+        } else {
+            backend.reset(state)
+        }) {
             return None;
         }
         // TLS: host allocates the block once for the whole sequence
@@ -803,7 +820,10 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             handles.retain(|h| h.is_alive());
-            handles.push(backend.handle());
+            let handle = backend.handle();
+            if !handles.iter().any(|h| h.same(&handle)) {
+                handles.push(handle);
+            }
         }
         {
             let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
@@ -904,6 +924,23 @@ struct CallFrame {
     entry_state: Option<CpuState>,
 }
 
+impl<H> Shared<H> {
+    fn pool_backend(&self, backend: DynarmicBackend) {
+        let mut pool = self.backend_pool.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < 8 {
+            pool.push(backend);
+        }
+    }
+}
+
+impl<H> Drop for DynarmicThread<H> {
+    fn drop(&mut self) {
+        if let Some(backend) = self.backend.take() {
+            self.shared.pool_backend(backend);
+        }
+    }
+}
+
 impl<H> ThreadHandle for DynarmicThread<H> {
     fn thid(&self) -> i32 {
         self.thid
@@ -912,7 +949,9 @@ impl<H> ThreadHandle for DynarmicThread<H> {
         self.priority
     }
     fn release(&mut self) {
-        self.backend = None;
+        if let Some(backend) = self.backend.take() {
+            self.shared.pool_backend(backend);
+        }
         self.frames.clear();
         self.pending_entries.clear();
     }
@@ -1193,9 +1232,10 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     return ThreadStep::Suspended(Stop::Quantum);
                 }
                 Exit::Hint(_) => continue,
-                Exit::InstructionBarrier => {
-                    shared.clear_all_caches();
-                }
+                // Dirty ranges were already invalidated above; an ISB
+                // alone writes nothing, so clearing every cache here
+                // only forces a full recompile.
+                Exit::InstructionBarrier => {}
                 Exit::External => {
                     self.backend
                         .as_mut()

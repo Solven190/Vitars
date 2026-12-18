@@ -1765,6 +1765,28 @@ impl TextureSnapshots {
             if clean {
                 return v.clone();
             }
+            // No dirty stamps on this engine: prove unchanged in place instead of
+            // copying, scanning and rebasing again. The cached bytes are rebased
+            // (or compacted through `gather`), so compare through that transform;
+            // equality returns the same `Arc`, keeping downstream caches warm.
+            let unchanged = ctx.borrow_bytes(addr, len).is_some_and(|live| {
+                live.len() == v.bytes.len()
+                    && live.chunks(elem).zip(v.bytes.chunks(elem)).all(|(g, c)| {
+                        let read = |b: &[u8]| match elem {
+                            2 => u16::from_le_bytes([b[0], b[1]]) as u32,
+                            _ => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                        };
+                        match &v.gather {
+                            Some(rows) => rows
+                                .binary_search(&read(g))
+                                .is_ok_and(|pos| pos as u32 == read(c)),
+                            None => read(g) == read(c) + v.first_vertex,
+                        }
+                    })
+            });
+            if unchanged {
+                return v.clone();
+            }
         }
         let mut raw = crate::perf::time(crate::perf::Phase::DrawIndices, || {
             ctx.read_bytes(addr, len)

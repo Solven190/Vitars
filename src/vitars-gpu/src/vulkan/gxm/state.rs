@@ -269,6 +269,11 @@ pub(super) fn depth_copy_regions(
 /// so while one is set the scene stays there instead of silently
 /// ignoring the knob.
 pub(super) fn diagnostic_knob_set() -> bool {
+    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SET.get_or_init(diagnostic_knob_set_uncached)
+}
+
+fn diagnostic_knob_set_uncached() -> bool {
     let flag = vitars_platform::knobs::flag;
     let var = vitars_platform::knobs::var;
     var("VITARS_GXP_LIVE").is_ok_and(|v| v.trim() == "0")

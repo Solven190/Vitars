@@ -1322,6 +1322,14 @@ impl RenderSceneBuilder {
         //    without stamping anything would collapse it.
         if let Some(e) = self.gxp_tex_sets.get(&key)
             && Arc::ptr_eq(&e.src, src)
+            && e.used == epoch
+        {
+            // Already stamped this frame; the decodes are live by construction.
+            work.tex_set_reused += 1;
+            return e.out.clone();
+        }
+        if let Some(e) = self.gxp_tex_sets.get(&key)
+            && Arc::ptr_eq(&e.src, src)
         {
             // Taken out and put back: the stamp below needs `self` mutably while the key list
             // is borrowed, and the list is a few `u64`s rather than something worth cloning.

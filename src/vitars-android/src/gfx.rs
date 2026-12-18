@@ -707,6 +707,12 @@ impl Gfx {
                 );
                 // Bound to the presentation's device; dropped before
                 // it in `release` and on the wgpu fallback.
+                // The Vulkan renderer uploads decoded RGBA, never BC blocks;
+                // without this the builder transcodes PVRTC/BC textures to BC
+                // on every miss and the result is thrown away.
+                vitars_platform::gpu::set_block_family(
+                    vitars_platform::gpu::BlockFamily::None,
+                );
                 let scene_renderer = GxmSceneRenderer::new(presentation.device());
                 // A renderer bound to a previous wgpu device must not
                 // survive into a backend that has no wgpu device.

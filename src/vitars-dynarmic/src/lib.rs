@@ -675,6 +675,9 @@ pub mod backend {
         jit: Arc<RwLock<Option<usize>>>,
     }
     impl JitHandle {
+        pub fn same(&self, other: &Self) -> bool {
+            Arc::ptr_eq(&self.jit, &other.jit)
+        }
         pub fn is_alive(&self) -> bool {
             self.jit.read().map(|g| g.is_some()).unwrap_or(false)
         }
@@ -818,9 +821,18 @@ pub mod backend {
         /// Install fresh state for reuse: clears every halt bit,
         /// exclusive state and the code cache.
         pub fn reset(&mut self, state: CpuState) -> bool {
+            self.reset_inner(state, true)
+        }
+        /// Fresh state, compiled blocks kept: for a pooled backend whose
+        /// next guest thread runs the same code. Invalidation still
+        /// reaches it through its registered handle.
+        pub fn reset_keep_cache(&mut self, state: CpuState) -> bool {
+            self.reset_inner(state, false)
+        }
+        fn reset_inner(&mut self, state: CpuState, clear_cache: bool) -> bool {
             self.fallback_guard = None;
             let shim = shim_state(&state);
-            let ok = unsafe { ffi::vitars_dynarmic_reset(self.jit, &shim, true) };
+            let ok = unsafe { ffi::vitars_dynarmic_reset(self.jit, &shim, clear_cache) };
             if ok {
                 self.state = state;
             }
