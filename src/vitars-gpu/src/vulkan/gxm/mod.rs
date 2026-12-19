@@ -386,6 +386,12 @@ struct ChainTiming {
     count: u32,
     record: std::time::Duration,
     drain: std::time::Duration,
+    // The record split: substitution, plan and submit
+    // recording, and mid-chain drain waits with their count.
+    substitute: std::time::Duration,
+    plan_submit: std::time::Duration,
+    mid_drain: std::time::Duration,
+    mid_drains: u64,
     draws: u64,
     materialisations: u64,
     conversions: u64,

@@ -960,15 +960,28 @@ impl GxmSceneRenderer {
         let scene_stats = std::cell::Cell::new(SceneStats::default());
         let vertex_before = self.state.vertices.stats();
         let record_started = std::time::Instant::now();
+        // The record split for the timing line: the three
+        // buckets cover the loop whole, so their sum is the
+        // record figure and the next log proves the split.
+        let mut substitute_time = std::time::Duration::ZERO;
+        let mut plan_submit_time = std::time::Duration::ZERO;
+        let mut mid_drain_time = std::time::Duration::ZERO;
+        let mut mid_drains = 0u64;
         for (index, scene) in scenes.iter().enumerate() {
-            if self.chain_must_drain(scene, &live, &flights.borrow())
-                && let Err(error) =
+            // The drain judgement and any wait it forces.
+            let mid_drain_started = std::time::Instant::now();
+            if self.chain_must_drain(scene, &live, &flights.borrow()) {
+                mid_drains += 1;
+                if let Err(error) =
                     self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
-            {
-                self.recycle_live(&mut live);
-                self.invalidate_chain(scenes);
-                return Err(error);
+                {
+                    self.recycle_live(&mut live);
+                    self.invalidate_chain(scenes);
+                    return Err(error);
+                }
             }
+            mid_drain_time += mid_drain_started.elapsed();
+            let substitute_started = std::time::Instant::now();
             // A CPU materialisation queues its copy on the same
             // queue, so the passes it reads must be submitted
             // first: flush the batch on demand, only then.
@@ -1029,6 +1042,11 @@ impl GxmSceneRenderer {
                     return Err(error);
                 }
             };
+            substitute_time += substitute_started.elapsed();
+            // Everything left in the iteration: conversion
+            // counting, chain start, planning, recording and
+            // submitting the scene.
+            let plan_submit_started = std::time::Instant::now();
             {
                 // Distinct conversions this scene executes,
                 // as planning dedupes them: one spelling
@@ -1222,6 +1240,7 @@ impl GxmSceneRenderer {
                     return Err(error);
                 }
             }
+            plan_submit_time += plan_submit_started.elapsed();
         }
         let recorded = record_started.elapsed();
         let drain_started = std::time::Instant::now();
@@ -1236,6 +1255,10 @@ impl GxmSceneRenderer {
         timing.count += 1;
         timing.record += recorded;
         timing.drain += drain_started.elapsed();
+        timing.substitute += substitute_time;
+        timing.plan_submit += plan_submit_time;
+        timing.mid_drain += mid_drain_time;
+        timing.mid_drains += mid_drains;
         timing.draws += scenes.iter().map(|scene| scene.draws.len() as u64).sum::<u64>();
         timing.materialisations += materialisations.get();
         timing.conversions += conversions.get();
@@ -1252,7 +1275,7 @@ impl GxmSceneRenderer {
             let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain, {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain, {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB, substitute {:.1}ms plan+submit {:.1}ms mid-drain {:.1}ms {:.1} mid-drains/chain",
                 timing.count,
                 timing.record.as_secs_f64() * 1000.0 / count,
                 timing.drain.as_secs_f64() * 1000.0 / count,
@@ -1267,6 +1290,10 @@ impl GxmSceneRenderer {
                 timing.vertex_misses as f64 / count,
                 self.state.pipelines.len(),
                 self.state.vertices.gpu_bytes() / 1024,
+                timing.substitute.as_secs_f64() * 1000.0 / count,
+                timing.plan_submit.as_secs_f64() * 1000.0 / count,
+                timing.mid_drain.as_secs_f64() * 1000.0 / count,
+                timing.mid_drains as f64 / count,
             );
         }
         // Stored depth-stencil small enough for a CPU reader

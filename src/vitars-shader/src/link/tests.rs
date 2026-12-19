@@ -1305,3 +1305,139 @@ mod tests {
 }
 
 
+#[cfg(test)]
+mod identity_memo_tests {
+    use super::*;
+    use crate::gxpwrite::{
+        self, ContainerSpec, InterpolantSpec, ParamSpec, ProgramSpec, VertexOutputs,
+    };
+    use crate::usse::asm::{self, Dest, Src};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    fn pair() -> (Arc<[u8]>, Arc<[u8]>) {
+        let (pa, o) = (Bank::PrimaryAttr, Bank::Output);
+        let mv = |dest: u8, src: u8| {
+            asm::mov(false, Dest::new(o, dest), [true; 4], Src::reg(pa, src)).expect("mov")
+        };
+        let containers = vec![
+            ContainerSpec { index: 14, base_sa: 0, size_regs: 16 },
+            ContainerSpec { index: 16, base_sa: 16, size_regs: 4 },
+        ];
+        let v = gxpwrite::write(
+            &ProgramSpec::vertex(vec![mv(0, 0), mv(4, 4)])
+                .with_parameters(vec![
+                    ParamSpec::attribute("IN.position", 0, 4),
+                    ParamSpec::attribute("IN.color", 4, 4),
+                ])
+                .with_default_uniform_regs(16)
+                .with_containers(containers.clone())
+                .with_registers(8, 20, 8)
+                .with_outputs(VertexOutputs { color0: false, texcoords: vec![(0, 4)] }),
+        );
+        let pack = asm::pack(
+            Dest::new(Bank::Output, 0),
+            asm::PackFmt::U8,
+            Bank::PrimaryAttr,
+            0,
+            asm::PackFmt::F32,
+            [0, 1, 2, 3],
+            [true; 4],
+            true,
+        )
+        .expect("pack");
+        let f = gxpwrite::write(
+            &ProgramSpec::fragment(vec![pack])
+                .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+                .with_default_uniform_regs(16)
+                .with_containers(containers)
+                .with_registers(4, 20, 8),
+        );
+        (Arc::from(v), Arc::from(f))
+    }
+
+    // One test, sequentially: the hit counter is global, and
+    // a neighbouring test flips the f16 arm, so an identity
+    // hit is awaited over a few calls rather than assumed
+    // of the very next one.
+    #[test]
+    fn identity_front_memo_answers_without_rehashing() {
+        let (v, f) = pair();
+        let hits = || IDENTITY_HITS.load(Relaxed);
+        let call = |v: &Arc<[u8]>, f: &Arc<[u8]>, opts: LinkOptions| {
+            link_programs_memo_arc(v, f, opts)
+        };
+        let identity_hit = |v: &Arc<[u8]>, f: &Arc<[u8]>, opts: &LinkOptions| {
+            for _ in 0..16 {
+                let before = hits();
+                let r = call(v, f, opts.clone());
+                if hits() == before + 1 {
+                    return r;
+                }
+            }
+            panic!("no identity hit in 16 calls");
+        };
+
+        let first = call(&v, &f, LinkOptions::default()).expect("pair links");
+        let second = identity_hit(&v, &f, &LinkOptions::default()).expect("pair links");
+        let before = hits();
+        let third = call(&v, &f, LinkOptions::default()).expect("pair links");
+        assert_eq!(hits(), before + 1, "same allocations answer from identity");
+        assert!(Arc::ptr_eq(&second, &third));
+        let _ = first;
+
+        // Content-equal distinct allocations share the one
+        // content-memo result.
+        let v2: Arc<[u8]> = Arc::from(&*v);
+        let f2: Arc<[u8]> = Arc::from(&*f);
+        assert!(!Arc::ptr_eq(&v, &v2) && !Arc::ptr_eq(&f, &f2));
+        let mut shared = false;
+        for _ in 0..16 {
+            let a = call(&v, &f, LinkOptions::default()).expect("pair links");
+            let b = call(&v2, &f2, LinkOptions::default()).expect("pair links");
+            if Arc::ptr_eq(&a, &b) {
+                shared = true;
+                break;
+            }
+        }
+        assert!(shared, "distinct allocations, same content, same result");
+        identity_hit(&v2, &f2, &LinkOptions::default()).expect("pair links");
+
+        // Differing options are not conflated, and each
+        // spelling then hits by identity.
+        let masked = LinkOptions { colour_output_masked_off: true, ..Default::default() };
+        let plain = call(&v, &f, LinkOptions::default()).expect("pair links");
+        let other = call(&v, &f, masked.clone()).expect("pair links");
+        assert!(!Arc::ptr_eq(&plain, &other), "options differ, results differ");
+        let other_hit = identity_hit(&v, &f, &masked).expect("pair links");
+        assert!(Arc::ptr_eq(&other, &other_hit));
+        let dual = LinkOptions { dual_source: true, ..Default::default() };
+        let dual_r = call(&v, &f, dual.clone()).expect("pair links");
+        assert!(!Arc::ptr_eq(&plain, &dual_r));
+        identity_hit(&v, &f, &dual).expect("pair links");
+
+        // A patched-against allocation distinct from the
+        // bound vertex but equal in content shares the
+        // content result; the same allocation hits identity.
+        let patched = LinkOptions { patched_against: Some(v.clone()), ..Default::default() };
+        let patched2 = LinkOptions { patched_against: Some(v2.clone()), ..Default::default() };
+        let mut shared = false;
+        for _ in 0..16 {
+            let a = call(&v, &f, patched.clone()).expect("patched pair links");
+            let b = call(&v, &f, patched2.clone()).expect("patched pair links");
+            if Arc::ptr_eq(&a, &b) {
+                shared = true;
+                break;
+            }
+        }
+        assert!(shared, "patched content equality still answers");
+        identity_hit(&v, &f, &patched).expect("patched pair links");
+
+        // Errors cache by identity too.
+        let bad_v: Arc<[u8]> = Arc::from(&[0u8; 16][..]);
+        let bad_f: Arc<[u8]> = Arc::from(&[0u8; 16][..]);
+        let e1 = call(&bad_v, &bad_f, LinkOptions::default()).unwrap_err();
+        let e2 = identity_hit(&bad_v, &bad_f, &LinkOptions::default()).unwrap_err();
+        assert_eq!(e1, e2);
+    }
+}

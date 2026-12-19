@@ -443,6 +443,8 @@ pub(super) static PRELINK_US: std::sync::atomic::AtomicU64 = std::sync::atomic::
 pub(super) static PRELINK_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Draw-time lookups the memo answered (a translation the frame did NOT pay).
 pub(super) static MEMO_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Draw-time lookups the identity front memo answered without hashing either blob.
+pub(super) static IDENTITY_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Upper bound on memoised translations (~27 KB of WGSL each): a run that names more pairs than
 /// this starts over rather than growing without limit.
@@ -466,10 +468,29 @@ pub(super) fn blob_hash(b: &[u8]) -> u64 {
     h
 }
 
+/// Options equality without the patched-against blob: the
+/// scalar fields and guest attributes reject a bucket entry
+/// before any blob compare runs.
+pub(super) fn opts_scalars_eq(a: &LinkOptions, b: &LinkOptions) -> bool {
+    a.dual_source == b.dual_source
+        && a.raw_units == b.raw_units
+        && a.raw64_output == b.raw64_output
+        && a.dest_multisampled == b.dest_multisampled
+        && a.colour_output_masked_off == b.colour_output_masked_off
+        && a.alpha_to_red == b.alpha_to_red
+        && a.guest_attrs == b.guest_attrs
+}
+
 pub(super) fn memo_find(v: &[u8], f: &[u8], opts: &LinkOptions) -> Option<Result<std::sync::Arc<LinkedProgram>, LinkError>> {
     let key = (blob_hash(v), blob_hash(f));
     let g = LINK_MEMO.lock().unwrap_or_else(|e| e.into_inner());
-    g.as_ref()?.get(&key)?.iter().find(|e| &*e.0 == v && &*e.1 == f && &e.2 == opts && e.3 == crate::wgsl::native_f16_arm()).map(|e| e.4.clone())
+    g.as_ref()?.get(&key)?.iter().find(|e| {
+        e.3 == crate::wgsl::native_f16_arm()
+            && opts_scalars_eq(&e.2, opts)
+            && &*e.0 == v
+            && &*e.1 == f
+            && e.2.patched_against == opts.patched_against
+    }).map(|e| e.4.clone())
 }
 
 pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, arm: bool, r: Result<std::sync::Arc<LinkedProgram>, LinkError>) {
@@ -481,11 +502,113 @@ pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, arm: bool, r: Re
         LINK_MEMO_LEN.store(0, std::sync::atomic::Ordering::Relaxed);
     }
     let bucket = map.entry(key).or_default();
-    if bucket.iter().any(|e| &*e.0 == v && &*e.1 == f && e.2 == opts && e.3 == arm) {
+    if bucket.iter().any(|e| {
+        e.3 == arm
+            && opts_scalars_eq(&e.2, &opts)
+            && &*e.0 == v
+            && &*e.1 == f
+            && e.2.patched_against == opts.patched_against
+    }) {
         return;
     }
     bucket.push((v.into(), f.into(), opts, arm, r));
     LINK_MEMO_LEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn link_no_memo() -> bool {
+    static NO_MEMO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *NO_MEMO.get_or_init(|| std::env::var_os("VITARS_LINK_NO_MEMO").is_some())
+}
+
+/// One identity-front entry. Holding clones of the caller's
+/// vertex, fragment and patched-against `Arc`s pins those
+/// allocations, so their pointers cannot be reused by a
+/// different blob while the entry stands.
+pub(super) struct IdentityEntry {
+    v: std::sync::Arc<[u8]>,
+    f: std::sync::Arc<[u8]>,
+    opts: LinkOptions,
+    arm: bool,
+    result: Result<std::sync::Arc<LinkedProgram>, LinkError>,
+}
+
+/// Translations by caller allocation identity - see
+/// [`link_programs_memo_arc`].
+pub(super) static IDENTITY_MEMO: std::sync::Mutex<
+    Option<std::collections::HashMap<(usize, usize), Vec<IdentityEntry>>>,
+> = std::sync::Mutex::new(None);
+pub(super) static IDENTITY_MEMO_LEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn identity_key(v: &std::sync::Arc<[u8]>, f: &std::sync::Arc<[u8]>) -> (usize, usize) {
+    (
+        std::sync::Arc::as_ptr(v) as *const u8 as usize,
+        std::sync::Arc::as_ptr(f) as *const u8 as usize,
+    )
+}
+
+fn patched_same(
+    a: &Option<std::sync::Arc<[u8]>>,
+    b: &Option<std::sync::Arc<[u8]>>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => std::sync::Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
+fn identity_entry_matches(
+    e: &IdentityEntry,
+    v: &std::sync::Arc<[u8]>,
+    f: &std::sync::Arc<[u8]>,
+    opts: &LinkOptions,
+    arm: bool,
+) -> bool {
+    e.arm == arm
+        && std::sync::Arc::ptr_eq(&e.v, v)
+        && std::sync::Arc::ptr_eq(&e.f, f)
+        && opts_scalars_eq(&e.opts, opts)
+        && patched_same(&e.opts.patched_against, &opts.patched_against)
+}
+
+fn identity_find(
+    v: &std::sync::Arc<[u8]>,
+    f: &std::sync::Arc<[u8]>,
+    opts: &LinkOptions,
+) -> Option<Result<std::sync::Arc<LinkedProgram>, LinkError>> {
+    let arm = crate::wgsl::native_f16_arm();
+    let g = IDENTITY_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref()?
+        .get(&identity_key(v, f))?
+        .iter()
+        .find(|e| identity_entry_matches(e, v, f, opts, arm))
+        .map(|e| e.result.clone())
+}
+
+fn identity_store(
+    v: std::sync::Arc<[u8]>,
+    f: std::sync::Arc<[u8]>,
+    opts: LinkOptions,
+    arm: bool,
+    result: Result<std::sync::Arc<LinkedProgram>, LinkError>,
+) {
+    let key = identity_key(&v, &f);
+    let mut g = IDENTITY_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(Default::default);
+    if IDENTITY_MEMO_LEN.load(std::sync::atomic::Ordering::Relaxed) >= LINK_MEMO_CAP {
+        map.clear();
+        IDENTITY_MEMO_LEN.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+    let bucket = map.entry(key).or_default();
+    if bucket
+        .iter()
+        .any(|e| identity_entry_matches(e, &v, &f, &opts, arm))
+    {
+        return;
+    }
+    bucket.push(IdentityEntry { v, f, opts, arm, result });
+    IDENTITY_MEMO_LEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A TRANSLATION IS A FUNCTION OF ITS INPUTS, SO IT IS DONE ONCE AND AHEAD WHEN IT CAN BE.
@@ -499,8 +622,7 @@ pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, arm: bool, r: Re
 /// On the console the equivalent work happens when the title calls
 /// `sceGxmShaderPatcherCreateFragmentProgram`, during its own load; [`prelink`] does ours there.
 pub fn link_programs_memo(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Result<std::sync::Arc<LinkedProgram>, LinkError> {
-    static NO_MEMO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *NO_MEMO.get_or_init(|| std::env::var_os("VITARS_LINK_NO_MEMO").is_some()) {
+    if link_no_memo() {
         return link_programs_with(vbytes, fbytes, opts).map(std::sync::Arc::new);
     }
     if let Some(r) = memo_find(vbytes, fbytes, &opts) {
@@ -514,6 +636,39 @@ pub fn link_programs_memo(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Re
     let r = link_programs_with(vbytes, fbytes, opts.clone()).map(std::sync::Arc::new);
     if crate::wgsl::native_f16_arm() == arm {
         memo_store(vbytes, fbytes, opts, arm, r.clone());
+    }
+    r
+}
+
+/// [`link_programs_memo`] for a caller holding the blobs as
+/// `Arc`s, as the capture hands one allocation per program
+/// to every draw bound to it. An identity hit - the same
+/// vertex, fragment and patched-against allocations under
+/// the same scalar options, guest attributes and f16 arm -
+/// answers without hashing or comparing either blob, which
+/// the content memo paid per draw. An identity miss falls
+/// through to the content memo unchanged, then records the
+/// identity entry, errors included.
+pub fn link_programs_memo_arc(
+    v: &std::sync::Arc<[u8]>,
+    f: &std::sync::Arc<[u8]>,
+    opts: LinkOptions,
+) -> Result<std::sync::Arc<LinkedProgram>, LinkError> {
+    if link_no_memo() {
+        return link_programs_with(v, f, opts).map(std::sync::Arc::new);
+    }
+    if let Some(r) = identity_find(v, f, &opts) {
+        IDENTITY_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return r;
+    }
+    // Captured before the content lookup, as in
+    // `link_programs_memo`: an arm flip under it must not
+    // record the result under either arm.
+    let arm = crate::wgsl::native_f16_arm();
+    let r = link_programs_memo(v, f, opts.clone());
+    if crate::wgsl::native_f16_arm() == arm {
+        identity_store(v.clone(), f.clone(), opts, arm, r.clone());
     }
     r
 }

@@ -639,6 +639,14 @@ pub(super) fn substitute_rendered<'a>(
             tex.texel as u64,
         ]
     };
+    // Standing surfaces and their GPU images, collected
+    // once: neither changes during the scan (only a slot's
+    // materialised CPU bytes fill in), so rebuilding these
+    // vectors per binding was pure allocation.
+    let standing_surfaces: Vec<TargetSurface> =
+        standing.iter().map(|&index| live[index].surface).collect();
+    let standing_gpus: Vec<Option<ColourRef>> =
+        standing.iter().map(|&index| live[index].gpu).collect();
     let mut direct: DirectBinds = Vec::new();
     let mut actions: Vec<(usize, bool, usize, Action)> = Vec::new();
     let mut clone_needed = false;
@@ -721,14 +729,16 @@ pub(super) fn substitute_rendered<'a>(
                 // overlay reconstruction waited a fence and
                 // crossed to the CPU.
                 if !plane_shaped || at_live_base {
-                    let surfaces: Vec<TargetSurface> =
-                        standing.iter().map(|&index| live[index].surface).collect();
-                    let gpus: Vec<Option<ColourRef>> =
-                        standing.iter().map(|&index| live[index].gpu).collect();
                     let claiming_at =
                         claiming.and_then(|index| standing.iter().position(|&held| held == index));
-                    if let Some(convert) =
-                        convert_bind(tex, &surfaces, &gpus, claiming_at, support, convert_ready)
+                    if let Some(convert) = convert_bind(
+                        tex,
+                        &standing_surfaces,
+                        &standing_gpus,
+                        claiming_at,
+                        support,
+                        convert_ready,
+                    )
                     {
                         let bind = SampleBind::Convert(convert);
                         convert_memo.insert(overlay_key(false, tex), bind.clone());
@@ -772,11 +782,9 @@ pub(super) fn substitute_rendered<'a>(
                 // tight rows never touch, or one whose bytes
                 // the overlay then refuses, pays a chain drain
                 // and a full readback for nothing.
-                let geometries: Vec<TargetSurface> =
-                    standing.iter().map(|&index| live[index].surface).collect();
                 let overlay = if anchored
                     && (!plane_shaped || at_live_base)
-                    && exact_overlay_sample(tex, &geometries)
+                    && exact_overlay_sample(tex, &standing_surfaces)
                 {
                     let touching: Vec<TargetSurface> = standing
                         .iter()

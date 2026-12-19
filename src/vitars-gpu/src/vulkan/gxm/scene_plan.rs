@@ -274,6 +274,31 @@ impl GxmSceneRenderer {
         let adopt_depth = samples == 1
             && depth_load.is_some_and(|(key, _)| intent.store == Some(key));
 
+        // Arena reserve from the draws' uniform estimate,
+        // capped: both SA banks, the depth block, alignment
+        // padding and captured window bytes a draw. Resident
+        // geometry bypasses the arena, so the old
+        // geometry-sized reserve allocated its 256 KB cap a
+        // scene for an arena a tenth that size; geometry
+        // still on the arena path grows it by doubling.
+        let arena_reserve = scene
+            .draws
+            .iter()
+            .filter_map(|draw| draw.gxp.as_ref())
+            .fold(0usize, |total, gxp| {
+                let windows = gxp
+                    .mem_windows
+                    .iter()
+                    .chain(gxp.frag_mem_windows.iter())
+                    .fold(0usize, |sum, window| sum.saturating_add(window.1.len()));
+                total
+                    .saturating_add(gxp.vert_sa.len())
+                    .saturating_add(gxp.frag_sa.len())
+                    .saturating_add(28 * 4)
+                    .saturating_add(4 * uniform_align)
+                    .saturating_add(windows)
+            })
+            .min(64 << 10);
         let mut planned = PlannedScene {
             width: target.width,
             height: target.height,
@@ -308,21 +333,7 @@ impl GxmSceneRenderer {
             stencil_clear: scene.stencil_clear,
             draws: Vec::with_capacity(scene.draws.len()),
             textures: Vec::new(),
-            // Reserve room for uniforms and windows up
-            // front: resident geometry bypasses the arena,
-            // and a geometry-sized reserve was a fresh
-            // megabyte allocation dropped with every scene.
-            // Geometry still on the arena path grows it by
-            // doubling, as before resident geometry existed.
-            arena: Vec::with_capacity(
-                scene
-                    .draws
-                    .iter()
-                    .filter_map(|draw| draw.gxp.as_ref())
-                    .map(|gxp| gxp.vertices.len() * 2 + gxp.indices.len())
-                    .sum::<usize>()
-                    .min(256 << 10),
-            ),
+            arena: Vec::with_capacity(arena_reserve),
             geometry: HashMap::new(),
             staging: Vec::new(),
         };
@@ -432,7 +443,7 @@ impl GxmSceneRenderer {
         // shader crate from its knob, as the wgpu pipeline
         // builder does before linking.
         let _ = crate::gpu_state::gxp_dest_blend_lowering();
-        let linked = vitars_shader::link_programs_memo(
+        let linked = vitars_shader::link_programs_memo_arc(
             &gxp.vprog,
             &gxp.fprog,
             vitars_shader::LinkOptions {
