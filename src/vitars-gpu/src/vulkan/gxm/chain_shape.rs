@@ -728,9 +728,8 @@ fn target_tight_descriptor(target: &RttTarget) -> GxmTexture {
 /// with no exact image after it, is not. The
 /// same-extent reformat is exempt: it clears or loads
 /// its own retained image, never composing onto the
-/// earlier kind's bytes, so its seed is taken where it
-/// spells exactly and fallen back from where it does
-/// not. Every other tight writer requires the seed.
+/// earlier kind's bytes and never seeds. Every other
+/// tight writer requires the seed.
 fn seed_need(target: &RttTarget, earlier: &[(TargetSurface, bool)]) -> SeedNeed {
     let tight = target_tight_descriptor(target);
     let latest_exact = earlier
@@ -803,10 +802,12 @@ impl OverlapSeed {
 /// The CPU seed for a pass whose tight rows an earlier
 /// surface wrote: the standing overlay's bytes under
 /// the target's own descriptor, materialising only the
-/// standing slots its tight rows touch. An exempt
-/// reformat whose seed does not spell falls back to
-/// its own start; a required seed that does not spell
-/// refuses.
+/// standing slots its tight rows touch. Only a required
+/// seed is taken: an exempt same-extent reformat loads
+/// its own retained image, never the earlier kind's
+/// bytes reinterpreted under the new format, and never
+/// pays a mid-chain materialisation for them. A
+/// required seed that does not spell refuses.
 pub(super) fn overlap_seed(
     target: &RttTarget,
     live: &mut [LiveColour],
@@ -815,7 +816,7 @@ pub(super) fn overlap_seed(
     let earlier: Vec<(TargetSurface, bool)> =
         live.iter().map(|slot| (slot.surface, slot.standing)).collect();
     let need = seed_need(target, &earlier);
-    if need == SeedNeed::None {
+    if need != SeedNeed::Required {
         return Ok(OverlapSeed::NotNeeded);
     }
     let standing_count = live.iter().filter(|slot| slot.standing).count();
@@ -832,11 +833,7 @@ pub(super) fn overlap_seed(
                 standing_count
             )
         });
-        if need == SeedNeed::Required {
-            OverlapSeed::Refused
-        } else {
-            OverlapSeed::NotNeeded
-        }
+        OverlapSeed::Refused
     };
     let Some(descriptor) = target_descriptor(target) else {
         return Ok(unavailable(1, "descriptor-unmapped"));

@@ -1696,42 +1696,27 @@ fn overlap_targets_seed_from_the_standing_overlay() {
     expected.extend(texels(&[8, 9, 10, 11, 12, 13, 14, 15]));
     expected.extend([0; 32]);
     assert_eq!(&*seed, expected.as_slice());
-    // A format change at the same extent and pitch: the
-    // byte surface's guest words are F11F11F10 texels
-    // (1, 1/2, 1/4), and the float pass seeds their
-    // halves with alpha one. Where the bytes are not
-    // available the exemption falls back instead.
-    let word = 0x3c0u32 | (896 << 11) | (416 << 22);
-    let guest: Vec<u8> = word.to_le_bytes().repeat(32);
+    // A format change at the same extent and pitch is
+    // exempt and never seeds: the pass loads its own
+    // retained image, not the earlier kind's bytes
+    // reinterpreted, and materialises nothing.
     let float_target = target(0x1000, 8, 4, 8, 0x2100_0000);
     assert_eq!(
         chain_shape(&[writer.clone(), pass(float_target)]),
         Ok(())
     );
-    let seed = overlap_seed(
-        &float_target,
-        &mut [slot(surface(0x1000, 8, 4, 8, 0), Some(guest))],
-        &no_materialise,
-    )
-    .expect("seed")
-    .bytes()
-    .expect("reformatted seeds");
-    let halves: Vec<u8> = [0x3c00u16, 0x3800, 0x3400, 0x3c00]
-        .into_iter()
-        .flat_map(u16::to_le_bytes)
-        .collect::<Vec<_>>()
-        .repeat(32);
-    assert_eq!(&*seed, halves.as_slice());
-    let seed = overlap_seed(
-        &float_target,
-        &mut [slot(surface(0x1000, 8, 4, 8, 0), None)],
-        &no_materialise,
-    )
-    .expect("seed");
-    assert!(
-        matches!(seed, OverlapSeed::NotNeeded),
-        "exempt reformat falls back: {seed:?}"
-    );
+    for cpu in [Some(pattern.clone()), None] {
+        let seed = overlap_seed(
+            &float_target,
+            &mut [slot(surface(0x1000, 8, 4, 8, 0), cpu)],
+            &no_materialise,
+        )
+        .expect("seed");
+        assert!(
+            matches!(seed, OverlapSeed::NotNeeded),
+            "exempt reformat never seeds: {seed:?}"
+        );
+    }
     // A multisampled overlap seeds on the CPU: the load
     // is not the direct GPU seed a multisampled exact
     // image may bind.
