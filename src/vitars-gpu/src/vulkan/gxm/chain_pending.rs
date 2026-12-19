@@ -281,22 +281,30 @@ impl GxmSceneRenderer {
                 }
                 continue;
             }
-            let cpu = slot
-                .cpu
-                .clone()
-                .or_else(|| (!drawn.rgba.is_empty()).then(|| drawn.rgba.clone()));
+            let surface = slot.surface;
             let target = RttTarget {
-                data_addr: drawn.data_addr,
-                width: drawn.width,
-                height: drawn.height,
-                format: drawn.format,
-                gamma: drawn.gamma,
+                data_addr: surface.addr,
+                width: surface.width,
+                height: surface.height,
+                format: surface.format,
+                gamma: surface.gamma,
                 msaa_downscale: false,
                 multisample: 0,
-                stride_px: drawn.stride_px,
+                stride_px: surface.stride_px,
             };
             let bytes = ColourKind::of(&target).readback_size(target.width, target.height)
                 as usize;
+            // The slot's surface is the stored identity:
+            // a raw pass records its sample grid, whose
+            // CPU bytes the resolved readback never spells.
+            // Only CPU bytes of the stored extent stand.
+            let cpu = slot
+                .cpu
+                .clone()
+                .filter(|cpu| cpu.len() == bytes)
+                .or_else(|| {
+                    (!drawn.raw_msaa && !drawn.rgba.is_empty()).then(|| drawn.rgba.clone())
+                });
             debug_assert!(slot.owned.is_some() || cpu.is_some());
             record_colour(
                 &mut self.state.retained,

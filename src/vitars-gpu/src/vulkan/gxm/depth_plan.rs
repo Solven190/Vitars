@@ -3,6 +3,42 @@
 
 use super::*;
 
+/// Whether a retained depth surface may carry sampled
+/// usage at `samples`: the format samples, and sampled
+/// usage itself carries the count. A format sampling
+/// only single-sample must not gain sampled usage on a
+/// multisampled image, however it attaches.
+pub(super) fn depth_sampleable(
+    device: &Device,
+    format: vk::Format,
+    samples: u32,
+) -> bool {
+    sampled_counts_carry(
+        device
+            .format_features(format)
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+        device.image_sample_counts(
+            format,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::SAMPLED,
+        ),
+        samples,
+    )
+}
+
+/// The count judgement behind [`depth_sampleable`].
+pub(super) fn sampled_counts_carry(
+    sampled_feature: bool,
+    counts: Option<vk::SampleCountFlags>,
+    samples: u32,
+) -> bool {
+    sampled_feature
+        && (samples == 1
+            || counts.is_some_and(|counts| counts.contains(sample_flags(samples))))
+}
+
 impl GxmSceneRenderer {
     /// Plan a depth or stencil plane sample against the
     /// retained surface it names, or `None` when no retained
@@ -57,7 +93,7 @@ impl GxmSceneRenderer {
                 texture.data_addr,
                 texture_bytes,
                 target.data_addr,
-                surface_bytes(target.stride_px, target.width, target.height, target.format),
+                target_bytes(target),
             )
             || (other_plane != 0 && texture.data_addr == other_plane)
         {
@@ -68,11 +104,17 @@ impl GxmSceneRenderer {
             return Err(IneligibleReason::Texture.into());
         }
         let source_format = vk::Format::from_raw(key.3);
-        if !device
-            .format_features(source_format)
-            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
-        {
-            return refuse(IneligibleReason::DepthLoad);
+        // The writer only created sampled usage where it
+        // carries the surface's count; where it does not,
+        // the conversion has no exact spelling.
+        if !depth_sampleable(device, source_format, key.4) {
+            return refuse_detail(
+                IneligibleReason::DepthLoad,
+                format!(
+                    "depth sample format {source_format:?} samples {} cannot sample per-sample",
+                    key.4
+                ),
+            );
         }
         if spec.needs_stencil() && !has_stencil(source_format) {
             return refuse(IneligibleReason::StencilState);
@@ -104,16 +146,23 @@ impl GxmSceneRenderer {
                 ));
                 IneligibleReason::Texture
             })?;
+        let source_samples = key.4;
+        let expand = source_samples > 1
+            && (texture.width != key.1 || texture.height != key.2);
         if let Some(index) = planned.textures.iter().position(|planned| {
             planned.format == format
-                && planned
-                    .depth_sample
-                    .as_ref()
-                    .is_some_and(|sample| sample.spec == spec && sample.source == image)
+                && planned.width == texture.width
+                && planned.height == texture.height
+                && planned.depth_sample.as_ref().is_some_and(|sample| {
+                    sample.spec == spec
+                        && sample.source == image
+                        && sample.source_samples == source_samples
+                        && sample.expand == expand
+                })
         }) {
             return Ok(Some(index));
         }
-        let convert = self.depth_convert(device, spec, format)?;
+        let convert = self.depth_convert(device, spec, format, source_samples, expand)?;
         match source {
             DepthSampleSource::Sampled => self.state.sampled_depth.touch(&key),
             DepthSampleSource::Pending => self.state.pending_depth.touch(&key),
@@ -135,6 +184,8 @@ impl GxmSceneRenderer {
                 source: image,
                 source_format,
                 convert,
+                source_samples,
+                expand,
             }),
             colour_sample: None,
             cache_key: None,
@@ -154,20 +205,22 @@ impl GxmSceneRenderer {
         device: &Device,
         spec: DepthSampleSpec,
         format: vk::Format,
+        samples: u32,
+        expand: bool,
     ) -> PlanResult<usize> {
-        if let Some(index) = self
-            .state
-            .depth_converts
-            .iter()
-            .position(|convert| convert.spec == spec && convert.format == format)
-        {
+        if let Some(index) = self.state.depth_converts.iter().position(|convert| {
+            convert.spec == spec
+                && convert.format == format
+                && convert.samples == samples
+                && convert.expand == expand
+        }) {
             return Ok(index);
         }
         if self.state.depth_converts.len() >= 128 {
             return refuse(IneligibleReason::ResourceLimit);
         }
-        let words =
-            wgsl_to_spirv(&depth_convert_wgsl(spec)).map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+        let words = wgsl_to_spirv(&depth_convert_wgsl(spec, samples, expand))
+            .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
         let d = device.handle().clone();
         let mut set_layout = vk::DescriptorSetLayout::null();
         let mut module = vk::ShaderModule::null();
@@ -322,6 +375,8 @@ impl GxmSceneRenderer {
                 self.state.depth_converts.push(CachedDepthConvert {
                     spec,
                     format,
+                    samples,
+                    expand,
                     set_layout,
                     module,
                     layout,

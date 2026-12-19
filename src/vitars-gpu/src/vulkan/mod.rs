@@ -328,6 +328,11 @@ pub struct Device {
     /// language's own conversion instead of the portable
     /// bit arithmetic inlined at every store.
     shader_float16: bool,
+    /// Sample-rate shading enabled on this device: a
+    /// fragment shader naming its sample index (the raw
+    /// composition seed, a multisampled destination read)
+    /// shades once per sample instead of once per pixel.
+    sample_rate_shading: bool,
 }
 
 impl Device {
@@ -442,8 +447,10 @@ impl Device {
         let mut float16_features =
             vk::PhysicalDeviceShaderFloat16Int8Features::default()
                 .shader_float16(shader_float16);
+        let sample_rate_shading = features.sample_rate_shading == vk::TRUE;
         let enabled = vk::PhysicalDeviceFeatures::default()
-            .dual_src_blend(dual_src_blend);
+            .dual_src_blend(dual_src_blend)
+            .sample_rate_shading(sample_rate_shading);
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(graphics_family)
@@ -512,6 +519,7 @@ impl Device {
             features_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             dual_src_blend,
             shader_float16,
+            sample_rate_shading,
         })
     }
 
@@ -531,6 +539,11 @@ impl Device {
     /// Whether this device narrows f16 stores natively.
     pub(crate) fn shader_float16(&self) -> bool {
         self.shader_float16
+    }
+
+    /// Whether this device shades per sample on request.
+    pub(crate) fn sample_rate_shading(&self) -> bool {
+        self.sample_rate_shading
     }
 
     pub fn loader_version(&self) -> u32 {

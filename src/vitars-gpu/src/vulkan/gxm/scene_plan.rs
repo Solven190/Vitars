@@ -68,6 +68,27 @@ impl GxmSceneRenderer {
         }
         check_target_extent(device, target.width, target.height)
             .map_err(|_| refuse_err(IneligibleReason::ResourceLimit))?;
+        // A raw multisample surface's stored grid is an
+        // image extent of its own: past the surface cap or
+        // the device's, the scene refuses by name.
+        let raw = draws_anything && raw_msaa(target);
+        let (stored_width, stored_height) = if raw {
+            stored_extent(target)
+        } else {
+            (target.width, target.height)
+        };
+        if stored_width > vitars_platform::gpu::MAX_SURFACE_EXTENT
+            || stored_height > vitars_platform::gpu::MAX_SURFACE_EXTENT
+        {
+            return refuse_detail(
+                IneligibleReason::TargetMsaa,
+                format!(
+                    "raw msaa stored extent {stored_width}x{stored_height} past surface cap"
+                ),
+            );
+        }
+        check_target_extent(device, stored_width, stored_height)
+            .map_err(|_| refuse_err(IneligibleReason::ResourceLimit))?;
         let limits = device.limits();
         if limits.max_bound_descriptor_sets < 4 {
             return refuse(IneligibleReason::ResourceLimit);
@@ -148,6 +169,68 @@ impl GxmSceneRenderer {
                 colour_required |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
             }
         }
+        // A self window converts out of the attachment, so
+        // the attachment format must sample. Judged on the
+        // exact window spelling alone, before planning:
+        // a binding the judgement then keeps on an earlier
+        // answer costs the requirement, never correctness.
+        let self_window_possible = samples == 1
+            && scene.draws.iter().filter(|draw| !skipped(draw)).any(|draw| {
+                draw.gxp.as_ref().is_some_and(|gxp| {
+                    gxp.textures
+                        .iter()
+                        .chain(gxp.vertex_textures.iter())
+                        .any(|bound| {
+                            own_surface_sample_refused(
+                                &bound.tex,
+                                target.data_addr,
+                                target_bytes(target),
+                            ) && self_window_spec(&bound.tex, target, samples, colour, false)
+                                .is_some()
+                        })
+                })
+            });
+        if self_window_possible {
+            colour_required |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        }
+        // A raw pass retaining its surface expands the
+        // multisampled attachment per sample: the format
+        // must sample at the guest count, or the raw grid
+        // cannot be kept exact and the scene refuses by
+        // name rather than resolving into it.
+        let expand = if raw && pass_intent.retain_colour {
+            let sampled_counts = device.image_sample_counts(
+                colour.format(),
+                vk::ImageUsageFlags::SAMPLED,
+            );
+            if !colour_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                || !sampled_counts.is_some_and(|counts| counts.contains(sample_flags(samples)))
+            {
+                return refuse_detail(
+                    IneligibleReason::TargetMsaa,
+                    format!(
+                        "raw msaa samples {samples} colour format {:?} cannot sample per-sample",
+                        colour.format()
+                    ),
+                );
+            }
+            Some(self.expand_pipeline(device, samples, colour)?)
+        } else {
+            None
+        };
+        // A raw composition seed contracts the stored grid
+        // per sample, naming its sample index: without
+        // sample-rate shading every sample would load the
+        // same stored texel, so the load refuses by name.
+        // A raw clear needs no seed and still draws.
+        if raw && start.loads() && !device.sample_rate_shading() {
+            return refuse_detail(
+                IneligibleReason::TargetMsaa,
+                format!(
+                    "raw msaa samples {samples} composition seed needs sample-rate shading"
+                ),
+            );
+        }
         if !colour_features.contains(colour_required) {
             return refuse(IneligibleReason::ResourceLimit);
         }
@@ -167,12 +250,37 @@ impl GxmSceneRenderer {
             target.width,
             target.height,
             depth_format,
+            samples,
             crate::gpu_state::zls_on(),
         );
         let depth_load = intent.load.and_then(|key| {
             depth_load(&self.state.pending_depth, &self.state.depth, &key)
                 .map(|image| (key, image.image))
         });
+        // A load naming a surface retained at another
+        // sample count or format has no exact spelling:
+        // per-sample depth does not convert between counts,
+        // and clearing over it would invent the surface.
+        // A load with nothing retained at its address and
+        // extent starts cleared, as before.
+        if let Some(key) = intent.load
+            && depth_load.is_none()
+            && [&self.state.pending_depth, &self.state.depth]
+                .iter()
+                .any(|store| {
+                    store.entries.keys().any(|held| {
+                        held.0 == key.0 && held.1 == key.1 && held.2 == key.2 && *held != key
+                    })
+                })
+        {
+            return refuse_detail(
+                IneligibleReason::TargetMsaa,
+                format!(
+                    "depth load {:#x} {}x{} samples {samples} retained at another count or format",
+                    key.0, key.1, key.2
+                ),
+            );
+        }
         // A surface a later pass samples is retained for the
         // chain whether or not the guest stores it, unless the
         // store already retains it. An empty scene produces no
@@ -183,21 +291,32 @@ impl GxmSceneRenderer {
             && intent.store.is_none()
             && scene.depth_addr != 0
             && !scene.draws.is_empty())
-        .then(|| depth_key(scene.depth_addr, target.width, target.height, depth_format));
+        .then(|| {
+            depth_key_samples(scene.depth_addr, target.width, target.height, depth_format, samples)
+        });
+        // A multisampled depth hand-off retains the
+        // per-sample image itself, keyed by count, and
+        // loads and stores by copies between same-count
+        // attachments. The retained image carries transfer
+        // and sampled usage at that count; a device whose
+        // format cannot refuses by name.
         if samples > 1
-            && (intent.store.is_some() || intent.load.is_some() || depth_sample_store.is_some())
+            && (intent.store.is_some() || depth_load.is_some() || depth_sample_store.is_some())
+            && !device
+                .image_sample_counts(
+                    depth_format,
+                    vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST,
+                )
+                .is_some_and(|counts| counts.contains(sample_flags(samples)))
         {
-            // Per-sample depth cannot be retained, loaded or
-            // sampled exactly through the single-sample surface
-            // the hand-off keeps, and Vulkan resolves colour
-            // only. A named load refuses whether or not a surface
-            // is retained: the retained lookup keys by this
-            // scene's depth format, which the sample count may
-            // have changed, so a miss cannot prove nothing is
-            // there to load. The scene refuses whole rather than
-            // storing one sample as if it were the surface, or
-            // clearing over a surface it failed to find.
-            return refuse(IneligibleReason::TargetMsaa);
+            return refuse_detail(
+                IneligibleReason::TargetMsaa,
+                format!(
+                    "msaa depth hand-off samples {samples} format {depth_format:?} cannot transfer per-sample"
+                ),
+            );
         }
         let depth_features = device.format_features(depth_format);
         if (intent.store.is_some() || depth_load.is_some() || depth_sample_store.is_some())
@@ -250,7 +369,11 @@ impl GxmSceneRenderer {
         // itself: single-sample, retained again by this
         // pass, and not also bound as a texture here, which
         // would be a feedback loop the seed copy hid.
+        // A self window converts out of the attachment,
+        // which an adopted image may not sample from: the
+        // seed copy into the pooled attachment serves it.
         let adopt_colour = pass_intent.adopt_colour
+            && !self_window_possible
             && samples == 1
             && pass_intent.retain_colour
             && matches!(&start, ColourStart::LoadGpu(colour)
@@ -259,8 +382,7 @@ impl GxmSceneRenderer {
             }));
         // Depth likewise where the load and the store name
         // the same surface: the attachment is that image.
-        let adopt_depth = samples == 1
-            && depth_load.is_some_and(|(key, _)| intent.store == Some(key));
+        let adopt_depth = depth_load.is_some_and(|(key, _)| intent.store == Some(key));
 
         // Arena reserve from the draws' uniform estimate,
         // capped: both SA banks, the depth block, alignment
@@ -294,6 +416,11 @@ impl GxmSceneRenderer {
             guest_format: target.format,
             depth_format,
             samples,
+            stored_width,
+            stored_height,
+            raw_msaa: raw,
+            expand,
+            self_start: Vec::new(),
             dest_input,
             start,
             adopt_colour,
@@ -304,14 +431,9 @@ impl GxmSceneRenderer {
             depth_store: intent.store,
             depth_sample_store,
             stencil_addr: scene.stencil_addr,
-            depth_store_sampleable: depth_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+            depth_store_sampleable: depth_sampleable(device, depth_format, samples),
             colour_addr: target.data_addr,
-            colour_range: surface_bytes(
-                target.stride_px,
-                target.width,
-                target.height,
-                target.format,
-            ),
+            colour_range: target_bytes(target),
             writes_colour: !scene.draws.is_empty(),
             depth_clear: if scene.depth_clear.is_nan() {
                 1.0
@@ -329,6 +451,7 @@ impl GxmSceneRenderer {
         // property that changes the image; sampler state is separate.
         let mut texture_index: HashMap<(u64, u32, u32, i32, u32, u32), usize> = HashMap::new();
 
+        let mut drawn = DrawnRects::default();
         for (draw_index, draw) in scene.draws.iter().enumerate() {
             if skipped(draw) {
                 continue;
@@ -345,8 +468,10 @@ impl GxmSceneRenderer {
                 &limits,
                 &mut planned,
                 &mut texture_index,
+                &drawn,
             )?;
             planned.draws.push(planned_draw);
+            drawn.push_draw(draw, target.width, target.height);
         }
         // The clip verdict is measured only once the whole scene has
         // planned, so a refused scene neither measures nor settles a
@@ -386,6 +511,7 @@ impl GxmSceneRenderer {
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
         texture_index: &mut HashMap<(u64, u32, u32, i32, u32, u32), usize>,
+        drawn: &DrawnRects,
     ) -> PlanResult<PlannedDraw> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return refuse(IneligibleReason::DrawWithoutGxp);
@@ -476,6 +602,19 @@ impl GxmSceneRenderer {
             return refuse_detail(
                 IneligibleReason::DestinationBlend,
                 "linked module lowered to dual-source on a device without it".to_string(),
+            );
+        }
+        // A multisampled destination read names its sample
+        // index, so it shades per sample; without the
+        // feature every sample would read the same texel.
+        if planned.samples > 1
+            && linked.reads_dest_color
+            && !linked.dual_source
+            && !device.sample_rate_shading()
+        {
+            return refuse_detail(
+                IneligibleReason::DestinationBlend,
+                "multisampled destination read needs sample-rate shading".to_string(),
             );
         }
         if linked.reads_dest_color
@@ -843,7 +982,7 @@ impl GxmSceneRenderer {
                 let overlaps = window_overlaps(
                     window,
                     target.data_addr,
-                    surface_bytes(target.stride_px, target.width, target.height, target.format),
+                    target_bytes(target),
                 ) || window_overlaps(
                     window,
                     scene.depth_addr,
@@ -987,6 +1126,7 @@ impl GxmSceneRenderer {
         let fragment_samplers = &linked.fragment_bindings.samplers;
         let mut textures =
             Vec::with_capacity(fragment_samplers.len() + linked.vertex_bindings.samplers.len());
+        let mut self_refills: Vec<usize> = Vec::new();
         for (stage, units, bound_textures) in [
             (0usize, fragment_samplers, &gxp.textures),
             (1, &linked.vertex_bindings.samplers, &gxp.vertex_textures),
@@ -1018,7 +1158,19 @@ impl GxmSceneRenderer {
                             planned,
                             texture_index,
                             direct_colour,
+                            drawn,
+                            draw,
                         )?;
+                        if matches!(
+                            planned.textures[texture].colour_sample,
+                            Some(ColourSamplePlan::SelfWindow {
+                                source: SelfWindowSource::Live,
+                                ..
+                            })
+                        ) && !self_refills.contains(&texture)
+                        {
+                            self_refills.push(texture);
+                        }
                         // The 32-bit float seam binds nearest,
                         // as on the wgpu chain: it is unfilterable
                         // there whatever the guest asked.
@@ -1120,6 +1272,7 @@ impl GxmSceneRenderer {
             pair_key,
             viewport_enabled: gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED,
             needs_dest: linked.reads_dest_color,
+            self_refills,
         })
     }
 
@@ -1133,8 +1286,96 @@ impl GxmSceneRenderer {
         planned: &mut PlannedScene,
         texture_index: &mut HashMap<(u64, u32, u32, i32, u32, u32), usize>,
         direct: Option<SampleBind>,
+        drawn: &DrawnRects,
+        reader: &GxmDraw,
     ) -> PlanResult<usize> {
         let target = scene.target.as_ref().expect("target checked");
+        // A window of this pass's own target: converting
+        // the attachment wins where the pass wrote the
+        // window or reads it under its own pixels, an
+        // earlier answer stands where it did neither, and
+        // the attachment as found answers where nothing
+        // earlier does. A shape no exact window spells
+        // falls through to the refusals below.
+        let mut keep_earlier = false;
+        if own_surface_sample_refused(texture, target.data_addr, target_bytes(target)) {
+            match judge_self_window(
+                texture,
+                target,
+                planned.samples,
+                planned.colour,
+                cube_sampler,
+                drawn,
+                reader,
+                direct.is_some(),
+            ) {
+                Some((spec, SelfDecision::Convert(source))) => {
+                    // The single-scene path supplies no
+                    // earlier answer: a retained surface
+                    // other than this target's own claiming
+                    // the unwritten window still refuses,
+                    // where the chain's substitution would
+                    // have answered or left it to convert.
+                    if direct.is_none()
+                        && source == SelfWindowSource::Start
+                        && texture.guest_bytes_unwritten
+                        && self.state.retained.images.keys().any(|key| {
+                            *key != retained_key(target)
+                                && ranges_overlap(
+                                    texture.data_addr,
+                                    texture_guest_bytes(texture),
+                                    key.0,
+                                    surface_bytes(key.3, key.1, key.2, key.4),
+                                )
+                        })
+                    {
+                        note_texture_refusal(format!(
+                            "self-window retained claim addr {:#x} {}x{}",
+                            texture.data_addr, texture.width, texture.height
+                        ));
+                        return Err(IneligibleReason::Texture.into());
+                    }
+                    return self.plan_self_window(
+                        device, texture, spec, source, limits, planned,
+                    );
+                }
+                Some((_, SelfDecision::KeepEarlier)) => keep_earlier = true,
+                None => {
+                    // Substitution judges without the cube
+                    // state: a cube sampler over a window
+                    // the own attachment wins has no exact
+                    // conversion, and the earlier marker it
+                    // left is not an answer. Refuse whole
+                    // rather than bind stale guest bytes.
+                    if cube_sampler
+                        && matches!(
+                            judge_self_window(
+                                texture,
+                                target,
+                                planned.samples,
+                                planned.colour,
+                                false,
+                                drawn,
+                                reader,
+                                direct.is_some(),
+                            ),
+                            Some((_, SelfDecision::Convert(_)))
+                        )
+                    {
+                        note_texture_refusal(format!(
+                            "cube self-window addr {:#x} {}x{} target {:#x}",
+                            texture.data_addr, texture.width, texture.height, target.data_addr
+                        ));
+                        return Err(IneligibleReason::Texture.into());
+                    }
+                    // Substitution already judged the own
+                    // attachment does not win and answered
+                    // on the CPU, destroying the window
+                    // geometry: its answer stands.
+                    keep_earlier = matches!(direct, Some(SampleBind::Earlier));
+                }
+            }
+        }
         // A retained colour image this binding names exactly
         // binds whole: no reconstruction, staging or upload.
         // The checks an upload of the same texels would face
@@ -1163,7 +1404,7 @@ impl GxmSceneRenderer {
                 (colour.view, colour.kind.format())
             };
             let target_bytes =
-                surface_bytes(target.stride_px, target.width, target.height, target.format);
+                target_bytes(target);
             let linear = texture_filter_linear(texture, 1);
             // The per-binding checks run before the dedup:
             // a repeat binding spells its own sampler state
@@ -1184,7 +1425,7 @@ impl GxmSceneRenderer {
             };
             if cube_sampler
                 || sample_view == vk::ImageView::null()
-                || own_surface_sample_refused(texture, target.data_addr, target_bytes)
+                || (!keep_earlier && own_surface_sample_refused(texture, target.data_addr, target_bytes))
                 || address_mode(texture.addr_mode_u).is_none()
                 || address_mode(texture.addr_mode_v).is_none()
             {
@@ -1259,7 +1500,7 @@ impl GxmSceneRenderer {
                 _ => vk::Format::R8G8B8A8_UNORM,
             };
             let target_bytes =
-                surface_bytes(target.stride_px, target.width, target.height, target.format);
+                target_bytes(target);
             // The image the conversion writes: mutable
             // UNORM under a shader conversion, whose gamma
             // view samples it as sRGB; the binding's own
@@ -1289,7 +1530,7 @@ impl GxmSceneRenderer {
             if cube_sampler
                 || texture.width > limits.max_image_dimension2_d
                 || texture.height > limits.max_image_dimension2_d
-                || own_surface_sample_refused(texture, target.data_addr, target_bytes)
+                || (!keep_earlier && own_surface_sample_refused(texture, target.data_addr, target_bytes))
                 || address_mode(texture.addr_mode_u).is_none()
                 || address_mode(texture.addr_mode_v).is_none()
             {
@@ -1430,7 +1671,7 @@ impl GxmSceneRenderer {
             return Ok(index);
         }
         let target_bytes =
-            surface_bytes(target.stride_px, target.width, target.height, target.format);
+            target_bytes(target);
         let Some(shape) = texture_shape(texture, cube_sampler, limits) else {
             note_texture_refusal(format!(
                 "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
@@ -1438,7 +1679,8 @@ impl GxmSceneRenderer {
             ));
             return Err(IneligibleReason::Texture.into());
         };
-        if texture.guest_bytes_unwritten
+        if !keep_earlier
+            && texture.guest_bytes_unwritten
             && self.state.retained.images.keys().any(|key| {
                 ranges_overlap(
                     texture.data_addr,
@@ -1458,7 +1700,7 @@ impl GxmSceneRenderer {
             ));
             return Err(IneligibleReason::Texture.into());
         }
-        if own_surface_sample_refused(texture, target.data_addr, target_bytes) {
+        if !keep_earlier && own_surface_sample_refused(texture, target.data_addr, target_bytes) {
             note_texture_refusal(format!(
                 "unwritten {} addr {:#x} {}x{} faces {} format {:#x} row {} texel {:?} target {:#x} depth {:#x} stencil {:#x}",
                 texture.guest_bytes_unwritten,
@@ -1691,6 +1933,142 @@ impl GxmSceneRenderer {
             upload_bytes: (planned.staging.len() - staging_start) as u64,
         });
         texture_index.entry(identity).or_insert(index);
+        Ok(index)
+    }
+
+    /// Plan one self-window binding: the attachment
+    /// window converted through the colour-conversion
+    /// shader into its own image, deduped by spelling
+    /// and source - a start image is converted once
+    /// before the pass and never overwritten by a live
+    /// refill a later reader needs.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_self_window(
+        &mut self,
+        device: &Device,
+        texture: &GxmTexture,
+        spec: ColourConvertSpec,
+        source: SelfWindowSource,
+        limits: &vk::PhysicalDeviceLimits,
+        planned: &mut PlannedScene,
+    ) -> PlanResult<usize> {
+        let sample_format = if texture.gamma {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        };
+        let linear = texture_filter_linear(texture, 1);
+        let refused = |detail: String| {
+            note_texture_refusal(detail);
+            IneligibleReason::Texture
+        };
+        if texture.width > limits.max_image_dimension2_d
+            || texture.height > limits.max_image_dimension2_d
+            || address_mode(texture.addr_mode_u).is_none()
+            || address_mode(texture.addr_mode_v).is_none()
+        {
+            return Err(refused(format!(
+                "self-window shape addr {:#x} {}x{} addr modes {} {}",
+                texture.data_addr,
+                texture.width,
+                texture.height,
+                texture.addr_mode_u,
+                texture.addr_mode_v
+            ))
+            .into());
+        }
+        if let Some(index) = planned.textures.iter().position(|planned| {
+            planned.width == texture.width
+                && planned.height == texture.height
+                && planned.format == sample_format
+                && matches!(
+                    &planned.colour_sample,
+                    Some(ColourSamplePlan::SelfWindow {
+                        spec: held,
+                        gamma,
+                        source: held_source,
+                        ..
+                    }) if *held == spec && *gamma == texture.gamma && *held_source == source
+                )
+        }) {
+            if !linear_proof_holds(device, &mut planned.textures[index], sample_format, linear) {
+                return Err(refused(format!(
+                    "self-window linear addr {:#x} {}x{}",
+                    texture.data_addr, texture.width, texture.height
+                ))
+                .into());
+            }
+            return Ok(index);
+        }
+        if !self.convert_support.shader {
+            return Err(refused(format!(
+                "self-window conversion unsupported addr {:#x} {}x{}",
+                texture.data_addr, texture.width, texture.height
+            ))
+            .into());
+        }
+        if !texture_format_usable(device.format_features(sample_format), linear)
+            || !device
+                .image_format_properties(
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageCreateFlags::MUTABLE_FORMAT,
+                )
+                .is_some_and(|properties| {
+                    texture.width <= properties.max_extent.width
+                        && texture.height <= properties.max_extent.height
+                })
+        {
+            return Err(refused(format!(
+                "self-window format addr {:#x} {}x{} sample_format {sample_format:?}",
+                texture.data_addr, texture.width, texture.height
+            ))
+            .into());
+        }
+        let convert = self.colour_convert(device, spec)?;
+        let index = planned.textures.len();
+        planned.textures.push(PlannedTexture {
+            width: texture.width,
+            height: texture.height,
+            levels: 1,
+            layers: 1,
+            cube: false,
+            format: sample_format,
+            source: Vec::new(),
+            source_id: None,
+            copies: Vec::new(),
+            depth_sample: None,
+            colour_sample: Some(ColourSamplePlan::SelfWindow {
+                spec,
+                gamma: texture.gamma,
+                convert,
+                source,
+            }),
+            cache_key: None,
+            cached: None,
+            direct: false,
+            linear_proven: linear,
+            upload_bytes: 0,
+        });
+        if source == SelfWindowSource::Start {
+            planned.self_start.push(index);
+        }
+        note_once_keyed(
+            format!(
+                "self-window {}x{} at {},{} source {source:?}",
+                texture.width, texture.height, spec.src_offset.0, spec.src_offset.1
+            ),
+            || {
+                format!(
+                    "self-window: sampler {:#x} reads {}x{} window at ({}, {}) of its own target, converted from the attachment ({source:?})",
+                    texture.data_addr,
+                    texture.width,
+                    texture.height,
+                    spec.src_offset.0,
+                    spec.src_offset.1
+                )
+            },
+        );
         Ok(index)
     }
 }

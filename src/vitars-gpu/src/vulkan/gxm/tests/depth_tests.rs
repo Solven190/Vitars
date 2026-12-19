@@ -4,18 +4,18 @@ use super::*;
 /// count and resolves: a diagonal edge blends where the
 /// single-sample pass steps, a composition pass seeds its
 /// samples from the retained image so uncovered texels keep
-/// it, and the shapes this path cannot carry exact -
-/// raw-sample storage, an unknown mode, a depth hand-off -
-/// refuse by name. Hosts without Vulkan, or without the
-/// count, skip the drawing half.
+/// it, raw-sample storage and a depth hand-off draw at
+/// their stored forms, and an unknown mode refuses by
+/// name. Hosts without Vulkan, or without the count, skip
+/// the drawing half.
 #[test]
 fn multisampled_targets_resolve_and_seed_on_vulkan() {
     assert_eq!(target_sample_count(0, false, false), Some(1));
     assert_eq!(target_sample_count(0, true, false), Some(1));
     assert_eq!(target_sample_count(1, true, false), Some(2));
     assert_eq!(target_sample_count(2, true, false), Some(4));
-    assert_eq!(target_sample_count(1, false, false), None);
-    assert_eq!(target_sample_count(2, false, false), None);
+    assert_eq!(target_sample_count(1, false, false), Some(2));
+    assert_eq!(target_sample_count(2, false, false), Some(4));
     assert_eq!(target_sample_count(3, true, false), None);
     assert_eq!(target_sample_count(2, false, true), Some(1));
     // The retained image is the resolved one either way, so
@@ -47,13 +47,27 @@ fn multisampled_targets_resolve_and_seed_on_vulkan() {
     };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
-    // The shapes with no exact spelling refuse whole.
+    // Raw-sample storage draws: the readback is the
+    // resolved picture at the raster extent.
     let mut raw = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
-    raw.target.as_mut().expect("target").multisample = 2;
-    assert_eq!(
-        renderer.draw_scene(&device, &raw, clear).expect("raw scene"),
-        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
-    );
+    {
+        let target = raw.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.stride_px = 16;
+    }
+    match renderer.draw_scene(&device, &raw, clear).expect("raw scene") {
+        GxmSceneOutcome::Drawn(pixels) => {
+            assert_eq!(pixels.len(), 8 * 4 * 4);
+            assert!(pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]));
+        }
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa) => {
+            eprintln!("device cannot carry raw 4x - skipping");
+            return;
+        }
+        GxmSceneOutcome::Ineligible(reason) => {
+            panic!("raw scene refused: {}", reason.as_str())
+        }
+    }
     let mut unknown = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     {
         let target = unknown.target.as_mut().expect("target");
@@ -74,12 +88,19 @@ fn multisampled_targets_resolve_and_seed_on_vulkan() {
     }
     stored.depth_addr = 0x4000;
     stored.zls_control = 0x4;
-    assert_eq!(
-        renderer
-            .draw_scene(&device, &stored, clear)
-            .expect("msaa depth store scene"),
-        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
-    );
+    match renderer
+        .draw_scene(&device, &stored, clear)
+        .expect("msaa depth store scene")
+    {
+        GxmSceneOutcome::Drawn(_) => {}
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa) => {
+            eprintln!("device cannot carry msaa depth - skipping");
+            return;
+        }
+        GxmSceneOutcome::Ineligible(reason) => {
+            panic!("msaa depth store refused: {}", reason.as_str())
+        }
+    }
 
     // A diagonal half-plane: its edge crosses texels, so a
     // resolved pass blends them and a single-sample pass
@@ -441,7 +462,7 @@ fn depth_intent_mirrors_the_wgpu_hand_off() {
     scene.depth_addr = 0x8000;
     // Neither bit: depth clears and nothing is kept.
     assert_eq!(
-        depth_intent(&scene, 8, 4, format, true),
+        depth_intent(&scene, 8, 4, format, 1, true),
         DepthIntent {
             load: None,
             store: None
@@ -451,7 +472,7 @@ fn depth_intent_mirrors_the_wgpu_hand_off() {
     scene.zls_control = 0x2 | 0x4;
     let key = depth_key(0x8000, 8, 4, format);
     assert_eq!(
-        depth_intent(&scene, 8, 4, format, true),
+        depth_intent(&scene, 8, 4, format, 1, true),
         DepthIntent {
             load: Some(key),
             store: Some(key)
@@ -461,7 +482,7 @@ fn depth_intent_mirrors_the_wgpu_hand_off() {
     // still stores to the scene's.
     scene.depth_load_addr = 0x9000;
     assert_eq!(
-        depth_intent(&scene, 8, 4, format, true),
+        depth_intent(&scene, 8, 4, format, 1, true),
         DepthIntent {
             load: Some(depth_key(0x9000, 8, 4, format)),
             store: Some(key),
@@ -471,7 +492,7 @@ fn depth_intent_mirrors_the_wgpu_hand_off() {
     // address included, exactly as the wgpu gates spell it.
     scene.depth_addr = 0;
     assert_eq!(
-        depth_intent(&scene, 8, 4, format, true),
+        depth_intent(&scene, 8, 4, format, 1, true),
         DepthIntent {
             load: None,
             store: None
@@ -481,7 +502,7 @@ fn depth_intent_mirrors_the_wgpu_hand_off() {
     // nothing.
     scene.depth_addr = 0x8000;
     assert_eq!(
-        depth_intent(&scene, 8, 4, format, false),
+        depth_intent(&scene, 8, 4, format, 1, false),
         DepthIntent {
             load: None,
             store: None
@@ -498,7 +519,7 @@ fn depth_intent_mirrors_the_wgpu_hand_off() {
     empty.depth_load_addr = 0;
     empty.zls_control = 0x2 | 0x4;
     assert_eq!(
-        depth_intent(&empty, 8, 4, format, true),
+        depth_intent(&empty, 8, 4, format, 1, true),
         DepthIntent {
             load: None,
             store: None
@@ -512,7 +533,7 @@ fn depth_intent_mirrors_the_wgpu_hand_off() {
     skipped.zls_control = 0x2 | 0x4;
     assert!(!scene_draws_anything(&skipped, 8, 4));
     assert_eq!(
-        depth_intent(&skipped, 8, 4, format, true),
+        depth_intent(&skipped, 8, 4, format, 1, true),
         DepthIntent {
             load: Some(key),
             store: Some(key)
@@ -523,7 +544,7 @@ fn depth_intent_mirrors_the_wgpu_hand_off() {
     // extent or format at the address is another surface.
     assert_ne!(depth_key(0x8000, 8, 8, format), key);
     assert_ne!(depth_key(0x8000, 8, 4, vk::Format::D24_UNORM_S8_UINT), key);
-    assert_eq!(depth_bytes(8, 4), 8 * 4 * 8);
+    assert_eq!(depth_bytes(8, 4, 1), 8 * 4 * 8);
 }
 
 #[test]

@@ -19,16 +19,19 @@ use super::*;
 /// the pictures stay comparable while it is set.
 pub(super) fn target_sample_count(
     multisample: u32,
-    msaa_downscale: bool,
+    _msaa_downscale: bool,
     no_multisample: bool,
 ) -> Option<u32> {
+    // The downscale bit names where the samples land -
+    // resolved into the surface or stored raw at the
+    // stored extent - never whether they rasterise.
     if no_multisample {
         return Some(1);
     }
     match multisample {
         0 => Some(1),
-        1 if msaa_downscale => Some(2),
-        2 if msaa_downscale => Some(4),
+        1 => Some(2),
+        2 => Some(4),
         _ => None,
     }
 }
@@ -793,6 +796,10 @@ pub(super) struct CachedSeed {
     /// F11F11F10 surface's unstored lane, exact as its
     /// CPU bytes always carried it.
     pub(super) alpha_fix: bool,
+    /// The seed contracts a stored raw-sample grid into
+    /// each sample instead of seeding every sample with
+    /// the resolved texel.
+    pub(super) raw: bool,
     pub(super) set_layout: vk::DescriptorSetLayout,
     pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,
@@ -1191,6 +1198,12 @@ pub(super) struct DepthSamplePlan {
     pub(super) source: vk::Image,
     pub(super) source_format: vk::Format,
     pub(super) convert: usize,
+    /// The retained surface's sample count: above one,
+    /// the conversion loads per sample - the stored grid
+    /// where `expand`, sample zero at the raster extent
+    /// otherwise.
+    pub(super) source_samples: u32,
+    pub(super) expand: bool,
 }
 
 /// One colour conversion planned whole: a surface through
@@ -1203,6 +1216,16 @@ pub(super) enum ColourSamplePlan {
         source: ColourRef,
         gamma: bool,
         convert: usize,
+    },
+    /// A window of this scene's own colour target,
+    /// converted out of the attachment: before the pass
+    /// from its found contents, or in a cut before each
+    /// reader from the live attachment.
+    SelfWindow {
+        spec: ColourConvertSpec,
+        gamma: bool,
+        convert: usize,
+        source: SelfWindowSource,
     },
     Byte {
         copies: Vec<ByteCopy>,
@@ -1220,7 +1243,7 @@ impl ColourSamplePlan {
     /// run past it by their last row's padding.
     pub(super) fn scratch_bytes(&self, width: u32, height: u32) -> u64 {
         match self {
-            Self::Shader { .. } => 0,
+            Self::Shader { .. } | Self::SelfWindow { .. } => 0,
             Self::Byte {
                 copies,
                 row_bytes,
@@ -1344,6 +1367,11 @@ impl CachedColourConvert {
 pub(super) struct CachedDepthConvert {
     pub(super) spec: DepthSampleSpec,
     pub(super) format: vk::Format,
+    /// The source surface's sample count and whether the
+    /// descriptor names its stored grid: both change the
+    /// conversion shader's load.
+    pub(super) samples: u32,
+    pub(super) expand: bool,
     pub(super) set_layout: vk::DescriptorSetLayout,
     pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,
@@ -1397,6 +1425,9 @@ pub(super) struct PlannedDraw {
     /// The draw reads the destination colour: execution
     /// copies the attachment before it and binds the copy.
     pub(super) needs_dest: bool,
+    /// Live self-window textures to refill from the
+    /// attachment in a cut before this draw.
+    pub(super) self_refills: Vec<usize>,
 }
 
 /// What a scene's colour target starts from: a clear, the
@@ -1428,21 +1459,35 @@ impl ColourStart {
 }
 
 /// One retained depth-stencil surface's identity: guest depth
-/// address, extent and the Vulkan depth format it was stored in.
-/// A load at another extent or format is another surface, not a
-/// reinterpretation of this one.
-pub(super) type DepthKey = (u32, u32, u32, i32);
+/// address, raster extent, the Vulkan depth format it was
+/// stored in and its sample count. A load at another extent,
+/// format or count is another surface, not a reinterpretation
+/// of this one: per-sample depth has no exact spelling at a
+/// different count.
+pub(super) type DepthKey = (u32, u32, u32, i32, u32);
 
+#[cfg(test)]
 pub(super) fn depth_key(addr: u32, width: u32, height: u32, format: vk::Format) -> DepthKey {
-    (addr, width, height, format.as_raw())
+    depth_key_samples(addr, width, height, format, 1)
+}
+
+pub(super) fn depth_key_samples(
+    addr: u32,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    samples: u32,
+) -> DepthKey {
+    (addr, width, height, format.as_raw(), samples)
 }
 
 /// Estimated retained size of one depth-stencil surface, at the
 /// widest format this renderer chooses: the cap accounting only,
 /// never a guest layout claim.
-pub(super) fn depth_bytes(width: u32, height: u32) -> usize {
+pub(super) fn depth_bytes(width: u32, height: u32, samples: u32) -> usize {
     (width as usize)
         .saturating_mul(height as usize)
+        .saturating_mul(samples.max(1) as usize)
         .saturating_mul(8)
 }
 
@@ -1475,6 +1520,7 @@ pub(super) fn depth_intent(
     width: u32,
     height: u32,
     format: vk::Format,
+    samples: u32,
     zls_on: bool,
 ) -> DepthIntent {
     if !zls_on || scene.depth_addr == 0 || scene.draws.is_empty() {
@@ -1489,10 +1535,11 @@ pub(super) fn depth_intent(
         } else {
             scene.depth_addr
         };
-        depth_key(from, width, height, format)
+        depth_key_samples(from, width, height, format, samples)
     });
     let store =
-        (scene.zls_control & 0x4 != 0).then(|| depth_key(scene.depth_addr, width, height, format));
+        (scene.zls_control & 0x4 != 0)
+            .then(|| depth_key_samples(scene.depth_addr, width, height, format, samples));
     DepthIntent { load, store }
 }
 
@@ -1541,12 +1588,15 @@ pub(super) struct DepthEntry<T> {
 pub(super) fn depth_guest_bytes(key: DepthKey) -> u64 {
     (key.1 as u64)
         .saturating_mul(key.2 as u64)
+        .saturating_mul(u64::from(key.4.max(1)))
         .saturating_mul(4)
 }
 
 /// A retained surface's stencil plane extent: one byte a texel.
 pub(super) fn stencil_guest_bytes(key: DepthKey) -> u64 {
-    (key.1 as u64).saturating_mul(key.2 as u64)
+    (key.1 as u64)
+        .saturating_mul(key.2 as u64)
+        .saturating_mul(u64::from(key.4.max(1)))
 }
 
 /// Whether either plane of the surface `key` and `stencil_addr`
@@ -1897,6 +1947,7 @@ pub(super) fn depth_store_range(scene: &RenderScene, zls_on: bool) -> Option<(u3
         scene.depth_addr,
         (target.width as u64)
             .saturating_mul(target.height as u64)
+            .saturating_mul(u64::from(scene_samples(target)))
             .saturating_mul(4),
     ))
 }
@@ -1938,6 +1989,14 @@ pub(super) fn depth_writeback_plan(
         return None;
     }
     let target = scene.target.as_ref()?;
+    // A multisampled store's guest planes hold raw
+    // samples; reading them back exact needs the
+    // per-sample expansion, so the writeback stays
+    // single-sample and the retained image is the
+    // hand-off.
+    if scene_samples(target) > 1 {
+        return None;
+    }
     let (width, height) = (target.width, target.height);
     if width == 0
         || height == 0
@@ -1985,10 +2044,13 @@ pub(super) fn depth_store_ranges(scene: &RenderScene, zls_on: bool) -> Option<[(
     depth_store_range(scene, zls_on)?;
     let target = scene.target.as_ref()?;
     let stride = (((scene.zls_control >> 3) & 0xff) + 1) * 32;
+    // Rows land at the stored height: a multisampled
+    // plane's rows are sample rows.
+    let (_, scale_y) = sample_scale_for_count(scene_samples(target));
     let rows = |sample: u64| {
         (stride as u64)
             .saturating_mul(sample)
-            .saturating_mul(target.height as u64)
+            .saturating_mul(u64::from(target.height) * u64::from(scale_y))
     };
     let (depth_sample, stencil) = match scene.zls_control & 0x07EE_E000 {
         0x0002_2000 => (0, true),
@@ -2039,7 +2101,7 @@ pub(super) fn depth_writeback_superseded(
                 && planes.iter().any(|&(addr, range)| {
                     ranges_overlap(
                         target.data_addr,
-                        surface_bytes(target.stride_px, target.width, target.height, target.format),
+                        target_bytes(target),
                         addr,
                         range,
                     )
@@ -2265,11 +2327,14 @@ pub(super) fn exact_depth_sample(
 ) -> Option<DepthSampleSpec> {
     let spec = depth_sample_shape(texture, false)?;
     let target = earlier.target.as_ref()?;
-    if earlier.depth_addr == 0
-        || texture.width != target.width
-        || texture.height != target.height
-        || texture.data_addr == target.data_addr
-    {
+    // The descriptor names the plane at its raster
+    // extent or, under multisampling, at the stored
+    // sample grid; both spell the retained surface.
+    let (scale_x, scale_y) = sample_scale_for_count(scene_samples(target));
+    let raster = texture.width == target.width && texture.height == target.height;
+    let stored = texture.width == target.width.saturating_mul(scale_x)
+        && texture.height == target.height.saturating_mul(scale_y);
+    if earlier.depth_addr == 0 || !(raster || stored) || texture.data_addr == target.data_addr {
         return None;
     }
     let plane_addr = match spec.plane {
@@ -2295,10 +2360,17 @@ pub(super) fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
         if let Some(target) = scene.target.as_ref()
             && scene.depth_addr != 0
         {
+            let (scale_x, scale_y) = sample_scale_for_count(scene_samples(target));
             let plane = |addr: u32, plane: DepthPlane| {
                 addr != 0
                     && addr != target.data_addr
-                    && later.contains(&(addr, target.width, target.height, plane))
+                    && (later.contains(&(addr, target.width, target.height, plane))
+                        || later.contains(&(
+                            addr,
+                            target.width.saturating_mul(scale_x),
+                            target.height.saturating_mul(scale_y),
+                            plane,
+                        )))
             };
             flags[index] = plane(scene.depth_addr, DepthPlane::Depth)
                 || plane(scene.stencil_addr, DepthPlane::Stencil);
@@ -2350,7 +2422,11 @@ pub(super) fn depth_sample_lookup<'a, T>(
                 DepthPlane::Depth => key.0,
                 DepthPlane::Stencil => entry.stencil_addr,
             };
-            (plane_addr == addr && plane_addr != 0 && key.1 == width && key.2 == height)
+            let (scale_x, scale_y) = sample_scale_for_count(key.4);
+            let raster = key.1 == width && key.2 == height;
+            let stored = key.1.saturating_mul(scale_x) == width
+                && key.2.saturating_mul(scale_y) == height;
+            (plane_addr == addr && plane_addr != 0 && (raster || stored))
                 .then_some((*key, &entry.payload))
         })
     };
@@ -2396,19 +2472,29 @@ pub(super) fn depth_convert_routing(spec: DepthSampleSpec) -> String {
 /// depth - the clip fixup writes the viewport mapping, not a
 /// range remap - so no re-encoding stands between the
 /// attachment and the sample.
-pub(super) fn depth_convert_wgsl(spec: DepthSampleSpec) -> String {
+pub(super) fn depth_convert_wgsl(spec: DepthSampleSpec, samples: u32, expand: bool) -> String {
+    // A multisampled source loads per sample: the stored
+    // grid's own sample where the descriptor names it,
+    // sample zero at the raster extent otherwise.
+    let (scale_x, scale_y) = sample_scale_for_count(samples);
     let mut wgsl = String::new();
     if spec.needs_depth() {
-        wgsl.push_str(
+        wgsl.push_str(if samples > 1 {
+            "@group(0) @binding(0) var depth_tex: texture_depth_multisampled_2d;
+"
+        } else {
             "@group(0) @binding(0) var depth_tex: texture_depth_2d;
-",
-        );
+"
+        });
     }
     if spec.needs_stencil() {
-        wgsl.push_str(
+        wgsl.push_str(if samples > 1 {
+            "@group(0) @binding(1) var stencil_tex: texture_multisampled_2d<u32>;
+"
+        } else {
             "@group(0) @binding(1) var stencil_tex: texture_2d<u32>;
-",
-        );
+"
+        });
     }
     wgsl.push_str(
         "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -2416,12 +2502,25 @@ pub(super) fn depth_convert_wgsl(spec: DepthSampleSpec) -> String {
              return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
          }
          @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-             let at = vec2<i32>(pos.xy);
 ",
     );
+    if expand && samples > 1 {
+        wgsl.push_str(&format!(
+            "    let grid = vec2<u32>(pos.xy);
+             let at = vec2<i32>(grid / vec2<u32>({scale_x}u, {scale_y}u));
+             let sample = (grid.y % {scale_y}u) * {scale_x}u + (grid.x % {scale_x}u);
+"
+        ));
+    } else {
+        wgsl.push_str(
+            "    let at = vec2<i32>(pos.xy);
+             let sample = 0u;
+",
+        );
+    }
     if spec.needs_depth() {
         wgsl.push_str(
-            "    let d = textureLoad(depth_tex, at, 0);
+            "    let d = textureLoad(depth_tex, at, sample);
 ",
         );
         if spec.base_format == 0x15 {
@@ -2433,7 +2532,7 @@ pub(super) fn depth_convert_wgsl(spec: DepthSampleSpec) -> String {
     }
     if spec.needs_stencil() {
         wgsl.push_str(
-            "    let s = f32(textureLoad(stencil_tex, at, 0).r) / 255.0;
+            "    let s = f32(textureLoad(stencil_tex, at, sample).r) / 255.0;
 ",
         );
     }
@@ -2491,6 +2590,22 @@ pub(super) struct PlannedScene {
     /// The attachments' sample count: 1, or the guest's exact
     /// 2x/4x, resolving into the retained colour image.
     pub(super) samples: u32,
+    /// The colour surface's stored extent: the raw
+    /// sample grid where `raw_msaa`, the raster extent
+    /// otherwise. The retained image, the seed and the
+    /// guest range all name it.
+    pub(super) stored_width: u32,
+    pub(super) stored_height: u32,
+    /// The surface stores raw samples: the pass resolves
+    /// into the pooled picture and expands per sample
+    /// into the retained image at the stored extent.
+    pub(super) raw_msaa: bool,
+    /// The expansion pipeline index a raw pass retaining
+    /// its surface expands through, where it retains.
+    pub(super) expand: Option<usize>,
+    /// Self-window textures converted from the attachment
+    /// as found, before the pass.
+    pub(super) self_start: Vec<usize>,
     /// Destination reads in this scene read the colour
     /// attachment as an input attachment instead of
     /// splitting the pass for a copy.
@@ -2624,6 +2739,7 @@ pub(super) struct GxmState {
     pub(super) sampled_depth: DepthStore<DepthImage>,
     pub(super) depth_converts: Vec<CachedDepthConvert>,
     pub(super) colour_converts: Vec<CachedColourConvert>,
+    pub(super) expands: Vec<CachedExpand>,
     /// Uploaded texture images retained across scenes.
     pub(super) textures: TextureCache<CachedTextureImage>,
     /// Repacked vertices and clamped indices retained
@@ -2666,6 +2782,9 @@ impl Drop for GxmState {
         }
         for convert in &self.colour_converts {
             convert.destroy(device);
+        }
+        for expand in &self.expands {
+            expand.destroy(device);
         }
         for texture in self.textures.drain() {
             texture.destroy(device);

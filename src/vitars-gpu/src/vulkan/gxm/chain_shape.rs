@@ -29,7 +29,10 @@ pub(super) fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32)
 /// the depth extent it rasterised at, else its colour
 /// target's.
 pub(super) fn plane_extent(scene: &RenderScene) -> (u32, u32) {
-    scene
+    // The stored plane extent: a multisampled plane's
+    // guest rows are sample rows, whichever way the
+    // colour surface stores its own samples.
+    let (width, height) = scene
         .depth_extent
         .or_else(|| {
             scene
@@ -37,7 +40,13 @@ pub(super) fn plane_extent(scene: &RenderScene) -> (u32, u32) {
                 .as_ref()
                 .map(|target| (target.width, target.height))
         })
-        .unwrap_or((1, 1))
+        .unwrap_or((1, 1));
+    let samples = scene.target.as_ref().map_or(1, scene_samples);
+    let (scale_x, scale_y) = sample_scale_for_count(samples);
+    (
+        width.saturating_mul(scale_x),
+        height.saturating_mul(scale_y),
+    )
 }
 
 /// The earlier surfaces an overlay judgement weighed, in
@@ -482,6 +491,7 @@ pub(super) fn chain_shape_counted(
         // identity (Arc, stage, slot) names the descriptor
         // exactly. The Arc clone pins the identity for the
         // chain; a descriptor no draw shares simply misses.
+        let mut drawn = DrawnRects::default();
         for draw in &scene.draws {
             if first.is_some() {
                 work += 1;
@@ -491,6 +501,7 @@ pub(super) fn chain_shape_counted(
                 }
             }
             let Some(gxp) = draw.gxp.as_ref() else {
+                drawn.push_draw(draw, target.width, target.height);
                 continue;
             };
             for (vertex, bound_textures) in [(false, &gxp.textures), (true, &gxp.vertex_textures)]
@@ -509,6 +520,24 @@ pub(super) fn chain_shape_counted(
                         vertex,
                         slot,
                     );
+                    // A window this pass wrote, or reads
+                    // under its own pixels, converts from
+                    // its own attachment: no earlier
+                    // surface claims it, whatever the
+                    // overlay could spell. The verdict
+                    // varies by draw, so it stands outside
+                    // the memo.
+                    if self_window_wins(
+                        &bound.tex,
+                        target,
+                        scene_samples(target),
+                        ColourKind::of(target),
+                        false,
+                        &drawn,
+                        draw,
+                    ) {
+                        continue;
+                    }
                     let claimed = match memo.get(&key) {
                         Some(claimed) => *claimed,
                         None => {
@@ -538,6 +567,7 @@ pub(super) fn chain_shape_counted(
                     }
                 }
             }
+            drawn.push_draw(draw, target.width, target.height);
         }
         // A memory window naming an earlier pass's surface
         // reads bytes that pass rendered on the GPU, not the
@@ -569,12 +599,7 @@ pub(super) fn chain_shape_counted(
                         && window_overlaps(
                             window,
                             target.data_addr,
-                            surface_bytes(
-                                target.stride_px,
-                                target.width,
-                                target.height,
-                                target.format,
-                            ),
+                            target_bytes(target),
                         )
                 });
                 if depth_overlap || colour_overlap {
@@ -611,15 +636,16 @@ pub(super) fn chain_shape_counted(
         drew.push(target.data_addr != 0 && draws_anything);
         ranges.push((
             target.data_addr,
-            surface_bytes(target.stride_px, target.width, target.height, target.format),
+            target_bytes(target),
         ));
         if let Some((addr, range)) = depth_store_range(scene, crate::gpu_state::zls_on()) {
             mark_superseded(&ranges, &mut live, addr, range);
+            let (plane_width, plane_height) = plane_extent(scene);
             mark_superseded(
                 &ranges,
                 &mut live,
                 scene.stencil_addr,
-                (target.width as u64).saturating_mul(target.height as u64),
+                (plane_width as u64).saturating_mul(plane_height as u64),
             );
         }
     }
@@ -654,9 +680,10 @@ pub(super) fn chain_shape_counted(
 /// names again: the composition the GPU image seeds
 /// whole, with no overlay reinterpretation.
 fn exact_identity(surface: TargetSurface, target: &RttTarget) -> bool {
+    let (width, height) = stored_extent(target);
     surface.addr == target.data_addr
-        && surface.width == target.width
-        && surface.height == target.height
+        && surface.width == width
+        && surface.height == height
         && surface.stride_px == target.stride_px
         && surface.format == target.format
         && surface.gamma == target.gamma
@@ -680,11 +707,12 @@ enum SeedNeed {
 /// change what the pass loads.
 fn target_tight_descriptor(target: &RttTarget) -> GxmTexture {
     let bpp = crate::gpu_state::gxm_color_bytes_per_pixel(target.format).unwrap_or(4);
+    let (width, height) = stored_extent(target);
     GxmTexture {
         key: 0,
         data_addr: target.data_addr,
-        width: target.width,
-        height: target.height,
+        width,
+        height,
         faces: 1,
         rgba: Texels::ready(Vec::new()),
         texel: if bpp == 8 {
@@ -701,7 +729,7 @@ fn target_tight_descriptor(target: &RttTarget) -> GxmTexture {
         },
         swizzle: 0,
         guest_bytes_unwritten: false,
-        row_bytes: target.stride_px.max(target.width).saturating_mul(bpp),
+        row_bytes: target.stride_px.max(width).saturating_mul(bpp),
         min_filter_linear: false,
         mag_filter_linear: false,
         addr_mode_u: 2,
@@ -748,7 +776,7 @@ fn seed_need(target: &RttTarget, earlier: &[(TargetSurface, bool)]) -> SeedNeed 
         // rows: the steady pass pays the cheap test.
         if !ranges_overlap(
             target.data_addr,
-            surface_bytes(target.stride_px, target.width, target.height, target.format),
+            target_bytes(target),
             surface.addr,
             surface_bytes(
                 surface.stride_px,
@@ -762,9 +790,10 @@ fn seed_need(target: &RttTarget, earlier: &[(TargetSurface, bool)]) -> SeedNeed 
         if !surface_tight_intersects_descriptor(&tight, surface) {
             continue;
         }
+        let (stored_width, stored_height) = stored_extent(target);
         let reformat = surface.addr == target.data_addr
-            && surface.width == target.width
-            && surface.height == target.height
+            && surface.width == stored_width
+            && surface.height == stored_height
             && surface.stride_px == target.stride_px;
         if reformat {
             if need == SeedNeed::None {
@@ -912,7 +941,7 @@ const DRY_RUN_MAX_BINDINGS: usize = 32_768;
 /// state's, as planning spells it.
 pub(super) fn dry_run_refusals(
     scenes: &[RenderScene],
-    retain_depth: &[bool],
+    _retain_depth: &[bool],
     scene_offset: usize,
 ) -> Vec<(IneligibleReason, String, String)> {
     // (reason, key, first detail, count), indexed by
@@ -941,10 +970,11 @@ pub(super) fn dry_run_refusals(
             );
             continue;
         };
+        let (stored_width, stored_height) = stored_extent(target);
         if target.width == 0
             || target.height == 0
-            || target.width > vitars_platform::gpu::MAX_SURFACE_EXTENT
-            || target.height > vitars_platform::gpu::MAX_SURFACE_EXTENT
+            || stored_width > vitars_platform::gpu::MAX_SURFACE_EXTENT
+            || stored_height > vitars_platform::gpu::MAX_SURFACE_EXTENT
         {
             push(
                 IneligibleReason::ResourceLimit,
@@ -969,47 +999,12 @@ pub(super) fn dry_run_refusals(
                     no_multisample(),
                 )
             };
-            match samples {
-                None => push(
+            if samples.is_none() {
+                push(
                     IneligibleReason::TargetMsaa,
                     format!("target [{}]", target_shape_key(target)),
                     format!("scene {index} target [{}]", target_shape(target)),
-                ),
-                Some(samples) if samples > 1 => {
-                    let intent = depth_intent(
-                        scene,
-                        target.width,
-                        target.height,
-                        vk::Format::D32_SFLOAT_S8_UINT,
-                        crate::gpu_state::zls_on(),
-                    );
-                    let depth_sample_store = retain_depth.get(at).copied().unwrap_or(false)
-                        && intent.store.is_none()
-                        && scene.depth_addr != 0
-                        && !scene.draws.is_empty();
-                    if intent.load.is_some() || intent.store.is_some() || depth_sample_store {
-                        push(
-                            IneligibleReason::TargetMsaa,
-                            format!(
-                                "msaa-depth-hand-off samples {} zls {:#x} retain_depth {} target [{}]",
-                                samples,
-                                scene.zls_control,
-                                retain_depth.get(at).copied().unwrap_or(false),
-                                target_shape_key(target)
-                            ),
-                            format!(
-                                "scene {index} msaa-depth-hand-off samples {} depth {:#x} stencil {:#x} zls {:#x} retain_depth {} target [{}]",
-                                samples,
-                                scene.depth_addr,
-                                scene.stencil_addr,
-                                scene.zls_control,
-                                retain_depth.get(at).copied().unwrap_or(false),
-                                target_shape(target)
-                            ),
-                        );
-                    }
-                }
-                Some(_) => {}
+                );
             }
         }
         for (draw_index, draw) in scene.draws.iter().enumerate() {
@@ -1216,7 +1211,7 @@ fn judge_claimed_texture(
                 texture.data_addr,
                 texture_bytes,
                 target.data_addr,
-                surface_bytes(target.stride_px, target.width, target.height, target.format),
+                target_bytes(target),
             )
         })
     });
@@ -1677,8 +1672,12 @@ pub(super) fn substitute_rendered<'a>(
     let mut direct: DirectBinds = Vec::new();
     let mut actions: Vec<(usize, bool, usize, Action)> = Vec::new();
     let mut clone_needed = false;
+    let mut drawn = DrawnRects::default();
     for (draw_index, draw) in scene.draws.iter().enumerate() {
         let Some(gxp) = draw.gxp.as_ref() else {
+            if let Some(target) = scene.target.as_ref() {
+                drawn.push_draw(draw, target.width, target.height);
+            }
             continue;
         };
         if gxp
@@ -1698,6 +1697,27 @@ pub(super) fn substitute_rendered<'a>(
         for (vertex, bound_textures) in [(false, &gxp.textures), (true, &gxp.vertex_textures)] {
             for (binding_index, bound) in bound_textures.iter().enumerate() {
                 let tex = &bound.tex;
+                // A window of this pass's own target the
+                // pass wrote, or reads under its own
+                // pixels, converts from the attachment:
+                // no earlier answer substitutes for it,
+                // and the descriptor keeps the window
+                // geometry planning judges by.
+                if let Some(target) = scene.target.as_ref()
+                    && self_window_wins(
+                        tex,
+                        target,
+                        scene_samples(target),
+                        ColourKind::of(target),
+                        false,
+                        &drawn,
+                        draw,
+                    )
+                {
+                    direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
+                    actions.push((draw_index, vertex, binding_index, Action::Leave));
+                    continue;
+                }
                 // A depth or stencil plane descriptor is a
                 // colour sample only when it names a colour
                 // target exactly, at its base: a U8 surface's
@@ -1779,6 +1799,7 @@ pub(super) fn substitute_rendered<'a>(
                     .or_else(|| overlay_memo.get(&overlay_key(true, tex)))
                 {
                     clone_needed = true;
+                    direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
                     actions.push((
                         draw_index,
                         vertex,
@@ -2110,9 +2131,13 @@ pub(super) fn substitute_rendered<'a>(
                 };
                 if matches!(action, Action::Cpu(_)) {
                     clone_needed = true;
+                    direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
                 }
                 actions.push((draw_index, vertex, binding_index, action));
             }
+        }
+        if let Some(target) = scene.target.as_ref() {
+            drawn.push_draw(draw, target.width, target.height);
         }
     }
     if !clone_needed {

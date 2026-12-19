@@ -32,10 +32,20 @@
 //! colour and depth attachments at exactly that count and
 //! resolves into the retained image; a composition load seeds
 //! every sample with the retained colour first, so uncovered
-//! texels keep it. A multisampled surface storing raw samples,
-//! and a depth hand-off or sampled-depth retention under
-//! multisampling - whose per-sample depth this path cannot
-//! retain exactly - refuse whole by name. Guest-memory windows bind as the
+//! texels keep it. A multisampled surface storing raw samples
+//! keeps them at the stored extent - 2x2 texels a raster texel
+//! at 4x, 2x1 at 2x - in its retained image, expanded per
+//! sample after the pass and contracted back on a composition
+//! load, so a later descriptor sampling the raw grid binds it
+//! exactly; a depth hand-off or sampled-depth retention under
+//! multisampling retains the per-sample depth image keyed by
+//! its sample count. A draw sampling a window of its own
+//! pass's target converts that window out of the attachment:
+//! as the pass found it where the window lies under the
+//! reader or nothing wrote it, live in a cut before the reader
+//! where an earlier draw wrote it, and an earlier surface's
+//! answer stands where the pass neither wrote nor covers it.
+//! Guest-memory windows bind as the
 //! wgpu chain binds them - header vec4s plus the captured
 //! bytes, uniform or read-only storage as the linked module
 //! declares, per-draw extents for a fragment set no static
@@ -68,6 +78,7 @@ use crate::gxm::{
     gxm_viewport_depth, inject_clip_fixup, measure_clip, mips_for_texture, no_multisample,
     read_attr_component,
 };
+use crate::gpu_state::{self_window_sampling, self_window_scene_start};
 
 use super::draw::{
     check_target_extent, create_image, create_image_layers, create_image_mutable,
@@ -85,10 +96,9 @@ pub enum IneligibleReason {
     NoTarget,
 
     /// The target's multisample mode has no exact spelling
-    /// here: an unknown mode, a multisampled surface storing
-    /// raw samples rather than the downscale resolve, a count
-    /// this device cannot attach, or a depth hand-off under
-    /// multisampling.
+    /// here: an unknown mode, a count this device cannot
+    /// attach or sample per-sample, or a depth load naming
+    /// a surface retained at another sample count.
     TargetMsaa,
     /// The scene loads, stores or samples depth-stencil, but
     /// this device cannot transfer or sample the chosen depth
@@ -187,6 +197,12 @@ pub struct GxmChainTarget {
     pub stride_px: u32,
     pub format: u32,
     pub gamma: bool,
+    /// The surface stores raw multisamples in guest
+    /// memory at the stored extent, not the resolved
+    /// picture `width` x `height` names: `rgba` is that
+    /// resolved picture for presentation, never bytes a
+    /// writeback may land in the raw sample grid.
+    pub raw_msaa: bool,
     /// Attachment bytes, tight rows: RGBA8, RGBA16F halves or
     /// raw64 register words by the surface's kind. Filled for
     /// the final target and for a latest target a small
@@ -411,11 +427,13 @@ mod descriptor_sets;
 mod dest_input;
 mod live_state;
 mod mem_window;
+mod msaa_raw;
 mod pipeline_cache;
 mod resource_pool;
 mod retained_colour;
 mod scene_plan;
 mod scene_submit;
+mod self_window;
 mod state;
 mod target_sample;
 mod texture_cache;
@@ -427,14 +445,19 @@ use chain_shape::*;
 use colour_convert::colour_convert_pipeline;
 #[cfg(test)]
 use colour_convert::colour_convert_wgsl;
+use depth_plan::depth_sampleable;
+#[cfg(test)]
+use depth_plan::sampled_counts_carry;
 use descriptor_sets::*;
 use dest_input::*;
 use live_state::*;
 use mem_window::*;
+use msaa_raw::*;
 use pipeline_cache::*;
 use resource_pool::*;
 use retained_colour::*;
 use scene_submit::*;
+use self_window::*;
 use state::*;
 use target_sample::*;
 use texture_cache::*;

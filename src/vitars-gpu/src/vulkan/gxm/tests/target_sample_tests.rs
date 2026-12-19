@@ -139,6 +139,7 @@ fn chain_shape_and_substitution_are_exact() {
         stride_px: 8,
         format: 0,
         gamma: false,
+        raw_msaa: false,
         rgba: [255, 0, 0, 255].repeat(32).into(),
         depth_writeback: None,
         final_image: None,
@@ -500,6 +501,7 @@ fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
             stride_px: 720,
             format: 0x1100_0000,
             gamma: false,
+            raw_msaa: false,
             rgba: raw_bytes.clone().into(),
             depth_writeback: None,
             final_image: None,
@@ -511,6 +513,7 @@ fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
             stride_px: 720,
             format: 0,
             gamma: true,
+            raw_msaa: false,
             rgba: reformatted_bytes.clone().into(),
             depth_writeback: None,
             final_image: None,
@@ -773,6 +776,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
         stride_px: 720,
         format: 0x1100_0000,
         gamma: false,
+        raw_msaa: false,
         rgba: vec![7; 720 * 408 * 8].into(),
         depth_writeback: None,
         final_image: None,
@@ -1134,6 +1138,7 @@ fn a_plane_shaped_colour_sample_substitutes_its_target() {
         stride_px: 8,
         format: 0x8080_0000,
         gamma: false,
+        raw_msaa: false,
         rgba: (0..32).flat_map(|v| [v, 9, 9, 9]).collect::<Vec<u8>>().into(),
         depth_writeback: None,
         final_image: None,
@@ -1297,7 +1302,7 @@ fn depth_sampling_shape_and_conversion_are_exact() {
         };
         assert_eq!(depth_convert_routing(spec), routing);
         assert!(
-            wgsl_to_spirv(&depth_convert_wgsl(spec)).is_ok(),
+            wgsl_to_spirv(&depth_convert_wgsl(spec, 1, false)).is_ok(),
             "conversion for base {base:#x} selector {selector} translates"
         );
     }
@@ -1917,7 +1922,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
         ConvertSupport::default(),
     )
     .expect("reconstructed sub-rectangle");
-    assert!(direct.is_empty());
+    assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
     let bound_tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
     assert!(bound_tex
         .rgba

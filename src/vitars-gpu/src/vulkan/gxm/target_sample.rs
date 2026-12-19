@@ -38,6 +38,7 @@
 
 use vitars_platform::gpu::{GxmTexture, RttTarget, TexelSeam, Texels};
 
+use super::msaa_raw::stored_extent;
 use super::state::ColourKind;
 use crate::gxm::{f32_to_half, half_to_f32, mips_for_texture};
 
@@ -171,10 +172,14 @@ pub(super) struct TargetSurface {
 
 impl From<&RttTarget> for TargetSurface {
     fn from(target: &RttTarget) -> Self {
+        // The surface identity is the stored extent: a
+        // raw multisample target's guest surface is its
+        // sample grid, not its raster extent.
+        let (width, height) = stored_extent(target);
         Self {
             addr: target.data_addr,
-            width: target.width,
-            height: target.height,
+            width,
+            height,
             stride_px: target.stride_px,
             format: target.format,
             gamma: target.gamma,
@@ -689,6 +694,26 @@ pub(super) fn convert_spec(
     texture: &GxmTexture,
     surface: &TargetSurface,
 ) -> Option<super::retained_colour::ColourConvertSpec> {
+    convert_spec_inner(texture, surface, false)
+}
+
+/// [`convert_spec`] for a window of the reader's own
+/// target, where the sampler is known not to be a cube:
+/// a square window converts, the cube-replication
+/// ambiguity the square refusal guards being ruled out
+/// by the binding itself.
+pub(super) fn convert_spec_window(
+    texture: &GxmTexture,
+    surface: &TargetSurface,
+) -> Option<super::retained_colour::ColourConvertSpec> {
+    convert_spec_inner(texture, surface, true)
+}
+
+fn convert_spec_inner(
+    texture: &GxmTexture,
+    surface: &TargetSurface,
+    allow_square: bool,
+) -> Option<super::retained_colour::ColourConvertSpec> {
     let kind = kind_of(
         surface.addr,
         surface.width,
@@ -703,7 +728,7 @@ pub(super) fn convert_spec(
         || texture.texel != TexelSeam::Rgba8
         || texture.width == 0
         || texture.height == 0
-        || texture.width == texture.height
+        || (!allow_square && texture.width == texture.height)
         || texture.faces != 1
         || texture.compressed.is_some()
         || texture.planar_yuv.is_some()
@@ -1018,7 +1043,8 @@ pub(super) fn target_descriptor(target: &RttTarget) -> Option<GxmTexture> {
     // The guest pitch, as the surface geometry spells
     // it: a stride under the width still lays its rows
     // a tight row apart.
-    let row_bytes = target.stride_px.max(target.width).checked_mul(guest_bpp)?;
+    let (stored_width, stored_height) = stored_extent(target);
+    let row_bytes = target.stride_px.max(stored_width).checked_mul(guest_bpp)?;
     let (tex_format, exact) =
         vitars_platform::gpu::color_format_to_texture_format(target.format);
     if !exact {
@@ -1028,8 +1054,8 @@ pub(super) fn target_descriptor(target: &RttTarget) -> Option<GxmTexture> {
     Some(GxmTexture {
         key: 0,
         data_addr: target.data_addr,
-        width: target.width,
-        height: target.height,
+        width: stored_width,
+        height: stored_height,
         faces: 1,
         rgba: Texels::ready(Vec::new()),
         texel: match base_format {
@@ -1075,13 +1101,14 @@ pub(super) fn overlay_seed_bytes(
     if kind == ColourKind::Raw64 {
         descriptor.swizzle = 0;
     }
+    let (stored_width, stored_height) = stored_extent(target);
     if kind != ColourKind::Float16 {
         let bytes = overlay_sample_bytes(&descriptor, surfaces)?;
-        return (bytes.len() as u64 == kind.readback_size(target.width, target.height))
+        return (bytes.len() as u64 == kind.readback_size(stored_width, stored_height))
             .then_some(bytes);
     }
     let (guest_rows, desc_bpp) = overlay_guest_rows(&descriptor, surfaces)?;
-    let texels = (target.width as usize).checked_mul(target.height as usize)?;
+    let texels = (stored_width as usize).checked_mul(stored_height as usize)?;
     let mut out = zeroed(texels.checked_mul(kind.bytes_per_texel())?)?;
     for (guest, at) in guest_rows
         .chunks_exact(desc_bpp)

@@ -1289,7 +1289,10 @@ fn pooled_scene_resources_fit_only_their_exact_shape() {
         samples: 1,
         colour_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
         depth_usage: vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+        msaa_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
         seed: false,
+        seed_width: 720,
+        seed_height: 408,
         dest: false,
         render_pass: vk::RenderPass::null(),
     };

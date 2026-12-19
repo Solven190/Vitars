@@ -32,6 +32,7 @@ impl GxmSceneRenderer {
                 sampled_depth: DepthStore::new(),
                 depth_converts: Vec::new(),
                 colour_converts: Vec::new(),
+                expands: Vec::new(),
                 textures: TextureCache::new(TEXTURE_CACHE_CAP_BYTES),
                 vertices: VertexCache::new(),
                 pipeline_cache,
@@ -584,16 +585,18 @@ impl GxmSceneRenderer {
         let whole = match &start {
             ColourStart::Clear(_) => true,
             ColourStart::LoadCpu(pixels) => scene.target.as_ref().is_some_and(|target| {
-                (target.width as usize)
-                    .checked_mul(target.height as usize)
+                let (stored_width, stored_height) = stored_extent(target);
+                (stored_width as usize)
+                    .checked_mul(stored_height as usize)
                     .and_then(|texels|
                         texels.checked_mul(ColourKind::of(target).bytes_per_texel())
                     )
                     .is_some_and(|bytes| bytes == pixels.len())
             }),
             ColourStart::LoadGpu(colour) => scene.target.as_ref().is_some_and(|target| {
-                colour.width == target.width
-                    && colour.height == target.height
+                let (stored_width, stored_height) = stored_extent(target);
+                colour.width == stored_width
+                    && colour.height == stored_height
                     && colour.kind == ColourKind::of(target)
             }),
         };
@@ -788,14 +791,20 @@ impl GxmSceneRenderer {
                     // readback instead of vanishing.
                     && scenes.last().is_some_and(|scene| {
                         scene.target.as_ref().is_some_and(|target| {
-                            kind.readback_size(target.width, target.height) <= RETAINED_CAP as u64
+                            // A raw final's retained image is
+                            // its sample grid, not the picture:
+                            // the resolved readback presents.
+                            !raw_msaa(target)
+                                && kind.readback_size(target.width, target.height)
+                                    <= RETAINED_CAP as u64
                         })
                     })
             });
         if presentable {
             let small_writeback = scenes.last().is_some_and(|scene| {
                 scene.target.as_ref().is_some_and(|target| {
-                    depth_writeback_texels != 0
+                    !raw_msaa(target)
+                        && depth_writeback_texels != 0
                         && ((target.width as u64).saturating_mul(target.height as u64)
                             <= depth_writeback_texels as u64
                             || painted_region_small(scenes, target, depth_writeback_texels))
@@ -952,7 +961,7 @@ impl GxmSceneRenderer {
                                 true
                             }
                         }
-                        SampleBind::Direct(_) => false,
+                        SampleBind::Direct(_) | SampleBind::Earlier => false,
                     };
                     if fresh {
                         conversions.set(conversions.get() + 1);
@@ -963,7 +972,7 @@ impl GxmSceneRenderer {
                             SampleBind::Convert(ConvertBind::Byte { .. }) => {
                                 byte_conversions.set(byte_conversions.get() + 1);
                             }
-                            SampleBind::Direct(_) => {}
+                            SampleBind::Direct(_) | SampleBind::Earlier => {}
                         }
                     }
                 }
@@ -1036,6 +1045,7 @@ impl GxmSceneRenderer {
                         stride_px: target.stride_px,
                         format: target.format,
                         gamma: target.gamma,
+                        raw_msaa: raw_msaa(target),
                         // Filled by `drain_flights` where this
                         // pass reads back; empty where its
                         // colour stayed on the GPU.
@@ -1055,15 +1065,7 @@ impl GxmSceneRenderer {
                     }
                     live.push(slot);
                     flights.borrow_mut().push((index, flight));
-                    ranges.push((
-                        target.data_addr,
-                        surface_bytes(
-                            target.stride_px,
-                            target.width,
-                            target.height,
-                            target.format
-                        ),
-                    ));
+                    ranges.push((target.data_addr, target_bytes(target)));
                     // This pass's depth store is the later
                     // write over any colour image it overlaps,
                     // its own included: none of them is the
@@ -1076,11 +1078,12 @@ impl GxmSceneRenderer {
                             live.iter().map(|slot| slot.standing).collect();
                         mark_superseded(&ranges, &mut standing, addr, range);
                         // The store writes the stencil plane too.
+                        let (plane_width, plane_height) = plane_extent(scene);
                         mark_superseded(
                             &ranges,
                             &mut standing,
                             scene.stencil_addr,
-                            (target.width as u64).saturating_mul(target.height as u64),
+                            (plane_width as u64).saturating_mul(plane_height as u64),
                         );
                         for (slot, standing) in live.iter_mut().zip(standing) {
                             slot.standing = standing;
@@ -1184,7 +1187,8 @@ impl GxmSceneRenderer {
             .filter(|(_, standing)| **standing)
             .map(|(scene, _)| {
                 let target = scene.target.as_ref().expect("chain shape checked");
-                ColourKind::of(target).readback_size(target.width, target.height) as usize
+                let (stored_width, stored_height) = stored_extent(target);
+                ColourKind::of(target).readback_size(stored_width, stored_height) as usize
             })
             .sum();
         let refusal = defer_refusal(
@@ -1286,11 +1290,12 @@ impl GxmSceneRenderer {
             }
             OverlapSeed::NotNeeded => {}
         }
+        let (stored_width, stored_height) = stored_extent(target);
         if let Some((index, slot)) = live.iter_mut().enumerate().rev().find(|(_, slot)| {
             slot.standing
                 && slot.surface.addr == target.data_addr
-                && slot.surface.width == target.width
-                && slot.surface.height == target.height
+                && slot.surface.width == stored_width
+                && slot.surface.height == stored_height
                 && slot.surface.stride_px == target.stride_px
                 && slot.surface.format == target.format
                 && slot.surface.gamma == target.gamma
@@ -1369,7 +1374,7 @@ impl GxmSceneRenderer {
             if let Some(target) = &scene.target {
                 self.state.retained.invalidate(target, &mut destroy_colour);
                 let range =
-                    surface_bytes(target.stride_px, target.width, target.height, target.format);
+                    target_bytes(target);
                 self.state
                     .depth
                     .invalidate_range(target.data_addr, range, &mut destroy);
@@ -1382,7 +1387,10 @@ impl GxmSceneRenderer {
                 .map(|target| (target.width, target.height))
                 .or(scene.depth_extent)
                 .unwrap_or((1, 1));
-            let texels = (width as u64).saturating_mul(height as u64);
+            let samples = scene.target.as_ref().map_or(1, scene_samples);
+            let texels = (width as u64)
+                .saturating_mul(height as u64)
+                .saturating_mul(u64::from(samples));
             for (addr, range) in [
                 (scene.depth_addr, texels.saturating_mul(4)),
                 (scene.depth_load_addr, texels.saturating_mul(4)),
@@ -1753,6 +1761,7 @@ impl GxmSceneRenderer {
         depth_format: vk::Format,
         colour: ColourKind,
         alpha_fix: bool,
+        raw: bool,
         render_pass: vk::RenderPass,
     ) -> Result<usize, VulkanError> {
         if let Some(index) = self.state.seed_pipelines.iter().position(|seed| {
@@ -1760,6 +1769,7 @@ impl GxmSceneRenderer {
                 && seed.depth_format == depth_format
                 && seed.colour == colour
                 && seed.alpha_fix == alpha_fix
+                && seed.raw == raw
         }) {
             return Ok(index);
         }
@@ -1767,23 +1777,40 @@ impl GxmSceneRenderer {
         // invent a colour the retained image does not hold.
         // An F11F11F10 seed forces the alpha lane its guest
         // format never stored, preserving the RGB halves.
+        // A raw seed contracts the stored grid: each
+        // sample loads its own stored texel, row-major.
+        // A resolved seed loads the one texel into every
+        // sample.
+        let (scale_x, scale_y) = sample_scale_for_count(samples);
+        let at = if raw {
+            format!(
+                "vec2<i32>(vec2<u32>(pos.xy) * vec2<u32>({scale_x}u, {scale_y}u) + vec2<u32>(sample % {scale_x}u, sample / {scale_x}u))"
+            )
+        } else {
+            "vec2<i32>(pos.xy)".to_string()
+        };
+        let sample_param = if raw {
+            ", @builtin(sample_index) sample: u32"
+        } else {
+            ""
+        };
         let (tex_ty, out_ty, load) = if colour == ColourKind::Raw64 {
             (
                 "texture_2d<u32>",
                 "vec2<u32>",
-                "textureLoad(seed_tex, vec2<i32>(pos.xy), 0).xy",
+                format!("textureLoad(seed_tex, {at}, 0).xy"),
             )
         } else if alpha_fix {
             (
                 "texture_2d<f32>",
                 "vec4<f32>",
-                "vec4<f32>(textureLoad(seed_tex, vec2<i32>(pos.xy), 0).rgb, 1.0)",
+                format!("vec4<f32>(textureLoad(seed_tex, {at}, 0).rgb, 1.0)"),
             )
         } else {
             (
                 "texture_2d<f32>",
                 "vec4<f32>",
-                "textureLoad(seed_tex, vec2<i32>(pos.xy), 0)",
+                format!("textureLoad(seed_tex, {at}, 0)"),
             )
         };
         let words = wgsl_to_spirv(&format!(
@@ -1792,7 +1819,7 @@ impl GxmSceneRenderer {
                  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
                  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
              }}
-             @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) {out_ty} {{
+             @fragment fn fs(@builtin(position) pos: vec4<f32>{sample_param}) -> @location(0) {out_ty} {{
                  return {load};
              }}"
         ))?;
@@ -1840,8 +1867,13 @@ impl GxmSceneRenderer {
             // One fragment per pixel writes every covered
             // sample, which is the seed: each sample starts
             // from the retained texel, not from a share of it.
+            // A raw seed names its sample, so it shades once
+            // per sample; planning refuses it where the
+            // device cannot.
             let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(sample_flags(samples));
+                .rasterization_samples(sample_flags(samples))
+                .sample_shading_enable(raw)
+                .min_sample_shading(if raw { 1.0 } else { 0.0 });
             let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(false)
                 .depth_write_enable(false)
@@ -1882,6 +1914,7 @@ impl GxmSceneRenderer {
                     depth_format,
                     colour,
                     alpha_fix,
+                    raw,
                     set_layout,
                     module,
                     layout,

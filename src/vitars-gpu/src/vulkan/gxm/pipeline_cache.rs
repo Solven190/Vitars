@@ -235,11 +235,17 @@ impl GxmSceneRenderer {
                 .depth_bias_slope_factor(gxp.depth_bias.0 as f32)
                 .depth_bias_clamp(0.0)
                 .line_width(1.0);
-            // The guest's exact sample count, no alpha-to-coverage
-            // and no per-sample shading: one fragment per pixel,
-            // as on the wgpu path.
+            // The guest's exact sample count, no
+            // alpha-to-coverage, and per-sample shading only
+            // where the fragment names its sample: a
+            // multisampled destination read the dual-source
+            // lowering did not take. Planning refuses that
+            // draw where the device cannot shade per sample.
+            let sample_shading = key.samples > 1 && key.needs_dest && !key.dual_source;
             let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(sample_flags(key.samples));
+                .rasterization_samples(sample_flags(key.samples))
+                .sample_shading_enable(sample_shading)
+                .min_sample_shading(if sample_shading { 1.0 } else { 0.0 });
             let front = stencil_face(&gxp.stencil, 0);
             let back = if gxp.two_sided {
                 stencil_face(&gxp.stencil, 7)

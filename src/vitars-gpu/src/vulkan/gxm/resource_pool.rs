@@ -27,7 +27,14 @@ pub(super) struct SceneShape {
     pub(super) samples: u32,
     pub(super) colour_usage: vk::ImageUsageFlags,
     pub(super) depth_usage: vk::ImageUsageFlags,
+    /// The multisampled attachment's usage: sampled
+    /// where a raw pass expands it per sample.
+    pub(super) msaa_usage: vk::ImageUsageFlags,
     pub(super) seed: bool,
+    /// The seed image's extent: the stored grid for a
+    /// raw load, the raster extent otherwise.
+    pub(super) seed_width: u32,
+    pub(super) seed_height: u32,
     pub(super) dest: bool,
     pub(super) render_pass: vk::RenderPass,
 }
@@ -362,7 +369,11 @@ pub(super) fn scene_needs(
         } else {
             vk::ImageUsageFlags::empty()
         }
-        | if planned.start.loads() && planned.samples == 1 {
+        | if planned.samples == 1
+            && (planned.start.loads() || !planned.self_start.is_empty())
+        {
+            // A load copies in; a self window over a clear
+            // materialises the clear before converting it.
             vk::ImageUsageFlags::TRANSFER_DST
         } else {
             vk::ImageUsageFlags::empty()
@@ -390,9 +401,13 @@ pub(super) fn scene_needs(
         .iter()
         .filter(|texture| {
             texture.depth_sample.is_some()
-                || matches!(texture.colour_sample, Some(ColourSamplePlan::Shader { .. }))
+                || matches!(
+                    texture.colour_sample,
+                    Some(ColourSamplePlan::Shader { .. } | ColourSamplePlan::SelfWindow { .. })
+                )
         })
-        .count() as u32;
+        .count() as u32
+        + planned.expand.is_some() as u32;
     let convert_images: u32 = planned
         .textures
         .iter()
@@ -403,9 +418,13 @@ pub(super) fn scene_needs(
             .textures
             .iter()
             .filter(|texture| {
-                matches!(texture.colour_sample, Some(ColourSamplePlan::Shader { .. }))
+                matches!(
+                    texture.colour_sample,
+                    Some(ColourSamplePlan::Shader { .. } | ColourSamplePlan::SelfWindow { .. })
+                )
             })
-            .count() as u32;
+            .count() as u32
+        + planned.expand.is_some() as u32;
     // Byte-view conversions stage through the readback
     // buffer before the pass; a readback copy recorded
     // after it overwrites the scratch whole, so one buffer
@@ -434,7 +453,16 @@ pub(super) fn scene_needs(
             samples: planned.samples,
             colour_usage,
             depth_usage,
+            msaa_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | if planned.expand.is_some() {
+                    vk::ImageUsageFlags::SAMPLED
+                } else {
+                    vk::ImageUsageFlags::empty()
+                },
             seed,
+            seed_width: planned.stored_width,
+            seed_height: planned.stored_height,
             dest: needs_dest,
             render_pass,
         },
@@ -490,15 +518,15 @@ pub(super) fn create_scene_resources(
             planned.width,
             planned.height,
             planned.colour.format(),
-            vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+            needs.shape.msaa_usage,
             vk::ImageAspectFlags::COLOR,
             sample_flags(planned.samples),
         )?;
         if needs.shape.seed {
             (res.seed_image, res.seed_memory, res.seed_view) = create_image(
                 device,
-                planned.width,
-                planned.height,
+                needs.shape.seed_width,
+                needs.shape.seed_height,
                 planned.colour.format(),
                 vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                 vk::ImageAspectFlags::COLOR,

@@ -381,20 +381,33 @@ impl GxmSceneRenderer {
         // ordinary scene does.
         let needs_dest =
             !planned.dest_input && planned.draws.iter().any(|draw| draw.needs_dest);
+        // A live self window cuts the pass before its
+        // reader, as a destination copy does, and resumes
+        // loading both attachments.
+        let needs_cut = needs_dest
+            || planned
+                .draws
+                .iter()
+                .any(|draw| !draw.self_refills.is_empty());
+        // A raw expansion samples the multisampled
+        // attachment per sample after the pass, so its
+        // samples must be stored, not discarded.
+        let preserve = needs_cut || planned.expand.is_some();
         let render_pass = self.render_pass_preserving(
             device,
             planned.depth_format,
             planned.colour,
             planned.samples,
-            planned.start.loads() && planned.samples == 1,
+            (planned.start.loads() || !planned.self_start.is_empty())
+                && planned.samples == 1,
             planned.depth_load.is_some(),
             planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
-            needs_dest,
+            preserve,
             planned.dest_input,
         )?;
-        // The resumed pass after a destination copy loads both
+        // The resumed pass after a cut loads both
         // attachments exactly as the split left them.
-        let resume_pass = if needs_dest {
+        let resume_pass = if needs_cut {
             Some(self.render_pass_preserving(
                 device,
                 planned.depth_format,
@@ -404,7 +417,7 @@ impl GxmSceneRenderer {
                 true,
                 planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
                 true,
-                false,
+                planned.dest_input,
             )?)
         } else {
             None
@@ -481,7 +494,7 @@ impl GxmSceneRenderer {
             // with depth-stencil attachment usage.
             res.direct_depth_view = unsafe { d.create_image_view(&info, None) }?;
         } else if planned.depth_store.is_some() || planned.depth_sample_store.is_some() {
-            let (image, memory, view) = create_image(
+            let (image, memory, view) = create_image_samples(
                 device,
                 planned.width,
                 planned.height,
@@ -495,6 +508,7 @@ impl GxmSceneRenderer {
                         vk::ImageUsageFlags::empty()
                     },
                 depth_aspect(planned.depth_format),
+                sample_flags(planned.samples),
             )?;
             // The view is the depth attachment this scene
             // renders directly into; it dies with `res` after
@@ -531,8 +545,8 @@ impl GxmSceneRenderer {
             staged_colour.image = Some(
                 match take_pooled_colour(
                     &mut self.colour_pool,
-                    planned.width,
-                    planned.height,
+                    planned.stored_width,
+                    planned.stored_height,
                     planned.colour,
                     sampleable,
                 ) {
@@ -563,8 +577,8 @@ impl GxmSceneRenderer {
                         {
                             create_image_mutable(
                             device,
-                            planned.width,
-                            planned.height,
+                            planned.stored_width,
+                            planned.stored_height,
                             planned.colour.format(),
 
                                 usage,
@@ -578,8 +592,8 @@ impl GxmSceneRenderer {
                         } else {
                             create_image(
                                 device,
-                                planned.width,
-                                planned.height,
+                                planned.stored_width,
+                                planned.stored_height,
                                 planned.colour.format(),
                                 usage,
                                 vk::ImageAspectFlags::COLOR,
@@ -668,8 +682,8 @@ impl GxmSceneRenderer {
                             view,
                             present_view,
                             sample_views,
-                            width: planned.width,
-                            height: planned.height,
+                            width: planned.stored_width,
+                            height: planned.stored_height,
                             kind: planned.colour,
                             sampleable,
                             initialized: false,
@@ -687,11 +701,15 @@ impl GxmSceneRenderer {
         // A framebuffer over those views is this scene's alone;
         // the pooled attachments stay for passes retaining
         // nothing.
-        let direct_colour = staged_colour
-            .image
-            .as_ref()
-            .map(|image| image.view)
-            .or(match &planned.start {
+        // A raw pass resolves into the pooled picture and
+        // expands into the retained grid after: the
+        // retained image is no framebuffer attachment.
+        let direct_colour = if planned.raw_msaa {
+            None
+        } else {
+            staged_colour.image.as_ref().map(|image| image.view)
+        }
+        .or(match &planned.start {
                 ColourStart::LoadGpu(colour) if planned.adopt_colour => {
                     Some(colour.view)
                 }
@@ -767,7 +785,13 @@ impl GxmSceneRenderer {
             // otherwise; either way this scene owns it
             // until its fence returns it.
             let shape = match (&texture.colour_sample, &texture.depth_sample) {
-                (Some(ColourSamplePlan::Shader { gamma, convert, .. }), _) => {
+                (
+                    Some(
+                        ColourSamplePlan::Shader { gamma, convert, .. }
+                        | ColourSamplePlan::SelfWindow { gamma, convert, .. },
+                    ),
+                    _,
+                ) => {
                     Some(ConvertedShape {
                         width: texture.width,
                         height: texture.height,
@@ -845,6 +869,7 @@ impl GxmSceneRenderer {
                 planned.colour,
                 alpha_fix_needed(planned.guest_format, planned.colour)
                     && matches!(planned.start, ColourStart::LoadGpu(_)),
+                planned.raw_msaa,
                 render_pass,
             )?)
         } else {
@@ -884,7 +909,13 @@ impl GxmSceneRenderer {
             .iter()
             .filter(|texture| {
                 texture.depth_sample.is_some()
-                    || matches!(texture.colour_sample, Some(ColourSamplePlan::Shader { .. }))
+                    || matches!(
+                        texture.colour_sample,
+                        Some(
+                            ColourSamplePlan::Shader { .. }
+                                | ColourSamplePlan::SelfWindow { .. }
+                        )
+                    )
             })
             .count();
         let mut layouts: Vec<vk::DescriptorSetLayout> =
@@ -899,12 +930,19 @@ impl GxmSceneRenderer {
         for texture in &planned.textures {
             if let Some(sample) = &texture.depth_sample {
                 layouts.push(self.state.depth_converts[sample.convert].set_layout);
-            } else if let Some(ColourSamplePlan::Shader { convert, .. }) = &texture.colour_sample {
+            } else if let Some(
+                ColourSamplePlan::Shader { convert, .. }
+                | ColourSamplePlan::SelfWindow { convert, .. },
+            ) = &texture.colour_sample
+            {
                 layouts.push(self.state.colour_converts[*convert].set_layout);
             }
         }
         if let Some(index) = seed_pipeline {
             layouts.push(self.state.seed_pipelines[index].set_layout);
+        }
+        if let Some(index) = planned.expand {
+            layouts.push(self.state.expands[index].set_layout);
         }
         let sets = if layouts.is_empty() {
             Vec::new()
@@ -997,9 +1035,12 @@ impl GxmSceneRenderer {
             Vec::with_capacity(convert_count * 2);
         let mut next_set = set_plan.sets as usize;
         for (index, texture) in planned.textures.iter().enumerate() {
-            if let Some(ColourSamplePlan::Shader {
-                source, convert, ..
-            }) = &texture.colour_sample
+            if let Some(
+                ColourSamplePlan::Shader {
+                    source: _, convert, ..
+                }
+                | ColourSamplePlan::SelfWindow { convert, .. },
+            ) = &texture.colour_sample
             {
                 let convert = &self.state.colour_converts[*convert];
                 let set = sets[next_set];
@@ -1011,10 +1052,16 @@ impl GxmSceneRenderer {
                         // UNORM view: the shader recovers
                         // the raw bytes, not the decoded
                         // colour the sRGB view would spell.
-                        .image_view(if source.kind == ColourKind::Srgb8 {
-                            source.present_view
-                        } else {
-                            source.view
+                        // A self window converts from this
+                        // pass's colour attachment itself.
+                        .image_view(match &texture.colour_sample {
+                            Some(ColourSamplePlan::Shader { source, .. })
+                                if source.kind == ColourKind::Srgb8 =>
+                            {
+                                source.present_view
+                            }
+                            Some(ColourSamplePlan::Shader { source, .. }) => source.view,
+                            _ => direct_colour.unwrap_or(res.colour_view),
                         })
                         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
                 );
@@ -1094,7 +1141,41 @@ impl GxmSceneRenderer {
         let seed_info = vk::DescriptorImageInfo::default()
             .image_view(seed_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let seed_set = seed_pipeline.map(|index| (index, sets[next_set]));
+        let seed_set = seed_pipeline.map(|index| {
+            let set = sets[next_set];
+            next_set += 1;
+            (index, set)
+        });
+        // The raw expansion: the multisampled attachment
+        // sampled per stored texel into the retained grid.
+        let expand_set = match planned.expand {
+            Some(index) => {
+                let set = sets[next_set];
+                next_set += 1;
+                let expand = &self.state.expands[index];
+                let attachments = [staged_colour
+                    .image
+                    .as_ref()
+                    .expect("raw expansion retains")
+                    .view];
+                let framebuffer_info = vk::FramebufferCreateInfo::default()
+                    .render_pass(expand.render_pass)
+                    .attachments(&attachments)
+                    .width(planned.stored_width)
+                    .height(planned.stored_height)
+                    .layers(1);
+                // SAFETY: framebuffer_info outlives the call
+                // and names the retained grid's live view.
+                let framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
+                res.convert_framebuffers.push(framebuffer);
+                Some((index, set, framebuffer))
+            }
+            None => None,
+        };
+        debug_assert_eq!(next_set, sets.len());
+        let expand_info = vk::DescriptorImageInfo::default()
+            .image_view(res.msaa_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(
             set_plan.writes as usize
                 + convert_writes.len()
@@ -1167,6 +1248,15 @@ impl GxmSceneRenderer {
                     .image_info(std::slice::from_ref(&seed_info)),
             );
         }
+        if let Some((_, set, _)) = expand_set {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(std::slice::from_ref(&expand_info)),
+            );
+        }
         if !writes.is_empty() {
             // SAFETY: writes and the infos they borrow outlive
             // the call, and the sets are not in use yet.
@@ -1201,12 +1291,16 @@ impl GxmSceneRenderer {
             .as_ref()
             .map(|image| (image.image, image.initialized))
             .or_else(|| adopted_colour.map(|colour| (colour.image, true)));
-        let colour_attachment = staged_colour
-            .image
-            .as_ref()
-            .map(|image| image.image)
-            .or_else(|| adopted_colour.map(|colour| colour.image))
-            .unwrap_or(res.colour_image);
+        let colour_attachment = if planned.raw_msaa {
+            res.colour_image
+        } else {
+            staged_colour
+                .image
+                .as_ref()
+                .map(|image| image.image)
+                .or_else(|| adopted_colour.map(|colour| colour.image))
+                .unwrap_or(res.colour_image)
+        };
         let depth_attachment = staged
             .image
             .as_ref()
@@ -1240,6 +1334,7 @@ impl GxmSceneRenderer {
             seed_set,
             resume_pass,
             alpha_fix,
+            expand_set,
         );
         // SAFETY: recording continues on the live command buffer.
         unsafe { d.end_command_buffer(command) }?;
@@ -1306,7 +1401,7 @@ impl GxmSceneRenderer {
                 depth_sample_store: planned.depth_sample_store,
                 depth_payload: staged.image.take().or(adopted_depth),
                 stencil_addr: planned.stencil_addr,
-                depth_bytes: depth_bytes(planned.width, planned.height),
+                depth_bytes: depth_bytes(planned.width, planned.height, planned.samples),
                 depth_load: planned.depth_load.map(|(key, _)| key),
                 colour_write: planned
                     .writes_colour
@@ -1508,7 +1603,13 @@ impl GxmSceneRenderer {
             let (pixels, retained) = self.finish_scene(device, flight, true)?;
             if !pixels.is_empty() {
                 targets[index].rgba = pixels.into();
-                live[index].cpu = Some(targets[index].rgba.clone());
+                // A raw readback is the resolved picture,
+                // not the stored sample grid the live slot
+                // names: only materialised grid bytes may
+                // stand as its CPU image.
+                if !targets[index].raw_msaa {
+                    live[index].cpu = Some(targets[index].rgba.clone());
+                }
             }
             live[index].owned = retained;
         }
@@ -1535,6 +1636,7 @@ impl GxmSceneRenderer {
         seed_set: Option<(usize, vk::DescriptorSet)>,
         resume_pass: Option<vk::RenderPass>,
         alpha_fix: Option<(vk::RenderPass, vk::Pipeline, vk::Framebuffer)>,
+        expand_set: Option<(usize, vk::DescriptorSet, vk::Framebuffer)>,
     ) {
         let d = device.handle();
         // SAFETY: recording on the live command buffer; every
@@ -2094,8 +2196,8 @@ impl GxmSceneRenderer {
                                     layer_count: 1,
                                 })
                                 .extent(vk::Extent3D {
-                                    width: planned.width,
-                                    height: planned.height,
+                                    width: planned.stored_width,
+                                    height: planned.stored_height,
                                     depth: 1,
                                 })],
                         );
@@ -2115,8 +2217,8 @@ impl GxmSceneRenderer {
                                     layer_count: 1,
                                 })
                                 .image_extent(vk::Extent3D {
-                                    width: planned.width,
-                                    height: planned.height,
+                                    width: planned.stored_width,
+                                    height: planned.stored_height,
                                     depth: 1,
                                 })],
                         );
@@ -2396,6 +2498,71 @@ impl GxmSceneRenderer {
                 d.cmd_end_render_pass(command);
             }
 
+            // Self windows the reader sees as the pass
+            // found them convert before the pass, from
+            // the seeded attachment or the clear
+            // materialised into it; the pass then loads
+            // the attachment either way.
+            if !planned.self_start.is_empty() {
+                if let ColourStart::Clear(clear) = planned.start {
+                    colour_barrier(
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        colour_attachment,
+                    );
+                    let range = vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    };
+                    d.cmd_clear_color_image(
+                        command,
+                        colour_attachment,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        &vk::ClearColorValue { float32: clear },
+                        &[range],
+                    );
+                    colour_barrier(
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        colour_attachment,
+                    );
+                } else {
+                    colour_barrier(
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        colour_attachment,
+                    );
+                }
+                for &index in &planned.self_start {
+                    record_self_convert(self, d, command, planned, res, convert_sets, index);
+                }
+                colour_barrier(
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ
+                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    colour_attachment,
+                );
+            }
+
             let clears = [
                 vk::ClearValue {
                     color: if planned.colour == ColourKind::Raw64 {
@@ -2489,6 +2656,56 @@ impl GxmSceneRenderer {
             for ((draw, sets), offsets) in
                 planned.draws.iter().zip(draw_sets).zip(draw_offsets)
             {
+                if !draw.self_refills.is_empty() {
+                    // A live self window refills from the
+                    // attachment as the earlier draws left
+                    // it: cut the pass, convert, resume
+                    // loading colour and depth whole.
+                    let resume = resume_pass.expect("planned with a self refill");
+                    d.cmd_end_render_pass(command);
+                    colour_barrier(
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        colour_attachment,
+                    );
+                    for &index in &draw.self_refills {
+                        record_self_convert(
+                            self, d, command, planned, res, convert_sets, index,
+                        );
+                    }
+                    colour_barrier(
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        colour_attachment,
+                    );
+                    let resume_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(resume)
+                        .framebuffer(framebuffer)
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: planned.width,
+                                height: planned.height,
+                            },
+                        })
+                        .clear_values(&clears);
+                    d.cmd_begin_render_pass(command, &resume_begin, vk::SubpassContents::INLINE);
+                    // The conversion bound its own pipeline,
+                    // sets and dynamic viewport and scissor.
+                    bound_pipeline = None;
+                    bound_sets = None;
+                    bound_viewport = None;
+                    bound_scissor = None;
+                }
                 if draw.needs_dest && planned.dest_input {
                     // The input attachment reads the colour
                     // earlier draws wrote, in tile memory: a
@@ -2765,6 +2982,105 @@ impl GxmSceneRenderer {
                 );
             }
 
+            // A raw pass expands its samples into the
+            // retained grid, each stored texel loading its
+            // own sample; the resolved picture beside it
+            // is the readback and present form.
+            if let Some((index, set, expand_framebuffer)) = expand_set
+                && let Some((retained, initialized)) = store_colour
+            {
+                colour_barrier(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    res.msaa_image,
+                );
+                colour_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    if initialized {
+                        vk::AccessFlags::TRANSFER_READ
+                    } else {
+                        vk::AccessFlags::empty()
+                    },
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    if initialized {
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    },
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    retained,
+                );
+                let expand = &self.state.expands[index];
+                let pass_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(expand.render_pass)
+                    .framebuffer(expand_framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: planned.stored_width,
+                            height: planned.stored_height,
+                        },
+                    });
+                d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
+                d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, expand.pipeline);
+                d.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    expand.layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                d.cmd_set_viewport(
+                    command,
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: planned.stored_width as f32,
+                        height: planned.stored_height as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                d.cmd_set_scissor(
+                    command,
+                    0,
+                    &[vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: planned.stored_width,
+                            height: planned.stored_height,
+                        },
+                    }],
+                );
+                d.cmd_draw(command, 3, 1, 0, 0);
+                d.cmd_end_render_pass(command);
+                colour_barrier(
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    retained,
+                );
+                colour_barrier(
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    res.msaa_image,
+                );
+            }
+
             // The colour attachment rests in transfer-source
             // layout for composition, sampling or the next
             // frame: it is the retained image itself where the
@@ -2784,6 +3100,7 @@ impl GxmSceneRenderer {
                 );
                 if let Some((retained, initialized)) = store_colour
                     && retained != colour_attachment
+                    && expand_set.is_none()
                 {
                     colour_barrier(
                         vk::PipelineStageFlags::TRANSFER,
@@ -2921,4 +3238,124 @@ impl GxmSceneRenderer {
             }
         }
     }
+}
+
+/// Convert one self window out of the colour attachment,
+/// which the caller has already made shader-readable and
+/// restores afterwards: the converted image is written
+/// whole and made shader-readable for the reader. The
+/// caller is recording on the live command buffer inside
+/// `record`'s safety contract.
+#[allow(clippy::too_many_arguments)]
+unsafe fn record_self_convert(
+    renderer: &GxmSceneRenderer,
+    d: &ash::Device,
+    command: vk::CommandBuffer,
+    planned: &PlannedScene,
+    res: &SceneResources,
+    convert_sets: &[Option<(vk::DescriptorSet, vk::Framebuffer)>],
+    index: usize,
+) {
+    let texture = &planned.textures[index];
+    let Some(ColourSamplePlan::SelfWindow { convert, .. }) = &texture.colour_sample else {
+        return;
+    };
+    let Some((set, framebuffer)) = convert_sets[index] else {
+        return;
+    };
+    let image = res.textures[index].0;
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let barrier = |src_stage, dst_stage, src_access, dst_access, old_layout, new_layout| {
+        // SAFETY: as the caller's recording contract.
+        unsafe {
+            d.cmd_pipeline_barrier(
+                command,
+                src_stage,
+                dst_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[vk::ImageMemoryBarrier::default()
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)
+                    .old_layout(old_layout)
+                    .new_layout(new_layout)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(range)],
+            );
+        }
+    };
+    barrier(
+        vk::PipelineStageFlags::FRAGMENT_SHADER,
+        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags::SHADER_READ,
+        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        vk::ImageLayout::UNDEFINED,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    );
+    let convert = &renderer.state.colour_converts[*convert];
+    let pass_begin = vk::RenderPassBeginInfo::default()
+        .render_pass(convert.render_pass)
+        .framebuffer(framebuffer)
+        .render_area(vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: texture.width,
+                height: texture.height,
+            },
+        });
+    // SAFETY: as the caller's recording contract.
+    unsafe {
+        d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
+        d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, convert.pipeline);
+        d.cmd_bind_descriptor_sets(
+            command,
+            vk::PipelineBindPoint::GRAPHICS,
+            convert.layout,
+            0,
+            &[set],
+            &[],
+        );
+        d.cmd_set_viewport(
+            command,
+            0,
+            &[vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: texture.width as f32,
+                height: texture.height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }],
+        );
+        d.cmd_set_scissor(
+            command,
+            0,
+            &[vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: vk::Extent2D {
+                    width: texture.width,
+                    height: texture.height,
+                },
+            }],
+        );
+        d.cmd_draw(command, 3, 1, 0, 0);
+        d.cmd_end_render_pass(command);
+    }
+    barrier(
+        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+        vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+        vk::AccessFlags::SHADER_READ,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    );
 }

@@ -1844,7 +1844,10 @@ fn select_writebacks(
         {
             continue;
         }
-        if target.data_addr == 0
+        // A raw multisample target's readback is the
+        // resolved picture, never bytes for its grid.
+        if target.raw_msaa
+            || target.data_addr == 0
             || sampled.contains(&target.data_addr)
             || !writes_back_target(scenes, target.data_addr, target.width, target.height)
         {
@@ -1970,9 +1973,10 @@ fn plan_writebacks(
 fn held_writebacks(targets: &[GxmChainTarget], plans: &[HeldWriteback]) -> Vec<OwedWriteback> {
     let mut out = Vec::new();
     for (index, target) in targets.iter().enumerate() {
-        if targets[index + 1..]
-            .iter()
-            .any(|later| later.data_addr == target.data_addr)
+        if target.raw_msaa
+            || targets[index + 1..]
+                .iter()
+                .any(|later| later.data_addr == target.data_addr)
         {
             continue;
         }
@@ -2491,6 +2495,7 @@ mod tests {
                 stride_px: 0,
                 format: 0,
                 gamma: false,
+                raw_msaa: false,
                 rgba: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
                 depth_writeback: None,
                 final_image: None,
@@ -2502,6 +2507,7 @@ mod tests {
                 stride_px: 0,
                 format: 0,
                 gamma: false,
+                raw_msaa: false,
                 rgba: vec![0; 960 * 544 * 4].into(),
                 depth_writeback: None,
                 final_image: None,
@@ -2521,6 +2527,7 @@ mod tests {
                 stride_px: 0,
                 format: 0,
                 gamma: false,
+                raw_msaa: false,
                 rgba: vec![9, 9, 9, 9, 9, 9, 9, 9].into(),
                 depth_writeback: None,
                 final_image: None,
@@ -2540,6 +2547,7 @@ mod tests {
             stride_px: 0,
             format: 0,
             gamma: false,
+            raw_msaa: false,
             rgba: vec![9, 9, 9, 9].into(),
             depth_writeback: None,
             final_image: None,
@@ -2571,6 +2579,7 @@ mod tests {
             stride_px: 0,
             format: 0,
             gamma: false,
+            raw_msaa: false,
             rgba: rgba.into(),
             depth_writeback: None,
             final_image: None,
@@ -2647,6 +2656,7 @@ mod tests {
             stride_px: 0,
             format: 0,
             gamma: false,
+            raw_msaa: false,
             rgba: vec![7; 64].into(),
             depth_writeback: None,
             final_image: None,
@@ -2690,6 +2700,7 @@ mod tests {
             stride_px: 0,
             format: 0,
             gamma: false,
+            raw_msaa: false,
             rgba: vec![0; 16].into(),
             depth_writeback: Some(GxmDepthWriteback {
                 depth_addr: 0x4000,

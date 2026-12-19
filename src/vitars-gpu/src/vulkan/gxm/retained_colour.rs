@@ -233,6 +233,12 @@ pub(super) enum ConvertBind {
 pub(super) enum SampleBind {
     Direct(ColourRef),
     Convert(ConvertBind),
+    /// An earlier surface answers this binding on the
+    /// CPU, or the own attachment wins over that answer:
+    /// either way an earlier answer exists, which the
+    /// self-window judgement reads where the substituted
+    /// descriptor no longer spells the window geometry.
+    Earlier,
 }
 
 /// Which GPU conversions this device can carry, judged
@@ -367,6 +373,12 @@ pub(super) fn chain_readbacks(scenes: &[RenderScene], cap_texels: u32) -> Vec<bo
         }) {
             continue;
         }
+        // A raw multisample surface's resolved readback
+        // is a picture, never writeback bytes for its
+        // sample grid: only the final pass reads back.
+        if raw_msaa(target) && index + 1 != scenes.len() {
+            continue;
+        }
         let texels = (target.width as u64).saturating_mul(target.height as u64);
         if texels <= cap_texels as u64 || painted_region_small(scenes, target, cap_texels) {
             readbacks[index] = true;
@@ -444,16 +456,17 @@ pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
         };
         ranges.push((
             target.data_addr,
-            surface_bytes(target.stride_px, target.width, target.height, target.format),
+            target_bytes(target),
         ));
         if let Some((addr, range)) = depth_store_range(scene, crate::gpu_state::zls_on()) {
             let mut live: Vec<bool> = standing[..ranges.len()].to_vec();
             mark_superseded(&ranges, &mut live, addr, range);
+            let (plane_width, plane_height) = plane_extent(scene);
             mark_superseded(
                 &ranges,
                 &mut live,
                 scene.stencil_addr,
-                (target.width as u64).saturating_mul(target.height as u64),
+                (plane_width as u64).saturating_mul(plane_height as u64),
             );
             standing[..ranges.len()].copy_from_slice(&live);
         }
@@ -468,13 +481,13 @@ pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
             let Some(target) = scene.target.as_ref() else {
                 return false;
             };
-            let range = surface_bytes(target.stride_px, target.width, target.height, target.format);
+            let range = target_bytes(target);
             scenes[index + 1..].iter().any(|later| {
                 later.target.as_ref().is_some_and(|t| {
                     retained_key(t) == retained_key(target)
                         || ranges_overlap(
                             t.data_addr,
-                            surface_bytes(t.stride_px, t.width, t.height, t.format),
+                            target_bytes(t),
                             target.data_addr,
                             range,
                         )
@@ -542,12 +555,13 @@ pub(super) struct RetainedTargets {
     seq: u64,
 }
 
-/// One retained surface's identity: address, extent, pitch,
-/// format and gamma. The sample state is not part of it:
-/// what is kept is the resolved image either way, so a title
-/// whose multisampled world pass and single-sample overlay
-/// pass share an address composes onto the same surface
-/// across the change.
+/// One retained surface's identity: address, stored extent,
+/// pitch, format and gamma. A downscale or single-sample
+/// surface stores its raster extent, so a title whose
+/// multisampled world pass and single-sample overlay pass
+/// share an address composes onto the same surface across
+/// the change; a raw multisample surface stores its sample
+/// grid, a different extent and so a different surface.
 pub(super) type RetainedKey = (u32, u32, u32, u32, u32, bool);
 
 pub(super) struct RetainedImage {
@@ -570,10 +584,11 @@ impl RetainedImage {
 }
 
 pub(super) fn retained_key(target: &RttTarget) -> RetainedKey {
+    let (width, height) = stored_extent(target);
     (
         target.data_addr,
-        target.width,
-        target.height,
+        width,
+        height,
         target.stride_px,
         target.format,
         target.gamma,
@@ -782,7 +797,7 @@ impl RetainedTargets {
     /// another writer, so nothing retained under its targets
     /// is still the surface.
     pub(super) fn invalidate(&mut self, target: &RttTarget, destroy: &mut dyn FnMut(ColourImage)) {
-        let range = surface_bytes(target.stride_px, target.width, target.height, target.format);
+        let range = target_bytes(target);
         self.invalidate_range(target.data_addr, range, destroy);
     }
 

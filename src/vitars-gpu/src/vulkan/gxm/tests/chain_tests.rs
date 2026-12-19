@@ -209,7 +209,7 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
             ConvertSupport::default(),
         )
         .expect("window sample");
-        assert!(direct.is_empty());
+        assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
         let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
         assert!(tex.rgba.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
     }
@@ -320,7 +320,7 @@ fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
     )
     .expect("cpu sample");
     assert!(matches!(scene_out, std::borrow::Cow::Owned(_)));
-    assert!(direct.is_empty());
+    assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
     let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
     assert_eq!(tex.rgba.len(), 8 * 4 * 4);
     assert!(
@@ -1851,8 +1851,8 @@ fn chain_retains_names_the_overlap_seed_reader() {
 
 /// A refused chain names the refusals its first one
 /// masks: the dry-run collects the store window and the
-/// MSAA depth hand-off behind an unseedable overlap,
-/// bounded to its scene cap.
+/// unknown multisample mode behind an unseedable
+/// overlap, bounded to its scene cap.
 #[test]
 fn dry_run_names_masked_refusal_families() {
     let writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -1870,7 +1870,7 @@ fn dry_run_names_masked_refusal_families() {
     {
         let target = msaa_pass.target.as_mut().expect("target");
         target.data_addr = 0x4000;
-        target.multisample = 1;
+        target.multisample = 3;
         target.msaa_downscale = true;
     }
     msaa_pass.depth_addr = 0x5000;
@@ -1893,8 +1893,8 @@ fn dry_run_names_masked_refusal_families() {
         families
             .iter()
             .any(|(reason, _, detail)| *reason == IneligibleReason::TargetMsaa
-                && detail.contains("msaa-depth-hand-off")),
-        "msaa depth hand-off named: {families:?}"
+                && detail.contains("scene 3")),
+        "unknown msaa mode named: {families:?}"
     );
     // The scan is bounded: past its scene cap nothing is
     // judged, however the later scenes spell.
@@ -2027,7 +2027,12 @@ fn far_composite_sample_binds_the_cpu_overlay() {
         ConvertSupport::default(),
     )
     .expect("composite sample");
-    assert!(direct.is_empty(), "the CPU overlay binds");
+    assert!(
+        direct
+            .iter()
+            .all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)),
+        "the CPU overlay binds"
+    );
     let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
     for (row, texels) in tex.rgba.chunks_exact(64 * 4).enumerate() {
         let expected = if row < 16 {
