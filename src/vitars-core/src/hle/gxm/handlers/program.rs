@@ -160,63 +160,19 @@ pub(in crate::vita) fn write_texture_control_words(
     );
 }
 
-/// Map a `SceGxmColorFormat` to the `SceGxmTextureFormat` naming the same pixels.
-///
-/// The two enums are separate numberings of the same set, so this is a table, not arithmetic:
-/// a colour format's BASE occupies bits 31:28 plus bits 24 and 23 (mask `0xF1800000`) and its
-/// SWIZZLE bits 21:20, while a texture format's base is bits 31:24 and its swizzle bits 14:12.
-/// Within the four- and three-component families the swizzle enumerations agree name for name,
-/// so those shift straight across; the one- and two-component families do not, and a nonzero
-/// swizzle there is REPORTED rather than translated into a channel order it might not be.
-/// Both tables are from vitasdk `gxm.h`.
+/// Map a `SceGxmColorFormat` to the `SceGxmTextureFormat`
+/// naming the same pixels. The table itself is shared
+/// with the renderer through `vitars_platform::gpu`; an
+/// inexact spelling is reported rather than translated
+/// into a channel order it might not be, and keeps the
+/// geometry the shared mapping falls back to.
 pub(in crate::vita) fn color_format_to_texture_format(color_format: u32) -> u32 {
-    let base = color_format & 0xF180_0000;
-    let swizzle = color_format & 0x0030_0000;
-    // (colour base, texture base, does the swizzle enumeration carry across?)
-    const TABLE: [(u32, u32, bool); 25] = [
-        (0x0000_0000, 0x0C00_0000, true),  // U8U8U8U8
-        (0x1000_0000, 0x9800_0000, true),  // U8U8U8
-        (0x3000_0000, 0x0500_0000, true),  // U5U6U5
-        (0x4000_0000, 0x0400_0000, true),  // U1U5U5U5
-        (0x5000_0000, 0x0200_0000, true),  // U4U4U4U4
-        (0x6000_0000, 0x0300_0000, true),  // U8U3U3U2
-        (0xF000_0000, 0x0B00_0000, false), // F16
-        (0x0080_0000, 0x1100_0000, false), // F16F16
-        (0x1080_0000, 0x1200_0000, false), // F32
-        (0x2080_0000, 0x0A00_0000, false), // S16
-        (0x3080_0000, 0x1000_0000, false), // S16S16
-        (0x4080_0000, 0x0900_0000, false), // U16
-        (0x5080_0000, 0x0F00_0000, false), // U16U16
-        (0x6080_0000, 0x0E00_0000, true),  // U2U10U10U10
-        (0x8080_0000, 0x0000_0000, false), // U8
-        (0x9080_0000, 0x0100_0000, false), // S8
-        (0xA080_0000, 0x0600_0000, true),  // S5S5U6
-        (0xB080_0000, 0x0700_0000, false), // U8U8
-        (0xC080_0000, 0x0800_0000, false), // S8S8
-        (0xD080_0000, 0x1400_0000, true),  // U8S8S8U8 -> X8S8S8U8
-        (0xE080_0000, 0x0D00_0000, true),  // S8S8S8S8
-        (0x0100_0000, 0x1B00_0000, true),  // F16F16F16F16
-        (0x1100_0000, 0x1E00_0000, false), // F32F32
-        (0x2100_0000, 0x1A00_0000, true),  // F11F11F10
-        (0x3100_0000, 0x1900_0000, true),  // SE5M9M9M9
-    ];
-    // U2F10F10F10 is last so the table above stays one screen; kept separate only to keep the
-    // array length honest with its declared size.
-    if base == 0x4100_0000 {
-        return 0x9A00_0000 | (swizzle >> 8);
-    }
-    let Some(&(_, tex_base, swizzle_carries)) = TABLE.iter().find(|(c, _, _)| *c == base) else {
+    let (tex_format, exact) =
+        vitars_platform::gpu::color_format_to_texture_format(color_format);
+    if !exact {
         report_unmapped_color_format(color_format);
-        // The geometry still has to be right: a title sizes its render targets from this
-        // texture's width and height, and getting those wrong is a far larger error than a
-        // wrong channel order. U8U8U8U8 is the only format every consumer here can size.
-        return 0x0C00_0000;
-    };
-    if !swizzle_carries && swizzle != 0 {
-        report_unmapped_color_format(color_format);
-        return tex_base;
     }
-    tex_base | (swizzle >> 8)
+    tex_format
 }
 
 /// Report - once per format - a colour format whose texture equivalent is not established.

@@ -1495,6 +1495,77 @@ pub fn float_color_format(format: u32) -> bool {
 }
 
 
+/// Map a `SceGxmColorFormat` to the `SceGxmTextureFormat`
+/// naming the same pixels, with whether the mapping is
+/// exact. The two enums are separate numberings of the
+/// same set: a colour format's base occupies bits 31:28
+/// plus bits 24 and 23 (mask `0xF1800000`) and its swizzle
+/// bits 21:20, while a texture format's base is bits
+/// 31:24 and its swizzle bits 14:12. Within the four- and
+/// three-component families the swizzle enumerations agree
+/// name for name, so those shift straight across; the one-
+/// and two-component families do not, and a nonzero
+/// swizzle there has no established equivalent. Both
+/// tables are from the SDK's `gxm.h`.
+///
+/// An inexact spelling still returns the texture format a
+/// surface's background texture has always carried - the
+/// right geometry, possibly the wrong channel order - so
+/// a caller sizing a target from it keeps that geometry.
+/// A caller that would read pixels through the mapping
+/// must refuse where the exact flag is false instead.
+pub fn color_format_to_texture_format(color_format: u32) -> (u32, bool) {
+    let base = color_format & 0xF180_0000;
+    let swizzle = color_format & 0x0030_0000;
+    // (colour base, texture base, does the swizzle enumeration carry across?)
+    const TABLE: [(u32, u32, bool); 25] = [
+        (0x0000_0000, 0x0C00_0000, true),  // U8U8U8U8
+        (0x1000_0000, 0x9800_0000, true),  // U8U8U8
+        (0x3000_0000, 0x0500_0000, true),  // U5U6U5
+        (0x4000_0000, 0x0400_0000, true),  // U1U5U5U5
+        (0x5000_0000, 0x0200_0000, true),  // U4U4U4U4
+        (0x6000_0000, 0x0300_0000, true),  // U8U3U3U2
+        (0xF000_0000, 0x0B00_0000, false), // F16
+        (0x0080_0000, 0x1100_0000, false), // F16F16
+        (0x1080_0000, 0x1200_0000, false), // F32
+        (0x2080_0000, 0x0A00_0000, false), // S16
+        (0x3080_0000, 0x1000_0000, false), // S16S16
+        (0x4080_0000, 0x0900_0000, false), // U16
+        (0x5080_0000, 0x0F00_0000, false), // U16U16
+        (0x6080_0000, 0x0E00_0000, true),  // U2U10U10U10
+        (0x8080_0000, 0x0000_0000, false), // U8
+        (0x9080_0000, 0x0100_0000, false), // S8
+        (0xA080_0000, 0x0600_0000, true),  // S5S5U6
+        (0xB080_0000, 0x0700_0000, false), // U8U8
+        (0xC080_0000, 0x0800_0000, false), // S8S8
+        (0xD080_0000, 0x1400_0000, true),  // U8S8S8U8 -> X8S8S8U8
+        (0xE080_0000, 0x0D00_0000, true),  // S8S8S8S8
+        (0x0100_0000, 0x1B00_0000, true),  // F16F16F16F16
+        (0x1100_0000, 0x1E00_0000, false), // F32F32
+        (0x2100_0000, 0x1A00_0000, true),  // F11F11F10
+        (0x3100_0000, 0x1900_0000, true),  // SE5M9M9M9
+    ];
+    // U2F10F10F10 is last so the table above stays one
+    // screen; kept separate only to keep the array length
+    // honest with its declared size.
+    if base == 0x4100_0000 {
+        return (0x9A00_0000 | (swizzle >> 8), true);
+    }
+    let Some(&(_, tex_base, swizzle_carries)) = TABLE.iter().find(|(c, _, _)| *c == base) else {
+        // The geometry still has to be right: a title sizes
+        // its render targets from this texture's width and
+        // height, and getting those wrong is a far larger
+        // error than a wrong channel order. U8U8U8U8 is the
+        // only format every consumer here can size.
+        return (0x0C00_0000, false);
+    };
+    if !swizzle_carries && swizzle != 0 {
+        return (tex_base, false);
+    }
+    (tex_base | (swizzle >> 8), true)
+}
+
+
 /// `VITARS_MEM_WINDOW_FROM_TARGET=0`: the arm back to a shader memory window that reads the
 /// guest's bytes even where this frame rendered a 64-bit target - see
 /// `GxmRenderer::fill_windows_from_raw_targets`. Read by the capture too, which skips reading
@@ -1787,3 +1858,32 @@ pub const GXM_BASE_FORMAT_YUV420P3: u32 = 0x91;
 /// chroma pair shared by two horizontally adjacent luma samples. The swizzle names the
 /// byte order (`YUYV`/`YVYU`/`UYVY`/`VYUY`) and the conversion slot.
 pub const GXM_BASE_FORMAT_YUV422: u32 = 0x92;
+
+#[cfg(test)]
+mod tests {
+    use super::color_format_to_texture_format;
+
+    #[test]
+    fn colour_format_mapping_names_exact_and_fallback_spellings() {
+        // F11F11F10 and U2F10F10F10, selector carried across.
+        assert_eq!(
+            color_format_to_texture_format(0x2100_0000),
+            (0x1A00_0000, true)
+        );
+        assert_eq!(
+            color_format_to_texture_format(0x4110_0000),
+            (0x9A00_1000, true)
+        );
+        // A one-component swizzle does not carry: the base
+        // geometry stands, the mapping is not exact.
+        assert_eq!(
+            color_format_to_texture_format(0xF010_0000),
+            (0x0B00_0000, false)
+        );
+        // An unmapped base falls back to the sizable format.
+        assert_eq!(
+            color_format_to_texture_format(0x2000_0000),
+            (0x0C00_0000, false)
+        );
+    }
+}

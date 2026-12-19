@@ -7,21 +7,20 @@ fn chain_shape_and_substitution_are_exact() {
     // the first pass's image instead of clearing over it.
     let same = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     assert_eq!(chain_shape(&[first.clone(), same]), Ok(()));
-    // The same address under a different extent or pitch
-    // reinterprets the image: refused. Under another format at
-    // the same extent and pitch it is a new surface over the
-    // same bytes and clears instead of composing.
-    for mutate in [
-        (|target: &mut RttTarget| target.height = 2) as fn(&mut RttTarget),
-        |target: &mut RttTarget| target.stride_px = 16,
-    ] {
-        let mut reinterpreted = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
-        mutate(reinterpreted.target.as_mut().expect("target"));
-        assert_eq!(
-            chain_shape(&[first.clone(), reinterpreted]),
-            Err(IneligibleReason::ChainShape)
-        );
-    }
+    // A smaller extent at the same address seeds from the
+    // standing overlay. A wider pitch names rows the
+    // surface never wrote: refused. Under another format
+    // at the same extent and pitch it is a new surface
+    // over the same bytes and clears instead of composing.
+    let mut smaller = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    smaller.target.as_mut().expect("target").height = 2;
+    assert_eq!(chain_shape(&[first.clone(), smaller]), Ok(()));
+    let mut repitched = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    repitched.target.as_mut().expect("target").stride_px = 16;
+    assert_eq!(
+        chain_shape(&[first.clone(), repitched]),
+        Err(IneligibleReason::ChainShape)
+    );
     let mut reformatted = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     reformatted.target.as_mut().expect("target").format = 0x1100_0000;
     assert_eq!(chain_shape(&[first.clone(), reformatted]), Ok(()));
@@ -1057,13 +1056,21 @@ fn exact_target_sample_refuses_what_reconstruction_cannot_honour() {
         &base, 0x1000, 8, 4, 8, 0x2000_0000, false
     ));
     // The slack's edge: a 1x1 view a full slack into a
-    // surface that holds it is exact, one byte further is
-    // another allocation.
+    // surface that holds it is exact, and one byte
+    // further is exact too - the surface's tight row
+    // covers it, and coverage is its own witness. Past
+    // the surface's tight rows whole, a far view refuses:
+    // the grace past the end belongs to the anchored
+    // spelling alone.
     let mut edge = byte_view(0x1000 + TARGET_SAMPLE_SLACK, 1, 1, 0x00, 0, 1);
     assert!(exact_sample(
         &edge, 0x1000, 720, 408, 720, 0x1100_0000, false
     ));
     edge.data_addr += 1;
+    assert!(exact_sample(
+        &edge, 0x1000, 720, 408, 720, 0x1100_0000, false
+    ));
+    edge.data_addr = 0x1000 + 720 * 408 * 8;
     assert!(!exact_sample(
         &edge, 0x1000, 720, 408, 720, 0x1100_0000, false
     ));
@@ -1432,6 +1439,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_base: 0x9a,
             descriptor_selector: 0,
             float_source: true,
+            src_offset: (0, 0),
         })
     );
     let padded = byte_view(0x1000, 8, 4, 0x9a, 0, 40);
@@ -1445,10 +1453,12 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_base: 0x9a,
             descriptor_selector: 1,
             float_source: true,
+            src_offset: (0, 0),
         })
     );
-    // An offset, another pitch, a mip chain and a square
-    // extent keep the CPU reconstruction.
+    // An offset running past the surface's width, another
+    // pitch, a mip chain and a square extent keep the CPU
+    // reconstruction.
     let mut offset = tex.clone();
     offset.data_addr += 4;
     assert!(convert_spec(&offset, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
@@ -1471,6 +1481,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_base: 0x1a,
             descriptor_selector: 0,
             float_source: true,
+            src_offset: (0, 0),
         })
     );
     assert_eq!(
@@ -1481,6 +1492,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_base: 0x9a,
             descriptor_selector: 0,
             float_source: true,
+            src_offset: (0, 0),
         })
     );
     // A byte-kind surface converts from its byte lanes: a
@@ -1496,6 +1508,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_base: 0x00,
             descriptor_selector: 1,
             float_source: false,
+            src_offset: (0, 0),
         })
     );
     let packed = byte_view(0x1000, 8, 4, 0x05, 0, 16);
@@ -1507,6 +1520,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_base: 0x05,
             descriptor_selector: 0,
             float_source: false,
+            src_offset: (0, 0),
         })
     );
 
@@ -1651,6 +1665,7 @@ fn colour_conversion_shaders_translate() {
         descriptor_base: 0x1a,
         descriptor_selector,
         float_source: true,
+        src_offset: (0, 0),
     };
     let unswapped = colour_convert_wgsl(spec(2, 0));
     assert!(unswapped.contains("packed_word(c.r, 6u) | (packed_word(c.g, 6u) << 11u)"));
@@ -1679,6 +1694,7 @@ fn colour_conversion_shaders_translate() {
                             descriptor_base,
                             descriptor_selector,
                             float_source,
+                            src_offset: (0, 0),
                         };
                         assert!(
                             wgsl_to_spirv(&colour_convert_wgsl(spec)).is_ok(),
@@ -1762,4 +1778,205 @@ fn chain_shape_memo_counts_claimed_bindings() {
         chain_shape_counted(&[first, reader(0x3000, vec![bound_draw; 8])]),
         Err(IneligibleReason::Texture)
     );
+}
+
+/// The logged sub-rectangle: a 128x64 F11F11F10 descriptor
+/// 393728 bytes into the 256x512 surface it samples, at
+/// x 128, y 384, its row the surface's pitch. Far past
+/// the alias slack, its tight rows sit wholly inside the
+/// surface's, and that coverage is exact.
+#[test]
+fn logged_subrectangle_samples_and_converts_exactly() {
+    // The nine standing surfaces the log named, in order.
+    let surfaces = [
+        (0x8ac5_fec0, 720, 408, 720, 0x1100_0000, true),
+        (0x8aa0_9e00, 720, 408, 736, 0x0100_0000, false),
+        (0x8b21_08c0, 360, 204, 360, 0x8080_0000, false),
+        (0x8a7c_0000, 720, 408, 720, 0x4100_0000, false),
+        (0x8b1b_c8c0, 360, 204, 384, 0x4100_0000, false),
+        (0x8a7c_0000, 720, 408, 720, 0x4100_0000, false),
+        (0x8b22_27c0, 180, 102, 184, 0x4100_0000, false),
+        (0x8b23_6d00, 32, 32, 32, 0x1080_0000, false),
+        (0x8b23_7d00, 256, 512, 256, 0x2100_0000, false),
+    ]
+    .map(|(addr, width, height, stride_px, format, gamma)| TargetSurface {
+        addr,
+        width,
+        height,
+        stride_px,
+        format,
+        gamma,
+    });
+    let tex = byte_view(0x8b29_7f00, 128, 64, 0x1a, 0, 1024);
+    assert!(tex.guest_bytes_unwritten);
+    assert!(exact_overlay_sample(&tex, &surfaces));
+    // The writer's halves: red by column, green by row,
+    // blue one half, alpha unstored.
+    let lane = [0x0000u16, 0x3400, 0x3800, 0x3a00];
+    let mut readback = Vec::with_capacity(256 * 512 * 8);
+    for y in 0..512usize {
+        for x in 0..256usize {
+            for half in [lane[x % 4], lane[y % 4], 0x3800, 0] {
+                readback.extend_from_slice(&half.to_le_bytes());
+            }
+        }
+    }
+    let mut with_bytes: Vec<(TargetSurface, &[u8])> =
+        surfaces.iter().map(|surface| (*surface, &[][..])).collect();
+    with_bytes[8].1 = &readback;
+    let bytes = overlay_sample_bytes(&tex, &with_bytes).expect("sub-rectangle bytes");
+    let byte = [0u8, 64, 128, 191];
+    let mut expected = Vec::with_capacity(128 * 64 * 4);
+    for y in 384..448usize {
+        for x in 128..256usize {
+            expected.extend_from_slice(&[byte[x % 4], byte[y % 4], 128, 255]);
+        }
+    }
+    assert_eq!(bytes, expected);
+    // The conversion shader spells the same window as a
+    // translated load, and only that offset shares its
+    // pipeline.
+    let spec = convert_spec(&tex, &surfaces[8]).expect("sub-rectangle converts");
+    assert_eq!(
+        spec,
+        ColourConvertSpec {
+            surface_base: 0x2100_0000,
+            colour_selector: 0,
+            descriptor_base: 0x1a,
+            descriptor_selector: 0,
+            float_source: true,
+            src_offset: (128, 384),
+        }
+    );
+    assert!(colour_convert_wgsl(spec).contains(
+        "textureLoad(src_tex, vec2<i32>(pos.xy) + vec2<i32>(128, 384), 0)"
+    ));
+    let whole = ColourConvertSpec {
+        src_offset: (0, 0),
+        ..spec
+    };
+    assert!(colour_convert_wgsl(whole)
+        .contains("textureLoad(src_tex, vec2<i32>(pos.xy), 0)"));
+    // Chain level: the reader's shape is eligible, the
+    // shader bind answers without materialising, and the
+    // CPU fallback reconstructs the same window.
+    let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    {
+        let target = writer.target.as_mut().expect("target");
+        target.data_addr = 0x8b23_7d00;
+        target.width = 256;
+        target.height = 512;
+        target.stride_px = 256;
+        target.format = 0x2100_0000;
+    }
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    {
+        let bound_tex =
+            &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        *bound_tex = tex.clone();
+        bound_tex.rgba = Texels::ready(vec![0; 128 * 64 * 4]);
+    }
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x8d00_0000;
+    assert_eq!(chain_shape(&[writer, reader.clone()]), Ok(()));
+    let slot = || {
+        let mut slot = LiveColour::new(surfaces[8]);
+        slot.standing = true;
+        let mut gpu = null_colour(256, 512).reference(0x2100_0000);
+        gpu.kind = ColourKind::Float16;
+        slot.gpu = Some(gpu);
+        slot
+    };
+    let (_, direct) = substitute_rendered(
+        &reader,
+        &mut [slot()],
+        &mut RetainedTargets::new(),
+        &|_| panic!("converted sub-rectangle must not materialise"),
+        &mut |_| true,
+        ConvertSupport {
+            shader: true,
+            byte: false,
+        },
+    )
+    .expect("converted sub-rectangle");
+    assert_eq!(direct.len(), 1);
+    match &direct[0].3 {
+        SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
+            assert_eq!(spec.src_offset, (128, 384));
+            assert_eq!((source.width, source.height), (256, 512));
+        }
+        _ => panic!("sub-rectangle binds a conversion"),
+    }
+    let readback: Arc<[u8]> = readback.into();
+    let (scene_out, direct) = substitute_rendered(
+        &reader,
+        &mut [slot()],
+        &mut RetainedTargets::new(),
+        &|_| Ok(readback.clone()),
+        &mut |_| false,
+        ConvertSupport::default(),
+    )
+    .expect("reconstructed sub-rectangle");
+    assert!(direct.is_empty());
+    let bound_tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    assert!(bound_tex
+        .rgba
+        .chunks_exact(4)
+        .eq(expected.chunks_exact(4)));
+}
+
+/// The far spellings coverage does not save, and the
+/// windows only the CPU overlay spells.
+#[test]
+fn far_and_composite_windows_keep_their_refusals() {
+    let surface = TargetSurface {
+        addr: 0x8b23_7d00,
+        width: 256,
+        height: 512,
+        stride_px: 256,
+        format: 0x2100_0000,
+        gamma: false,
+    };
+    // Rows in the pitch padding, far into the surface:
+    // no tight row covers them and no grace applies.
+    let padded = TargetSurface {
+        stride_px: 288,
+        ..surface
+    };
+    let in_padding = byte_view(surface.addr + 10 * 1152 + 1024, 32, 8, 0x1a, 0, 1152);
+    assert!(!exact_overlay_sample(&in_padding, &[padded]));
+    assert!(overlay_sample_bytes(&in_padding, &[(padded, &vec![0; 256 * 512 * 8])]).is_none());
+    // Rows running past the tight rows, far into the
+    // surface: the past-end grace is the anchored
+    // spelling's alone.
+    let past_end = byte_view(surface.addr + 500 * 1024, 128, 64, 0x1a, 0, 1024);
+    assert!(!exact_overlay_sample(&past_end, &[surface]));
+    // A descriptor pitch under the surface's: the overlay
+    // covers the contiguous rows, no single translated
+    // load spells them.
+    let narrow = byte_view(0x8b29_7f00, 128, 64, 0x1a, 0, 512);
+    assert!(exact_overlay_sample(&narrow, &[surface]));
+    assert!(convert_spec(&narrow, &surface).is_none());
+    // Two surfaces each covering half the window: exact
+    // as an overlay, a conversion of neither.
+    let top = TargetSurface {
+        height: 416,
+        ..surface
+    };
+    let bottom = TargetSurface {
+        addr: 0x8b29_7f00 + 32 * 1024,
+        width: 128,
+        height: 32,
+        stride_px: 256,
+        format: 0x2100_0000,
+        gamma: false,
+    };
+    let tex = byte_view(0x8b29_7f00, 128, 64, 0x1a, 0, 1024);
+    assert!(exact_overlay_sample(&tex, &[top, bottom]));
+    assert!(convert_spec(&tex, &top).is_none());
+    assert!(convert_spec(&tex, &bottom).is_none());
+    // A window running past the surface's width keeps
+    // the CPU reconstruction.
+    let wide = byte_view(surface.addr + 384 * 1024 + 800, 128, 64, 0x1a, 0, 1024);
+    assert!(convert_spec(&wide, &surface).is_none());
 }

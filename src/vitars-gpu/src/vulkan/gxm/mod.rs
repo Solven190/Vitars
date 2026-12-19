@@ -140,9 +140,9 @@ pub enum IneligibleReason {
     /// The scene exceeds a device limit or a cache bound.
     ResourceLimit,
     /// A multi-scene chain names no target address, carries an
-    /// empty pass, or overlaps an earlier target without naming
-    /// that exact surface again: shapes whose composition state
-    /// this renderer does not preserve.
+    /// empty pass, or overlaps an earlier target in a shape
+    /// the standing overlay cannot seed exactly: composition
+    /// state this renderer does not preserve.
     ChainShape,
 }
 
@@ -431,6 +431,7 @@ struct ChainTiming {
     shader_conversions: u64,
     byte_conversions: u64,
     f11_seeds: u64,
+    overlay_seeds: u64,
     sets: u64,
     writes: u64,
     arena_bytes: u64,

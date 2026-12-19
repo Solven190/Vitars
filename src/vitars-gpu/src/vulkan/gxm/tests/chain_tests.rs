@@ -293,6 +293,7 @@ fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
                     descriptor_base: 0x9a,
                     descriptor_selector: 0,
                     float_source: true,
+                    src_offset: (0, 0),
                 }
             );
             assert_eq!((source.width, source.height), (8, 4));
@@ -1597,4 +1598,363 @@ fn submitted_chain_finishes_as_the_synchronous_chain() {
             .draw_chain(&device, &chain, clear, 0)
             .expect("chain after finish"),
     );
+}
+
+/// The overlap seed: a pass whose target overlaps a
+/// standing surface without naming it exactly loads the
+/// overlay's bytes under its own descriptor, as the
+/// tiler load holds them.
+#[test]
+fn overlap_targets_seed_from_the_standing_overlay() {
+    let target = |addr: u32, width: u32, height: u32, stride_px: u32, format: u32| RttTarget {
+        data_addr: addr,
+        width,
+        height,
+        format,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px,
+    };
+    let slot = |surface: TargetSurface, cpu: Option<Vec<u8>>| {
+        let mut slot = LiveColour::new(surface);
+        slot.standing = true;
+        slot.cpu = cpu.map(Into::into);
+        slot
+    };
+    let surface = |addr: u32, width: u32, height: u32, stride_px: u32, format: u32| {
+        TargetSurface {
+            addr,
+            width,
+            height,
+            stride_px,
+            format,
+            gamma: false,
+        }
+    };
+    // Texel i of the 8x4 pattern is [i, i + 100, 7, 255].
+    let pattern: Vec<u8> = (0..32u8).flat_map(|i| [i, i + 100, 7, 255]).collect();
+    let texels = |indices: &[u8]| -> Vec<u8> {
+        indices
+            .iter()
+            .flat_map(|&i| [i, i + 100, 7, 255])
+            .collect()
+    };
+    let no_materialise = |_: ColourRef| -> Result<Arc<[u8]>, VulkanError> {
+        panic!("seed bytes are already on the CPU")
+    };
+    let writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let pass = |target: RttTarget| {
+        let mut pass = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+        pass.target = Some(target);
+        pass
+    };
+    // Same base, smaller extent.
+    let smaller = target(0x1000, 4, 2, 8, 0);
+    assert_eq!(chain_shape(&[writer.clone(), pass(smaller)]), Ok(()));
+    let seed = overlap_seed(
+        &smaller,
+        &mut [slot(surface(0x1000, 8, 4, 8, 0), Some(pattern.clone()))],
+        &no_materialise,
+    )
+    .expect("seed")
+    .expect("smaller extent seeds");
+    assert_eq!(&*seed, texels(&[0, 1, 2, 3, 8, 9, 10, 11]).as_slice());
+    // A shifted sub-rectangle: one pitch and two texels in.
+    let shifted = target(0x1000 + 40, 4, 2, 8, 0);
+    assert_eq!(chain_shape(&[writer.clone(), pass(shifted)]), Ok(()));
+    let seed = overlap_seed(
+        &shifted,
+        &mut [slot(surface(0x1000, 8, 4, 8, 0), Some(pattern.clone()))],
+        &no_materialise,
+    )
+    .expect("seed")
+    .expect("shifted seeds");
+    assert_eq!(
+        &*seed,
+        texels(&[10, 11, 12, 13, 18, 19, 20, 21]).as_slice()
+    );
+    // A pitch change: the narrower descriptor's odd rows
+    // name the wider surface's pitch padding, which the
+    // anchored grace reads as zero.
+    let repitched = target(0x1000, 8, 4, 8, 0);
+    let mut wide_writer = writer.clone();
+    wide_writer.target.as_mut().expect("target").stride_px = 16;
+    assert_eq!(chain_shape(&[wide_writer, pass(repitched)]), Ok(()));
+    let seed = overlap_seed(
+        &repitched,
+        &mut [slot(surface(0x1000, 8, 4, 16, 0), Some(pattern.clone()))],
+        &no_materialise,
+    )
+    .expect("seed")
+    .expect("repitched seeds");
+    let mut expected = texels(&[0, 1, 2, 3, 4, 5, 6, 7]);
+    expected.extend([0; 32]);
+    expected.extend(texels(&[8, 9, 10, 11, 12, 13, 14, 15]));
+    expected.extend([0; 32]);
+    assert_eq!(&*seed, expected.as_slice());
+    // A format change at the same extent and pitch: the
+    // byte surface's guest words are F11F11F10 texels
+    // (1, 1/2, 1/4), and the float pass seeds their
+    // halves with alpha one. Where the bytes are not
+    // available the exemption falls back instead.
+    let word = 0x3c0u32 | (896 << 11) | (416 << 22);
+    let guest: Vec<u8> = word.to_le_bytes().repeat(32);
+    let float_target = target(0x1000, 8, 4, 8, 0x2100_0000);
+    assert_eq!(
+        chain_shape(&[writer.clone(), pass(float_target)]),
+        Ok(())
+    );
+    let seed = overlap_seed(
+        &float_target,
+        &mut [slot(surface(0x1000, 8, 4, 8, 0), Some(guest))],
+        &no_materialise,
+    )
+    .expect("seed")
+    .expect("reformatted seeds");
+    let halves: Vec<u8> = [0x3c00u16, 0x3800, 0x3400, 0x3c00]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>()
+        .repeat(32);
+    assert_eq!(&*seed, halves.as_slice());
+    let seed = overlap_seed(
+        &float_target,
+        &mut [slot(surface(0x1000, 8, 4, 8, 0), None)],
+        &no_materialise,
+    )
+    .expect("seed");
+    assert!(seed.is_none(), "unavailable bytes fall back");
+    // A multisampled overlap seeds on the CPU: the load
+    // is not the direct GPU seed a multisampled exact
+    // image may bind.
+    let mut msaa = target(0x1000, 4, 2, 8, 0);
+    msaa.multisample = 1;
+    msaa.msaa_downscale = true;
+    assert_eq!(chain_shape(&[writer.clone(), pass(msaa)]), Ok(()));
+    let seed = overlap_seed(
+        &msaa,
+        &mut [slot(surface(0x1000, 8, 4, 8, 0), Some(pattern.clone()))],
+        &no_materialise,
+    )
+    .expect("seed")
+    .expect("msaa seeds");
+    let start = ColourStart::LoadCpu(seed);
+    assert!(start.loads() && !start.seed_direct(2));
+    // An F11F11F10 seed carries alpha one in its bytes:
+    // the GPU alpha fix only fires on a GPU seed.
+    let f11_cpu: Vec<u8> = [0x3c00u16, 0, 0, 0]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>()
+        .repeat(32);
+    let f11_smaller = target(0x1000, 4, 2, 8, 0x2100_0000);
+    let seed = overlap_seed(
+        &f11_smaller,
+        &mut [slot(
+            surface(0x1000, 8, 4, 8, 0x2100_0000),
+            Some(f11_cpu),
+        )],
+        &no_materialise,
+    )
+    .expect("seed")
+    .expect("f11 seeds");
+    for texel in seed.chunks_exact(8) {
+        assert_eq!(&texel[0..2], &0x3c00u16.to_le_bytes());
+        assert_eq!(&texel[6..8], &0x3c00u16.to_le_bytes());
+    }
+    // A depth store superseding the surface ends its
+    // standing: the overlap refuses whole, and no seed
+    // reads the superseded image.
+    let mut stored = pass(target(0x3000, 8, 4, 8, 0));
+    stored.depth_addr = 0x1000;
+    stored.zls_control = 0x4;
+    assert_eq!(
+        chain_shape(&[writer.clone(), stored, pass(smaller)]),
+        Err(IneligibleReason::ChainShape)
+    );
+    let mut superseded = slot(surface(0x1000, 8, 4, 8, 0), Some(pattern.clone()));
+    superseded.standing = false;
+    let seed = overlap_seed(&smaller, &mut [superseded], &no_materialise).expect("seed");
+    assert!(seed.is_none(), "a superseded surface does not seed");
+    // Rows no standing surface covers refuse.
+    let taller = target(0x1000, 8, 8, 8, 0);
+    assert_eq!(
+        chain_shape(&[writer.clone(), pass(taller)]),
+        Err(IneligibleReason::ChainShape)
+    );
+    let seed = overlap_seed(
+        &taller,
+        &mut [slot(surface(0x1000, 8, 4, 8, 0), Some(pattern.clone()))],
+        &no_materialise,
+    )
+    .expect("seed");
+    assert!(seed.is_none(), "uncovered rows do not seed");
+    // The exact image is superseded by the seed where
+    // another overlapping surface wrote over it: the
+    // 4x4 surface's tight rows land across the exact
+    // surface's first two rows in byte space.
+    let exact = target(0x1000, 8, 4, 8, 0);
+    let over: Vec<u8> = [200, 201, 202, 255].repeat(16);
+    let seed = overlap_seed(
+        &exact,
+        &mut [
+            slot(surface(0x1000, 8, 4, 8, 0), Some(pattern.clone())),
+            slot(surface(0x1000, 4, 4, 4, 0), Some(over)),
+        ],
+        &no_materialise,
+    )
+    .expect("seed")
+    .expect("the overlay supersedes the exact image");
+    let mut expected = [200, 201, 202, 255].repeat(16);
+    expected.extend(texels(&[
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+    ]));
+    assert_eq!(&*seed, expected.as_slice());
+    // Only the standing slots the descriptor touches
+    // materialise, and their bytes cache in the slot.
+    let mut touching = slot(surface(0x1000, 8, 4, 8, 0), None);
+    touching.gpu = Some(null_colour(8, 4).reference(0));
+    let mut elsewhere = slot(surface(0x5000, 2, 2, 2, 0), None);
+    elsewhere.gpu = Some(null_colour(2, 2).reference(0));
+    let mut live = [touching, elsewhere];
+    let calls = std::cell::Cell::new(0);
+    let seed = overlap_seed(&smaller, &mut live, &|_| {
+        calls.set(calls.get() + 1);
+        Ok::<Arc<[u8]>, VulkanError>(pattern.clone().into())
+    })
+    .expect("seed")
+    .expect("materialised seed");
+    assert_eq!(&*seed, texels(&[0, 1, 2, 3, 8, 9, 10, 11]).as_slice());
+    assert_eq!(calls.get(), 1);
+    assert!(live[0].cpu.is_some() && live[1].cpu.is_none());
+}
+
+/// A later overlap target reads the earlier image for
+/// its seed, so the image retains even where a depth
+/// store superseded it at the chain's end.
+#[test]
+fn chain_retains_names_the_overlap_seed_reader() {
+    let mut stored = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    stored.depth_addr = 0x1000;
+    stored.zls_control = 0x4;
+    let mut overlap = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    {
+        let target = overlap.target.as_mut().expect("target");
+        target.width = 4;
+        target.height = 2;
+    }
+    assert_eq!(chain_retains(&[stored, overlap]), [true, true]);
+}
+
+/// A refused chain names the refusals its first one
+/// masks: the dry-run collects the store window and the
+/// MSAA depth hand-off behind an unseedable overlap,
+/// bounded to its scene cap.
+#[test]
+fn dry_run_names_masked_refusal_families() {
+    let writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut unseedable = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    unseedable.target.as_mut().expect("target").height = 8;
+    let mut storing = draw([0.0, 0.0, 1.0, 1.0]);
+    storing
+        .gxp
+        .as_mut()
+        .expect("gxp")
+        .frag_store_windows = vec![(0x9000, Arc::from(&[][..]))];
+    let mut store_pass = scene(vec![storing]);
+    store_pass.target.as_mut().expect("target").data_addr = 0x3000;
+    let mut msaa_pass = scene(vec![draw([1.0, 1.0, 0.0, 1.0])]);
+    {
+        let target = msaa_pass.target.as_mut().expect("target");
+        target.data_addr = 0x4000;
+        target.multisample = 1;
+        target.msaa_downscale = true;
+    }
+    msaa_pass.depth_addr = 0x5000;
+    msaa_pass.zls_control = 0x4;
+    let chain = [writer, unseedable, store_pass, msaa_pass];
+    assert_eq!(
+        chain_shape(&chain),
+        Err(IneligibleReason::ChainShape),
+        "the first refusal is the verdict"
+    );
+    let families = dry_run_refusals(&chain, &[false; 4], 0);
+    assert!(
+        families
+            .iter()
+            .any(|(reason, detail)| *reason == IneligibleReason::StoreWindow
+                && detail.contains("scene 2")),
+        "store window named: {families:?}"
+    );
+    assert!(
+        families
+            .iter()
+            .any(|(reason, detail)| *reason == IneligibleReason::TargetMsaa
+                && detail.contains("msaa-depth-hand-off")),
+        "msaa depth hand-off named: {families:?}"
+    );
+    // The scan is bounded: past its scene cap nothing is
+    // judged, however the later scenes spell.
+    let many: Vec<RenderScene> = (0..100)
+        .map(|index| {
+            let mut storing = draw([0.0, 0.0, 1.0, 1.0]);
+            storing
+                .gxp
+                .as_mut()
+                .expect("gxp")
+                .frag_store_windows = vec![(0x9000, Arc::from(&[][..]))];
+            let mut pass = scene(vec![storing]);
+            pass.target.as_mut().expect("target").data_addr = 0x1_0000 + index * 0x1000;
+            pass
+        })
+        .collect();
+    let families = dry_run_refusals(&many, &[false; 100], 0);
+    assert_eq!(families.len(), 64);
+    assert!(families.iter().all(|(_, detail)| !detail.contains("scene 64")));
+}
+
+/// A pass painting half an overlapping smaller target
+/// keeps the seed's colour where it does not paint: the
+/// uncovered texels are the earlier surface's, loaded.
+#[test]
+fn overlap_seed_preserves_unpainted_texels() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut green_draw = draw([0.0, 1.0, 0.0, 1.0]);
+    green_draw.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 3, 1],
+    };
+    let mut green = scene(vec![green_draw]);
+    green.target.as_mut().expect("target").height = 2;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[red, green], [0.0, 0.0, 0.0, 1.0], 0)
+            .expect("seeded chain"),
+    );
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[1].rgba.len(), 8 * 2 * 4);
+    for y in 0..2 {
+        for x in 0..8 {
+            let expected = if x < 4 {
+                [0, 255, 0, 255]
+            } else {
+                [255, 0, 0, 255]
+            };
+            assert_eq!(texel(&targets[1].rgba, x, y), expected, "texel {x},{y}");
+        }
+    }
 }

@@ -165,11 +165,15 @@ impl LiveColour {
 /// One surface's conversion spelling: its masked colour
 /// base and the colour selector its lanes were packed
 /// under, the descriptor base format and selector they
-/// are read back under, and whether the retained image
-/// holds halves or bytes. Selectors are normalised at
-/// construction to the values that change the generated
-/// shader, so spellings the shader spells identically
-/// share one cached pipeline.
+/// are read back under, whether the retained image holds
+/// halves or bytes, and where in the surface the
+/// descriptor's first texel sits. Selectors are
+/// normalised at construction to the values that change
+/// the generated shader, so spellings the shader spells
+/// identically share one cached pipeline; the source
+/// offset is baked into the shader's load, so windows at
+/// different offsets are different pipelines and only a
+/// window at the same offset shares one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ColourConvertSpec {
     pub(super) surface_base: u32,
@@ -177,6 +181,7 @@ pub(super) struct ColourConvertSpec {
     pub(super) descriptor_base: u32,
     pub(super) descriptor_selector: u32,
     pub(super) float_source: bool,
+    pub(super) src_offset: (u32, u32),
 }
 
 /// One surface's tight rows copied into a byte-view
@@ -421,10 +426,12 @@ pub(super) fn painted_region_small(
 }
 
 /// Which passes retain their colour on the GPU: one a later
-/// pass composes onto, samples or fills a window from, and
-/// one still standing at the chain's end, which becomes a
-/// retained surface for the next frame. A pass nothing
-/// later reads and a depth store supersedes pays no copy.
+/// pass composes onto - exactly, or through the overlay
+/// seed an overlapping target loads - samples or fills a
+/// window from, and one still standing at the chain's end,
+/// which becomes a retained surface for the next frame. A
+/// pass nothing later reads and a depth store supersedes
+/// pays no copy.
 pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
     // Standing at the end, as `draw_chain` marks it: a depth
     // store overlapping a surface ends its standing.
@@ -463,39 +470,43 @@ pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
             };
             let range = surface_bytes(target.stride_px, target.width, target.height, target.format);
             scenes[index + 1..].iter().any(|later| {
-                later
-                    .target
-                    .as_ref()
-                    .is_some_and(|t| retained_key(t) == retained_key(target))
-                    || later
-                        .draws
-                        .iter()
-                        .filter_map(|draw| draw.gxp.as_ref())
-                        .any(|gxp| {
-                            gxp.textures
+                later.target.as_ref().is_some_and(|t| {
+                    retained_key(t) == retained_key(target)
+                        || ranges_overlap(
+                            t.data_addr,
+                            surface_bytes(t.stride_px, t.width, t.height, t.format),
+                            target.data_addr,
+                            range,
+                        )
+                }) || later
+                    .draws
+                    .iter()
+                    .filter_map(|draw| draw.gxp.as_ref())
+                    .any(|gxp| {
+                        gxp.textures
+                            .iter()
+                            .chain(gxp.vertex_textures.iter())
+                            .any(|bound| {
+                                ranges_overlap(
+                                    bound.tex.data_addr,
+                                    texture_guest_bytes(&bound.tex),
+                                    target.data_addr,
+                                    range,
+                                )
+                            })
+                            || gxp
+                                .mem_windows
                                 .iter()
-                                .chain(gxp.vertex_textures.iter())
-                                .any(|bound| {
+                                .chain(gxp.frag_mem_windows.iter())
+                                .any(|window| {
                                     ranges_overlap(
-                                        bound.tex.data_addr,
-                                        texture_guest_bytes(&bound.tex),
+                                        window.0,
+                                        window.1.len() as u64,
                                         target.data_addr,
                                         range,
                                     )
                                 })
-                                || gxp
-                                    .mem_windows
-                                    .iter()
-                                    .chain(gxp.frag_mem_windows.iter())
-                                    .any(|window| {
-                                        ranges_overlap(
-                                            window.0,
-                                            window.1.len() as u64,
-                                            target.data_addr,
-                                            range,
-                                        )
-                                    })
-                        })
+                    })
             })
         })
         .collect()

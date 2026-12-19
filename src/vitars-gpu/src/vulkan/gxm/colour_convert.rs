@@ -478,7 +478,9 @@ fn colour_decode_wgsl(spec: ColourConvertSpec) -> String {
 
 /// The conversion shader for one spec: a fullscreen
 /// triangle loading each texel of the retained surface
-/// and writing the guest texel the binding declares,
+/// the descriptor's window names - the destination texel
+/// translated by the spec's source offset - and writing
+/// the guest texel the binding declares,
 /// quantised as the CPU reconstruction spells it.
 /// Pre-rounding to the byte in the shader makes the
 /// UNORM store exact whatever the hardware conversion's
@@ -514,6 +516,16 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
         )
     } else {
         String::new()
+    };
+    // The window's translation, baked into the load: at
+    // offset zero the shader is the one it always was.
+    let load = if spec.src_offset == (0, 0) {
+        "textureLoad(src_tex, vec2<i32>(pos.xy), 0)".to_string()
+    } else {
+        format!(
+            "textureLoad(src_tex, vec2<i32>(pos.xy) + vec2<i32>({}, {}), 0)",
+            spec.src_offset.0, spec.src_offset.1
+        )
     };
     format!(
         "@group(0) @binding(0) var src_tex: texture_2d<f32>;\n\
@@ -606,7 +618,7 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
              return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);\n\
          }}\n\
          @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
-             let c = textureLoad(src_tex, vec2<i32>(pos.xy), 0);\n\
+             let c = {load};\n\
              {lanes}\
              var g0 = 0u;\n\
              var g1 = 0u;\n\

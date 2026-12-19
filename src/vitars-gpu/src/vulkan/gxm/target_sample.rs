@@ -13,16 +13,22 @@
 //! rows the overlay covers is therefore exact: another
 //! texel width, a byte offset into a surface, a swizzle, a
 //! pitch of its own, the old view of an address a later
-//! pass reformatted over only part of. Bytes no surface
-//! wrote read zero only where a surface's pitch padding or
-//! the one guest row past its end puts them, as a single
-//! surface's spelling always has. What refuses is a
+//! pass reformatted over only part of. A descriptor
+//! starting at a surface's base or within the alias slack
+//! past it keeps the spelling a single surface has always
+//! had: bytes no surface wrote read zero where a surface's
+//! pitch padding or the one guest row past its end puts
+//! them. A descriptor starting further into a surface -
+//! a sub-rectangle deep inside a large target - is exact
+//! only where every tight row is a live surface's tight
+//! row, with no zero grace: coverage itself is then the
+//! witness that it names those surfaces and not a
+//! recycled allocation beside them. What refuses is a
 //! spelling the byte space cannot honour: a compressed,
 //! planar or paletted payload, a cube, a non-identity raw
-//! plan, a start past the alias slack from every surface,
-//! a tight row the union of the surfaces' tight rows and
-//! that zero grace does not cover, or a format at either
-//! end with no established layout.
+//! plan, a tight row the applicable coverage does not
+//! cover, or a format at either end with no established
+//! layout.
 //!
 //! The encode mirrors the core writeback's row encoders
 //! where they exist and is the inverse of the core texture
@@ -30,15 +36,16 @@
 //! texture form of its own colour format reads back the
 //! colour that was rendered, quantised to that format.
 
-use vitars_platform::gpu::{GxmTexture, RttTarget, TexelSeam};
+use vitars_platform::gpu::{GxmTexture, RttTarget, TexelSeam, Texels};
 
 use super::state::ColourKind;
 use crate::gxm::{f32_to_half, half_to_f32, mips_for_texture};
 
 /// How far past a target's base a sampled texture may start
-/// and still be that target, matching the wgpu chain's alias
-/// slack: one row of the widest panel, far short of the next
-/// surface a title allocates.
+/// and still take the zero grace, matching the wgpu chain's
+/// alias slack: one row of the widest panel, far short of
+/// the next surface a title allocates. Past it, tight-row
+/// coverage alone answers.
 pub(super) const TARGET_SAMPLE_SLACK: u32 = 4096;
 
 /// The largest descriptor image reconstruction will build,
@@ -234,6 +241,10 @@ struct OverlayShape {
     desc_bpp: usize,
     rows: Vec<(u128, u128, u32)>,
     geometries: Vec<Option<SurfaceGeometry>>,
+    /// Starts at a surface's base or within the alias
+    /// slack past it, so the zero grace applies. Past the
+    /// slack only tight-row coverage answers.
+    anchored: bool,
 }
 
 fn overlay_shape(texture: &GxmTexture, surfaces: &[TargetSurface]) -> Option<OverlayShape> {
@@ -258,13 +269,12 @@ fn overlay_shape(texture: &GxmTexture, surfaces: &[TargetSurface]) -> Option<Ove
     // The descriptor starts at a surface's base or within
     // the alias slack past it, the witness that it names
     // that allocation and not a recycled one beside it.
+    // Further in, tight-row coverage is the witness, and
+    // the coverage judgement applies no zero grace.
     let anchored = geometries.iter().flatten().any(|geometry| {
         texture.data_addr >= geometry.surface.addr
             && texture.data_addr - geometry.surface.addr <= TARGET_SAMPLE_SLACK
     });
-    if !anchored {
-        return None;
-    }
     let rows = (0..texture.height)
         .map(|y| {
             let start = texture.data_addr as u128 + y as u128 * texture.row_bytes as u128;
@@ -275,6 +285,7 @@ fn overlay_shape(texture: &GxmTexture, surfaces: &[TargetSurface]) -> Option<Ove
         desc_bpp,
         rows,
         geometries,
+        anchored,
     })
 }
 
@@ -353,8 +364,9 @@ fn tight_intervals(
 
 /// Whether the overlay of `surfaces`, in pass order, covers
 /// every tight row of `texture`: each byte is a surface's
-/// tight-row byte, or zero in a surface's pitch padding or
-/// the one guest row past its end. A surface whose layout
+/// tight-row byte, or - only for a slack-anchored
+/// descriptor - zero in a surface's pitch padding or the
+/// one guest row past its end. A surface whose layout
 /// reconstruction cannot encode refuses the spelling when
 /// its rows touch the descriptor's, whatever covers the
 /// rest: those bytes are its, in a form nothing here reads.
@@ -375,6 +387,9 @@ fn overlay_covers(shape: &OverlayShape, surfaces: &[TargetSurface]) -> bool {
         }
         let geometry = geometry.as_ref().expect("checked");
         covered.extend(tight.iter().map(|&(start, end, _)| (start, end)));
+        if !shape.anchored {
+            continue;
+        }
         // The zero grace: pitch padding, and one guest row
         // past the surface's end.
         if geometry.pitch > geometry.tight {
@@ -531,13 +546,26 @@ pub(super) fn descriptor_range_covered_by_surfaces(
     })
 }
 
+/// The one overlay judgement every consumer shares: the
+/// descriptor's shape where the overlay of `surfaces`
+/// covers it exactly - slack-anchored with the zero
+/// grace, or far with tight rows alone - and `None`
+/// where it does not. The exact predicate, the byte
+/// reconstruction and the byte-view copies all answer
+/// through here, so no path can claim a spelling another
+/// refuses.
+fn overlay_judged(texture: &GxmTexture, surfaces: &[TargetSurface]) -> Option<OverlayShape> {
+    let shape = overlay_shape(texture, surfaces)?;
+    overlay_covers(&shape, surfaces).then_some(shape)
+}
+
 /// Whether a texture naming earlier targets' bytes reads
 /// them exactly under its own descriptor, by the overlay
 /// above. Levels and gamma are the binding's sampler state
 /// and stay the binding's, as they do for an ordinary
 /// texture here.
 pub(super) fn exact_overlay_sample(texture: &GxmTexture, surfaces: &[TargetSurface]) -> bool {
-    overlay_shape(texture, surfaces).is_some_and(|shape| overlay_covers(&shape, surfaces))
+    overlay_judged(texture, surfaces).is_some()
 }
 
 /// Whether `texture` names `surface` so exactly that the
@@ -640,18 +668,23 @@ fn normalised_descriptor_selector(base_format: u32, sel: u32) -> u32 {
 
 /// The conversion spelling for `surface` sampled under
 /// `texture`, or `None` where the CPU overlay keeps it:
-/// another extent, pitch or texel width, an offset, a mip
-/// chain, a square extent a cube sampler could replicate
-/// from reconstructed bytes, or a raw64 surface whose
-/// words no float texture load spells. The descriptor
-/// names the surface's own texels at its own pitch, so
-/// the conversion shader replays the overlay per texel
-/// exactly: encode the attachment lane as the surface
+/// another pitch or texel width, a descriptor this one
+/// surface's tight rows do not wholly cover, a mip chain,
+/// a square extent a cube sampler could replicate from
+/// reconstructed bytes, or a raw64 surface whose words no
+/// float texture load spells. The descriptor names a
+/// translated sub-rectangle of the surface's own texels
+/// at its own pitch - the whole surface at offset zero,
+/// or a window deep inside a large target - so the
+/// conversion shader replays the overlay per texel
+/// exactly, loading the source texel the translation
+/// names: encode the attachment lane as the surface
 /// format packs it, decode those guest bytes as the
 /// descriptor format reads them. A texel width that
 /// differs would shift every later texel's bytes across
 /// surface texels, which no per-texel shader spells, so
-/// that spelling keeps the reconstruction whole.
+/// that spelling keeps the reconstruction whole, as does
+/// a composite two surfaces wrote between them.
 pub(super) fn convert_spec(
     texture: &GxmTexture,
     surface: &TargetSurface,
@@ -665,18 +698,17 @@ pub(super) fn convert_spec(
         surface.gamma,
     );
     let base = surface.format & 0xF180_0000;
-    (kind != ColourKind::Raw64
-        && encode_supported(kind, surface.format)
-        && texture.texel == TexelSeam::Rgba8
-        && texture.data_addr == surface.addr
-        && texture.width == surface.width
-        && texture.height == surface.height
-        && texture.width != texture.height
-        && texture.faces == 1
-        && texture.compressed.is_none()
-        && texture.planar_yuv.is_none()
-        && raw_payload_is_identity(texture)
-        && descriptor_supported(texture)
+    if kind == ColourKind::Raw64
+        || !encode_supported(kind, surface.format)
+        || texture.texel != TexelSeam::Rgba8
+        || texture.width == 0
+        || texture.height == 0
+        || texture.width == texture.height
+        || texture.faces != 1
+        || texture.compressed.is_some()
+        || texture.planar_yuv.is_some()
+        || !raw_payload_is_identity(texture)
+        || !descriptor_supported(texture)
         // A half or float surface's NaN payload does not
         // survive the texture load and repack the encode
         // spells, where the CPU encode copies the raw
@@ -684,21 +716,44 @@ pub(super) fn convert_spec(
         // lane, whose byte a NaN lands on either way,
         // converts. Packed float lanes quantise through
         // packed_word and carry no payload to lose.
-        && !(kind == ColourKind::Float16
+        || (kind == ColourKind::Float16
             && matches!(base, 0xF000_0000 | 0x0080_0000 | 0x1080_0000)
             && !matches!(texture.base_format, 0x0b | 0x11 | 0x12 | 0x13))
-        && !mips_for_texture(texture)
-        && guest_bytes_per_pixel(surface.format).is_some_and(|bpp| {
-            descriptor_bytes(texture.base_format) == Some(bpp)
-                && texture.row_bytes as u64
-                    == surface.stride_px.max(surface.width) as u64 * bpp as u64
-        }))
-    .then_some(super::retained_colour::ColourConvertSpec {
+        || mips_for_texture(texture)
+    {
+        return None;
+    }
+    let bpp = guest_bytes_per_pixel(surface.format)? as u128;
+    if descriptor_bytes(texture.base_format) != Some(bpp as usize) {
+        return None;
+    }
+    // The single-source translation, in wide arithmetic:
+    // the descriptor starts a whole number of guest texels
+    // into the surface, its rows run at the guest pitch,
+    // and every row lands inside the surface's tight row
+    // it names, so this surface alone tight-covers the
+    // descriptor whole.
+    let pitch = surface.stride_px.max(surface.width) as u128 * bpp;
+    let offset = texture.data_addr.checked_sub(surface.addr)? as u128;
+    if pitch == 0
+        || texture.row_bytes as u128 != pitch
+        || !offset.is_multiple_of(bpp)
+        || offset % pitch + texture.width as u128 * bpp > surface.width as u128 * bpp
+        || offset / pitch + texture.height as u128 > surface.height as u128
+    {
+        return None;
+    }
+    let src_offset = (
+        u32::try_from(offset % pitch / bpp).ok()?,
+        u32::try_from(offset / pitch).ok()?,
+    );
+    Some(super::retained_colour::ColourConvertSpec {
         surface_base: base,
         colour_selector: normalised_colour_selector(base, (surface.format >> 20) & 3),
         descriptor_base: texture.base_format,
         descriptor_selector: normalised_descriptor_selector(texture.base_format, selector(texture)),
         float_source: kind == ColourKind::Float16,
+        src_offset,
     })
 }
 
@@ -849,19 +904,18 @@ fn zeroed(bytes: usize) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
-/// The descriptor's image reconstructed from the overlay of
-/// the surfaces' readbacks, in pass order. `None` when the
-/// spelling is not exact or a readback a tight row touches
-/// is not its surface's tight image.
-pub(super) fn overlay_sample_bytes(
+/// The descriptor's tight guest rows reconstructed from
+/// the overlay of the surfaces' readbacks, in pass order,
+/// with the descriptor's guest bytes a texel. `None` when
+/// the spelling is not exact or a readback a tight row
+/// touches is not its surface's tight image. The shared
+/// judgement decides exactness, as everywhere.
+fn overlay_guest_rows(
     texture: &GxmTexture,
     surfaces: &[(TargetSurface, &[u8])],
-) -> Option<Vec<u8>> {
+) -> Option<(Vec<u8>, usize)> {
     let geometries: Vec<TargetSurface> = surfaces.iter().map(|(surface, _)| *surface).collect();
-    let shape = overlay_shape(texture, &geometries)?;
-    if !overlay_covers(&shape, &geometries) {
-        return None;
-    }
+    let shape = overlay_judged(texture, &geometries)?;
     let desc_tight = texture.width as usize * shape.desc_bpp;
     let mut guest_rows = zeroed(desc_tight.checked_mul(texture.height as usize)?)?;
     let lo = shape.rows.first().map_or(0, |row| row.0);
@@ -917,9 +971,21 @@ pub(super) fn overlay_sample_bytes(
             }
         }
     }
+    Some((guest_rows, shape.desc_bpp))
+}
+
+/// The descriptor's image reconstructed from the overlay of
+/// the surfaces' readbacks, in pass order: the guest rows
+/// decoded under the descriptor's own format and swizzle.
+pub(super) fn overlay_sample_bytes(
+    texture: &GxmTexture,
+    surfaces: &[(TargetSurface, &[u8])],
+) -> Option<Vec<u8>> {
+    let (guest_rows, desc_bpp) = overlay_guest_rows(texture, surfaces)?;
     if decode_is_identity(texture) {
         return Some(guest_rows);
     }
+    let desc_tight = texture.width as usize * desc_bpp;
     let seam_bpp = texture.texel.bytes_per_texel();
     let mut out = zeroed(
         texture.width as usize * texture.height as usize * seam_bpp,
@@ -927,7 +993,7 @@ pub(super) fn overlay_sample_bytes(
     for y in 0..texture.height as usize {
         let guest_row = &guest_rows[y * desc_tight..(y + 1) * desc_tight];
         for x in 0..texture.width as usize {
-            let texel = &guest_row[x * shape.desc_bpp..(x + 1) * shape.desc_bpp];
+            let texel = &guest_row[x * desc_bpp..(x + 1) * desc_bpp];
             let at = (y * texture.width as usize + x) * seam_bpp;
             decode_texel(
                 texture.base_format,
@@ -939,6 +1005,134 @@ pub(super) fn overlay_sample_bytes(
         }
     }
     Some(out)
+}
+
+/// The descriptor spelling `target` itself as a texture:
+/// its address and extent, its guest pitch, and the base
+/// format and swizzle its colour format maps to. `None`
+/// where that mapping is not established or the pitch
+/// does not spell: a seed read through an inexact mapping
+/// would load the wrong channels, so it refuses instead.
+pub(super) fn target_descriptor(target: &RttTarget) -> Option<GxmTexture> {
+    let guest_bpp = crate::gpu_state::gxm_color_bytes_per_pixel(target.format)?;
+    let row_bytes = target.stride_px.checked_mul(guest_bpp)?;
+    let (tex_format, exact) =
+        vitars_platform::gpu::color_format_to_texture_format(target.format);
+    if !exact {
+        return None;
+    }
+    let base_format = (tex_format >> 24) & 0xff;
+    Some(GxmTexture {
+        key: 0,
+        data_addr: target.data_addr,
+        width: target.width,
+        height: target.height,
+        faces: 1,
+        rgba: Texels::ready(Vec::new()),
+        texel: match base_format {
+            0x1b => TexelSeam::Rgba16Float,
+            0x1e => TexelSeam::Rg32Float,
+            _ => TexelSeam::Rgba8,
+        },
+        base_format,
+        swizzle: ((tex_format >> 12) & 0x7) << 12,
+        guest_bytes_unwritten: false,
+        row_bytes,
+        min_filter_linear: false,
+        mag_filter_linear: false,
+        addr_mode_u: 2,
+        addr_mode_v: 2,
+        lod_min: 0,
+        gamma: target.gamma,
+        levels: 1,
+        mip_filter: 0,
+        compressed: None,
+        raw: None,
+        planar_yuv: None,
+    })
+}
+
+/// `target`'s starting attachment bytes reconstructed
+/// from the overlay of the standing surfaces' readbacks:
+/// what the tiler's load of the surface contents holds,
+/// in the attachment layout a CPU seed uploads. Byte and
+/// raw64 targets take the overlay decode whole - a raw64
+/// seed is the guest words themselves, unpermuted, as
+/// its encode spells them. A float target decodes its
+/// guest texels to halves instead of through the byte
+/// seam, so HDR lanes survive the seed and an unstored
+/// alpha lane carries one, as a CPU readback does; the
+/// GPU alpha fix only fires on a GPU seed.
+pub(super) fn overlay_seed_bytes(
+    target: &RttTarget,
+    surfaces: &[(TargetSurface, &[u8])],
+) -> Option<Vec<u8>> {
+    let mut descriptor = target_descriptor(target)?;
+    let kind = ColourKind::of(target);
+    if kind == ColourKind::Raw64 {
+        descriptor.swizzle = 0;
+    }
+    if kind != ColourKind::Float16 {
+        let bytes = overlay_sample_bytes(&descriptor, surfaces)?;
+        return (bytes.len() as u64 == kind.readback_size(target.width, target.height))
+            .then_some(bytes);
+    }
+    let (guest_rows, desc_bpp) = overlay_guest_rows(&descriptor, surfaces)?;
+    let texels = (target.width as usize).checked_mul(target.height as usize)?;
+    let mut out = zeroed(texels.checked_mul(kind.bytes_per_texel())?)?;
+    for (guest, at) in guest_rows
+        .chunks_exact(desc_bpp)
+        .zip(out.chunks_exact_mut(kind.bytes_per_texel()))
+    {
+        let lanes = decode_float_texel(descriptor.base_format, selector(&descriptor), guest)?;
+        for (lane, dst) in lanes.iter().zip(at.chunks_exact_mut(2)) {
+            dst.copy_from_slice(&lane.to_le_bytes());
+        }
+    }
+    super::retained_colour::fix_alpha_not_stored(target.format, &mut out);
+    Some(out)
+}
+
+/// One guest texel of a float colour format as the half
+/// lanes its attachment holds: packed-float lanes unpack
+/// to their values, lanes the format does not store read
+/// as the texture decode routes them - zero, and alpha
+/// one. `None` for a base no float target spells.
+fn decode_float_texel(base_format: u32, sel: u32, guest: &[u8]) -> Option<[u16; 4]> {
+    let byte = |i: usize| guest.get(i).copied().unwrap_or(0);
+    let word16 = |i: usize| u16::from_le_bytes([byte(i * 2), byte(i * 2 + 1)]);
+    let word32 = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
+    let one = f32_to_half(1.0);
+    Some(match base_format {
+        // F16 and F16F16 carry their halves' bits whole.
+        0x0b => [word16(0), 0, 0, one],
+        0x11 => [word16(0), word16(1), 0, one],
+        // F32 rounds to the attachment's half.
+        0x12 => [f32_to_half(f32::from_bits(word32)), 0, 0, one],
+        // F11F11F10: selector 1 puts red in the 10-bit
+        // lane at the top, as the decoder reads it.
+        0x1a => {
+            let c0 = f32_to_half(small_float(word32 & 0x7ff, 6));
+            let c1 = f32_to_half(small_float((word32 >> 11) & 0x7ff, 6));
+            let c2 = f32_to_half(small_float((word32 >> 22) & 0x3ff, 5));
+            if sel == 1 {
+                [c2, c1, c0, one]
+            } else {
+                [c0, c1, c2, one]
+            }
+        }
+        // U2F10F10F10 under a 2-bit unorm alpha.
+        0x9a => {
+            let ten = |sh: u32| f32_to_half(ten_bit_float(((word32 >> sh) & 0x3ff) as u16));
+            let a = f32_to_half(((word32 >> 30) & 0x3) as f32 / 3.0);
+            if sel == 1 {
+                [ten(20), ten(10), ten(0), a]
+            } else {
+                [ten(0), ten(10), ten(20), a]
+            }
+        }
+        _ => return None,
+    })
 }
 
 /// The descriptor's image reconstructed from one target's
@@ -1441,15 +1635,32 @@ pub(super) fn ten_bit_nearest() -> &'static [u16; 256] {
 }
 
 /// One 10-bit lane of U2F10F10F10 as the decoder reads it.
-fn decode_ten_bit_float(bits: u16) -> u8 {
+fn ten_bit_float(bits: u16) -> f32 {
     let (exp, mant) = (bits >> 5, bits & 0x1f);
     // Powers of two by exponent field, exact as `powi`.
-    let v = if exp == 0 {
+    if exp == 0 {
         mant as f32 * f32::from_bits(108 << 23)
     } else {
         (1.0 + mant as f32 / 32.0) * f32::from_bits(((exp as u32) + 112) << 23)
-    };
-    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+}
+
+fn decode_ten_bit_float(bits: u16) -> u8 {
+    (ten_bit_float(bits).clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// One unsigned small-float lane - 5 exponent bits (bias
+/// 15) over `mant_bits` mantissa bits, no sign - as the
+/// decoder reads it.
+fn small_float(bits: u32, mant_bits: u32) -> f32 {
+    let exp = bits >> mant_bits;
+    let mant = bits & ((1 << mant_bits) - 1);
+    let scale = (1u32 << mant_bits) as f32;
+    if exp == 0 {
+        mant as f32 / scale * f32::from_bits(113 << 23)
+    } else {
+        (1.0 + mant as f32 / scale) * f32::from_bits((exp + 112) << 23)
+    }
 }
 
 // Descriptor decode: guest bytes to seam texel, mirroring
@@ -1558,19 +1769,9 @@ fn decode_rgba8(base_format: u32, sel: u32, guest: &[u8]) -> [u8; 4] {
         // F11F11F10.
         0x1a => {
             let w = word32(0);
-            let small = |bits: u32, mant_bits: u32| {
-                let exp = bits >> mant_bits;
-                let mant = bits & ((1 << mant_bits) - 1);
-                let scale = (1u32 << mant_bits) as f32;
-                if exp == 0 {
-                    mant as f32 / scale * f32::from_bits(113 << 23)
-                } else {
-                    (1.0 + mant as f32 / scale) * f32::from_bits((exp + 112) << 23)
-                }
-            };
-            let c0 = small(w & 0x7ff, 6);
-            let c1 = small((w >> 11) & 0x7ff, 6);
-            let c2 = small((w >> 22) & 0x3ff, 5);
+            let c0 = small_float(w & 0x7ff, 6);
+            let c1 = small_float((w >> 11) & 0x7ff, 6);
+            let c2 = small_float((w >> 22) & 0x3ff, 5);
             if sel == 1 {
                 [clamp_byte(c2), clamp_byte(c1), clamp_byte(c0), 255]
             } else {

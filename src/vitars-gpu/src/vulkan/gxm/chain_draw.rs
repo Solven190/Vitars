@@ -734,6 +734,9 @@ impl GxmSceneRenderer {
             &filtered
         };
         if scenes.is_empty() || !named.last().is_some_and(&draws) {
+            // Name what else the chain would refuse, so
+            // one log carries every family it masks.
+            note_dry_run_refusals(named, &retain_depth_flags(named), 0);
             self.invalidate_chain(named);
             return Ok(ChainSubmission::Ineligible(IneligibleReason::ChainShape));
         }
@@ -741,6 +744,7 @@ impl GxmSceneRenderer {
         let shape_stats = match chain_shape_counted(scenes) {
             Ok(stats) => stats,
             Err(reason) => {
+                note_dry_run_refusals(scenes, &retain_depth_flags(scenes), 0);
                 self.invalidate_chain(scenes);
                 return Ok(ChainSubmission::Ineligible(reason));
             }
@@ -824,6 +828,7 @@ impl GxmSceneRenderer {
         let shader_conversions = std::cell::Cell::new(0u64);
         let byte_conversions = std::cell::Cell::new(0u64);
         let f11_seeds = std::cell::Cell::new(0u64);
+        let overlay_seeds = std::cell::Cell::new(0u64);
         let scene_stats = std::cell::Cell::new(SceneStats::default());
         let vertex_before = self.state.vertices.stats();
         let record_started = std::time::Instant::now();
@@ -853,12 +858,13 @@ impl GxmSceneRenderer {
                 let ready = colour_convert_pipeline(converts, pipeline_cache, device, spec).is_ok();
                 if !ready {
                     note_once(format!(
-                        "conversion pipeline unavailable spec surface {:#x} colour_selector {}                          descriptor {:#x} descriptor_selector {} float_source {};                          CPU reconstruction answers",
+                        "conversion pipeline unavailable spec surface {:#x} colour_selector {}                          descriptor {:#x} descriptor_selector {} float_source {} src_offset {:?};                          CPU reconstruction answers",
                         spec.surface_base,
                         spec.colour_selector,
                         spec.descriptor_base,
                         spec.descriptor_selector,
-                        spec.float_source
+                        spec.float_source,
+                        spec.src_offset
                     ));
                 }
                 ready
@@ -873,6 +879,7 @@ impl GxmSceneRenderer {
             ) {
                 Ok(pair) => pair,
                 Err(PlanError::Ineligible(reason)) => {
+                    note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
                     // Earlier passes finish first before the
                     // chain invalidates whole.
                     if let Err(error) =
@@ -971,12 +978,13 @@ impl GxmSceneRenderer {
             // intermediates only: the presented image loads
             // across frames regardless.
             let is_final = Some(target.data_addr) == final_addr;
-            let (start, live_source) = match self.chain_start(
+            let (start, live_source, seeded) = match self.chain_start(
                 device,
                 target,
                 &mut live,
                 if is_final { clear } else { [0.0, 0.0, 0.0, 0.0] },
                 !is_final && crate::gpu_state::rtt_clear_every_frame(),
+                &materialize,
             ) {
                 Ok(start) => start,
                 Err(error) => {
@@ -987,6 +995,9 @@ impl GxmSceneRenderer {
                     return Err(error);
                 }
             };
+            if seeded {
+                overlay_seeds.set(overlay_seeds.get() + 1);
+            }
             if alpha_fix_needed(target.format, ColourKind::of(target))
                 && matches!(start, ColourStart::LoadGpu(_))
             {
@@ -1082,6 +1093,7 @@ impl GxmSceneRenderer {
                     }
                 }
                 Ok(Err(reason)) => {
+                    note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
                     if let Err(error) =
                         self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
                     {
@@ -1202,6 +1214,7 @@ impl GxmSceneRenderer {
                 shader_conversions: shader_conversions.get(),
                 byte_conversions: byte_conversions.get(),
                 f11_seeds: f11_seeds.get(),
+                overlay_seeds: overlay_seeds.get(),
                 sets: stats.sets,
                 writes: stats.writes,
                 arena_bytes: stats.arena_bytes,
@@ -1211,11 +1224,15 @@ impl GxmSceneRenderer {
         }))
     }
 
-    /// The colour start of one chain pass: the latest live
-    /// image of its exact target, the retained image an
-    /// earlier frame left there, or a clear. GPU images
-    /// seed on the GPU, an F11F11F10 surface's unstored
-    /// alpha lane forced there as the seed lands.
+    /// The colour start of one chain pass: the standing
+    /// overlay's seed where the target overlaps a surface
+    /// it does not name exactly, the latest live image of
+    /// its exact target, the retained image an earlier
+    /// frame left there, or a clear. The seed flag counts
+    /// overlay seeds in the timing line. GPU images seed
+    /// on the GPU, an F11F11F10 surface's unstored alpha
+    /// lane forced there as the seed lands; a CPU seed's
+    /// bytes carry it already.
     pub(super) fn chain_start(
         &mut self,
         _device: &Device,
@@ -1223,7 +1240,11 @@ impl GxmSceneRenderer {
         live: &mut [LiveColour],
         clear: [f32; 4],
         clear_every_frame: bool,
-    ) -> Result<(ColourStart, Option<usize>), VulkanError> {
+        materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
+    ) -> Result<(ColourStart, Option<usize>, bool), VulkanError> {
+        if let Some(bytes) = overlap_seed(target, live, materialize)? {
+            return Ok((ColourStart::LoadCpu(bytes), None, true));
+        }
         if let Some((index, slot)) = live.iter_mut().enumerate().rev().find(|(_, slot)| {
             slot.standing
                 && slot.surface.addr == target.data_addr
@@ -1234,23 +1255,24 @@ impl GxmSceneRenderer {
                 && slot.surface.gamma == target.gamma
         }) {
             if let Some(gpu) = slot.gpu {
-                return Ok((ColourStart::LoadGpu(gpu), Some(index)));
+                return Ok((ColourStart::LoadGpu(gpu), Some(index), false));
             } else if let Some(cpu) = &slot.cpu {
-                return Ok((ColourStart::LoadCpu(cpu.clone()), None));
+                return Ok((ColourStart::LoadCpu(cpu.clone()), None, false));
             }
             debug_assert!(false, "a composing surface retained its image");
-            return Ok((ColourStart::Clear(clear), None));
+            return Ok((ColourStart::Clear(clear), None, false));
         }
         // Raw64 clears every frame: no cross-frame
         // accumulation of register words.
         if ColourKind::of(target) == ColourKind::Raw64 {
-            return Ok((ColourStart::Clear([0.0; 4]), None));
+            return Ok((ColourStart::Clear([0.0; 4]), None, false));
         }
         Ok((
             self.state
                 .retained
                 .start(retained_key(target), clear, clear_every_frame),
             None,
+            false,
         ))
     }
 
