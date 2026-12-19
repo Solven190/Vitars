@@ -39,6 +39,7 @@ impl GxmSceneRenderer {
             pooled: Vec::new(),
             colour_pool: Vec::new(),
             convert_pool: Vec::new(),
+            graveyard: Graveyard::default(),
             chain_timing: ChainTiming::default(),
         }
     }
@@ -77,6 +78,14 @@ impl GxmSceneRenderer {
         scene: &RenderScene,
         clear: [f32; 4],
     ) -> Result<GxmSceneOutcome, VulkanError> {
+        // No chain is in flight at a scene begin, so the
+        // graveyard empties and a full pipeline or sampler
+        // cache clears here instead of mid-chain.
+        self.flush_graveyard();
+        if let Err(error) = self.clear_full_caches(device) {
+            self.invalidate_chain(std::slice::from_ref(scene));
+            return Err(error);
+        }
         self.begin_depth_frame();
         match self.draw_scene_from(
             device,
@@ -592,158 +601,6 @@ impl GxmSceneRenderer {
         Ok(Ok(self.submit_scene(device, planned)?))
     }
 
-    /// Whether planning `scene` must wait the in-flight
-    /// passes first. Composition onto, an exact sample of,
-    /// and even a CPU materialisation of a live surface all
-    /// queue behind its writer on the same queue, ordered
-    /// by barriers, so none of them drains: the retained
-    /// image is GPU-resident and its handle is known at
-    /// submission. What drains is naming a retained image
-    /// an in-flight pass's finish could retire and destroy
-    /// under this pass, loading or sampling depth such a
-    /// finish could replace, and planning past a full
-    /// pipeline or sampler cache, whose clear destroys
-    /// objects in-flight submissions still name.
-    pub(super) fn chain_must_drain(
-        &self,
-        scene: &RenderScene,
-        live: &[LiveColour],
-        flights: &[(usize, InFlight)],
-    ) -> bool {
-        if flights.is_empty() {
-            return false;
-        }
-        if self.state.pipelines.len() >= 512 || self.state.samplers.len() >= 256 {
-            return true;
-        }
-        // Whether an in-flight pass's finish could retire a
-        // retained or depth surface over this guest range:
-        // its colour write, or its depth store's two planes.
-        let retires = |addr: u32, range: u64| {
-            flights.iter().any(|(_, flight)| {
-                let planned = &flight.planned;
-                (planned.writes_colour
-                    && ranges_overlap(addr, range, planned.colour_addr, planned.colour_range))
-                    || [planned.depth_store, planned.depth_sample_store]
-                        .into_iter()
-                        .flatten()
-                        .any(|key| {
-                            let texels = u64::from(key.1) * u64::from(key.2);
-                            ranges_overlap(addr, range, key.0, texels * 4)
-                                || ranges_overlap(addr, range, planned.stencil_addr, texels)
-                        })
-            })
-        };
-        let Some(target) = scene.target.as_ref() else {
-            return true;
-        };
-        // A first pass loading retained colour names that
-        // image; a composition pass names the live one.
-        let composes_live = live.iter().any(|held| {
-            held.standing
-                && held.surface.addr == target.data_addr
-                && held.surface.width == target.width
-                && held.surface.height == target.height
-                && held.surface.stride_px == target.stride_px
-                && held.surface.format == target.format
-                && held.surface.gamma == target.gamma
-        });
-        if !composes_live
-            && self.state.retained.images.keys().any(|key| {
-                *key == retained_key(target)
-                    && retires(key.0, surface_bytes(key.3, key.1, key.2, key.4))
-            })
-        {
-            return true;
-        }
-        // Depth this pass loads could be the surface an
-        // in-flight pass stores or overwrites, whatever its
-        // draws look like. Both planes count: a colour
-        // write over the stencil plane retires the surface
-        // at its finish, which would destroy an in-place
-        // load's attachment under this pass.
-        if scene.depth_addr != 0
-            && scene.zls_control & 0x2 != 0
-            && (retires(
-                if scene.depth_load_addr != 0 {
-                    scene.depth_load_addr
-                } else {
-                    scene.depth_addr
-                },
-                u64::from(target.width) * u64::from(target.height) * 4,
-            ) || {
-                // Retirement names the stored entry's
-                // stencil plane, which a later scene may
-                // spell at another address: check every
-                // held surface at this depth address and
-                // extent, plus this scene's own spelling.
-                let load_addr = if scene.depth_load_addr != 0 {
-                    scene.depth_load_addr
-                } else {
-                    scene.depth_addr
-                };
-                let texels =
-                    u64::from(target.width) * u64::from(target.height);
-                let held = self
-                    .state
-                    .pending_depth
-                    .entries
-                    .iter()
-                    .chain(self.state.depth.entries.iter())
-                    .filter(|(key, _)| {
-                        key.0 == load_addr
-                            && key.1 == target.width
-                            && key.2 == target.height
-                    })
-                    .map(|(_, entry)| entry.stencil_addr);
-                held.chain([scene.stencil_addr])
-                    .any(|addr| addr != 0 && retires(addr, texels))
-            })
-        {
-            return true;
-        }
-        scene
-            .draws
-            .iter()
-            .filter_map(|draw| draw.gxp.as_ref())
-            .any(|gxp| {
-            gxp.textures
-                .iter()
-                .chain(gxp.vertex_textures.iter())
-                .any(|bound| {
-                    let range = texture_guest_bytes(&bound.tex);
-                    // A retained sample names that image only
-                    // where no live surface answers first.
-                    let live_claim = live.iter().any(|held| {
-                        held.standing
-                            && ranges_overlap(
-                                bound.tex.data_addr,
-                                range,
-                                held.surface.addr,
-                                surface_bytes(
-                                    held.surface.stride_px,
-                                    held.surface.width,
-                                    held.surface.height,
-                                    held.surface.format,
-                                    ),
-                                )
-                        });
-                    (!live_claim
-                        && bound.tex.guest_bytes_unwritten
-                        && self.state.retained.images.keys().any(|key| {
-                            let held = surface_bytes(key.3, key.1, key.2, key.4);
-                            ranges_overlap(bound.tex.data_addr, range, key.0, held)
-                                && retires(key.0, held)
-                        }))
-                        // Depth this pass samples could be the
-                        // surface an in-flight pass stores or
-                        // overwrites.
-                        || (depth_sample_shape(&bound.tex, false).is_some()
-                            && retires(bound.tex.data_addr, range))
-                })
-        })
-    }
-
     /// Draw a whole frame chain in submission order. A target's
     /// first pass loads the image earlier frames left in it,
     /// clearing only a new image - transparent black for an
@@ -785,6 +642,14 @@ impl GxmSceneRenderer {
         clear: [f32; 4],
         depth_writeback_texels: u32,
     ) -> Result<GxmChainOutcome, VulkanError> {
+        // No chain is in flight at a chain begin, so the
+        // graveyard empties and a full pipeline or sampler
+        // cache clears here instead of mid-chain.
+        self.flush_graveyard();
+        if let Err(error) = self.clear_full_caches(device) {
+            self.invalidate_chain(scenes);
+            return Err(error);
+        }
         {
             let device_handle = self.state.device.clone();
             let mut destroy_colour =
@@ -908,12 +773,14 @@ impl GxmSceneRenderer {
         // index: each pass submits as soon as it is recorded,
         // so the GPU executes it while the CPU plans and
         // records the next, and their fences wait together
-        // at the chain's end or the first bookkeeping
-        // dependency, instead of stalling the CPU on every
-        // pass in turn. Recording every pass first and
-        // submitting the batch at the end left the GPU idle
-        // for the whole recording. Composition and exact
-        // samples queue behind their writer on the GPU.
+        // at the chain's end, instead of stalling the CPU
+        // on every pass in turn. Recording every pass first
+        // and submitting the batch at the end left the GPU
+        // idle for the whole recording. Composition, exact
+        // samples and the depth hand-off queue behind their
+        // writer on the GPU: each pass registers its depth
+        // store and retirements at submission, so planning
+        // the next pass never waits a fence for bookkeeping.
         let flights: std::cell::RefCell<Vec<(usize, InFlight)>> = std::cell::RefCell::new(Vec::new());
         // Counted for the timing line: a record figure with
         // no draw or materialisation count cannot be split.
@@ -960,27 +827,12 @@ impl GxmSceneRenderer {
         let scene_stats = std::cell::Cell::new(SceneStats::default());
         let vertex_before = self.state.vertices.stats();
         let record_started = std::time::Instant::now();
-        // The record split for the timing line: the three
+        // The record split for the timing line: the two
         // buckets cover the loop whole, so their sum is the
         // record figure and the next log proves the split.
         let mut substitute_time = std::time::Duration::ZERO;
         let mut plan_submit_time = std::time::Duration::ZERO;
-        let mut mid_drain_time = std::time::Duration::ZERO;
-        let mut mid_drains = 0u64;
         for (index, scene) in scenes.iter().enumerate() {
-            // The drain judgement and any wait it forces.
-            let mid_drain_started = std::time::Instant::now();
-            if self.chain_must_drain(scene, &live, &flights.borrow()) {
-                mid_drains += 1;
-                if let Err(error) =
-                    self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
-                {
-                    self.recycle_live(&mut live);
-                    self.invalidate_chain(scenes);
-                    return Err(error);
-                }
-            }
-            mid_drain_time += mid_drain_started.elapsed();
             let substitute_started = std::time::Instant::now();
             // A CPU materialisation queues its copy on the same
             // queue, so the passes it reads must be submitted
@@ -1257,8 +1109,6 @@ impl GxmSceneRenderer {
         timing.drain += drain_started.elapsed();
         timing.substitute += substitute_time;
         timing.plan_submit += plan_submit_time;
-        timing.mid_drain += mid_drain_time;
-        timing.mid_drains += mid_drains;
         timing.draws += scenes.iter().map(|scene| scene.draws.len() as u64).sum::<u64>();
         timing.materialisations += materialisations.get();
         timing.conversions += conversions.get();
@@ -1510,6 +1360,10 @@ impl GxmSceneRenderer {
                 }
             }
         }
+        // Every caller drained the flights or holds none,
+        // so the graveyard's images are unnamed now.
+        drop(destroy_colour);
+        self.flush_graveyard();
     }
 
     /// The offscreen render pass for `depth_format` at `samples`
@@ -1807,7 +1661,9 @@ impl GxmSceneRenderer {
         if let Some(sampler) = self.state.samplers.get(&key) {
             return Ok(*sampler);
         }
-        if self.state.samplers.len() >= 256 {
+        // Past the soft cap the cache grows until the next
+        // chain begin clears it; only the hard cap refuses.
+        if self.state.samplers.len() >= SAMPLER_CACHE_HARD_CAP {
             return refuse(IneligibleReason::ResourceLimit);
         }
         let filter = |linear: bool| {

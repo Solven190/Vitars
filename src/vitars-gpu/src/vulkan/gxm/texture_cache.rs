@@ -10,9 +10,9 @@
 //! pixels. Entries rest in shader-read-only layout. Eviction
 //! is least-recently-used under a byte cap counting both the
 //! uploaded image bytes and the verification copy; the
-//! caller destroys evicted images only after the fence of
-//! the last submission that could name them, which the
-//! per-scene fence wait in the renderer guarantees.
+//! caller destroys evicted images only after the drain
+//! that proves no submission still names them, holding
+//! them in the graveyard until then.
 
 use super::*;
 

@@ -44,7 +44,9 @@ impl GxmSceneRenderer {
         }) {
             return Ok(index);
         }
-        if self.state.pipelines.len() >= 512 {
+        // Past the soft cap the cache grows until the next
+        // chain begin clears it; only the hard cap refuses.
+        if self.state.pipelines.len() >= PIPELINE_CACHE_HARD_CAP {
             return refuse(IneligibleReason::ResourceLimit);
         }
         // The clip fixup, spelled for Vulkan: the guest viewport depth

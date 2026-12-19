@@ -86,9 +86,9 @@ impl ColourImage {
 
 /// A retained colour image named by handle: a composition
 /// seed, a direct sample, or a CPU materialisation. The
-/// owner - a live chain slot, the retained store, or an
-/// in-flight staged image - outlives every submission that
-/// names it, which the chain's drain rules prove.
+/// owner - a live chain slot, the retained store, an
+/// in-flight staged image, or the graveyard once retired -
+/// outlives every submission that names it.
 #[derive(Clone, Copy)]
 pub(super) struct ColourRef {
     pub(super) image: vk::Image,
@@ -487,10 +487,12 @@ pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
 /// intermediate image. Bounded by a byte cap (past it the
 /// store clears wholesale, at chain end, never under a live
 /// frame) and by age, so an address recycled long after its
-/// last draw does not resurrect. Every removal destroys the
-/// GPU image through the caller's callback, which recycles
-/// it by shape; callers remove only where no submission can
-/// still name it.
+/// last draw does not resurrect. Every removal hands the
+/// GPU image to the caller's callback: at submission the
+/// callback is the graveyard, which destroys or recycles
+/// it only once the chain has drained, and at commit or
+/// invalidation, where nothing submitted can still name
+/// it, the callback recycles it by shape at once.
 pub(super) struct RetainedTargets {
     pub(super) images: HashMap<RetainedKey, RetainedImage>,
     pub(super) bytes: usize,

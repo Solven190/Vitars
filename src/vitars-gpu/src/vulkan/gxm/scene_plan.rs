@@ -15,25 +15,13 @@ impl GxmSceneRenderer {
         pass_intent: PassIntent,
         direct: &DirectBinds,
     ) -> PlanResult<PlannedScene> {
-        // Cache bounds clear wholesale between scenes, never mid-plan:
-        // planned draws name pipelines by index, and the previous
-        // execution has already waited its fence.
-        if self.state.pipelines.len() >= 512 || self.state.samplers.len() >= 256 {
-            let _queue = device.lock_queue();
-            device.wait_idle()?;
-            for pipeline in &self.state.pipelines {
-                pipeline.destroy(device.handle());
-            }
-            self.state.pipelines.clear();
-            self.state.pipeline_index.clear();
-            // SAFETY: idled above; nothing submitted uses the samplers.
-            unsafe {
-                for sampler in self.state.samplers.values() {
-                    device.handle().destroy_sampler(*sampler, None);
-                }
-            }
-            self.state.samplers.clear();
-        }
+        // The pipeline and sampler caches clear wholesale
+        // at a chain or scene begin, never mid-chain: the
+        // clear destroys objects in-flight submissions
+        // name, and planned draws name pipelines by index.
+        // A chain crossing the soft cap grows the caches
+        // until the next begin, bounded by the hard caps
+        // creation refuses past.
         let Some(target) = scene.target.as_ref() else {
             return refuse(IneligibleReason::NoTarget);
         };

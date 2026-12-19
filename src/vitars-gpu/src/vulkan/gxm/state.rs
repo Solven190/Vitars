@@ -2428,7 +2428,8 @@ pub(super) struct PassIntent {
     /// Render a single-sample GPU load in place in the
     /// retained image instead of seeding a fresh attachment
     /// with a whole-surface copy. The chain sets this only
-    /// where ownership can transfer at finish or commit.
+    /// where ownership can transfer when the pass registers
+    /// at submission.
     pub(super) adopt_colour: bool,
 }
 
@@ -2447,13 +2448,17 @@ pub(super) struct PlannedScene {
     pub(super) dest_input: bool,
     pub(super) start: ColourStart,
     /// The start image is the colour attachment itself:
-    /// the pass loads it in place and ownership transfers
-    /// to this pass at finish (retained store) or commit
-    /// (an earlier live slot), so no seed copy is recorded.
+    /// the pass loads it in place, so no seed copy is
+    /// recorded. Registration at submission takes it out
+    /// of the retained store and the flight carries its
+    /// ownership until the finish hands it to the live
+    /// slot the chain commits from.
     pub(super) adopt_colour: bool,
     /// The depth load image is the depth attachment
     /// itself, stored back under the same key: no entry
-    /// copy, ownership transfers at finish.
+    /// copy. Registration at submission takes it out of
+    /// the store holding it and stages it back under the
+    /// store key, so the next pass loads it at once.
     pub(super) adopt_depth: bool,
     /// Copy the attachment back to the CPU: the final
     /// picture or a small writeback. Other passes stay on

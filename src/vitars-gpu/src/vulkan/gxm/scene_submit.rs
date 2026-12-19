@@ -4,7 +4,7 @@
 use super::*;
 
 /// The retained image a scene's depth store copies into, owned
-/// until execution stages it in the pending store. Declared
+/// until submission registers it in the pending store. Declared
 /// before `SceneResources` in `execute`, so on an error path the
 /// resources drop first - idling the device when a submission
 /// may still name this image - and only then is it destroyed.
@@ -287,14 +287,20 @@ pub(super) fn write_mapped(mapped: usize, offset: usize, bytes: &[u8]) {
 }
 
 /// One submitted scene whose fence has not been waited yet:
-/// its plan, resources and staged depth stay alive until
-/// `finish_scene` proves the submission done and applies the
-/// bookkeeping a waited scene always applied, in pass order.
+/// its plan, resources and staged colour stay alive until
+/// `finish_scene` proves the submission done. Its surface
+/// bookkeeping already landed at submission, so finishing
+/// only confirms ownership and reads back. Field order is
+/// drop order: the resources idle a submitted scene before
+/// either colour guard destroys an image it named.
 pub(super) struct InFlight {
     pub(super) planned: PlannedScene,
     pub(super) res: SceneResources,
-    pub(super) staged: StagedDepthImage,
     pub(super) staged_colour: StagedColourImage,
+    /// The retained colour image this pass rendered in
+    /// place in, taken out of the retained store at
+    /// submission; ownership hands on at the fence.
+    pub(super) adopted_colour: StagedColourImage,
     /// The retained colour image's handle, known at
     /// submission so a later pass can compose onto or
     /// sample it before this fence is waited.
@@ -1253,112 +1259,20 @@ impl GxmSceneRenderer {
             writes: writes.len() as u64,
             arena_bytes: planned.arena.len() as u64,
         };
-        Ok(InFlight {
-            stats,
-            planned,
-            res,
-            staged,
-            staged_colour,
-            colour_ref,
-            readback_size,
-        })
-    }
-
-    /// Wait one submitted scene's fence (unless the caller
-    /// already waited every fence together) and apply its
-    /// bookkeeping in the order a waited scene always did:
-    /// texture retention, depth staging, retirement, readback.
-    pub(super) fn finish_scene(
-        &mut self,
-        device: &Device,
-        flight: InFlight,
-        waited: bool,
-    ) -> Result<(Vec<u8>, Option<ColourImage>), VulkanError> {
-        let InFlight {
-            mut planned,
-            mut res,
-            mut staged,
-            mut staged_colour,
-            colour_ref: _,
-            readback_size,
-            stats: _,
-        } = flight;
-        let d = device.handle().clone();
-        if !res.submitted {
-            res.submitted = true;
-            let commands = [res.command];
-            let submit = vk::SubmitInfo::default().command_buffers(&commands);
-            let _queue = device.lock_queue();
-            // SAFETY: as `flush_flights`, for this one scene.
-            unsafe { d.queue_submit(device.graphics_queue(), &[submit], res.fence) }?;
-        }
-        if !waited {
-            // SAFETY: the fence was submitted on this device and
-            // nothing has waited or reset it since.
-            unsafe { d.wait_for_fences(&[res.fence], true, u64::MAX) }?;
-        }
-        res.submitted = false;
-        // The fence proves nothing submitted still reads a
-        // texture, so this scene's uploads move into the
-        // retained cache and whatever they evict - including
-        // a hit this very scene sampled - destroys now. A
-        // scene that failed before the fence retains nothing:
-        // its uploads die with `res` as they always did.
-        for (index, texture) in planned.textures.iter_mut().enumerate() {
-            let Some(key) = texture.cache_key else {
-                continue;
-            };
-            if texture.cached.is_some() {
-                continue;
-            }
-            let (image, memory, view) = res.textures[index];
-            res.cached_textures[index] = true;
-            let evicted = self.state.textures.insert(
-                key,
-                std::mem::take(&mut texture.source),
-                texture.source_id.take(),
-                texture.upload_bytes,
-                CachedTextureImage {
-                    image,
-                    memory,
-                    view,
-                },
-            );
-            for old in evicted {
-                old.destroy(&d);
-            }
-        }
-        // The fence proves both depth copies finished: the store
-        // stages for the rest of the chain, retiring the older
-        // depth and colour surfaces it supersedes (destroyed now
-        // that nothing submitted names them), a surface kept
-        // only for a later sample stages in the sampled store
-        // without retiring the hand-off surfaces it never
-        // overwrote in guest memory, the load marks its surface
-        // used, and the colour write retires the depth surfaces
-        // it overwrote, sparing this pass's own staged store. A
-        // later refusal still discards the staged stores
-        // uncommitted and invalidates the named surfaces whole.
-        // In-place loads transfer ownership here, at the
-        // fence, before the retirements below can destroy
-        // the very image this pass rendered into. A
-        // composition source is a live slot, not the
-        // retained store, so its take finds nothing and
-        // commit transfers from that slot instead.
-        let adopted_colour = if planned.adopt_colour {
-            match &planned.start {
-                ColourStart::LoadGpu(colour) => {
-                    self.state.retained.take_gpu(colour.image)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
+        // Register the pass in the surface stores now, at
+        // submission, in the order its finish used to: the
+        // depth store stages where the next pass's load or
+        // sample already finds it, and the retirements drop
+        // overlapped surfaces from lookup before the next
+        // pass can name them. Retired images wait in the
+        // graveyard for the drain, as this submission may
+        // still name them. An in-place depth load takes its
+        // surface out of whichever store holds the exact
+        // image and registers it back under the store key;
+        // an in-place colour load likewise leaves the
+        // retained store, its ownership held by the flight.
         let adopted_depth = if planned.adopt_depth {
             let (key, image) = planned.depth_load.expect("adopted depth loads");
-            // Take only the store still holding the exact
-            // image this pass rendered into.
             if self
                 .state
                 .pending_depth
@@ -1380,53 +1294,121 @@ impl GxmSceneRenderer {
             None
         };
         debug_assert!(!planned.adopt_depth || adopted_depth.is_some());
-        let destroy_device = d.clone();
-        let mut destroy = |old: DepthImage| old.destroy(&destroy_device);
-        let mut destroy_colour =
-            colour_recycler(&mut self.colour_pool, destroy_device.clone());
-        if let (Some(key), Some(image)) = (
-            planned.depth_store,
-            staged.image.take().or(adopted_depth),
-        ) {
-            stage_depth(
-                &mut self.state.pending_depth,
-                &mut self.state.depth,
-                &mut self.state.sampled_depth,
-                &mut self.state.retained,
+        let adopted_colour = register_pass(
+            &mut self.state.pending_depth,
+            &mut self.state.depth,
+            &mut self.state.sampled_depth,
+            &mut self.state.retained,
+            &mut self.graveyard.depth,
+            &mut self.graveyard.colour,
+            PassRegistration {
+                depth_store: planned.depth_store,
+                depth_sample_store: planned.depth_sample_store,
+                depth_payload: staged.image.take().or(adopted_depth),
+                stencil_addr: planned.stencil_addr,
+                depth_bytes: depth_bytes(planned.width, planned.height),
+                depth_load: planned.depth_load.map(|(key, _)| key),
+                colour_write: planned
+                    .writes_colour
+                    .then_some((planned.colour_addr, planned.colour_range)),
+                adopt_colour: match &planned.start {
+                    ColourStart::LoadGpu(colour) if planned.adopt_colour => {
+                        Some(colour.image)
+                    }
+                    _ => None,
+                },
+            },
+        );
+        Ok(InFlight {
+            stats,
+            planned,
+            res,
+            staged_colour,
+            adopted_colour: StagedColourImage {
+                device: d.clone(),
+                image: adopted_colour,
+            },
+            colour_ref,
+            readback_size,
+        })
+    }
+
+    /// Wait one submitted scene's fence (unless the caller
+    /// already waited every fence together) and confirm
+    /// what submission already registered: texture uploads
+    /// move into the retained cache, the retained colour
+    /// hands on, and the readback crosses. Depth staging
+    /// and retirements landed at submission, so nothing
+    /// here re-stages or re-retires a surface a later pass
+    /// already planned against.
+    pub(super) fn finish_scene(
+        &mut self,
+        device: &Device,
+        flight: InFlight,
+        waited: bool,
+    ) -> Result<(Vec<u8>, Option<ColourImage>), VulkanError> {
+        // Binding order is drop order reversed: on an
+        // error return the resources idle the submission
+        // before either colour guard destroys its image.
+        let InFlight {
+            mut adopted_colour,
+            mut staged_colour,
+            mut res,
+            mut planned,
+            colour_ref: _,
+            readback_size,
+            stats: _,
+        } = flight;
+        let d = device.handle().clone();
+        if !res.submitted {
+            res.submitted = true;
+            let commands = [res.command];
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            let _queue = device.lock_queue();
+            // SAFETY: as `flush_flights`, for this one scene.
+            unsafe { d.queue_submit(device.graphics_queue(), &[submit], res.fence) }?;
+        }
+        if !waited {
+            // SAFETY: the fence was submitted on this device and
+            // nothing has waited or reset it since.
+            unsafe { d.wait_for_fences(&[res.fence], true, u64::MAX) }?;
+        }
+        res.submitted = false;
+        // The fence proves this scene done, so its uploads
+        // move into the retained cache. Whatever they evict
+        // waits in the graveyard: a later pass in the chain
+        // may have planned a hit on the evicted image, and
+        // only the chain's drain proves it unnamed. A scene
+        // that failed before the fence retains nothing: its
+        // uploads die with `res` as they always did.
+        for (index, texture) in planned.textures.iter_mut().enumerate() {
+            let Some(key) = texture.cache_key else {
+                continue;
+            };
+            if texture.cached.is_some() {
+                continue;
+            }
+            let (image, memory, view) = res.textures[index];
+            res.cached_textures[index] = true;
+            let evicted = self.state.textures.insert(
                 key,
-                planned.stencil_addr,
-                image,
-                depth_bytes(planned.width, planned.height),
-                &mut destroy,
-                &mut destroy_colour,
+                std::mem::take(&mut texture.source),
+                texture.source_id.take(),
+                texture.upload_bytes,
+                CachedTextureImage {
+                    image,
+                    memory,
+                    view,
+                },
             );
-        } else if let (Some(key), Some(image)) = (planned.depth_sample_store, staged.image.take()) {
-            self.state.sampled_depth.stage(
-                key,
-                planned.stencil_addr,
-                image,
-                depth_bytes(planned.width, planned.height),
-                &mut destroy,
-            );
+            self.graveyard.textures.extend(evicted);
         }
-        if let Some((key, _)) = planned.depth_load {
-            self.state.pending_depth.touch(&key);
-            self.state.depth.touch(&key);
-        }
-        if planned.writes_colour {
-            colour_written(
-                &mut self.state.pending_depth,
-                &mut self.state.depth,
-                &mut self.state.sampled_depth,
-                &mut self.state.retained,
-                planned.colour_addr,
-                planned.colour_range,
-                planned.depth_store,
-                planned.depth_sample_store,
-                &mut destroy,
-                &mut destroy_colour,
-            );
-        }
+        // The depth store, sampled retention and overlap
+        // retirements registered at submission, before any
+        // later pass planned; the fence only proves the GPU
+        // work behind them done. A later refusal still
+        // discards the staged stores uncommitted and
+        // invalidates the named surfaces whole.
         // Only a pass the chain marked for the CPU reads
         // back; the rest hand their retained image on and
         // their pixels never cross.
@@ -1445,20 +1427,35 @@ impl GxmSceneRenderer {
             Vec::new()
         };
         fix_alpha_not_stored(planned.guest_format, &mut pixels);
-        let mut retained = staged_colour.image.take().or(adopted_colour);
+        let mut retained = staged_colour
+            .image
+            .take()
+            .or_else(|| adopted_colour.image.take());
         if let Some(image) = &mut retained {
             image.initialized = true;
         }
         recycle_scene_resources(&d, &mut self.pooled, &mut self.convert_pool, res);
+        if !waited {
+            // A single scene waited its own fence, so the
+            // graveyard empties here; a chain's drain does
+            // it once every flight finished.
+            self.flush_graveyard();
+        }
         Ok((pixels, retained))
     }
 
     /// Wait every in-flight fence together, then finish the
-    /// passes in submission order into their target entries.
-    /// One wait for the chain instead of one a pass: the GPU
-    /// runs the passes back to back while the CPU planned
-    /// ahead, and only a pass that needs an earlier pass's
-    /// bytes or bookkeeping forces this early.
+    /// passes in submission order into their target entries
+    /// and empty the graveyard the drain just proved
+    /// unnamed. One wait for the chain instead of one a
+    /// pass: the GPU runs the passes back to back while
+    /// the CPU planned ahead, and only the chain's end, a
+    /// refusal, or an error forces this early. On a flush,
+    /// fence or finish error the flights still held drop -
+    /// idling the device through their resources - before
+    /// the error returns, so no caller recycles live colour,
+    /// invalidates the chain or flushes the graveyard under
+    /// a submission still naming those images.
     pub(super) fn drain_flights(
         &mut self,
         device: &Device,
@@ -1466,7 +1463,20 @@ impl GxmSceneRenderer {
         targets: &mut [GxmChainTarget],
         live: &mut [LiveColour],
     ) -> Result<(), VulkanError> {
+        idle_flights_on_error(flights, |flights| {
+            self.drain_flights_waited(device, flights, targets, live)
+        })
+    }
+
+    fn drain_flights_waited(
+        &mut self,
+        device: &Device,
+        flights: &mut Vec<(usize, InFlight)>,
+        targets: &mut [GxmChainTarget],
+        live: &mut [LiveColour],
+    ) -> Result<(), VulkanError> {
         if flights.is_empty() {
+            self.flush_graveyard();
             return Ok(());
         }
         flush_flights(device, flights)?;
@@ -1493,6 +1503,7 @@ impl GxmSceneRenderer {
             }
             live[index].owned = retained;
         }
+        self.flush_graveyard();
         Ok(())
     }
 
@@ -1517,14 +1528,22 @@ impl GxmSceneRenderer {
         alpha_fix: Option<(vk::RenderPass, vk::Pipeline, vk::Framebuffer)>,
     ) {
         let d = device.handle();
-        // SAFETY: recording on the live command buffer; every resource
-        // named outlives the submission through `res`, the pipeline
-        // cache, the sampler cache, the conversion cache and the
-        // depth stores - the load and conversion sources rest in
-        // transfer-source layout, their last write made visible
-        // by the store barrier and the fence every scene waits,
-        // and the store image is held by the caller's guard
-        // until it stages.
+        // SAFETY: recording on the live command buffer; every
+        // resource named outlives the submission through its
+        // owner: `res` and the staged and adopted colour guards
+        // in the flight that carries this recording, the
+        // pipeline, sampler, conversion, texture and resident
+        // vertex caches, and the retained and depth stores. An
+        // image a retirement already took out of those stores
+        // while this recording may still name it sits in the
+        // graveyard, destroyed or recycled only once the chain
+        // drains or an error path drops the flights and idles
+        // the device first. The load and conversion sources
+        // rest in transfer-source layout, their last write made
+        // visible by the writer's store barrier across
+        // submissions on the same queue, and the store image
+        // registers in its store at submission, before any
+        // later pass plans against it.
         unsafe {
             // One depth-stencil layout transition, both aspects
             // of the named format.

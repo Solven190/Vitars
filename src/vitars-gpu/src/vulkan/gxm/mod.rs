@@ -353,6 +353,7 @@ mod colour_convert;
 mod depth_plan;
 mod descriptor_sets;
 mod dest_input;
+mod live_state;
 mod mem_window;
 mod pipeline_cache;
 mod resource_pool;
@@ -370,6 +371,7 @@ use colour_convert::colour_convert_pipeline;
 use colour_convert::colour_convert_wgsl;
 use descriptor_sets::*;
 use dest_input::*;
+use live_state::*;
 use mem_window::*;
 use pipeline_cache::*;
 use resource_pool::*;
@@ -386,8 +388,11 @@ struct ChainTiming {
     count: u32,
     record: std::time::Duration,
     drain: std::time::Duration,
-    // The record split: substitution, plan and submit
-    // recording, and mid-chain drain waits with their count.
+    // The record split: substitution and plan and submit
+    // recording. The mid-drain counters stay in the line
+    // at zero: bookkeeping lands at submission now, so a
+    // steady chain never drains mid-frame, and the log
+    // proves it instead of assuming it.
     substitute: std::time::Duration,
     plan_submit: std::time::Duration,
     mid_drain: std::time::Duration,
@@ -425,6 +430,10 @@ pub struct GxmSceneRenderer {
     /// Converted images kept for reuse by exact shape, so
     /// a steady chain creates none a frame.
     convert_pool: Vec<ConvertedImage>,
+    /// Images retired at submission while a flight may
+    /// still name them, destroyed or recycled at the
+    /// chain's drain.
+    graveyard: Graveyard,
     /// Chain timing split over the last chains, logged
     /// every 30 so a phone log proves whether draw time
     /// is CPU recording or GPU execution, and what the
@@ -445,6 +454,7 @@ impl Drop for GxmSceneRenderer {
         for image in self.convert_pool.drain(..) {
             image.destroy(&device);
         }
+        self.graveyard.destroy_all(&device);
     }
 }
 
