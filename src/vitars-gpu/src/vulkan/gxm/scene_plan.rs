@@ -431,6 +431,9 @@ impl GxmSceneRenderer {
         // shader crate from its knob, as the wgpu pipeline
         // builder does before linking.
         let _ = crate::gpu_state::gxp_dest_blend_lowering();
+        // Judged once per draw: the link options and the pair
+        // key both read it, and each judgement takes memo locks.
+        let dual_source = draw_dual_source(gxp);
         let linked = vitars_shader::link_programs_memo_arc(
             &gxp.vprog,
             &gxp.fprog,
@@ -442,7 +445,7 @@ impl GxmSceneRenderer {
                 // the copy.
                 dual_source: device.dual_src_blend()
                     && planned.colour != ColourKind::Raw64
-                    && draw_dual_source(gxp),
+                    && dual_source,
                 raw_units: 0,
                 raw64_output: planned.colour == ColourKind::Raw64,
                 dest_multisampled: planned.samples > 1 && fragment_reads_dest(&gxp.fprog),
@@ -895,7 +898,7 @@ impl GxmSceneRenderer {
                     (planned.width, planned.height),
                 )
             });
-            let Some(block) = pack_windows(spec, captured, extents.as_deref(), max_bytes) else {
+            let Some(window_plan) = plan_windows(spec, captured, extents.as_deref(), max_bytes) else {
                 return refuse_detail(
                     IneligibleReason::MemoryWindow,
                     format!(
@@ -905,18 +908,27 @@ impl GxmSceneRenderer {
                     ),
                 );
             };
-            debug_assert_eq!(block.storage, storage);
+            debug_assert_eq!(window_plan.storage, storage);
             let align = if storage {
                 uniform_align.max(limits.min_storage_buffer_offset_alignment as usize)
             } else {
                 uniform_align
             };
-            let offset = arena_push(&mut planned.arena, &block.bytes, align)?;
+            // Pack straight into the arena reservation: no
+            // intermediate block allocated and copied again.
+            let offset = arena_reserve(&mut planned.arena, window_plan.len, align)?;
+            pack_windows_into(
+                &window_plan,
+                spec,
+                captured,
+                extents.as_deref(),
+                &mut planned.arena[offset as usize..offset as usize + window_plan.len],
+            );
             uniforms.push((
                 set,
                 1,
                 offset,
-                block.bytes.len() as u64,
+                window_plan.len as u64,
                 if storage {
                     vk::DescriptorType::STORAGE_BUFFER
                 } else {
@@ -924,7 +936,7 @@ impl GxmSceneRenderer {
                 },
             ));
         }
-        let pair_key = self.state.clip.pair_key(gxp);
+        let pair_key = self.state.clip.pair_key(gxp, dual_source);
         // Sign and depth fit are placeholders until `plan_scene`
         // patches the measured verdict in.
         let sign = 1.0f32;

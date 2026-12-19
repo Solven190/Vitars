@@ -333,13 +333,13 @@ pub(super) struct PairIdentity {
 /// The published pair key: FNV-1a over both containers, the patched
 /// container, the blend equation and the depth state. The same value
 /// the wgpu path names pairs by in every diagnostic.
-pub(super) fn pair_key_value(gxp: &GxpRecompile) -> u64 {
+pub(super) fn pair_key_value(gxp: &GxpRecompile, dual_source: bool) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let depth = [
         gxp.depth_write as u8,
         (gxp.depth_func >> 22) as u8 & 0x7,
         gxp.fragment_program_enabled as u8,
-        draw_dual_source(gxp) as u8,
+        dual_source as u8,
     ];
     for b in gxp
         .vprog
@@ -388,7 +388,7 @@ impl ClipVerdict {
         }
     }
 
-    pub(super) fn pair_key(&mut self, gxp: &GxpRecompile) -> u64 {
+    pub(super) fn pair_key(&mut self, gxp: &GxpRecompile, dual_source: bool) -> u64 {
         let id = PairIdentity {
             vptr: gxp.vprog.as_ptr() as usize,
             vlen: gxp.vprog.len(),
@@ -401,7 +401,7 @@ impl ClipVerdict {
             depth_func: gxp.depth_func,
             depth_bias: gxp.depth_bias,
             fragment_program_enabled: gxp.fragment_program_enabled,
-            dual_source: draw_dual_source(gxp),
+            dual_source,
         };
         if let Some((key, _, _, _)) = self.pair_keys.get(&id) {
             return *key;
@@ -409,7 +409,7 @@ impl ClipVerdict {
         if self.pair_keys.len() >= 4096 {
             self.pair_keys.clear();
         }
-        let key = pair_key_value(gxp);
+        let key = pair_key_value(gxp, dual_source);
         self.pair_keys.insert(
             id,
             (
@@ -457,7 +457,7 @@ impl ClipVerdict {
             if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED {
                 continue;
             }
-            let key = self.pair_key(gxp);
+            let key = self.pair_key(gxp, draw_dual_source(gxp));
             let stats = match self.by_key.get(&key) {
                 Some(stats) => stats.clone(),
                 None => {

@@ -404,6 +404,10 @@ impl GuestMemory for SliceMemory<'_> {
     fn len(&self) -> usize {
         self.0.len()
     }
+    /// The bytes are this process's own slice; `borrow` lends them in place.
+    fn direct(&self) -> bool {
+        true
+    }
     /// No map, so nothing to stamp.
     fn stamp_dirty_pages(&self, _off: usize, _len: usize) {}
     fn read(&self, off: usize, buf: &mut [u8]) {
@@ -450,7 +454,7 @@ impl<'m> PrefetchedMemory<'m> {
             base,
             table: Vec::new(),
             data: Vec::new(),
-            stamps: base.dirty_stamps(),
+            stamps: if base.direct() { None } else { base.dirty_stamps() },
         };
         me.extend(ranges);
         me
@@ -619,6 +623,23 @@ mod prefetch_tests {
     /// A draw's uniform banks: fetched in ONE crossing, read back from it exactly (whole ranges
     /// and pieces of them), anything not fetched still read from the memory - and no copy of
     /// the dirty map, which per draw would cost more than the crossings saved.
+    /// In-process memory claims `direct`, so the overlay fetches nothing and
+    /// `borrow` hands out the guest slice itself, pointer-equal.
+    #[test]
+    fn direct_memory_prefetches_nothing_and_borrows_in_place() {
+        let mut bytes: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        let guest = bytes.as_ptr();
+        let mem = SliceMemory(&mut bytes);
+        assert!(mem.direct());
+        let pm = PrefetchedMemory::new(&mem, &[(100, 64), (1000, 32)]);
+        assert_eq!(pm.bytes(), 0, "no range is copied over direct memory");
+        let lent = pm.borrow(100, 64).expect("borrowed");
+        assert_eq!(lent.as_ptr(), unsafe { guest.add(100) });
+        let mut a = [0u8; 8];
+        pm.read(1000, &mut a);
+        assert_eq!(a, [232, 233, 234, 235, 236, 237, 238, 239]);
+    }
+
     #[test]
     fn a_reads_only_prefetch_serves_its_ranges_from_one_crossing() {
         let mem = Remote {

@@ -8,7 +8,6 @@
 use super::VertexProgramInfo;
 use crate::capture::BlendState;
 use crate::fasthash::FxHashMap;
-use std::collections::HashMap;
 
 /// See the module docs.
 #[derive(Default)]
@@ -35,7 +34,7 @@ pub(super) struct ShaderPatcherRecords {
     /// `sceGxmShaderPatcherCreateFragmentProgram` so a precomputed fragment state can size
     /// its default uniform buffer and every draw can carry its real blend mode. (Vertex
     /// programs carry their header in `VertexProgramInfo`.)
-    fragment_programs: HashMap<u32, FragmentProgramRecord>,
+    fragment_programs: FxHashMap<u32, FragmentProgramRecord>,
 }
 
 /// One created `SceGxmFragmentProgram`: the `SceGxmProgram*` it was created from, the

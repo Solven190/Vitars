@@ -436,7 +436,13 @@ pub(super) fn compute_resolve_job(snaps: &mut TextureSnapshots, ctx: &GuestCtx, 
     snaps.arm_scene_stamp(ctx);
     let mut overlay = PrefetchedMemory::new(&*ctx.mem, &[]);
     let (mut fetched, mut skipped) = (0usize, 0usize);
-    {
+    // Over direct (in-process) memory the two probe stages buy nothing:
+    // `extend` fetches no bytes there, so the probes, range tables and
+    // stage 2's index pre-read are pure repetition of the final loop,
+    // which re-derives every verdict on the same frozen guest. The empty
+    // overlay wrapper stays, so the final loop keeps its read-only guard.
+    let prefetch = !ctx.mem.direct();
+    if prefetch {
         let _s1 = crate::perf::scope(crate::perf::Phase::ResolveStage1);
         let mut regs = [0u32; REG_COUNT];
         let mut vfp = [0u32; VFP_ARG_COUNT];
@@ -487,7 +493,7 @@ pub(super) fn compute_resolve_job(snaps: &mut TextureSnapshots, ctx: &GuestCtx, 
     // itself reads through the overlay (stage 1 holds the bytes) and lands in the
     // indices cache, so the loop below finds it there. The rows are probed the same way:
     // a single-stream snapshot or a gather memo the map proves current is not fetched.
-    {
+    if prefetch {
         let mut regs = [0u32; REG_COUNT];
         let mut vfp = [0u32; VFP_ARG_COUNT];
         let pctx = GuestCtx::new(&mut regs, &mut vfp, &mut overlay, ctx.base);

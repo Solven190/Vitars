@@ -471,7 +471,7 @@ impl MemView<'_> {
 /// write tracking guest stores get, so a service that patches code
 /// (module load, JIT flush helpers, save-state restore) cannot
 /// leave stale compiled blocks behind. Every other operation is
-/// `SliceMemory`'s own, defaults included.
+/// `SliceMemory`'s own, `direct` included: the bytes are in-process.
 struct HostMem<'a> {
     inner: SliceMemory<'a>,
     base: u32,
@@ -501,6 +501,9 @@ impl<'a> HostMem<'a> {
 impl RuntimeMemory for HostMem<'_> {
     fn len(&self) -> usize {
         self.inner.len()
+    }
+    fn direct(&self) -> bool {
+        self.inner.direct()
     }
     fn read(&self, off: usize, buf: &mut [u8]) {
         self.inner.read(off, buf);
@@ -1770,6 +1773,17 @@ mod coherence_tests {
         assert!(dirty.overflow, "past the cap, drop the whole cache");
         assert!(dirty.ranges.is_empty());
         assert!(!dirty.is_empty());
+    }
+
+    #[test]
+    fn host_memory_is_direct() {
+        // Dispatch memory is in-process; claiming otherwise runs the
+        // browser prefetch overlay on every draw and resolve.
+        let mut bytes = vec![0u8; 4096];
+        let pages: Vec<AtomicU64> = (0..1).map(|_| AtomicU64::new(0)).collect();
+        let tracker = DirtyTracker::new(4096);
+        let mem = HostMem::new(&mut bytes, 0x8000_0000, &pages, &tracker, &|_, _| {});
+        assert!(mem.direct());
     }
 
     #[test]
