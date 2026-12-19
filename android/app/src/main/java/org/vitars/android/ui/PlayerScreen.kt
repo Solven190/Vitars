@@ -635,7 +635,12 @@ fun PlayerScreen(
                         frames = 0
                         last = now
                     }
-                    delay(1)
+                    // Pace only a loop that presented nothing
+                    // (no surface, a failed present): after a
+                    // presented frame the delay is pure wall
+                    // time between frames. Paused already
+                    // delays above.
+                    if (!presented) delay(1)
                 }
             } catch (e: Throwable) {
                 error = e.message ?: ""

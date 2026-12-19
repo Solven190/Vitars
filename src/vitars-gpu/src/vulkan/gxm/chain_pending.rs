@@ -118,6 +118,11 @@ pub(super) struct PendingTiming {
     /// Chain preparation before the record loop and
     /// bookkeeping after it, outside `record`.
     pub(super) pre: std::time::Duration,
+    /// The chain-shape judgement inside `pre`, with its
+    /// claimed bindings and distinct claimed descriptors.
+    pub(super) shape: std::time::Duration,
+    pub(super) claimed_bindings: u64,
+    pub(super) distinct_claimed: u64,
     pub(super) post: std::time::Duration,
     pub(super) record: std::time::Duration,
     pub(super) substitute: std::time::Duration,
@@ -375,6 +380,9 @@ impl GxmSceneRenderer {
         timing.substitute += pending.timing.substitute;
         timing.plan_submit += pending.timing.plan_submit;
         timing.pre += pending.timing.pre;
+        timing.shape += pending.timing.shape;
+        timing.claimed_bindings += pending.timing.claimed_bindings;
+        timing.distinct_claimed += pending.timing.distinct_claimed;
         timing.post += pending.timing.post;
         timing.commit += commit;
         timing.draws += pending.timing.draws;
@@ -404,7 +412,7 @@ impl GxmSceneRenderer {
             let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB, substitute {:.1}ms plan+submit {:.1}ms mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms post {:.1}ms commit {:.1}ms",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB, substitute {:.1}ms plan+submit {:.1}ms mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms (shape {:.1}ms, {:.0} claimed bindings {:.0} distinct) post {:.1}ms commit {:.1}ms",
                 timing.count,
                 timing.record.as_secs_f64() * 1000.0 / count,
                 timing.drain.as_secs_f64() * 1000.0 / count,
@@ -434,6 +442,9 @@ impl GxmSceneRenderer {
                 timing.defer_refused[2],
                 timing.deferred_readback,
                 timing.pre.as_secs_f64() * 1000.0 / count,
+                timing.shape.as_secs_f64() * 1000.0 / count,
+                timing.claimed_bindings as f64 / count,
+                timing.distinct_claimed as f64 / count,
                 timing.post.as_secs_f64() * 1000.0 / count,
                 timing.commit.as_secs_f64() * 1000.0 / count,
             );

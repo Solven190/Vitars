@@ -901,6 +901,11 @@ pub(super) struct PlannedTexture {
     /// names it, it rests in transfer-source layout rather
     /// than shader-readable, and the pass returns it there.
     pub(super) direct: bool,
+    /// The format's linear-filtering proof already ran for
+    /// this planned texture: a repeat binding dedupes
+    /// before the device proofs, and only a linear binding
+    /// against an unproven entry re-runs that one check.
+    pub(super) linear_proven: bool,
     /// Staging bytes the upload copies, for the cache's
     /// byte accounting once the image is retained.
     pub(super) upload_bytes: u64,
@@ -1171,6 +1176,7 @@ pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> Plan
         cache_key: None,
         cached: None,
         direct: false,
+        linear_proven: false,
         upload_bytes: 0,
     });
     Ok(index)

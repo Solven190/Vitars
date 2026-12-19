@@ -1340,3 +1340,61 @@ fn pooled_scene_resources_fit_only_their_exact_shape() {
         ..needs
     }));
 }
+
+#[test]
+fn planned_texture_dedup_keeps_per_binding_refusals() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let intent = PassIntent {
+        retain_depth_sample: false,
+        readback: true,
+        retain_colour: false,
+        adopt_colour: false,
+    };
+    let bound = textured_draw(2, 0.25, 0.75);
+    // The same texture bound by two draws plans once: the
+    // second binding dedupes before the device proofs.
+    let planned = renderer
+        .plan_scene(
+            &device,
+            &scene(vec![bound.clone(), bound.clone()]),
+            ColourStart::Clear([0.0; 4]),
+            intent,
+            &Vec::new(),
+        )
+        .expect("repeated texture plans");
+    assert_eq!(planned.textures.len(), 1);
+    assert_eq!(planned.draws.len(), 2);
+    // The same identity under an unknown address mode is
+    // the second binding's own refusal, not a dedup hit:
+    // per-binding checks run before the dedup.
+    let mut refused = bound.clone();
+    Arc::make_mut(&mut refused.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .addr_mode_u = 8;
+    match renderer.plan_scene(
+        &device,
+        &scene(vec![bound, refused]),
+        ColourStart::Clear([0.0; 4]),
+        intent,
+        &Vec::new(),
+    ) {
+        Err(PlanError::Ineligible(IneligibleReason::SamplerState)) => {}
+        Err(PlanError::Ineligible(reason)) => {
+            panic!("refused as {}, not sampler state", reason.as_str())
+        }
+        Err(PlanError::Vulkan(error)) => panic!("plan failed: {error}"),
+        Ok(_) => panic!("unknown address mode planned through the dedup"),
+    }
+}

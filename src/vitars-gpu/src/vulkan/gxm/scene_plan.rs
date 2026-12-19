@@ -1164,15 +1164,50 @@ impl GxmSceneRenderer {
             };
             let target_bytes =
                 surface_bytes(target.stride_px, target.width, target.height, target.format);
+            let linear = texture_filter_linear(texture, 1);
+            // The per-binding checks run before the dedup:
+            // a repeat binding spells its own sampler state
+            // and address, and either can refuse where the
+            // first binding passed. The device proofs below
+            // name only the image, view and format the dedup
+            // keys on, so a hit has already passed them.
+            let refused = || {
+                note_texture_refusal(format!(
+                    "direct retained sample cube {cube_sampler} addr {:#x} {}x{} target {:#x} sample_format {sample_format:?} view_null {}",
+                    texture.data_addr,
+                    texture.width,
+                    texture.height,
+                    target.data_addr,
+                    sample_view == vk::ImageView::null()
+                ));
+                IneligibleReason::Texture
+            };
             if cube_sampler
                 || sample_view == vk::ImageView::null()
                 || own_surface_sample_refused(texture, target.data_addr, target_bytes)
                 || address_mode(texture.addr_mode_u).is_none()
                 || address_mode(texture.addr_mode_v).is_none()
-                || !texture_format_usable(
-                    device.format_features(sample_format),
-                    texture_filter_linear(texture, 1),
-                )
+            {
+                return Err(refused().into());
+            }
+            if let Some(index) = planned.textures.iter().position(|planned| {
+                planned.direct
+                    && planned.format == sample_format
+                    && planned
+                        .cached
+                        .is_some_and(|cached| cached == (colour.image, sample_view))
+            }) {
+                if !linear_proof_holds(
+                    device,
+                    &mut planned.textures[index],
+                    sample_format,
+                    linear,
+                ) {
+                    return Err(refused().into());
+                }
+                return Ok(index);
+            }
+            if !texture_format_usable(device.format_features(sample_format), linear)
                 || !device
                     .image_format_properties(
                         sample_format,
@@ -1188,23 +1223,7 @@ impl GxmSceneRenderer {
                             && colour.height <= properties.max_extent.height
                     })
             {
-                note_texture_refusal(format!(
-                    "direct retained sample cube {cube_sampler} addr {:#x} {}x{} target {:#x} sample_format {sample_format:?} view_null {}",
-                    texture.data_addr,
-                    texture.width,
-                    texture.height,
-                    target.data_addr,
-                    sample_view == vk::ImageView::null()
-                ));
-                return Err(IneligibleReason::Texture.into());
-            }
-            if let Some(index) = planned.textures.iter().position(|planned| {
-                planned.direct
-                    && planned
-                        .cached
-                        .is_some_and(|cached| cached == (colour.image, sample_view))
-            }) {
-                return Ok(index);
+                return Err(refused().into());
             }
             let index = planned.textures.len();
             planned.textures.push(PlannedTexture {
@@ -1222,6 +1241,7 @@ impl GxmSceneRenderer {
                 cache_key: None,
                 cached: Some((colour.image, sample_view)),
                 direct: true,
+                linear_proven: linear,
                 upload_bytes: 0,
             });
             return Ok(index);
@@ -1256,28 +1276,24 @@ impl GxmSceneRenderer {
                     vk::ImageCreateFlags::empty(),
                 ),
             };
+            let linear = texture_filter_linear(texture, 1);
+            // Per-binding checks before the dedup, device
+            // proofs after it, as on the direct path.
+            let refused = || {
+                note_texture_refusal(format!(
+                    "converted retained sample cube {cube_sampler} addr {:#x} {}x{} target {:#x} sample_format {sample_format:?}",
+                    texture.data_addr, texture.width, texture.height, target.data_addr
+                ));
+                IneligibleReason::Texture
+            };
             if cube_sampler
                 || texture.width > limits.max_image_dimension2_d
                 || texture.height > limits.max_image_dimension2_d
                 || own_surface_sample_refused(texture, target.data_addr, target_bytes)
                 || address_mode(texture.addr_mode_u).is_none()
                 || address_mode(texture.addr_mode_v).is_none()
-                || !texture_format_usable(
-                    device.format_features(sample_format),
-                    texture_filter_linear(texture, 1),
-                )
-                || !device
-                    .image_format_properties(image_format, usage, flags)
-                    .is_some_and(|properties| {
-                        texture.width <= properties.max_extent.width
-                            && texture.height <= properties.max_extent.height
-                    })
             {
-                note_texture_refusal(format!(
-                    "converted retained sample cube {cube_sampler} addr {:#x} {}x{} target {:#x} sample_format {sample_format:?}",
-                    texture.data_addr, texture.width, texture.height, target.data_addr
-                ));
-                return Err(IneligibleReason::Texture.into());
+                return Err(refused().into());
             }
             // One conversion a scene however many draws bind
             // the spelling: the sources and spec name it.
@@ -1336,7 +1352,25 @@ impl GxmSceneRenderer {
                     }
             };
             if let Some(index) = planned.textures.iter().position(same) {
+                if !linear_proof_holds(
+                    device,
+                    &mut planned.textures[index],
+                    sample_format,
+                    linear,
+                ) {
+                    return Err(refused().into());
+                }
                 return Ok(index);
+            }
+            if !texture_format_usable(device.format_features(sample_format), linear)
+                || !device
+                    .image_format_properties(image_format, usage, flags)
+                    .is_some_and(|properties| {
+                        texture.width <= properties.max_extent.width
+                            && texture.height <= properties.max_extent.height
+                    })
+            {
+                return Err(refused().into());
             }
             let colour_sample = match convert {
                 ConvertBind::Shader { spec, source } => ColourSamplePlan::Shader {
@@ -1376,6 +1410,7 @@ impl GxmSceneRenderer {
                 cache_key: None,
                 cached: None,
                 direct: false,
+                linear_proven: linear,
                 upload_bytes: 0,
             });
             return Ok(index);
@@ -1451,14 +1486,77 @@ impl GxmSceneRenderer {
                 ),
             );
         }
-        if !texture_format_usable(
-            device.format_features(shape.format),
-            texture_filter_linear(texture, shape.levels),
-        ) {
+        let linear = texture_filter_linear(texture, shape.levels);
+        let identity = (
+            texture.key,
+            texture.width,
+            texture.height,
+            shape.format.as_raw(),
+            shape.layers,
+            shape.levels,
+        );
+        let cache_key = TextureCacheKey {
+            identity: texture.key,
+            width: texture.width,
+            height: texture.height,
+            format: shape.format.as_raw(),
+            layers: shape.layers,
+            levels: shape.levels,
+        };
+        // A verified dedup hit has already passed the device
+        // proofs below: the identity names the width, height,
+        // format, layers and levels they judge. The
+        // per-binding checks above still ran, and the decoded
+        // length still answers for this spelling's faces.
+        if let Some(&index) = texture_index.get(&identity) {
+            // The key is a hash of identity inputs, not a proof of equal
+            // pixels. Reuse only when the decoded bytes match exactly;
+            // a collision uploads its own image instead. A retained
+            // hit carries no source copy, so it verifies against the
+            // cache entry it names.
+            let existing = &planned.textures[index];
+            let verified = existing
+                .source_id
+                .as_ref()
+                .is_some_and(|id| id.same_decode(&texture.rgba))
+                || existing.source == texture.rgba.as_slice()
+                || existing.cached.is_some_and(|(_, view)| {
+                    self.state
+                        .textures
+                        .lookup(cache_key, &texture.rgba, Some(&texture.rgba))
+                        .is_some_and(|cached| cached.view == view)
+                });
+            if verified {
+                if !linear_proof_holds(
+                    device,
+                    &mut planned.textures[index],
+                    shape.format,
+                    linear,
+                ) {
+                    note_texture_refusal(format!(
+                        "format {:?} not usable linear {linear}",
+                        shape.format
+                    ));
+                    return Err(IneligibleReason::Texture.into());
+                }
+                if texture.rgba.len() != shape.expected_bytes {
+                    note_texture_refusal(format!(
+                        "decoded {} bytes, shape expects {} ({}x{} faces {})",
+                        texture.rgba.len(),
+                        shape.expected_bytes,
+                        texture.width,
+                        texture.height,
+                        texture.faces
+                    ));
+                    return Err(IneligibleReason::Texture.into());
+                }
+                return Ok(index);
+            }
+        }
+        if !texture_format_usable(device.format_features(shape.format), linear) {
             note_texture_refusal(format!(
-                "format {:?} not usable linear {}",
-                shape.format,
-                texture_filter_linear(texture, shape.levels)
+                "format {:?} not usable linear {linear}",
+                shape.format
             ));
             return Err(IneligibleReason::Texture.into());
         }
@@ -1483,14 +1581,6 @@ impl GxmSceneRenderer {
             ));
             return Err(IneligibleReason::Texture.into());
         }
-        let identity = (
-            texture.key,
-            texture.width,
-            texture.height,
-            shape.format.as_raw(),
-            shape.layers,
-            shape.levels,
-        );
         if texture.rgba.len() != shape.expected_bytes {
             note_texture_refusal(format!(
                 "decoded {} bytes, shape expects {} ({}x{} faces {})",
@@ -1501,39 +1591,6 @@ impl GxmSceneRenderer {
                 texture.faces
             ));
             return Err(IneligibleReason::Texture.into());
-        }
-        let cache_key = TextureCacheKey {
-            identity: texture.key,
-            width: texture.width,
-            height: texture.height,
-            format: shape.format.as_raw(),
-            layers: shape.layers,
-            levels: shape.levels,
-        };
-        if let Some(index) = texture_index.get(&identity) {
-            // The key is a hash of identity inputs, not a proof of equal
-            // pixels. Reuse only when the decoded bytes match exactly;
-            // a collision uploads its own image instead. A retained
-            // hit carries no source copy, so it verifies against the
-            // cache entry it names.
-            let existing = &planned.textures[*index];
-            if existing
-                .source_id
-                .as_ref()
-                .is_some_and(|id| id.same_decode(&texture.rgba))
-                || existing.source == texture.rgba.as_slice()
-            {
-                return Ok(*index);
-            }
-            if let Some((_, view)) = existing.cached
-                && self
-                    .state
-                    .textures
-                    .lookup(cache_key, &texture.rgba, Some(&texture.rgba))
-                    .is_some_and(|cached| cached.view == view)
-            {
-                return Ok(*index);
-            }
         }
         // A retained image with these exact bytes samples as
         // it stands: no staging, no mip chain, no upload.
@@ -1562,6 +1619,7 @@ impl GxmSceneRenderer {
                 cache_key: Some(cache_key),
                 cached: Some(cached),
                 direct: false,
+                linear_proven: linear,
                 upload_bytes: 0,
             });
             texture_index.entry(identity).or_insert(index);
@@ -1629,9 +1687,31 @@ impl GxmSceneRenderer {
             cache_key: Some(cache_key),
             cached: None,
             direct: false,
+            linear_proven: linear,
             upload_bytes: (planned.staging.len() - staging_start) as u64,
         });
         texture_index.entry(identity).or_insert(index);
         Ok(index)
     }
+}
+
+/// Whether a deduped planned texture may serve a binding
+/// filtering as `linear` asks: a nearest binding, or one
+/// whose linear proof already ran, needs no device query;
+/// a linear binding against an unproven entry runs that
+/// one check and records it for the next repeat.
+fn linear_proof_holds(
+    device: &Device,
+    planned: &mut PlannedTexture,
+    format: vk::Format,
+    linear: bool,
+) -> bool {
+    if !linear || planned.linear_proven {
+        return true;
+    }
+    if !texture_format_usable(device.format_features(format), true) {
+        return false;
+    }
+    planned.linear_proven = true;
+    true
 }

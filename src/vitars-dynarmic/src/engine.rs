@@ -109,6 +109,75 @@ impl TrapKind {
     }
 }
 
+/// Stub-address map with a cheap integer hasher: the keys are
+/// guest stub addresses, classified once an import, and the
+/// default SipHash cost more than the lookup it guarded. The
+/// mixer is MurmurHash3's finalizer, which avalanches the
+/// clustered, aligned stub addresses across the buckets.
+type TrapMap<V> = HashMap<u32, V, std::hash::BuildHasherDefault<TrapHasher>>;
+
+#[derive(Default)]
+struct TrapHasher(u64);
+
+impl TrapHasher {
+    fn mix(mut x: u64) -> u64 {
+        x ^= x >> 32;
+        x = x.wrapping_mul(0xd6e8_feb8_6659_fd93);
+        x ^= x >> 32;
+        x = x.wrapping_mul(0xd6e8_feb8_6659_fd93);
+        x ^ (x >> 32)
+    }
+}
+
+impl std::hash::Hasher for TrapHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u32(u32::from(byte));
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.0 = Self::mix(self.0 ^ u64::from(n));
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = Self::mix(self.0 ^ n);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+
+/// One classified SVC trap, carrying what its handler needs
+/// so classification is the only map lookup an import pays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SvcTrap {
+    Return,
+    Extern(u32),
+    Redirect(u32, bool),
+}
+
+/// Classify an SVC exit: the immediate names the trap kind,
+/// the stub address its identity. A genuine guest SVC, or a
+/// marker immediate at an address that is not that kind of
+/// stub, is not a trap.
+fn classify_trap(
+    imm: u32,
+    thumb: bool,
+    stub: u32,
+    externs: &TrapMap<u32>,
+    redirects: &TrapMap<(u32, bool)>,
+) -> Option<SvcTrap> {
+    match TrapKind::from_imm(imm, thumb)? {
+        TrapKind::Return => (stub == RETURN_ADDR).then_some(SvcTrap::Return),
+        TrapKind::Extern => externs.get(&stub).map(|&index| SvcTrap::Extern(index)),
+        TrapKind::Redirect => redirects
+            .get(&stub)
+            .map(|&(target, thumb)| SvcTrap::Redirect(target, thumb)),
+    }
+}
+
 /// Default preemption quantum in guest instructions, matching the
 /// runtime's ARM quantum for the game clock.
 pub const DEFAULT_QUANTUM_TICKS: u64 = 506_586;
@@ -318,8 +387,8 @@ struct Shared<H> {
     /// already callbacks, and the tracker still answers: the
     /// callback stamps protected pages the same way.
     dirty: DirtyTracker,
-    externs: HashMap<u32, u32>,
-    redirects: HashMap<u32, (u32, bool)>,
+    externs: TrapMap<u32>,
+    redirects: TrapMap<(u32, bool)>,
     thumb_entries: bool,
     handles: Mutex<Vec<JitHandle>>,
     /// Finished threads' backends, code cache warm, for the next spawn.
@@ -399,8 +468,8 @@ impl<H> Shared<H> {
 struct MemView<'a> {
     bytes: &'a mut [u8],
     base: u32,
-    externs: &'a HashMap<u32, u32>,
-    redirects: &'a HashMap<u32, (u32, bool)>,
+    externs: &'a TrapMap<u32>,
+    redirects: &'a TrapMap<(u32, bool)>,
     code_pages: &'a [AtomicU64],
     page_table: Option<&'a PageTable>,
     dirty: &'a DirtyTracker,
@@ -815,7 +884,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             return None;
         }
         // Reject ambiguous traps before standing anything up.
-        let mut extern_map: HashMap<u32, u32> = HashMap::new();
+        let mut extern_map: TrapMap<u32> = TrapMap::default();
         for &(addr, index) in externs {
             let addr = addr & !1;
             match extern_map.get(&addr) {
@@ -826,7 +895,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 }
             }
         }
-        let mut redirect_map: HashMap<u32, (u32, bool)> = HashMap::new();
+        let mut redirect_map: TrapMap<(u32, bool)> = TrapMap::default();
         for &(addr, target, thumb) in redirects {
             let addr = addr & !1;
             let target = (target & !1, thumb || target & 1 != 0);
@@ -1297,17 +1366,11 @@ impl<H: ImportDispatch> DynarmicThread<H> {
     /// agree on the trap kind. A genuine guest SVC, or a marker
     /// immediate at an address that is not that kind of stub, is
     /// not a trap and falls through to the error exit.
-    fn svc_trap(&self, imm: u32) -> Option<(TrapKind, u32)> {
+    fn svc_trap(&self, imm: u32) -> Option<SvcTrap> {
         let state = self.backend.as_ref().expect("backend present").state();
         let thumb = state.thumb();
         let stub = state.pc().wrapping_sub(if thumb { 2 } else { 4 });
-        let kind = TrapKind::from_imm(imm, thumb)?;
-        let known = match kind {
-            TrapKind::Return => stub == RETURN_ADDR,
-            TrapKind::Extern => self.shared.externs.contains_key(&stub),
-            TrapKind::Redirect => self.shared.redirects.contains_key(&stub),
-        };
-        known.then_some((kind, stub))
+        classify_trap(imm, thumb, stub, &self.shared.externs, &self.shared.redirects)
     }
 
     fn return_to_caller(&mut self) {
@@ -1424,6 +1487,12 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     backend.ticks_used_total()
                 );
             }
+            // Classified once: the match guards and the
+            // handlers read this, not the maps again.
+            let trap = match exit {
+                Exit::Svc { imm } => self.svc_trap(imm),
+                _ => None,
+            };
             match exit {
                 Exit::Quantum => {
                     return ThreadStep::Suspended(Stop::Quantum);
@@ -1478,7 +1547,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         .clear_external_halt();
                     return ThreadStep::Suspended(Stop::Quantum);
                 }
-                Exit::Svc { imm } if matches!(self.svc_trap(imm), Some((TrapKind::Return, _))) => {
+                Exit::Svc { .. } if trap == Some(SvcTrap::Return) => {
                     let r0 = self.backend.as_ref().expect("backend present").state().regs[0];
                     let r1 = self.backend.as_ref().expect("backend present").state().regs[1];
                     if let Some(frame) = self.frames.pop() {
@@ -1578,18 +1647,17 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     }
                     continue;
                 }
-                Exit::Svc { imm } if matches!(self.svc_trap(imm), Some((TrapKind::Extern, _))) => {
-                    let (_, stub) = self.svc_trap(imm).expect("guard classified");
-                    let index = shared.externs[&stub];
+                Exit::Svc { .. } if matches!(trap, Some(SvcTrap::Extern(_))) => {
+                    let Some(SvcTrap::Extern(index)) = trap else {
+                        unreachable!("guard classified")
+                    };
                     match self.handle_outcome(index, &mut mem_guard) {
                         Ok(Some(step)) => return step,
                         Ok(None) => continue,
                         Err(end) => return ThreadStep::Finished(end),
                     }
                 }
-                Exit::Svc { imm }
-                    if matches!(self.svc_trap(imm), Some((TrapKind::Redirect, _))) =>
-                {
+                Exit::Svc { .. } if matches!(trap, Some(SvcTrap::Redirect(..))) => {
                     // Jump to the target as a plain branch would:
                     // pc and the Thumb bit change, IT predication
                     // does not leak into the callee, and every other
@@ -1597,8 +1665,9 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     // caller's own. The target may itself be a stub;
                     // the next run traps again. Quantum accounting
                     // spans the jump, so a redirect cycle preempts.
-                    let (_, stub) = self.svc_trap(imm).expect("guard classified");
-                    let (target, thumb) = shared.redirects[&stub];
+                    let Some(SvcTrap::Redirect(target, thumb)) = trap else {
+                        unreachable!("guard classified")
+                    };
                     let state = self.backend.as_mut().expect("backend present").state_mut();
                     state.regs[15] = target;
                     state.cpsr &= !CPSR_IT_MASK;
@@ -1773,6 +1842,52 @@ mod coherence_tests {
         assert!(dirty.overflow, "past the cap, drop the whole cache");
         assert!(dirty.ranges.is_empty());
         assert!(!dirty.is_empty());
+    }
+
+    #[test]
+    fn trap_classification_is_exact() {
+        let mut externs: TrapMap<u32> = TrapMap::default();
+        externs.insert(0x1000, 7);
+        let mut redirects: TrapMap<(u32, bool)> = TrapMap::default();
+        redirects.insert(0x2000, (0x3000, true));
+        let thumb = |kind: TrapKind| kind.thumb_imm();
+        let arm = |kind: TrapKind| kind.arm_imm();
+        // Each kind at its own stub, in both modes, carrying
+        // its payload from the one lookup.
+        for (imm, is_thumb) in [(thumb(TrapKind::Extern), true), (arm(TrapKind::Extern), false)] {
+            assert_eq!(
+                classify_trap(imm, is_thumb, 0x1000, &externs, &redirects),
+                Some(SvcTrap::Extern(7))
+            );
+        }
+        assert_eq!(
+            classify_trap(thumb(TrapKind::Redirect), true, 0x2000, &externs, &redirects),
+            Some(SvcTrap::Redirect(0x3000, true))
+        );
+        assert_eq!(
+            classify_trap(arm(TrapKind::Return), false, RETURN_ADDR, &externs, &redirects),
+            Some(SvcTrap::Return)
+        );
+        // A marker at another kind's stub, at no stub, or in
+        // the wrong mode's immediate is no trap; neither is a
+        // genuine guest SVC.
+        assert_eq!(
+            classify_trap(thumb(TrapKind::Redirect), true, 0x1000, &externs, &redirects),
+            None
+        );
+        assert_eq!(
+            classify_trap(thumb(TrapKind::Extern), true, 0x4000, &externs, &redirects),
+            None
+        );
+        assert_eq!(
+            classify_trap(thumb(TrapKind::Return), true, 0x1000, &externs, &redirects),
+            None
+        );
+        assert_eq!(
+            classify_trap(arm(TrapKind::Extern), true, 0x1000, &externs, &redirects),
+            None
+        );
+        assert_eq!(classify_trap(0, true, 0x1000, &externs, &redirects), None);
     }
 
     #[test]

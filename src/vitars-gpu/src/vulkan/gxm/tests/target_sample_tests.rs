@@ -1689,3 +1689,77 @@ fn colour_conversion_shaders_translate() {
         }
     }
 }
+
+#[test]
+fn chain_shape_memo_counts_claimed_bindings() {
+    let first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    // An exact spelling of the first pass's surface, as the
+    // composite above spells it.
+    let mut reader_draw = textured_draw(2, 0.25, 0.75);
+    {
+        let tex = &mut Arc::make_mut(&mut reader_draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        tex.guest_bytes_unwritten = true;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 32;
+        tex.gamma = true;
+    }
+    let reader = |addr: u32, draws: Vec<GxmDraw>| {
+        let mut scene = scene(draws);
+        scene.target.as_mut().expect("target").data_addr = addr;
+        scene
+    };
+    // Eight draws sharing one textures Arc: eight claimed
+    // bindings, one distinct descriptor judged.
+    let shared = reader(0x3000, vec![reader_draw.clone(); 8]);
+    assert_eq!(
+        chain_shape_counted(&[first.clone(), shared.clone()]),
+        Ok(ChainShapeStats {
+            claimed_bindings: 8,
+            distinct_claimed: 1,
+        })
+    );
+    // The same Arc in a later scene is judged against that
+    // scene's earlier surfaces, not served the first
+    // scene's verdict: the scene index keys the memo.
+    let third = reader(0x5000, vec![reader_draw.clone(); 8]);
+    assert_eq!(
+        chain_shape_counted(&[first.clone(), shared, third]),
+        Ok(ChainShapeStats {
+            claimed_bindings: 16,
+            distinct_claimed: 2,
+        })
+    );
+    // A second Arc spelling the same descriptor is its own
+    // entry: identity never conflates two binding sets.
+    let mut other_draw = reader_draw.clone();
+    Arc::make_mut(&mut other_draw.gxp.as_mut().expect("gxp").textures);
+    let mut draws = vec![reader_draw.clone(); 4];
+    draws.extend(vec![other_draw; 4]);
+    assert_eq!(
+        chain_shape_counted(&[first.clone(), reader(0x3000, draws)]),
+        Ok(ChainShapeStats {
+            claimed_bindings: 8,
+            distinct_claimed: 2,
+        })
+    );
+    // A texture no earlier surface claims counts neither.
+    let plain = reader(0x3000, vec![textured_draw(2, 0.25, 0.75); 4]);
+    assert_eq!(
+        chain_shape_counted(&[first.clone(), plain]),
+        Ok(ChainShapeStats::default())
+    );
+    // A claimed descriptor no exact spelling serves still
+    // refuses whole, however many draws share it.
+    let mut bound_draw = reader_draw;
+    Arc::make_mut(&mut bound_draw.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .row_bytes = 16;
+    assert_eq!(
+        chain_shape_counted(&[first, reader(0x3000, vec![bound_draw; 8])]),
+        Err(IneligibleReason::Texture)
+    );
+}

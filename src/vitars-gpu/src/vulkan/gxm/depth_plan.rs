@@ -140,6 +140,7 @@ impl GxmSceneRenderer {
             cache_key: None,
             cached: None,
             direct: false,
+            linear_proven: false,
             upload_bytes: 0,
         });
         Ok(Some(index))

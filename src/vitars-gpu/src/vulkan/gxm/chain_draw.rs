@@ -737,10 +737,15 @@ impl GxmSceneRenderer {
             self.invalidate_chain(named);
             return Ok(ChainSubmission::Ineligible(IneligibleReason::ChainShape));
         }
-        if let Err(reason) = chain_shape(scenes) {
-            self.invalidate_chain(scenes);
-            return Ok(ChainSubmission::Ineligible(reason));
-        }
+        let shape_started = std::time::Instant::now();
+        let shape_stats = match chain_shape_counted(scenes) {
+            Ok(stats) => stats,
+            Err(reason) => {
+                self.invalidate_chain(scenes);
+                return Ok(ChainSubmission::Ineligible(reason));
+            }
+        };
+        let shape_time = shape_started.elapsed();
         let final_addr = scenes
             .last()
             .and_then(|scene| scene.target.as_ref())
@@ -1182,6 +1187,9 @@ impl GxmSceneRenderer {
             refusal,
             timing: PendingTiming {
                 pre: record_started.duration_since(submit_started),
+                shape: shape_time,
+                claimed_bindings: shape_stats.claimed_bindings,
+                distinct_claimed: shape_stats.distinct_claimed,
                 post: submit_started.elapsed().saturating_sub(
                     record_started.duration_since(submit_started) + recorded,
                 ),

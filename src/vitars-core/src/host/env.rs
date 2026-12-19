@@ -5,6 +5,12 @@ use super::*;
 pub struct VitaEnv {
     /// (library_nid, func_nid) per dense import index, in loader order.
     pub(super) imports: Vec<(u32, u32)>,
+    /// Per import index, its timing class (see
+    /// [`import_class`]), resolved once at construction so a
+    /// dispatch counts itself with one array increment.
+    import_classes: Vec<u8>,
+    /// Dispatches per timing class, cumulative.
+    import_class_counts: [u64; 5],
     pub state: VitaState,
     /// The cross-engine host-call digest for the frame in progress - see [`NidDigest`].
     /// Inert (and untouched) unless `VITARS_NID_DIGEST` asked for it.
@@ -61,8 +67,14 @@ impl VitaEnv {
         mem_bytes: u32,
         world: Box<dyn World + Send>,
     ) -> Self {
+        let import_classes = imports
+            .iter()
+            .map(|&(_, func_nid)| import_class(crate::nid::name(func_nid)))
+            .collect();
         VitaEnv {
             imports,
+            import_classes,
+            import_class_counts: [0; 5],
             state: VitaState::new(base, mem_bytes, world),
             nid_digest: NidDigest::default(),
         }
@@ -76,6 +88,13 @@ impl VitaEnv {
             mem_bytes,
             Box::new(DeterministicWorld::default()),
         )
+    }
+
+    /// Cumulative dispatches by timing class: GXM setters,
+    /// other GXM, lwmutex, clock/thread, and everything
+    /// else. The frame timing line differences these.
+    pub fn import_class_totals(&self) -> [u64; 5] {
+        self.import_class_counts
     }
 
     /// The `(library_nid, func_nid)` pair a dense import index dispatches to, or
@@ -592,6 +611,8 @@ impl ImportDispatch for VitaEnv {
         base: u32,
     ) -> SvcOutcome {
         let (library_nid, func_nid) = self.imports.get(index as usize).copied().unwrap_or((0, 0));
+        let class = self.import_classes.get(index as usize).copied().unwrap_or(4);
+        self.import_class_counts[class as usize] += 1;
         self.state.capture.record_call(func_nid, self.state.current);
         self.state.capture.record_last_call(
             func_nid,
@@ -619,7 +640,8 @@ impl ImportDispatch for VitaEnv {
             self.nid_digest
                 .record(frame, func_nid, self.state.current, regs);
         }
-        if crate::call_table::spec().is_some() {
+        let call_table_on = crate::call_table::spec().is_some();
+        if call_table_on {
             crate::call_table::record(
                 self.state.cur_frame(),
                 func_nid,
@@ -649,31 +671,31 @@ impl ImportDispatch for VitaEnv {
         // no call that differs from a run that does not stall; the trails are what differ.
         // `VITARS_THREAD_TRAILS_NID=<hex>` narrows it to calls of that one function, still once
         // per thread - the chain at the moment a thread does the thing a stalled run never does.
-        if let Some(at) = thread_trails_at()
-            && self.state.cur_frame() >= at
-            && thread_trails_nid().is_none_or(|n| n == func_nid)
-        {
-            let ctx = GuestCtx::new(regs, vfp, mem, base);
-            let trail = vita::guest_return_trail(&ctx, 512);
-            // Per thread without a NID; per DISTINCT CHAIN with one - every different reason a
-            // thread makes that call, which is what tells two runs' paths apart.
-            let key = if thread_trails_nid().is_some() {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                std::hash::Hash::hash(&(self.state.current, &trail), &mut h);
-                std::hash::Hasher::finish(&h)
-            } else {
-                self.state.current as u64
-            };
-            if thread_trail_first(key) {
-                tracing::warn!(
-                    target: "vitars::warning",
-                    thread = format_args!("{:#x}", self.state.current).to_string(),
-                    frame = self.state.cur_frame(),
-                    call = crate::nid::name(func_nid),
-                    lr = format_args!("{:#010x}", ctx.regs[14]).to_string(),
-                    pc_trail = %trail,
-                    "THREAD TRAIL"
-                );
+        if let Some(at) = thread_trails_at() && self.state.cur_frame() >= at {
+            let trails_nid = thread_trails_nid();
+            if trails_nid.is_none_or(|n| n == func_nid) {
+                let ctx = GuestCtx::new(regs, vfp, mem, base);
+                let trail = vita::guest_return_trail(&ctx, 512);
+                // Per thread without a NID; per DISTINCT CHAIN with one - every different reason a
+                // thread makes that call, which is what tells two runs' paths apart.
+                let key = if trails_nid.is_some() {
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    std::hash::Hash::hash(&(self.state.current, &trail), &mut h);
+                    std::hash::Hasher::finish(&h)
+                } else {
+                    self.state.current as u64
+                };
+                if thread_trail_first(key) {
+                    tracing::warn!(
+                        target: "vitars::warning",
+                        thread = format_args!("{:#x}", self.state.current).to_string(),
+                        frame = self.state.cur_frame(),
+                        call = crate::nid::name(func_nid),
+                        lr = format_args!("{:#010x}", ctx.regs[14]).to_string(),
+                        pc_trail = %trail,
+                        "THREAD TRAIL"
+                    );
+                }
             }
         }
         self.state.guest_call_begin();
@@ -708,7 +730,7 @@ impl ImportDispatch for VitaEnv {
                 .capture
                 .finish_last_call(func_nid, self.state.current, regs[0]);
         }
-        if crate::call_table::spec().is_some() {
+        if call_table_on {
             crate::call_table::record_ret(
                 self.state.cur_frame(),
                 func_nid,
@@ -1261,5 +1283,44 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn take_resume_code(&mut self, thid: i32) -> Option<u32> {
         self.borrow_mut().take_resume_code(thid)
+    }
+}
+
+/// The timing class of one import, by its service name:
+/// 0 GXM setters, 1 other GXM, 2 lwmutex, 3 clock/thread,
+/// 4 everything else. Diagnostic only; resolved once per
+/// import index at construction, never per dispatch.
+fn import_class(name: &str) -> u8 {
+    if name.starts_with("sceGxmSet") {
+        0
+    } else if name.starts_with("sceGxm") {
+        1
+    } else if name.contains("LwMutex") {
+        2
+    } else if name.contains("Clock")
+        || name.contains("ProcessTime")
+        || name.contains("SystemTime")
+        || name.contains("Thread")
+    {
+        3
+    } else {
+        4
+    }
+}
+
+#[cfg(test)]
+mod import_class_tests {
+    use super::import_class;
+
+    #[test]
+    fn classes_split_the_measured_families() {
+        assert_eq!(import_class("sceGxmSetFragmentTexture"), 0);
+        assert_eq!(import_class("sceGxmDraw"), 1);
+        assert_eq!(import_class("sceKernelLockLwMutex"), 2);
+        assert_eq!(import_class("sceKernelUnlockLwMutex"), 2);
+        assert_eq!(import_class("sceKernelGetProcessTimeWide"), 3);
+        assert_eq!(import_class("sceKernelDelayThread"), 3);
+        assert_eq!(import_class("sceCtrlPeekBufferPositive"), 4);
+        assert_eq!(import_class("<unknown>"), 4);
     }
 }

@@ -125,6 +125,12 @@ pub(super) fn plan_scene_sets(
         });
     }
 
+    // Each draw's bindings in dynamic-offset order, once:
+    // the shared grouping, the pad, the offsets and the
+    // fallback all read the same ordering.
+    let ordered_draws: Vec<([Binding; 5], usize)> =
+        draws.iter().map(ordered).collect();
+
     // Shared groups, where every pipeline is dynamic and
     // every draw of a pipeline spells the same bindings.
     let mut shared = !draws.is_empty()
@@ -135,9 +141,8 @@ pub(super) fn plan_scene_sets(
     let mut draw_group: Vec<usize> = Vec::with_capacity(draws.len());
     let mut arena_pad = 0u64;
     if shared {
-        for draw in draws {
-            let (bindings, count) = ordered(draw);
-            let bindings = &bindings[..count];
+        for (draw, (bindings, count)) in draws.iter().zip(&ordered_draws) {
+            let bindings = &bindings[..*count];
             let slot = match groups.iter().position(|g| g.pipeline == draw.pipeline) {
                 Some(slot) => slot,
                 None => {
@@ -173,9 +178,8 @@ pub(super) fn plan_scene_sets(
     if shared {
         // The shared range at a draw's offset must stay in
         // the buffer; the tail pad is the worst overhang.
-        for (draw, &slot) in draws.iter().zip(&draw_group) {
-            let (bindings, count) = ordered(draw);
-            for &(set, binding, offset, _, _) in &bindings[..count] {
+        for ((bindings, count), &slot) in ordered_draws.iter().zip(&draw_group) {
+            for &(set, binding, offset, _, _) in &bindings[..*count] {
                 let range = groups[slot]
                     .bindings
                     .iter()
@@ -189,28 +193,27 @@ pub(super) fn plan_scene_sets(
         }
     }
     let offsets: Vec<([u32; 5], usize)> = if shared {
-        draws
+        ordered_draws
             .iter()
-            .map(|draw| {
+            .map(|(bindings, count)| {
                 let mut offsets = [0u32; 5];
-                let (bindings, count) = ordered(draw);
-                for (slot, &(_, _, offset, _, _)) in offsets.iter_mut().zip(&bindings[..count]) {
+                for (slot, &(_, _, offset, _, _)) in
+                    offsets.iter_mut().zip(&bindings[..*count])
+                {
                     *slot = offset as u32;
                 }
-                (offsets, count)
+                (offsets, *count)
             })
             .collect()
     } else {
         arena_pad = 0;
         groups = draws
             .iter()
-            .map(|draw| {
-                let (bindings, count) = ordered(draw);
-                SetGroup {
-                    pipeline: draw.pipeline,
-                    needs_dest: draw.needs_dest,
-                    bindings: bindings[..count].to_vec(),
-                }
+            .zip(&ordered_draws)
+            .map(|(draw, (bindings, count))| SetGroup {
+                pipeline: draw.pipeline,
+                needs_dest: draw.needs_dest,
+                bindings: bindings[..*count].to_vec(),
             })
             .collect();
         draw_group = (0..draws.len()).collect();

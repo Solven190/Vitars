@@ -58,7 +58,7 @@ use std::sync::Arc;
 
 use ash::vk;
 use vitars_platform::gpu::{
-    GxmDraw, GxmTexture, GxpRecompile, RenderScene, RttTarget, SCE_GXM_VIEWPORT_DISABLED,
+    GxmDraw, GxmTexture, GxpRecompile, GxpTex, RenderScene, RttTarget, SCE_GXM_VIEWPORT_DISABLED,
     TexelSeam, Texels,
 };
 
@@ -415,6 +415,12 @@ struct ChainTiming {
     // behind the drain. The frame's draw figure held
     // all three uncounted.
     pre: std::time::Duration,
+    // The chain-shape judgement inside `pre`, and its
+    // claimed bindings against distinct claimed
+    // descriptors: the memo's compression.
+    shape: std::time::Duration,
+    claimed_bindings: u64,
+    distinct_claimed: u64,
     post: std::time::Duration,
     commit: std::time::Duration,
     mid_drain: std::time::Duration,

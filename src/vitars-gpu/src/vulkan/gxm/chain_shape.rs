@@ -66,14 +66,34 @@ pub(super) fn overlay_summary(scenes: &[RenderScene], live: &[bool]) -> String {
     format!("[{}]", surfaces.join(" "))
 }
 
+/// Claimed texture bindings a chain judged, and the
+/// distinct claimed descriptors among them: their ratio is
+/// the memo's compression, named in the chain timing line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ChainShapeStats {
+    pub(super) claimed_bindings: u64,
+    pub(super) distinct_claimed: u64,
+}
+
+#[cfg(test)]
+pub(super) fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
+    chain_shape_counted(scenes).map(|_| ())
+}
+
 /// Whether a chain's shape is one `draw_chain` carries exactly.
 /// Per-scene eligibility stays with `plan_scene`; this is only what
 /// sequencing the scenes adds: target identity, composition and
-/// sampling an earlier pass.
-pub(super) fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
+/// sampling an earlier pass. Counts its claimed bindings.
+pub(super) fn chain_shape_counted(
+    scenes: &[RenderScene],
+) -> Result<ChainShapeStats, IneligibleReason> {
     if scenes.is_empty() {
         return Err(refuse_err(IneligibleReason::NoTarget));
     }
+    let mut stats = ChainShapeStats::default();
+    // (scene, textures Arc, vertex stage, slot) -> claimed.
+    let mut memo: HashMap<(usize, usize, bool, usize), bool> = HashMap::new();
+    let mut pins: Vec<Arc<[GxpTex]>> = Vec::new();
     // Which earlier surfaces still stand as their address's
     // colour, as `draw_chain` marks them: a depth store
     // overlapping a surface ends its standing, and a sample
@@ -134,175 +154,44 @@ pub(super) fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason
                 return Err(refuse_err(IneligibleReason::ChainShape));
             }
         }
-        for texture in scene
-            .draws
-            .iter()
-            .filter_map(|draw| draw.gxp.as_ref())
-            .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
-            .map(|bound| &bound.tex)
-        {
-            // An earlier surface claims this texture when its
-            // priced range overlaps the texture's: the bytes
-            // may be ones the GPU wrote and guest memory
-            // never held, so a claim substitutes exactly or
-            // refuses whole. Colour surfaces claim together,
-            // as the overlay of the live ones in pass order -
-            // a later pass reformatting an address overwrites
-            // its tight rows and leaves the earlier bytes
-            // elsewhere, which is the measured G-buffer
-            // chain. A neighbouring surface the texture
-            // merely sits beside claims it only through that
-            // priced overlap; the overlay covering the
-            // descriptor's tight rows is what answers it,
-            // whichever pass wrote each byte.
-            let texture_bytes = texture_guest_bytes(texture);
-            let earlier = &scenes[..index];
-            let plane_claim = |scene: &RenderScene| {
-                let (plane_width, plane_height) = plane_extent(scene);
-                let texels = (plane_width as u64).saturating_mul(plane_height as u64);
-                ranges_overlap(
-                    texture.data_addr,
-                    texture_bytes,
-                    scene.depth_addr,
-                    texels.saturating_mul(4),
-                ) || ranges_overlap(texture.data_addr, texture_bytes, scene.stencil_addr, texels)
+        // One judgement a distinct claimed descriptor a
+        // scene: the verdict is a pure function of the scene
+        // index and the descriptor, and the capture shares
+        // one textures Arc across a binding set's draws, so
+        // identity (Arc, stage, slot) names the descriptor
+        // exactly. The Arc clone pins the identity for the
+        // chain; a descriptor no draw shares simply misses.
+        for draw in &scene.draws {
+            let Some(gxp) = draw.gxp.as_ref() else {
+                continue;
             };
-            // An exact depth or stencil plane sample is
-            // served from the retained surface, converted to
-            // the declared format, while no later pass wrote
-            // over the descriptor's bytes: a later plane
-            // claiming them, or a later colour surface whose
-            // tight rows touch them. It is judged before the
-            // colour overlay: a title allocates depth beside
-            // colour, so the plane's address lies inside a
-            // colour surface's range and a range match would
-            // claim it for the colour image.
-            let depth_exact = earlier
-                .iter()
-                .rposition(|scene| exact_depth_sample(texture, scene).is_some())
-                .is_some_and(|at| {
-                    earlier[at + 1..].iter().all(|later| {
-                        !plane_claim(later)
-                            && !later.target.as_ref().is_some_and(|target| {
-                                surface_tight_intersects_descriptor(
-                                    texture,
-                                    &TargetSurface::from(target),
-                                )
-                            })
-                    })
-                });
-            if depth_exact {
-                continue;
-            }
-            let colour_claim = earlier.iter().rev().find_map(|scene| {
-                scene.target.as_ref().filter(|target| {
-                    ranges_overlap(
-                        texture.data_addr,
-                        texture_bytes,
-                        target.data_addr,
-                        surface_bytes(target.stride_px, target.width, target.height, target.format),
-                    )
-                })
-            });
-            let depth_claim = earlier.iter().rev().find(|scene| plane_claim(scene));
-            if colour_claim.is_none() && depth_claim.is_none() {
-                continue;
-            }
-            let live_surfaces: Vec<TargetSurface> = earlier
-                .iter()
-                .zip(&live)
-                .filter(|(_, live)| **live)
-                .filter_map(|(scene, _)| scene.target.as_ref().map(TargetSurface::from))
-                .collect();
-            // A depth or stencil plane whose bytes the
-            // descriptor reads, and no later colour write
-            // overwrote, is not the colour overlay's to
-            // answer, however exactly it covers the rest.
-            let plane_unoverwritten = earlier.iter().enumerate().any(|(at, scene)| {
-                let (plane_width, plane_height) = plane_extent(scene);
-                let texels = (plane_width as u64).saturating_mul(plane_height as u64);
-                [
-                    (scene.depth_addr, texels.saturating_mul(4)),
-                    (scene.stencil_addr, texels),
-                ]
-                .into_iter()
-                .any(|(addr, bytes)| {
-                    descriptor_tight_intersects_range(texture, addr, bytes)
-                        && !descriptor_range_covered_by_surfaces(
-                            texture,
-                            &earlier[at + 1..]
-                                .iter()
-                                .zip(&live[at + 1..])
-                                .filter(|(_, live)| **live)
-                                .filter_map(|(scene, _)| {
-                                    scene.target.as_ref().map(TargetSurface::from)
-                                })
-                                .collect::<Vec<_>>(),
-                            addr,
-                            bytes,
-                        )
-                })
-            });
-            // A plane-shaped descriptor away from every live
-            // colour base names a plane, and substitution
-            // leaves it to the depth conversion: when its
-            // tight rows touch live colour bytes it reads
-            // those bytes, not a plane, so the chain refuses
-            // rather than converting a surface they replaced.
-            let plane_shaped_colour = depth_sample_shape(texture, false).is_some()
-                && !live_surfaces
-                    .iter()
-                    .any(|surface| surface.addr == texture.data_addr)
-                && live_surfaces
-                    .iter()
-                    .any(|surface| surface_tight_intersects_descriptor(texture, surface));
-            if exact_overlay_sample(texture, &live_surfaces)
-                && !plane_unoverwritten
-                && !plane_shaped_colour
+            for (vertex, bound_textures) in [(false, &gxp.textures), (true, &gxp.vertex_textures)]
             {
-                continue;
+                for (slot, bound) in bound_textures.iter().enumerate() {
+                    let key = (
+                        index,
+                        Arc::as_ptr(bound_textures) as *const GxpTex as usize,
+                        vertex,
+                        slot,
+                    );
+                    let claimed = match memo.get(&key) {
+                        Some(claimed) => *claimed,
+                        None => {
+                            let claimed = judge_claimed_texture(
+                                &bound.tex,
+                                &scenes[..index],
+                                &live,
+                            )?;
+                            pins.push(bound_textures.clone());
+                            memo.insert(key, claimed);
+                            claimed
+                        }
+                    };
+                    if claimed {
+                        stats.claimed_bindings += 1;
+                    }
+                }
             }
-            if let Some(scene) =
-                depth_claim.filter(|_| colour_claim.is_none() || plane_unoverwritten)
-            {
-                let (plane_width, plane_height) = plane_extent(scene);
-                note_texture_refusal(format!(
-                    "chain depth overlap tex {:#x} {}x{} faces {} levels {} format {:#x} swizzle {:#x} row {} gamma {} unwritten {} texel {:?} earlier depth {:#x} stencil {:#x} target {:#x} {}x{}",
-                    texture.data_addr,
-                    texture.width,
-                    texture.height,
-                    texture.faces,
-                    texture.levels,
-                    texture.base_format,
-                    texture.swizzle,
-                    texture.row_bytes,
-                    texture.gamma,
-                    texture.guest_bytes_unwritten,
-                    texture.texel,
-                    scene.depth_addr,
-                    scene.stencil_addr,
-                    scene.target.as_ref().map_or(0, |t| t.data_addr),
-                    plane_width,
-                    plane_height
-                ));
-                return Err(IneligibleReason::Texture);
-            }
-            let target = colour_claim.expect("a claim without a plane claim is colour");
-            note_texture_refusal(format!(
-                "{} overlay {}",
-                exact_target_refusal(
-                    "chain target inexact",
-                    texture,
-                    target.data_addr,
-                    target.width,
-                    target.height,
-                    target.stride_px,
-                    target.format,
-                    target.gamma,
-                ),
-                overlay_summary(earlier, &live)
-            ));
-            return Err(IneligibleReason::Texture);
         }
         // A memory window naming an earlier pass's surface
         // reads bytes that pass rendered on the GPU, not the
@@ -367,8 +256,185 @@ pub(super) fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason
             );
         }
     }
-    Ok(())
+    stats.distinct_claimed = memo.values().filter(|claimed| **claimed).count() as u64;
+    Ok(stats)
 }
+
+/// Judge one texture binding against the earlier scenes:
+/// `Ok(true)` where an earlier surface claims it and the
+/// claim is served exactly, `Ok(false)` where nothing
+/// claims it, and a refusal where a claim no exact
+/// spelling serves would bind stale bytes. Pure in the
+/// descriptor and the earlier scenes with their standing,
+/// which is what the caller's memo keys on.
+fn judge_claimed_texture(
+    texture: &GxmTexture,
+    earlier: &[RenderScene],
+    live: &[bool],
+) -> Result<bool, IneligibleReason> {
+    // An earlier surface claims this texture when its
+    // priced range overlaps the texture's: the bytes
+    // may be ones the GPU wrote and guest memory
+    // never held, so a claim substitutes exactly or
+    // refuses whole. Colour surfaces claim together,
+    // as the overlay of the live ones in pass order -
+    // a later pass reformatting an address overwrites
+    // its tight rows and leaves the earlier bytes
+    // elsewhere, which is the measured G-buffer
+    // chain. A neighbouring surface the texture
+    // merely sits beside claims it only through that
+    // priced overlap; the overlay covering the
+    // descriptor's tight rows is what answers it,
+    // whichever pass wrote each byte.
+    let texture_bytes = texture_guest_bytes(texture);
+    let plane_claim = |scene: &RenderScene| {
+        let (plane_width, plane_height) = plane_extent(scene);
+        let texels = (plane_width as u64).saturating_mul(plane_height as u64);
+        ranges_overlap(
+            texture.data_addr,
+            texture_bytes,
+            scene.depth_addr,
+            texels.saturating_mul(4),
+        ) || ranges_overlap(texture.data_addr, texture_bytes, scene.stencil_addr, texels)
+    };
+    // An exact depth or stencil plane sample is
+    // served from the retained surface, converted to
+    // the declared format, while no later pass wrote
+    // over the descriptor's bytes: a later plane
+    // claiming them, or a later colour surface whose
+    // tight rows touch them. It is judged before the
+    // colour overlay: a title allocates depth beside
+    // colour, so the plane's address lies inside a
+    // colour surface's range and a range match would
+    // claim it for the colour image.
+    let depth_exact = earlier
+        .iter()
+        .rposition(|scene| exact_depth_sample(texture, scene).is_some())
+        .is_some_and(|at| {
+            earlier[at + 1..].iter().all(|later| {
+                !plane_claim(later)
+                    && !later.target.as_ref().is_some_and(|target| {
+                        surface_tight_intersects_descriptor(
+                            texture,
+                            &TargetSurface::from(target),
+                        )
+                    })
+            })
+        });
+    if depth_exact {
+        return Ok(true);
+    }
+    let colour_claim = earlier.iter().rev().find_map(|scene| {
+        scene.target.as_ref().filter(|target| {
+            ranges_overlap(
+                texture.data_addr,
+                texture_bytes,
+                target.data_addr,
+                surface_bytes(target.stride_px, target.width, target.height, target.format),
+            )
+        })
+    });
+    let depth_claim = earlier.iter().rev().find(|scene| plane_claim(scene));
+    if colour_claim.is_none() && depth_claim.is_none() {
+        return Ok(false);
+    }
+    let live_surfaces: Vec<TargetSurface> = earlier
+        .iter()
+        .zip(live)
+        .filter(|(_, live)| **live)
+        .filter_map(|(scene, _)| scene.target.as_ref().map(TargetSurface::from))
+        .collect();
+    // A depth or stencil plane whose bytes the
+    // descriptor reads, and no later colour write
+    // overwrote, is not the colour overlay's to
+    // answer, however exactly it covers the rest.
+    let plane_unoverwritten = earlier.iter().enumerate().any(|(at, scene)| {
+        let (plane_width, plane_height) = plane_extent(scene);
+        let texels = (plane_width as u64).saturating_mul(plane_height as u64);
+        [
+            (scene.depth_addr, texels.saturating_mul(4)),
+            (scene.stencil_addr, texels),
+        ]
+        .into_iter()
+        .any(|(addr, bytes)| {
+            descriptor_tight_intersects_range(texture, addr, bytes)
+                && !descriptor_range_covered_by_surfaces(
+                    texture,
+                    &earlier[at + 1..]
+                        .iter()
+                        .zip(&live[at + 1..])
+                        .filter(|(_, live)| **live)
+                        .filter_map(|(scene, _)| {
+                            scene.target.as_ref().map(TargetSurface::from)
+                        })
+                        .collect::<Vec<_>>(),
+                    addr,
+                    bytes,
+                )
+        })
+    });
+    // A plane-shaped descriptor away from every live
+    // colour base names a plane, and substitution
+    // leaves it to the depth conversion: when its
+    // tight rows touch live colour bytes it reads
+    // those bytes, not a plane, so the chain refuses
+    // rather than converting a surface they replaced.
+    let plane_shaped_colour = depth_sample_shape(texture, false).is_some()
+        && !live_surfaces
+            .iter()
+            .any(|surface| surface.addr == texture.data_addr)
+        && live_surfaces
+            .iter()
+            .any(|surface| surface_tight_intersects_descriptor(texture, surface));
+    if exact_overlay_sample(texture, &live_surfaces)
+        && !plane_unoverwritten
+        && !plane_shaped_colour
+    {
+        return Ok(true);
+    }
+    if let Some(scene) =
+        depth_claim.filter(|_| colour_claim.is_none() || plane_unoverwritten)
+    {
+        let (plane_width, plane_height) = plane_extent(scene);
+        note_texture_refusal(format!(
+            "chain depth overlap tex {:#x} {}x{} faces {} levels {} format {:#x} swizzle {:#x} row {} gamma {} unwritten {} texel {:?} earlier depth {:#x} stencil {:#x} target {:#x} {}x{}",
+            texture.data_addr,
+            texture.width,
+            texture.height,
+            texture.faces,
+            texture.levels,
+            texture.base_format,
+            texture.swizzle,
+            texture.row_bytes,
+            texture.gamma,
+            texture.guest_bytes_unwritten,
+            texture.texel,
+            scene.depth_addr,
+            scene.stencil_addr,
+            scene.target.as_ref().map_or(0, |t| t.data_addr),
+            plane_width,
+            plane_height
+        ));
+        return Err(IneligibleReason::Texture);
+    }
+    let target = colour_claim.expect("a claim without a plane claim is colour");
+    note_texture_refusal(format!(
+        "{} overlay {}",
+        exact_target_refusal(
+            "chain target inexact",
+            texture,
+            target.data_addr,
+            target.width,
+            target.height,
+            target.stride_px,
+            target.format,
+            target.gamma,
+        ),
+        overlay_summary(earlier, live)
+    ));
+    Err(IneligibleReason::Texture)
+}
+
 
 /// A surface's guest byte extent, saturating: guest dimensions are
 /// not yet extent-checked when chain shape is judged.
