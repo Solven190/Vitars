@@ -830,6 +830,13 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
     // Absolute frame target, like the desktop front end.
     let target = {
         let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
+        // Guest-work counters for the frame timing split:
+        // the delta since the last run is that run's work.
+        frame_timing::record_guest_counters(
+            sched.rounds_total(),
+            sched.imports_total(),
+            sched.arm_report(),
+        );
         sched.frames() + 1
     };
     let (paused, stop_requested) = {
@@ -1182,6 +1189,23 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
             gfx
         }
         Some(mut old) => {
+            // Same title, new window: finish any held chain
+            // with guest access at hand so its writebacks
+            // land instead of dropping at release.
+            old.finish_held(
+                &mut |addr, len| {
+                    sched
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .read_guest(addr, len)
+                },
+                &mut |addr, bytes| {
+                    sched
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .write_guest(addr, bytes)
+                },
+            );
             old.release();
             match Gfx::from_window(
                 window,

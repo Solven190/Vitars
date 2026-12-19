@@ -836,6 +836,38 @@ mod whole_region_tests {
         assert!(write_back(&mut mem, addr, 0x37));
         assert_ne!(&mem[8 * 64..8 * 64 + 4], &0x8123_4567u32.to_le_bytes());
     }
+
+    /// A held writeback's baseline: unchanged bytes match, a guest
+    /// write below the first row breaks the match the first-row
+    /// fingerprint would have passed, and a short read never matches.
+    #[test]
+    fn a_held_baseline_matches_only_the_exact_region() {
+        let addr = 0x9f40_0000;
+        let c = surface(addr);
+        let mut mem = vec![0x35u8; 16 * 16 * 4];
+        let read = |mem: &[u8]| {
+            let snapshot = mem.to_vec();
+            move |a: u32, n: usize| {
+                let o = (a - addr) as usize;
+                snapshot[o..(o + n).min(snapshot.len())].to_vec()
+            }
+        };
+        let baseline = region_fingerprint(addr, &c, &mut read(&mem)).expect("readable region");
+        assert!(region_matches(addr, &c, baseline, &mut read(&mem)));
+        mem[8 * 64] = 0x36;
+        assert!(!region_matches(addr, &c, baseline, &mut read(&mem)));
+        assert!(!region_matches(addr, &c, baseline, &mut |_, _| vec![0x35; 64]));
+        // Padding between rows is not the writeback's to guard: a
+        // strided surface fingerprints its rows, not its pitch.
+        let strided = ColorSurface { stride_pixels: 32, ..surface(addr) };
+        let wide = vec![0x35u8; 32 * 16 * 4];
+        let baseline = region_fingerprint(addr, &strided, &mut read(&wide)).expect("strided");
+        let mut padded = wide.clone();
+        padded[64] = 0x36;
+        assert!(region_matches(addr, &strided, baseline, &mut read(&padded)));
+        padded[128] = 0x36;
+        assert!(!region_matches(addr, &strided, baseline, &mut read(&padded)));
+    }
 }
 
 /// How many bytes from a target's address a caller must read for [`apply_one`]'s probe: the
@@ -932,6 +964,58 @@ pub fn note_scene_submitted(scenes: &[Scene], c: &ColorSurface, read: &mut impl 
     }
     let (h, _) = region_hash(&cur, rows, stride, row_bytes);
     submitted_hashes().lock().unwrap_or_else(|e| e.into_inner()).insert(at, (h, span));
+}
+
+/// The exact guest region [`apply_one`] would write for surface `c` at
+/// `addr`, as `(rows, stride bytes, row bytes)`: the geometry a held
+/// writeback's baseline fingerprint and its recheck must agree on.
+fn writeback_geometry(c: &ColorSurface) -> Option<(usize, usize, usize)> {
+    let bpp = if vitars_platform::gpu::float_color_format(c.format) {
+        float_writeback_bytes_per_pixel(c.format)
+    } else {
+        writeback_bytes_per_pixel(c.format)
+    }?;
+    let stride = c.stride_pixels.max(c.width) as usize * bpp;
+    Some((c.height as usize, stride, c.width as usize * bpp))
+}
+
+/// Fingerprint every byte a writeback of surface `c` at `addr` would
+/// overwrite, as `(hash, span)`, or `None` where the format cannot be
+/// written back or the region cannot be read whole. A caller holding a
+/// writeback across guest execution records this at submission and
+/// rechecks it before landing the pixels: any guest write into the
+/// region meanwhile - a recycled pool block, a fresher synchronous
+/// composition - changes the fingerprint, and the held pixels must
+/// lose to it. The first-row fingerprint inside [`apply_one`] cannot
+/// see a recycle that starts below row zero, and the whole-region
+/// guard is off on the one-baton engine, so the held path carries its
+/// own proof over the exact region.
+pub fn region_fingerprint(
+    addr: u32,
+    c: &ColorSurface,
+    read: &mut impl FnMut(u32, usize) -> Vec<u8>,
+) -> Option<(u64, usize)> {
+    let (rows, stride, row_bytes) = writeback_geometry(c)?;
+    let span = if rows == 0 { 0 } else { (rows - 1) * stride + row_bytes };
+    let cur = read(addr, span);
+    if cur.len() < span {
+        return None;
+    }
+    let (hash, _) = region_hash(&cur, rows, stride, row_bytes);
+    Some((hash, span))
+}
+
+/// Whether the region a held writeback would overwrite still holds
+/// exactly the bytes its `baseline` fingerprint recorded. A short read
+/// is a mismatch: bytes that cannot be proven unchanged are the
+/// guest's, not the held chain's.
+pub fn region_matches(
+    addr: u32,
+    c: &ColorSurface,
+    baseline: (u64, usize),
+    read: &mut impl FnMut(u32, usize) -> Vec<u8>,
+) -> bool {
+    region_fingerprint(addr, c, read) == Some(baseline)
 }
 
 const FNV_BASIS: u64 = 0xcbf2_9ce4_8422_2325;

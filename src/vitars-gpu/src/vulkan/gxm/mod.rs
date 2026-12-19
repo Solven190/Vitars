@@ -410,6 +410,13 @@ struct ChainTiming {
     // proves it instead of assuming it.
     substitute: std::time::Duration,
     plan_submit: std::time::Duration,
+    // Outside the record loop: chain preparation before
+    // it, bookkeeping after it, and the finish commit
+    // behind the drain. The frame's draw figure held
+    // all three uncounted.
+    pre: std::time::Duration,
+    post: std::time::Duration,
+    commit: std::time::Duration,
     mid_drain: std::time::Duration,
     mid_drains: u64,
     draws: u64,
@@ -451,6 +458,10 @@ pub struct GxmSceneRenderer {
     /// still name them, destroyed or recycled at the
     /// chain's drain.
     graveyard: Graveyard,
+    /// Which GPU conversions the device carries, judged
+    /// once at creation: the format answers cannot change
+    /// for a device, so a chain never re-asks.
+    convert_support: ConvertSupport,
     /// Chain timing split over the last chains, logged
     /// every 30 so a phone log proves whether draw time
     /// is CPU recording or GPU execution, and what the

@@ -141,14 +141,7 @@ pub(crate) fn check_scene(
     texture_rgba: &[u8],
 ) -> Result<(), VulkanError> {
     validate_scene(vertices, texture_width, texture_height, texture_rgba)?;
-    // SAFETY: the physical device came from this device's instance.
-    let limits = unsafe {
-        device
-            .instance
-            .instance
-            .get_physical_device_properties(device.physical_device())
-    }
-    .limits;
+    let limits = device.limits();
     if texture_width > limits.max_image_dimension2_d
         || texture_height > limits.max_image_dimension2_d
     {

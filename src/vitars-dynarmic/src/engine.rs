@@ -692,6 +692,13 @@ impl<H> DynarmicEngine<H> {
         self.shared.host.clone()
     }
 
+    /// Host-call dispatches so far, cumulative: a front-end
+    /// differences it per frame to split guest time into
+    /// guest execution and host calls.
+    pub fn imports_total(&self) -> u64 {
+        self.shared.import_count.load(Ordering::Relaxed)
+    }
+
     /// `(guest base, bytes)` of the shared guest memory.
     pub fn guest_region(&self) -> (u32, usize) {
         (self.shared.base, self.shared.mem_len)

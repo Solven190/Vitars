@@ -2273,6 +2273,49 @@ pub(super) fn exact_depth_sample(
     (texture.data_addr == plane_addr && plane_addr != 0).then_some(spec)
 }
 
+/// Which passes a later pass samples the depth or
+/// stencil of, by exact descriptor: the writer retains
+/// its surface for the chain even when the guest never
+/// stores it. One reverse pass collects the later
+/// bindings' exact-sample keys; judging every pass
+/// against every later draw again was quadratic in the
+/// chain's scenes for the same verdict
+/// [`exact_depth_sample`] spells per binding.
+pub(super) fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
+    let mut later: std::collections::HashSet<(u32, u32, u32, DepthPlane)> =
+        std::collections::HashSet::new();
+    let mut flags = vec![false; scenes.len()];
+    for (index, scene) in scenes.iter().enumerate().rev() {
+        if let Some(target) = scene.target.as_ref()
+            && scene.depth_addr != 0
+        {
+            let plane = |addr: u32, plane: DepthPlane| {
+                addr != 0
+                    && addr != target.data_addr
+                    && later.contains(&(addr, target.width, target.height, plane))
+            };
+            flags[index] = plane(scene.depth_addr, DepthPlane::Depth)
+                || plane(scene.stencil_addr, DepthPlane::Stencil);
+        }
+        for bound in scene
+            .draws
+            .iter()
+            .filter_map(|draw| draw.gxp.as_ref())
+            .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
+        {
+            if let Some(spec) = depth_sample_shape(&bound.tex, false) {
+                later.insert((
+                    bound.tex.data_addr,
+                    bound.tex.width,
+                    bound.tex.height,
+                    spec.plane,
+                ));
+            }
+        }
+    }
+    flags
+}
+
 /// Which store a sampled surface was found in, newest first:
 /// a surface retained for sampling this chain, a store staged
 /// this chain, then the committed surface an earlier frame

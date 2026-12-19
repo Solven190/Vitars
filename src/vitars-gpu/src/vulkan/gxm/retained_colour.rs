@@ -231,13 +231,44 @@ pub(super) enum SampleBind {
 }
 
 /// Which GPU conversions this device can carry, judged
-/// once a chain from its format answers: a conversion the
-/// device cannot carry keeps the CPU reconstruction, never
-/// a refusal the reconstruction would not have made.
+/// once for the renderer's life from its format answers:
+/// a conversion the device cannot carry keeps the CPU
+/// reconstruction, never a refusal the reconstruction
+/// would not have made.
 #[derive(Clone, Copy, Default)]
 pub(super) struct ConvertSupport {
     pub(super) shader: bool,
     pub(super) byte: bool,
+}
+
+pub(super) fn convert_support(device: &Device) -> ConvertSupport {
+    let features = |format| device.format_features(format);
+    let sampled_linear = vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    let unorm = features(vk::Format::R8G8B8A8_UNORM);
+    let srgb = features(vk::Format::R8G8B8A8_SRGB);
+    ConvertSupport {
+        shader: features(vk::Format::R16G16B16A16_SFLOAT)
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+            && unorm.contains(sampled_linear | vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+            && srgb.contains(sampled_linear)
+            && device
+                .image_format_properties(
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageCreateFlags::MUTABLE_FORMAT,
+                )
+                .is_some(),
+        byte: unorm.contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
+            && srgb.contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
+            && [
+                vk::Format::R32G32_UINT,
+                vk::Format::R8G8B8A8_UNORM,
+                vk::Format::R8G8B8A8_SRGB,
+            ]
+            .iter()
+            .all(|format| features(*format).contains(vk::FormatFeatureFlags::TRANSFER_SRC)),
+    }
 }
 
 /// GPU samples one scene binds, by

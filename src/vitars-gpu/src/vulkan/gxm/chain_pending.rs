@@ -115,6 +115,10 @@ impl ChainSceneMeta {
 /// so the timing line counts the chain whole whenever its
 /// fence is waited.
 pub(super) struct PendingTiming {
+    /// Chain preparation before the record loop and
+    /// bookkeeping after it, outside `record`.
+    pub(super) pre: std::time::Duration,
+    pub(super) post: std::time::Duration,
     pub(super) record: std::time::Duration,
     pub(super) substitute: std::time::Duration,
     pub(super) plan_submit: std::time::Duration,
@@ -221,7 +225,7 @@ impl GxmSceneRenderer {
                 return Err(error);
             }
         };
-        self.record_chain_timing(&pending, deferred, fence_wait, finish_cpu);
+        let commit_started = std::time::Instant::now();
         // Stored depth-stencil small enough for a CPU reader
         // is read back for guest memory before anything
         // commits, so the retained cap can never evict the
@@ -233,6 +237,13 @@ impl GxmSceneRenderer {
             match self.read_depth_writeback(device, *plan) {
                 Ok(writeback) => pending.targets[index].depth_writeback = writeback,
                 Err(error) => {
+                    self.record_chain_timing(
+                        &pending,
+                        deferred,
+                        fence_wait,
+                        finish_cpu,
+                        commit_started.elapsed(),
+                    );
                     self.recycle_live(&mut pending.live);
                     self.invalidate_metas(&pending.metas);
                     return Err(error);
@@ -330,6 +341,13 @@ impl GxmSceneRenderer {
                 });
             }
         }
+        self.record_chain_timing(
+            &pending,
+            deferred,
+            fence_wait,
+            finish_cpu,
+            commit_started.elapsed(),
+        );
         Ok(pending.targets)
     }
 
@@ -346,6 +364,7 @@ impl GxmSceneRenderer {
         deferred: bool,
         fence_wait: std::time::Duration,
         finish_cpu: std::time::Duration,
+        commit: std::time::Duration,
     ) {
         let timing = &mut self.chain_timing;
         timing.count += 1;
@@ -355,6 +374,9 @@ impl GxmSceneRenderer {
         timing.finish_cpu += finish_cpu;
         timing.substitute += pending.timing.substitute;
         timing.plan_submit += pending.timing.plan_submit;
+        timing.pre += pending.timing.pre;
+        timing.post += pending.timing.post;
+        timing.commit += commit;
         timing.draws += pending.timing.draws;
         timing.materialisations += pending.timing.materialisations;
         timing.conversions += pending.timing.conversions;
@@ -382,7 +404,7 @@ impl GxmSceneRenderer {
             let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB, substitute {:.1}ms plan+submit {:.1}ms mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB, substitute {:.1}ms plan+submit {:.1}ms mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms post {:.1}ms commit {:.1}ms",
                 timing.count,
                 timing.record.as_secs_f64() * 1000.0 / count,
                 timing.drain.as_secs_f64() * 1000.0 / count,
@@ -411,6 +433,9 @@ impl GxmSceneRenderer {
                 timing.defer_refused[1],
                 timing.defer_refused[2],
                 timing.deferred_readback,
+                timing.pre.as_secs_f64() * 1000.0 / count,
+                timing.post.as_secs_f64() * 1000.0 / count,
+                timing.commit.as_secs_f64() * 1000.0 / count,
             );
         }
     }

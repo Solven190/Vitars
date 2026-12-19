@@ -17,6 +17,37 @@ const WINDOW: u32 = 30;
 /// Guest-run time since the last present, charged to the next one.
 static GUEST: Mutex<Duration> = Mutex::new(Duration::ZERO);
 
+/// Guest work counters since the last present, as
+/// `(rounds, imports, retired)` deltas: scheduler
+/// resumes, host-call dispatches and guest instructions
+/// retired. Together they split the guest bucket into
+/// guest execution, host calls and scheduler rounds,
+/// which have entirely different fixes.
+static GUEST_WORK: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+
+/// Last cumulative counter totals seen, differenced by
+/// [`record_guest_counters`].
+static GUEST_TOTALS: Mutex<Option<(u64, u64, u64)>> = Mutex::new(None);
+
+/// Charge the guest work since the last call to the
+/// next present, from cumulative scheduler totals read
+/// at a run's start: the delta is the previous run's
+/// work, charged beside its time.
+pub(crate) fn record_guest_counters(rounds: u64, imports: u64, retired: u64) {
+    let mut totals = GUEST_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((last_rounds, last_imports, last_retired)) = *totals {
+        let mut work = GUEST_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        work.0 = work.0.saturating_add(rounds.saturating_sub(last_rounds));
+        work.1 = work.1.saturating_add(imports.saturating_sub(last_imports));
+        work.2 = work.2.saturating_add(retired.saturating_sub(last_retired));
+    }
+    *totals = Some((rounds, imports, retired));
+}
+
+fn take_guest_work() -> (u64, u64, u64) {
+    std::mem::take(&mut *GUEST_WORK.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 /// Charge one guest run call to the next present.
 pub(crate) fn record_guest(elapsed: Duration) {
     let mut guest = GUEST.lock().unwrap_or_else(|e| e.into_inner());
@@ -30,6 +61,7 @@ pub(crate) fn record_guest(elapsed: Duration) {
 /// and fallback presents do not emit the breakdown.
 pub(crate) fn drain_guest() {
     let _ = take_guest();
+    let _ = take_guest_work();
 }
 
 fn take_guest() -> Duration {
@@ -41,6 +73,9 @@ fn take_guest() -> Duration {
 pub(crate) struct PresentParts {
     pub build: Duration,
     pub draw: Duration,
+    /// The held finish and present wait inside `draw`.
+    pub finish: Duration,
+    pub wait: Duration,
     pub present: Duration,
     pub scenes: u32,
     pub retained_skipped: bool,
@@ -54,8 +89,11 @@ pub(crate) struct FrameTiming {
     skipped: u32,
     scenes: u32,
     guest: Duration,
+    guest_work: (u64, u64, u64),
     build: Duration,
     draw: Duration,
+    finish: Duration,
+    wait: Duration,
     present: Duration,
     worst_total: Duration,
 }
@@ -65,6 +103,7 @@ impl FrameTiming {
     /// fills, and resets for the next window.
     pub(crate) fn record(&mut self, parts: PresentParts) -> Option<String> {
         let guest = take_guest();
+        let guest_work = take_guest_work();
         self.presents += 1;
         if parts.retained_skipped {
             self.skipped += 1;
@@ -73,8 +112,13 @@ impl FrameTiming {
         }
         self.scenes += parts.scenes;
         self.guest += guest;
+        self.guest_work.0 += guest_work.0;
+        self.guest_work.1 += guest_work.1;
+        self.guest_work.2 += guest_work.2;
         self.build += parts.build;
         self.draw += parts.draw;
+        self.finish += parts.finish;
+        self.wait += parts.wait;
         self.present += parts.present;
         let total = guest + parts.build + parts.draw + parts.present;
         self.worst_total = self.worst_total.max(total);
@@ -89,7 +133,9 @@ impl FrameTiming {
         let line = format!(
             "frame timing over {} presents ({} presented, {} retained skipped, \
              {:.1} scenes/present): guest {:.1}ms build {:.1}ms draw {:.1}ms \
-             present {:.1}ms avg, worst total {:.1}ms",
+             present {:.1}ms avg, worst total {:.1}ms, guest work {:.0} rounds \
+             {:.0} imports {:.0}k retired/present, draw split finish {:.1}ms \
+             wait {:.1}ms",
             self.presents,
             self.fresh,
             self.skipped,
@@ -99,6 +145,11 @@ impl FrameTiming {
             avg(self.draw),
             avg(self.present),
             self.worst_total.as_secs_f64() * 1000.0,
+            self.guest_work.0 as f64 / n,
+            self.guest_work.1 as f64 / n,
+            self.guest_work.2 as f64 / n / 1000.0,
+            avg(self.finish),
+            avg(self.wait),
         );
         *self = Self::default();
         Some(line)
@@ -116,6 +167,8 @@ mod tests {
         let parts = PresentParts {
             build: Duration::from_millis(1),
             draw: Duration::from_millis(2),
+            finish: Duration::from_millis(1),
+            wait: Duration::ZERO,
             present: Duration::from_millis(3),
             scenes: 7,
             retained_skipped: false,
@@ -128,6 +181,8 @@ mod tests {
         assert!(line.contains("build 1.0ms"), "{line}");
         assert!(line.contains("draw 2.0ms"), "{line}");
         assert!(line.contains("present 3.0ms"), "{line}");
+        assert!(line.contains("finish 1.0ms"), "{line}");
+        assert!(line.contains("wait 0.0ms"), "{line}");
         assert!(line.contains("7.0 scenes/present"), "{line}");
         assert!(timing.record(parts).is_none());
 

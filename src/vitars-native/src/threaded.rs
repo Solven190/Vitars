@@ -487,6 +487,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         self.inner.rounds_total()
     }
 
+    /// Host-call dispatches so far.
+    pub fn imports_total(&self) -> u64 {
+        self.inner.engine().imports_total()
+    }
+
     /// `(live, finished)` guest threads.
     pub fn thread_census(&self) -> (usize, usize) {
         self.inner.thread_census()

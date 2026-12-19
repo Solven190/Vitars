@@ -875,11 +875,29 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // The cooldown clear has to look at the ADMITTED set, not at every runnable thread: a
         // capped-out thread that is uncooled would otherwise hold the clear off for ever, and
         // every admitted thread being cooled would then leave nothing pickable at all.
-        let admitted_uncooled = self.live.iter().any(|&i| {
-            self.threads[i].state == ThreadState::Runnable
-                && !self.threads[i].cooled
-                && admitted.as_ref().is_none_or(|a| a.contains(&i))
-        });
+        // One scan answers the clear, the best priority either way the clear falls, and
+        // the runnable count the host is told below: this runs every scheduler round,
+        // and the four walks it replaces each re-read the same live slots.
+        let mut admitted_uncooled = false;
+        let mut best_uncooled: Option<i32> = None;
+        let mut best_admitted: Option<i32> = None;
+        let mut runnable_total = 0usize;
+        for &i in &self.live {
+            let slot = &self.threads[i];
+            if slot.state != ThreadState::Runnable {
+                continue;
+            }
+            runnable_total += 1;
+            if admitted.as_ref().is_some_and(|a| !a.contains(&i)) {
+                continue;
+            }
+            let priority = slot.thread.priority();
+            best_admitted = Some(best_admitted.map_or(priority, |best| best.min(priority)));
+            if !slot.cooled {
+                admitted_uncooled = true;
+                best_uncooled = Some(best_uncooled.map_or(priority, |best| best.min(priority)));
+            }
+        }
         if !admitted_uncooled {
             // Only the live slots: a finished thread's cooldown is never read again, since
             // it can never become runnable.
@@ -896,20 +914,12 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // runnable thread. Not a model of anything - it exists to answer whether a defect
         // depends on strict priority placing a whole frame of the top thread's work ahead of
         // the first instruction of a lower-priority thread woken by the SAME event.
-        let best = if Self::sched_rr() {
-            self.live
-                .iter()
-                .filter(|&&i| runnable(i, &self.threads[i]))
-                .map(|&i| self.threads[i].thread.priority())
-                .min()?;
-            i32::MIN
+        let best = if admitted_uncooled {
+            best_uncooled
         } else {
-            self.live
-                .iter()
-                .filter(|&&i| runnable(i, &self.threads[i]))
-                .map(|&i| self.threads[i].thread.priority())
-                .min()?
-        };
+            best_admitted
+        }?;
+        let best = if Self::sched_rr() { i32::MIN } else { best };
         let idx = Self::rotation(&self.live, self.cursor).find(|&i| {
             runnable(i, &self.threads[i])
                 && (best == i32::MIN || self.threads[i].thread.priority() == best)
@@ -949,11 +959,9 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // the same state and bump it. A timed wake needs the clock to advance, which needs a
         // suspension - and the ENGINE's fuel preemption still forces those, so nothing this
         // elides can be deferred longer than one preemption interval.
-        let others = self
-            .live
-            .iter()
-            .filter(|&&i| i != idx && self.threads[i].state == ThreadState::Runnable)
-            .count();
+        // The picked thread is itself runnable, so the
+        // others are the scan's runnable total less it.
+        let others = runnable_total - 1;
         {
             let mut h = self.host.lock().unwrap();
             h.note_runnable_others(others);
@@ -1425,16 +1433,16 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // that timed out - see `ImportDispatch::resolve_deferred`). It can push wakes of
         // its own, so it has to run ahead of the take below or they would sit until the
         // next drain, one whole scheduling round late.
-        self.with_host_words(|host, words| host.resolve_deferred(words));
-        let (spawns, wakes, terminations, stat_writes) = {
-            let mut host = self.host.lock().unwrap();
-            (
-                host.take_spawns(),
-                host.take_wakes(),
-                host.take_terminations(),
-                host.take_stat_writes(),
-            )
-        };
+        let (spawns, wakes, terminations, stat_writes) =
+            self.with_host_words(|host, words| {
+                host.resolve_deferred(words);
+                (
+                    host.take_spawns(),
+                    host.take_wakes(),
+                    host.take_terminations(),
+                    host.take_stat_writes(),
+                )
+            });
         for thid in terminations {
             self.terminate(thid);
         }

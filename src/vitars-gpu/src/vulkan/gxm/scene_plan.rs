@@ -564,6 +564,10 @@ impl GxmSceneRenderer {
         // declare cube is a volume texture, which this slice
         // does not upload, and a raw binding reads words no
         // sampled image here spells.
+        // The key's unit lists are built directly; the
+        // texture loop below reads unit and cube-ness from
+        // the linked bindings again rather than a second
+        // pair of per-draw vectors naming the same slots.
         let mut sampler_units = Vec::with_capacity(linked.fragment_bindings.samplers.len());
         for binding in &linked.fragment_bindings.samplers {
             // Two bindings may name one unit; each slot binds
@@ -575,7 +579,7 @@ impl GxmSceneRenderer {
                 ));
                 return Err(IneligibleReason::Texture.into());
             }
-            sampler_units.push((binding.unit, binding.cube && binding.coords >= 3));
+            sampler_units.push(binding.unit);
         }
         let mut vertex_sampler_units = Vec::with_capacity(linked.vertex_bindings.samplers.len());
         for binding in &linked.vertex_bindings.samplers {
@@ -588,7 +592,7 @@ impl GxmSceneRenderer {
                     ),
                 );
             }
-            vertex_sampler_units.push((binding.unit, binding.cube && binding.coords >= 3));
+            vertex_sampler_units.push(binding.unit);
         }
         let sampler_total = sampler_units.len() + vertex_sampler_units.len();
         if sampler_units.len() as u32 > limits.max_per_stage_descriptor_samplers
@@ -617,8 +621,8 @@ impl GxmSceneRenderer {
             vertex_layout,
             // The programs in the key already state each unit's
             // dimension; the layout names units alone.
-            sampler_units: sampler_units.iter().map(|(unit, _)| *unit).collect(),
-            vertex_sampler_units: vertex_sampler_units.iter().map(|(unit, _)| *unit).collect(),
+            sampler_units,
+            vertex_sampler_units,
             mem_windows: mem_specs.map(|spec| {
                 (!spec.is_empty()).then(|| vitars_shader::module::mem_window_storage(spec))
             }),
@@ -968,17 +972,20 @@ impl GxmSceneRenderer {
         // memory - binds the 1x1 zero texel the null-texture
         // substitute spells, replicated over a cube unit's
         // faces, instead of refusing the scene whole.
-        let mut textures = Vec::with_capacity(sampler_units.len() + vertex_sampler_units.len());
+        let fragment_samplers = &linked.fragment_bindings.samplers;
+        let mut textures =
+            Vec::with_capacity(fragment_samplers.len() + linked.vertex_bindings.samplers.len());
         for (stage, units, bound_textures) in [
-            (0usize, &sampler_units, &gxp.textures),
-            (1, &vertex_sampler_units, &gxp.vertex_textures),
+            (0usize, fragment_samplers, &gxp.textures),
+            (1, &linked.vertex_bindings.samplers, &gxp.vertex_textures),
         ] {
             let base = if stage == 0 {
                 0
             } else {
-                sampler_units.len() as u32 * 2
+                fragment_samplers.len() as u32 * 2
             };
-            for (i, (unit, cube_sampler)) in units.iter().enumerate() {
+            for (i, binding) in units.iter().enumerate() {
+                let (unit, cube_sampler) = (&binding.unit, &(binding.cube && binding.coords >= 3));
                 let bound = bound_textures.iter().find(|t| t.unit == *unit);
                 let (texture, key) = match bound {
                     Some(bound) => {

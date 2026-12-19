@@ -40,6 +40,14 @@ impl GxmSceneRenderer {
             colour_pool: Vec::new(),
             convert_pool: Vec::new(),
             graveyard: Graveyard::default(),
+            convert_support: {
+                let support = convert_support(device);
+                note_once(format!(
+                    "conversion support shader {} byte {}",
+                    support.shader, support.byte
+                ));
+                support
+            },
             chain_timing: ChainTiming::default(),
             chain_pending: false,
         }
@@ -674,6 +682,7 @@ impl GxmSceneRenderer {
         clear: [f32; 4],
         depth_writeback_texels: u32,
     ) -> Result<ChainSubmission, VulkanError> {
+        let submit_started = std::time::Instant::now();
         if self.chain_pending {
             return Err(VulkanError::InvalidDraw(
                 "chain submitted while the previous chain is unfinished",
@@ -742,24 +751,7 @@ impl GxmSceneRenderer {
         // removing it from the outcome.
         let mut live: Vec<LiveColour> = Vec::with_capacity(scenes.len());
         let mut ranges: Vec<(u32, u64)> = Vec::with_capacity(scenes.len());
-        // Which passes a later pass samples the depth or
-        // stencil of, by exact descriptor: the writer retains
-        // its surface for the chain even when the guest never
-        // stores it.
-        let retain_depth: Vec<bool> = scenes
-            .iter()
-            .enumerate()
-            .map(|(index, scene)| {
-                scenes[index + 1..].iter().any(|later| {
-                    later
-                        .draws
-                        .iter()
-                        .filter_map(|draw| draw.gxp.as_ref())
-                        .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
-                        .any(|bound| exact_depth_sample(&bound.tex, scene).is_some())
-                })
-            })
-            .collect();
+        let retain_depth = retain_depth_flags(scenes);
         // Only small writebacks cross to the CPU; every
         // surface a later pass or frame reads retains on
         // the GPU instead, and the final picture presents
@@ -821,43 +813,7 @@ impl GxmSceneRenderer {
         let flights: std::cell::RefCell<Vec<(usize, InFlight)>> = std::cell::RefCell::new(Vec::new());
         // Counted for the timing line: a record figure with
         // no draw or materialisation count cannot be split.
-        // Which GPU conversions this device carries, from
-        // its format answers alone: a conversion it cannot
-        // carry keeps the CPU reconstruction in substitution,
-        // never a refusal the reconstruction would not make.
-        let convert_support = {
-            let features = |format| device.format_features(format);
-            let sampled_linear = vk::FormatFeatureFlags::SAMPLED_IMAGE
-                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
-            let unorm = features(vk::Format::R8G8B8A8_UNORM);
-            let srgb = features(vk::Format::R8G8B8A8_SRGB);
-            ConvertSupport {
-                shader: features(vk::Format::R16G16B16A16_SFLOAT)
-                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
-                    && unorm.contains(sampled_linear | vk::FormatFeatureFlags::COLOR_ATTACHMENT)
-                    && srgb.contains(sampled_linear)
-                    && device
-                        .image_format_properties(
-                            vk::Format::R8G8B8A8_UNORM,
-                            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                            vk::ImageCreateFlags::MUTABLE_FORMAT,
-                        )
-                        .is_some(),
-                byte: unorm.contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
-                    && srgb.contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
-                    && [
-                        vk::Format::R32G32_UINT,
-                        vk::Format::R8G8B8A8_UNORM,
-                        vk::Format::R8G8B8A8_SRGB,
-                    ]
-                    .iter()
-                    .all(|format| features(*format).contains(vk::FormatFeatureFlags::TRANSFER_SRC)),
-            }
-        };
-        note_once(format!(
-            "conversion support shader {} byte {}",
-            convert_support.shader, convert_support.byte
-        ));
+        let convert_support = self.convert_support;
         let materialisations = std::cell::Cell::new(0u64);
         let conversions = std::cell::Cell::new(0u64);
         let shader_conversions = std::cell::Cell::new(0u64);
@@ -1225,6 +1181,10 @@ impl GxmSceneRenderer {
             predicted,
             refusal,
             timing: PendingTiming {
+                pre: record_started.duration_since(submit_started),
+                post: submit_started.elapsed().saturating_sub(
+                    record_started.duration_since(submit_started) + recorded,
+                ),
                 record: recorded,
                 substitute: substitute_time,
                 plan_submit: plan_submit_time,

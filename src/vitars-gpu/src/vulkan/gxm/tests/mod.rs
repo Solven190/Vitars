@@ -732,3 +732,62 @@ fn texel(pixels: &[u8], x: usize, y: usize) -> [u8; 4] {
     let at = (y * 8 + x) * 4;
     pixels[at..at + 4].try_into().expect("texel")
 }
+
+#[test]
+fn retain_depth_flags_match_the_exact_sample_rule() {
+    // Writer at 8x4 with depth at 0x3000 and stencil at
+    // 0x4000; a later pass binds each plane exactly, a
+    // third binds the depth at the wrong extent, and a
+    // fourth binds its own colour address as depth.
+    let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    writer.depth_addr = 0x3000;
+    writer.stencil_addr = 0x4000;
+    let bound = |addr: u32, width: u32, height: u32, base_format: u32| {
+        let mut d = draw([0.0, 1.0, 0.0, 1.0]);
+        let gxp = d.gxp.as_mut().expect("gxp");
+        gxp.textures = Arc::from([GxpTex {
+            unit: 0,
+            lod_bias: 0.0,
+            tex: GxmTexture {
+                key: 1,
+                data_addr: addr,
+                width,
+                height,
+                faces: 1,
+                rgba: Texels::ready(vec![0; (width * height * 4) as usize]),
+                texel: TexelSeam::Rgba8,
+                base_format,
+                swizzle: 0,
+                guest_bytes_unwritten: false,
+                row_bytes: width * 4,
+                min_filter_linear: false,
+                mag_filter_linear: false,
+                addr_mode_u: 2,
+                addr_mode_v: 2,
+                lod_min: 0,
+                gamma: false,
+                levels: 1,
+                mip_filter: 0,
+                compressed: None,
+                raw: None,
+                planar_yuv: None,
+            },
+        }]);
+        scene(vec![d])
+    };
+    // Depth plane format 0x12 at the writer's extent.
+    let depth_reader = bound(0x3000, 8, 4, 0x12);
+    // Stencil plane format 0x00 at the writer's extent.
+    let stencil_reader = bound(0x4000, 8, 4, 0x00);
+    let wrong_extent = bound(0x3000, 4, 4, 0x12);
+    let scenes = [writer.clone(), depth_reader];
+    assert_eq!(retain_depth_flags(&scenes), vec![true, false]);
+    let scenes = [writer.clone(), stencil_reader];
+    assert_eq!(retain_depth_flags(&scenes), vec![true, false]);
+    let scenes = [writer.clone(), wrong_extent];
+    assert_eq!(retain_depth_flags(&scenes), vec![false, false]);
+    // A reader before the writer retains nothing: only a
+    // later pass samples an earlier surface.
+    let scenes = [bound(0x3000, 8, 4, 0x12), writer];
+    assert_eq!(retain_depth_flags(&scenes), vec![false, false]);
+}

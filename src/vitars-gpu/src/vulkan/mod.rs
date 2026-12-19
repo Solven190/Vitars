@@ -307,6 +307,10 @@ pub struct Device {
     queue_lock: std::sync::Mutex<()>,
     candidate: DeviceCandidate,
     device_count: usize,
+    /// Physical-device limits, read once at creation:
+    /// planning asks per scene, and the answer cannot
+    /// change for a device.
+    limits: vk::PhysicalDeviceLimits,
     /// Physical-device format answers, cached: planning asks per
     /// texture binding, and the answers cannot change for a device.
     format_cache: std::sync::Mutex<
@@ -503,6 +507,7 @@ impl Device {
             queue_lock: std::sync::Mutex::new(()),
             candidate,
             device_count,
+            limits,
             format_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             features_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             dual_src_blend,
@@ -539,13 +544,7 @@ impl Device {
     /// The physical device's limits, for resource planning that must
     /// refuse before creating anything the device cannot take.
     pub(crate) fn limits(&self) -> vk::PhysicalDeviceLimits {
-        // SAFETY: the physical device came from this device's instance.
-        unsafe {
-            self.instance
-                .instance
-                .get_physical_device_properties(self.physical)
-        }
-        .limits
+        self.limits
     }
 
     /// Optimal-tiling features of one format on this device.
