@@ -987,7 +987,20 @@ impl GxmSceneRenderer {
                 &materialize,
             ) {
                 Ok(start) => start,
-                Err(error) => {
+                Err(PlanError::Ineligible(reason)) => {
+                    note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
+                    if let Err(error) =
+                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
+                    {
+                        self.recycle_live(&mut live);
+                        self.invalidate_chain(scenes);
+                        return Err(error);
+                    }
+                    self.recycle_live(&mut live);
+                    self.invalidate_chain(scenes);
+                    return Ok(ChainSubmission::Ineligible(reason));
+                }
+                Err(PlanError::Vulkan(error)) => {
                     let _ =
                         self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live);
                     self.recycle_live(&mut live);
@@ -1225,14 +1238,19 @@ impl GxmSceneRenderer {
     }
 
     /// The colour start of one chain pass: the standing
-    /// overlay's seed where the target overlaps a surface
-    /// it does not name exactly, the latest live image of
-    /// its exact target, the retained image an earlier
-    /// frame left there, or a clear. The seed flag counts
-    /// overlay seeds in the timing line. GPU images seed
-    /// on the GPU, an F11F11F10 surface's unstored alpha
-    /// lane forced there as the seed lands; a CPU seed's
-    /// bytes carry it already.
+    /// overlay's seed where an earlier surface wrote
+    /// into its tight rows, the latest live image of its
+    /// exact target, the retained image an earlier frame
+    /// left there, or a clear. A required seed that does
+    /// not spell, or an exact image no slot holds,
+    /// refuses the chain: the shape approved the pass
+    /// only because that start would answer, and the
+    /// stale or cleared fallback would render wrong
+    /// pixels whole. The seed flag counts overlay seeds
+    /// in the timing line. GPU images seed on the GPU,
+    /// an F11F11F10 surface's unstored alpha lane forced
+    /// there as the seed lands; a CPU seed's bytes carry
+    /// it already.
     pub(super) fn chain_start(
         &mut self,
         _device: &Device,
@@ -1241,9 +1259,32 @@ impl GxmSceneRenderer {
         clear: [f32; 4],
         clear_every_frame: bool,
         materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
-    ) -> Result<(ColourStart, Option<usize>, bool), VulkanError> {
-        if let Some(bytes) = overlap_seed(target, live, materialize)? {
-            return Ok((ColourStart::LoadCpu(bytes), None, true));
+    ) -> PlanResult<(ColourStart, Option<usize>, bool)> {
+        match overlap_seed(target, live, materialize)? {
+            OverlapSeed::Bytes(bytes) => {
+                return Ok((ColourStart::LoadCpu(bytes), None, true));
+            }
+            OverlapSeed::Refused => {
+                return refuse_detail_keyed(
+                    IneligibleReason::ChainShape,
+                    format!(
+                        "required overlay seed unavailable target {}x{} stride {} format {:#x} gamma {}",
+                        target.width, target.height, target.stride_px, target.format, target.gamma
+                    ),
+                    || {
+                        format!(
+                            "required overlay seed unavailable target {:#x} {}x{} stride {} format {:#x} gamma {}",
+                            target.data_addr,
+                            target.width,
+                            target.height,
+                            target.stride_px,
+                            target.format,
+                            target.gamma
+                        )
+                    },
+                );
+            }
+            OverlapSeed::NotNeeded => {}
         }
         if let Some((index, slot)) = live.iter_mut().enumerate().rev().find(|(_, slot)| {
             slot.standing
@@ -1259,8 +1300,24 @@ impl GxmSceneRenderer {
             } else if let Some(cpu) = &slot.cpu {
                 return Ok((ColourStart::LoadCpu(cpu.clone()), None, false));
             }
-            debug_assert!(false, "a composing surface retained its image");
-            return Ok((ColourStart::Clear(clear), None, false));
+            return refuse_detail_keyed(
+                IneligibleReason::ChainShape,
+                format!(
+                    "exact composition image missing target {}x{} stride {} format {:#x} gamma {}",
+                    target.width, target.height, target.stride_px, target.format, target.gamma
+                ),
+                || {
+                    format!(
+                        "exact composition image missing target {:#x} {}x{} stride {} format {:#x} gamma {}",
+                        target.data_addr,
+                        target.width,
+                        target.height,
+                        target.stride_px,
+                        target.format,
+                        target.gamma
+                    )
+                },
+            );
         }
         // Raw64 clears every frame: no cross-frame
         // accumulation of register words.

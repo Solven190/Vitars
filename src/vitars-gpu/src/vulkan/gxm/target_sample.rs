@@ -1015,7 +1015,10 @@ pub(super) fn overlay_sample_bytes(
 /// would load the wrong channels, so it refuses instead.
 pub(super) fn target_descriptor(target: &RttTarget) -> Option<GxmTexture> {
     let guest_bpp = crate::gpu_state::gxm_color_bytes_per_pixel(target.format)?;
-    let row_bytes = target.stride_px.checked_mul(guest_bpp)?;
+    // The guest pitch, as the surface geometry spells
+    // it: a stride under the width still lays its rows
+    // a tight row apart.
+    let row_bytes = target.stride_px.max(target.width).checked_mul(guest_bpp)?;
     let (tex_format, exact) =
         vitars_platform::gpu::color_format_to_texture_format(target.format);
     if !exact {
