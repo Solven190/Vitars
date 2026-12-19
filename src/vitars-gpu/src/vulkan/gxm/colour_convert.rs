@@ -684,14 +684,16 @@ pub(super) fn colour_convert_pipeline(
         // SAFETY: layout_info and the layouts it borrows outlive the call.
         layout =
             unsafe { d.create_pipeline_layout(&layout_info, None) }.map_err(VulkanError::from)?;
-        // One RGBA8 attachment, cleared and stored, left
-        // in attachment layout for the caller's barrier
+        // One RGBA8 attachment, stored, left in
+        // attachment layout for the caller's barrier
         // to make it shader-readable, as the depth
-        // conversion leaves its own.
+        // conversion leaves its own. The fullscreen
+        // triangle writes every texel, so the load
+        // discards instead of clearing first.
         let attachments = [vk::AttachmentDescription::default()
             .format(vk::Format::R8G8B8A8_UNORM)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
             .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)

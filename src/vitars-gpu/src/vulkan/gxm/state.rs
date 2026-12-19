@@ -659,6 +659,100 @@ impl PartialEq for PipelineKey {
     }
 }
 
+impl PipelineKey {
+    /// The bucket this key indexes under: every field
+    /// equality compares except the shader blobs, whose
+    /// lengths stand in for them. Equal keys therefore
+    /// share a bucket, and the bucket's candidates still
+    /// prove equality whole, blobs included - the index
+    /// only spares the scan over every cached pipeline a
+    /// draw, whose vertex layouts alone cost more than
+    /// the hash.
+    pub(super) fn index_hash(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let mut mix = |value: u64| {
+            hash ^= value;
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            hash ^= hash >> 29;
+        };
+        mix(self.vprog.len() as u64);
+        mix(self.fprog.len() as u64);
+        mix(self.patched.len() as u64);
+        mix(u64::from(self.colour_masked_off));
+        mix(self.vertex_layout.len() as u64);
+        for (location, lane, format, components, fill) in &self.vertex_layout {
+            mix(u64::from(*location));
+            mix(u64::from(*lane));
+            mix(u64::from(*format));
+            mix(u64::from(*components));
+            for word in fill {
+                mix(u64::from(*word));
+            }
+        }
+        mix(self.sampler_units.len() as u64);
+        for unit in &self.sampler_units {
+            mix(u64::from(*unit));
+        }
+        mix(self.vertex_sampler_units.len() as u64);
+        for unit in &self.vertex_sampler_units {
+            mix(u64::from(*unit));
+        }
+        for window in self.mem_windows {
+            mix(match window {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            });
+        }
+        mix(u64::from(self.vsa_lanes));
+        mix(u64::from(self.fsa_lanes));
+        for word in self.blend_state {
+            mix(u64::from(word));
+        }
+        mix(u64::from(self.fragment_program_enabled));
+        mix(u64::from(self.depth_write));
+        mix(u64::from(self.depth_func));
+        mix(self.depth_bias.0 as i64 as u64);
+        mix(self.depth_bias.1 as i64 as u64);
+        mix(u64::from(self.cull_mode));
+        for word in self.stencil {
+            mix(u64::from(word));
+        }
+        mix(u64::from(self.two_sided));
+        mix(self.depth_format.as_raw() as i64 as u64);
+        mix(match self.colour {
+            ColourKind::Unorm8 => 0,
+            ColourKind::Srgb8 => 1,
+            ColourKind::Float16 => 2,
+            ColourKind::Raw64 => 3,
+        });
+        mix(u64::from(self.alpha_single));
+        mix(u64::from(self.needs_dest));
+        mix(u64::from(self.dest_input));
+        mix(u64::from(self.dual_source));
+        let factor = |factor: vitars_shader::module::BlendFactor| match factor {
+            vitars_shader::module::BlendFactor::Zero => 0,
+            vitars_shader::module::BlendFactor::One => 1,
+            vitars_shader::module::BlendFactor::Src => 2,
+            vitars_shader::module::BlendFactor::SrcAlpha => 3,
+            vitars_shader::module::BlendFactor::OneMinusSrcAlpha => 4,
+        };
+        match self.dest_blend {
+            None => mix(0),
+            Some(blend) => {
+                mix(1);
+                mix(factor(blend.color.src));
+                mix(factor(blend.color.dst));
+                mix(factor(blend.alpha.src));
+                mix(factor(blend.alpha.dst));
+            }
+        }
+        mix(u64::from(self.primitive));
+        mix(u64::from(self.samples));
+        hash
+    }
+}
+
 pub(super) struct CachedPipeline {
     pub(super) key: PipelineKey,
     pub(super) layouts: [vk::DescriptorSetLayout; 4],
@@ -1141,6 +1235,69 @@ impl ColourSamplePlan {
                     .max(descriptor)
             }
         }
+    }
+
+    /// Whether the byte-view copies write every byte the
+    /// descriptor upload reads: its tight rows only, at
+    /// `offset` and `row_bytes` pitch. Where they do, the
+    /// scratch buffer needs no zeroing first - padding
+    /// between tight rows is never read, and every read
+    /// byte is a copy's write whatever the buffer held.
+    /// A shape this cannot prove covered answers false
+    /// and keeps the zeroing, so the check may refuse a
+    /// covered shape but never claim an uncovered one.
+    pub(super) fn byte_rows_covered(&self, width: u32, height: u32) -> bool {
+        let Self::Byte {
+            copies,
+            row_bytes,
+            offset,
+            texel_bytes,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let tight = u128::from(width) * u128::from(*texel_bytes);
+        if tight == 0 || height == 0 {
+            return true;
+        }
+        // Walking interval ends across copy rows: bounded,
+        // so a pathological shape falls back to zeroing
+        // instead of spending recording time proving it.
+        let mut steps = 0u32;
+        for row in 0..height {
+            let start = u128::from(*offset) + u128::from(row) * u128::from(*row_bytes);
+            let end = start + tight;
+            let mut at = start;
+            while at < end {
+                steps += 1;
+                if steps > 8192 {
+                    return false;
+                }
+                let mut reach = at;
+                for copy in copies {
+                    let pitch = u128::from(copy.pitch_px) * u128::from(copy.guest_bpp);
+                    let copy_tight =
+                        u128::from(copy.source.width) * u128::from(copy.guest_bpp);
+                    if pitch == 0 || copy_tight == 0 || at < u128::from(copy.shift) {
+                        continue;
+                    }
+                    let copy_row = (at - u128::from(copy.shift)) / pitch;
+                    if copy_row >= u128::from(copy.rows) {
+                        continue;
+                    }
+                    let row_start = u128::from(copy.shift) + copy_row * pitch;
+                    if at < row_start + copy_tight {
+                        reach = reach.max(row_start + copy_tight);
+                    }
+                }
+                if reach == at {
+                    return false;
+                }
+                at = reach;
+            }
+        }
+        true
     }
 }
 
@@ -2379,6 +2536,9 @@ pub(super) struct GxmState {
     /// presentation that owns the device.
     pub(super) device: ash::Device,
     pub(super) pipelines: Vec<CachedPipeline>,
+    /// Pipeline indices by `PipelineKey::index_hash`
+    /// bucket, cleared with `pipelines` wherever it is.
+    pub(super) pipeline_index: HashMap<u64, Vec<usize>>,
     pub(super) samplers: HashMap<SamplerKey, vk::Sampler>,
     pub(super) render_passes: Vec<RenderPasses>,
     pub(super) seed_pipelines: Vec<CachedSeed>,
@@ -2450,5 +2610,115 @@ impl Drop for GxmState {
             .discard(&mut |image| image.destroy(device));
         self.sampled_depth
             .discard(&mut |image| image.destroy(device));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn byte_plan(copies: Vec<ByteCopy>, row_bytes: u32, offset: u64) -> ColourSamplePlan {
+        ColourSamplePlan::Byte {
+            copies,
+            row_bytes,
+            selector: 0,
+            offset,
+            texel_bytes: 4,
+        }
+    }
+
+    fn copy(width: u32, pitch_px: u32, rows: u32, shift: u64) -> ByteCopy {
+        ByteCopy {
+            source: ColourRef {
+                image: vk::Image::null(),
+                view: vk::ImageView::null(),
+                present_view: vk::ImageView::null(),
+                sample_views: [vk::ImageView::null(); 2],
+                width,
+                height: rows,
+                kind: ColourKind::Unorm8,
+                guest_format: 0,
+                sampleable: false,
+            },
+            guest_bpp: 4,
+            pitch_px,
+            rows,
+            shift,
+        }
+    }
+
+    #[test]
+    fn byte_rows_covered_proves_only_written_tight_rows() {
+        // Descriptor rows of 400 tight bytes at a 512 pitch
+        // from offset 16; one wider-pitched surface's rows
+        // cover them across row boundaries, and the padding
+        // the upload never reads may stay unwritten.
+        let plan = byte_plan(vec![copy(144, 144, 10, 0)], 512, 16);
+        assert!(plan.byte_rows_covered(100, 10));
+        // The same surface rows short leaves the last
+        // descriptor rows to the zero grace.
+        let plan = byte_plan(vec![copy(144, 144, 8, 0)], 512, 16);
+        assert!(!plan.byte_rows_covered(100, 10));
+        // A narrower surface leaves a gap in every row.
+        let plan = byte_plan(vec![copy(50, 128, 10, 0)], 512, 16);
+        assert!(!plan.byte_rows_covered(100, 10));
+        // Two surfaces jointly cover one tight row.
+        let plan = byte_plan(vec![copy(5, 5, 1, 0), copy(5, 5, 1, 20)], 40, 0);
+        assert!(plan.byte_rows_covered(10, 1));
+        // No copies cover nothing.
+        let plan = byte_plan(Vec::new(), 40, 0);
+        assert!(!plan.byte_rows_covered(10, 1));
+    }
+
+    fn pipeline_key() -> PipelineKey {
+        PipelineKey {
+            vprog: Arc::from(&[1u8, 2, 3][..]),
+            fprog: Arc::from(&[4u8, 5][..]),
+            patched: Arc::from(&[][..]),
+            colour_masked_off: false,
+            vertex_layout: vec![(0, 0, 1, 4, [0; 4])],
+            sampler_units: vec![0],
+            vertex_sampler_units: Vec::new(),
+            mem_windows: [None, Some(true)],
+            vsa_lanes: 2,
+            fsa_lanes: 3,
+            blend_state: [0; 7],
+            fragment_program_enabled: true,
+            depth_write: true,
+            depth_func: 0,
+            depth_bias: (0, 0),
+            cull_mode: 0,
+            stencil: [0; 14],
+            two_sided: false,
+            depth_format: vk::Format::D32_SFLOAT,
+            colour: ColourKind::Unorm8,
+            alpha_single: false,
+            needs_dest: false,
+            dest_input: false,
+            dual_source: false,
+            dest_blend: None,
+            primitive: 0,
+            samples: 1,
+        }
+    }
+
+    #[test]
+    fn pipeline_index_hash_buckets_equal_keys_together() {
+        let key = pipeline_key();
+        // Equal content in fresh allocations: equality
+        // holds and the bucket must too, or the index
+        // would miss a pipeline the scan found.
+        let twin = pipeline_key();
+        assert!(key == twin);
+        assert_eq!(key.index_hash(), twin.index_hash());
+        // A differing scalar field lands elsewhere, so
+        // buckets stay narrow.
+        let mut other = pipeline_key();
+        other.stencil[3] = 7;
+        assert!(key != other);
+        assert_ne!(key.index_hash(), other.index_hash());
+        let mut other = pipeline_key();
+        other.vertex_layout[0].4[2] = 9;
+        assert_ne!(key.index_hash(), other.index_hash());
     }
 }

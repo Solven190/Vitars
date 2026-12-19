@@ -20,6 +20,7 @@ impl GxmSceneRenderer {
             state: GxmState {
                 device: device.handle().clone(),
                 pipelines: Vec::new(),
+                pipeline_index: HashMap::with_capacity(128),
                 samplers: HashMap::new(),
                 render_passes: Vec::new(),
                 seed_pipelines: Vec::new(),
@@ -37,6 +38,7 @@ impl GxmSceneRenderer {
             },
             pooled: Vec::new(),
             colour_pool: Vec::new(),
+            convert_pool: Vec::new(),
             chain_timing: (0, std::time::Duration::ZERO, std::time::Duration::ZERO, 0, 0, 0, 0),
         }
     }
@@ -1024,12 +1026,23 @@ impl GxmSceneRenderer {
             {
                 // Distinct conversions this scene executes,
                 // as planning dedupes them: one spelling
-                // bound by many draws converts once.
-                let mut seen: Vec<String> = Vec::new();
+                // bound by many draws converts once. Keys
+                // borrow the binds; counting allocates no
+                // string a bind.
+                let mut shader_seen: Vec<(ColourConvertSpec, vk::Image)> =
+                    Vec::with_capacity(direct.len());
+                let mut byte_seen: Vec<(u32, u32, u64, &[ByteCopy])> =
+                    Vec::with_capacity(direct.len());
                 for (_, _, _, bind) in &direct {
-                    let key = match bind {
+                    let fresh = match bind {
                         SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
-                            format!("shader {spec:?} {:?}", source.image)
+                            let key = (*spec, source.image);
+                            if shader_seen.contains(&key) {
+                                false
+                            } else {
+                                shader_seen.push(key);
+                                true
+                            }
                         }
                         SampleBind::Convert(ConvertBind::Byte {
                             copies,
@@ -1037,17 +1050,28 @@ impl GxmSceneRenderer {
                             selector,
                             offset,
                             ..
-                        }) => format!(
-                            "byte {row_bytes} {selector} {offset} {:?}",
-                            copies
-                                .iter()
-                                .map(|copy| (copy.source.image, copy.rows, copy.shift))
-                                .collect::<Vec<_>>()
-                        ),
-                        SampleBind::Direct(_) => continue,
+                        }) => {
+                            let same = |held: &(u32, u32, u64, &[ByteCopy])| {
+                                held.0 == *row_bytes
+                                    && held.1 == *selector
+                                    && held.2 == *offset
+                                    && held.3.len() == copies.len()
+                                    && held.3.iter().zip(copies).all(|(held, copy)| {
+                                        held.source.image == copy.source.image
+                                            && held.rows == copy.rows
+                                            && held.shift == copy.shift
+                                    })
+                            };
+                            if byte_seen.iter().any(same) {
+                                false
+                            } else {
+                                byte_seen.push((*row_bytes, *selector, *offset, copies));
+                                true
+                            }
+                        }
+                        SampleBind::Direct(_) => false,
                     };
-                    if !seen.contains(&key) {
-                        seen.push(key);
+                    if fresh {
                         conversions.set(conversions.get() + 1);
                     }
                 }

@@ -25,6 +25,7 @@ impl GxmSceneRenderer {
                 pipeline.destroy(device.handle());
             }
             self.state.pipelines.clear();
+            self.state.pipeline_index.clear();
             // SAFETY: idled above; nothing submitted uses the samplers.
             unsafe {
                 for sampler in self.state.samplers.values() {

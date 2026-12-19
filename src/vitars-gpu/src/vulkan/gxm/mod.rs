@@ -397,6 +397,9 @@ pub struct GxmSceneRenderer {
     /// Replaced retained colour images kept for reuse by
     /// shape, so a steady chain allocates none a frame.
     colour_pool: Vec<ColourImage>,
+    /// Converted images kept for reuse by exact shape, so
+    /// a steady chain creates none a frame.
+    convert_pool: Vec<ConvertedImage>,
     /// Chain timing split over the last chains: count,
     /// planning/recording, final fence drain, draws,
     /// materialisations, GPU conversions and F11 seeds.
@@ -422,6 +425,9 @@ impl Drop for GxmSceneRenderer {
         // still names a pooled image.
         let _ = unsafe { device.device_wait_idle() };
         for image in self.colour_pool.drain(..) {
+            image.destroy(&device);
+        }
+        for image in self.convert_pool.drain(..) {
             image.destroy(&device);
         }
     }

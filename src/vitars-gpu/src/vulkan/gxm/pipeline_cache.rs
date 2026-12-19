@@ -35,7 +35,13 @@ impl GxmSceneRenderer {
         gxp: &GxpRecompile,
         render_pass: vk::RenderPass,
     ) -> PlanResult<usize> {
-        if let Some(index) = self.state.pipelines.iter().position(|p| p.key == key) {
+        let hash = key.index_hash();
+        if let Some(index) = self.state.pipeline_index.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .copied()
+                .find(|&index| self.state.pipelines[index].key == key)
+        }) {
             return Ok(index);
         }
         if self.state.pipelines.len() >= 512 {
@@ -354,7 +360,9 @@ impl GxmSceneRenderer {
                     layout,
                     pipeline,
                 });
-                Ok(self.state.pipelines.len() - 1)
+                let index = self.state.pipelines.len() - 1;
+                self.state.pipeline_index.entry(hash).or_default().push(index);
+                Ok(index)
             }
             Err(error) => {
                 // SAFETY: nothing here was submitted; destroy exactly

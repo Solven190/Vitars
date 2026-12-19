@@ -198,17 +198,19 @@ impl GxmSceneRenderer {
             // SAFETY: layout_info and the layouts it borrows outlive the call.
             layout = unsafe { d.create_pipeline_layout(&layout_info, None) }
                 .map_err(VulkanError::from)?;
-            // One colour attachment, cleared and stored, left in
+            // One colour attachment, stored, left in
             // attachment layout for the caller's barrier to make
             // it shader-readable. Entry and exit dependencies
             // state the edges the explicit barriers also state:
             // the retained surface's last write against the
             // fragment read, and the conversion write against
             // the sampling pass.
+            // The fullscreen triangle writes every texel,
+            // so the load discards instead of clearing.
             let attachments = [vk::AttachmentDescription::default()
                 .format(format)
                 .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .store_op(vk::AttachmentStoreOp::STORE)
                 .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)

@@ -73,6 +73,277 @@ impl ScenePoolMeta {
 /// for a title alternating between two chains.
 const SCENE_POOL_CAP: usize = 12;
 
+/// The shape one converted image was created for, whole:
+/// extent and layering, image format and usage, which views
+/// it carries, and the conversion pass its framebuffer was
+/// created against. `view_kind` spells the views: 0 plain,
+/// 1 a gamma pair (sRGB sample view over a UNORM attachment
+/// view), 2 plain over a mutable-format image, 3 plus the
+/// selector a byte view's lane permutation (swizzled sample
+/// view, identity view beside it). A pooled
+/// image is reused only for its exact shape, so its views
+/// and framebuffer are the ones the scene would have made.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ConvertedShape {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) levels: u32,
+    pub(super) layers: u32,
+    pub(super) cube: bool,
+    pub(super) format: vk::Format,
+    pub(super) usage: vk::ImageUsageFlags,
+    pub(super) view_kind: u32,
+    pub(super) render_pass: vk::RenderPass,
+}
+
+/// One converted image: a colour or depth conversion's
+/// destination, sampled by the pass that converted it and
+/// nothing after. Creating and destroying one a conversion
+/// a scene was driver work a steady chain repeated whole;
+/// a set that drew whole returns it to the pool instead,
+/// fence waited, and a later conversion of the same shape
+/// takes it again. Every use begins from an undefined
+/// layout - the conversion barrier transitions from
+/// undefined - so the shader-readable layout it rests in
+/// needs no repair, and its contents are rewritten whole
+/// before anything samples it.
+pub(super) struct ConvertedImage {
+    pub(super) shape: ConvertedShape,
+    pub(super) image: vk::Image,
+    pub(super) memory: vk::DeviceMemory,
+    pub(super) sample_view: vk::ImageView,
+    /// The second view the shape carries - a gamma
+    /// conversion's UNORM attachment view, a byte view's
+    /// identity view - or null where the sample view is
+    /// the only one.
+    pub(super) extra_view: vk::ImageView,
+    /// The framebuffer a shader or depth conversion draws
+    /// through, created on first use against the shape's
+    /// pass; null for a byte view, which copies instead.
+    pub(super) framebuffer: vk::Framebuffer,
+}
+
+impl ConvertedImage {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner waited the fence of the last
+        // submission naming this image or idled the
+        // device, and it was created on this device.
+        unsafe {
+            if self.framebuffer != vk::Framebuffer::null() {
+                device.destroy_framebuffer(self.framebuffer, None);
+            }
+            if self.extra_view != vk::ImageView::null() {
+                device.destroy_image_view(self.extra_view, None);
+            }
+            device.destroy_image_view(self.sample_view, None);
+            device.destroy_image(self.image, None);
+            device.free_memory(self.memory, None);
+        }
+    }
+
+    /// Texel bytes held, for the pool's byte cap.
+    fn bytes(&self) -> u64 {
+        let texel = match self.shape.format {
+            vk::Format::R32G32B32A32_SFLOAT => 16,
+            vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32_SFLOAT => 8,
+            _ => 4,
+        };
+        u64::from(self.shape.width)
+            * u64::from(self.shape.height)
+            * u64::from(self.shape.layers.max(1))
+            * texel
+    }
+}
+
+/// Converted images kept, by count and by bytes: a chain's
+/// conversions across its passes, since none returns until
+/// the chain drains, with a cap so a title converting
+/// ever-new large shapes does not pin the pool's history.
+const CONVERT_POOL_CAP: usize = 32;
+const CONVERT_POOL_BYTES: u64 = 48 << 20;
+
+/// Take a pooled converted image of exactly this shape,
+/// when one is held.
+pub(super) fn take_pooled_converted(
+    pool: &mut Vec<ConvertedImage>,
+    shape: ConvertedShape,
+) -> Option<ConvertedImage> {
+    let index = pool.iter().position(|held| held.shape == shape)?;
+    Some(pool.swap_remove(index))
+}
+
+/// Return a converted image to the pool, or destroy it
+/// past the caps. The caller proved nothing submitted
+/// still names it.
+pub(super) fn recycle_converted(
+    pool: &mut Vec<ConvertedImage>,
+    device: &ash::Device,
+    image: ConvertedImage,
+) {
+    let held: u64 = pool.iter().map(ConvertedImage::bytes).sum();
+    if pool.len() >= CONVERT_POOL_CAP || held + image.bytes() > CONVERT_POOL_BYTES {
+        image.destroy(device);
+    } else {
+        pool.push(image);
+    }
+}
+
+/// Create one converted image whole for `shape`, freeing
+/// whatever was made if a second view fails. The creation
+/// spells exactly what the scene made before pooling: a
+/// shader conversion's mutable-format UNORM image, sampled
+/// through the gamma view where the binding declares one; a
+/// byte view's layered image under its selector's lane
+/// permutation; a depth conversion's layered image.
+pub(super) fn create_converted_image(
+    device: &Device,
+    shape: ConvertedShape,
+) -> Result<ConvertedImage, VulkanError> {
+    let d = device.handle();
+    let (image, memory, view) = if shape.view_kind == 1 || shape.view_kind == 2 {
+        create_image_mutable(
+            device,
+            shape.width,
+            shape.height,
+            shape.format,
+            shape.usage,
+            vk::ImageAspectFlags::COLOR,
+        )?
+    } else {
+        create_image_layers(
+            device,
+            shape.width,
+            shape.height,
+            shape.levels,
+            shape.layers,
+            shape.cube,
+            shape.format,
+            shape.usage,
+            vk::ImageAspectFlags::COLOR,
+        )?
+    };
+    let (sample_view, extra_view) = match shape.view_kind {
+        1 => {
+            let info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_SRGB)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            // SAFETY: info names the bound image just
+            // created mutable-format.
+            match unsafe { d.create_image_view(&info, None) } {
+                Ok(sample_view) => (sample_view, view),
+                Err(error) => {
+                    // SAFETY: nothing submitted names the
+                    // image yet.
+                    unsafe {
+                        d.destroy_image_view(view, None);
+                        d.destroy_image(image, None);
+                        d.free_memory(memory, None);
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+        kind if kind >= 3 => {
+            // A byte view under a SWIZZLE4 selector samples
+            // through the lane permutation the descriptor
+            // declares; the copies land the guest bytes
+            // whole and the view routes them, as the CPU
+            // decode permuted them.
+            let components = match kind - 3 {
+                1 => vk::ComponentMapping {
+                    r: vk::ComponentSwizzle::B,
+                    g: vk::ComponentSwizzle::G,
+                    b: vk::ComponentSwizzle::R,
+                    a: vk::ComponentSwizzle::A,
+                },
+                2 => vk::ComponentMapping {
+                    r: vk::ComponentSwizzle::A,
+                    g: vk::ComponentSwizzle::B,
+                    b: vk::ComponentSwizzle::G,
+                    a: vk::ComponentSwizzle::R,
+                },
+                _ => vk::ComponentMapping {
+                    r: vk::ComponentSwizzle::G,
+                    g: vk::ComponentSwizzle::B,
+                    b: vk::ComponentSwizzle::A,
+                    a: vk::ComponentSwizzle::R,
+                },
+            };
+            let info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(shape.format)
+                .components(components)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            // SAFETY: info names the bound image just created.
+            match unsafe { d.create_image_view(&info, None) } {
+                Ok(sample_view) => (sample_view, view),
+                Err(error) => {
+                    // SAFETY: nothing submitted names the
+                    // image yet.
+                    unsafe {
+                        d.destroy_image_view(view, None);
+                        d.destroy_image(image, None);
+                        d.free_memory(memory, None);
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+        _ => (view, vk::ImageView::null()),
+    };
+    Ok(ConvertedImage {
+        shape,
+        image,
+        memory,
+        sample_view,
+        extra_view,
+        framebuffer: vk::Framebuffer::null(),
+    })
+}
+
+/// The framebuffer a conversion draws through: the pooled
+/// image's own where it already carries one - its shape
+/// names the pass it was created against, so a pooled
+/// framebuffer is only ever reused with that pass - or
+/// created whole against `render_pass` and kept with the
+/// image for its next scene.
+pub(super) fn converted_framebuffer(
+    device: &ash::Device,
+    image: &mut ConvertedImage,
+    render_pass: vk::RenderPass,
+    attach_view: vk::ImageView,
+) -> Result<vk::Framebuffer, VulkanError> {
+    debug_assert_eq!(image.shape.render_pass, render_pass);
+    if image.framebuffer == vk::Framebuffer::null() {
+        let attachments = [attach_view];
+        let framebuffer_info = vk::FramebufferCreateInfo::default()
+            .render_pass(render_pass)
+            .attachments(&attachments)
+            .width(image.shape.width)
+            .height(image.shape.height)
+            .layers(1);
+        // SAFETY: framebuffer_info outlives the call and
+        // names the converted image's live attachment view.
+        image.framebuffer = unsafe { device.create_framebuffer(&framebuffer_info, None) }?;
+    }
+    Ok(image.framebuffer)
+}
+
 /// The fixed resources `planned` needs, judged from the plan
 /// alone before anything is created or reused.
 pub(super) fn scene_needs(
@@ -351,14 +622,22 @@ pub(super) fn create_scene_resources(
 }
 
 /// Return a set that drew whole to the pool: its per-scene
-/// texture and conversion objects are destroyed, its pools
-/// and fence reset for the next scene of its shape. A set
-/// past the cap, or one a reset refuses, drops whole instead.
+/// texture objects are destroyed, its converted images
+/// return to their pool by shape, its pools and fence reset
+/// for the next scene of its shape. A set past the cap, or
+/// one a reset refuses, drops whole instead; the converted
+/// images are already pooled by then, fence waited either
+/// way.
 pub(super) fn recycle_scene_resources(
     device: &ash::Device,
     pooled: &mut Vec<SceneResources>,
+    convert_pool: &mut Vec<ConvertedImage>,
     mut res: SceneResources,
 ) {
+    for image in res.converted.drain(..) {
+        recycle_converted(convert_pool, device, image);
+    }
+    res.converted_at.clear();
     // SAFETY: the scene's fence was waited before this call, so
     // nothing submitted still names these objects or pools.
     unsafe {
