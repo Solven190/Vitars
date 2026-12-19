@@ -399,7 +399,10 @@ struct ChainTiming {
     finish_cpu: std::time::Duration,
     deferred: u64,
     sync: u64,
-    defer_refused: [u64; 4],
+    defer_refused: [u64; 3],
+    // Held chains that carried a colour readback to
+    // their deferred finish.
+    deferred_readback: u64,
     // The record split: substitution and plan and submit
     // recording. The mid-drain counters stay in the line
     // at zero: bookkeeping lands at submission now, so a

@@ -1165,8 +1165,10 @@ impl GxmSceneRenderer {
             None
         };
         // Depth writebacks planned whole now, so the finish
-        // needs no scene: the gate reads the raw plans, the
-        // finish the ones no later pass superseded.
+        // needs no scene. The gate reads the same
+        // superseded-filtered plans the finish executes: a
+        // plan a later pass overwrote owes guest memory
+        // nothing, so it must not refuse the hold either.
         let zls_on = crate::gpu_state::zls_on();
         let raw_depth_plans: Vec<Option<DepthWritebackPlan>> = scenes
             .iter()
@@ -1202,8 +1204,7 @@ impl GxmSceneRenderer {
         let refusal = defer_refusal(
             presentable,
             predicted.is_some(),
-            &readbacks,
-            raw_depth_plans.iter().any(Option::is_some),
+            depth_plans.iter().any(Option::is_some),
             self.state.retained.bytes,
             record_bytes,
         );
@@ -1220,6 +1221,7 @@ impl GxmSceneRenderer {
             metas: scenes.iter().map(ChainSceneMeta::of).collect(),
             depth_plans,
             presentable,
+            readback_owed: readbacks.iter().any(|readback| *readback),
             predicted,
             refusal,
             timing: PendingTiming {

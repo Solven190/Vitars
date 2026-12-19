@@ -1489,40 +1489,40 @@ fn in_place_load_gates_and_ownership_takes_are_exact() {
 }
 
 #[test]
-fn deferral_gate_refuses_everything_owed_to_the_cpu() {
-    // A presentable final, nothing owed, commit under the
-    // cap: the chain may be held across the guest frame.
-    assert_eq!(defer_refusal(true, true, &[false, false], false, 0, 1024), None);
+fn deferral_gate_refuses_what_cannot_cross_late() {
+    // A presentable final, no depth writeback owed, commit
+    // under the cap: the chain may be held across the
+    // guest frame. A colour readback is not a gate input
+    // at all: its copy queued with the pass that painted
+    // it, so it harvests at the deferred finish and the
+    // caller writes it back one frame late.
+    assert_eq!(defer_refusal(true, true, false, 0, 1024), None);
     // A final that does not present directly crosses by
-    // readback at the fence, held or not.
+    // readback at the fence, held or not: the picture
+    // itself is owed, not just a writeback.
     assert_eq!(
-        defer_refusal(false, false, &[false], false, 0, 0),
+        defer_refusal(false, false, false, 0, 0),
         Some(DeferRefusal::NotPresentable)
     );
     assert_eq!(
-        defer_refusal(true, false, &[false], false, 0, 0),
+        defer_refusal(true, false, false, 0, 0),
         Some(DeferRefusal::NotPresentable)
     );
-    // A small target's readback is a writeback the guest
-    // may read while the chain is held.
+    // A depth writeback plan still refuses: its copy is
+    // not queued at submission, so deferring it would
+    // serialise a fresh fence wait at the finish.
     assert_eq!(
-        defer_refusal(true, true, &[true, false], false, 0, 0),
-        Some(DeferRefusal::ColourReadback)
-    );
-    // A depth writeback plan is owed the same way, and
-    // depth is never deferred.
-    assert_eq!(
-        defer_refusal(true, true, &[false], true, 0, 0),
+        defer_refusal(true, true, true, 0, 0),
         Some(DeferRefusal::DepthWriteback)
     );
     // A commit that could clear the retained store past
     // its cap could evict the final image being presented.
     assert_eq!(
-        defer_refusal(true, true, &[false], false, RETAINED_CAP, 1),
+        defer_refusal(true, true, false, RETAINED_CAP, 1),
         Some(DeferRefusal::CommitCap)
     );
     assert_eq!(
-        defer_refusal(true, true, &[false], false, RETAINED_CAP - 1, 1),
+        defer_refusal(true, true, false, RETAINED_CAP - 1, 1),
         None
     );
 }

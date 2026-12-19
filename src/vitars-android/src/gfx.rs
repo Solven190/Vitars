@@ -722,6 +722,8 @@ impl Gfx {
                 *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 Ok(Gfx::Vulkan(Box::new(VulkanGfx {
                     pending: None,
+                    pending_writebacks: Vec::new(),
+                    owed_writebacks: Vec::new(),
                     scene_renderer: Some(scene_renderer),
                     presentation: Some(presentation),
                     window,
@@ -906,7 +908,7 @@ impl Gfx {
         // device go; its frame already presented, so the
         // wgpu present below is this frame only, never a
         // double present of the held one.
-        if let Err(why) = gfx.finish_pending(write_guest) {
+        if let Err(why) = gfx.finish_pending(read_guest, write_guest) {
             tracing::warn!(
                 target: "vitars::gxm",
                 "held Vulkan chain finish failed before fallback ({why})"
@@ -987,6 +989,15 @@ pub(crate) struct VulkanGfx {
     /// at the next present. Declared first so a drop idles
     /// its flights before the renderer and device go.
     pending: Option<PendingChain>,
+    /// The colour writebacks the held chain owes guest
+    /// memory, planned from its frame's scenes at
+    /// submission and landed at its deferred finish, one
+    /// frame late.
+    pending_writebacks: Vec<HeldWriteback>,
+    /// Writebacks harvested where no guest access was at
+    /// hand - a resize finishing the held chain - owed to
+    /// the next present that has it, oldest first.
+    owed_writebacks: Vec<OwedWriteback>,
     /// The eligible-scene renderer, retained across frames and
     /// swapchain recreations so its pipeline and sampler caches
     /// persist; its caches name the presentation's device, so it is
@@ -1077,6 +1088,18 @@ impl VulkanGfx {
                 "held Vulkan chain finish failed at release ({why})"
             );
         }
+        if !self.owed_writebacks.is_empty() {
+            // No guest access ever came back for these:
+            // name the loss instead of dropping silently.
+            // The next drawn frame writes its targets back
+            // again, so the guest reads one frame stale.
+            tracing::warn!(
+                target: "vitars::gxm",
+                "dropping {} colour writeback(s) owed at Vulkan release",
+                self.owed_writebacks.len()
+            );
+            self.owed_writebacks.clear();
+        }
         // The scene renderer's caches go before the device they were
         // created on, and the presentation and its swapchain before
         // the window reference the caller took is released.
@@ -1098,7 +1121,7 @@ impl VulkanGfx {
     ) -> Result<bool, String> {
         if let Some(why) = self.broken.take() {
             self.presented = None;
-            if let Err(finish_why) = self.finish_pending(write_guest) {
+            if let Err(finish_why) = self.finish_pending(read_guest, write_guest) {
                 tracing::warn!(
                     target: "vitars::gxm",
                     "held Vulkan chain finish failed ({finish_why})"
@@ -1149,7 +1172,7 @@ impl VulkanGfx {
         // finishes it after building the next scenes, so
         // the build overlaps the held chain's GPU work.
         if path != FramePath::EligibleScenes
-            && let Err(why) = self.finish_pending(write_guest)
+            && let Err(why) = self.finish_pending(read_guest, write_guest)
         {
             self.presented = None;
             return Err(why);
@@ -1246,9 +1269,9 @@ impl VulkanGfx {
     /// targets: the fence wait and commit the deferral
     /// owed. The retained picture clears where the commit
     /// retired the final image it named, so no later
-    /// present samples a recycled image. The gate owed no
-    /// writeback, so the targets carry none; the caller
-    /// applies what is there regardless.
+    /// present samples a recycled image. The targets carry
+    /// the colour readbacks the held chain owed; the
+    /// caller lands them through the planned writebacks.
     fn take_finished_pending(&mut self) -> Result<Option<Vec<GxmChainTarget>>, String> {
         let Some(pending) = self.pending.take() else {
             return Ok(None);
@@ -1284,17 +1307,27 @@ impl VulkanGfx {
         Ok(Some(targets))
     }
 
-    /// Finish the held chain and write back what it owed.
-    /// Colour writebacks are owed none by the deferral
-    /// gate - no readback crossed - so only depth planes
-    /// could land here, and the gate refused those too.
+    /// Finish the held chain and write back what it owed:
+    /// the colour writebacks planned at its submission,
+    /// landed one frame late through the shared apply,
+    /// and any depth planes the gate let through (none
+    /// today - depth still refuses the hold). Writebacks
+    /// an earlier quiet finish harvested land first, so
+    /// guest memory sees them in frame order.
     fn finish_pending(
         &mut self,
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
         write_guest: &mut impl FnMut(u32, &[u8]),
     ) -> Result<bool, String> {
+        let owed = std::mem::take(&mut self.owed_writebacks);
+        if !owed.is_empty() {
+            apply_owed_writebacks(owed, read_guest, write_guest);
+        }
+        let plans = std::mem::take(&mut self.pending_writebacks);
         let Some(targets) = self.take_finished_pending()? else {
             return Ok(false);
         };
+        apply_owed_writebacks(held_writebacks(&targets, &plans), read_guest, write_guest);
         if !vitars_core::rtt_writeback::writeback_skips_write() {
             apply_depth_writebacks(&targets, write_guest);
         }
@@ -1302,21 +1335,26 @@ impl VulkanGfx {
     }
 
     /// Finish the held chain where no guest access is at
-    /// hand - resize, release: the gate owed no writeback,
-    /// so nothing is lost, and a target carrying one would
-    /// name a gate failure in the log instead of dropping
-    /// it silently.
+    /// hand - resize, release. Its colour writebacks are
+    /// harvested and owed to the next present with guest
+    /// access instead of dropped; a depth writeback would
+    /// name a gate failure in the log, as depth still
+    /// refuses the hold and cannot be stashed the same
+    /// way without its planes' guest layout.
     fn finish_pending_quiet(&mut self) -> Result<bool, String> {
+        let plans = std::mem::take(&mut self.pending_writebacks);
         let Some(targets) = self.take_finished_pending()? else {
             return Ok(false);
         };
+        self.owed_writebacks
+            .extend(held_writebacks(&targets, &plans));
         if targets
             .iter()
-            .any(|target| !target.rgba.is_empty() || target.depth_writeback.is_some())
+            .any(|target| target.depth_writeback.is_some())
         {
             tracing::warn!(
                 target: "vitars::gxm",
-                "held Vulkan chain owed a writeback the deferral gate should have refused"
+                "held Vulkan chain owed a depth writeback the deferral gate should have refused"
             );
         }
         Ok(true)
@@ -1343,7 +1381,7 @@ impl VulkanGfx {
             // here; anything else keeps the whole-frame software
             // picture rather than drawing a part of the frame on
             // Vulkan. A held chain still finishes first.
-            self.finish_pending(write_guest)?;
+            self.finish_pending(read_guest, write_guest)?;
             return Ok(Some(render_gxm_frame(scenes, display)));
         }
         if self.presentation.is_none() {
@@ -1366,7 +1404,7 @@ impl VulkanGfx {
         // this frame - the held frame already presented and
         // is never presented again.
         let draw_started = Instant::now();
-        let finished_pending = self.finish_pending(write_guest)?;
+        let finished_pending = self.finish_pending(read_guest, write_guest)?;
         // The previous direct present sampled a retained
         // image this chain may evict, overwrite or recycle
         // from the pool the held commit just filled: wait
@@ -1396,8 +1434,9 @@ impl VulkanGfx {
         // A deferrable chain is held across the guest's
         // next frame: its predicted final image presents
         // queued behind it on the same queue, and the
-        // fence, commit and writebacks - none owed - wait
-        // for the next present. Anything else finishes
+        // fence, commit and colour writebacks wait for
+        // the next present, the writebacks landing one
+        // frame late. Anything else finishes
         // synchronously, exactly as before.
         let outcome = match outcome {
             Ok(ChainSubmission::Drawn(pending)) if pending.deferrable() => {
@@ -1418,6 +1457,7 @@ impl VulkanGfx {
                     );
                 }
                 self.last_image = Some(image);
+                self.pending_writebacks = plan_writebacks(scenes);
                 self.pending = Some(pending);
                 self.last_draw = draw_started.elapsed();
                 return Ok(None);
@@ -1677,6 +1717,49 @@ fn clear_colour() -> [f32; 4] {
     ]
 }
 
+/// The addresses some draw of the frame samples, where the
+/// writeback knob's `skip=sampled` holds those targets back.
+fn sampled_addrs(scenes: &[Scene]) -> HashSet<u32> {
+    if vitars_core::rtt_writeback::writeback_skips_sampled() {
+        scenes
+            .iter()
+            .flat_map(|scene| scene.draws.iter())
+            .flat_map(|draw| draw.textures.iter().chain(draw.vertex_textures.iter()))
+            .map(|texture| texture.data_addr)
+            .collect()
+    } else {
+        HashSet::new()
+    }
+}
+
+/// Crop one target's writeback region out of its readback
+/// bytes, as `(guest address, width, height, bytes)`: the
+/// shape check both selections share, so a malformed
+/// readback is declined the same way held or synchronous.
+fn crop_writeback(
+    target: &GxmChainTarget,
+    (x, y, width, height, addr): (u32, u32, u32, u32, u32),
+) -> Option<(u32, u32, u32, Vec<u8>)> {
+    if target.height == 0 || !target.rgba.len().is_multiple_of(target.height as usize) {
+        return None;
+    }
+    let row = target.rgba.len() / target.height as usize;
+    let bpp = row / target.width.max(1) as usize;
+    if !matches!(bpp, 4 | 8)
+        || row != target.width as usize * bpp
+        || x + width > target.width
+        || y + height > target.height
+    {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * bpp);
+    for line in y..y + height {
+        let at = line as usize * row + x as usize * bpp;
+        rgba.extend_from_slice(&target.rgba[at..at + width as usize * bpp]);
+    }
+    Some((addr, width, height, rgba))
+}
+
 /// The drawn targets to put back into guest memory, as
 /// `(guest colour address, width, height, straight RGBA8)`: the same
 /// selection the wgpu writeback makes - the texel cap, the region a
@@ -1687,22 +1770,13 @@ fn select_writebacks(
     scenes: &[Scene],
 ) -> Vec<(u32, u32, u32, Vec<u8>)> {
     use vitars_core::rtt_writeback::{
-        rtt_writeback_texels, writeback_region, writeback_skips_sampled, writes_back_target,
+        rtt_writeback_texels, writeback_region, writes_back_target,
     };
     let cap = rtt_writeback_texels();
     if cap == 0 {
         return Vec::new();
     }
-    let sampled: HashSet<u32> = if writeback_skips_sampled() {
-        scenes
-            .iter()
-            .flat_map(|scene| scene.draws.iter())
-            .flat_map(|draw| draw.textures.iter().chain(draw.vertex_textures.iter()))
-            .map(|texture| texture.data_addr)
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let sampled = sampled_addrs(scenes);
     let mut out = Vec::new();
     for (index, target) in targets.iter().enumerate() {
         // A composed target appears once per pass into it; only
@@ -1719,30 +1793,142 @@ fn select_writebacks(
         {
             continue;
         }
-        let Some((x, y, width, height, addr)) =
+        let Some(region) =
             writeback_region(scenes, target.data_addr, target.width, target.height, cap)
         else {
             continue;
         };
-        if target.height == 0 || target.rgba.len() % target.height as usize != 0 {
-            continue;
+        if let Some(writeback) = crop_writeback(target, region) {
+            out.push(writeback);
         }
-        let row = target.rgba.len() / target.height as usize;
-        let bpp = row / target.width.max(1) as usize;
-        if !matches!(bpp, 4 | 8) || row != target.width as usize * bpp
-            || x + width > target.width
-            || y + height > target.height
+    }
+    out
+}
+
+/// One colour writeback a held chain owes guest memory,
+/// planned at submission from the frame's scenes alone:
+/// the target it names by address and extent, the region
+/// `select_writebacks` would crop, and the surface
+/// `apply_one` writes through. The scenes themselves are
+/// not held - their geometry would copy whole every
+/// frame - so everything the selection and the apply
+/// need from them is settled here, while they are at hand.
+struct HeldWriteback {
+    addr: u32,
+    width: u32,
+    height: u32,
+    region: (u32, u32, u32, u32, u32),
+    surface: vitars_core::capture::ColorSurface,
+}
+
+/// A writeback harvested and ready to land: guest
+/// address, extent, bytes, and its surface.
+type OwedWriteback = (u32, u32, u32, Vec<u8>, vitars_core::capture::ColorSurface);
+
+/// Plan the writebacks a held chain will owe, mirroring
+/// `select_writebacks` scene-side: the texel cap, the
+/// painted region, `skip=sampled`, and the surface the
+/// frame names at each address. The target-side checks -
+/// latest pass at the address, extent matching the
+/// surface, readback shape - run at the finish in
+/// `held_writebacks`, against the targets the chain
+/// actually drew.
+fn plan_writebacks(scenes: &[Scene]) -> Vec<HeldWriteback> {
+    use vitars_core::rtt_writeback::{rtt_writeback_texels, surface_for, writeback_region};
+    let cap = rtt_writeback_texels();
+    if cap == 0 {
+        return Vec::new();
+    }
+    let sampled = sampled_addrs(scenes);
+    let mut planned: Vec<HeldWriteback> = Vec::new();
+    for scene in scenes {
+        let Some(colour) = scene.color.as_ref() else {
+            continue;
+        };
+        let addr = colour.data_addr;
+        if addr == 0
+            || sampled.contains(&addr)
+            || planned.iter().any(|held| held.addr == addr)
         {
             continue;
         }
-        let mut rgba = Vec::with_capacity(width as usize * height as usize * bpp);
-        for line in y..y + height {
-            let at = line as usize * row + x as usize * bpp;
-            rgba.extend_from_slice(&target.rgba[at..at + width as usize * bpp]);
+        // The frame's surface at the address, as
+        // `writes_back_target` judges it: the last scene
+        // naming it, whose extent the drawn target must
+        // match at the finish.
+        let Some(surface) = surface_for(scenes, addr) else {
+            continue;
+        };
+        let Some(region) = writeback_region(scenes, addr, surface.width, surface.height, cap)
+        else {
+            continue;
+        };
+        let (_, _, width, height, region_addr) = region;
+        planned.push(HeldWriteback {
+            addr,
+            width: surface.width,
+            height: surface.height,
+            region,
+            // The region as a surface of its own, exactly
+            // as the synchronous apply reconstructs it.
+            surface: vitars_core::capture::ColorSurface {
+                data_addr: region_addr,
+                width,
+                height,
+                ..surface
+            },
+        });
+    }
+    planned
+}
+
+/// Harvest a finished held chain's writebacks from its
+/// targets: the latest pass at each planned address,
+/// extent matching the plan, cropped by the shared rule.
+/// The same bytes `select_writebacks` would have chosen
+/// synchronously, one frame late.
+fn held_writebacks(targets: &[GxmChainTarget], plans: &[HeldWriteback]) -> Vec<OwedWriteback> {
+    let mut out = Vec::new();
+    for (index, target) in targets.iter().enumerate() {
+        if targets[index + 1..]
+            .iter()
+            .any(|later| later.data_addr == target.data_addr)
+        {
+            continue;
         }
-        out.push((addr, width, height, rgba));
+        let Some(plan) = plans.iter().find(|plan| {
+            plan.addr == target.data_addr
+                && plan.width == target.width
+                && plan.height == target.height
+        }) else {
+            continue;
+        };
+        if let Some((addr, width, height, rgba)) = crop_writeback(target, plan.region) {
+            out.push((addr, width, height, rgba, plan.surface));
+        }
     }
     out
+}
+
+/// Land harvested writebacks in guest memory through the
+/// shared apply, whose ownership guards drop a write the
+/// guest has recycled the memory under meanwhile.
+fn apply_owed_writebacks(
+    owed: Vec<OwedWriteback>,
+    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+    write_guest: &mut impl FnMut(u32, &[u8]),
+) {
+    for (addr, width, height, rgba, surface) in &owed {
+        vitars_core::rtt_writeback::apply_one(
+            *addr,
+            *width,
+            *height,
+            rgba,
+            surface,
+            read_guest,
+            write_guest,
+        );
+    }
 }
 
 /// Write each drawn pass's read-back depth-stencil planes
@@ -2263,6 +2449,73 @@ mod tests {
             final_image: None,
         }];
         assert!(select_writebacks(&wrong, &scenes).is_empty());
+    }
+
+    #[test]
+    fn held_writebacks_match_the_synchronous_selection() {
+        use vitars_core::capture::ColorSurface;
+        let surface = |addr: u32, width: u32, height: u32| {
+            let mut scene = Scene::default();
+            scene.color = Some(ColorSurface {
+                format: 0,
+                surface_type: 0,
+                width,
+                height,
+                stride_pixels: width,
+                data_addr: addr,
+                scale_mode: 0,
+                gamma: 0,
+            });
+            scene
+        };
+        let target = |addr: u32, width: u32, height: u32, rgba: Vec<u8>| GxmChainTarget {
+            data_addr: addr,
+            width,
+            height,
+            stride_px: 0,
+            format: 0,
+            gamma: false,
+            rgba: rgba.into(),
+            depth_writeback: None,
+            final_image: None,
+        };
+        // A small probe beside a display-size target: the
+        // plan made at submission harvests exactly what
+        // the synchronous selection chooses at the finish.
+        let scenes = [surface(0x1000, 2, 1), surface(0x2000, 960, 544)];
+        let targets = [
+            target(0x1000, 2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]),
+            target(0x2000, 960, 544, vec![0; 960 * 544 * 4]),
+        ];
+        let held: Vec<(u32, u32, u32, Vec<u8>)> =
+            held_writebacks(&targets, &plan_writebacks(&scenes))
+                .into_iter()
+                .map(|(addr, width, height, rgba, _)| (addr, width, height, rgba))
+                .collect();
+        assert_eq!(held, select_writebacks(&targets, &scenes));
+        assert_eq!(held, vec![(0x1000, 2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8])]);
+        // A composed target harvests only its latest pass,
+        // and a target at an extent the surface does not
+        // name harvests nothing, held as synchronous.
+        let composed = [
+            target(0x1000, 2, 1, vec![9; 8]),
+            targets[0].clone(),
+        ];
+        let held: Vec<(u32, u32, u32, Vec<u8>)> =
+            held_writebacks(&composed, &plan_writebacks(&scenes))
+                .into_iter()
+                .map(|(addr, width, height, rgba, _)| (addr, width, height, rgba))
+                .collect();
+        assert_eq!(held, select_writebacks(&composed, &scenes));
+        let wrong = [target(0x1000, 1, 1, vec![9; 4])];
+        assert!(held_writebacks(&wrong, &plan_writebacks(&scenes)).is_empty());
+        // The harvested surface is the one the apply
+        // writes through: the region's own address and
+        // extent at the parent surface's stride.
+        let owed = held_writebacks(&targets, &plan_writebacks(&scenes));
+        assert_eq!(owed[0].4.data_addr, 0x1000);
+        assert_eq!((owed[0].4.width, owed[0].4.height), (2, 1));
+        assert_eq!(owed[0].4.stride_pixels, 2);
     }
 
     #[test]

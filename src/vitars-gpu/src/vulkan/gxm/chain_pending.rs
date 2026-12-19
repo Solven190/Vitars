@@ -11,12 +11,23 @@
 //! behind the chain on the same queue, so the picture is
 //! exact before the fence is ever waited.
 //!
-//! Only a chain owing the CPU nothing may be held: its
-//! final image presents directly, no colour readback and
-//! no depth writeback is owed to guest memory the guest
-//! may read while the chain is held, and the commit cannot
-//! evict the final image the quad is sampling. Anything
-//! else finishes synchronously, exactly as before.
+//! A chain may be held when its final image presents
+//! directly, no depth writeback is owed, and the commit
+//! cannot evict the final image the quad is sampling. A
+//! colour readback does not refuse the hold: its copy is
+//! already queued in the pass that painted it, so the
+//! bytes harvest at the deferred finish with no extra
+//! fence, and the caller writes them back to guest memory
+//! then - one frame late, so a guest reading the target
+//! during the intervening frame sees the previous frame's
+//! bytes, as it would from a GPU write it never
+//! synchronised with. The writeback's own ownership
+//! guards drop the write if the guest recycled the
+//! memory meanwhile. A depth writeback still refuses:
+//! its copy is not queued at submission, so deferring it
+//! would serialise a fresh submission and fence wait at
+//! the finish instead of overlapping anything. Anything
+//! refused finishes synchronously, exactly as before.
 
 use super::*;
 
@@ -27,9 +38,6 @@ pub(super) enum DeferRefusal {
     /// The final image does not present directly, so the
     /// picture crosses by readback at the fence.
     NotPresentable,
-    /// A colour readback is owed: a small writeback target
-    /// the guest may read before the next present.
-    ColourReadback,
     /// A depth writeback plan is owed to guest memory.
     DepthWriteback,
     /// The commit could clear the retained store past its
@@ -41,7 +49,6 @@ impl DeferRefusal {
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::NotPresentable => "final not presentable",
-            Self::ColourReadback => "colour readback owed",
             Self::DepthWriteback => "depth writeback owed",
             Self::CommitCap => "commit could evict past the retained cap",
         }
@@ -50,9 +57,8 @@ impl DeferRefusal {
     fn index(self) -> usize {
         match self {
             Self::NotPresentable => 0,
-            Self::ColourReadback => 1,
-            Self::DepthWriteback => 2,
-            Self::CommitCap => 3,
+            Self::DepthWriteback => 1,
+            Self::CommitCap => 2,
         }
     }
 }
@@ -65,15 +71,12 @@ impl DeferRefusal {
 pub(super) fn defer_refusal(
     presentable: bool,
     predicted: bool,
-    readbacks: &[bool],
     depth_writeback: bool,
     retained_bytes: usize,
     record_bytes: usize,
 ) -> Option<DeferRefusal> {
     if !presentable || !predicted {
         Some(DeferRefusal::NotPresentable)
-    } else if readbacks.iter().any(|readback| *readback) {
-        Some(DeferRefusal::ColourReadback)
     } else if depth_writeback {
         Some(DeferRefusal::DepthWriteback)
     } else if retained_bytes.saturating_add(record_bytes) > RETAINED_CAP {
@@ -143,6 +146,10 @@ pub struct PendingChain {
     pub(super) metas: Vec<ChainSceneMeta>,
     pub(super) depth_plans: Vec<Option<DepthWritebackPlan>>,
     pub(super) presentable: bool,
+    /// A small target's colour readback crosses at the
+    /// finish: counted where the chain was held, so the
+    /// timing line proves the hold carried it.
+    pub(super) readback_owed: bool,
     pub(super) predicted: Option<GxmFinalImage>,
     pub(super) refusal: Option<DeferRefusal>,
     pub(super) timing: PendingTiming,
@@ -361,6 +368,9 @@ impl GxmSceneRenderer {
         timing.vertex_misses += pending.timing.vertex_misses;
         if deferred {
             timing.deferred += 1;
+            if pending.readback_owed {
+                timing.deferred_readback += 1;
+            }
         } else {
             timing.sync += 1;
             if let Some(reason) = pending.refusal {
@@ -372,7 +382,7 @@ impl GxmSceneRenderer {
             let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB, substitute {:.1}ms plan+submit {:.1}ms mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} readback {} depth-writeback {} commit-cap {}",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB, substitute {:.1}ms plan+submit {:.1}ms mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}",
                 timing.count,
                 timing.record.as_secs_f64() * 1000.0 / count,
                 timing.drain.as_secs_f64() * 1000.0 / count,
@@ -400,7 +410,7 @@ impl GxmSceneRenderer {
                 timing.defer_refused[0],
                 timing.defer_refused[1],
                 timing.defer_refused[2],
-                timing.defer_refused[3],
+                timing.deferred_readback,
             );
         }
     }
