@@ -1296,13 +1296,13 @@ fn pooled_scene_resources_fit_only_their_exact_shape() {
     let meta = ScenePoolMeta {
         shape,
         buffers: [4096, 8192, 720 * 408 * 4],
-        descriptors: [8, 2, 16, 16, 0],
+        descriptors: [8, 2, 16, 16, 0, 0, 0],
         sets: 20,
     };
     let needs = SceneNeeds {
         shape,
         buffers: [1024, 8192, 720 * 408 * 4],
-        descriptors: [8, 0, 4, 4, 0],
+        descriptors: [8, 0, 4, 4, 0, 0, 0],
         sets: 12,
     };
     assert!(meta.fits(&needs));
@@ -1314,7 +1314,7 @@ fn pooled_scene_resources_fit_only_their_exact_shape() {
         ..needs
     }));
     assert!(!meta.fits(&SceneNeeds {
-        descriptors: [9, 0, 0, 0, 0],
+        descriptors: [9, 0, 0, 0, 0, 0, 0],
         ..needs
     }));
     assert!(!meta.fits(&SceneNeeds { sets: 21, ..needs }));

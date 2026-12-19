@@ -39,7 +39,7 @@ impl GxmSceneRenderer {
             pooled: Vec::new(),
             colour_pool: Vec::new(),
             convert_pool: Vec::new(),
-            chain_timing: (0, std::time::Duration::ZERO, std::time::Duration::ZERO, 0, 0, 0, 0),
+            chain_timing: ChainTiming::default(),
         }
     }
 
@@ -953,6 +953,8 @@ impl GxmSceneRenderer {
         let materialisations = std::cell::Cell::new(0u64);
         let conversions = std::cell::Cell::new(0u64);
         let f11_seeds = std::cell::Cell::new(0u64);
+        let scene_stats = std::cell::Cell::new(SceneStats::default());
+        let vertex_before = self.state.vertices.stats();
         let record_started = std::time::Instant::now();
         for (index, scene) in scenes.iter().enumerate() {
             if self.chain_must_drain(scene, &live, &flights.borrow())
@@ -1134,6 +1136,11 @@ impl GxmSceneRenderer {
                         depth_writeback: None,
                         final_image: None,
                     });
+                    let mut stats = scene_stats.get();
+                    stats.sets += flight.stats.sets;
+                    stats.writes += flight.stats.writes;
+                    stats.arena_bytes += flight.stats.arena_bytes;
+                    scene_stats.set(stats);
                     let mut slot = LiveColour::new(TargetSurface::from(target));
                     slot.gpu = flight.colour_ref;
                     if flight.planned.adopt_colour {
@@ -1221,27 +1228,39 @@ impl GxmSceneRenderer {
             self.invalidate_chain(scenes);
             return Err(error);
         }
-        self.chain_timing.0 += 1;
-        self.chain_timing.1 += recorded;
-        self.chain_timing.2 += drain_started.elapsed();
-        self.chain_timing.3 += scenes.iter().map(|scene| scene.draws.len() as u64).sum::<u64>();
-        self.chain_timing.4 += materialisations.get();
-        self.chain_timing.5 += conversions.get();
-        self.chain_timing.6 += f11_seeds.get();
-        if self.chain_timing.0 >= 30 {
-            let (count, record, drain, draws, materialised, converted, seeded) = std::mem::replace(
-                &mut self.chain_timing,
-                (0, std::time::Duration::ZERO, std::time::Duration::ZERO, 0, 0, 0, 0),
-            );
+        let timing = &mut self.chain_timing;
+        timing.count += 1;
+        timing.record += recorded;
+        timing.drain += drain_started.elapsed();
+        timing.draws += scenes.iter().map(|scene| scene.draws.len() as u64).sum::<u64>();
+        timing.materialisations += materialisations.get();
+        timing.conversions += conversions.get();
+        timing.f11_seeds += f11_seeds.get();
+        let stats = scene_stats.get();
+        timing.sets += stats.sets;
+        timing.writes += stats.writes;
+        timing.arena_bytes += stats.arena_bytes;
+        let vertex_after = self.state.vertices.stats();
+        timing.vertex_hits += vertex_after.0 - vertex_before.0;
+        timing.vertex_misses += vertex_after.1 - vertex_before.1;
+        if timing.count >= 30 {
+            let timing = std::mem::take(&mut self.chain_timing);
+            let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {count} chains: record {:.1}ms drain {:.1}ms avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain, {:.1} f11-seeds/chain, {} pipelines held",
-                record.as_secs_f64() * 1000.0 / f64::from(count),
-                drain.as_secs_f64() * 1000.0 / f64::from(count),
-                draws as f64 / f64::from(count),
-                materialised as f64 / f64::from(count),
-                converted as f64 / f64::from(count),
-                seeded as f64 / f64::from(count),
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain, {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held",
+                timing.count,
+                timing.record.as_secs_f64() * 1000.0 / count,
+                timing.drain.as_secs_f64() * 1000.0 / count,
+                timing.draws as f64 / count,
+                timing.materialisations as f64 / count,
+                timing.conversions as f64 / count,
+                timing.f11_seeds as f64 / count,
+                timing.sets as f64 / count,
+                timing.writes as f64 / count,
+                timing.arena_bytes as f64 / count / 1024.0,
+                timing.vertex_hits as f64 / count,
+                timing.vertex_misses as f64 / count,
                 self.state.pipelines.len(),
             );
         }

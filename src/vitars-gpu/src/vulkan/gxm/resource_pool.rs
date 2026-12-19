@@ -34,12 +34,12 @@ pub(super) struct SceneShape {
 
 /// What one scene execution needs from its fixed resources:
 /// the shape, arena/staging/readback buffer bytes, descriptor
-/// counts (uniform, storage, sampled image, sampler) and sets.
+/// counts by pool slot (see `SceneSetPlan`) and sets.
 #[derive(Clone, Copy)]
 pub(super) struct SceneNeeds {
     pub(super) shape: SceneShape,
     pub(super) buffers: [u64; 3],
-    pub(super) descriptors: [u32; 5],
+    pub(super) descriptors: [u32; 7],
     pub(super) sets: u32,
 }
 
@@ -48,7 +48,7 @@ pub(super) struct SceneNeeds {
 pub(super) struct ScenePoolMeta {
     pub(super) shape: SceneShape,
     pub(super) buffers: [u64; 3],
-    pub(super) descriptors: [u32; 5],
+    pub(super) descriptors: [u32; 7],
     pub(super) sets: u32,
 }
 
@@ -350,6 +350,7 @@ pub(super) fn scene_needs(
     planned: &PlannedScene,
     render_pass: vk::RenderPass,
     needs_dest: bool,
+    set_plan: &SceneSetPlan,
 ) -> SceneNeeds {
     let colour_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
         | vk::ImageUsageFlags::TRANSFER_SRC
@@ -384,19 +385,6 @@ pub(super) fn scene_needs(
         ColourStart::LoadCpu(pixels) => pixels.len() as u64,
         ColourStart::Clear(_) | ColourStart::LoadGpu(_) => 0,
     };
-    let buffer_count = |ty: vk::DescriptorType| {
-        planned
-            .draws
-            .iter()
-            .flat_map(|draw| draw.uniforms.iter())
-            .filter(|uniform| uniform.4 == ty)
-            .count() as u32
-    };
-    let image_count: u32 = planned
-        .draws
-        .iter()
-        .map(|draw| draw.textures.len() as u32)
-        .sum();
     let convert_count = planned
         .textures
         .iter()
@@ -437,16 +425,6 @@ pub(super) fn scene_needs(
     // retained image binds directly and no seed image is
     // created for it.
     let seed_sets = (planned.samples > 1 && planned.start.loads()) as u32;
-    let dest_images = if planned.dest_input {
-        0
-    } else {
-        planned.draws.iter().filter(|draw| draw.needs_dest).count() as u32
-    };
-    let dest_inputs = if planned.dest_input {
-        planned.draws.iter().filter(|draw| draw.needs_dest).count() as u32
-    } else {
-        0
-    };
     SceneNeeds {
         shape: SceneShape {
             width: planned.width,
@@ -461,7 +439,7 @@ pub(super) fn scene_needs(
             render_pass,
         },
         buffers: [
-            (planned.arena.len() as u64).max(16),
+            (planned.arena.len() as u64 + set_plan.arena_pad).max(16),
             (planned.staging.len() as u64 + seed_bytes).max(16),
             (if planned.readback {
                 planned.colour.readback_size(planned.width, planned.height)
@@ -471,14 +449,15 @@ pub(super) fn scene_needs(
             .max(scratch_bytes)
             .max(16),
         ],
-        descriptors: [
-            buffer_count(vk::DescriptorType::UNIFORM_BUFFER),
-            buffer_count(vk::DescriptorType::STORAGE_BUFFER),
-            image_count + convert_images + seed_sets + dest_images,
-            image_count,
-            dest_inputs,
-        ],
-        sets: (planned.draws.len() as u32 * 4 + convert_count + seed_sets).max(1),
+        descriptors: {
+            // The set plan counts the draws exact, shared
+            // and deduplicated; conversions and the seed
+            // add their sampled images here.
+            let mut descriptors = set_plan.descriptors;
+            descriptors[2] += convert_images + seed_sets;
+            descriptors
+        },
+        sets: (set_plan.sets + convert_count + seed_sets).max(1),
     }
 }
 
@@ -594,6 +573,8 @@ pub(super) fn create_scene_resources(
         (vk::DescriptorType::SAMPLED_IMAGE, needs.descriptors[2]),
         (vk::DescriptorType::SAMPLER, needs.descriptors[3]),
         (vk::DescriptorType::INPUT_ATTACHMENT, needs.descriptors[4]),
+        (vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, needs.descriptors[5]),
+        (vk::DescriptorType::STORAGE_BUFFER_DYNAMIC, needs.descriptors[6]),
     ]
     .into_iter()
     .filter(|(_, count)| *count > 0)

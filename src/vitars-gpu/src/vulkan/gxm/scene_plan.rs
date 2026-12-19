@@ -773,9 +773,14 @@ impl GxmSceneRenderer {
             if (lanes.div_ceil(4) as u64) * 16 > limits.max_uniform_buffer_range as u64 {
                 return refuse(IneligibleReason::ResourceLimit);
             }
-            let bytes = sa_bytes(source, lanes);
-            let offset = arena_push(&mut planned.arena, &bytes, uniform_align)?;
-            uniforms.push((set, 0, offset, bytes.len() as u64,
+            // The guest's bank, zero-padded or truncated
+            // to the declared lane extent, in place.
+            let len = (lanes.div_ceil(4) as usize) * 16;
+            let offset = arena_reserve(&mut planned.arena, len, uniform_align)?;
+            let take = source.len().min(len);
+            planned.arena[offset as usize..offset as usize + take]
+                .copy_from_slice(&source[..take]);
+            uniforms.push((set, 0, offset, len as u64,
                 vk::DescriptorType::UNIFORM_BUFFER,
             ));
         }
@@ -897,7 +902,7 @@ impl GxmSceneRenderer {
                 *slot = bound.lod_bias;
             }
         }
-        let depth_block: Vec<u8> = [
+        let depth_words = [
             scene.depth_min,
             scene.depth_scale,
             sign,
@@ -910,13 +915,14 @@ impl GxmSceneRenderer {
             window[0],
             window[1],
             window[2],
-        ]
-        .into_iter()
-        .chain(tex_bias)
-        .flat_map(f32::to_le_bytes)
-        .collect();
-        let depth_block_offset = arena_push(&mut planned.arena, &depth_block, uniform_align)?;
-        uniforms.push((3, 0, depth_block_offset, depth_block.len() as u64,
+        ];
+        let depth_block_offset =
+            arena_reserve(&mut planned.arena, 28 * 4, uniform_align)?;
+        for (index, word) in depth_words.into_iter().chain(tex_bias).enumerate() {
+            let at = depth_block_offset as usize + index * 4;
+            planned.arena[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        uniforms.push((3, 0, depth_block_offset, 28 * 4,
             vk::DescriptorType::UNIFORM_BUFFER));
 
         // Textures, in linked sampler order: fragment pairs

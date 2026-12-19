@@ -300,6 +300,17 @@ pub(super) struct InFlight {
     /// sample it before this fence is waited.
     pub(super) colour_ref: Option<ColourRef>,
     pub(super) readback_size: u64,
+    /// Sets, descriptor writes and arena bytes this scene
+    /// spent, for the chain timing line.
+    pub(super) stats: SceneStats,
+}
+
+/// What one scene's recording spent, counted exact.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SceneStats {
+    pub(super) sets: u64,
+    pub(super) writes: u64,
+    pub(super) arena_bytes: u64,
 }
 
 /// Submit every recorded-but-unsubmitted flight in pass order
@@ -401,11 +412,34 @@ impl GxmSceneRenderer {
             device: d.clone(),
             image: None,
         };
+        // The scene's descriptor sets planned whole: shared
+        // per pipeline where dynamic offsets carry them,
+        // texture sets deduplicated, counts exact for the
+        // pool accounting below.
+        let bindings: Vec<DrawBinding> = planned
+            .draws
+            .iter()
+            .map(|draw| {
+                let cached = &self.state.pipelines[draw.pipeline];
+                DrawBinding {
+                    pipeline: draw.pipeline,
+                    dynamic: cached.dynamic,
+                    samplers: (
+                        cached.key.sampler_units.len(),
+                        cached.key.vertex_sampler_units.len(),
+                    ),
+                    uniforms: &draw.uniforms,
+                    textures: &draw.textures,
+                    needs_dest: draw.needs_dest,
+                }
+            })
+            .collect();
+        let set_plan = plan_scene_sets(&bindings, planned.dest_input, planned.arena.len() as u64);
         // The fixed resources come from the pool when a set of
         // this exact shape already drew whole, and are created
         // whole otherwise; either way they are this scene's
         // alone until it recycles or drops them.
-        let needs = scene_needs(&planned, render_pass, needs_dest);
+        let needs = scene_needs(&planned, render_pass, needs_dest, &set_plan);
         let mut res = match self
             .pooled
             .iter()
@@ -836,11 +870,9 @@ impl GxmSceneRenderer {
             None
         };
         // Every descriptor set the scene binds, allocated in
-        // one call and written in one update: per draw, an
-        // allocate and an update apiece was hundreds of driver
-        // calls a frame for state the pool already held.
-        // Layout order: four sets a draw, one a conversion,
-        // one the seed.
+        // one call and written in one update. Layout order:
+        // sets 0, 1 and 3 a group, one a deduplicated
+        // texture set, one a conversion, one the seed.
         let convert_count = planned
             .textures
             .iter()
@@ -850,9 +882,13 @@ impl GxmSceneRenderer {
             })
             .count();
         let mut layouts: Vec<vk::DescriptorSetLayout> =
-            Vec::with_capacity(planned.draws.len() * 4 + convert_count + 1);
-        for draw in &planned.draws {
-            layouts.extend_from_slice(&self.state.pipelines[draw.pipeline].layouts);
+            Vec::with_capacity(set_plan.sets as usize + convert_count + 1);
+        for group in &set_plan.groups {
+            let held = &self.state.pipelines[group.pipeline].layouts;
+            layouts.extend_from_slice(&[held[0], held[1], held[3]]);
+        }
+        for &rep in &set_plan.texture_sets {
+            layouts.push(self.state.pipelines[planned.draws[rep].pipeline].layouts[2]);
         }
         for texture in &planned.textures {
             if let Some(sample) = &texture.depth_sample {
@@ -874,10 +910,27 @@ impl GxmSceneRenderer {
             // at least these sets and descriptors.
             unsafe { d.allocate_descriptor_sets(&set_info) }?
         };
-        let draw_sets: Vec<[vk::DescriptorSet; 4]> = sets
-            .chunks_exact(4)
-            .take(planned.draws.len())
-            .map(|sets| [sets[0], sets[1], sets[2], sets[3]])
+        let group_sets: Vec<[vk::DescriptorSet; 3]> = sets
+            .chunks_exact(3)
+            .take(set_plan.groups.len())
+            .map(|sets| [sets[0], sets[1], sets[2]])
+            .collect();
+        let texture_sets: Vec<vk::DescriptorSet> = sets
+            [set_plan.groups.len() * 3..set_plan.sets as usize]
+            .to_vec();
+        let draw_sets: Vec<[vk::DescriptorSet; 4]> = planned
+            .draws
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let group = group_sets[set_plan.draw_group[index]];
+                [
+                    group[0],
+                    group[1],
+                    texture_sets[set_plan.draw_texture_set[index]],
+                    group[2],
+                ]
+            })
             .collect();
         let mut convert_sets: Vec<Option<(vk::DescriptorSet, vk::Framebuffer)>> =
             Vec::with_capacity(planned.textures.len());
@@ -886,15 +939,18 @@ impl GxmSceneRenderer {
         // capacities are the plan's own counts, so no vec
         // here grows by doubling through a scene's draws.
         let uniform_count: usize =
-            planned.draws.iter().map(|draw| draw.uniforms.len()).sum();
-        let bound_count: usize =
-            planned.draws.iter().map(|draw| draw.textures.len()).sum();
+            set_plan.groups.iter().map(|group| group.bindings.len()).sum();
+        let bound_count: usize = set_plan
+            .texture_sets
+            .iter()
+            .map(|&rep| planned.draws[rep].textures.len())
+            .sum();
         let mut buffer_infos: Vec<vk::DescriptorBufferInfo> =
             Vec::with_capacity(uniform_count);
         let mut image_infos: Vec<vk::DescriptorImageInfo> =
             Vec::with_capacity(bound_count);
-        for draw in &planned.draws {
-            for (_, _, offset, range, _) in &draw.uniforms {
+        for group in &set_plan.groups {
+            for (_, _, offset, range, _) in &group.bindings {
                 buffer_infos.push(
                     vk::DescriptorBufferInfo::default()
                         .buffer(res.arena_buffer)
@@ -902,7 +958,9 @@ impl GxmSceneRenderer {
                         .range(*range),
                 );
             }
-            for (_, texture, sampler) in &draw.textures {
+        }
+        for &rep in &set_plan.texture_sets {
+            for (_, texture, sampler) in &planned.draws[rep].textures {
                 image_infos.push(
                     vk::DescriptorImageInfo::default()
                         .sampler(*sampler)
@@ -931,7 +989,7 @@ impl GxmSceneRenderer {
             Vec::with_capacity(convert_count * 2);
         let mut convert_writes: Vec<(vk::DescriptorSet, u32, usize)> =
             Vec::with_capacity(convert_count * 2);
-        let mut next_set = planned.draws.len() * 4;
+        let mut next_set = set_plan.sets as usize;
         for (index, texture) in planned.textures.iter().enumerate() {
             if let Some(ColourSamplePlan::Shader {
                 source, convert, ..
@@ -1032,45 +1090,28 @@ impl GxmSceneRenderer {
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let seed_set = seed_pipeline.map(|index| (index, sets[next_set]));
         let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(
-            uniform_count
-                + bound_count * 2
-                + planned.draws.iter().filter(|draw| draw.needs_dest).count()
+            set_plan.writes as usize
                 + convert_writes.len()
                 + usize::from(seed_set.is_some()),
         );
-        let (mut buffer_at, mut image_at) = (0usize, 0usize);
-        for (draw, sets) in planned.draws.iter().zip(&draw_sets) {
-            for (set, binding, _, _, ty) in &draw.uniforms {
+        let mut buffer_at = 0usize;
+        for (group, sets) in set_plan.groups.iter().zip(&group_sets) {
+            for (set, binding, _, _, ty) in &group.bindings {
+                // Group sets are 0, 1 and 3 in that order.
+                let slot = if *set == 3 { 2 } else { *set as usize };
                 writes.push(
                     vk::WriteDescriptorSet::default()
-                        .dst_set(sets[*set as usize])
+                        .dst_set(sets[slot])
                         .dst_binding(*binding)
                         .descriptor_type(*ty)
                         .buffer_info(std::slice::from_ref(&buffer_infos[buffer_at])),
                 );
                 buffer_at += 1;
             }
-            for (binding, _, _) in &draw.textures {
+            if group.needs_dest {
                 writes.push(
                     vk::WriteDescriptorSet::default()
                         .dst_set(sets[2])
-                        .dst_binding(*binding)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(std::slice::from_ref(&image_infos[image_at])),
-                );
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(sets[2])
-                        .dst_binding(binding + 1)
-                        .descriptor_type(vk::DescriptorType::SAMPLER)
-                        .image_info(std::slice::from_ref(&image_infos[image_at])),
-                );
-                image_at += 1;
-            }
-            if draw.needs_dest {
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(sets[3])
                         .dst_binding(1)
                         .descriptor_type(if planned.dest_input {
                             vk::DescriptorType::INPUT_ATTACHMENT
@@ -1081,6 +1122,27 @@ impl GxmSceneRenderer {
                 );
             }
         }
+        let mut image_at = 0usize;
+        for (&rep, set) in set_plan.texture_sets.iter().zip(&texture_sets) {
+            for (binding, _, _) in &planned.draws[rep].textures {
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(*set)
+                        .dst_binding(*binding)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(std::slice::from_ref(&image_infos[image_at])),
+                );
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(*set)
+                        .dst_binding(binding + 1)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(std::slice::from_ref(&image_infos[image_at])),
+                );
+                image_at += 1;
+            }
+        }
+        debug_assert_eq!(writes.len(), set_plan.writes as usize);
         for (set, binding, info) in &convert_writes {
             writes.push(
                 vk::WriteDescriptorSet::default()
@@ -1164,6 +1226,7 @@ impl GxmSceneRenderer {
             depth_attachment,
             command,
             &draw_sets,
+            &set_plan.offsets,
             &convert_sets,
             seed_offset,
             store_image,
@@ -1185,7 +1248,13 @@ impl GxmSceneRenderer {
             .as_ref()
             .map(|image| image.reference(planned.guest_format))
             .or(adopted_colour);
+        let stats = SceneStats {
+            sets: sets.len() as u64,
+            writes: writes.len() as u64,
+            arena_bytes: planned.arena.len() as u64,
+        };
         Ok(InFlight {
+            stats,
             planned,
             res,
             staged,
@@ -1212,6 +1281,7 @@ impl GxmSceneRenderer {
             mut staged_colour,
             colour_ref: _,
             readback_size,
+            stats: _,
         } = flight;
         let d = device.handle().clone();
         if !res.submitted {
@@ -1437,6 +1507,7 @@ impl GxmSceneRenderer {
         depth_attachment: vk::Image,
         command: vk::CommandBuffer,
         draw_sets: &[[vk::DescriptorSet; 4]],
+        draw_offsets: &[([u32; 5], usize)],
         convert_sets: &[Option<(vk::DescriptorSet, vk::Framebuffer)>],
         seed_offset: u64,
         store_image: Option<vk::Image>,
@@ -1591,16 +1662,33 @@ impl GxmSceneRenderer {
                         vk::AccessFlags::TRANSFER_WRITE,
                     );
                 }
+                // Sources rest in transfer-source layout,
+                // their writes made visible by the writer's
+                // store barrier: reads here need no barrier
+                // against each other. Copies paint in pass
+                // order only where their scratch spans
+                // overlap; disjoint writes commute, and the
+                // write-to-read barrier below subsumes the
+                // last copy's ordering.
+                let mut written: Vec<(u64, u64)> = Vec::new();
                 for copy in copies {
-                    colour_barrier(
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::AccessFlags::TRANSFER_READ,
-                        vk::AccessFlags::TRANSFER_READ,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        copy.source.image,
+                    let span = (
+                        copy.shift,
+                        copy.shift
+                            + u64::from(copy.rows)
+                                * u64::from(copy.pitch_px)
+                                * u64::from(copy.guest_bpp),
                     );
+                    if written
+                        .iter()
+                        .any(|held| span.0 < held.1 && held.0 < span.1)
+                    {
+                        buffer_barrier(
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                        );
+                    }
+                    written.push(span);
                     d.cmd_copy_image_to_buffer(
                         command,
                         copy.source.image,
@@ -1621,10 +1709,6 @@ impl GxmSceneRenderer {
                                 height: copy.rows,
                                 depth: 1,
                             })],
-                    );
-                    buffer_barrier(
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::AccessFlags::TRANSFER_WRITE,
                     );
                 }
                 buffer_barrier(
@@ -1959,18 +2043,9 @@ impl GxmSceneRenderer {
                 match &planned.start {
                     ColourStart::LoadGpu(colour) => {
                         // The retained image rests in
-                        // transfer-source layout; this states
-                        // its store copy's write against the
-                        // seed copy's read across submissions.
-                        colour_barrier(
-                            vk::PipelineStageFlags::TRANSFER,
-                            vk::PipelineStageFlags::TRANSFER,
-                            vk::AccessFlags::TRANSFER_READ,
-                            vk::AccessFlags::TRANSFER_READ,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            colour.image,
-                        );
+                        // transfer-source layout, its store
+                        // barrier having made the write
+                        // visible to this read.
                         d.cmd_copy_image(
                             command,
                             colour.image,
@@ -2378,10 +2453,14 @@ impl GxmSceneRenderer {
             // through one pipeline at one viewport rebinds
             // only its descriptor sets and buffers.
             let mut bound_pipeline: Option<usize> = None;
+            let mut bound_sets: Option<(usize, [vk::DescriptorSet; 4], [u32; 5], usize)> = None;
+            let mut bound_buffers: Option<(u64, u64, vk::IndexType)> = None;
             let mut bound_viewport: Option<[u32; 6]> = None;
             let mut bound_scissor: Option<vk::Rect2D> = None;
             let mut bound_stencil: Option<(u32, u32)> = None;
-            for (draw, sets) in planned.draws.iter().zip(draw_sets) {
+            for ((draw, sets), offsets) in
+                planned.draws.iter().zip(draw_sets).zip(draw_offsets)
+            {
                 if draw.needs_dest && planned.dest_input {
                     // The input attachment reads the colour
                     // earlier draws wrote, in tile memory: a
@@ -2533,14 +2612,40 @@ impl GxmSceneRenderer {
                     );
                     bound_pipeline = Some(draw.pipeline);
                 }
-                d.cmd_bind_descriptor_sets(
-                    command,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    cached.layout,
-                    0,
-                    sets,
-                    &[],
-                );
+                // Shared sets rebind only where a handle or
+                // a dynamic offset moved; a lone texture-set
+                // change binds set 2 alone.
+                let bound = (draw.pipeline, *sets, offsets.0, offsets.1);
+                if bound_sets != Some(bound) {
+                    let texture_only = bound_sets.is_some_and(|held| {
+                        held.0 == bound.0
+                            && held.1[0] == bound.1[0]
+                            && held.1[1] == bound.1[1]
+                            && held.1[3] == bound.1[3]
+                            && held.2 == bound.2
+                            && held.3 == bound.3
+                    });
+                    if texture_only {
+                        d.cmd_bind_descriptor_sets(
+                            command,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            cached.layout,
+                            2,
+                            &sets[2..3],
+                            &[],
+                        );
+                    } else {
+                        d.cmd_bind_descriptor_sets(
+                            command,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            cached.layout,
+                            0,
+                            sets,
+                            &offsets.0[..offsets.1],
+                        );
+                    }
+                    bound_sets = Some(bound);
+                }
                 let viewport = [
                     draw.viewport.x.to_bits(),
                     draw.viewport.y.to_bits(),
@@ -2570,13 +2675,22 @@ impl GxmSceneRenderer {
                     );
                     bound_stencil = Some(draw.stencil_refs);
                 }
-                d.cmd_bind_vertex_buffers(command, 0, &[res.arena_buffer], &[draw.vertex_offset]);
-                d.cmd_bind_index_buffer(
-                    command,
-                    res.arena_buffer,
-                    draw.index_offset,
-                    draw.index_type,
-                );
+                let buffers = (draw.vertex_offset, draw.index_offset, draw.index_type);
+                if bound_buffers != Some(buffers) {
+                    d.cmd_bind_vertex_buffers(
+                        command,
+                        0,
+                        &[res.arena_buffer],
+                        &[draw.vertex_offset],
+                    );
+                    d.cmd_bind_index_buffer(
+                        command,
+                        res.arena_buffer,
+                        draw.index_offset,
+                        draw.index_type,
+                    );
+                    bound_buffers = Some(buffers);
+                }
                 d.cmd_draw_indexed(command, draw.index_count, 1, 0, 0, 0);
                 dest_dirty = true;
             }

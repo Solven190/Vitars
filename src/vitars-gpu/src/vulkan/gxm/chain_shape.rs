@@ -1167,12 +1167,17 @@ pub(super) fn arena_push(arena: &mut Vec<u8>, bytes: &[u8], align: usize) -> Pla
     Ok(offset as u64)
 }
 
-/// SA uniform bytes: the guest's bank, zero-padded or truncated to the
-/// declared lane extent.
-pub(super) fn sa_bytes(source: &[u8], lanes: u32) -> Vec<u8> {
-    let bytes = (lanes.div_ceil(4) as usize) * 16;
-    let mut out = vec![0u8; bytes];
-    let take = source.len().min(bytes);
-    out[..take].copy_from_slice(&source[..take]);
-    out
+/// Reserve `len` zeroed bytes in an arena at `align`,
+/// returning the offset: uniform blocks written in place
+/// instead of through a temporary vector a draw.
+pub(super) fn arena_reserve(arena: &mut Vec<u8>, len: usize, align: usize) -> PlanResult<u64> {
+    let offset = arena.len().next_multiple_of(align.max(1));
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
+    if end > 512 * 1024 * 1024 {
+        return refuse(IneligibleReason::ResourceLimit);
+    }
+    arena.resize(end, 0);
+    Ok(offset as u64)
 }

@@ -755,6 +755,9 @@ impl PipelineKey {
 
 pub(super) struct CachedPipeline {
     pub(super) key: PipelineKey,
+    /// Sets 0, 1 and 3 bind buffers dynamically, so draws
+    /// through this pipeline can share them per scene.
+    pub(super) dynamic: bool,
     pub(super) layouts: [vk::DescriptorSetLayout; 4],
     pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,

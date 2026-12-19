@@ -351,6 +351,7 @@ mod chain_draw;
 mod chain_shape;
 mod colour_convert;
 mod depth_plan;
+mod descriptor_sets;
 mod dest_input;
 mod mem_window;
 mod pipeline_cache;
@@ -367,6 +368,7 @@ use chain_shape::*;
 use colour_convert::colour_convert_pipeline;
 #[cfg(test)]
 use colour_convert::colour_convert_wgsl;
+use descriptor_sets::*;
 use dest_input::*;
 use mem_window::*;
 use pipeline_cache::*;
@@ -377,6 +379,23 @@ use state::*;
 use target_sample::*;
 use texture_cache::*;
 use vertex_cache::VertexCache;
+
+/// Accumulated chain counters for the timing line.
+#[derive(Default)]
+struct ChainTiming {
+    count: u32,
+    record: std::time::Duration,
+    drain: std::time::Duration,
+    draws: u64,
+    materialisations: u64,
+    conversions: u64,
+    f11_seeds: u64,
+    sets: u64,
+    writes: u64,
+    arena_bytes: u64,
+    vertex_hits: u64,
+    vertex_misses: u64,
+}
 
 /// Draws eligible GXM scenes on direct Vulkan pipelines, keeping the
 /// pipeline cache, sampler cache and clip verdict across scenes. The
@@ -400,21 +419,11 @@ pub struct GxmSceneRenderer {
     /// Converted images kept for reuse by exact shape, so
     /// a steady chain creates none a frame.
     convert_pool: Vec<ConvertedImage>,
-    /// Chain timing split over the last chains: count,
-    /// planning/recording, final fence drain, draws,
-    /// materialisations, GPU conversions and F11 seeds.
-    /// Logged every 30 chains so a phone log proves
-    /// whether draw time is CPU recording or GPU
-    /// execution, and what still crosses to the CPU.
-    chain_timing: (
-        u32,
-        std::time::Duration,
-        std::time::Duration,
-        u64,
-        u64,
-        u64,
-        u64,
-    ),
+    /// Chain timing split over the last chains, logged
+    /// every 30 so a phone log proves whether draw time
+    /// is CPU recording or GPU execution, and what the
+    /// recording spent on sets, writes and arena bytes.
+    chain_timing: ChainTiming,
 }
 
 impl Drop for GxmSceneRenderer {

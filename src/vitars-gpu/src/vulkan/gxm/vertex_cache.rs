@@ -56,6 +56,8 @@ pub(super) struct VertexCache {
     repacked: HashMap<RepackKey, RepackEntry>,
     clamped: HashMap<ClampKey, ClampEntry>,
     bytes: usize,
+    hits: u64,
+    misses: u64,
 }
 
 impl VertexCache {
@@ -64,7 +66,14 @@ impl VertexCache {
             repacked: HashMap::new(),
             clamped: HashMap::new(),
             bytes: 0,
+            hits: 0,
+            misses: 0,
         }
+    }
+
+    /// Lookup hits and misses over both caches.
+    pub(super) fn stats(&self) -> (u64, u64) {
+        (self.hits, self.misses)
     }
 
     fn room(&mut self, adding: usize) {
@@ -92,8 +101,10 @@ impl VertexCache {
         };
         if let Some(entry) = self.repacked.get(&key) {
             debug_assert!(Arc::ptr_eq(&entry.source, source));
+            self.hits += 1;
             return entry.packed.clone();
         }
+        self.misses += 1;
         let packed: Arc<[u8]> = build().into();
         self.room(packed.len());
         if packed.len() <= VERTEX_CACHE_CAP {
@@ -126,8 +137,10 @@ impl VertexCache {
         };
         if let Some(entry) = self.clamped.get(&key) {
             debug_assert!(Arc::ptr_eq(&entry.source, source));
+            self.hits += 1;
             return (entry.clamped.clone(), entry.any_clamped);
         }
+        self.misses += 1;
         let (clamped, any_clamped) = build();
         let clamped: Arc<[u8]> = clamped.into();
         self.room(clamped.len());

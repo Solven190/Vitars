@@ -72,11 +72,22 @@ impl GxmSceneRenderer {
         };
         let d = device.handle().clone();
 
+        // Dynamic buffer descriptors where the device
+        // carries the counts a set needs (two uniform, one
+        // storage): the shader declares the same blocks,
+        // only the layout type and bind offsets change.
+        let limits = device.limits();
+        let dynamic = limits.max_descriptor_set_uniform_buffers_dynamic >= 2
+            && limits.max_descriptor_set_storage_buffers_dynamic >= 1;
         let mut layouts = [vk::DescriptorSetLayout::null(); 4];
         let mut module = vk::ShaderModule::null();
         let mut layout = vk::PipelineLayout::null();
         let built = (|| -> PlanResult<vk::Pipeline> {
-            let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+            let uniform = if dynamic {
+                vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+            } else {
+                vk::DescriptorType::UNIFORM_BUFFER
+            };
             let vertex = vk::ShaderStageFlags::VERTEX;
             let fragment = vk::ShaderStageFlags::FRAGMENT;
             // Set 0/1: the stage's SA uniform at binding 0 when
@@ -92,10 +103,14 @@ impl GxmSceneRenderer {
                     bindings.push((
                         1,
                         if storage {
-                            vk::DescriptorType::STORAGE_BUFFER
-                } else {
+                            if dynamic {
+                                vk::DescriptorType::STORAGE_BUFFER_DYNAMIC
+                            } else {
+                                vk::DescriptorType::STORAGE_BUFFER
+                            }
+                        } else {
                             uniform
-                },
+                        },
                         stage,
                     ));
                 }
@@ -355,6 +370,7 @@ impl GxmSceneRenderer {
             Ok(pipeline) => {
                 self.state.pipelines.push(CachedPipeline {
                     key,
+                    dynamic,
                     layouts,
                     module,
                     layout,
