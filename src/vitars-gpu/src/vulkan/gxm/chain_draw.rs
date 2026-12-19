@@ -41,6 +41,7 @@ impl GxmSceneRenderer {
             convert_pool: Vec::new(),
             graveyard: Graveyard::default(),
             chain_timing: ChainTiming::default(),
+            chain_pending: false,
         }
     }
 
@@ -78,6 +79,11 @@ impl GxmSceneRenderer {
         scene: &RenderScene,
         clear: [f32; 4],
     ) -> Result<GxmSceneOutcome, VulkanError> {
+        if self.chain_pending {
+            return Err(VulkanError::InvalidDraw(
+                "scene drawn while a submitted chain is unfinished",
+            ));
+        }
         // No chain is in flight at a scene begin, so the
         // graveyard empties and a full pipeline or sampler
         // cache clears here instead of mid-chain.
@@ -642,6 +648,37 @@ impl GxmSceneRenderer {
         clear: [f32; 4],
         depth_writeback_texels: u32,
     ) -> Result<GxmChainOutcome, VulkanError> {
+        match self.submit_chain(device, scenes, clear, depth_writeback_texels)? {
+            ChainSubmission::Drawn(pending) => Ok(GxmChainOutcome::Drawn(
+                self.finish_chain(device, pending, false)?,
+            )),
+            ChainSubmission::Ineligible(reason) => Ok(GxmChainOutcome::Ineligible(reason)),
+        }
+    }
+
+    /// `draw_chain` up to submission: every pass recorded
+    /// and submitted, the fence wait, readbacks and commit
+    /// left to [`Self::finish_chain`]. The caller may hold
+    /// a deferrable chain across the guest's next frame so
+    /// the GPU work overlaps it, presenting the predicted
+    /// final image meanwhile; a chain the gate refuses
+    /// finishes at once, exactly as `draw_chain` always
+    /// has. One chain may be unfinished at a time: a
+    /// second submit, or a scene draw, refuses until the
+    /// held chain finishes, because the surface stores,
+    /// caches and graveyard are one chain's state.
+    pub fn submit_chain(
+        &mut self,
+        device: &Device,
+        scenes: &[RenderScene],
+        clear: [f32; 4],
+        depth_writeback_texels: u32,
+    ) -> Result<ChainSubmission, VulkanError> {
+        if self.chain_pending {
+            return Err(VulkanError::InvalidDraw(
+                "chain submitted while the previous chain is unfinished",
+            ));
+        }
         // No chain is in flight at a chain begin, so the
         // graveyard empties and a full pipeline or sampler
         // cache clears here instead of mid-chain.
@@ -689,11 +726,11 @@ impl GxmSceneRenderer {
         };
         if scenes.is_empty() || !named.last().is_some_and(&draws) {
             self.invalidate_chain(named);
-            return Ok(GxmChainOutcome::Ineligible(IneligibleReason::ChainShape));
+            return Ok(ChainSubmission::Ineligible(IneligibleReason::ChainShape));
         }
         if let Err(reason) = chain_shape(scenes) {
             self.invalidate_chain(scenes);
-            return Ok(GxmChainOutcome::Ineligible(reason));
+            return Ok(ChainSubmission::Ineligible(reason));
         }
         let final_addr = scenes
             .last()
@@ -823,6 +860,8 @@ impl GxmSceneRenderer {
         ));
         let materialisations = std::cell::Cell::new(0u64);
         let conversions = std::cell::Cell::new(0u64);
+        let shader_conversions = std::cell::Cell::new(0u64);
+        let byte_conversions = std::cell::Cell::new(0u64);
         let f11_seeds = std::cell::Cell::new(0u64);
         let scene_stats = std::cell::Cell::new(SceneStats::default());
         let vertex_before = self.state.vertices.stats();
@@ -884,7 +923,7 @@ impl GxmSceneRenderer {
                     }
                     self.recycle_live(&mut live);
                     self.invalidate_chain(scenes);
-                    return Ok(GxmChainOutcome::Ineligible(reason));
+                    return Ok(ChainSubmission::Ineligible(reason));
                 }
                 Err(PlanError::Vulkan(error)) => {
                     let _ =
@@ -949,6 +988,15 @@ impl GxmSceneRenderer {
                     };
                     if fresh {
                         conversions.set(conversions.get() + 1);
+                        match bind {
+                            SampleBind::Convert(ConvertBind::Shader { .. }) => {
+                                shader_conversions.set(shader_conversions.get() + 1);
+                            }
+                            SampleBind::Convert(ConvertBind::Byte { .. }) => {
+                                byte_conversions.set(byte_conversions.get() + 1);
+                            }
+                            SampleBind::Direct(_) => {}
+                        }
                     }
                 }
             }
@@ -1082,7 +1130,7 @@ impl GxmSceneRenderer {
                     }
                     self.recycle_live(&mut live);
                     self.invalidate_chain(scenes);
-                    return Ok(GxmChainOutcome::Ineligible(reason));
+                    return Ok(ChainSubmission::Ineligible(reason));
                 }
                 Err(error) => {
                     let _ =
@@ -1095,171 +1143,102 @@ impl GxmSceneRenderer {
             plan_submit_time += plan_submit_started.elapsed();
         }
         let recorded = record_started.elapsed();
-        let drain_started = std::time::Instant::now();
-        if let Err(error) =
-            self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
-        {
-            self.recycle_live(&mut live);
-            self.invalidate_chain(scenes);
-            return Err(error);
-        }
-        let timing = &mut self.chain_timing;
-        timing.count += 1;
-        timing.record += recorded;
-        timing.drain += drain_started.elapsed();
-        timing.substitute += substitute_time;
-        timing.plan_submit += plan_submit_time;
-        timing.draws += scenes.iter().map(|scene| scene.draws.len() as u64).sum::<u64>();
-        timing.materialisations += materialisations.get();
-        timing.conversions += conversions.get();
-        timing.f11_seeds += f11_seeds.get();
-        let stats = scene_stats.get();
-        timing.sets += stats.sets;
-        timing.writes += stats.writes;
-        timing.arena_bytes += stats.arena_bytes;
-        let vertex_after = self.state.vertices.stats();
-        timing.vertex_hits += vertex_after.0 - vertex_before.0;
-        timing.vertex_misses += vertex_after.1 - vertex_before.1;
-        if timing.count >= 30 {
-            let timing = std::mem::take(&mut self.chain_timing);
-            let count = f64::from(timing.count);
-            tracing::info!(
-                target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain, {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB, substitute {:.1}ms plan+submit {:.1}ms mid-drain {:.1}ms {:.1} mid-drains/chain",
-                timing.count,
-                timing.record.as_secs_f64() * 1000.0 / count,
-                timing.drain.as_secs_f64() * 1000.0 / count,
-                timing.draws as f64 / count,
-                timing.materialisations as f64 / count,
-                timing.conversions as f64 / count,
-                timing.f11_seeds as f64 / count,
-                timing.sets as f64 / count,
-                timing.writes as f64 / count,
-                timing.arena_bytes as f64 / count / 1024.0,
-                timing.vertex_hits as f64 / count,
-                timing.vertex_misses as f64 / count,
-                self.state.pipelines.len(),
-                self.state.vertices.gpu_bytes() / 1024,
-                timing.substitute.as_secs_f64() * 1000.0 / count,
-                timing.plan_submit.as_secs_f64() * 1000.0 / count,
-                timing.mid_drain.as_secs_f64() * 1000.0 / count,
-                timing.mid_drains as f64 / count,
-            );
-        }
-        // Stored depth-stencil small enough for a CPU reader
-        // is read back for guest memory before anything
-        // commits, latest store only: a later pass writing
-        // colour or depth over either plane is the surface's
-        // final contents, not this store. Reading first means
-        // the retained cap can never evict the surface under
-        // the readback, and a readback error invalidates the
-        // chain like any other.
-        let zls_on = crate::gpu_state::zls_on();
-        for index in 0..scenes.len() {
-            let Some(plan) = depth_writeback_plan(&scenes[index], zls_on, depth_writeback_texels)
-            else {
-                continue;
-            };
-            if depth_writeback_superseded(&scenes[index + 1..], zls_on, &plan) {
-                continue;
-            }
-            match self.read_depth_writeback(device, plan) {
-                Ok(writeback) => targets[index].depth_writeback = writeback,
-                Err(error) => {
-                    self.recycle_live(&mut live);
-                    self.invalidate_chain(scenes);
-                    return Err(error);
-                }
-            }
-        }
-        // The whole chain drew: only now do its standing
-        // images become the retained surfaces, in pass order
-        // so a composed target's latest image is the one kept
-        // and cap eviction can never fire under a live frame.
-        // An image a depth store superseded is not recorded
-        // even when a later colour write retired that store
-        // before commit: recording it would resurrect colour
-        // the depth write already replaced. Each record
-        // retires committed depth its target overwrites; the
-        // depth commit behind them retires retained colour
-        // in turn, so the later write of the two kinds is
-        // the one retained.
-        // An in-place composition rendered into its source
-        // slot's image: ownership moves to the composing
-        // slot and the source records nothing, so the image
-        // is recorded once, as the latest surface.
-        for index in 0..live.len() {
-            if let Some(source) = live[index].adopted_from.take() {
-                live[index].owned = live[source].owned.take();
-                live[source].standing = false;
-            }
-        }
-        let destroy_device = self.state.device.clone();
-        let mut destroy = |image: DepthImage| image.destroy(&destroy_device);
-        let mut destroy_colour =
-            colour_recycler(&mut self.colour_pool, destroy_device.clone());
-        for ((scene, drawn), slot) in scenes.iter().zip(&targets).zip(&mut live) {
-            if !slot.standing {
-                if let Some(image) = slot.owned.take() {
-                    destroy_colour(image);
-                }
-                continue;
-            }
-            let target = scene.target.as_ref().expect("chain shape checked");
-            let cpu = slot
-                .cpu
-                .clone()
-                .or_else(||
-                (!drawn.rgba.is_empty()).then(|| drawn.rgba.clone())
-            );
-            let bytes = ColourKind::of(target).readback_size(target.width, target.height)
-                as usize;
-            debug_assert!(slot.owned.is_some() || cpu.is_some());
-            record_colour(
-                &mut self.state.retained,
-                &mut self.state.depth,
-                retained_key(target),
-                slot.owned.take(),
-                cpu,
-                bytes,
-                &mut destroy,
-                &mut destroy_colour,
-            );
-        }
-        drop(destroy_colour);
-        self.commit_pending_depth();
-        // The final picture, still on the GPU, when its
-        // retained image survived commit standing and
-        // sampleable. Commit may have retired it (a depth
-        // store over it, the cap): then the caller falls
-        // back to the readback bytes, which is why a
-        // non-standing final kept its readback above only
-        // through the small-writeback rule - a superseded
-        // final with no readback and no image would leave
-        // no picture, so it is checked here against the
-        // retained store rather than assumed.
-        if presentable
-            && let Some(last) = targets.last_mut()
-            && last.rgba.is_empty()
-        {
-            let key = scenes
+        let flights = flights.into_inner();
+        // The final picture as submission already knows it:
+        // the last pass's retained image, which the present
+        // quad may sample queued behind the chain on the
+        // same queue. Only a presentable final predicts;
+        // anything else keeps the readback picture the
+        // synchronous finish produces.
+        let predicted = if presentable {
+            flights
                 .last()
-                .and_then(|scene| scene.target.as_ref())
-                .map(retained_key);
-            if let Some(gpu) = key
-                .and_then(|key| self.state.retained.images.get(&key))
-                .and_then(|entry| entry.gpu.as_ref())
-                .filter(|gpu| gpu.present_view != vk::ImageView::null() && gpu.initialized)
-            {
-                last.final_image = Some(GxmFinalImage {
-                    image: gpu.image,
-                    view: gpu.present_view,
-                    width: gpu.width,
-                    height: gpu.height,
-                });
+                .and_then(|(_, flight)| flight.colour_ref)
+                .filter(|colour| colour.present_view != vk::ImageView::null())
+                .map(|colour| GxmFinalImage {
+                    image: colour.image,
+                    view: colour.present_view,
+                    width: colour.width,
+                    height: colour.height,
+                })
+        } else {
+            None
+        };
+        // Depth writebacks planned whole now, so the finish
+        // needs no scene: the gate reads the raw plans, the
+        // finish the ones no later pass superseded.
+        let zls_on = crate::gpu_state::zls_on();
+        let raw_depth_plans: Vec<Option<DepthWritebackPlan>> = scenes
+            .iter()
+            .map(|scene| depth_writeback_plan(scene, zls_on, depth_writeback_texels))
+            .collect();
+        let depth_plans: Vec<Option<DepthWritebackPlan>> = raw_depth_plans
+            .iter()
+            .enumerate()
+            .map(|(index, plan)| {
+                plan.filter(|plan| {
+                    !depth_writeback_superseded(&scenes[index + 1..], zls_on, plan)
+                })
+            })
+            .collect();
+        // What the commit will record, in bytes: standing
+        // slots only, an adopted source's ownership moving
+        // to its composing slot as the commit spells it.
+        let mut standing: Vec<bool> = live.iter().map(|slot| slot.standing).collect();
+        for slot in &live {
+            if let Some(source) = slot.adopted_from {
+                standing[source] = false;
             }
         }
-        Ok(GxmChainOutcome::Drawn(targets))
+        let record_bytes: usize = scenes
+            .iter()
+            .zip(&standing)
+            .filter(|(_, standing)| **standing)
+            .map(|(scene, _)| {
+                let target = scene.target.as_ref().expect("chain shape checked");
+                ColourKind::of(target).readback_size(target.width, target.height) as usize
+            })
+            .sum();
+        let refusal = defer_refusal(
+            presentable,
+            predicted.is_some(),
+            &readbacks,
+            raw_depth_plans.iter().any(Option::is_some),
+            self.state.retained.bytes,
+            record_bytes,
+        );
+        if let Some(reason) = refusal {
+            note_once(format!("chain deferral refused: {}", reason.as_str()));
+        }
+        let stats = scene_stats.get();
+        let vertex_after = self.state.vertices.stats();
+        self.chain_pending = true;
+        Ok(ChainSubmission::Drawn(PendingChain {
+            flights,
+            targets,
+            live,
+            metas: scenes.iter().map(ChainSceneMeta::of).collect(),
+            depth_plans,
+            presentable,
+            predicted,
+            refusal,
+            timing: PendingTiming {
+                record: recorded,
+                substitute: substitute_time,
+                plan_submit: plan_submit_time,
+                draws: scenes.iter().map(|scene| scene.draws.len() as u64).sum(),
+                materialisations: materialisations.get(),
+                conversions: conversions.get(),
+                shader_conversions: shader_conversions.get(),
+                byte_conversions: byte_conversions.get(),
+                f11_seeds: f11_seeds.get(),
+                sets: stats.sets,
+                writes: stats.writes,
+                arena_bytes: stats.arena_bytes,
+                vertex_hits: vertex_after.0 - vertex_before.0,
+                vertex_misses: vertex_after.1 - vertex_before.1,
+            },
+        }))
     }
 
     /// The colour start of one chain pass: the latest live
@@ -1324,12 +1303,20 @@ impl GxmSceneRenderer {
     /// invalidating retained colour and depth alike, and its
     /// staged depth stores are discarded uncommitted.
     pub(super) fn invalidate_chain(&mut self, scenes: &[RenderScene]) {
+        let metas: Vec<ChainSceneMeta> = scenes.iter().map(ChainSceneMeta::of).collect();
+        self.invalidate_metas(&metas);
+    }
+
+    /// `invalidate_chain` over the slim scene metadata a
+    /// submitted chain carries to its finish, where the
+    /// scenes themselves are gone.
+    pub(super) fn invalidate_metas(&mut self, metas: &[ChainSceneMeta]) {
         let device = self.state.device.clone();
         let mut destroy = |image: DepthImage| image.destroy(&device);
         let mut destroy_colour = colour_recycler(&mut self.colour_pool, device.clone());
         self.state.pending_depth.discard(&mut destroy);
         self.state.sampled_depth.discard(&mut destroy);
-        for scene in scenes {
+        for scene in metas {
             if let Some(target) = &scene.target {
                 self.state.retained.invalidate(target, &mut destroy_colour);
                 let range =

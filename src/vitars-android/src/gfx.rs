@@ -32,8 +32,8 @@ use vitars_core::capture::{DisplayFrame, Scene};
 use vitars_core::software_rasterizer::RenderSceneBuilder;
 use vitars_gpu::present_scale::Scaler;
 use vitars_gpu::vulkan::{
-    GxmChainOutcome, GxmChainTarget, GxmFinalImage, GxmSceneRenderer, IneligibleReason, PresentOutcome,
-    PresentTransform, Presentation, SceneVertex,
+    ChainSubmission, GxmChainTarget, GxmFinalImage, GxmSceneRenderer, IneligibleReason, PendingChain,
+    PresentOutcome, PresentTransform, Presentation, SceneVertex,
 };
 use vitars_gpu::{depth_format, device_limits, note_device_error, wanted_features};
 use vitars_native::{GeneralRenderer, apply_rtt_writebacks};
@@ -721,6 +721,7 @@ impl Gfx {
                 // survive into a backend that has no wgpu device.
                 *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 Ok(Gfx::Vulkan(Box::new(VulkanGfx {
+                    pending: None,
                     scene_renderer: Some(scene_renderer),
                     presentation: Some(presentation),
                     window,
@@ -901,6 +902,16 @@ impl Gfx {
         );
         let (window, width, height, scaling) = (gfx.window, gfx.width, gfx.height, gfx.scaling);
         let renderer = gfx.renderer.clone();
+        // A held chain finishes before its renderer and
+        // device go; its frame already presented, so the
+        // wgpu present below is this frame only, never a
+        // double present of the held one.
+        if let Err(why) = gfx.finish_pending(write_guest) {
+            tracing::warn!(
+                target: "vitars::gxm",
+                "held Vulkan chain finish failed before fallback ({why})"
+            );
+        }
         // The scene renderer's caches go before the device they were
         // created on, and the swapchain before the wgpu surface
         // exists; the window reference itself is handed over, not
@@ -970,6 +981,12 @@ impl Gfx {
 /// part software. The latest picture is retained for scene-less
 /// presents.
 pub(crate) struct VulkanGfx {
+    /// A drawn chain held across the guest's next frame:
+    /// submitted whole, its picture already presenting from
+    /// the predicted final image, its fence and commit owed
+    /// at the next present. Declared first so a drop idles
+    /// its flights before the renderer and device go.
+    pending: Option<PendingChain>,
     /// The eligible-scene renderer, retained across frames and
     /// swapchain recreations so its pipeline and sampler caches
     /// persist; its caches name the presentation's device, so it is
@@ -1032,7 +1049,13 @@ impl VulkanGfx {
         self.presented = None;
         let (width, height) = (width.max(1), height.max(1));
         if width == self.width && height == self.height {
+            // The shell resizes at the same size every
+            // present; only a real change recreates the
+            // swapchain and owes the held chain its finish.
             return;
+        }
+        if let Err(why) = self.finish_pending_quiet() {
+            self.broken = Some(why);
         }
         self.width = width;
         self.height = height;
@@ -1048,6 +1071,12 @@ impl VulkanGfx {
 
     fn release(&mut self) {
         self.presented = None;
+        if let Err(why) = self.finish_pending_quiet() {
+            tracing::warn!(
+                target: "vitars::gxm",
+                "held Vulkan chain finish failed at release ({why})"
+            );
+        }
         // The scene renderer's caches go before the device they were
         // created on, and the presentation and its swapchain before
         // the window reference the caller took is released.
@@ -1069,6 +1098,12 @@ impl VulkanGfx {
     ) -> Result<bool, String> {
         if let Some(why) = self.broken.take() {
             self.presented = None;
+            if let Err(finish_why) = self.finish_pending(write_guest) {
+                tracing::warn!(
+                    target: "vitars::gxm",
+                    "held Vulkan chain finish failed ({finish_why})"
+                );
+            }
             return Err(why);
         }
         // Mirror the wgpu path's picture choice: a CPU frame that
@@ -1107,6 +1142,18 @@ impl VulkanGfx {
         }
         self.last_build = std::time::Duration::ZERO;
         self.last_draw = std::time::Duration::ZERO;
+        // A retained, CPU or software present finishes the
+        // held chain first: its commit may retire the image
+        // a retained present would sample, and no later
+        // chain may submit behind it. The eligible path
+        // finishes it after building the next scenes, so
+        // the build overlaps the held chain's GPU work.
+        if path != FramePath::EligibleScenes
+            && let Err(why) = self.finish_pending(write_guest)
+        {
+            self.presented = None;
+            return Err(why);
+        }
         let picture_started = Instant::now();
         match path {
             FramePath::EligibleScenes => {
@@ -1195,6 +1242,86 @@ impl VulkanGfx {
         }
     }
 
+    /// Finish the held chain, if any, and hand back its
+    /// targets: the fence wait and commit the deferral
+    /// owed. The retained picture clears where the commit
+    /// retired the final image it named, so no later
+    /// present samples a recycled image. The gate owed no
+    /// writeback, so the targets carry none; the caller
+    /// applies what is there regardless.
+    fn take_finished_pending(&mut self) -> Result<Option<Vec<GxmChainTarget>>, String> {
+        let Some(pending) = self.pending.take() else {
+            return Ok(None);
+        };
+        let (Some(presentation), Some(renderer)) =
+            (self.presentation.as_ref(), self.scene_renderer.as_mut())
+        else {
+            // The held chain's flights drop here, idling
+            // the device through their resources.
+            drop(pending);
+            self.last_image = None;
+            return Err("held Vulkan chain outlived its presentation".to_string());
+        };
+        let targets = match renderer.finish_chain(presentation.device(), pending, true) {
+            Ok(targets) => targets,
+            Err(error) => {
+                // The failed finish invalidated the chain's
+                // surfaces; the retained picture may name a
+                // recycled image and must not present again.
+                self.last_image = None;
+                return Err(format!("held Vulkan chain finish failed: {error}"));
+            }
+        };
+        if self.last_image.is_some()
+            && targets
+                .last()
+                .and_then(|last| last.final_image)
+                .map(|image| image.image)
+                != self.last_image.map(|image| image.image)
+        {
+            self.last_image = None;
+        }
+        Ok(Some(targets))
+    }
+
+    /// Finish the held chain and write back what it owed.
+    /// Colour writebacks are owed none by the deferral
+    /// gate - no readback crossed - so only depth planes
+    /// could land here, and the gate refused those too.
+    fn finish_pending(
+        &mut self,
+        write_guest: &mut impl FnMut(u32, &[u8]),
+    ) -> Result<bool, String> {
+        let Some(targets) = self.take_finished_pending()? else {
+            return Ok(false);
+        };
+        if !vitars_core::rtt_writeback::writeback_skips_write() {
+            apply_depth_writebacks(&targets, write_guest);
+        }
+        Ok(true)
+    }
+
+    /// Finish the held chain where no guest access is at
+    /// hand - resize, release: the gate owed no writeback,
+    /// so nothing is lost, and a target carrying one would
+    /// name a gate failure in the log instead of dropping
+    /// it silently.
+    fn finish_pending_quiet(&mut self) -> Result<bool, String> {
+        let Some(targets) = self.take_finished_pending()? else {
+            return Ok(false);
+        };
+        if targets
+            .iter()
+            .any(|target| !target.rgba.is_empty() || target.depth_writeback.is_some())
+        {
+            tracing::warn!(
+                target: "vitars::gxm",
+                "held Vulkan chain owed a writeback the deferral gate should have refused"
+            );
+        }
+        Ok(true)
+    }
+
     /// Draw every scene of an eligible frame on Vulkan pipelines, or
     /// software-render the whole frame when the renderer refuses the
     /// chain or its final readback does not match the target it
@@ -1215,7 +1342,8 @@ impl VulkanGfx {
             // The decision above only routes a fresh frame with scenes
             // here; anything else keeps the whole-frame software
             // picture rather than drawing a part of the frame on
-            // Vulkan.
+            // Vulkan. A held chain still finishes first.
+            self.finish_pending(write_guest)?;
             return Ok(Some(render_gxm_frame(scenes, display)));
         }
         if self.presentation.is_none() {
@@ -1230,11 +1358,21 @@ impl VulkanGfx {
             .map(|scene| self.scene_builder.build(scene))
             .collect();
         self.last_build = build_started.elapsed();
+        // The held chain finishes now: the builder work
+        // above and the guest frame behind it overlapped
+        // its GPU work, so its fence should already signal.
+        // Its writebacks land before this frame's scenes
+        // submit, and a finish error falls back whole for
+        // this frame - the held frame already presented and
+        // is never presented again.
+        let draw_started = Instant::now();
+        let finished_pending = self.finish_pending(write_guest)?;
         // The previous direct present sampled a retained
-        // image this chain may evict or overwrite: wait its
-        // fence now, after the builder work above overlapped
-        // the present quad on the GPU.
-        if self.last_image.is_some() {
+        // image this chain may evict, overwrite or recycle
+        // from the pool the held commit just filled: wait
+        // its fence before submitting, after the builder
+        // and finish work overlapped the present quad.
+        if finished_pending || self.last_image.is_some() {
             self.presentation
                 .as_ref()
                 .expect("presentation checked above")
@@ -1249,16 +1387,61 @@ impl VulkanGfx {
             .scene_renderer
             .as_mut()
             .expect("scene renderer checked above");
-        let draw_started = Instant::now();
-        let outcome = renderer.draw_chain(
+        let outcome = renderer.submit_chain(
             presentation.device(),
             &render_scenes,
             clear_colour(),
             vitars_core::rtt_writeback::rtt_writeback_texels(),
         );
+        // A deferrable chain is held across the guest's
+        // next frame: its predicted final image presents
+        // queued behind it on the same queue, and the
+        // fence, commit and writebacks - none owed - wait
+        // for the next present. Anything else finishes
+        // synchronously, exactly as before.
+        let outcome = match outcome {
+            Ok(ChainSubmission::Drawn(pending)) if pending.deferrable() => {
+                let image = pending
+                    .predicted_final_image()
+                    .expect("a deferrable chain predicts its final image");
+                if !self.drawn_logged {
+                    self.drawn_logged = true;
+                    tracing::info!(
+                        target: "vitars::gxm",
+                        "direct Vulkan presentation drew an eligible {}-scene \
+                         GXM frame on Vulkan pipelines ({}x{}); presenting \
+                         its retained image directly, chain held across \
+                         the next guest frame",
+                        scenes.len(),
+                        image.width,
+                        image.height
+                    );
+                }
+                self.last_image = Some(image);
+                self.pending = Some(pending);
+                self.last_draw = draw_started.elapsed();
+                return Ok(None);
+            }
+            Ok(ChainSubmission::Drawn(pending)) => renderer
+                .finish_chain(presentation.device(), pending, false)
+                .map(Some),
+            Ok(ChainSubmission::Ineligible(reason)) => {
+                if note_ineligible(&mut self.ineligible_logged, reason) {
+                    tracing::info!(
+                        target: "vitars::gxm",
+                        "direct Vulkan presentation: GXM frame is ineligible for \
+                         Vulkan pipelines ({}); software-rendering the whole frame",
+                        reason.as_str()
+                    );
+                }
+                self.last_draw = draw_started.elapsed();
+                return Ok(Some(render_gxm_frame(scenes, display)));
+            }
+            Err(error) => Err(error),
+        };
         self.last_draw = draw_started.elapsed();
         match outcome {
-            Ok(GxmChainOutcome::Drawn(targets)) => {
+            Ok(Some(targets)) => {
                 let last = targets.last().expect("a drawn chain has targets");
                 let direct = last.final_image;
                 let picture = if direct.is_some() {
@@ -1333,17 +1516,9 @@ impl VulkanGfx {
                     }
                 }
             }
-            Ok(GxmChainOutcome::Ineligible(reason)) => {
-                if note_ineligible(&mut self.ineligible_logged, reason) {
-                    tracing::info!(
-                        target: "vitars::gxm",
-                        "direct Vulkan presentation: GXM frame is ineligible for \
-                         Vulkan pipelines ({}); software-rendering the whole frame",
-                        reason.as_str()
-                    );
-                }
-                Ok(Some(render_gxm_frame(scenes, display)))
-            }
+            // Ineligible chains returned above; a missing
+            // target list here is a failure, not a picture.
+            Ok(None) => Err("Vulkan GXM chain drew no targets".to_string()),
             Err(error) => Err(format!("Vulkan GXM chain draw failed: {error}")),
         }
     }

@@ -1,0 +1,407 @@
+//! A submitted chain held across the guest's next frame.
+//!
+//! Submission registers every surface logically, so what
+//! remains at the chain's end is only proof and ownership:
+//! the fence wait, the readbacks, the depth writebacks and
+//! the commit that records the standing images. Holding
+//! that tail until the next present lets the GPU run this
+//! chain while the guest builds the next frame, instead of
+//! the CPU waiting the drain serially after recording. The
+//! present quad samples the predicted final image queued
+//! behind the chain on the same queue, so the picture is
+//! exact before the fence is ever waited.
+//!
+//! Only a chain owing the CPU nothing may be held: its
+//! final image presents directly, no colour readback and
+//! no depth writeback is owed to guest memory the guest
+//! may read while the chain is held, and the commit cannot
+//! evict the final image the quad is sampling. Anything
+//! else finishes synchronously, exactly as before.
+
+use super::*;
+
+/// Why a submitted chain may not be held across the next
+/// frame: the gate's verdict, counted in the timing line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DeferRefusal {
+    /// The final image does not present directly, so the
+    /// picture crosses by readback at the fence.
+    NotPresentable,
+    /// A colour readback is owed: a small writeback target
+    /// the guest may read before the next present.
+    ColourReadback,
+    /// A depth writeback plan is owed to guest memory.
+    DepthWriteback,
+    /// The commit could clear the retained store past its
+    /// cap and evict the final image being presented.
+    CommitCap,
+}
+
+impl DeferRefusal {
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::NotPresentable => "final not presentable",
+            Self::ColourReadback => "colour readback owed",
+            Self::DepthWriteback => "depth writeback owed",
+            Self::CommitCap => "commit could evict past the retained cap",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::NotPresentable => 0,
+            Self::ColourReadback => 1,
+            Self::DepthWriteback => 2,
+            Self::CommitCap => 3,
+        }
+    }
+}
+
+/// The deferral gate, judged whole at submission. The cap
+/// check is conservative: retained bytes plus every record
+/// the commit will make must stay under the cap, so no
+/// record can clear the store wholesale under the final
+/// image, whatever the replaced entries would have freed.
+pub(super) fn defer_refusal(
+    presentable: bool,
+    predicted: bool,
+    readbacks: &[bool],
+    depth_writeback: bool,
+    retained_bytes: usize,
+    record_bytes: usize,
+) -> Option<DeferRefusal> {
+    if !presentable || !predicted {
+        Some(DeferRefusal::NotPresentable)
+    } else if readbacks.iter().any(|readback| *readback) {
+        Some(DeferRefusal::ColourReadback)
+    } else if depth_writeback {
+        Some(DeferRefusal::DepthWriteback)
+    } else if retained_bytes.saturating_add(record_bytes) > RETAINED_CAP {
+        Some(DeferRefusal::CommitCap)
+    } else {
+        None
+    }
+}
+
+/// The slim scene identity a submitted chain carries to
+/// its finish: invalidation on a failed drain names these
+/// surfaces, and nothing at the finish needs a draw. The
+/// scenes themselves are not cloned; their geometry bytes
+/// would copy whole every frame.
+pub(super) struct ChainSceneMeta {
+    pub(super) target: Option<RttTarget>,
+    pub(super) depth_addr: u32,
+    pub(super) depth_load_addr: u32,
+    pub(super) stencil_addr: u32,
+    pub(super) depth_extent: Option<(u32, u32)>,
+}
+
+impl ChainSceneMeta {
+    pub(super) fn of(scene: &RenderScene) -> Self {
+        Self {
+            target: scene.target,
+            depth_addr: scene.depth_addr,
+            depth_load_addr: scene.depth_load_addr,
+            stencil_addr: scene.stencil_addr,
+            depth_extent: scene.depth_extent,
+        }
+    }
+}
+
+/// What recording one chain spent, carried to the finish
+/// so the timing line counts the chain whole whenever its
+/// fence is waited.
+pub(super) struct PendingTiming {
+    pub(super) record: std::time::Duration,
+    pub(super) substitute: std::time::Duration,
+    pub(super) plan_submit: std::time::Duration,
+    pub(super) draws: u64,
+    pub(super) materialisations: u64,
+    pub(super) conversions: u64,
+    pub(super) shader_conversions: u64,
+    pub(super) byte_conversions: u64,
+    pub(super) f11_seeds: u64,
+    pub(super) sets: u64,
+    pub(super) writes: u64,
+    pub(super) arena_bytes: u64,
+    pub(super) vertex_hits: u64,
+    pub(super) vertex_misses: u64,
+}
+
+/// One chain submitted whole and not yet finished: its
+/// flights, targets and live surfaces, the writebacks it
+/// owes planned, and the gate's verdict. The caller holds
+/// it across the guest's next frame where the gate allows
+/// and finishes it at the next present; dropping it
+/// unfinished idles the device through its flights and
+/// leaves the renderer refusing further chains, so the
+/// finish is owed on every path.
+pub struct PendingChain {
+    pub(super) flights: Vec<(usize, InFlight)>,
+    pub(super) targets: Vec<GxmChainTarget>,
+    pub(super) live: Vec<LiveColour>,
+    pub(super) metas: Vec<ChainSceneMeta>,
+    pub(super) depth_plans: Vec<Option<DepthWritebackPlan>>,
+    pub(super) presentable: bool,
+    pub(super) predicted: Option<GxmFinalImage>,
+    pub(super) refusal: Option<DeferRefusal>,
+    pub(super) timing: PendingTiming,
+}
+
+impl PendingChain {
+    /// Whether the gate allows holding this chain across
+    /// the guest's next frame.
+    pub fn deferrable(&self) -> bool {
+        self.refusal.is_none()
+    }
+
+    /// Why the gate refused deferral, where it did.
+    pub fn defer_refusal_reason(&self) -> Option<&'static str> {
+        self.refusal.map(DeferRefusal::as_str)
+    }
+
+    /// The final picture still on the GPU, as submission
+    /// already knows it: the present quad samples it
+    /// queued behind the chain. `Some` exactly where the
+    /// finished chain's last target carries a final image
+    /// the gate could prove at submission; the finish
+    /// confirms the same handle.
+    pub fn predicted_final_image(&self) -> Option<GxmFinalImage> {
+        self.predicted
+    }
+}
+
+/// What submitting a whole chain concluded. One a frame,
+/// moved whole into the caller's held slot: boxing it
+/// would allocate per frame to shrink a value that never
+/// sits in a collection.
+#[allow(clippy::large_enum_variant)]
+pub enum ChainSubmission {
+    /// Every scene submitted, in submission order; the
+    /// finish is owed before another chain submits.
+    Drawn(PendingChain),
+    /// One scene or the chain shape was refused whole;
+    /// nothing is held, so the caller falls back whole-frame.
+    Ineligible(IneligibleReason),
+}
+
+impl GxmSceneRenderer {
+    /// Finish a submitted chain: wait its fences, read back
+    /// what the CPU is owed, and commit its standing images
+    /// and depth stores. `deferred` states whether the
+    /// caller held the chain across a guest frame, for the
+    /// timing line. A drain or readback error invalidates
+    /// the chain's surfaces whole, as a synchronous failure
+    /// always has: another writer draws that frame instead,
+    /// and no target is handed back.
+    pub fn finish_chain(
+        &mut self,
+        device: &Device,
+        mut pending: PendingChain,
+        deferred: bool,
+    ) -> Result<Vec<GxmChainTarget>, VulkanError> {
+        self.chain_pending = false;
+        let (fence_wait, finish_cpu) = match self.drain_flights(
+            device,
+            &mut pending.flights,
+            &mut pending.targets,
+            &mut pending.live,
+        ) {
+            Ok(split) => split,
+            Err(error) => {
+                self.recycle_live(&mut pending.live);
+                self.invalidate_metas(&pending.metas);
+                return Err(error);
+            }
+        };
+        self.record_chain_timing(&pending, deferred, fence_wait, finish_cpu);
+        // Stored depth-stencil small enough for a CPU reader
+        // is read back for guest memory before anything
+        // commits, so the retained cap can never evict the
+        // surface under the readback.
+        for (index, plan) in pending.depth_plans.iter().enumerate() {
+            let Some(plan) = plan else {
+                continue;
+            };
+            match self.read_depth_writeback(device, *plan) {
+                Ok(writeback) => pending.targets[index].depth_writeback = writeback,
+                Err(error) => {
+                    self.recycle_live(&mut pending.live);
+                    self.invalidate_metas(&pending.metas);
+                    return Err(error);
+                }
+            }
+        }
+        // The whole chain drew: only now do its standing
+        // images become the retained surfaces, in pass order
+        // so a composed target's latest image is the one kept
+        // and cap eviction can never fire under a live frame.
+        // An in-place composition rendered into its source
+        // slot's image: ownership moves to the composing
+        // slot and the source records nothing, so the image
+        // is recorded once, as the latest surface.
+        for index in 0..pending.live.len() {
+            if let Some(source) = pending.live[index].adopted_from.take() {
+                pending.live[index].owned = pending.live[source].owned.take();
+                pending.live[source].standing = false;
+            }
+        }
+        let destroy_device = self.state.device.clone();
+        let mut destroy = |image: DepthImage| image.destroy(&destroy_device);
+        let mut destroy_colour =
+            colour_recycler(&mut self.colour_pool, destroy_device.clone());
+        for (drawn, slot) in pending.targets.iter().zip(&mut pending.live) {
+            if !slot.standing {
+                if let Some(image) = slot.owned.take() {
+                    destroy_colour(image);
+                }
+                continue;
+            }
+            let cpu = slot
+                .cpu
+                .clone()
+                .or_else(|| (!drawn.rgba.is_empty()).then(|| drawn.rgba.clone()));
+            let target = RttTarget {
+                data_addr: drawn.data_addr,
+                width: drawn.width,
+                height: drawn.height,
+                format: drawn.format,
+                gamma: drawn.gamma,
+                msaa_downscale: false,
+                multisample: 0,
+                stride_px: drawn.stride_px,
+            };
+            let bytes = ColourKind::of(&target).readback_size(target.width, target.height)
+                as usize;
+            debug_assert!(slot.owned.is_some() || cpu.is_some());
+            record_colour(
+                &mut self.state.retained,
+                &mut self.state.depth,
+                retained_key(&target),
+                slot.owned.take(),
+                cpu,
+                bytes,
+                &mut destroy,
+                &mut destroy_colour,
+            );
+        }
+        drop(destroy_colour);
+        self.commit_pending_depth();
+        // The final picture, still on the GPU, when its
+        // retained image survived commit standing and
+        // sampleable. Commit may have retired it (a depth
+        // store over it, the cap): then the caller falls
+        // back to the readback bytes, so the retained store
+        // is checked rather than assumed. A deferred chain's
+        // gate already proved the cap cannot fire, and its
+        // predicted image is the one confirmed here.
+        if pending.presentable
+            && let Some(last) = pending.targets.last_mut()
+            && last.rgba.is_empty()
+        {
+            let key = (
+                last.data_addr,
+                last.width,
+                last.height,
+                last.stride_px,
+                last.format,
+                last.gamma,
+            );
+            if let Some(gpu) = self
+                .state
+                .retained
+                .images
+                .get(&key)
+                .and_then(|entry| entry.gpu.as_ref())
+                .filter(|gpu| gpu.present_view != vk::ImageView::null() && gpu.initialized)
+            {
+                last.final_image = Some(GxmFinalImage {
+                    image: gpu.image,
+                    view: gpu.present_view,
+                    width: gpu.width,
+                    height: gpu.height,
+                });
+            }
+        }
+        Ok(pending.targets)
+    }
+
+    /// Count one finished chain into the timing line,
+    /// logged every 30 chains: whether the drain was fence
+    /// wait or finish CPU, and whether the chain was held
+    /// across a guest frame or finished synchronously, and
+    /// why deferral refused where it did. A deferred chain
+    /// whose fence wait has collapsed is the pipelining
+    /// proof; a sync chain names its refusal family.
+    fn record_chain_timing(
+        &mut self,
+        pending: &PendingChain,
+        deferred: bool,
+        fence_wait: std::time::Duration,
+        finish_cpu: std::time::Duration,
+    ) {
+        let timing = &mut self.chain_timing;
+        timing.count += 1;
+        timing.record += pending.timing.record;
+        timing.drain += fence_wait + finish_cpu;
+        timing.fence_wait += fence_wait;
+        timing.finish_cpu += finish_cpu;
+        timing.substitute += pending.timing.substitute;
+        timing.plan_submit += pending.timing.plan_submit;
+        timing.draws += pending.timing.draws;
+        timing.materialisations += pending.timing.materialisations;
+        timing.conversions += pending.timing.conversions;
+        timing.shader_conversions += pending.timing.shader_conversions;
+        timing.byte_conversions += pending.timing.byte_conversions;
+        timing.f11_seeds += pending.timing.f11_seeds;
+        timing.sets += pending.timing.sets;
+        timing.writes += pending.timing.writes;
+        timing.arena_bytes += pending.timing.arena_bytes;
+        timing.vertex_hits += pending.timing.vertex_hits;
+        timing.vertex_misses += pending.timing.vertex_misses;
+        if deferred {
+            timing.deferred += 1;
+        } else {
+            timing.sync += 1;
+            if let Some(reason) = pending.refusal {
+                timing.defer_refused[reason.index()] += 1;
+            }
+        }
+        if timing.count >= 30 {
+            let timing = std::mem::take(&mut self.chain_timing);
+            let count = f64::from(timing.count);
+            tracing::info!(
+                target: "vitars::gxm",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB, substitute {:.1}ms plan+submit {:.1}ms mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} readback {} depth-writeback {} commit-cap {}",
+                timing.count,
+                timing.record.as_secs_f64() * 1000.0 / count,
+                timing.drain.as_secs_f64() * 1000.0 / count,
+                timing.fence_wait.as_secs_f64() * 1000.0 / count,
+                timing.finish_cpu.as_secs_f64() * 1000.0 / count,
+                timing.draws as f64 / count,
+                timing.materialisations as f64 / count,
+                timing.conversions as f64 / count,
+                timing.shader_conversions as f64 / count,
+                timing.byte_conversions as f64 / count,
+                timing.f11_seeds as f64 / count,
+                timing.sets as f64 / count,
+                timing.writes as f64 / count,
+                timing.arena_bytes as f64 / count / 1024.0,
+                timing.vertex_hits as f64 / count,
+                timing.vertex_misses as f64 / count,
+                self.state.pipelines.len(),
+                self.state.vertices.gpu_bytes() / 1024,
+                timing.substitute.as_secs_f64() * 1000.0 / count,
+                timing.plan_submit.as_secs_f64() * 1000.0 / count,
+                timing.mid_drain.as_secs_f64() * 1000.0 / count,
+                timing.mid_drains as f64 / count,
+                timing.deferred,
+                timing.sync,
+                timing.defer_refused[0],
+                timing.defer_refused[1],
+                timing.defer_refused[2],
+                timing.defer_refused[3],
+            );
+        }
+    }
+}

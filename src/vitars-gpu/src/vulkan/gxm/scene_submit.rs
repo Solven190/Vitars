@@ -1462,22 +1462,29 @@ impl GxmSceneRenderer {
         flights: &mut Vec<(usize, InFlight)>,
         targets: &mut [GxmChainTarget],
         live: &mut [LiveColour],
-    ) -> Result<(), VulkanError> {
-        idle_flights_on_error(flights, |flights| {
-            self.drain_flights_waited(device, flights, targets, live)
-        })
+    ) -> Result<(std::time::Duration, std::time::Duration), VulkanError> {
+        let mut split = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        idle_flights_on_error(flights, |flights| -> Result<(), VulkanError> {
+            split = self.drain_flights_waited(device, flights, targets, live)?;
+            Ok(())
+        })?;
+        Ok(split)
     }
 
+    /// The drain split for the timing line: fence wait
+    /// against finish CPU, so a held chain proves whether
+    /// its GPU work overlapped the guest frame.
     fn drain_flights_waited(
         &mut self,
         device: &Device,
         flights: &mut Vec<(usize, InFlight)>,
         targets: &mut [GxmChainTarget],
         live: &mut [LiveColour],
-    ) -> Result<(), VulkanError> {
+    ) -> Result<(std::time::Duration, std::time::Duration), VulkanError> {
+        let finish_started = std::time::Instant::now();
         if flights.is_empty() {
             self.flush_graveyard();
-            return Ok(());
+            return Ok((std::time::Duration::ZERO, finish_started.elapsed()));
         }
         flush_flights(device, flights)?;
         // Only the last fence was submitted with the batch;
@@ -1488,6 +1495,7 @@ impl GxmSceneRenderer {
             .1
             .res
             .fence;
+        let fence_started = std::time::Instant::now();
         // SAFETY: the fence was submitted on this device and
         // has not been waited or reset since.
         unsafe {
@@ -1495,6 +1503,7 @@ impl GxmSceneRenderer {
                 .handle()
                 .wait_for_fences(&[fence], true, u64::MAX)
         }?;
+        let fence_wait = fence_started.elapsed();
         for (index, flight) in flights.drain(..) {
             let (pixels, retained) = self.finish_scene(device, flight, true)?;
             if !pixels.is_empty() {
@@ -1504,7 +1513,7 @@ impl GxmSceneRenderer {
             live[index].owned = retained;
         }
         self.flush_graveyard();
-        Ok(())
+        Ok((fence_wait, finish_started.elapsed() - fence_wait))
     }
 
     pub(super) fn record(

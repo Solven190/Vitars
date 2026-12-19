@@ -1487,3 +1487,114 @@ fn in_place_load_gates_and_ownership_takes_are_exact() {
     assert_eq!(depth.take(&depth_key), None);
     assert_eq!(depth.bytes, 0);
 }
+
+#[test]
+fn deferral_gate_refuses_everything_owed_to_the_cpu() {
+    // A presentable final, nothing owed, commit under the
+    // cap: the chain may be held across the guest frame.
+    assert_eq!(defer_refusal(true, true, &[false, false], false, 0, 1024), None);
+    // A final that does not present directly crosses by
+    // readback at the fence, held or not.
+    assert_eq!(
+        defer_refusal(false, false, &[false], false, 0, 0),
+        Some(DeferRefusal::NotPresentable)
+    );
+    assert_eq!(
+        defer_refusal(true, false, &[false], false, 0, 0),
+        Some(DeferRefusal::NotPresentable)
+    );
+    // A small target's readback is a writeback the guest
+    // may read while the chain is held.
+    assert_eq!(
+        defer_refusal(true, true, &[true, false], false, 0, 0),
+        Some(DeferRefusal::ColourReadback)
+    );
+    // A depth writeback plan is owed the same way, and
+    // depth is never deferred.
+    assert_eq!(
+        defer_refusal(true, true, &[false], true, 0, 0),
+        Some(DeferRefusal::DepthWriteback)
+    );
+    // A commit that could clear the retained store past
+    // its cap could evict the final image being presented.
+    assert_eq!(
+        defer_refusal(true, true, &[false], false, RETAINED_CAP, 1),
+        Some(DeferRefusal::CommitCap)
+    );
+    assert_eq!(
+        defer_refusal(true, true, &[false], false, RETAINED_CAP - 1, 1),
+        None
+    );
+}
+
+/// Submit then finish is the synchronous chain whole: the
+/// same targets, the predicted final image the one the
+/// finish confirms, and no second chain or scene submits
+/// while the first is held. Hosts without Vulkan skip.
+#[test]
+fn submitted_chain_finishes_as_the_synchronous_chain() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut green = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    green.target.as_mut().expect("target").data_addr = 0x2000;
+    let chain = [red, green];
+    let synchronous = chain_drawn(
+        renderer
+            .draw_chain(&device, &chain, clear, 0)
+            .expect("synchronous chain"),
+    );
+    let pending = match renderer
+        .submit_chain(&device, &chain, clear, 0)
+        .expect("submitted chain")
+    {
+        ChainSubmission::Drawn(pending) => pending,
+        ChainSubmission::Ineligible(reason) => {
+            panic!("submitted chain refused: {}", reason.as_str())
+        }
+    };
+    // One chain unfinished at a time, scene draws included.
+    assert!(
+        renderer.submit_chain(&device, &chain, clear, 0).is_err(),
+        "second submit refused while held"
+    );
+    assert!(
+        renderer.draw_scene(&device, &chain[0], clear).is_err(),
+        "scene draw refused while held"
+    );
+    let predicted = pending.predicted_final_image();
+    let finished = renderer
+        .finish_chain(&device, pending, true)
+        .expect("finished chain");
+    assert_eq!(finished.len(), synchronous.len());
+    for (held, sync) in finished.iter().zip(&synchronous) {
+        assert_eq!(
+            (held.data_addr, held.width, held.height, &held.rgba),
+            (sync.data_addr, sync.width, sync.height, &sync.rgba)
+        );
+        assert_eq!(held.depth_writeback, sync.depth_writeback);
+    }
+    // The prediction is the finished final image itself,
+    // where the chain was deferrable at all.
+    if let Some(predicted) = predicted {
+        assert_eq!(finished.last().expect("targets").final_image, Some(predicted));
+    }
+    // The finish releases the renderer for the next chain.
+    let _ = chain_drawn(
+        renderer
+            .draw_chain(&device, &chain, clear, 0)
+            .expect("chain after finish"),
+    );
+}

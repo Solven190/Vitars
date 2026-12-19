@@ -348,6 +348,7 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
 }
 
 mod chain_draw;
+mod chain_pending;
 mod chain_shape;
 mod colour_convert;
 mod depth_plan;
@@ -365,6 +366,8 @@ mod target_sample;
 mod texture_cache;
 mod vertex_cache;
 
+pub use chain_pending::{ChainSubmission, PendingChain};
+use chain_pending::*;
 use chain_shape::*;
 use colour_convert::colour_convert_pipeline;
 #[cfg(test)]
@@ -388,6 +391,15 @@ struct ChainTiming {
     count: u32,
     record: std::time::Duration,
     drain: std::time::Duration,
+    // The drain split: waiting the chain's fence against
+    // the finish CPU behind it, and whether the chain was
+    // held across a guest frame or finished synchronously,
+    // by deferral refusal family where the gate refused.
+    fence_wait: std::time::Duration,
+    finish_cpu: std::time::Duration,
+    deferred: u64,
+    sync: u64,
+    defer_refused: [u64; 4],
     // The record split: substitution and plan and submit
     // recording. The mid-drain counters stay in the line
     // at zero: bookkeeping lands at submission now, so a
@@ -400,6 +412,8 @@ struct ChainTiming {
     draws: u64,
     materialisations: u64,
     conversions: u64,
+    shader_conversions: u64,
+    byte_conversions: u64,
     f11_seeds: u64,
     sets: u64,
     writes: u64,
@@ -439,6 +453,10 @@ pub struct GxmSceneRenderer {
     /// is CPU recording or GPU execution, and what the
     /// recording spent on sets, writes and arena bytes.
     chain_timing: ChainTiming,
+    /// A submitted chain is held unfinished: no second
+    /// chain or scene may submit until its finish, as the
+    /// surface stores and graveyard are its state.
+    chain_pending: bool,
 }
 
 impl Drop for GxmSceneRenderer {
