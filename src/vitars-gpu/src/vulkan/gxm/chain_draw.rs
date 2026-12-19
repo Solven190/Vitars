@@ -788,8 +788,12 @@ impl GxmSceneRenderer {
         {
             let device_handle = self.state.device.clone();
             let mut destroy_colour =
-                colour_recycler(&mut self.colour_pool, device_handle);
+                colour_recycler(&mut self.colour_pool, device_handle.clone());
             self.state.retained.begin_frame(&mut destroy_colour);
+            // The previous chain drained before returning,
+            // so no submission can still name a resident
+            // geometry buffer a cache clear retired.
+            self.state.vertices.destroy_retired(&device_handle);
         }
         self.begin_depth_frame();
         // A pass with no target, an unnamed target or no
@@ -1248,7 +1252,7 @@ impl GxmSceneRenderer {
             let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain, {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain, {:.1} f11-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB",
                 timing.count,
                 timing.record.as_secs_f64() * 1000.0 / count,
                 timing.drain.as_secs_f64() * 1000.0 / count,
@@ -1262,6 +1266,7 @@ impl GxmSceneRenderer {
                 timing.vertex_hits as f64 / count,
                 timing.vertex_misses as f64 / count,
                 self.state.pipelines.len(),
+                self.state.vertices.gpu_bytes() / 1024,
             );
         }
         // Stored depth-stencil small enough for a CPU reader

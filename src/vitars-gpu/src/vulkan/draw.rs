@@ -250,17 +250,39 @@ pub(crate) fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, VulkanError> {
         .map_err(|e| VulkanError::Shader(e.to_string()))
 }
 
-/// First memory type the resource may use (`type_bits`) carrying every
-/// wanted property, or `None` when the device offers none.
+/// Memory type the resource may use (`type_bits`) carrying every
+/// wanted property, or `None` when the device offers none. A
+/// host-visible allocation prefers a cached type, then a
+/// device-local one: the first coherent type a driver lists is
+/// commonly the uncached one, and every arena, staging and
+/// readback byte crosses the CPU through this choice. Coherence
+/// stays required where the caller asked for it, so no flush or
+/// invalidate appears either way.
 fn choose_memory_type(
     type_bits: u32,
     wanted: vk::MemoryPropertyFlags,
     offered: &[vk::MemoryType],
 ) -> Option<u32> {
-    offered.iter().enumerate().find_map(|(index, kind)| {
-        let usable = type_bits & (1u32 << index) != 0;
-        (usable && kind.property_flags.contains(wanted)).then_some(index as u32)
-    })
+    let score = |flags: vk::MemoryPropertyFlags| {
+        if !wanted.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
+            return 0;
+        }
+        u32::from(flags.contains(vk::MemoryPropertyFlags::HOST_CACHED)) * 2
+            + u32::from(flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+    };
+    // Earliest type wins a tie, as first-match always did:
+    // a later equally scored type may sit on a smaller heap.
+    let mut best: Option<(u32, u32)> = None;
+    for (index, kind) in offered.iter().enumerate() {
+        if type_bits & (1u32 << index) == 0 || !kind.property_flags.contains(wanted) {
+            continue;
+        }
+        let scored = score(kind.property_flags);
+        if best.is_none_or(|(_, held)| scored > held) {
+            best = Some((index as u32, scored));
+        }
+    }
+    best.map(|(index, _)| index)
 }
 
 /// The textured scene's SPIR-V, translated once: the WGSL is a
@@ -2114,6 +2136,44 @@ mod tests {
         assert_eq!(choose_memory_type(0b011, host, &offered), None);
         assert_eq!(
             choose_memory_type(0b111, vk::MemoryPropertyFlags::DEVICE_LOCAL, &offered),
+            Some(0)
+        );
+        // A cached coherent type listed after the uncached one
+        // wins for a host allocation; device-local breaks the
+        // tie between two cached types.
+        let offered = [
+            vk::MemoryType {
+                property_flags: host,
+                heap_index: 1,
+            },
+            vk::MemoryType {
+                property_flags: host | vk::MemoryPropertyFlags::HOST_CACHED,
+                heap_index: 1,
+            },
+            vk::MemoryType {
+                property_flags: host
+                    | vk::MemoryPropertyFlags::HOST_CACHED
+                    | vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                heap_index: 0,
+            },
+        ];
+        assert_eq!(choose_memory_type(0b111, host, &offered), Some(2));
+        assert_eq!(choose_memory_type(0b011, host, &offered), Some(1));
+        // A tie keeps the earliest type, and a device-local
+        // ask scores nothing, so it too keeps first-match.
+        let tied = [
+            vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                heap_index: 0,
+            },
+            vk::MemoryType {
+                property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL
+                    | vk::MemoryPropertyFlags::HOST_VISIBLE,
+                heap_index: 0,
+            },
+        ];
+        assert_eq!(
+            choose_memory_type(0b11, vk::MemoryPropertyFlags::DEVICE_LOCAL, &tied),
             Some(0)
         );
     }

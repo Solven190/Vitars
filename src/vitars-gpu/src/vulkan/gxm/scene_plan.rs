@@ -308,8 +308,12 @@ impl GxmSceneRenderer {
             stencil_clear: scene.stencil_clear,
             draws: Vec::with_capacity(scene.draws.len()),
             textures: Vec::new(),
-            // Reserve the geometry volume up front: growing
-            // by doubling recopied the whole arena per scene.
+            // Reserve room for uniforms and windows up
+            // front: resident geometry bypasses the arena,
+            // and a geometry-sized reserve was a fresh
+            // megabyte allocation dropped with every scene.
+            // Geometry still on the arena path grows it by
+            // doubling, as before resident geometry existed.
             arena: Vec::with_capacity(
                 scene
                     .draws
@@ -317,8 +321,9 @@ impl GxmSceneRenderer {
                     .filter_map(|draw| draw.gxp.as_ref())
                     .map(|gxp| gxp.vertices.len() * 2 + gxp.indices.len())
                     .sum::<usize>()
-                    .min(64 << 20),
+                    .min(256 << 10),
             ),
+            geometry: HashMap::new(),
             staging: Vec::new(),
         };
         // Texture images deduplicated by content identity plus every
@@ -670,10 +675,12 @@ impl GxmSceneRenderer {
                 )
             })
             .collect();
-        let packed = self.state.vertices.packed(
+        let (packed, vertex_buffer) = self.state.vertices.packed_gpu(
+            device,
             &gxp.vertices,
             gxp.vertex_stride,
             layout_key,
+            packed_stride as usize,
             || {
                     let mut packed = Vec::with_capacity(packed_len);
                     for vertex in 0..vertex_count {
@@ -703,7 +710,25 @@ impl GxmSceneRenderer {
                     packed
             },
         );
-        let vertex_offset = arena_push(&mut planned.arena, &packed, 16)?;
+        // Resident geometry binds its own buffer at zero;
+        // the rest lands in the arena once per scene however
+        // many draws name the same blob, always followed by
+        // the zero vertex a clamped index fetches.
+        let vertex_offset = if vertex_buffer.is_some() {
+            0
+        } else if let Some((_, offset)) =
+            planned.geometry.get(&(packed.as_ptr() as usize, packed.len()))
+        {
+            *offset
+        } else {
+            let offset = arena_push(&mut planned.arena, &packed, 16)?;
+            let zero = vec![0u8; packed_stride as usize];
+            planned.arena.extend_from_slice(&zero);
+            planned
+                .geometry
+                .insert((packed.as_ptr() as usize, packed.len()), (packed.clone(), offset));
+            offset
+        };
 
         // Indices: whole triangles, exact bytes, every index in range
         // (robust buffer access is not enabled on this device).
@@ -726,7 +751,8 @@ impl GxmSceneRenderer {
         // attributes under robust access on the wgpu chain;
         // clamp it to an appended zero vertex for the same
         // fetch instead of refusing the scene whole.
-        let (indices, clamped) = self.state.vertices.clamped_indices(
+        let (indices, clamped, index_buffer) = self.state.vertices.clamped_gpu(
+            device,
             &gxp.indices,
             gxp.index_u32,
             vertex_count,
@@ -751,14 +777,25 @@ impl GxmSceneRenderer {
                     (indices, clamped)
             },
         );
-        if clamped {
-            if !gxp.index_u32 && vertex_count > u16::MAX as usize {
-                return refuse(IneligibleReason::Index);
-            }
-            let zero = vec![0u8; packed_stride as usize];
-            arena_push(&mut planned.arena, &zero, 16)?;
+        if clamped && !gxp.index_u32 && vertex_count > u16::MAX as usize {
+            return refuse(IneligibleReason::Index);
         }
-        let index_offset = arena_push(&mut planned.arena, &indices, 4)?;
+        // The zero vertex a clamped index fetches already
+        // follows the packed vertices, in the resident
+        // upload's tail or the arena append alike.
+        let index_offset = if index_buffer.is_some() {
+            0
+        } else if let Some((_, offset)) =
+            planned.geometry.get(&(indices.as_ptr() as usize, indices.len()))
+        {
+            *offset
+        } else {
+            let offset = arena_push(&mut planned.arena, &indices, 4)?;
+            planned
+                .geometry
+                .insert((indices.as_ptr() as usize, indices.len()), (indices.clone(), offset));
+            offset
+        };
 
         // Uniforms: vertex SA, fragment SA, each stage's
         // memory window at binding 1, then the depth block.
@@ -1039,7 +1076,9 @@ impl GxmSceneRenderer {
 
         Ok(PlannedDraw {
             pipeline,
+            vertex_buffer,
             vertex_offset,
+            index_buffer,
             index_offset,
             index_count,
             index_type: if gxp.index_u32 {

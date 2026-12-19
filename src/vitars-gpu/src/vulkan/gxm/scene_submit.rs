@@ -2454,7 +2454,7 @@ impl GxmSceneRenderer {
             // only its descriptor sets and buffers.
             let mut bound_pipeline: Option<usize> = None;
             let mut bound_sets: Option<(usize, [vk::DescriptorSet; 4], [u32; 5], usize)> = None;
-            let mut bound_buffers: Option<(u64, u64, vk::IndexType)> = None;
+            let mut bound_buffers: Option<(vk::Buffer, u64, vk::Buffer, u64, vk::IndexType)> = None;
             let mut bound_viewport: Option<[u32; 6]> = None;
             let mut bound_scissor: Option<vk::Rect2D> = None;
             let mut bound_stencil: Option<(u32, u32)> = None;
@@ -2675,20 +2675,16 @@ impl GxmSceneRenderer {
                     );
                     bound_stencil = Some(draw.stencil_refs);
                 }
-                let buffers = (draw.vertex_offset, draw.index_offset, draw.index_type);
+                let buffers = (
+                    draw.vertex_buffer.unwrap_or(res.arena_buffer),
+                    draw.vertex_offset,
+                    draw.index_buffer.unwrap_or(res.arena_buffer),
+                    draw.index_offset,
+                    draw.index_type,
+                );
                 if bound_buffers != Some(buffers) {
-                    d.cmd_bind_vertex_buffers(
-                        command,
-                        0,
-                        &[res.arena_buffer],
-                        &[draw.vertex_offset],
-                    );
-                    d.cmd_bind_index_buffer(
-                        command,
-                        res.arena_buffer,
-                        draw.index_offset,
-                        draw.index_type,
-                    );
+                    d.cmd_bind_vertex_buffers(command, 0, &[buffers.0], &[buffers.1]);
+                    d.cmd_bind_index_buffer(command, buffers.2, buffers.3, buffers.4);
                     bound_buffers = Some(buffers);
                 }
                 d.cmd_draw_indexed(command, draw.index_count, 1, 0, 0, 0);

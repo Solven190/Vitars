@@ -1364,7 +1364,12 @@ impl CachedDepthConvert {
 /// scissor and stencil references.
 pub(super) struct PlannedDraw {
     pub(super) pipeline: usize,
+    /// The resident geometry buffers, where the blob went
+    /// resident: `None` binds the scene arena at the offset
+    /// beside it, a resident buffer binds at offset zero.
+    pub(super) vertex_buffer: Option<vk::Buffer>,
     pub(super) vertex_offset: u64,
+    pub(super) index_buffer: Option<vk::Buffer>,
     pub(super) index_offset: u64,
     pub(super) index_count: u32,
     pub(super) index_type: vk::IndexType,
@@ -2489,7 +2494,15 @@ pub(super) struct PlannedScene {
     pub(super) draws: Vec<PlannedDraw>,
     pub(super) textures: Vec<PlannedTexture>,
     /// Vertex, index and uniform bytes in one host arena.
+    /// Resident geometry bypasses it; what lands here is
+    /// uniforms, memory windows and geometry not yet (or
+    /// never) resident.
     pub(super) arena: Vec<u8>,
+    /// Arena offsets of geometry blobs already placed this
+    /// scene, by allocation identity: a mesh redrawn in the
+    /// scene copies once. The held allocation keeps the
+    /// identity from recycling while the scene plans.
+    pub(super) geometry: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
     /// Texture staging bytes.
     pub(super) staging: Vec<u8>,
 }
@@ -2603,6 +2616,7 @@ impl Drop for GxmState {
         for texture in self.textures.drain() {
             texture.destroy(device);
         }
+        self.vertices.destroy_all(device);
         if self.pipeline_cache != vk::PipelineCache::null() {
             // SAFETY: created on this device and idled above.
             unsafe { device.destroy_pipeline_cache(self.pipeline_cache, None) };
