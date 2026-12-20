@@ -96,16 +96,15 @@ impl VitaEnv {
         )
     }
 
-    /// Cumulative dispatches by timing class: GXM setters,
-    /// other GXM, lwmutex, clock/thread, and everything
-    /// else. The frame timing line differences these.
-    pub fn import_class_totals(&self) -> [u64; 5] {
-        self.import_class_counts
-    }
-
-    /// Cumulative host wall microseconds by timing class.
-    pub fn import_class_time_us(&self) -> [u64; 5] {
-        self.import_class_us
+    /// Cumulative dispatches and host wall microseconds
+    /// by timing class: GXM setters, other GXM, lwmutex,
+    /// clock/thread, and everything else. The frame
+    /// timing line differences these. One call for both:
+    /// callers hold the host behind a mutex guard, and
+    /// two guard temporaries in one expression deadlock
+    /// on the second lock.
+    pub fn import_class_stats(&self) -> ([u64; 5], [u64; 5]) {
+        (self.import_class_counts, self.import_class_us)
     }
 
     /// The `(library_nid, func_nid)` pair a dense import index dispatches to, or
@@ -1324,7 +1323,20 @@ fn import_class(name: &str) -> u8 {
 
 #[cfg(test)]
 mod import_class_tests {
-    use super::import_class;
+    use super::{import_class, VitaEnv};
+    use std::sync::Mutex;
+
+    // The Android shell reads these through a mutex
+    // guard before the guest's first chunk: both arrays
+    // must come from that one guard, never two guard
+    // temporaries in one expression, which deadlock.
+    #[test]
+    fn stats_come_from_one_host_guard() {
+        let host = Mutex::new(VitaEnv::with_default_world(Vec::new(), 0, 0x1000));
+        let (counts, micros) = host.lock().unwrap().import_class_stats();
+        assert_eq!(counts, [0; 5]);
+        assert_eq!(micros, [0; 5]);
+    }
 
     #[test]
     fn classes_split_the_measured_families() {

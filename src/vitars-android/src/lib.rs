@@ -832,12 +832,13 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         // Guest-work counters for the frame timing split:
         // the delta since the last run is that run's work.
+        let (import_classes, import_class_us) = sched.host().import_class_stats();
         frame_timing::record_guest_counters(
             sched.rounds_total(),
             sched.imports_total(),
             sched.arm_report(),
-            sched.host().import_class_totals(),
-            sched.host().import_class_time_us(),
+            import_classes,
+            import_class_us,
         );
         sched.frames() + 1
     };
