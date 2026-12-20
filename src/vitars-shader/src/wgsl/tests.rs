@@ -1325,6 +1325,22 @@ mod tests {
 {wgsl}");
     }
 
+    #[test]
+    fn a_derivative_over_a_register_pair_the_branch_wrote_gets_a_uniform_gap() {
+        // The source spans r1 and its pair r2; the branch
+        // writes only r2, which an exact-index check misses
+        // and hoists the call above the write.
+        let dsx = instr(
+            Op::Dsx,
+            Some(Operand::plain(Bank::Temp, 4, 0)),
+            vec![Operand::plain(Bank::Temp, 1, 0)],
+        );
+        let wgsl = emit_fragment(&shader(vec![branch(3, Predicate::IfP(0)), mov(2), dsx])).unwrap();
+        assert_eq!(wgsl.matches("if (!p[0]) {").count(), 2, "{wgsl}");
+        let (head, _) = wgsl.split_once("dpdx").unwrap();
+        assert!(head.contains("r[2] ="), "{wgsl}");
+    }
+
     /// A LOOP cannot be closed and re-entered - the rest of its iterations would run outside it -
     /// so a derivative over a register the loop body writes stays WHERE IT STANDS, which is what
     /// the hardware does, and the module switches off WGSL's `derivative_uniformity` rule.

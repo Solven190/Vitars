@@ -96,7 +96,10 @@ impl<T> TextureCache<T> {
     /// identity miss reads them, for the byte compare
     /// that decides a content hit.
     fn find(&self, key: TextureCacheKey, source: &Texels) -> Option<usize> {
-        if let Some(index) = self.entries.iter().position(|entry| {
+        // Newest first: a frame's working set was retained
+        // or hit most recently, so the linear scan meets
+        // it before the cold entries it would evict.
+        if let Some(index) = self.entries.iter().rposition(|entry| {
             entry.key == key
                 && entry
                     .source_id
@@ -111,7 +114,7 @@ impl<T> TextureCache<T> {
         let bytes: &[u8] = source;
         self.entries
             .iter()
-            .position(|entry| entry.key == key && !entry.source.is_empty() && entry.source == bytes)
+            .rposition(|entry| entry.key == key && !entry.source.is_empty() && entry.source == bytes)
     }
 
     /// The retained payload for `key` and its held

@@ -2,6 +2,7 @@ use super::*;
 use crate::container::ProgramKind;
 use crate::ir::{
     Bank, BitwiseKind, CompareMethod, Instr, Op, Operand, Predicate, Shader, SopFactor, SopOp,
+    indexed_sub_bank,
     TestAlu, TestCmp, TestReduce, TexLod,
 };
 
@@ -717,10 +718,24 @@ pub(super) fn writes_between(shader: &Shader, from: usize, index: usize, src: &O
     let hi = index.min(shader.instrs.len());
     shader.instrs[from.min(hi)..hi].iter().any(|i| {
         i.dest.as_ref().is_some_and(|d| {
-            if matches!(d.bank, Bank::Indexed) {
+            if matches!(d.bank, Bank::Indexed | Bank::Index) {
                 return true;
             }
-            d.bank == src.bank && d.index == src.index
+            // An indexed source reads a runtime-chosen element
+            // of its sub-bank: any plain write to that bank
+            // may land on the element read.
+            if matches!(src.bank, Bank::Indexed) {
+                return d.bank == indexed_sub_bank(src.index);
+            }
+            // A source operand spans its register pair: the
+            // second half, a wide destination starting a
+            // register early, and the coordinate registers
+            // after the base all feed the value read, so an
+            // exact-index check hoists above writes that
+            // compute it. Coarse here only costs a gap.
+            d.bank == src.bank
+                && (src.index.saturating_sub(1)..=src.index.saturating_add(3))
+                    .contains(&d.index)
         })
     })
 }
@@ -2105,7 +2120,7 @@ pub(super) fn emit_bitwise(
 /// address outside the register file at all, and WGSL's behaviour for an out-of-bounds dynamic
 /// index is not something to leave to chance in a shader that samples a texture with the result.
 pub(super) fn indexed_element(o: &Operand, iteration: u32) -> Option<String> {
-    let bank = bank_prefix(crate::ir::indexed_sub_bank(o.index))?;
+    let bank = bank_prefix(indexed_sub_bank(o.index))?;
     let offset = crate::ir::indexed_offset(o.index) + iteration;
     // `bank_sel` records which index register the extension row named: INDEXED1 -> i0,
     // INDEXED2 -> i1 - and, above those two bits, whether the field counts register PAIRS

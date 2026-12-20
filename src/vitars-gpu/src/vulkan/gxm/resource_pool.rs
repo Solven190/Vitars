@@ -76,9 +76,19 @@ impl ScenePoolMeta {
     }
 }
 
-/// Pooled sets kept: a chain's distinct pass shapes, with room
-/// for a title alternating between two chains.
-const SCENE_POOL_CAP: usize = 12;
+/// Pooled sets kept: two chains' distinct pass shapes, the
+/// held chain recording beside the one in flight, bounded
+/// by pinned bytes as well as count.
+const SCENE_POOL_CAP: usize = 24;
+const SCENE_POOL_BYTE_CAP: u64 = 96 * 1024 * 1024;
+
+/// Buffer needs bucketed to a power of two, so per-frame
+/// jitter in arena and staging sizes still fits a pooled
+/// set instead of creating one beside it.
+fn bucket_buffer(bytes: u64) -> u64 {
+    let bytes = bytes.max(16 * 1024);
+    bytes.checked_next_power_of_two().unwrap_or(bytes)
+}
 
 /// The shape one converted image was created for, whole:
 /// extent and layering, image format and usage, which views
@@ -467,15 +477,16 @@ pub(super) fn scene_needs(
             render_pass,
         },
         buffers: [
-            (planned.arena.len() as u64 + set_plan.arena_pad).max(16),
-            (planned.staging.len() as u64 + seed_bytes).max(16),
-            (if planned.readback {
-                planned.colour.readback_size(planned.width, planned.height)
-            } else {
-                16
-            })
-            .max(scratch_bytes)
-            .max(16),
+            bucket_buffer(planned.arena.len() as u64 + set_plan.arena_pad),
+            bucket_buffer(planned.staging.len() as u64 + seed_bytes),
+            bucket_buffer(
+                (if planned.readback {
+                    planned.colour.readback_size(planned.width, planned.height)
+                } else {
+                    16
+                })
+                .max(scratch_bytes),
+            ),
         ],
         descriptors: {
             // The set plan counts the draws exact, shared
@@ -675,7 +686,26 @@ pub(super) fn recycle_scene_resources(
             device.destroy_image(image, None);
             device.free_memory(memory, None);
         }
+        // Pinned bytes, estimated whole: buffers, colour
+        // and depth attachments, the multisampled image at
+        // its sample count, seed and destination images.
+        // The incoming set counts against the cap too.
+        let pinned = |meta: ScenePoolMeta| {
+            let texels = u64::from(meta.shape.width) * u64::from(meta.shape.height);
+            meta.buffers.iter().sum::<u64>()
+                + texels * (24 + u64::from(meta.shape.samples.max(1)) * 24)
+                + u64::from(meta.shape.seed_width)
+                    * u64::from(meta.shape.seed_height)
+                    * 8
+        };
+        let pooled_bytes: u64 = pooled
+            .iter()
+            .filter_map(|held| held.meta)
+            .map(pinned)
+            .sum::<u64>()
+            + res.meta.map(pinned).unwrap_or(0);
         if pooled.len() >= SCENE_POOL_CAP
+            || pooled_bytes > SCENE_POOL_BYTE_CAP
             || device
                 .reset_descriptor_pool(res.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
                 .is_err()

@@ -1401,18 +1401,8 @@ fn convert_bind(
     support: ConvertSupport,
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
 ) -> Option<ConvertBind> {
-    // A wide descriptor never takes the shader
-    // conversion: on the phone every fullscreen pass
-    // sampling a render target through the half-texel
-    // conversion read zero while the same surface's
-    // readback held nonzero HDR, with SA constants,
-    // viewport and binds all proven sane and no dummy
-    // bound. The CPU overlay spells the same texels
-    // exactly, so it answers wide descriptors whole
-    // until the conversion's execution is proven on a
-    // device; byte descriptors keep the shader path.
     if support.shader
-        && !descriptor_is_wide(texture.base_format)
+        && (!descriptor_is_wide(texture.base_format) || support.float_shader)
         && let Some(claiming) = claiming
     {
         let attempt = |index: usize,

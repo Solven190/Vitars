@@ -1204,19 +1204,28 @@ impl GxmSceneRenderer {
                         // A linked unit the capture left unbound while
                         // it bound others is a silent black path: name
                         // it once per shape instead of painting zero.
-                        note_once_bit(
-                            (stage as u32 * 32 + (*unit as u32).min(31)) % 64,
-                            || {
+                        // A dedicated word, never a shared bit:
+                        // a dummy bind is a silent black path
+                        // and its line must not be suppressed
+                        // by an unrelated diagnostic, while the
+                        // steady path pays one atomic read.
+                        {
+                            use std::sync::atomic::{AtomicU64, Ordering};
+                            static LOGGED: AtomicU64 = AtomicU64::new(0);
+                            let mask =
+                                1u64 << ((stage as u32 * 32 + (*unit as u32).min(31)) % 64);
+                            if LOGGED.fetch_or(mask, Ordering::Relaxed) & mask == 0 {
                                 let captured: Vec<String> = bound_textures
                                     .iter()
                                     .map(|t| t.unit.to_string())
                                     .collect();
-                                format!(
-                                    "dummy texture bound: stage {stage} linked unit {unit} draw {draw_index} captured units [{}]",
+                                tracing::info!(
+                                    target: "vitars::gxm",
+                                    "gxm vulkan: dummy texture bound: stage {stage} linked unit {unit} draw {draw_index} captured units [{}]",
                                     captured.join(",")
-                                )
-                            },
-                        );
+                                );
+                            }
+                        }
                         let texture = plan_dummy_texture(planned, *cube_sampler)?;
                         let key = SamplerKey {
                             min_linear: false,

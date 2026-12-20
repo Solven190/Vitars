@@ -1722,7 +1722,9 @@ impl GxmSceneRenderer {
                         | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
                 )
                 .dst_stage_mask(
-                    vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::TRANSFER
+                        | vk::PipelineStageFlags::VERTEX_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
                 )
                 .src_access_mask(
                     vk::AccessFlags::COLOR_ATTACHMENT_WRITE

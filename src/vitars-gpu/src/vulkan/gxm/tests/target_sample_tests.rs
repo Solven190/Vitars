@@ -1980,9 +1980,9 @@ fn logged_subrectangle_samples_and_converts_exactly() {
     assert!(wgsl.contains("texel % 384u"), "{wgsl}");
     assert!(wgsl.contains("if (!inside)"), "{wgsl}");
     assert!(wgsl_to_spirv(&wgsl).is_ok(), "{wgsl}");
-    // Chain level: the reader's shape is eligible, and
-    // the wide descriptor reconstructs on the CPU even
-    // with device support, spelling the same window.
+    // Chain level: the reader's shape is eligible, the
+    // shader bind answers without materialising, and the
+    // CPU fallback reconstructs the same window.
     let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     {
         let target = writer.target.as_mut().expect("target");
@@ -2010,18 +2010,35 @@ fn logged_subrectangle_samples_and_converts_exactly() {
         slot.gpu = Some(gpu);
         slot
     };
+    let (_, direct) = substitute_rendered(
+        &reader,
+        &mut [slot()],
+        &mut RetainedTargets::new(),
+        &|_| panic!("converted sub-rectangle must not materialise"),
+        &mut |_| true,
+        ConvertSupport {
+            shader: true,
+            float_shader: true,
+            byte: false,
+        },
+    )
+    .expect("converted sub-rectangle");
+    assert_eq!(direct.len(), 1);
+    match &direct[0].3 {
+        SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
+            assert_eq!(spec.src_offset, (128, 384));
+            assert_eq!((source.width, source.height), (256, 512));
+        }
+        _ => panic!("sub-rectangle binds a conversion"),
+    }
     let readback: Arc<[u8]> = readback.into();
     let (scene_out, direct) = substitute_rendered(
         &reader,
         &mut [slot()],
         &mut RetainedTargets::new(),
         &|_| Ok(readback.clone()),
-        &mut |_| true,
-        ConvertSupport {
-            shader: true,
-            float_shader: true,
-            byte: true,
-        },
+        &mut |_| false,
+        ConvertSupport::default(),
     )
     .expect("reconstructed sub-rectangle");
     assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));

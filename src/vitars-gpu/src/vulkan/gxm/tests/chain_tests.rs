@@ -235,15 +235,11 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
 }
 
 #[test]
-fn float_sample_reconstructs_on_the_cpu_even_with_device_support() {
-    // A U2F10F10F10 surface sampled in its own form: the
-    // half-texel shader conversion read zero on the phone
-    // while the surface readback held nonzero HDR, so a
-    // wide descriptor keeps the CPU reconstruction whole
-    // even where the device offers the conversion. The
-    // materialised halves encode to the guest word and
-    // decode back to half texels on the float seam, never
-    // clamped bytes.
+fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
+    // A U2F10F10F10 surface sampled in its own form: no
+    // view of the half attachment spells the packed guest
+    // texel, so the conversion shader answers where the
+    // overlay reconstruction materialised the surface.
     let mut bound = textured_draw(2, 0.0, 1.0);
     {
         let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
@@ -272,45 +268,71 @@ fn float_sample_reconstructs_on_the_cpu_even_with_device_support() {
         slot.gpu = Some(gpu);
         slot
     };
+    let (scene_out, direct) = substitute_rendered(
+        &reader,
+        &mut [slot()],
+        &mut RetainedTargets::new(),
+        &|_| panic!("converted sample must not materialise"),
+        &mut |_| true,
+        ConvertSupport {
+            shader: true,
+            float_shader: true,
+            byte: false,
+        },
+    )
+    .expect("converted sample");
+    assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(direct.len(), 1);
+    assert_eq!((direct[0].0, direct[0].1, direct[0].2), (0, false, 0));
+    match &direct[0].3 {
+        SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
+            assert_eq!(
+                *spec,
+                ColourConvertSpec {
+                    surface_base: 0x4100_0000,
+                    colour_selector: 0,
+                    descriptor_base: 0x9a,
+                    descriptor_selector: 0,
+                    float_source: true,
+                    src_offset: (0, 0),
+                    byte_map: [0; 4],
+                }
+            );
+            assert_eq!((source.width, source.height), (8, 4));
+            assert_eq!(source.kind, ColourKind::Float16);
+        }
+        _ => panic!("float sample binds a conversion"),
+    }
+    // Without device support the same spelling keeps the
+    // CPU reconstruction whole: the materialised halves
+    // encode to the guest word and decode back to half
+    // texels on the float seam, never clamped bytes.
     let readback: Arc<[u8]> = [0x3c00u16, 0x3800, 0x3400, 0x3c00]
         .into_iter()
         .flat_map(u16::to_le_bytes)
         .collect::<Vec<_>>()
         .repeat(32)
         .into();
-    for support in [
-        ConvertSupport {
-            shader: true,
-            float_shader: true,
-            byte: true,
-        },
+    let (scene_out, direct) = substitute_rendered(
+        &reader,
+        &mut [slot()],
+        &mut RetainedTargets::new(),
+        &|_| Ok(readback.clone()),
+        &mut |_| false,
         ConvertSupport::default(),
-    ] {
-        let (scene_out, direct) = substitute_rendered(
-            &reader,
-            &mut [slot()],
-            &mut RetainedTargets::new(),
-            &|_| Ok(readback.clone()),
-            &mut |_| true,
-            support,
-        )
-        .expect("cpu sample");
-        assert!(matches!(scene_out, std::borrow::Cow::Owned(_)));
-        assert!(
-            direct
-                .iter()
-                .all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier))
-        );
-        let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
-        assert_eq!(tex.texel, TexelSeam::Rgba16Float);
-        assert!(!tex.gamma);
-        assert_eq!(tex.rgba.len(), 8 * 4 * 8);
-        let texel: Vec<u8> = [0x3c00u16, 0x3800, 0x3400, 0x3c00]
-            .into_iter()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        assert!(tex.rgba.chunks_exact(8).all(|held| held == texel));
-    }
+    )
+    .expect("cpu sample");
+    assert!(matches!(scene_out, std::borrow::Cow::Owned(_)));
+    assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
+    let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    assert_eq!(tex.texel, TexelSeam::Rgba16Float);
+    assert!(!tex.gamma);
+    assert_eq!(tex.rgba.len(), 8 * 4 * 8);
+    let texel: Vec<u8> = [0x3c00u16, 0x3800, 0x3400, 0x3c00]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(tex.rgba.chunks_exact(8).all(|held| held == texel));
 }
 
 #[test]
