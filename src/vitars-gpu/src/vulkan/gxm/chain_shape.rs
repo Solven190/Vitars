@@ -1399,7 +1399,10 @@ fn convert_bind(
     support: ConvertSupport,
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
 ) -> Option<ConvertBind> {
-    if support.shader && let Some(claiming) = claiming {
+    if support.shader
+        && (!descriptor_is_float(texture.base_format) || support.float_shader)
+        && let Some(claiming) = claiming
+    {
         let attempt = |index: usize,
                        ready: &mut dyn FnMut(ColourConvertSpec) -> bool|
          -> Option<ConvertBind> {
@@ -2245,6 +2248,16 @@ pub(super) fn substitute_rendered<'a>(
                         let tex = &mut bound.tex;
                         tex.rgba = bytes.clone();
                         tex.guest_bytes_unwritten = false;
+                        // A float descriptor's reconstruction
+                        // is half texels: the seam spells
+                        // them, and gamma, a byte spelling,
+                        // no longer darkens the lanes.
+                        if descriptor_is_float(tex.base_format)
+                            && tex.texel == TexelSeam::Rgba8
+                        {
+                            tex.texel = TexelSeam::Rgba16Float;
+                            tex.gamma = false;
+                        }
                         tex.row_bytes = tex.width * tex.texel.bytes_per_texel() as u32;
                         // The payloads name the guest bytes
                         // this image replaces; left standing,

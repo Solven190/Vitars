@@ -1496,6 +1496,11 @@ impl GxmSceneRenderer {
         if let Some(SampleBind::Convert(convert)) = direct {
             let sample_format = match &convert {
                 ConvertBind::Byte { format, .. } => *format,
+                ConvertBind::Shader { spec, .. }
+                    if descriptor_is_float(spec.descriptor_base) =>
+                {
+                    vk::Format::R16G16B16A16_SFLOAT
+                }
                 _ if texture.gamma => vk::Format::R8G8B8A8_SRGB,
                 _ => vk::Format::R8G8B8A8_UNORM,
             };
@@ -1506,6 +1511,13 @@ impl GxmSceneRenderer {
             // view samples it as sRGB; the binding's own
             // format under a byte view, uploaded whole.
             let (image_format, usage, flags) = match &convert {
+                ConvertBind::Shader { spec, .. }
+                    if descriptor_is_float(spec.descriptor_base) =>
+                (
+                    vk::Format::R16G16B16A16_SFLOAT,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageCreateFlags::empty(),
+                ),
                 ConvertBind::Shader { .. } => (
                     vk::Format::R8G8B8A8_UNORM,
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
@@ -1603,8 +1615,15 @@ impl GxmSceneRenderer {
                 }
                 return Ok(index);
             }
-            if !texture_format_usable(device.format_features(sample_format), linear)
-                || !device
+            if !converted_format_usable(
+                device.format_features(sample_format),
+                linear,
+                matches!(
+                    &convert,
+                    ConvertBind::Shader { spec, .. }
+                        if descriptor_is_float(spec.descriptor_base)
+                ),
+            ) || !device
                     .image_format_properties(image_format, usage, flags)
                     .is_some_and(|properties| {
                         texture.width <= properties.max_extent.width
@@ -1952,7 +1971,10 @@ impl GxmSceneRenderer {
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
     ) -> PlanResult<usize> {
-        let sample_format = if texture.gamma {
+        let float = descriptor_is_float(spec.descriptor_base);
+        let sample_format = if float {
+            vk::Format::R16G16B16A16_SFLOAT
+        } else if texture.gamma {
             vk::Format::R8G8B8A8_SRGB
         } else {
             vk::Format::R8G8B8A8_UNORM
@@ -2000,19 +2022,25 @@ impl GxmSceneRenderer {
             }
             return Ok(index);
         }
-        if !self.convert_support.shader {
+        if !self.convert_support.shader
+            || (float && !self.convert_support.float_shader)
+        {
             return Err(refused(format!(
                 "self-window conversion unsupported addr {:#x} {}x{}",
                 texture.data_addr, texture.width, texture.height
             ))
             .into());
         }
-        if !texture_format_usable(device.format_features(sample_format), linear)
+        if !converted_format_usable(device.format_features(sample_format), linear, float)
             || !device
                 .image_format_properties(
-                    vk::Format::R8G8B8A8_UNORM,
+                    convert_format(spec),
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                    vk::ImageCreateFlags::MUTABLE_FORMAT,
+                    if float {
+                        vk::ImageCreateFlags::empty()
+                    } else {
+                        vk::ImageCreateFlags::MUTABLE_FORMAT
+                    },
                 )
                 .is_some_and(|properties| {
                     texture.width <= properties.max_extent.width

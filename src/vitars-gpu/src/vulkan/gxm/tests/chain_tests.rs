@@ -276,6 +276,7 @@ fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
         &mut |_| true,
         ConvertSupport {
             shader: true,
+            float_shader: true,
             byte: false,
         },
     )
@@ -304,7 +305,8 @@ fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
     }
     // Without device support the same spelling keeps the
     // CPU reconstruction whole: the materialised halves
-    // encode and decode to the guest bytes.
+    // encode to the guest word and decode back to half
+    // texels on the float seam, never clamped bytes.
     let readback: Arc<[u8]> = [0x3c00u16, 0x3800, 0x3400, 0x3c00]
         .into_iter()
         .flat_map(u16::to_le_bytes)
@@ -323,12 +325,14 @@ fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
     assert!(matches!(scene_out, std::borrow::Cow::Owned(_)));
     assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
     let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
-    assert_eq!(tex.rgba.len(), 8 * 4 * 4);
-    assert!(
-        tex.rgba
-            .chunks_exact(4)
-            .all(|texel| texel == [255, 128, 64, 255])
-    );
+    assert_eq!(tex.texel, TexelSeam::Rgba16Float);
+    assert!(!tex.gamma);
+    assert_eq!(tex.rgba.len(), 8 * 4 * 8);
+    let texel: Vec<u8> = [0x3c00u16, 0x3800, 0x3400, 0x3c00]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(tex.rgba.chunks_exact(8).all(|held| held == texel));
 }
 
 #[test]
@@ -405,6 +409,7 @@ fn logged_byte_view_overlay_converts_on_the_gpu() {
         &mut |_| true,
         ConvertSupport {
             shader: false,
+            float_shader: false,
             byte: true,
         },
     )
@@ -487,6 +492,7 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
     };
     let support = ConvertSupport {
         shader: true,
+        float_shader: true,
         byte: true,
     };
     let offset_reader = reader(0x8ac5_fec4, 1440, 0x0d, TexelSeam::Rgba8, 5760);

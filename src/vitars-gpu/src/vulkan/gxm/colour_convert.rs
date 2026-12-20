@@ -11,8 +11,10 @@
 //! lane into the surface format's guest bytes as the CPU
 //! encode spells it, decode those bytes under the
 //! descriptor's base format and selector as the CPU
-//! decode spells it, clamp to the byte - so the sampled
-//! image is the reconstruction, produced where the
+//! decode spells it - a byte descriptor clamped to the
+//! byte, a float descriptor written as half texels with
+//! its HDR and small lanes whole - so the sampled image
+//! is the reconstruction, produced where the
 //! surface already rests instead of across a fence wait
 //! and the CPU. A byte surface reads through its UNORM
 //! view, so an sRGB surface's raw bytes recover exactly
@@ -309,6 +311,83 @@ fn swizzle4_wgsl(lanes: [&str; 4], sel: u32) -> String {
     }
 }
 
+/// SWIZZLE1 over one float lane, the byte routing with
+/// float fills.
+fn swizzle1_f_wgsl(lane: &str, sel: u32) -> String {
+    match sel {
+        0 => format!("vec4<f32>({lane}, 0.0, 0.0, 1.0)"),
+        1 => format!("vec4<f32>({lane}, 0.0, 0.0, 0.0)"),
+        2 => format!("vec4<f32>({lane}, 1.0, 1.0, 1.0)"),
+        3 => format!("vec4<f32>({lane}, {lane}, {lane}, {lane})"),
+        4 => format!("vec4<f32>({lane}, {lane}, {lane}, 0.0)"),
+        5 => format!("vec4<f32>({lane}, {lane}, {lane}, 1.0)"),
+        6 => format!("vec4<f32>(0.0, 0.0, 0.0, {lane})"),
+        _ => format!("vec4<f32>(1.0, 1.0, 1.0, {lane})"),
+    }
+}
+
+/// SWIZZLE2 over two float lanes, the byte routing with
+/// float fills.
+fn swizzle2_f_wgsl(r: &str, g: &str, sel: u32) -> String {
+    match sel {
+        1 => format!("vec4<f32>({r}, {g}, 0.0, 0.0)"),
+        2 => format!("vec4<f32>({r}, {r}, {r}, {g})"),
+        3 => format!("vec4<f32>({g}, {g}, {g}, {r})"),
+        4 => format!("vec4<f32>({r}, {g}, {r}, {g})"),
+        5 => format!("vec4<f32>({g}, {r}, 0.0, 0.0)"),
+        _ => format!("vec4<f32>({r}, {g}, 0.0, 1.0)"),
+    }
+}
+
+/// The decode half of a float descriptor's conversion: a
+/// WGSL `vec4<f32>` expression over the guest bytes, the
+/// lane values themselves unclamped, as the CPU float
+/// decode spells them. The conversion writes half
+/// texels, so HDR past one and lanes below a byte step
+/// reach the sampler whole.
+fn colour_decode_float_wgsl(spec: ColourConvertSpec) -> String {
+    let ts = spec.descriptor_selector;
+    match spec.descriptor_base {
+        // F16: one lane under SWIZZLE1.
+        0x0b => swizzle1_f_wgsl("half_value(w16)", ts),
+        // F16F16: two lanes under SWIZZLE2.
+        0x11 => swizzle2_f_wgsl("half_value(w16)", "half_value(w32 >> 16u)", ts),
+        // F32 and F32M: one lane, the latter by magnitude.
+        0x12 => swizzle1_f_wgsl("bitcast<f32>(w32)", ts),
+        0x13 => swizzle1_f_wgsl("abs(bitcast<f32>(w32))", ts),
+        // SE5M9M9M9 under its shared exponent, opaque.
+        0x19 => {
+            let m = |sh: u32| format!("se5_value((w32 >> {sh}u) & 0x1ffu, w32 >> 27u)");
+            if ts == 1 {
+                format!("vec4<f32>({}, {}, {}, 1.0)", m(18), m(9), m(0))
+            } else {
+                format!("vec4<f32>({}, {}, {}, 1.0)", m(0), m(9), m(18))
+            }
+        }
+        // F11F11F10: opaque, the 10-bit lane at the top.
+        0x1a => {
+            let c0 = "f11_value(w32 & 0x7ffu, 6u)";
+            let c1 = "f11_value((w32 >> 11u) & 0x7ffu, 6u)";
+            let c2 = "f11_value((w32 >> 22u) & 0x3ffu, 5u)";
+            if ts == 1 {
+                format!("vec4<f32>({c2}, {c1}, {c0}, 1.0)")
+            } else {
+                format!("vec4<f32>({c0}, {c1}, {c2}, 1.0)")
+            }
+        }
+        // U2F10F10F10 under a 2-bit unorm alpha.
+        _ => {
+            let ten = |sh: u32| format!("ten_bit_value((w32 >> {sh}u) & 0x3ffu)");
+            let a = "f32((w32 >> 30u) & 0x3u) / 3.0";
+            if ts == 1 {
+                format!("vec4<f32>({}, {}, {}, {a})", ten(20), ten(10), ten(0))
+            } else {
+                format!("vec4<f32>({}, {}, {}, {a})", ten(0), ten(10), ten(20))
+            }
+        }
+    }
+}
+
 /// The decode half of a conversion: a WGSL expression
 /// over the guest bytes `g0`..`g3` and their words `w16`
 /// and `w32`, spelling the descriptor texel's bytes as
@@ -476,6 +555,17 @@ fn colour_decode_wgsl(spec: ColourConvertSpec) -> String {
     }
 }
 
+/// The image format a conversion for `spec` writes and
+/// the sampler reads: half texels where the descriptor
+/// is float, the byte image otherwise.
+pub(super) fn convert_format(spec: ColourConvertSpec) -> vk::Format {
+    if descriptor_is_float(spec.descriptor_base) {
+        vk::Format::R16G16B16A16_SFLOAT
+    } else {
+        vk::Format::R8G8B8A8_UNORM
+    }
+}
+
 /// The conversion shader for one spec: a fullscreen
 /// triangle loading each texel of the retained surface
 /// the descriptor's window names - the destination texel
@@ -605,30 +695,33 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
              }}\n\
              return min((full + (1u << (shift - 1u))) >> shift, max_finite);\n\
          }}\n\
-         fn ten_bit_byte(bits: u32) -> u32 {{\n\
+         fn ten_bit_value(bits: u32) -> f32 {{\n\
              let exp = bits >> 5u;\n\
              let mant = bits & 0x1fu;\n\
-             var v: f32;\n\
              if (exp == 0u) {{\n\
-                 v = f32(mant) * exp2(-19.0);\n\
-             }} else {{\n\
-                 v = (1.0 + f32(mant) / 32.0) * exp2(f32(exp) - 15.0);\n\
+                 return f32(mant) * exp2(-19.0);\n\
              }}\n\
-             return clamp_byte(v);\n\
+             return (1.0 + f32(mant) / 32.0) * exp2(f32(exp) - 15.0);\n\
          }}\n\
-         fn f11_byte(bits: u32, mant: u32) -> u32 {{\n\
+         fn ten_bit_byte(bits: u32) -> u32 {{\n\
+             return clamp_byte(ten_bit_value(bits));\n\
+         }}\n\
+         fn f11_value(bits: u32, mant: u32) -> f32 {{\n\
              let exp = bits >> mant;\n\
              let frac = f32(bits & ((1u << mant) - 1u)) / f32(1u << mant);\n\
-             var v: f32;\n\
              if (exp == 0u) {{\n\
-                 v = frac * exp2(-14.0);\n\
-             }} else {{\n\
-                 v = (1.0 + frac) * exp2(f32(exp) - 15.0);\n\
+                 return frac * exp2(-14.0);\n\
              }}\n\
-             return clamp_byte(v);\n\
+             return (1.0 + frac) * exp2(f32(exp) - 15.0);\n\
+         }}\n\
+         fn f11_byte(bits: u32, mant: u32) -> u32 {{\n\
+             return clamp_byte(f11_value(bits, mant));\n\
+         }}\n\
+         fn se5_value(m: u32, exp: u32) -> f32 {{\n\
+             return f32(m) * exp2(f32(exp) - 24.0);\n\
          }}\n\
          fn se5_byte(m: u32, exp: u32) -> u32 {{\n\
-             return clamp_byte(f32(m) * exp2(f32(exp) - 24.0));\n\
+             return clamp_byte(se5_value(m, exp));\n\
          }}\n\
          fn unorm16_byte(raw: u32) -> u32 {{\n\
              return (raw * 255u + 32767u) / 65535u;\n\
@@ -664,10 +757,14 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
              {zero_pad}\
              let w16 = g0 | (g1 << 8u);\n\
              let w32 = w16 | (g2 << 16u) | (g3 << 24u);\n\
-             return vec4<f32>({decode}) / 255.0;\n\
+             return {decode};\n\
          }}\n",
         encode = colour_encode_wgsl(spec),
-        decode = colour_decode_wgsl(spec),
+        decode = if descriptor_is_float(spec.descriptor_base) {
+            colour_decode_float_wgsl(spec)
+        } else {
+            format!("vec4<f32>({}) / 255.0", colour_decode_wgsl(spec))
+        },
     )
 }
 
@@ -733,14 +830,15 @@ pub(super) fn colour_convert_pipeline(
         // SAFETY: layout_info and the layouts it borrows outlive the call.
         layout =
             unsafe { d.create_pipeline_layout(&layout_info, None) }.map_err(VulkanError::from)?;
-        // One RGBA8 attachment, stored, left in
+        // One attachment - RGBA8 for a byte descriptor,
+        // half texels for a float one - stored, left in
         // attachment layout for the caller's barrier
         // to make it shader-readable, as the depth
         // conversion leaves its own. The fullscreen
         // triangle writes every texel, so the load
         // discards instead of clearing first.
         let attachments = [vk::AttachmentDescription::default()
-            .format(vk::Format::R8G8B8A8_UNORM)
+            .format(convert_format(spec))
             .samples(vk::SampleCountFlags::TYPE_1)
             .load_op(vk::AttachmentLoadOp::DONT_CARE)
             .store_op(vk::AttachmentStoreOp::STORE)

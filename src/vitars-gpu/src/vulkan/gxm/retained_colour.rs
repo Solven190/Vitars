@@ -256,6 +256,11 @@ pub(super) enum SampleBind {
 #[derive(Clone, Copy, Default)]
 pub(super) struct ConvertSupport {
     pub(super) shader: bool,
+    /// The half-texel image a float descriptor's
+    /// conversion writes can attach and filter linearly;
+    /// without it that spelling keeps the CPU
+    /// reconstruction, which now preserves the lanes too.
+    pub(super) float_shader: bool,
     pub(super) byte: bool,
 }
 
@@ -266,6 +271,8 @@ pub(super) fn convert_support(device: &Device) -> ConvertSupport {
     let unorm = features(vk::Format::R8G8B8A8_UNORM);
     let srgb = features(vk::Format::R8G8B8A8_SRGB);
     ConvertSupport {
+        float_shader: features(vk::Format::R16G16B16A16_SFLOAT)
+            .contains(sampled_linear | vk::FormatFeatureFlags::COLOR_ATTACHMENT),
         shader: features(vk::Format::R16G16B16A16_SFLOAT)
             .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
             && unorm.contains(sampled_linear | vk::FormatFeatureFlags::COLOR_ATTACHMENT)

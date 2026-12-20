@@ -597,6 +597,59 @@ fn overlay_keeps_earlier_bytes_where_a_later_surface_did_not_write() {
 }
 
 #[test]
+fn a_float_descriptor_overlay_preserves_hdr_and_small_values() {
+    // A U2F10F10F10 surface sampled in its own form: the
+    // reconstruction is half texels, so a lane above one
+    // and a lane far below a byte step survive whole, and
+    // alpha is the format's 2-bit lane over three. The
+    // byte reconstruction clamped the first to one and
+    // quantised the second away, which is the black
+    // post chain a tone-map then reads.
+    let mut tex = byte_view(0x1000, 2, 1, 0x9a, 0, 8);
+    tex.gamma = true;
+    let surface = TargetSurface {
+        addr: 0x1000,
+        width: 2,
+        height: 1,
+        stride_px: 2,
+        format: 0x4100_0000,
+        gamma: false,
+    };
+    let mut readback = Vec::new();
+    for lanes in [
+        [4.0f32, 0.001_953_125, 0.5, 0.25],
+        [0.0, 16.0, 1.0 / 16384.0, 1.0],
+    ] {
+        for lane in lanes {
+            readback.extend_from_slice(&crate::gxm::f32_to_half(lane).to_le_bytes());
+        }
+    }
+    let bytes = overlay_sample_bytes(&tex, &[(surface, &readback)]).expect("overlay exact");
+    let halves: Vec<f32> = bytes
+        .chunks_exact(2)
+        .map(|half| crate::gxm::half_to_f32(u16::from_le_bytes([half[0], half[1]])))
+        .collect();
+    assert_eq!(
+        halves,
+        vec![
+            4.0,
+            0.001_953_125,
+            0.5,
+            crate::gxm::half_to_f32(crate::gxm::f32_to_half(1.0 / 3.0)),
+            0.0,
+            16.0,
+            1.0 / 16384.0,
+            1.0
+        ]
+    );
+    assert!(descriptor_is_float(0x9a));
+    assert!(descriptor_is_float(0x1a));
+    assert!(descriptor_is_float(0x0b));
+    assert!(!descriptor_is_float(0x0c));
+    assert!(!descriptor_is_float(0x0e));
+}
+
+#[test]
 fn a_float_target_sample_needs_its_whole_readback() {
     // The logged neighbour: a 720x408 F16F16F16F16 surface
     // at stride 736, sampled as 720 RGBA16F texels at a
@@ -878,7 +931,7 @@ fn target_sample_bytes_reconstructs_the_logged_shapes() {
     // eight-byte float attachment, so the identity readback
     // could never spell it. The attachment holds
     // (x parity, 1/2, 1/4, 1) in halves; the packed guest
-    // word decodes back to those values as bytes.
+    // word decodes back to those values as half texels.
     let tex = byte_view(0x8a7c_0000, 720, 408, 0x9a, 0, 2880);
     assert!(exact_sample(
         &tex, 0x8a7c_0000, 720, 408, 720, 0x4100_0000, false
@@ -896,10 +949,13 @@ fn target_sample_bytes_reconstructs_the_logged_shapes() {
         &tex, 0x8a7c_0000, 720, 408, 720, 0x4100_0000, false, &readback,
     )
     .expect("packed float view");
-    let mut expected = Vec::with_capacity(720 * 408 * 4);
+    let mut expected = Vec::with_capacity(720 * 408 * 8);
     for _y in 0..408 {
         for x in 0..720 {
-            expected.extend_from_slice(&[if x % 2 == 0 { 255 } else { 0 }, 128, 64, 255]);
+            let r: u16 = if x % 2 == 0 { 0x3c00 } else { 0 };
+            for half in [r, 0x3800, 0x3400, 0x3c00] {
+                expected.extend_from_slice(&half.to_le_bytes());
+            }
         }
     }
     assert_eq!(bytes, expected);
@@ -1708,10 +1764,11 @@ fn colour_conversion_shaders_translate() {
     };
     let unswapped = colour_convert_wgsl(spec(2, 0));
     assert!(unswapped.contains("packed_word(c.r, 6u) | (packed_word(c.g, 6u) << 11u)"));
-    assert!(unswapped.contains("vec4<u32>(f11_byte(w32 & 0x7ffu, 6u)"));
+    assert!(unswapped.contains("vec4<f32>(f11_value(w32 & 0x7ffu, 6u)"));
+    assert!(!unswapped.contains("/ 255.0;\n}"));
     let swapped = colour_convert_wgsl(spec(1, 1));
     assert!(swapped.contains("packed_word(c.b, 6u) | (packed_word(c.g, 6u) << 11u)"));
-    assert!(swapped.contains("vec4<u32>(f11_byte((w32 >> 22u) & 0x3ffu, 5u)"));
+    assert!(swapped.contains("vec4<f32>(f11_value((w32 >> 22u) & 0x3ffu, 5u)"));
     // Every surface family the gate builds, float and
     // byte, against every descriptor base and selector:
     // the shader the pipeline cache builds from the spec
@@ -1865,11 +1922,12 @@ fn logged_subrectangle_samples_and_converts_exactly() {
         surfaces.iter().map(|surface| (*surface, &[][..])).collect();
     with_bytes[8].1 = &readback;
     let bytes = overlay_sample_bytes(&tex, &with_bytes).expect("sub-rectangle bytes");
-    let byte = [0u8, 64, 128, 191];
-    let mut expected = Vec::with_capacity(128 * 64 * 4);
+    let mut expected = Vec::with_capacity(128 * 64 * 8);
     for y in 384..448usize {
         for x in 128..256usize {
-            expected.extend_from_slice(&[byte[x % 4], byte[y % 4], 128, 255]);
+            for half in [lane[x % 4], lane[y % 4], 0x3800, 0x3c00] {
+                expected.extend_from_slice(&half.to_le_bytes());
+            }
         }
     }
     assert_eq!(bytes, expected);
@@ -1948,6 +2006,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
         &mut |_| true,
         ConvertSupport {
             shader: true,
+            float_shader: true,
             byte: false,
         },
     )

@@ -787,8 +787,18 @@ impl GxmSceneRenderer {
             let shape = match (&texture.colour_sample, &texture.depth_sample) {
                 (
                     Some(
-                        ColourSamplePlan::Shader { gamma, convert, .. }
-                        | ColourSamplePlan::SelfWindow { gamma, convert, .. },
+                        ColourSamplePlan::Shader {
+                            spec,
+                            gamma,
+                            convert,
+                            ..
+                        }
+                        | ColourSamplePlan::SelfWindow {
+                            spec,
+                            gamma,
+                            convert,
+                            ..
+                        },
                     ),
                     _,
                 ) => {
@@ -798,10 +808,16 @@ impl GxmSceneRenderer {
                         levels: 1,
                         layers: 1,
                         cube: false,
-                        format: vk::Format::R8G8B8A8_UNORM,
+                        format: convert_format(*spec),
                         usage: vk::ImageUsageFlags::SAMPLED
                             | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                        view_kind: if *gamma { 1 } else { 2 },
+                        view_kind: if descriptor_is_float(spec.descriptor_base) {
+                            0
+                        } else if *gamma {
+                            1
+                        } else {
+                            2
+                        },
                         render_pass: self.state.colour_converts[*convert].render_pass,
                     })
                 }

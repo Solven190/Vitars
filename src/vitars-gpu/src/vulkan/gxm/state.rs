@@ -1030,6 +1030,27 @@ pub(super) fn texture_format_usable(features: vk::FormatFeatureFlags, linear: bo
     features.contains(required)
 }
 
+/// Whether a format's features carry a shader-converted
+/// sampled image: the conversion writes it as an
+/// attachment, so no transfer destination is owed, and a
+/// float descriptor's half image is judged on sampling
+/// alone. A byte conversion keeps the uploaded spelling's
+/// whole requirement.
+pub(super) fn converted_format_usable(
+    features: vk::FormatFeatureFlags,
+    linear: bool,
+    float: bool,
+) -> bool {
+    if !float {
+        return texture_format_usable(features, linear);
+    }
+    let mut required = vk::FormatFeatureFlags::SAMPLED_IMAGE;
+    if linear {
+        required |= vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    }
+    features.contains(required)
+}
+
 /// Whether a format's image properties carry one texture
 /// shape's extent, layers and levels.
 pub(super) fn texture_format_fits(
