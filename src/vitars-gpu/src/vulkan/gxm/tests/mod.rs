@@ -151,28 +151,27 @@ fn dual_dest_fragment() -> Vec<u8> {
 /// the output bank is read before it is written, so the
 /// program declares the destination texture.
 fn dest_fragment() -> Vec<u8> {
+    let mul = asm::alu(
+        vitars_shader::ir::Op::Mul,
+        false,
+        Dest::new(Bank::Temp, 0),
+        [true; 4],
+        Src::reg(Bank::Output, 0),
+        Src::reg(Bank::Output, 0),
+    )
+    .expect("mul");
     let add = asm::alu(
         vitars_shader::ir::Op::Add,
         false,
         Dest::new(Bank::Temp, 0),
         [true; 4],
-        Src::reg(Bank::Output, 0),
+        Src::reg(Bank::Temp, 0),
         Src::reg(Bank::PrimaryAttr, 0),
     )
     .expect("add");
-    let pack = asm::pack(
-        Dest::new(Bank::Output, 0),
-        asm::PackFmt::U8,
-        Bank::Temp,
-        0,
-        asm::PackFmt::F32,
-        [0, 1, 2, 3],
-        [true; 4],
-        true,
-    )
-    .expect("pack");
+    let mov = asm::mov(false, Dest::new(Bank::Output, 0), [true; 4], Src::reg(Bank::Temp, 0)).expect("mov");
     gxpwrite::write(
-        &ProgramSpec::fragment(vec![add, pack])
+        &ProgramSpec::fragment(vec![mul, add, mov])
             .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
             .with_default_uniform_regs(16)
             .with_containers(vec![

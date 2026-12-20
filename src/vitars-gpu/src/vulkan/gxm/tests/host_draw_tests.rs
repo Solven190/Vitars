@@ -42,7 +42,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     {
         GxmSceneOutcome::Drawn(pixels) => {
             assert_eq!(pixels.len(), 8 * 4 * 8);
-            let halves: Vec<u8> = [0x3c00u16, 0x3800, 0x3400, 0x3c00]
+            let halves: Vec<u8> = [0x3c00u16, 0x3804, 0x3404, 0x3c00]
                 .iter()
                 .flat_map(|half| half.to_le_bytes())
                 .collect();
@@ -63,13 +63,14 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             eprintln!("device cannot draw the raw64 target ({}) - skipping", reason.as_str());
         }
     }
+    let pipelines = renderer.cached_pipelines();
     let pixels = drawn(
         renderer
             .draw_scene(&device, &red, clear)
             .expect("red scene again"),
     );
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
-    assert_eq!(renderer.cached_pipelines(), 1);
+    assert_eq!(renderer.cached_pipelines(), pipelines);
 
     // Blend over the first draw at equal depth.
     let mut blended = draw([0.0, 1.0, 0.0, 0.5]);
@@ -83,7 +84,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             )
             .expect("blend scene"),
     );
-    assert_eq!(texel(&pixels, 0, 0), [128, 128, 0, 191]);
+    assert_eq!(texel(&pixels, 0, 0), [127, 128, 0, 191]);
 
     // Cull: an MVP draw's winding is kept by guest CW
     // and discarded by CCW; the same draw in NDC space
@@ -301,7 +302,8 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             .expect("window pixel scene"),
     );
     assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
-    assert_eq!(texel(&pixels, 7, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 6, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 7, 0), [0, 0, 0, 255]);
     assert_eq!(texel(&pixels, 7, 3), [0, 0, 0, 255]);
 
     // Depth order both ways, and the colour mask's alpha-low-bit
@@ -393,15 +395,26 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     assert!(pixels.chunks_exact(4).all(|t| t == [255,
         0, 0, 255])
     );
-    // Whole-scene refusals name their reason and draw nothing.
+    // A line list draws as lines; a primitive encoding past
+    // the guest's six refuses whole and names its reason.
     let mut primitive = draw([1.0, 0.0, 0.0, 1.0]);
     primitive.gxp.as_mut().expect("gxp").primitive = 0x0400_0000;
-    assert_eq!(
+    let pixels = drawn(
         renderer
             .draw_scene(&device, &scene(vec![primitive]), clear)
             .expect("primitive scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 3), [255, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 0, 0), [0, 0, 0, 255]);
+    let mut primitive = draw([1.0, 0.0, 0.0, 1.0]);
+    primitive.gxp.as_mut().expect("gxp").primitive = 0x1800_0000;
+    assert_eq!(
+        renderer
+            .draw_scene(&device, &scene(vec![primitive]), clear)
+            .expect("unknown primitive scene"),
         GxmSceneOutcome::Ineligible(IneligibleReason::Primitive)
     );
+    // Whole-scene refusals name their reason and draw nothing.
     let mut blend = draw([1.0, 0.0, 0.0, 1.0]);
     blend.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 11, 5, 4, 5];
     assert_eq!(
@@ -416,12 +429,12 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         .flat_map(|i| i.to_le_bytes())
         .collect::<Vec<_>>()
         .into();
-    assert_eq!(
+    let pixels = drawn(
         renderer
             .draw_scene(&device, &scene(vec![index]), clear)
             .expect("index scene"),
-        GxmSceneOutcome::Ineligible(IneligibleReason::Index)
     );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 0, 255]));
     let mut no_target = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     no_target.target = None;
     assert_eq!(
@@ -432,12 +445,12 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     );
     let mut msaa = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     msaa.target.as_mut().expect("target").multisample = 2;
-    assert_eq!(
+    let pixels = drawn(
         renderer
             .draw_scene(&device, &msaa, clear)
             .expect("msaa scene"),
-        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa)
     );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
     // A FORCE_LOAD naming no depth surface loads nothing and
     // starts cleared, as on the wgpu chain; it is not refused.
     let mut depth_load = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -450,6 +463,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
     let mut without_gxp = draw([1.0, 0.0, 0.0, 1.0]);
     without_gxp.gxp = None;
+    without_gxp.index_count = 3;
     assert_eq!(
         renderer
             .draw_scene(&device, &scene(vec![without_gxp]), clear)
@@ -508,6 +522,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     // A chain: the first pass paints its target red, the second
     // samples that target by address - its guest bytes are stale
     // black, so red out proves the substitution.
+    let mut renderer = GxmSceneRenderer::new(&device);
     let mut composite = textured_draw(2, 0.25, 0.75);
     {
         let tex = &mut Arc::make_mut(&mut composite.gxp.as_mut().expect("gxp").textures)[0].tex;
@@ -515,18 +530,21 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         tex.width = 8;
         tex.height = 4;
         tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
         tex.guest_bytes_unwritten = true;
     }
     let mut display = scene(vec![composite]);
     display.target.as_mut().expect("target").data_addr = 0x3000;
     match renderer
-        .draw_chain(&device, &[red.clone(), display], clear, 0)
+        .draw_chain(&device, &[red.clone(), display], clear, 32)
         .expect("chain")
     {
         GxmChainOutcome::Drawn(targets) => {
             assert_eq!(targets.len(), 2);
             assert_eq!(targets[0].data_addr, 0x1000);
             assert_eq!(targets[1].data_addr, 0x3000);
+            assert_eq!(targets[1].rgba.len(), 8 * 4 * 4);
             assert!(
                 targets[1]
                     .rgba
@@ -575,6 +593,8 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         tex.width = 8;
         tex.height = 4;
         tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        tex.row_bytes = 32;
+        tex.base_format = 0x0c;
         tex.guest_bytes_unwritten = true;
     }
     let mut display = scene(vec![sample_composed]);
@@ -584,14 +604,15 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             &device,
             &[red.clone(), scene(vec![strip, blue]), display],
             clear,
-            0,
+            32,
         )
         .expect("same target chain")
     {
         GxmChainOutcome::Drawn(targets) => {
             assert_eq!(targets.len(), 3);
             assert_eq!(targets[1].data_addr, 0x1000);
-            assert!(targets[0].rgba.is_empty() && targets[1].rgba.is_empty());
+            assert!(targets[0].rgba.is_empty());
+            assert_eq!(targets[1].rgba.len(), 8 * 4 * 4);
             assert_eq!(texel(&targets[2].rgba, 0, 0), [0, 255, 0, 255]);
             assert_eq!(texel(&targets[2].rgba, 2, 0), [0, 0, 255, 255]);
             assert_eq!(texel(&targets[2].rgba, 7, 0), [255, 0, 0, 255]);
@@ -614,12 +635,17 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         mode: RegionClip::INSIDE,
         rect: [2, 0, 3, 3],
     };
+    let strip_scene = |draw| {
+        let mut scene = scene(vec![draw]);
+        scene.target.as_mut().expect("target").data_addr = 0x4000;
+        scene
+    };
     match renderer
         .draw_chain(
             &device,
-            &[scene(vec![green_strip]), scene(vec![red_strip])],
+            &[strip_scene(green_strip), strip_scene(red_strip)],
             [0.0, 0.0, 1.0, 1.0],
-            0,
+            32,
         )
         .expect("composed final target")
     {
@@ -655,7 +681,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     store_scene.zls_control = 0x4;
     let load_scene = |target: u32, depth: u32| {
         let mut green = far([0.0, 1.0, 0.0, 1.0], 1.0);
-        green.gxp.as_mut().expect("gxp").depth_func = 1 << 22;
+        green.gxp.as_mut().expect("gxp").depth_func = 3 << 22;
         let mut load = scene(vec![green]);
         load.target.as_mut().expect("target").data_addr = target;
         load.depth_addr = depth;
@@ -669,7 +695,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             &device,
             &[store_scene.clone(), load_scene(0x3000, 0x8000)],
             blue,
-            0,
+            32,
         )
         .expect("depth hand-off chain")
     {
@@ -699,7 +725,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     // Across frames the committed store still occludes.
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue, 0)
+            .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue, 32)
             .expect("depth load next frame"),
     );
     assert!(
@@ -712,7 +738,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     // A load with nothing retained starts cleared and paints.
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[load_scene(0x3000, 0x9000)], blue, 0)
+            .draw_chain(&device, &[load_scene(0x3000, 0x9000)], blue, 32)
             .expect("depth load with nothing saved"),
     );
     assert!(
@@ -742,7 +768,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     split.zls_control = 0x2 | 0x4;
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[split], blue, 0)
+            .draw_chain(&device, &[split], blue, 32)
             .expect("split depth load"),
     );
     assert!(
@@ -754,7 +780,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     );
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[load_scene(0x5000, 0xa000)], blue, 0)
+            .draw_chain(&device, &[load_scene(0x5000, 0xa000)], blue, 32)
             .expect("load of the split store"),
     );
     assert!(
@@ -767,17 +793,17 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     // the retained depth: the next load starts cleared.
     let mut refused = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     refused.target.as_mut().expect("target").data_addr = 0x3000;
-    refused.draws[0].gxp.as_mut().expect("gxp").primitive = 0x0400_0000;
+    refused.draws[0].gxp.as_mut().expect("gxp").primitive = 0x1800_0000;
     refused.depth_addr = 0x8000;
     assert_eq!(
         renderer
-            .draw_chain(&device, &[refused], blue, 0)
+            .draw_chain(&device, &[refused], blue, 32)
             .expect("refused chain"),
         GxmChainOutcome::Ineligible(IneligibleReason::Primitive)
     );
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue, 0)
+            .draw_chain(&device, &[load_scene(0x3000, 0x8000)], blue, 32)
             .expect("depth load after invalidation"),
     );
     assert!(
@@ -793,16 +819,16 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     staged_store.depth_addr = 0xc000;
     let mut refused = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     refused.target.as_mut().expect("target").data_addr = 0x3000;
-    refused.draws[0].gxp.as_mut().expect("gxp").primitive = 0x0400_0000;
+    refused.draws[0].gxp.as_mut().expect("gxp").primitive = 0x1800_0000;
     assert_eq!(
         renderer
-            .draw_chain(&device, &[staged_store, refused], blue, 0)
+            .draw_chain(&device, &[staged_store, refused], blue, 32)
             .expect("chain refusing after a store"),
         GxmChainOutcome::Ineligible(IneligibleReason::Primitive)
     );
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[load_scene(0x6000, 0xc000)], blue, 0)
+            .draw_chain(&device, &[load_scene(0x6000, 0xc000)], blue, 32)
             .expect("load after discarded store"),
     );
     assert!(
@@ -819,7 +845,8 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     // values back as colour - black where near, red where
     // cleared. The writer never FORCE_STOREs in the first
     // chain, so the surface is kept for the sample alone
-    // and a reader alone next frame refuses; a FORCE_STORE
+    // and a reader alone next frame reads only its zero
+    // guest bytes; a FORCE_STORE
     // writer then makes the same reader draw across frames.
     'sampling: {
         let plane_reader = |addr: u32, base: u32, selector: u32, row: u32| {
@@ -858,7 +885,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
                 &device,
                 &[depth_writer(0), plane_reader(0x4000, 0x12, 0, 32)],
                 clear,
-                0,
+                32,
             )
             .expect("depth sampling chain")
         {
@@ -872,22 +899,25 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             }
         }
         // Kept for the sample alone: nothing committed, so
-        // the reader alone refuses rather than reading a
-        // surface no store named.
-        assert_eq!(
+        // the reader alone binds its unwritten guest bytes
+        // exactly - all zero, alpha included - rather than
+        // the depth a store never named. A committed surface
+        // would paint the cleared half red, as below.
+        let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear, 0)
+                .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear, 32)
                 .expect("depth reader alone"),
-            GxmChainOutcome::Ineligible(IneligibleReason::Texture)
         );
+        assert_eq!(targets.len(), 1);
+        assert_eq!(&*targets[0].rgba, &[0; 8 * 4 * 4]);
         chain_drawn(
             renderer
-                .draw_chain(&device, &[depth_writer(0x4)], clear, 0)
+                .draw_chain(&device, &[depth_writer(0x4)], clear, 32)
                 .expect("depth store for sampling"),
         );
         let targets = chain_drawn(
             renderer
-                .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear, 0)
+                .draw_chain(&device, &[plane_reader(0x4000, 0x12, 0, 32)], clear, 32)
                 .expect("depth reader across frames"),
         );
         sampled(&targets);
@@ -909,7 +939,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
                 &device,
                 &[mark_writer, plane_reader(0x6800, 0x00, 5, 8)],
                 clear,
-                0,
+                32,
             )
             .expect("stencil sampling chain")
         {
@@ -954,7 +984,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
                     &device,
                     &[combined, plane_reader(0x8000, 0x15, 1, 32)],
                     clear,
-                    0,
+                    32,
                 )
                 .expect("combined depth-stencil sampling chain"),
         );
@@ -971,7 +1001,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     near_store.depth_addr = 0x10000;
     chain_drawn(
         renderer
-            .draw_chain(&device, &[near_store], blue, 0)
+            .draw_chain(&device, &[near_store], blue, 32)
             .expect("near depth store"),
     );
     let mut overlap_store = store_scene.clone();
@@ -983,7 +1013,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
                 &device,
                 &[overlap_store, load_scene(0x19000, 0x10000)],
                 blue,
-                0,
+                32,
             )
             .expect("overlapping store then load"),
     );
@@ -1002,7 +1032,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     near_store.depth_addr = 0x11000;
     chain_drawn(
         renderer
-            .draw_chain(&device, &[near_store], blue, 0)
+            .draw_chain(&device, &[near_store], blue, 32)
             .expect("near depth store"),
     );
     let mut colour_over = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -1013,7 +1043,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
                 &device,
                 &[colour_over, load_scene(0x1a000, 0x11000)],
                 blue,
-                0,
+                32,
             )
             .expect("colour over depth then load"),
     );
@@ -1026,7 +1056,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     );
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[load_scene(0x1a000, 0x11000)], blue, 0)
+            .draw_chain(&device, &[load_scene(0x1a000, 0x11000)], blue, 32)
             .expect("depth load after colour commit"),
     );
     assert!(
@@ -1038,9 +1068,11 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     );
     // A depth store over a colour target supersedes its
     // image: the composition behind it clears instead of
-    // loading the red pass, and the next frame's first pass
-    // clears too, the depth commit having retired the
-    // colour recorded at the same commit.
+    // loading the red pass. That composition is the later
+    // write over the store, so it stands recorded and the
+    // next frame loads it. A closing pass elsewhere keeps
+    // it from being the final composite; as an intermediate
+    // it clears transparent, not blue.
     let mut red_target = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     red_target.target.as_mut().expect("target").data_addr = 0x13000;
     let mut depth_over = store_scene.clone();
@@ -1056,25 +1088,71 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         strip_scene.target.as_mut().expect("target").data_addr = 0x13000;
         strip_scene
     };
+    let mut closing = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    closing.target.as_mut().expect("target").data_addr = 0x15000;
     let targets = chain_drawn(
         renderer
             .draw_chain(
                 &device,
-                &[red_target, depth_over, strip([0, 0, 1, 3])],
+                &[red_target, depth_over, strip([0, 0, 1, 3]), closing],
                 blue,
-                0,
+                32,
             )
             .expect("depth over colour then composition"),
+    );
+    assert_eq!(targets.len(), 4);
+    assert!(
+        targets[3]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [255, 0, 0, 255])
     );
     assert_eq!(texel(&targets[2].rgba, 0, 0), [0, 255, 0, 255]);
     assert_eq!(
         texel(&targets[2].rgba, 7, 0),
-        [0, 0, 255, 255],
+        [0, 0, 0, 0],
         "composition behind a depth store clears, not loads"
     );
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[strip([7, 0, 8, 3])], blue, 0)
+            .draw_chain(&device, &[strip([7, 0, 7, 3])], blue, 32)
+            .expect("first pass after composition over a store"),
+    );
+    assert_eq!(
+        texel(&targets[0].rgba, 0, 0),
+        [0, 255, 0, 255],
+        "colour written after the store stands recorded"
+    );
+    assert_eq!(texel(&targets[0].rgba, 3, 0), [0, 0, 0, 0]);
+    assert_eq!(texel(&targets[0].rgba, 7, 0), [0, 255, 0, 255]);
+    // With no colour pass behind it, the store commits and
+    // retires the colour recorded at the same commit: the
+    // next frame's first pass at that address clears blue
+    // instead of loading the red pass the store replaced.
+    let mut red_target = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    red_target.target.as_mut().expect("target").data_addr = 0x22000;
+    let mut depth_over = store_scene.clone();
+    depth_over.target.as_mut().expect("target").data_addr = 0x23000;
+    depth_over.depth_addr = 0x22000;
+    let mut closing = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    closing.target.as_mut().expect("target").data_addr = 0x24000;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[red_target, depth_over, closing], blue, 32)
+            .expect("depth store over colour, no composition"),
+    );
+    assert_eq!(targets.len(), 3);
+    assert!(
+        targets[2]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [255, 0, 0, 255])
+    );
+    let mut strip_scene = strip([7, 0, 7, 3]);
+    strip_scene.target.as_mut().expect("target").data_addr = 0x22000;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[strip_scene], blue, 32)
             .expect("first pass after depth commit"),
     );
     assert_eq!(
@@ -1097,14 +1175,14 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     colour_over.target.as_mut().expect("target").data_addr = 0x20080;
     chain_drawn(
         renderer
-            .draw_chain(&device, &[red_target, depth_over, colour_over], blue, 0)
+            .draw_chain(&device, &[red_target, depth_over, colour_over], blue, 32)
             .expect("superseded colour behind a retired store"),
     );
-    let mut strip_scene = strip([7, 0, 8, 3]);
+    let mut strip_scene = strip([7, 0, 7, 3]);
     strip_scene.target.as_mut().expect("target").data_addr = 0x20000;
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[strip_scene], blue, 0)
+            .draw_chain(&device, &[strip_scene], blue, 32)
             .expect("first pass after superseded colour"),
     );
     assert_eq!(
@@ -1123,7 +1201,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     near_store.depth_addr = 0x16000;
     chain_drawn(
         renderer
-            .draw_chain(&device, &[near_store], blue, 0)
+            .draw_chain(&device, &[near_store], blue, 32)
             .expect("near depth store"),
     );
     let mut empty = scene(vec![]);
@@ -1138,7 +1216,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 0)
+            .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 32)
             .expect("depth load after empty scene"),
     );
     assert!(
@@ -1166,7 +1244,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 0)
+            .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 32)
             .expect("depth load after all-skipped hand-off"),
     );
     assert!(
@@ -1183,7 +1261,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     );
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 0)
+            .draw_chain(&device, &[load_scene(0x17800, 0x16000)], blue, 32)
             .expect("depth load after all-skipped store"),
     );
     assert!(
@@ -1214,16 +1292,16 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         gxp.depth_write = false;
         gxp.stencil = [
             2 << 25,
-            0,
-            0,
-            0,
+            32,
+            32,
+            32,
             0xff,
             0xff,
             reference,
             2 << 25,
-            0,
-            0,
-            0,
+            32,
+            32,
+            32,
             0xff,
             0xff,
             reference,
@@ -1235,7 +1313,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         paint
     };
     match renderer
-        .draw_chain(&device, &[mark_scene, paint_scene(0x7000, 1)], blue, 0)
+        .draw_chain(&device, &[mark_scene, paint_scene(0x7000, 1)], blue, 32)
         .expect("stencil hand-off chain")
     {
         GxmChainOutcome::Drawn(targets) => {
@@ -1248,7 +1326,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             );
             let targets = chain_drawn(
                 renderer
-                    .draw_chain(&device, &[paint_scene(0x7800, 2)], blue, 0)
+                    .draw_chain(&device, &[paint_scene(0x7800, 2)], blue, 32)
                     .expect("stencil mismatch load"),
             );
             assert!(

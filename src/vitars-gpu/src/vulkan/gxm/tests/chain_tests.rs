@@ -875,7 +875,7 @@ fn independent_chain_passes_pipeline_and_compose() {
     let blue = scene(vec![blue_draw]);
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[red, green, blue], clear, 0)
+            .draw_chain(&device, &[red, green, blue], clear, 16)
             .expect("pipelined chain"),
     );
     assert_eq!(targets.len(), 3);
@@ -2132,7 +2132,7 @@ fn overlap_seed_preserves_unpainted_texels() {
     green.target.as_mut().expect("target").height = 2;
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[red, green], [0.0, 0.0, 0.0, 1.0], 0)
+            .draw_chain(&device, &[red, green], [0.0, 0.0, 0.0, 1.0], 16)
             .expect("seeded chain"),
     );
     assert_eq!(targets.len(), 2);

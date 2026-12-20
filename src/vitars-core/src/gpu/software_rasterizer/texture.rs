@@ -3378,8 +3378,11 @@ pub(super) fn indexed_positions_are_ndc(d: &Draw, layout: &Layout) -> bool {
     }
     let inside = lo.iter().chain(hi.iter()).all(|c| c.abs() <= 1.001);
     let ndc = inside && (hi[0] - lo[0]) >= 0.5 && (hi[1] - lo[1]) >= 0.5;
-    // Pixel-space fullscreen quad: origin-anchored, panel-sized span.
-    let pixel = lo.iter().all(|c| *c >= -0.001)
+    // Pixel-space fullscreen quad: origin-anchored, panel-sized span, and
+    // depth-write off, as post passes are; a depth-writing chunk in large
+    // object units stays MVP.
+    let pixel = d.render_state.front_depth_write == SCE_GXM_DEPTH_WRITE_DISABLED
+        && lo.iter().all(|c| *c >= -0.001)
         && hi.iter().all(|c| *c <= 4096.0)
         && (hi[0] - lo[0]) >= 32.0
         && (hi[1] - lo[1]) >= 32.0;

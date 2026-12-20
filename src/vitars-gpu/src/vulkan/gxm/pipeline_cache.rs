@@ -224,12 +224,13 @@ impl GxmSceneRenderer {
             let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
                 .cull_mode(cull)
-                // CLOCKWISE front, so a framebuffer triangle classifies
-                // here exactly as it does under wgpu's counter-clockwise
-                // front with its Y-flipped viewport: the guest cull
+                // Counter-clockwise front, as under wgpu: the clip
+                // fixup's Y flip already reverses winding before
+                // this positive-height viewport, so the guest cull
                 // mapping, the stencil faces and the shader's
-                // front_facing all keep the measured wgpu sense.
-                .front_face(vk::FrontFace::CLOCKWISE)
+                // front_facing keep the measured wgpu sense; a
+                // clockwise front would flip them a second time.
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 // Guest (factor, units) spelled as the wgpu path
                 // spells them: slope factor, constant factor.
                 .depth_bias_enable(has_faces && gxp.depth_bias != (0, 0))

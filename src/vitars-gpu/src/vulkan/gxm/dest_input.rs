@@ -77,6 +77,7 @@ const OP_TYPE_IMAGE: u32 = 25;
 const OP_CONSTANT: u32 = 43;
 const OP_CONSTANT_COMPOSITE: u32 = 44;
 const OP_TYPE_POINTER: u32 = 32;
+const OP_FUNCTION: u32 = 54;
 const OP_VARIABLE: u32 = 59;
 const OP_LOAD: u32 = 61;
 const OP_DECORATE: u32 = 71;
@@ -159,6 +160,9 @@ pub(super) fn dest_input_spirv(words: &[u32], multisampled: bool) -> Option<Vec<
     let pointer_type = operand(var_instr, 1)?;
     if operand(var_instr, 3)? != 0 {
         return None; // not UniformConstant
+    }
+    if var_instr.len != 4 {
+        return None; // an initializer the re-emitted variable would drop
     }
     let pointer_instr = instrs
         .iter()
@@ -305,16 +309,22 @@ pub(super) fn dest_input_spirv(words: &[u32], multisampled: bool) -> Option<Vec<
     out[3] = next_id;
 
     // The annotation section gains the input-attachment
-    // index beside the variable's binding decoration; the
-    // type section gains the clones before the first global
-    // variable, where types belong.
-    let first_variable = instrs
+    // index beside the variable's binding decoration. The
+    // cloned types and the destination variable re-emitted
+    // over them go just before the first function, at the
+    // end of the type/global section: naga interleaves its
+    // globals, so inserting at the first variable can put
+    // the clones ahead of declarations they must follow.
+    let first_function = instrs
         .iter()
-        .find(|instr| instr.opcode == OP_VARIABLE)
+        .find(|instr| instr.opcode == OP_FUNCTION)
         .map(|instr| instr.start)?;
     let mut types_inserted = false;
     for instr in &instrs {
-        if !types_inserted && instr.start >= first_variable {
+        if instr.opcode == OP_VARIABLE && operand(instr, 2) == Some(var) {
+            continue;
+        }
+        if !types_inserted && instr.start >= first_function {
             if int_type.is_none() {
                 out.extend_from_slice(&[(4 << 16) | OP_TYPE_INT, int_type_id, 32, 1]);
             }
@@ -358,6 +368,7 @@ pub(super) fn dest_input_spirv(words: &[u32], multisampled: bool) -> Option<Vec<
                 0,
                 new_image_type,
             ]);
+            out.extend_from_slice(&[(4 << 16) | OP_VARIABLE, new_pointer_type, var, 0]);
             types_inserted = true;
         }
         let start = out.len();
@@ -366,9 +377,6 @@ pub(super) fn dest_input_spirv(words: &[u32], multisampled: bool) -> Option<Vec<
             OP_CAPABILITY if !has_capability && last_capability == Some(instr.start) =>
             {
                 out.extend_from_slice(&[(2 << 16) | OP_CAPABILITY, CAPABILITY_INPUT_ATTACHMENT]);
-            }
-            OP_VARIABLE if operand(instr, 2) == Some(var) => {
-                out[start + 1] = new_pointer_type;
             }
             OP_LOAD if load_ids.contains(&operand(instr, 2)?) => {
                 out[start + 1] = new_image_type;

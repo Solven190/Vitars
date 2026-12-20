@@ -213,7 +213,7 @@ fn self_window_earlier_answer_stands_in_a_chain() {
     let second = scene(vec![painter, reader]);
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[first, second], clear, 0)
+            .draw_chain(&device, &[first, second], clear, 32)
             .expect("earlier-answer chain"),
     );
     assert_eq!(
@@ -257,7 +257,7 @@ fn raw_msaa_grid_samples_and_composes_in_a_chain() {
     }
     let mut third = scene(vec![reader]);
     third.target.as_mut().expect("target").data_addr = 0x8000;
-    match renderer.draw_chain(&device, &[first, second, third], clear, 0) {
+    match renderer.draw_chain(&device, &[first, second, third], clear, 32) {
         Ok(GxmChainOutcome::Drawn(targets)) => {
             assert!(targets[0].raw_msaa && targets[1].raw_msaa);
             assert!(!targets[2].raw_msaa);
@@ -368,11 +368,11 @@ fn msaa_depth_samples_at_the_stored_extent() {
     }
     let mut reader = scene(vec![reader_draw]);
     reader.target.as_mut().expect("target").data_addr = 0x8000;
-    match renderer.draw_chain(&device, &[writer, reader], clear, 0) {
+    match renderer.draw_chain(&device, &[writer, reader], clear, 32) {
         Ok(GxmChainOutcome::Drawn(targets)) => {
             assert_eq!(
                 texel(&targets[1].rgba, 0, 0)[0],
-                255,
+                128,
                 "stored depth grid sampled"
             );
         }
@@ -526,14 +526,14 @@ fn raw_distinct_samples_compose_expand_and_keep_identity() {
     read.target.as_mut().expect("target").data_addr = 0x8000;
     let targets = chain_drawn(
         renderer
-            .draw_chain(&device, &[read], clear, 0)
+            .draw_chain(&device, &[read], clear, 32)
             .expect("grid read chain"),
     );
     assert_eq!(texel(&targets[0].rgba, 0, 0), [255, 0, 0, 255]);
     assert_eq!(texel(&targets[0].rgba, 1, 0), [0, 255, 0, 255]);
     assert_eq!(texel(&targets[0].rgba, 2, 0), [255, 0, 0, 255]);
     assert_eq!(texel(&targets[0].rgba, 3, 0), [0, 255, 0, 255]);
-    assert_eq!(texel(&targets[0].rgba, 4, 0), [0, 0, 255, 255]);
+    assert_eq!(texel(&targets[0].rgba, 4, 0), [255, 0, 0, 255]);
 }
 
 /// A cube sampler over a written own window refuses

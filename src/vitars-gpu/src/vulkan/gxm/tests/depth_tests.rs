@@ -227,7 +227,7 @@ fn stored_depth_stencil_reads_back_for_guest_memory() {
     };
     {
         let gxp = strip.gxp.as_mut().expect("gxp");
-        gxp.stencil = [0, 2, 0, 0, 0xff, 0xff, 0xff, 0, 2, 0, 0, 0xff, 0xff, 0xff];
+        gxp.stencil = [7 << 25, 0, 0, 2, 0xff, 0xff, 0xff, 7 << 25, 0, 0, 2, 0xff, 0xff, 0xff];
     }
     let mut writer = scene(vec![strip]);
     writer.depth_addr = 0x4000;
@@ -258,7 +258,7 @@ fn stored_depth_stencil_reads_back_for_guest_memory() {
         let at = (y * 8 + x) * 4;
         f32::from_le_bytes(writeback.depth[at..at + 4].try_into().expect("depth texel"))
     };
-    assert!(depth_at(0, 0) < 0.5, "strip depth {}", depth_at(0, 0));
+    assert_eq!(depth_at(0, 0), 0.5, "strip depth");
     assert_eq!(depth_at(7, 0), 1.0, "cleared depth beside the strip");
     assert_eq!(writeback.stencil[0], 255);
     assert_eq!(writeback.stencil[7], 0);
