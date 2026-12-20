@@ -145,6 +145,38 @@ mod tests {
         assert_eq!(ins.srcs.len(), 3);
     }
 
+    #[test]
+    fn vmovc_extended_bank_src0_names_output_or_secondary_attr() {
+        // A retail title's heavy-phase word: F16 VMOVC, mask 0001, LTE-zero test,
+        // src1 the CNST6 constant row, src2 selector 3, and src0 carrying BOTH its
+        // one-bit selector (bit 34 = 1) and its extension bit (bit 50). The A.2 src0
+        // row every other group reads widens that selector to OUTPUT (ext, sel 0) or
+        // SECATTR (ext, sel 1) - it is not the indexed/special row the two-bit
+        // selectors take, so this is `pa[2].x = sa[2].x <= 0 ? cnst[0].x : sa[6].x`
+        // in double-register numbers, not an unmodelled addressing mode.
+        let ins = decode(0x38c6_4486_7104_1003);
+        assert_eq!(ins.blocked, None, "extended-bank src0 must decode: {:?}", ins.blocked);
+        assert_eq!(ins.op, Op::Cmov { test: CompareMethod::LteZero });
+        assert!(ins.half_precision, "move_data_type 4 = F16");
+        assert_eq!(ins.write_mask, [true, true, false, false], "mask 0001 at F16 writes the half pair");
+        let dest = ins.dest.expect("a destination");
+        assert_eq!((dest.bank, dest.index), (Bank::PrimaryAttr, 2));
+        assert_eq!((ins.srcs[0].bank, ins.srcs[0].index), (Bank::Constant, 0), "src1 CNST6");
+        assert_eq!((ins.srcs[1].bank, ins.srcs[1].index), (Bank::SecondaryAttr, 6), "src2 sel 3");
+        assert_eq!(
+            (ins.srcs[2].bank, ins.srcs[2].index),
+            (Bank::SecondaryAttr, 2),
+            "src0 ext+sel1 = SECATTR, field 1 doubled"
+        );
+        // The other extended row: ext with selector 0 names OUTPUT.
+        let out = decode(0x38c6_4486_7104_1003 & !(1 << 34));
+        assert_eq!(out.blocked, None, "{:?}", out.blocked);
+        assert_eq!((out.srcs[2].bank, out.srcs[2].index), (Bank::Output, 2));
+        // A destination extension bit still blocks, by its own name.
+        let dest_ext = decode(0x38c6_4486_7104_1003 | (1 << 51));
+        assert!(dest_ext.blocked.is_some_and(|why| why.contains("destination")), "{:?}", dest_ext.blocked);
+    }
+
     /// LIMM's destination and 32-bit immediate, on the football title's own words - and the
     /// cross-check that makes the immediate assembly a closure rather than a fit.
     ///

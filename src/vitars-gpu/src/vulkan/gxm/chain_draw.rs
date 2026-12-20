@@ -61,6 +61,7 @@ impl GxmSceneRenderer {
             plan_time: std::time::Duration::ZERO,
             submit_time: std::time::Duration::ZERO,
             chain_pending: false,
+            chains_submitted: 0,
         }
     }
 
@@ -845,6 +846,22 @@ impl GxmSceneRenderer {
                 *readback = false;
             }
         }
+        // Every thirtieth chain carries the surface diagnostic:
+        // every pass reads back so the finish can name the first
+        // zero surface, and the non-final scenes' draw states are
+        // captured now. The original readback selection travels
+        // with the chain so the diagnostic bytes are cleared
+        // before commit and nothing downstream can tell.
+        self.chains_submitted += 1;
+        let surface_diag = (self.chains_submitted.is_multiple_of(SURFACE_STATS_EVERY)).then(|| {
+            let diag = ChainSurfaceDiag {
+                chain: self.chains_submitted,
+                readbacks: readbacks.clone(),
+                draw_lines: chain_draw_lines(scenes),
+            };
+            readbacks.iter_mut().for_each(|readback| *readback = true);
+            diag
+        });
         // Passes submitted but not yet waited, by target
         // index: each pass submits as soon as it is recorded,
         // so the GPU executes it while the CPU plans and
@@ -1263,6 +1280,7 @@ impl GxmSceneRenderer {
             readback_owed: readbacks.iter().any(|readback| *readback),
             predicted,
             refusal,
+            surface_diag,
             timing: PendingTiming {
                 pre: record_started.duration_since(submit_started),
                 shape: shape_time,

@@ -560,7 +560,7 @@ impl GxmSceneRenderer {
         // Judged once per draw: the link options and the pair
         // key both read it, and each judgement takes memo locks.
         let dual_source = draw_dual_source(gxp);
-        let linked = vitars_shader::link_programs_memo_arc(
+        let linked = match vitars_shader::link_programs_memo_arc(
             &gxp.vprog,
             &gxp.fprog,
             vitars_shader::LinkOptions {
@@ -584,8 +584,18 @@ impl GxmSceneRenderer {
                 patched_against: (!gxp.fprog_patched_vprog.is_empty())
                     .then(|| gxp.fprog_patched_vprog.clone()),
             },
-        )
-        .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+        ) {
+            Ok(linked) => linked,
+            // The link error names the exact gap (the blocked
+            // instruction, the unfed register); discarding it
+            // left a whole-frame software fallback unexplained.
+            Err(error) => {
+                return refuse_detail(
+                    IneligibleReason::LinkFailed,
+                    format!("link failed: {error}"),
+                );
+            }
+        };
         // A module linked for the native f16 arm refuses on
         // a device without the feature rather than failing
         // shader creation; the memo keys on the arm, so

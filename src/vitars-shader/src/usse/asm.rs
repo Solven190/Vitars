@@ -2480,8 +2480,8 @@ pub enum MoveKind {
 ///
 /// `src1` carries the swizzle (searched in the decoder's vec4-standard table), and a conditional
 /// form applies it to `src2` too - the encoding has one swizzle field, so a request for different
-/// swizzles on the two is not expressible. `src0` (the TEST value) is read unswizzled, its bank a
-/// single bit (Temp or PrimaryAttr).
+/// swizzles on the two is not expressible. `src0` (the TEST value) is read unswizzled, its bank
+/// the A.2 one-bit selector widened by bit 50 (Temp/PrimaryAttr, or Output/SecondaryAttr).
 ///
 /// The FLOAT forms' operands are double-register (R6); the BYTE form's are the register number
 /// itself - the decoder's note gives the three closures that establish it. `half` selects F16
@@ -2549,16 +2549,23 @@ pub fn vmov(
         let (s2sel, s2n) = operand(s2.0, s2.1, false)?;
         put(&mut w, 29, 28, s2sel, "src2_sel")?;
         put(&mut w, 5, 0, s2n, "src2_n")?;
-        let s0sel = match s0.0 {
-            Bank::Temp => 0u64,
-            Bank::PrimaryAttr => 1,
+        let (s0ext, s0sel) = match s0.0 {
+            Bank::Temp => (0u64, 0u64),
+            Bank::PrimaryAttr => (0, 1),
+            Bank::Output => (1, 0),
+            Bank::SecondaryAttr => (1, 1),
             other => return Err(AsmError::SrcBank { which: 0, bank: other }),
         };
+        put(&mut w, 50, 50, s0ext, "src0_ext")?;
         put(&mut w, 34, 34, s0sel, "src0_sel")?;
         let s0n = if byte {
+            if s0.1 > 0x3f {
+                return Err(AsmError::RegIndex { bank: s0.0, index: s0.1 });
+            }
             u64::from(s0.1)
         } else {
-            if !s0.1.is_multiple_of(2) || s0.1 / 2 >= 60 {
+            // Only the TEMP row reserves fields 60..63 for the internal registers.
+            if !s0.1.is_multiple_of(2) || (s0.0 == Bank::Temp && s0.1 / 2 >= 60) {
                 return Err(AsmError::RegIndex { bank: s0.0, index: s0.1 });
             }
             u64::from(s0.1 / 2)

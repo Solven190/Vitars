@@ -172,6 +172,9 @@ pub struct PendingChain {
     pub(super) readback_owed: bool,
     pub(super) predicted: Option<GxmFinalImage>,
     pub(super) refusal: Option<DeferRefusal>,
+    /// The sampled surface diagnostic, on every thirtieth
+    /// chain: logged and cleared at the finish, before commit.
+    pub(super) surface_diag: Option<ChainSurfaceDiag>,
     pub(super) timing: PendingTiming,
 }
 
@@ -241,6 +244,9 @@ impl GxmSceneRenderer {
                 return Err(error);
             }
         };
+        if let Some(diag) = &pending.surface_diag {
+            log_chain_surface_stats(&mut pending.targets, diag);
+        }
         let commit_started = std::time::Instant::now();
         // Stored depth-stencil small enough for a CPU reader
         // is read back for guest memory before anything

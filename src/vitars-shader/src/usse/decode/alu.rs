@@ -1408,8 +1408,9 @@ pub(super) fn decode_grp_30_parts(word: u64, _hi: u32, _lo: u32) -> Vec<Instr> {
 /// Blocked (hard-fail, never guessed): a predicated instruction, VMOVCU8 (`move_type==2`, its
 /// test reads the source as UINT8 which the scalar-float register model cannot represent) and
 /// the reserved `move_type==3`, a non-float data type (INT8/16/32, UINT8/16 - the scalar-lane
-/// register model holds floats) or C10, an extended-bank operand on any read operand, or an
-/// index-mode destination.
+/// register model holds floats) or C10, an extended-bank destination, or an index-mode
+/// destination. The read operands' extension rows all decode: src1/src2 through the shared
+/// extension row, src0 through the A.2 one-bit-selector widening.
 pub(super) fn decode_grp_38(word: u64, _hi: u32, _lo: u32) -> Instr {
     let move_type = bits(word, 47, 46);
     let conditional = move_type == 1; // VMOVC (float conditional select); the only wired form
@@ -1454,15 +1455,15 @@ pub(super) fn decode_grp_38(word: u64, _hi: u32, _lo: u32) -> Instr {
     if !is_float && !byte_cond {
         blocked = blocked.or(Some("0x38 non-float (integer/C10) move not modeled in scalar-lane register file"));
     }
-    // Extended-bank rows for the DESTINATION (bit 51) and, in the conditional form, src0
-    // (bit 50) select index/immediate/indexed addressing this decoder does not model - block
-    // them (a constant destination is meaningless; src0's ext modes are unmodeled). The SRC1
+    // The DESTINATION extension bit (51) selects index/immediate/indexed addressing this
+    // decoder does not model - block it (a constant destination is meaningless). The SRC1
     // (bit 49) and SRC2 (bit 48) extension bits are handled at their own operand decodes
-    // below, where the resolvable modes are decoded rather than blocked wholesale. In the
+    // below, where the resolvable modes are decoded rather than blocked wholesale. SRC0's
+    // bit 50 is NOT that row: src0 carries a ONE-bit selector, and its extension widens it
+    // by the A.2 src0 table every other group reads (see the src0 decode below). In the
     // unconditional form bit 50 = `end` and bit 48 is unused, so they are ignored.
-    let ext_hit = bits(word, 51, 51) != 0 || (conditional && bits(word, 50, 50) != 0);
-    if ext_hit {
-        blocked = blocked.or(Some("0x38 extended-bank operand (immediate/special/indexed) not modeled"));
+    if bits(word, 51, 51) != 0 {
+        blocked = blocked.or(Some("0x38 extended-bank destination (immediate/special/indexed) not modeled"));
     }
 
     // Destination op0: 2-bit bank + R6 number (with reserved top-of-temp internal range).
@@ -1544,12 +1545,20 @@ pub(super) fn decode_grp_38(word: u64, _hi: u32, _lo: u32) -> Instr {
             2 => CompareMethod::LtZero,
             _ => CompareMethod::LteZero,
         };
-        // src0 (test value): 1-bit bank (bit 34) + reserved top-of-temp internal range.
-        // ext (bit 50) already forces a block above, so only the ext=0 row is decoded here:
-        // sel 0 => TEMP, sel 1 => PRIMATTR (A.2 src0 table).
+        // src0 (test value): 1-bit bank (bit 34) widened by its extension bit (50), the
+        // A.2 src0 table the texture, depth, memory and integer-step groups all read:
+        // ext=0 => TEMP / PRIMATTR, ext=1 => OUTPUT / SECATTR. It is a bank widening, not
+        // the indexed/special row a two-bit selector takes - a conditional move testing a
+        // uniform (`sa[n] <= 0 ? constant : sa[m]`) is exactly the ext=1, sel=1 spelling.
+        // The reserved top-of-temp internal range applies to the TEMP row alone.
         let src0_sel = bits(word, 34, 34);
         let src0_n = bits(word, 17, 12);
-        let src0_bank = if src0_sel == 0 { Bank::Temp } else { Bank::PrimaryAttr };
+        let src0_bank = match (bits(word, 50, 50), src0_sel) {
+            (0, 0) => Bank::Temp,
+            (0, _) => Bank::PrimaryAttr,
+            (_, 0) => Bank::Output,
+            (_, _) => Bank::SecondaryAttr,
+        };
         let (b0, i0) = if byte_cond {
             (src0_bank, src0_n as u8)
         } else if matches!(src0_bank, Bank::Temp) && (60..=63).contains(&src0_n) {

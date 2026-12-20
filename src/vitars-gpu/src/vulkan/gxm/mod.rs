@@ -435,6 +435,7 @@ mod scene_plan;
 mod scene_submit;
 mod self_window;
 mod state;
+mod surface_stats;
 mod target_sample;
 mod texture_cache;
 mod vertex_cache;
@@ -459,6 +460,7 @@ use retained_colour::*;
 use scene_submit::*;
 use self_window::*;
 use state::*;
+use surface_stats::*;
 use target_sample::*;
 use texture_cache::*;
 use vertex_cache::VertexCache;
@@ -574,6 +576,11 @@ pub struct GxmSceneRenderer {
     /// chain or scene may submit until its finish, as the
     /// surface stores and graveyard are its state.
     chain_pending: bool,
+    /// Submitted chains so far: every thirtieth carries the
+    /// per-scene surface-statistics diagnostic (see
+    /// `surface_stats`), so a black frame's first zero pass
+    /// is named without taxing the steady chain.
+    chains_submitted: u64,
 }
 
 impl Drop for GxmSceneRenderer {
