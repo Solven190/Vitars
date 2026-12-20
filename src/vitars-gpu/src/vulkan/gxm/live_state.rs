@@ -21,23 +21,37 @@
 use super::*;
 
 /// Pipeline and sampler cache sizes a chain begins by
-/// clearing wholesale past, and the hard sizes creation
-/// refuses past. The clear destroys objects in-flight
-/// submissions name, so it runs only where no chain is in
-/// flight; a chain crossing the soft size grows the cache
-/// until the next chain begins instead of draining for
-/// the cap. The hard sizes bound that growth: a single
-/// chain creating thousands of new pipelines or samplers
+/// evicting past, and the hard sizes creation refuses
+/// past. Eviction destroys objects in-flight submissions
+/// name, so it runs only where no chain is in flight; a
+/// chain crossing the soft size grows the cache until
+/// the next chain begins instead of draining for the
+/// cap. The hard sizes bound that growth: a single chain
+/// creating thousands of new pipelines or samplers
 /// refuses by name, as a full cache always could.
+///
+/// Each cache evicts only its own coldest entries, down
+/// to three quarters of its cap. The wholesale clear
+/// this replaces destroyed both caches when either
+/// filled: a title whose sampler spellings crossed 256
+/// while 96 pipelines stood held recreated every
+/// pipeline - shader translation included - on every
+/// chain, which was the whole record cost.
 pub(super) const PIPELINE_CACHE_CAP: usize = 512;
 pub(super) const SAMPLER_CACHE_CAP: usize = 256;
 pub(super) const PIPELINE_CACHE_HARD_CAP: usize = 4096;
 pub(super) const SAMPLER_CACHE_HARD_CAP: usize = 2048;
 
-/// Whether the pipeline or sampler cache has reached the
-/// size a chain begins by clearing.
-pub(super) fn cache_clear_due(pipelines: usize, samplers: usize) -> bool {
-    pipelines >= PIPELINE_CACHE_CAP || samplers >= SAMPLER_CACHE_CAP
+/// How many of a cache's coldest entries a chain begin
+/// evicts: none under the soft cap, else down to three
+/// quarters of it, so eviction amortises instead of
+/// firing every chain at the boundary.
+pub(super) fn eviction_count(len: usize, cap: usize) -> usize {
+    if len >= cap {
+        len - (cap - cap / 4)
+    } else {
+        0
+    }
 }
 
 /// Images retired while submissions naming them may still
@@ -231,36 +245,73 @@ impl GxmSceneRenderer {
         graveyard.flush(&device, &mut self.colour_pool);
     }
 
-    /// Clear the pipeline and sampler caches whole where
-    /// either reached its cap, at a chain or scene begin:
-    /// no chain is in flight there, so the idle only waits
-    /// work outside this renderer, never a pass planning
-    /// behind it. A device the caches do not belong to
-    /// clears nothing; the scene itself refuses by name
-    /// when it plans against it.
-    pub(super) fn clear_full_caches(
+    /// Evict each full cache's coldest entries at a
+    /// chain or scene begin: no chain is in flight
+    /// there, so the idle only waits work outside this
+    /// renderer, never a pass planning behind it. The
+    /// caches are independent - a full sampler cache
+    /// never destroys a pipeline, nor the reverse. A
+    /// device the caches do not belong to evicts
+    /// nothing; the scene itself refuses by name when
+    /// it plans against it.
+    pub(super) fn evict_full_caches(
         &mut self,
         device: &Device,
     ) -> Result<(), VulkanError> {
+        let evict_pipelines =
+            eviction_count(self.state.pipelines.len(), PIPELINE_CACHE_CAP);
+        let evict_samplers =
+            eviction_count(self.state.samplers.len(), SAMPLER_CACHE_CAP);
         if self.state.device.handle() != device.handle().handle()
-            || !cache_clear_due(self.state.pipelines.len(), self.state.samplers.len())
+            || (evict_pipelines == 0 && evict_samplers == 0)
         {
             return Ok(());
         }
         let _queue = device.lock_queue();
         device.wait_idle()?;
-        for pipeline in &self.state.pipelines {
-            pipeline.destroy(device.handle());
-        }
-        self.state.pipelines.clear();
-        self.state.pipeline_index.clear();
-        // SAFETY: idled above; nothing submitted uses the samplers.
-        unsafe {
-            for sampler in self.state.samplers.values() {
-                device.handle().destroy_sampler(*sampler, None);
+        if evict_pipelines > 0 {
+            let mut order: Vec<usize> = (0..self.state.pipelines.len()).collect();
+            order.sort_by_key(|&index| self.state.pipelines[index].last_used);
+            let evicted: std::collections::HashSet<usize> =
+                order[..evict_pipelines].iter().copied().collect();
+            let mut survivors = Vec::with_capacity(
+                self.state.pipelines.len() - evict_pipelines,
+            );
+            for (index, pipeline) in self.state.pipelines.drain(..).enumerate() {
+                if evicted.contains(&index) {
+                    pipeline.destroy(device.handle());
+                } else {
+                    survivors.push(pipeline);
+                }
+            }
+            self.state.pipelines = survivors;
+            self.state.pipeline_index.clear();
+            for (index, pipeline) in self.state.pipelines.iter().enumerate() {
+                self.state
+                    .pipeline_index
+                    .entry(pipeline.key.index_hash())
+                    .or_default()
+                    .push(index);
             }
         }
-        self.state.samplers.clear();
+        if evict_samplers > 0 {
+            let mut order: Vec<(SamplerKey, u64)> = self
+                .state
+                .samplers
+                .iter()
+                .map(|(key, (_, last_used))| (*key, *last_used))
+                .collect();
+            order.sort_by_key(|(_, last_used)| *last_used);
+            // SAFETY: idled above; nothing submitted uses
+            // the evicted samplers.
+            unsafe {
+                for (key, _) in &order[..evict_samplers] {
+                    if let Some((sampler, _)) = self.state.samplers.remove(key) {
+                        device.handle().destroy_sampler(sampler, None);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -585,14 +636,27 @@ mod tests {
     }
 
     #[test]
-    fn cache_clear_is_due_only_at_the_soft_cap() {
-        assert!(!cache_clear_due(0, 0));
-        assert!(!cache_clear_due(
-            PIPELINE_CACHE_CAP - 1,
-            SAMPLER_CACHE_CAP - 1
-        ));
-        assert!(cache_clear_due(PIPELINE_CACHE_CAP, 0));
-        assert!(cache_clear_due(0, SAMPLER_CACHE_CAP));
+    fn eviction_is_per_cache_and_amortised() {
+        // Under either soft cap nothing evicts: the
+        // logged shape, 96 pipelines held while sampler
+        // spellings cross their cap, evicts samplers
+        // alone and never recreates a pipeline.
+        assert_eq!(eviction_count(96, PIPELINE_CACHE_CAP), 0);
+        assert_eq!(eviction_count(SAMPLER_CACHE_CAP - 1, SAMPLER_CACHE_CAP), 0);
+        assert_eq!(
+            eviction_count(SAMPLER_CACHE_CAP, SAMPLER_CACHE_CAP),
+            SAMPLER_CACHE_CAP / 4
+        );
+        assert_eq!(
+            eviction_count(PIPELINE_CACHE_CAP, PIPELINE_CACHE_CAP),
+            PIPELINE_CACHE_CAP / 4
+        );
+        // Growth past the cap inside one chain evicts
+        // back to three quarters at the next begin.
+        assert_eq!(
+            eviction_count(PIPELINE_CACHE_CAP + 100, PIPELINE_CACHE_CAP),
+            PIPELINE_CACHE_CAP / 4 + 100
+        );
         // Creation may grow past the soft cap inside one
         // chain, bounded by the hard cap.
         assert!(PIPELINE_CACHE_HARD_CAP > PIPELINE_CACHE_CAP);

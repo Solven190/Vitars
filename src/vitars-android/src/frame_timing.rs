@@ -24,12 +24,13 @@ static GUEST: Mutex<Duration> = Mutex::new(Duration::ZERO);
 /// family. Together they split the guest bucket into
 /// guest execution, host calls and scheduler rounds,
 /// which have entirely different fixes.
-static GUEST_WORK: Mutex<(u64, u64, u64, [u64; 5], [u64; 5])> =
-    Mutex::new((0, 0, 0, [0; 5], [0; 5]));
+static GUEST_WORK: Mutex<(u64, u64, u64, [u64; 5], [u64; 5], [u64; 9])> =
+    Mutex::new((0, 0, 0, [0; 5], [0; 5], [0; 9]));
 
 /// Last cumulative counter totals seen, differenced by
 /// [`record_guest_counters`].
-static GUEST_TOTALS: Mutex<Option<(u64, u64, u64, [u64; 5], [u64; 5])>> = Mutex::new(None);
+static GUEST_TOTALS: Mutex<Option<(u64, u64, u64, [u64; 5], [u64; 5], [u64; 9])>> =
+    Mutex::new(None);
 
 /// Charge the guest work since the last call to the
 /// next present, from cumulative scheduler totals read
@@ -41,9 +42,12 @@ pub(crate) fn record_guest_counters(
     retired: u64,
     classes: [u64; 5],
     class_us: [u64; 5],
+    jit: [u64; 9],
 ) {
     let mut totals = GUEST_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((last_rounds, last_imports, last_retired, last_classes, last_us)) = *totals {
+    if let Some((last_rounds, last_imports, last_retired, last_classes, last_us, last_jit)) =
+        *totals
+    {
         let mut work = GUEST_WORK.lock().unwrap_or_else(|e| e.into_inner());
         work.0 = work.0.saturating_add(rounds.saturating_sub(last_rounds));
         work.1 = work.1.saturating_add(imports.saturating_sub(last_imports));
@@ -54,11 +58,14 @@ pub(crate) fn record_guest_counters(
         for (held, (now, last)) in work.4.iter_mut().zip(class_us.iter().zip(&last_us)) {
             *held = held.saturating_add(now.saturating_sub(*last));
         }
+        for (held, (now, last)) in work.5.iter_mut().zip(jit.iter().zip(&last_jit)) {
+            *held = held.saturating_add(now.saturating_sub(*last));
+        }
     }
-    *totals = Some((rounds, imports, retired, classes, class_us));
+    *totals = Some((rounds, imports, retired, classes, class_us, jit));
 }
 
-fn take_guest_work() -> (u64, u64, u64, [u64; 5], [u64; 5]) {
+fn take_guest_work() -> (u64, u64, u64, [u64; 5], [u64; 5], [u64; 9]) {
     std::mem::take(&mut *GUEST_WORK.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -103,7 +110,7 @@ pub(crate) struct FrameTiming {
     skipped: u32,
     scenes: u32,
     guest: Duration,
-    guest_work: (u64, u64, u64, [u64; 5], [u64; 5]),
+    guest_work: (u64, u64, u64, [u64; 5], [u64; 5], [u64; 9]),
     build: Duration,
     draw: Duration,
     finish: Duration,
@@ -135,6 +142,9 @@ impl FrameTiming {
         for (held, delta) in self.guest_work.4.iter_mut().zip(&guest_work.4) {
             *held += delta;
         }
+        for (held, delta) in self.guest_work.5.iter_mut().zip(&guest_work.5) {
+            *held += delta;
+        }
         self.build += parts.build;
         self.draw += parts.draw;
         self.finish += parts.finish;
@@ -157,7 +167,9 @@ impl FrameTiming {
              {:.0} imports {:.0}k retired/present (gxm-set {:.0} gxm {:.0} \
              lwmutex {:.0} clock/thread {:.0} other {:.0}; host ms \
              gxm-set {:.1} gxm {:.1} lwmutex {:.1} clock/thread {:.1} \
-             other {:.1}), draw split \
+             other {:.1}; jit fetch {:.0}k cb {:.0}k inval {:.0} ranges \
+             {:.0}KB clears {:.1} maint {:.0} isb {:.0} runs {:.0} \
+             spawns {:.1}/present), draw split \
              finish {:.1}ms wait {:.1}ms",
             self.presents,
             self.fresh,
@@ -181,6 +193,15 @@ impl FrameTiming {
             self.guest_work.4[2] as f64 / n / 1000.0,
             self.guest_work.4[3] as f64 / n / 1000.0,
             self.guest_work.4[4] as f64 / n / 1000.0,
+            self.guest_work.5[0] as f64 / n / 1000.0,
+            self.guest_work.5[1] as f64 / n / 1000.0,
+            self.guest_work.5[2] as f64 / n,
+            self.guest_work.5[3] as f64 / n / 1024.0,
+            self.guest_work.5[4] as f64 / n,
+            self.guest_work.5[5] as f64 / n,
+            self.guest_work.5[6] as f64 / n,
+            self.guest_work.5[7] as f64 / n,
+            self.guest_work.5[8] as f64 / n,
             avg(self.finish),
             avg(self.wait),
         );

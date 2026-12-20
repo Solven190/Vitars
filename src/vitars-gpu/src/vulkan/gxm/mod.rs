@@ -487,7 +487,15 @@ struct ChainTiming {
     // steady chain never drains mid-frame, and the log
     // proves it instead of assuming it.
     substitute: std::time::Duration,
-    plan_submit: std::time::Duration,
+    plan: std::time::Duration,
+    submit: std::time::Duration,
+    // Objects created inside the record loop, by family:
+    // a steady chain creates none, so any of these
+    // standing up names the cache that is churning.
+    pipelines_created: u64,
+    samplers_created: u64,
+    passes_created: u64,
+    resources_created: u64,
     // Outside the record loop: chain preparation before
     // it, bookkeeping after it, and the finish commit
     // behind the drain. The frame's draw figure held
@@ -552,6 +560,11 @@ pub struct GxmSceneRenderer {
     /// is CPU recording or GPU execution, and what the
     /// recording spent on sets, writes and arena bytes.
     chain_timing: ChainTiming,
+    /// Cumulative plan and submit-recording time across
+    /// every scene, differenced per chain for the timing
+    /// line's split.
+    plan_time: std::time::Duration,
+    submit_time: std::time::Duration,
     /// A submitted chain is held unfinished: no second
     /// chain or scene may submit until its finish, as the
     /// surface stores and graveyard are its state.

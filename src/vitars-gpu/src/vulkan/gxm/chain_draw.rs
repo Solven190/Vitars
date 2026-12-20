@@ -22,6 +22,11 @@ impl GxmSceneRenderer {
                 pipelines: Vec::new(),
                 pipeline_index: HashMap::with_capacity(128),
                 samplers: HashMap::new(),
+                cache_tick: 0,
+                pipelines_created: 0,
+                samplers_created: 0,
+                passes_created: 0,
+                resources_created: 0,
                 render_passes: Vec::new(),
                 seed_pipelines: Vec::new(),
                 alpha_fix: None,
@@ -50,6 +55,8 @@ impl GxmSceneRenderer {
                 support
             },
             chain_timing: ChainTiming::default(),
+            plan_time: std::time::Duration::ZERO,
+            submit_time: std::time::Duration::ZERO,
             chain_pending: false,
         }
     }
@@ -95,9 +102,9 @@ impl GxmSceneRenderer {
         }
         // No chain is in flight at a scene begin, so the
         // graveyard empties and a full pipeline or sampler
-        // cache clears here instead of mid-chain.
+        // cache evicts its coldest here instead of mid-chain.
         self.flush_graveyard();
-        if let Err(error) = self.clear_full_caches(device) {
+        if let Err(error) = self.evict_full_caches(device) {
             self.invalidate_chain(std::slice::from_ref(scene));
             return Err(error);
         }
@@ -610,12 +617,23 @@ impl GxmSceneRenderer {
                 "scene renderer caches belong to another Vulkan device",
             ));
         }
+        let plan_started = std::time::Instant::now();
         let planned = match self.plan_scene(device, scene, start, pass_intent, direct) {
             Ok(planned) => planned,
-            Err(PlanError::Ineligible(reason)) => return Ok(Err(reason)),
-            Err(PlanError::Vulkan(error)) => return Err(error),
+            Err(PlanError::Ineligible(reason)) => {
+                self.plan_time += plan_started.elapsed();
+                return Ok(Err(reason));
+            }
+            Err(PlanError::Vulkan(error)) => {
+                self.plan_time += plan_started.elapsed();
+                return Err(error);
+            }
         };
-        Ok(Ok(self.submit_scene(device, planned)?))
+        self.plan_time += plan_started.elapsed();
+        let submit_started = std::time::Instant::now();
+        let flight = self.submit_scene(device, planned);
+        self.submit_time += submit_started.elapsed();
+        Ok(Ok(flight?))
     }
 
     /// Draw a whole frame chain in submission order. A target's
@@ -693,9 +711,9 @@ impl GxmSceneRenderer {
         }
         // No chain is in flight at a chain begin, so the
         // graveyard empties and a full pipeline or sampler
-        // cache clears here instead of mid-chain.
+        // cache evicts its coldest here instead of mid-chain.
         self.flush_graveyard();
-        if let Err(error) = self.clear_full_caches(device) {
+        if let Err(error) = self.evict_full_caches(device) {
             self.invalidate_chain(scenes);
             return Err(error);
         }
@@ -840,12 +858,19 @@ impl GxmSceneRenderer {
         let overlay_seeds = std::cell::Cell::new(0u64);
         let scene_stats = std::cell::Cell::new(SceneStats::default());
         let vertex_before = self.state.vertices.stats();
+        let created_before = (
+            self.state.pipelines_created,
+            self.state.samplers_created,
+            self.state.passes_created,
+            self.state.resources_created,
+        );
+        let plan_before = self.plan_time;
+        let submit_before = self.submit_time;
         let record_started = std::time::Instant::now();
         // The record split for the timing line: the two
         // buckets cover the loop whole, so their sum is the
         // record figure and the next log proves the split.
         let mut substitute_time = std::time::Duration::ZERO;
-        let mut plan_submit_time = std::time::Duration::ZERO;
         for (index, scene) in scenes.iter().enumerate() {
             let substitute_started = std::time::Instant::now();
             // A CPU materialisation queues its copy on the same
@@ -862,9 +887,14 @@ impl GxmSceneRenderer {
             // answer the binding instead of refusing the
             // scene the overlay would have drawn.
             let converts = &mut self.state.colour_converts;
+            let pipelines_created = &mut self.state.pipelines_created;
             let pipeline_cache = self.state.pipeline_cache;
             let mut convert_ready = |spec: ColourConvertSpec| {
+                let held = converts.len();
                 let ready = colour_convert_pipeline(converts, pipeline_cache, device, spec).is_ok();
+                if converts.len() > held {
+                    *pipelines_created += 1;
+                }
                 if !ready {
                     note_once(format!(
                         "conversion pipeline unavailable spec surface {:#x} colour_selector {}                          descriptor {:#x} descriptor_selector {} float_source {} src_offset {:?};                          CPU reconstruction answers",
@@ -913,8 +943,8 @@ impl GxmSceneRenderer {
             substitute_time += substitute_started.elapsed();
             // Everything left in the iteration: conversion
             // counting, chain start, planning, recording and
-            // submitting the scene.
-            let plan_submit_started = std::time::Instant::now();
+            // submitting the scene; the plan and submit
+            // split accumulates inside `submit_scene_from`.
             {
                 // Distinct conversions this scene executes,
                 // as planning dedupes them: one spelling
@@ -1129,7 +1159,6 @@ impl GxmSceneRenderer {
                     return Err(error);
                 }
             }
-            plan_submit_time += plan_submit_started.elapsed();
         }
         let recorded = record_started.elapsed();
         let flights = flights.into_inner();
@@ -1224,7 +1253,12 @@ impl GxmSceneRenderer {
                 ),
                 record: recorded,
                 substitute: substitute_time,
-                plan_submit: plan_submit_time,
+                plan: self.plan_time - plan_before,
+                submit: self.submit_time - submit_before,
+                pipelines_created: self.state.pipelines_created - created_before.0,
+                samplers_created: self.state.samplers_created - created_before.1,
+                passes_created: self.state.passes_created - created_before.2,
+                resources_created: self.state.resources_created - created_before.3,
                 draws: scenes.iter().map(|scene| scene.draws.len() as u64).sum(),
                 materialisations: materialisations.get(),
                 conversions: conversions.get(),
@@ -1677,6 +1711,7 @@ impl GxmSceneRenderer {
             .dependencies(&dependencies);
         // SAFETY: pass_info and everything it borrows outlive the call.
         let pass = unsafe { d.create_render_pass(&pass_info, None) }?;
+        self.state.passes_created += 1;
         let index = match self.state.render_passes.iter().position(|passes| {
             passes.depth_format == depth_format
                 && passes.colour == colour
@@ -1702,11 +1737,14 @@ impl GxmSceneRenderer {
     }
 
     pub(super) fn sampler(&mut self, device: &Device, key: SamplerKey) -> PlanResult<vk::Sampler> {
-        if let Some(sampler) = self.state.samplers.get(&key) {
+        if let Some((sampler, last_used)) = self.state.samplers.get_mut(&key) {
+            self.state.cache_tick += 1;
+            *last_used = self.state.cache_tick;
             return Ok(*sampler);
         }
         // Past the soft cap the cache grows until the next
-        // chain begin clears it; only the hard cap refuses.
+        // chain begin evicts its coldest; only the hard
+        // cap refuses.
         if self.state.samplers.len() >= SAMPLER_CACHE_HARD_CAP {
             return refuse(IneligibleReason::ResourceLimit);
         }
@@ -1747,7 +1785,11 @@ impl GxmSceneRenderer {
         // SAFETY: info outlives the call.
         let sampler =
             unsafe { device.handle().create_sampler(&info, None) }.map_err(VulkanError::from)?;
-        self.state.samplers.insert(key, sampler);
+        self.state.cache_tick += 1;
+        self.state.samplers_created += 1;
+        self.state
+            .samplers
+            .insert(key, (sampler, self.state.cache_tick));
         Ok(sampler)
     }
     /// The cached composition-seed pipeline for one sample
@@ -1909,6 +1951,7 @@ impl GxmSceneRenderer {
         })();
         match built {
             Ok(pipeline) => {
+                self.state.pipelines_created += 1;
                 self.state.seed_pipelines.push(CachedSeed {
                     samples,
                     depth_format,
@@ -2085,6 +2128,7 @@ impl GxmSceneRenderer {
         })();
         match built {
             Ok(pipeline) => {
+                self.state.pipelines_created += 1;
                 self.state.alpha_fix = Some(CachedAlphaFix {
                     module,
                     layout,

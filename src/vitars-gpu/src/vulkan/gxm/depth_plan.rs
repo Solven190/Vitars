@@ -372,6 +372,7 @@ impl GxmSceneRenderer {
         })();
         match built {
             Ok(pipeline) => {
+                self.state.pipelines_created += 1;
                 self.state.depth_converts.push(CachedDepthConvert {
                     spec,
                     format,

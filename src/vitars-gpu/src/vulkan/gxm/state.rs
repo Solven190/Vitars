@@ -758,6 +758,9 @@ impl PipelineKey {
 
 pub(super) struct CachedPipeline {
     pub(super) key: PipelineKey,
+    /// Cache tick of the last planning hit or creation:
+    /// the eviction order at a chain begin.
+    pub(super) last_used: u64,
     /// Sets 0, 1 and 3 bind buffers dynamically, so draws
     /// through this pipeline can share them per scene.
     pub(super) dynamic: bool,
@@ -2745,7 +2748,20 @@ pub(super) struct GxmState {
     /// Pipeline indices by `PipelineKey::index_hash`
     /// bucket, cleared with `pipelines` wherever it is.
     pub(super) pipeline_index: HashMap<u64, Vec<usize>>,
-    pub(super) samplers: HashMap<SamplerKey, vk::Sampler>,
+    /// Samplers by key, with the cache tick of their
+    /// last planning hit or creation.
+    pub(super) samplers: HashMap<SamplerKey, (vk::Sampler, u64)>,
+    /// Monotonic tick stamping pipeline and sampler use,
+    /// so each cache evicts its own coldest entries.
+    pub(super) cache_tick: u64,
+    /// Creations since the renderer stood up, differenced
+    /// per chain for the timing line: pipelines (guest,
+    /// seed and conversion), samplers, render passes and
+    /// pooled scene/converted resources a pool miss made.
+    pub(super) pipelines_created: u64,
+    pub(super) samplers_created: u64,
+    pub(super) passes_created: u64,
+    pub(super) resources_created: u64,
     pub(super) render_passes: Vec<RenderPasses>,
     pub(super) seed_pipelines: Vec<CachedSeed>,
     pub(super) alpha_fix: Option<CachedAlphaFix>,
@@ -2785,7 +2801,7 @@ impl Drop for GxmState {
         // SAFETY: as above; samplers and the passes were created on this
         // device and nothing uses them after the idle.
         unsafe {
-            for sampler in self.samplers.values() {
+            for (sampler, _) in self.samplers.values() {
                 device.destroy_sampler(*sampler, None);
             }
             for passes in &self.render_passes {

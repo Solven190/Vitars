@@ -778,12 +778,17 @@ impl GxmSceneRenderer {
         device: &Device,
         spec: ColourConvertSpec,
     ) -> PlanResult<usize> {
-        colour_convert_pipeline(
+        let held = self.state.colour_converts.len();
+        let index = colour_convert_pipeline(
             &mut self.state.colour_converts,
             self.state.pipeline_cache,
             device,
             spec,
-        )
+        )?;
+        if self.state.colour_converts.len() > held {
+            self.state.pipelines_created += 1;
+        }
+        Ok(index)
     }
 }
 

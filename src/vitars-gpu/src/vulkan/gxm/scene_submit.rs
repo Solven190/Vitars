@@ -465,7 +465,10 @@ impl GxmSceneRenderer {
             .position(|held| held.meta.is_some_and(|meta| meta.fits(&needs)))
         {
             Some(index) => self.pooled.swap_remove(index),
-            None => create_scene_resources(device, &planned, &needs)?,
+            None => {
+                self.state.resources_created += 1;
+                create_scene_resources(device, &planned, &needs)?
+            }
         };
         // The image this scene's depth-stencil is retained in,
         // for a hand-off store or a later sample alike. The
@@ -850,7 +853,10 @@ impl GxmSceneRenderer {
             if let Some(shape) = shape {
                 let image = match take_pooled_converted(&mut self.convert_pool, shape) {
                     Some(image) => image,
-                    None => create_converted_image(device, shape)?,
+                    None => {
+                        self.state.resources_created += 1;
+                        create_converted_image(device, shape)?
+                    }
                 };
                 attach_views.push((shape.view_kind == 1).then_some(image.extra_view));
                 res.textures.push((image.image, image.memory, image.sample_view));

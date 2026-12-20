@@ -126,7 +126,12 @@ pub(super) struct PendingTiming {
     pub(super) post: std::time::Duration,
     pub(super) record: std::time::Duration,
     pub(super) substitute: std::time::Duration,
-    pub(super) plan_submit: std::time::Duration,
+    pub(super) plan: std::time::Duration,
+    pub(super) submit: std::time::Duration,
+    pub(super) pipelines_created: u64,
+    pub(super) samplers_created: u64,
+    pub(super) passes_created: u64,
+    pub(super) resources_created: u64,
     pub(super) draws: u64,
     pub(super) materialisations: u64,
     pub(super) conversions: u64,
@@ -387,7 +392,12 @@ impl GxmSceneRenderer {
         timing.fence_wait += fence_wait;
         timing.finish_cpu += finish_cpu;
         timing.substitute += pending.timing.substitute;
-        timing.plan_submit += pending.timing.plan_submit;
+        timing.plan += pending.timing.plan;
+        timing.submit += pending.timing.submit;
+        timing.pipelines_created += pending.timing.pipelines_created;
+        timing.samplers_created += pending.timing.samplers_created;
+        timing.passes_created += pending.timing.passes_created;
+        timing.resources_created += pending.timing.resources_created;
         timing.pre += pending.timing.pre;
         timing.shape += pending.timing.shape;
         timing.claimed_bindings += pending.timing.claimed_bindings;
@@ -422,7 +432,7 @@ impl GxmSceneRenderer {
             let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines held, {} resident geometry KB, substitute {:.1}ms plan+submit {:.1}ms mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms (shape {:.1}ms, {:.0} claimed bindings {:.0} distinct) post {:.1}ms commit {:.1}ms",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {} pipelines {} samplers held, {} resident geometry KB, substitute {:.1}ms plan {:.1}ms submit {:.1}ms, pipe-new {:.1} sampler-new {:.1} pass-new {:.1} res-new {:.1}/chain mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms (shape {:.1}ms, {:.0} claimed bindings {:.0} distinct) post {:.1}ms commit {:.1}ms",
                 timing.count,
                 timing.record.as_secs_f64() * 1000.0 / count,
                 timing.drain.as_secs_f64() * 1000.0 / count,
@@ -441,9 +451,15 @@ impl GxmSceneRenderer {
                 timing.vertex_hits as f64 / count,
                 timing.vertex_misses as f64 / count,
                 self.state.pipelines.len(),
+                self.state.samplers.len(),
                 self.state.vertices.gpu_bytes() / 1024,
                 timing.substitute.as_secs_f64() * 1000.0 / count,
-                timing.plan_submit.as_secs_f64() * 1000.0 / count,
+                timing.plan.as_secs_f64() * 1000.0 / count,
+                timing.submit.as_secs_f64() * 1000.0 / count,
+                timing.pipelines_created as f64 / count,
+                timing.samplers_created as f64 / count,
+                timing.passes_created as f64 / count,
+                timing.resources_created as f64 / count,
                 timing.mid_drain.as_secs_f64() * 1000.0 / count,
                 timing.mid_drains as f64 / count,
                 timing.deferred,

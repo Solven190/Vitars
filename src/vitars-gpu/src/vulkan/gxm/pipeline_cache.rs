@@ -42,10 +42,13 @@ impl GxmSceneRenderer {
                 .copied()
                 .find(|&index| self.state.pipelines[index].key == key)
         }) {
+            self.state.cache_tick += 1;
+            self.state.pipelines[index].last_used = self.state.cache_tick;
             return Ok(index);
         }
         // Past the soft cap the cache grows until the next
-        // chain begin clears it; only the hard cap refuses.
+        // chain begin evicts its coldest; only the hard
+        // cap refuses.
         if self.state.pipelines.len() >= PIPELINE_CACHE_HARD_CAP {
             return refuse(IneligibleReason::ResourceLimit);
         }
@@ -376,8 +379,11 @@ impl GxmSceneRenderer {
         })();
         match built {
             Ok(pipeline) => {
+                self.state.cache_tick += 1;
+                self.state.pipelines_created += 1;
                 self.state.pipelines.push(CachedPipeline {
                     key,
+                    last_used: self.state.cache_tick,
                     dynamic,
                     layouts,
                     module,

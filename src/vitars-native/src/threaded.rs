@@ -492,6 +492,12 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         self.inner.engine().imports_total()
     }
 
+    /// Cumulative guest-execution counters for the frame
+    /// timing split; see the engine's `guest_stats`.
+    pub fn guest_stats(&self) -> [u64; 9] {
+        self.inner.engine().guest_stats()
+    }
+
     /// `(live, finished)` guest threads.
     pub fn thread_census(&self) -> (usize, usize) {
         self.inner.thread_census()

@@ -308,6 +308,7 @@ impl GxmSceneRenderer {
         })();
         match built {
             Ok(pipeline) => {
+                self.state.pipelines_created += 1;
                 self.state.expands.push(CachedExpand {
                     samples,
                     kind,

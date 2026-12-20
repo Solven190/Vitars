@@ -367,6 +367,28 @@ impl DirtyTracker {
     }
 }
 
+/// Cumulative counters splitting guest wall time the
+/// frame line cannot: code fetches (the translation
+/// proxy - a warm cache fetches almost nothing, a
+/// thrashing or invalidated one refetches its working
+/// set), data callbacks (accesses the page table could
+/// not serve), invalidation ranges and bytes, whole
+/// cache clears, cache-maintenance and ISB exits, and
+/// backend runs. Differenced per present beside retired
+/// instructions, they name which mechanism a slow guest
+/// is paying for instead of guessing one.
+#[derive(Default)]
+struct GuestStats {
+    code_fetches: AtomicU64,
+    data_callbacks: AtomicU64,
+    invalidation_ranges: AtomicU64,
+    invalidation_bytes: AtomicU64,
+    cache_clears: AtomicU64,
+    maintenance_exits: AtomicU64,
+    isb_exits: AtomicU64,
+    run_exits: AtomicU64,
+}
+
 struct Shared<H> {
     host: Arc<Mutex<H>>,
     mem: Mutex<Vec<u8>>,
@@ -399,6 +421,7 @@ struct Shared<H> {
     /// Breadcrumb counters; see [`BREADCRUMB_LIMIT`].
     spawn_count: AtomicU64,
     import_count: AtomicU64,
+    stats: GuestStats,
     first_run_logged: AtomicBool,
     first_exit_logged: AtomicBool,
 }
@@ -417,11 +440,18 @@ impl<H> Shared<H> {
     /// thread next runs, so calling this between runs is exact.
     fn invalidate_range(&self, addr: u32, len: usize) {
         if len > 0 {
+            self.stats
+                .invalidation_ranges
+                .fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .invalidation_bytes
+                .fetch_add(len as u64, Ordering::Relaxed);
             self.with_handles(|h| h.invalidate(addr, len));
         }
     }
 
     fn clear_all_caches(&self) {
+        self.stats.cache_clears.fetch_add(1, Ordering::Relaxed);
         self.with_handles(|h| h.clear_cache());
     }
 
@@ -454,6 +484,17 @@ impl<H> Shared<H> {
             self.clear_all_caches();
             return;
         }
+        self.stats
+            .invalidation_ranges
+            .fetch_add(dirty.ranges.len() as u64, Ordering::Relaxed);
+        self.stats.invalidation_bytes.fetch_add(
+            dirty
+                .ranges
+                .iter()
+                .map(|&(start, end)| u64::from(end - start))
+                .sum(),
+            Ordering::Relaxed,
+        );
         self.with_handles(|h| {
             for &(start, end) in &dirty.ranges {
                 h.invalidate(start, (end - start) as usize);
@@ -473,6 +514,7 @@ struct MemView<'a> {
     code_pages: &'a [AtomicU64],
     page_table: Option<&'a PageTable>,
     dirty: &'a DirtyTracker,
+    stats: &'a GuestStats,
     /// Writes to code pages this run; invalidated by the caller
     /// when the run returns, before anything executes again.
     code_dirty: DirtyRanges,
@@ -520,12 +562,14 @@ impl MemView<'_> {
     }
 
     fn slice(&self, addr: u32, len: usize) -> Result<&[u8], MemFault> {
+        self.stats.data_callbacks.fetch_add(1, Ordering::Relaxed);
         let off = addr.checked_sub(self.base).ok_or(MemFault)? as usize;
         let slice = self.bytes.get(off..off + len).ok_or(MemFault)?;
         self.note_access(off, len);
         Ok(slice)
     }
     fn slice_mut(&mut self, addr: u32, len: usize) -> Result<&mut [u8], MemFault> {
+        self.stats.data_callbacks.fetch_add(1, Ordering::Relaxed);
         let off = addr.checked_sub(self.base).ok_or(MemFault)? as usize;
         self.note_access(off, len);
         let slice = self.bytes.get_mut(off..off + len).ok_or(MemFault)?;
@@ -651,6 +695,7 @@ macro_rules! mem_impl {
             Ok(())
         }
         fn read_code32(&mut self, a: u32) -> Option<u32> {
+            self.stats.code_fetches.fetch_add(1, Ordering::Relaxed);
             if let Some(off) = a.checked_sub(self.base).map(|o| o as usize)
                 && let Some(word) = self.code_pages.get(off / CODE_PAGE_BYTES / 64)
             {
@@ -769,6 +814,27 @@ impl<H> DynarmicEngine<H> {
     /// guest execution and host calls.
     pub fn imports_total(&self) -> u64 {
         self.shared.import_count.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative guest-execution counters, in the order
+    /// the frame timing line names them: code fetches,
+    /// data callbacks, invalidation ranges, invalidation
+    /// bytes, whole cache clears, cache-maintenance
+    /// exits, ISB exits, backend runs, thread spawns.
+    /// Atomics only; no lock is taken.
+    pub fn guest_stats(&self) -> [u64; 9] {
+        let stats = &self.shared.stats;
+        [
+            stats.code_fetches.load(Ordering::Relaxed),
+            stats.data_callbacks.load(Ordering::Relaxed),
+            stats.invalidation_ranges.load(Ordering::Relaxed),
+            stats.invalidation_bytes.load(Ordering::Relaxed),
+            stats.cache_clears.load(Ordering::Relaxed),
+            stats.maintenance_exits.load(Ordering::Relaxed),
+            stats.isb_exits.load(Ordering::Relaxed),
+            stats.run_exits.load(Ordering::Relaxed),
+            self.shared.spawn_count.load(Ordering::Relaxed),
+        ]
     }
 
     /// `(guest base, bytes)` of the shared guest memory.
@@ -970,6 +1036,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 code_cache_size,
                 spawn_count: AtomicU64::new(0),
                 import_count: AtomicU64::new(0),
+                stats: GuestStats::default(),
                 first_run_logged: AtomicBool::new(false),
                 first_exit_logged: AtomicBool::new(false),
             }),
@@ -1462,8 +1529,10 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     code_pages: &shared.code_pages,
                     page_table: shared.page_table.as_deref(),
                     dirty: &shared.dirty,
+                    stats: &shared.stats,
                     code_dirty: DirtyRanges::default(),
                 };
+                shared.stats.run_exits.fetch_add(1, Ordering::Relaxed);
                 let exit = self
                     .backend
                     .as_mut()
@@ -1519,6 +1588,10 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     }
                 }
                 Exit::CacheMaintenance { addr } => {
+                    shared
+                        .stats
+                        .maintenance_exits
+                        .fetch_add(1, Ordering::Relaxed);
                     // CP15 I-cache maintenance: broadcast, like
                     // hardware inner-shareable maintenance, then
                     // keep running inside this resume.
@@ -1539,7 +1612,9 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                 // Dirty ranges were already invalidated above; an ISB
                 // alone writes nothing, so clearing every cache here
                 // only forces a full recompile.
-                Exit::InstructionBarrier => {}
+                Exit::InstructionBarrier => {
+                    shared.stats.isb_exits.fetch_add(1, Ordering::Relaxed);
+                }
                 Exit::External => {
                     self.backend
                         .as_mut()
