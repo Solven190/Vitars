@@ -85,6 +85,29 @@ pub struct ThreadedScheduler<H: ImportDispatch + Send + 'static> {
 
 /// Warn when a knob asks for an engine this build does not carry, so
 /// a set knob never silently does nothing.
+/// The Dynarmic code cache a backend gets:
+/// `VITARS_CODE_CACHE_MB` clamped to the backend's own
+/// bounds, else its 32 MiB default. Logged once, since
+/// the resident cost is this times live plus pooled
+/// backends and a phone log must name the arm it ran.
+fn code_cache_size() -> usize {
+    use vitars_dynarmic::backend::{DEFAULT_CODE_CACHE, MAX_CODE_CACHE, MIN_CODE_CACHE};
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let size = vitars_core::knobs::var("VITARS_CODE_CACHE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|mb| (mb * 1024 * 1024).clamp(MIN_CODE_CACHE, MAX_CODE_CACHE))
+        .unwrap_or(DEFAULT_CODE_CACHE);
+    ONCE.call_once(|| {
+        tracing::info!(
+            target: "vitars::status",
+            "dynarmic code cache {} MiB per backend",
+            size / (1024 * 1024)
+        );
+    });
+    size
+}
+
 fn warn_ignored_engine_knobs(smp: bool) {
     let value = vitars_core::knobs::var("VITARS_DYNARMIC").ok();
     let off = matches!(
@@ -235,8 +258,6 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         host: H,
         quantum_fuel: u64,
     ) -> Result<ThreadedScheduler<H>, RunError> {
-        use vitars_dynarmic::backend::DEFAULT_CODE_CACHE;
-
         let Some(&entry) = entries.first() else {
             return Err(RunError::Engine("raw image has no entry".into()));
         };
@@ -251,7 +272,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
             thumb,
             host.clone(),
             dynarmic_quantum_ticks(quantum_fuel),
-            DEFAULT_CODE_CACHE,
+            code_cache_size(),
             256,
         )
         .ok_or_else(|| RunError::Engine("Dynarmic engine construction refused".into()))?;
@@ -291,7 +312,6 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         host: H,
         quantum_fuel: u64,
     ) -> Result<(ThreadedScheduler<H>, Vec<(u32, u32)>), (H, String)> {
-        use vitars_dynarmic::backend::DEFAULT_CODE_CACHE;
         use vitars_dynarmic::engine::DynarmicEngine;
 
         if linked.module_inits.is_empty() {
@@ -313,7 +333,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
             true,
             host.clone(),
             ticks,
-            DEFAULT_CODE_CACHE,
+            code_cache_size(),
             256,
         ) else {
             return Err((
@@ -494,7 +514,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
 
     /// Cumulative guest-execution counters for the frame
     /// timing split; see the engine's `guest_stats`.
-    pub fn guest_stats(&self) -> [u64; 9] {
+    pub fn guest_stats(&self) -> [u64; 13] {
         self.inner.engine().guest_stats()
     }
 

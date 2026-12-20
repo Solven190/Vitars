@@ -364,7 +364,15 @@ pub mod backend {
 
     pub const MIN_CODE_CACHE: usize = 8 * 1024 * 1024;
     pub const MAX_CODE_CACHE: usize = 128 * 1024 * 1024;
-    pub const DEFAULT_CODE_CACHE: usize = MIN_CODE_CACHE;
+    /// 32 MiB a backend: at 8 MiB a title whose working
+    /// set crossed the cap evicted and retranslated
+    /// thousands of words a present with nothing counting
+    /// the eviction. The cache is per backend and pooled
+    /// backends keep theirs, so resident cost is this
+    /// times live plus pooled threads - the frame line's
+    /// unique-fetch count against refetches is the watch,
+    /// and `VITARS_CODE_CACHE_MB` is the arm back.
+    pub const DEFAULT_CODE_CACHE: usize = 32 * 1024 * 1024;
     pub const MAX_PROCESSORS: usize = 1024;
 
     struct MonitorInner {

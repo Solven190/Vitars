@@ -23,11 +23,15 @@
 //! Memory coherence matches the old engine as far as a JIT cache
 //! allows. The exclusive monitor is cleared at every resume start
 //! (the old engine's per-resume `CLREX`), so a load-exclusive record
-//! never survives a context switch. Writes that touch a page code
-//! has been fetched from -- guest stores, and host writes through
-//! the dispatch memory -- are tracked as coalesced ranges and the
-//! compiled blocks covering them are invalidated on every thread
-//! before execution next resumes; CP15 I-cache maintenance and ISB
+//! never survives a context switch. Writes that overlap a word
+//! code has actually been fetched from -- guest stores, and host
+//! writes through the dispatch memory -- are tracked as coalesced
+//! ranges and the compiled blocks covering them are invalidated
+//! on every thread before execution next resumes. A write to data
+//! sharing a page with code invalidates nothing: page-granular
+//! invalidation broadcast to every thread forced whole working
+//! sets to retranslate for stores no block covered. CP15 I-cache
+//! maintenance and ISB
 //! invalidate and continue inside the resume. A guest that patches
 //! code and branches to it with no boundary in between, or with
 //! cache maintenance but no following ISB, can still reach the
@@ -254,6 +258,79 @@ fn touches_code_page(code_pages: &[AtomicU64], base: u32, addr: u32, len: usize)
     })
 }
 
+/// Words code has been fetched from, one bit per aligned
+/// word in sparse per-page bitmaps: the exact set a write
+/// must overlap before compiled blocks covering it are
+/// invalidated. A page bitmap is 128 bytes and only pages
+/// code was fetched from allocate one. Fetches mark
+/// through a per-view cached page, so a sequential
+/// translation takes the map lock once a page, not once a
+/// word; writes judge overlap under the lock, and only
+/// after the code-page bitmap already said the page held
+/// code at all.
+#[derive(Default)]
+struct FetchedCode {
+    pages: Mutex<HashMap<u32, Arc<[AtomicU64; 16]>>>,
+}
+
+impl FetchedCode {
+    fn page(&self, addr: u32) -> Arc<[AtomicU64; 16]> {
+        let key = addr / CODE_PAGE_BYTES as u32;
+        let mut pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        pages
+            .entry(key)
+            .or_insert_with(|| Arc::new(std::array::from_fn(|_| AtomicU64::new(0))))
+            .clone()
+    }
+
+    /// Whether `[addr, addr + len)` overlaps any fetched
+    /// word. Exact at word granularity: a write between
+    /// fetched words, or in a code page's data, is not an
+    /// overlap however near the code it lands.
+    fn overlaps(&self, addr: u32, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let end = (addr as u64).saturating_add(len as u64);
+        let pages = self.pages.lock().unwrap_or_else(|e| e.into_inner());
+        let mut at = addr as u64;
+        while at < end {
+            let page = (at / CODE_PAGE_BYTES as u64) as u32;
+            let page_end = (page as u64 + 1) * CODE_PAGE_BYTES as u64;
+            let seg_end = end.min(page_end);
+            if let Some(words) = pages.get(&page) {
+                let first = ((at % CODE_PAGE_BYTES as u64) / 4) as usize;
+                let last = (((seg_end - 1) % CODE_PAGE_BYTES as u64) / 4) as usize;
+                for slot in first..=last {
+                    let word = words[slot / 64].load(Ordering::Relaxed);
+                    let lo = if slot == first { slot % 64 } else { 0 };
+                    let hi = if slot == last { slot % 64 } else { 63 };
+                    let mask = if hi == 63 {
+                        u64::MAX << lo
+                    } else {
+                        ((1u64 << (hi + 1)) - 1) & (u64::MAX << lo)
+                    };
+                    if word & mask != 0 {
+                        return true;
+                    }
+                }
+            }
+            at = seg_end;
+        }
+        false
+    }
+}
+
+/// Who wrote the bytes an invalidation answers, counted
+/// beside the ranges so the frame line names the writer
+/// forcing retranslation instead of only its volume.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InvalWriter {
+    Guest,
+    Host,
+    Maintenance,
+}
+
 /// Guest-store tracking for the snapshot layer: one epoch byte
 /// per guest page, the same map the core's `GuestMemory` stamp
 /// contract describes. Guest stores through the page table
@@ -380,6 +457,10 @@ impl DirtyTracker {
 #[derive(Default)]
 struct GuestStats {
     code_fetches: AtomicU64,
+    unique_fetches: AtomicU64,
+    inval_guest: AtomicU64,
+    inval_host: AtomicU64,
+    inval_maintenance: AtomicU64,
     data_callbacks: AtomicU64,
     invalidation_ranges: AtomicU64,
     invalidation_bytes: AtomicU64,
@@ -398,6 +479,8 @@ struct Shared<H> {
     /// on fetch, never cleared: a page that once held code may hold
     /// compiled blocks on some thread until they are invalidated.
     code_pages: Vec<AtomicU64>,
+    /// Fetched words, for exact-overlap invalidation.
+    fetched: FetchedCode,
     /// Page table over the guest region, when the base is page
     /// aligned. Entries for code pages are nulled on first fetch
     /// (see `read_code32`); the rest point into `mem`, which is
@@ -438,14 +521,29 @@ impl<H> Shared<H> {
     /// Invalidate compiled code covering `[addr, addr + len)` on
     /// every thread. Queued by Dynarmic and performed before that
     /// thread next runs, so calling this between runs is exact.
-    fn invalidate_range(&self, addr: u32, len: usize) {
-        if len > 0 {
+    fn note_inval_writer(&self, writer: InvalWriter, ranges: u64) {
+        let counter = match writer {
+            InvalWriter::Guest => &self.stats.inval_guest,
+            InvalWriter::Host => &self.stats.inval_host,
+            InvalWriter::Maintenance => &self.stats.inval_maintenance,
+        };
+        counter.fetch_add(ranges, Ordering::Relaxed);
+    }
+
+    /// Invalidate only where the range overlaps a fetched
+    /// word: a host write or a maintenance line over data
+    /// no block covers broadcasts nothing. Maintenance
+    /// over fetched code still broadcasts whole, as
+    /// hardware inner-shareable maintenance does.
+    fn invalidate_range(&self, addr: u32, len: usize, writer: InvalWriter) {
+        if len > 0 && self.fetched.overlaps(addr, len) {
             self.stats
                 .invalidation_ranges
                 .fetch_add(1, Ordering::Relaxed);
             self.stats
                 .invalidation_bytes
                 .fetch_add(len as u64, Ordering::Relaxed);
+            self.note_inval_writer(writer, 1);
             self.with_handles(|h| h.invalidate(addr, len));
         }
     }
@@ -476,7 +574,7 @@ impl<H> Shared<H> {
 
     /// Apply the writes tracked since the last boundary. The common
     /// case (no code page touched) takes no lock at all.
-    fn invalidate_dirty(&self, dirty: DirtyRanges) {
+    fn invalidate_dirty(&self, dirty: DirtyRanges, writer: InvalWriter) {
         if dirty.is_empty() {
             return;
         }
@@ -495,6 +593,7 @@ impl<H> Shared<H> {
                 .sum(),
             Ordering::Relaxed,
         );
+        self.note_inval_writer(writer, dirty.ranges.len() as u64);
         self.with_handles(|h| {
             for &(start, end) in &dirty.ranges {
                 h.invalidate(start, (end - start) as usize);
@@ -512,6 +611,11 @@ struct MemView<'a> {
     externs: &'a TrapMap<u32>,
     redirects: &'a TrapMap<(u32, bool)>,
     code_pages: &'a [AtomicU64],
+    fetched: &'a FetchedCode,
+    /// The fetched page this view last marked, so
+    /// sequential translation marks words without the
+    /// map lock.
+    fetched_page: Option<(u32, Arc<[AtomicU64; 16]>)>,
     page_table: Option<&'a PageTable>,
     dirty: &'a DirtyTracker,
     stats: &'a GuestStats,
@@ -573,7 +677,9 @@ impl MemView<'_> {
         let off = addr.checked_sub(self.base).ok_or(MemFault)? as usize;
         self.note_access(off, len);
         let slice = self.bytes.get_mut(off..off + len).ok_or(MemFault)?;
-        if touches_code_page(self.code_pages, self.base, addr, len) {
+        if touches_code_page(self.code_pages, self.base, addr, len)
+            && self.fetched.overlaps(addr, len)
+        {
             self.code_dirty.record(addr, len);
         }
         Ok(slice)
@@ -589,6 +695,7 @@ struct HostMem<'a> {
     inner: SliceMemory<'a>,
     base: u32,
     code_pages: &'a [AtomicU64],
+    fetched: &'a FetchedCode,
     tracker: &'a DirtyTracker,
     protect: &'a dyn Fn(usize, usize),
     dirty: DirtyRanges,
@@ -597,6 +704,7 @@ struct HostMem<'a> {
 impl<'a> HostMem<'a> {
     fn new(
         bytes: &'a mut [u8], base: u32, code_pages: &'a [AtomicU64],
+        fetched: &'a FetchedCode,
         tracker: &'a DirtyTracker,
         protect: &'a dyn Fn(usize, usize),
     ) -> Self {
@@ -604,6 +712,7 @@ impl<'a> HostMem<'a> {
             inner: SliceMemory(bytes),
             base,
             code_pages,
+            fetched,
             tracker,
             protect,
             dirty: DirtyRanges::default(),
@@ -628,6 +737,7 @@ impl RuntimeMemory for HostMem<'_> {
             .checked_add(self.base as u64)
             .and_then(|a| u32::try_from(a).ok())
             && touches_code_page(self.code_pages, self.base, addr, bytes.len())
+            && self.fetched.overlaps(addr, bytes.len())
         {
             self.dirty.record(addr, bytes.len());
         }
@@ -709,6 +819,24 @@ macro_rules! mem_impl {
                     // Already-compiled blocks reload the entry on
                     // every access and fall back from here on.
                     table.unmap(a);
+                }
+            }
+            // Mark the fetched word exact, and count a
+            // word fetched for the first time apart from
+            // refetches: unique growth is new code, a
+            // refetch storm over a flat unique count is
+            // invalidation or eviction retranslation.
+            {
+                let key = a / CODE_PAGE_BYTES as u32;
+                if self.fetched_page.as_ref().map(|(held, _)| *held) != Some(key) {
+                    self.fetched_page = Some((key, self.fetched.page(a)));
+                }
+                if let Some((_, words)) = &self.fetched_page {
+                    let slot = ((a % CODE_PAGE_BYTES as u32) / 4) as usize;
+                    let bit = 1u64 << (slot % 64);
+                    if words[slot / 64].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                        self.stats.unique_fetches.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             if a == RETURN_ADDR {
@@ -818,14 +946,20 @@ impl<H> DynarmicEngine<H> {
 
     /// Cumulative guest-execution counters, in the order
     /// the frame timing line names them: code fetches,
-    /// data callbacks, invalidation ranges, invalidation
-    /// bytes, whole cache clears, cache-maintenance
-    /// exits, ISB exits, backend runs, thread spawns.
-    /// Atomics only; no lock is taken.
-    pub fn guest_stats(&self) -> [u64; 9] {
+    /// unique fetched words, invalidation ranges by
+    /// writer (guest, host, maintenance), data callbacks,
+    /// invalidation ranges, invalidation bytes, whole
+    /// cache clears, cache-maintenance exits, ISB exits,
+    /// backend runs, thread spawns. Atomics only; no
+    /// lock is taken.
+    pub fn guest_stats(&self) -> [u64; 13] {
         let stats = &self.shared.stats;
         [
             stats.code_fetches.load(Ordering::Relaxed),
+            stats.unique_fetches.load(Ordering::Relaxed),
+            stats.inval_guest.load(Ordering::Relaxed),
+            stats.inval_host.load(Ordering::Relaxed),
+            stats.inval_maintenance.load(Ordering::Relaxed),
             stats.data_callbacks.load(Ordering::Relaxed),
             stats.invalidation_ranges.load(Ordering::Relaxed),
             stats.invalidation_bytes.load(Ordering::Relaxed),
@@ -892,7 +1026,7 @@ impl<H> DynarmicEngine<H> {
                 return;
             }
         }
-        self.shared.invalidate_range(addr, bytes.len());
+        self.shared.invalidate_range(addr, bytes.len(), InvalWriter::Host);
     }
 
     /// Guest word at `addr`, or `None` when out of bounds or guest
@@ -1022,6 +1156,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 host,
                 mem_len: mem.len(),
                 code_pages: (0..code_page_words).map(|_| AtomicU64::new(0)).collect(),
+                fetched: FetchedCode::default(),
                 page_table,
                 dirty: DirtyTracker::new(mem.len()),
                 mem: Mutex::new(mem),
@@ -1175,7 +1310,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 drop(mem);
                 // Host write like any other: no thread may keep
                 // compiled blocks over the copied bytes.
-                self.shared.invalidate_range(tls_base, len);
+                self.shared.invalidate_range(tls_base, len, InvalWriter::Host);
             }
         }
         {
@@ -1378,13 +1513,13 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             let protect = |off: usize, len: usize| self.shared.protect_range(off, len);
             let mut slice = HostMem::new(
                 mem_bytes, self.shared.base, &self.shared.code_pages,
-                &self.shared.dirty,
+                &self.shared.fetched, &self.shared.dirty,
                 &protect,
             );
             let outcome = host.dispatch(index, &mut regs, &mut vfp, &mut slice, self.shared.base);
             // Before the guest runs again: blocks covering anything
             // the service wrote into a code page are stale.
-            self.shared.invalidate_dirty(slice.dirty);
+            self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
             outcome
         };
         let state = backend.state_mut();
@@ -1527,6 +1662,8 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     externs: &shared.externs,
                     redirects: &shared.redirects,
                     code_pages: &shared.code_pages,
+                    fetched: &shared.fetched,
+                    fetched_page: None,
                     page_table: shared.page_table.as_deref(),
                     dirty: &shared.dirty,
                     stats: &shared.stats,
@@ -1541,7 +1678,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                 // Guest stores into code pages this run: drop the
                 // stale blocks on every thread before the exit is
                 // handled and anything executes again.
-                shared.invalidate_dirty(view.code_dirty);
+                shared.invalidate_dirty(view.code_dirty, InvalWriter::Guest);
                 exit
             };
             if !shared.first_exit_logged.load(Ordering::Relaxed)
@@ -1597,7 +1734,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     // keep running inside this resume.
                     match addr {
                         Some(addr) => {
-                            shared.invalidate_range(addr & !31, 32);
+                            shared.invalidate_range(addr & !31, 32, InvalWriter::Maintenance);
                         }
                         None => shared.clear_all_caches(),
                     }
@@ -1696,11 +1833,12 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                                 &mut mem_guard,
                                 self.shared.base,
                                 &self.shared.code_pages,
+                                &self.shared.fetched,
                                 &self.shared.dirty,
                                 &protect,
                             );
                             call.seed(&mut regs, &mut slice, self.shared.base);
-                            self.shared.invalidate_dirty(slice.dirty);
+                            self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
                         }
                         regs[14] = RETURN_ADDR;
                         regs[15] = call.entry & !1;
@@ -1860,11 +1998,11 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                     let mut slice =
                         HostMem::new(
                         mem_bytes, self.shared.base, &self.shared.code_pages,
-                        &self.shared.dirty,
+                        &self.shared.fetched, &self.shared.dirty,
                         &protect,
                     );
                     call.seed(&mut regs, &mut slice, self.shared.base);
-                    self.shared.invalidate_dirty(slice.dirty);
+                    self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
                 }
                 regs[14] = RETURN_ADDR;
                 regs[15] = call.entry & !1;
@@ -1972,8 +2110,31 @@ mod coherence_tests {
         let mut bytes = vec![0u8; 4096];
         let pages: Vec<AtomicU64> = (0..1).map(|_| AtomicU64::new(0)).collect();
         let tracker = DirtyTracker::new(4096);
-        let mem = HostMem::new(&mut bytes, 0x8000_0000, &pages, &tracker, &|_, _| {});
+        let fetched = FetchedCode::default();
+        let mem = HostMem::new(&mut bytes, 0x8000_0000, &pages, &fetched, &tracker, &|_, _| {});
         assert!(mem.direct());
+    }
+
+    #[test]
+    fn fetched_overlap_is_exact_at_word_granularity() {
+        let fetched = FetchedCode::default();
+        let base = 0x1_0000u32;
+        // Fetch two words with a data word between them,
+        // and one at the next page's last word.
+        for addr in [base, base + 8, base + 0x1ffc] {
+            let words = fetched.page(addr);
+            let slot = ((addr % CODE_PAGE_BYTES as u32) / 4) as usize;
+            words[slot / 64].fetch_or(1u64 << (slot % 64), Ordering::Relaxed);
+        }
+        assert!(fetched.overlaps(base, 4));
+        assert!(fetched.overlaps(base + 2, 4), "straddle into a fetched word");
+        assert!(!fetched.overlaps(base + 4, 4), "data between fetched words");
+        assert!(!fetched.overlaps(base + 0x100, 0x100), "data in a code page");
+        assert!(fetched.overlaps(base + 0x1ffc, 8), "page-end word, straddle out");
+        assert!(!fetched.overlaps(base + 0x2000, 4));
+        assert!(!fetched.overlaps(base, 0), "empty");
+        // A wide write spanning the gap still overlaps.
+        assert!(fetched.overlaps(base + 4, 8));
     }
 
     #[test]

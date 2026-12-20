@@ -64,6 +64,10 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_CLOCK_WALL_STEP_MS",
     // `0` = the negative control for the sparse-draw compaction (the min..max window read).
     "VITARS_COMPACT_SPARSE",
+    // Dynarmic code cache per backend, in MB (default 32, clamped 8..=128): the arm
+    // back if the larger cache's resident cost ever outweighs the retranslation it
+    // removes. Read in `vitars-native`'s threaded engine.
+    "VITARS_CODE_CACHE_MB",
     // Mirror the run's status notes and heartbeat to the browser console. Off by default:
     // a clean run's console shows warnings and nothing else; the panel carries the rest.
     "VITARS_CONSOLE",
