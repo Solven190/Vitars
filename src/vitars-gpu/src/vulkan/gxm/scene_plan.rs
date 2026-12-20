@@ -1190,35 +1190,23 @@ impl GxmSceneRenderer {
                         {
                             self_refills.push(texture);
                         }
-                        // Linear where the guest asked and
-                        // the planned format carries it on
-                        // this device; nearest otherwise.
-                        let nearest = !linear_filter_supported(
-                            device,
-                            planned.textures[texture].format,
-                        );
-                        let all_linear = bound.tex.min_filter_linear
-                            && bound.tex.mag_filter_linear
-                            && bound.tex.mip_filter != 0
-                            && !nearest;
-                        let key = SamplerKey {
-                            min_linear: bound.tex.min_filter_linear && !nearest,
-                            mag_linear: bound.tex.mag_filter_linear && !nearest,
-                            mip_linear: bound.tex.mip_filter != 0 && !nearest,
-                            anisotropy: if all_linear {
-                                device.sampler_anisotropy()
-                            } else {
-                                1
-                            },
-                            addr_u: bound.tex.addr_mode_u,
-                            addr_v: bound.tex.addr_mode_v,
-                            lod_min: effective_lod_min(
+                        let key = sampler_key(
+                            bound.tex.min_filter_linear,
+                            bound.tex.mag_filter_linear,
+                            bound.tex.mip_filter,
+                            linear_filter_supported(
+                                device,
+                                planned.textures[texture].format,
+                            ),
+                            device.sampler_anisotropy(),
+                            bound.tex.addr_mode_u,
+                            bound.tex.addr_mode_v,
+                            effective_lod_min(
                                 bound.tex.lod_min,
                                 planned.textures[texture].levels,
                             ),
-                            max_lod_bits: (planned.textures[texture].levels.saturating_sub(1) as f32)
-                                .to_bits(),
-                        };
+                            planned.textures[texture].levels,
+                        );
                         (texture, key)
                     }
                     None => {

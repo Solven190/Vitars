@@ -879,7 +879,7 @@ pub(super) fn dummy_binds_total() -> u64 {
 }
 
 /// One sampler state, exactly as created.
-#[derive(PartialEq, Eq, Hash, Clone, Copy)]
+#[derive(PartialEq, Eq, Hash, Clone, Copy, Debug)]
 pub(super) struct SamplerKey {
     pub(super) min_linear: bool,
     pub(super) mag_linear: bool,
@@ -891,6 +891,42 @@ pub(super) struct SamplerKey {
     /// Anisotropy level, 1 unless Settings raised it and every
     /// filter is linear.
     pub(super) anisotropy: u32,
+}
+
+/// The sampler for one bound texture, as a pure function of the
+/// guest filter ask and what the planned format carries on this
+/// device. Linear where the guest asked and the format filters
+/// linearly; nearest otherwise, never a refusal, so a wide-float
+/// surface samples on a device with no linear float filtering.
+/// Anisotropy takes the Settings cap only where every filter
+/// survived linear: Vulkan anisotropy over a nearest filter is
+/// meaningless, and the guest's own ask is the ceiling.
+/// `lod_min` arrives already clamped to the chain (see
+/// `effective_lod_min`); `levels` names the chain's last level.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sampler_key(
+    min_filter_linear: bool,
+    mag_filter_linear: bool,
+    mip_filter: u32,
+    linear_supported: bool,
+    anisotropy_cap: u32,
+    addr_u: u32,
+    addr_v: u32,
+    lod_min: u32,
+    levels: u32,
+) -> SamplerKey {
+    let nearest = !linear_supported;
+    let all_linear = min_filter_linear && mag_filter_linear && mip_filter != 0 && !nearest;
+    SamplerKey {
+        min_linear: min_filter_linear && !nearest,
+        mag_linear: mag_filter_linear && !nearest,
+        mip_linear: mip_filter != 0 && !nearest,
+        addr_u,
+        addr_v,
+        lod_min,
+        max_lod_bits: (levels.saturating_sub(1) as f32).to_bits(),
+        anisotropy: if all_linear { anisotropy_cap } else { 1 },
+    }
 }
 
 /// One staging-to-image copy of a planned texture: one mip
@@ -3031,6 +3067,47 @@ mod tests {
             primitive: 0,
             samples: 1,
         }
+    }
+
+    /// The sampler downgrade table: linear asks on a format the
+    /// device cannot filter linearly fall to nearest whole with
+    /// anisotropy 1; all-linear on a supported format takes the
+    /// cap; any nearest leg or a zero mip filter keeps
+    /// anisotropy at 1 while the linear legs stay linear.
+    #[test]
+    fn sampler_key_downgrades_only_what_the_device_cannot_filter() {
+        // (min, mag, mip, supported, cap) -> (min, mag, mip, aniso)
+        let cases: [((bool, bool, u32, bool, u32), (bool, bool, bool, u32)); 8] = [
+            // All-linear ask, unsupported format: nearest whole.
+            ((true, true, 1, false, 16), (false, false, false, 1)),
+            // All-linear ask, supported: linear whole, cap taken.
+            ((true, true, 1, true, 16), (true, true, true, 16)),
+            ((true, true, 2, true, 4), (true, true, true, 4)),
+            // Any nearest leg keeps anisotropy at 1.
+            ((false, true, 1, true, 16), (false, true, true, 1)),
+            ((true, false, 1, true, 16), (true, false, true, 1)),
+            // Mip filter zero: no mip linear, no anisotropy.
+            ((true, true, 0, true, 16), (true, true, false, 1)),
+            // Nearest ask stays nearest even where linear works.
+            ((false, false, 0, true, 16), (false, false, false, 1)),
+            // Cap 1 (the device behaviour) stays 1 all-linear.
+            ((true, true, 1, true, 1), (true, true, true, 1)),
+        ];
+        for ((min, mag, mip, supported, cap), want) in cases {
+            let key = sampler_key(min, mag, mip, supported, cap, 2, 3, 1, 4);
+            assert_eq!(
+                (key.min_linear, key.mag_linear, key.mip_linear, key.anisotropy),
+                want,
+                "min {min} mag {mag} mip {mip} supported {supported} cap {cap}"
+            );
+            // Addressing and LOD pass through untouched.
+            assert_eq!((key.addr_u, key.addr_v, key.lod_min), (2, 3, 1));
+            assert_eq!(key.max_lod_bits, 3.0f32.to_bits());
+        }
+        // A single-level chain clamps max LOD to zero.
+        let key = sampler_key(true, true, 1, true, 8, 0, 0, 0, 1);
+        assert_eq!(key.max_lod_bits, 0.0f32.to_bits());
+        assert_eq!(key.anisotropy, 8);
     }
 
     #[test]

@@ -1493,3 +1493,75 @@ fn planned_texture_dedup_keeps_per_binding_refusals() {
         Ok(_) => panic!("unknown address mode planned through the dedup"),
     }
 }
+
+/// A linear ask over a wide-float texture draws whether or
+/// not this device filters R32G32_SFLOAT linearly: where it
+/// cannot, the sampler downgrades to nearest instead of
+/// refusing the scene. An all-linear byte texture under a
+/// raised anisotropy cap draws too. Hosts without Vulkan
+/// skip, as the scene test above does.
+#[test]
+fn linear_float_ask_and_anisotropy_draw_instead_of_refusing() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(_)) | Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("no usable Vulkan on this host - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // Two RG32F texels, (1, 0) and (0, 1), every filter
+    // linear. Sampled as (r, g, 0, 1) either way the device
+    // answers, so blue stays 0, alpha 255 and r + g is 255
+    // up to the interpolation rounding.
+    let mut float = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut float.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.texel = TexelSeam::Rg32Float;
+        tex.base_format = 0x1e;
+        tex.row_bytes = 16;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.mip_filter = 1;
+        let mut bytes = Vec::new();
+        for value in [1.0f32, 0.0, 0.0, 1.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        tex.rgba = Texels::ready(bytes);
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![float]), clear)
+            .expect("float texture scene"),
+    );
+    for texel in pixels.chunks_exact(4) {
+        assert_eq!(texel[2], 0, "blue from an RG texel");
+        assert_eq!(texel[3], 255, "alpha from an RG texel");
+        let sum = u32::from(texel[0]) + u32::from(texel[1]);
+        assert!((254..=256).contains(&sum), "r + g = {sum}");
+    }
+
+    // All-linear byte texture with the anisotropy cap
+    // raised: drawn, red at the left texel centre and green
+    // at the right, whatever the device ceiling clamps to.
+    vitars_platform::knobs::set_override("VITARS_TEXTURE_ANISOTROPY", "16");
+    let mut aniso = textured_draw(2, 0.25, 0.75);
+    {
+        let tex = &mut Arc::make_mut(&mut aniso.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.mip_filter = 1;
+    }
+    let outcome = renderer.draw_scene(&device, &scene(vec![aniso]), clear);
+    vitars_platform::knobs::set_override("VITARS_TEXTURE_ANISOTROPY", "1");
+    let pixels = drawn(outcome.expect("anisotropy scene"));
+    // Linear across the quad: red-dominant at the left
+    // edge, green-dominant at the right, blue never.
+    let left = texel(&pixels, 0, 0);
+    let right = texel(&pixels, 7, 0);
+    assert!(left[0] > left[1] && left[2] == 0 && left[3] == 255, "{left:?}");
+    assert!(right[1] > right[0] && right[2] == 0 && right[3] == 255, "{right:?}");
+}
