@@ -328,7 +328,15 @@ impl GxmSceneRenderer {
             );
         }
         drop(destroy_colour);
-        self.commit_pending_depth();
+        // The final composite survives its own depth
+        // store at commit, as it kept standing in the
+        // chain: retiring it here would leave the frame
+        // no final image to present.
+        let keep = pending
+            .presentable
+            .then(|| pending.targets.last().map(|last| last.data_addr))
+            .flatten();
+        self.commit_pending_depth_keeping(keep);
         // The final picture, still on the GPU, when its
         // retained image survived commit standing and
         // sampleable. Commit may have retired it (a depth

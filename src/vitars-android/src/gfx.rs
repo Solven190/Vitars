@@ -1190,8 +1190,62 @@ impl VulkanGfx {
             // every scene target it draws - the readings
             // that separate a black intermediate presented
             // whole from a correct target drawn black.
+            // The final scene in full: its zls control,
+            // the blend states its draws carry and the
+            // texture bindings they sample, distinct and
+            // capped - the readings that separate a
+            // composite blended to black, a depth store
+            // aliasing it and a binding naming the wrong
+            // surface, which the target list alone cannot.
+            let final_detail = scenes.last().map(|scene| {
+                let mut blends: Vec<String> = Vec::new();
+                let mut bindings: Vec<String> = Vec::new();
+                for draw in &scene.draws {
+                    let blend = format!(
+                        "mask {:#x} func {}/{} src {}/{} dst {}/{}",
+                        draw.blend.color_mask,
+                        draw.blend.color_func,
+                        draw.blend.alpha_func,
+                        draw.blend.color_src,
+                        draw.blend.alpha_src,
+                        draw.blend.color_dst,
+                        draw.blend.alpha_dst
+                    );
+                    if !blends.contains(&blend) && blends.len() < 8 {
+                        blends.push(blend);
+                    }
+                    for tex in draw.textures.iter().chain(draw.vertex_textures.iter()) {
+                        let binding = format!(
+                            "unit {} {:#x} {}x{} base {:#x} swizzle {:#x} gamma {} stride {} faces {} levels {}",
+                            tex.unit,
+                            tex.data_addr,
+                            tex.width,
+                            tex.height,
+                            tex.base_format,
+                            tex.swizzle,
+                            tex.gamma,
+                            tex.stride,
+                            tex.faces,
+                            tex.levels
+                        );
+                        if !bindings.contains(&binding) && bindings.len() < 16 {
+                            bindings.push(binding);
+                        }
+                    }
+                }
+                format!(
+                    " final zls {:#x} stencil {:#x} load {:#x} bg {:#x}/{:#x} blends [{}] bindings [{}]",
+                    scene.depth.map_or(0, |depth| depth.zls_control),
+                    scene.depth.map_or(0, |depth| depth.stencil_addr),
+                    scene.depth.map_or(0, |depth| depth.load_addr),
+                    scene.depth.map_or(0, |depth| depth.background_depth),
+                    scene.depth.map_or(0, |depth| depth.background_control),
+                    blends.join("; "),
+                    bindings.join("; ")
+                )
+            });
             let shape = format!(
-                "present shape path {path:?} display {}x{} cpu {} scenes [{}]",
+                "present shape path {path:?} display {}x{} cpu {} scenes [{}]{}",
                 display.0,
                 display.1,
                 cpu_frame.is_some(),
@@ -1200,7 +1254,7 @@ impl VulkanGfx {
                     .take(16)
                     .map(|scene| match &scene.color {
                         Some(color) => format!(
-                            "{} draws {:#x} {}x{} stride {} format {:#x} gamma {} scale {} msaa {} depth {:#x} early {}",
+                            "{} draws {:#x} {}x{} stride {} format {:#x} gamma {} scale {} msaa {} depth {:#x} zls {:#x} early {}",
                             scene.draws.len(),
                             color.data_addr,
                             color.width,
@@ -1211,18 +1265,21 @@ impl VulkanGfx {
                             color.scale_mode,
                             scene.multisample,
                             scene.depth.map_or(0, |depth| depth.depth_addr),
+                            scene.depth.map_or(0, |depth| depth.zls_control),
                             scene.completed_early
                         ),
                         None => format!(
-                            "{} draws no-colour msaa {} depth {:#x} early {}",
+                            "{} draws no-colour msaa {} depth {:#x} zls {:#x} early {}",
                             scene.draws.len(),
                             scene.multisample,
                             scene.depth.map_or(0, |depth| depth.depth_addr),
+                            scene.depth.map_or(0, |depth| depth.zls_control),
                             scene.completed_early
                         ),
                     })
                     .collect::<Vec<_>>()
-                    .join("; ")
+                    .join("; "),
+                final_detail.unwrap_or_default()
             );
             if self.present_shape_logged.as_deref() != Some(&shape) {
                 tracing::info!(target: "vitars::gxm", "{shape}");

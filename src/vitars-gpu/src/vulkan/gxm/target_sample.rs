@@ -120,7 +120,7 @@ fn encode_supported(kind: ColourKind, format: u32) -> bool {
         ColourKind::Raw64 => matches!(base, 0x0100_0000 | 0x1100_0000),
         ColourKind::Float16 => matches!(
             base,
-            0xF000_0000 | 0x0080_0000 | 0x1080_0000 | 0x2100_0000 | 0x4100_0000
+            0xF000_0000 | 0x0080_0000 | 0x1080_0000 | 0x2100_0000 | 0x3100_0000 | 0x4100_0000
         ),
         ColourKind::Unorm8 | ColourKind::Srgb8 => {
             guest_bytes_per_pixel(format).is_some() && !matches!(base, 0x0100_0000 | 0x1100_0000)
@@ -153,6 +153,13 @@ fn descriptor_supported(texture: &GxmTexture) -> bool {
         && match texture.base_format {
             0x1b => texture.texel == TexelSeam::Rgba16Float,
             0x1e => texture.texel == TexelSeam::Rg32Float && selector(texture) == 0,
+            // A wide descriptor bound as an ordinary
+            // texture carries the half seam; the target
+            // descriptor spelling the same surface carries
+            // the byte seam and reconstructs to halves.
+            base if descriptor_is_wide(base) => {
+                matches!(texture.texel, TexelSeam::Rgba8 | TexelSeam::Rgba16Float)
+            }
             _ => texture.texel == TexelSeam::Rgba8,
         }
 }
@@ -725,7 +732,9 @@ fn convert_spec_inner(
     let base = surface.format & 0xF180_0000;
     if kind == ColourKind::Raw64
         || !encode_supported(kind, surface.format)
-        || texture.texel != TexelSeam::Rgba8
+        || !(texture.texel == TexelSeam::Rgba8
+            || (descriptor_is_wide(texture.base_format)
+                && texture.texel == TexelSeam::Rgba16Float))
         || texture.width == 0
         || texture.height == 0
         || (!allow_square && texture.width == texture.height)
@@ -861,7 +870,9 @@ pub(super) fn byte_view_parts(
     surfaces: &[TargetSurface],
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     let texel_bytes: u32 = match (texture.base_format, texture.texel) {
-        (0x0c | 0x0d, TexelSeam::Rgba8) => 4,
+        // S8S8S8S8 is no byte view: its signed lanes
+        // widen, they do not permute.
+        (0x0c, TexelSeam::Rgba8) => 4,
         (0x1b, TexelSeam::Rgba16Float) | (0x1e, TexelSeam::Rg32Float)
             if selector(texture) == 0 && !texture.gamma =>
         {
@@ -1038,17 +1049,15 @@ fn overlay_guest_rows(
     Some((guest_rows, shape.desc_bpp))
 }
 
-/// Whether a descriptor base format's texels are floating
-/// point, so a sample carries values past one and below a
-/// byte step: F16, F16F16, F32, F32M, SE5M9M9M9,
-/// F11F11F10 and U2F10F10F10. Such a descriptor sampled
-/// over an earlier target reconstructs and converts to
-/// half texels, never through the byte seam, whose clamp
-/// to `[0, 1]` at eight bits is what a tone-map read as
-/// black. Every other base is a byte spelling and keeps
-/// its exact byte semantics, gamma included.
-pub(super) fn descriptor_is_float(base_format: u32) -> bool {
-    matches!(base_format, 0x0b | 0x11 | 0x12 | 0x13 | 0x19 | 0x1a | 0x9a)
+/// Whether a descriptor base format widens to half
+/// texels - float lanes past one and below a byte step,
+/// signed lanes below zero - so a sample reconstructs
+/// and converts unclamped, never through the byte seam
+/// whose clamp a tone-map read as black. The shared
+/// table in the platform seam, so the ordinary decode
+/// and these gates cannot disagree.
+pub(super) fn descriptor_is_wide(base_format: u32) -> bool {
+    vitars_platform::gpu::wide_base_format(base_format)
 }
 
 /// The descriptor's image reconstructed from the overlay of
@@ -1067,7 +1076,7 @@ pub(super) fn overlay_sample_bytes(
     if decode_is_identity(texture) {
         return Some(guest_rows);
     }
-    if descriptor_is_float(texture.base_format) && texture.texel == TexelSeam::Rgba8 {
+    if descriptor_is_wide(texture.base_format) && texture.texel == TexelSeam::Rgba8 {
         let desc_tight = texture.width as usize * desc_bpp;
         let mut out = zeroed(texture.width as usize * texture.height as usize * 8)?;
         for y in 0..texture.height as usize {
@@ -1075,7 +1084,7 @@ pub(super) fn overlay_sample_bytes(
             for x in 0..texture.width as usize {
                 let texel = &guest_row[x * desc_bpp..(x + 1) * desc_bpp];
                 let lanes =
-                    decode_float_descriptor_texel(texture.base_format, selector(texture), texel);
+                    decode_wide_descriptor_texel(texture.base_format, selector(texture), texel);
                 let at = (y * texture.width as usize + x) * 8;
                 for (lane, dst) in lanes.iter().zip(out[at..at + 8].chunks_exact_mut(2)) {
                     dst.copy_from_slice(&lane.to_le_bytes());
@@ -1177,6 +1186,27 @@ pub(super) fn overlay_seed_bytes(
     }
     let (stored_width, stored_height) = stored_extent(target);
     if kind != ColourKind::Float16 {
+        // A wide descriptor over a byte attachment seeds
+        // the attachment's bytes, not the half texels a
+        // sample of it reads: decode the guest rows to
+        // the byte seam the attachment holds.
+        if descriptor_is_wide(descriptor.base_format) {
+            let (guest_rows, desc_bpp) = overlay_guest_rows(&descriptor, surfaces)?;
+            let texels = (stored_width as usize).checked_mul(stored_height as usize)?;
+            let mut out = zeroed(texels.checked_mul(4)?)?;
+            for (guest, at) in guest_rows
+                .chunks_exact(desc_bpp)
+                .zip(out.chunks_exact_mut(4))
+            {
+                at.copy_from_slice(&decode_rgba8(
+                    descriptor.base_format,
+                    selector(&descriptor),
+                    guest,
+                ));
+            }
+            return (out.len() as u64 == kind.readback_size(stored_width, stored_height))
+                .then_some(out);
+        }
         let bytes = overlay_sample_bytes(&descriptor, surfaces)?;
         return (bytes.len() as u64 == kind.readback_size(stored_width, stored_height))
             .then_some(bytes);
@@ -1213,6 +1243,16 @@ fn decode_float_texel(base_format: u32, sel: u32, guest: &[u8]) -> Option<[u16; 
         0x11 => [word16(0), word16(1), 0, one],
         // F32 rounds to the attachment's half.
         0x12 => [f32_to_half(f32::from_bits(word32)), 0, 0, one],
+        // SE5M9M9M9 under its shared exponent, opaque.
+        0x19 => {
+            let scale = f32::from_bits(((word32 >> 27) + 103) << 23);
+            let m = |sh: u32| f32_to_half(((word32 >> sh) & 0x1ff) as f32 * scale);
+            if sel == 1 {
+                [m(18), m(9), m(0), one]
+            } else {
+                [m(0), m(9), m(18), one]
+            }
+        }
         // F11F11F10: selector 1 puts red in the 10-bit
         // lane at the top, as the decoder reads it.
         0x1a => {
@@ -1239,86 +1279,16 @@ fn decode_float_texel(base_format: u32, sel: u32, guest: &[u8]) -> Option<[u16; 
     })
 }
 
-/// One guest texel of a float descriptor format as the
-/// half lanes a sample reads, routed by the descriptor
-/// selector exactly as the byte decode routes its lanes:
-/// the same fills, the same outer-lane swap, with the
-/// lane values themselves unclamped. A lane past the half
-/// range rounds to infinity, as the float attachment
-/// spelling of the same value does.
-fn decode_float_descriptor_texel(base_format: u32, sel: u32, guest: &[u8]) -> [u16; 4] {
-    let byte = |i: usize| guest.get(i).copied().unwrap_or(0);
-    let word16 = |i: usize| u16::from_le_bytes([byte(i * 2), byte(i * 2 + 1)]);
-    let word32 = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
-    let lanes: [f32; 4] = match base_format {
-        // F16: one lane under SWIZZLE1.
-        0x0b => swizzle1_f(half_to_f32(word16(0)), sel),
-        // F16F16: two lanes under SWIZZLE2.
-        0x11 => swizzle2_f(half_to_f32(word16(0)), half_to_f32(word16(1)), sel),
-        // F32 and F32M: one lane, the latter by magnitude.
-        0x12 => swizzle1_f(f32::from_bits(word32), sel),
-        0x13 => swizzle1_f(f32::from_bits(word32).abs(), sel),
-        // SE5M9M9M9 under its shared exponent, opaque.
-        0x19 => {
-            let scale = f32::from_bits(((word32 >> 27) + 103) << 23);
-            let m = |sh: u32| ((word32 >> sh) & 0x1ff) as f32 * scale;
-            if sel == 1 {
-                [m(18), m(9), m(0), 1.0]
-            } else {
-                [m(0), m(9), m(18), 1.0]
-            }
-        }
-        // F11F11F10, opaque, the 10-bit lane at the top.
-        0x1a => {
-            let c0 = small_float(word32 & 0x7ff, 6);
-            let c1 = small_float((word32 >> 11) & 0x7ff, 6);
-            let c2 = small_float((word32 >> 22) & 0x3ff, 5);
-            if sel == 1 {
-                [c2, c1, c0, 1.0]
-            } else {
-                [c0, c1, c2, 1.0]
-            }
-        }
-        // U2F10F10F10 under a 2-bit unorm alpha.
-        _ => {
-            let ten = |sh: u32| ten_bit_float(((word32 >> sh) & 0x3ff) as u16);
-            let a = ((word32 >> 30) & 0x3) as f32 / 3.0;
-            if sel == 1 {
-                [ten(20), ten(10), ten(0), a]
-            } else {
-                [ten(0), ten(10), ten(20), a]
-            }
-        }
-    };
-    lanes.map(f32_to_half)
-}
-
-/// SWIZZLE1 over one float lane, the byte routing with
-/// float fills.
-fn swizzle1_f(r: f32, sel: u32) -> [f32; 4] {
-    match sel {
-        0 => [r, 0.0, 0.0, 1.0],
-        1 => [r, 0.0, 0.0, 0.0],
-        2 => [r, 1.0, 1.0, 1.0],
-        3 => [r, r, r, r],
-        4 => [r, r, r, 0.0],
-        5 => [r, r, r, 1.0],
-        6 => [0.0, 0.0, 0.0, r],
-        _ => [1.0, 1.0, 1.0, r],
-    }
-}
-
-/// SWIZZLE2 over two float lanes, the byte routing with
-/// float fills.
-fn swizzle2_f(r: f32, g: f32, sel: u32) -> [f32; 4] {
-    match sel {
-        1 => [r, g, 0.0, 0.0],
-        2 => [r, r, r, g],
-        3 => [g, g, g, r],
-        4 => [r, g, r, g],
-        5 => [g, r, 0.0, 0.0],
-        _ => [r, g, 0.0, 1.0],
-    }
+/// One guest texel of a wide descriptor format as the
+/// half lanes a sample reads, through the shared
+/// unclamped decoder: the same routing and fills the
+/// ordinary texture decode uses, signed lanes keeping
+/// their sign. A lane past the half range rounds to
+/// infinity, as the float attachment spelling does.
+fn decode_wide_descriptor_texel(base_format: u32, sel: u32, guest: &[u8]) -> [u16; 4] {
+    vitars_platform::gpu::decode_wide_texel(base_format, sel, guest)
+        .unwrap_or([0.0; 4])
+        .map(vitars_platform::gpu::f32_to_half)
 }
 
 /// The descriptor's image reconstructed from one target's
@@ -1376,7 +1346,7 @@ fn decode_is_identity(texture: &GxmTexture) -> bool {
     selector(texture) == 0
         && matches!(
             (texture.texel, texture.base_format),
-            (TexelSeam::Rgba8, 0x0c | 0x0d)
+            (TexelSeam::Rgba8, 0x0c)
                 | (TexelSeam::Rgba16Float, 0x1b)
                 | (TexelSeam::Rg32Float, 0x1e)
         )
@@ -1603,6 +1573,13 @@ fn encode_texel_float(base: u32, sel: u32, px: &[u8], out: &mut Vec<u8>) {
                 | (unsigned_float(l2, 5) << 22);
             out.extend_from_slice(&w.to_le_bytes());
         }
+        0x3100_0000 => {
+            // SE5M9M9M9: the finest shared exponent the
+            // largest lane fits, lanes past one kept.
+            let (r, g, b) = (c(0), c(1), c(2));
+            let lanes = if sel == 1 { [b, g, r] } else { [r, g, b] };
+            out.extend_from_slice(&encode_se5_float(lanes).to_le_bytes());
+        }
         0x4100_0000 => {
             // U2F10F10F10 under a 2-bit unorm alpha.
             let (r, g, b, a) = (c(0), c(1), c(2), c(3));
@@ -1758,6 +1735,20 @@ fn signed5(c: u8) -> u32 {
 /// SE5M9M9M9: three 9-bit mantissas under a shared 5-bit
 /// exponent, the finest exponent the largest channel
 /// fits, so the decode lands nearest the rendered bytes.
+/// SE5M9M9M9 from float lanes in memory order: the
+/// finest exponent the largest lane fits, negatives
+/// clamped to zero as the format has no sign.
+fn encode_se5_float(lanes: [f32; 3]) -> u32 {
+    for exp in 0..=31u32 {
+        let scale = f32::from_bits((151 - exp) << 23);
+        let m = lanes.map(|v| (v.max(0.0) * scale).round() as u32);
+        if m.iter().all(|m| *m <= 0x1ff) {
+            return (exp << 27) | (m[2] << 18) | (m[1] << 9) | m[0];
+        }
+    }
+    (31 << 27) | (0x1ff << 18) | (0x1ff << 9) | 0x1ff
+}
+
 fn encode_se5(rgb: [u8; 3], sel: u32) -> u32 {
     // Mantissa lanes in memory order, low to high.
     let lanes = if sel == 1 {
@@ -1854,6 +1845,12 @@ fn small_float(bits: u32, mant_bits: u32) -> f32 {
 
 fn decode_texel(base_format: u32, sel: u32, seam: TexelSeam, guest: &[u8], out: &mut [u8]) {
     match seam {
+        TexelSeam::Rgba16Float if descriptor_is_wide(base_format) => {
+            let lanes = decode_wide_descriptor_texel(base_format, sel, guest);
+            for (i, l) in lanes.iter().enumerate() {
+                out[i * 2..i * 2 + 2].copy_from_slice(&l.to_le_bytes());
+            }
+        }
         TexelSeam::Rgba16Float => {
             let lane = |i: usize| {
                 u16::from_le_bytes([

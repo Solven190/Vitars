@@ -743,6 +743,7 @@ fn cross_surface_invalidation_is_exact() {
         &mut pending,
         &mut committed,
         &mut retained,
+        None,
         &mut |p| destroyed.push(p),
         &mut |_| {},
     );
@@ -758,6 +759,34 @@ fn cross_surface_invalidation_is_exact() {
         committed.peek(&depth_key(0x2040, 8, 4, format)),
         Some(&15)
     );
+    // Kept as the final composite, the same colour
+    // survives the depth commit that aliases it.
+    record_cpu(&mut retained, colour, [255, 0, 0, 255].repeat(32).into());
+    stage_depth(
+        &mut pending,
+        &mut committed,
+        &mut sampled,
+        &mut retained,
+        depth_key(0x2040, 8, 4, format),
+        0,
+        16,
+        256,
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    record_cpu(&mut retained, colour, [255, 0, 0, 255].repeat(32).into());
+    commit_depth(
+        &mut pending,
+        &mut committed,
+        &mut retained,
+        Some(colour.0),
+        &mut |p| destroyed.push(p),
+        &mut |_| {},
+    );
+    assert!(matches!(
+        retained.start(colour, [0.0; 4], false),
+        ColourStart::LoadCpu(_)
+    ));
 
     // A colour write retires pending and committed depth
     // and retained colour it overlaps, sparing only the
@@ -844,8 +873,13 @@ fn cross_surface_invalidation_is_exact() {
     // leaves an adjacent image live.
     let ranges = [(0x5000, 128), (0x50c0, 128), (0x5040, 128)];
     let mut live = [true, true, true];
-    mark_superseded(&ranges, &mut live, 0x5040, 128);
+    mark_superseded(&ranges, &mut live, 0x5040, 128, None);
     assert_eq!(live, [false, true, false]);
+    // The final composite keeps standing over the depth
+    // store that aliases it; earlier colour still ends.
+    let mut live = [true, true, true];
+    mark_superseded(&ranges, &mut live, 0x5040, 128, Some(2));
+    assert_eq!(live, [false, true, true]);
 }
 
 #[test]

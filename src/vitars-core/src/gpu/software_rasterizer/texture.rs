@@ -692,7 +692,10 @@ pub fn raw_source(t: &BoundTexture) -> Option<vitars_platform::gpu::GpuRawExpand
     // bare `swizzle4(byte(0), byte(1), byte(2), byte(3), swizzle)` - the specials inside the
     // same numeric range (two-lane 16-bit, packed floats, depth+stencil) are matched ahead of it
     // there and must be matched ahead of it here.
-    if !matches!(t.base_format, 0x0c | 0x0d | 0x14 | 0x16) {
+    // S8S8S8S8 is not here: its lanes are signed, and a
+    // raw byte expand reads them unsigned. It widens to
+    // half lanes through the shared decoder instead.
+    if !matches!(t.base_format, 0x0c | 0x14 | 0x16) {
         return None;
     }
     // One face only, like the transcode: the expansion builds a single layer, so a cube takes
@@ -2009,35 +2012,16 @@ pub fn decode_texture_seam(t: &BoundTexture) -> (u32, u32, Vec<u8>, TexelSeam) {
 }
 
 /// [`decode_texture_rgba8`], recording which path decoded it. See [`BuildWork`].
-/// The seam a guest base format decodes ONTO - see [`TexelSeam`].
-///
-/// Only `0x1b` (F16F16F16F16) widens, and the restriction is deliberate.
-///
-/// It is the one format the half seam represents EXACTLY - the decode is a lane-for-lane copy of
-/// the guest's own halves through the channel swizzle, so nothing is converted and the narrowed
-/// reading stays identical to what the byte decoder produces from the same bytes. That identity
-/// is what keeps [`texel_rgba_face`] usable as the per-texel oracle for this format.
-///
-/// `0x1c`/`0x1d` (U16/S16 normalized) are deliberately NOT here. Core WebGPU has no filterable
-/// `rgba16unorm`, so they would have to go through f16, which is 11 bits of mantissa - better
-/// than 8, but still lossy, and lossy in a DIFFERENT way from the byte path, which makes the two
-/// decoders disagree for no exactness gained. Swapping one lossy conversion for another is not
-/// worth losing the oracle over. If a title is ever measured to store data in one of them, the
-/// answer is a third seam, not this one.
-///
-/// `0x1e` (F32F32) IS that third seam's case, and it was measured: a 2011 fighting title keeps
-/// every sprite's transform in a 2048x64 F32F32 texture its vertex programs fetch
-/// (`__tMatrixMap`), with lanes like 85.8 and -618.7. The byte path clamped them to [0,1], every
-/// sprite's matrix became garbage, and nine of the character select's thirteen shader pairs put
-/// nothing on screen. `Rg32Float` holds the two words exactly; it is not filterable in core
-/// WebGPU, so the renderer binds such a unit unfilterable with a nearest sampler - what point
-/// sampling a 32-bit float texel returns anyway.
+/// The seam a guest base format decodes ONTO - see
+/// [`TexelSeam::for_base_format`], the one table the
+/// builder, the overlay and the conversion gates share.
+/// Float and signed formats widen to half lanes: through
+/// the byte seam their values past one, below a byte
+/// step and below zero clamped to `[0, 1]`, which a
+/// tone-map read as black. `0x1e` (F32F32) keeps its
+/// exact 32-bit lanes on the third seam.
 pub fn seam_for_format(base_format: u32) -> TexelSeam {
-    match base_format {
-        0x1b => TexelSeam::Rgba16Float,
-        0x1e => TexelSeam::Rg32Float,
-        _ => TexelSeam::Rgba8,
-    }
+    TexelSeam::for_base_format(base_format)
 }
 
 /// The `(width, height, seam)` a decode of `t` WOULD produce, without performing it.
@@ -2433,7 +2417,8 @@ pub(super) fn report_yuv_profile(base_format: u32, swizzle: u32, profile: usize)
 /// Decode an F16F16F16F16 texture onto the HALF seam, lane for lane.
 ///
 /// A straight copy of the guest's own halves through the channel swizzle - bit-exact, which is
-/// the whole reason for the wider seam. See [`seam_for_format`] for why no other format is here.
+/// the whole reason for the wider seam; every other wide
+/// format decodes through the shared unclamped decoder.
 pub(super) fn decode_texture_rgba16f(
     t: &BoundTexture,
     work: &mut BuildWork,
@@ -2455,11 +2440,24 @@ pub(super) fn decode_texture_rgba16f(
                 // The lane offsets are the byte-seam decoder's, so the two paths agree about
                 // WHICH lane is which; only the width of what is kept differs.
                 let base = texel_byte_offset(t, f, x, y);
-                let raw = |i: usize| -> u16 {
-                    let b = |k: usize| t.pixels.get(base + k).copied().unwrap_or(0);
-                    u16::from_le_bytes([b(i * 2), b(i * 2 + 1)])
+                let lanes: [u16; 4] = if t.base_format == 0x1b {
+                    // F16F16F16F16 carries its halves whole.
+                    let raw = |i: usize| -> u16 {
+                        let b = |k: usize| t.pixels.get(base + k).copied().unwrap_or(0);
+                        u16::from_le_bytes([b(i * 2), b(i * 2 + 1)])
+                    };
+                    swizzle4_u16(raw(0), raw(1), raw(2), raw(3), swizzle)
+                } else {
+                    // Every other wide format through the
+                    // shared decoder, unclamped, at the
+                    // guest texel's own width.
+                    let guest: Vec<u8> = (0..8)
+                        .map(|k| t.pixels.get(base + k).copied().unwrap_or(0))
+                        .collect();
+                    vitars_platform::gpu::decode_wide_texel(t.base_format, swizzle, &guest)
+                        .unwrap_or([0.0; 4])
+                        .map(vitars_platform::gpu::f32_to_half)
                 };
-                let lanes = swizzle4_u16(raw(0), raw(1), raw(2), raw(3), swizzle);
                 for (i, l) in lanes.iter().enumerate() {
                     out[o + i * 2..o + i * 2 + 2].copy_from_slice(&l.to_le_bytes());
                 }

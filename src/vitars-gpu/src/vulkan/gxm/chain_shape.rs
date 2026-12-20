@@ -639,13 +639,15 @@ pub(super) fn chain_shape_counted(
             target_bytes(target),
         ));
         if let Some((addr, range)) = depth_store_range(scene, crate::gpu_state::zls_on()) {
-            mark_superseded(&ranges, &mut live, addr, range);
+            let keep = (index + 1 == scenes.len()).then(|| live.len() - 1);
+            mark_superseded(&ranges, &mut live, addr, range, keep);
             let (plane_width, plane_height) = plane_extent(scene);
             mark_superseded(
                 &ranges,
                 &mut live,
                 scene.stencil_addr,
                 (plane_width as u64).saturating_mul(plane_height as u64),
+                keep,
             );
         }
     }
@@ -1400,7 +1402,7 @@ fn convert_bind(
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
 ) -> Option<ConvertBind> {
     if support.shader
-        && (!descriptor_is_float(texture.base_format) || support.float_shader)
+        && (!descriptor_is_wide(texture.base_format) || support.float_shader)
         && let Some(claiming) = claiming
     {
         let attempt = |index: usize,
@@ -2252,9 +2254,7 @@ pub(super) fn substitute_rendered<'a>(
                         // is half texels: the seam spells
                         // them, and gamma, a byte spelling,
                         // no longer darkens the lanes.
-                        if descriptor_is_float(tex.base_format)
-                            && tex.texel == TexelSeam::Rgba8
-                        {
+                        if descriptor_is_wide(tex.base_format) {
                             tex.texel = TexelSeam::Rgba16Float;
                             tex.gamma = false;
                         }

@@ -495,7 +495,11 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
         float_shader: true,
         byte: true,
     };
-    let offset_reader = reader(0x8ac5_fec4, 1440, 0x0d, TexelSeam::Rgba8, 5760);
+    // The logged offset view spelled S8S8S8S8: signed
+    // lanes widen to halves, so no byte conversion binds
+    // it and the reconstruction materialises half texels
+    // with gamma cleared.
+    let offset_reader = reader(0x8ac5_fec4, 1440, 0x0d, TexelSeam::Rgba16Float, 5760);
     let (scene_out, direct) = substitute_rendered(
         &offset_reader,
         &mut [
@@ -503,26 +507,24 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
             slot(0x8ac5_fec0, 720, 0, true, ColourKind::Srgb8),
         ],
         &mut RetainedTargets::new(),
-        &|_| panic!("offset view must not materialise"),
+        &|gpu| Ok(vec![7; 720 * 408 * gpu.kind.bytes_per_texel()].into()),
         &mut |_| true,
         support,
     )
     .expect("offset view sample");
-    assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
-    match &direct[0].3 {
-        SampleBind::Convert(ConvertBind::Byte {
-            copies,
-            offset,
-            texel_bytes,
-            format,
-            ..
-        }) => {
-            assert_eq!((*offset, *texel_bytes), (4, 4));
-            assert_eq!(*format, vk::Format::R8G8B8A8_UNORM);
-            assert_eq!(copies.len(), 2);
-        }
-        _ => panic!("offset view binds a byte conversion"),
-    }
+    assert!(!direct.iter().any(|(_, _, _, bind)| matches!(
+        bind,
+        SampleBind::Convert(ConvertBind::Byte { .. })
+    )));
+    let tex = &scene_out.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .textures[0]
+        .tex;
+    assert_eq!(tex.texel, TexelSeam::Rgba16Float);
+    assert!(!tex.gamma);
+    assert_eq!(tex.rgba.len(), 1440 * 408 * 8);
     let half_reader = reader(0x8aa0_9e00, 720, 0x1b, TexelSeam::Rgba16Float, 5760);
     let (scene_out, direct) = substitute_rendered(
         &half_reader,

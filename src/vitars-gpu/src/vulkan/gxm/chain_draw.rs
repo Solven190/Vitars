@@ -159,6 +159,13 @@ impl GxmSceneRenderer {
     /// never stored them, so no later frame may load or sample
     /// them as its own.
     pub(super) fn commit_pending_depth(&mut self) {
+        self.commit_pending_depth_keeping(None);
+    }
+
+    /// As `commit_pending_depth`, sparing the retained
+    /// final composite at `keep_colour_addr` from the
+    /// depth store that aliases it.
+    pub(super) fn commit_pending_depth_keeping(&mut self, keep_colour_addr: Option<u32>) {
         let device = self.state.device.clone();
         let mut destroy = |image: DepthImage| image.destroy(&device);
         let mut destroy_colour = colour_recycler(&mut self.colour_pool, device.clone());
@@ -166,6 +173,7 @@ impl GxmSceneRenderer {
             &mut self.state.pending_depth,
             &mut self.state.depth,
             &mut self.state.retained,
+            keep_colour_addr,
             &mut destroy,
             &mut destroy_colour,
         );
@@ -1116,7 +1124,8 @@ impl GxmSceneRenderer {
                     {
                         let mut standing: Vec<bool> =
                             live.iter().map(|slot| slot.standing).collect();
-                        mark_superseded(&ranges, &mut standing, addr, range);
+                        let keep = (index + 1 == scenes.len()).then(|| live.len() - 1);
+                        mark_superseded(&ranges, &mut standing, addr, range, keep);
                         // The store writes the stencil plane too.
                         let (plane_width, plane_height) = plane_extent(scene);
                         mark_superseded(
@@ -1124,6 +1133,7 @@ impl GxmSceneRenderer {
                             &mut standing,
                             scene.stencil_addr,
                             (plane_width as u64).saturating_mul(plane_height as u64),
+                            keep,
                         );
                         for (slot, standing) in live.iter_mut().zip(standing) {
                             slot.standing = standing;

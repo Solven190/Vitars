@@ -1949,12 +1949,23 @@ pub(super) fn commit_depth<T>(
     pending: &mut DepthStore<T>,
     committed: &mut DepthStore<T>,
     retained: &mut RetainedTargets,
+    keep_colour_addr: Option<u32>,
     destroy: &mut dyn FnMut(T),
     destroy_colour: &mut dyn FnMut(ColourImage),
 ) {
     for (key, entry) in pending.drain() {
-        retained.invalidate_range(key.0, depth_guest_bytes(key), destroy_colour);
-        retained.invalidate_range(entry.stencil_addr, stencil_guest_bytes(key), destroy_colour);
+        retained.invalidate_range_except_addr(
+            key.0,
+            depth_guest_bytes(key),
+            keep_colour_addr,
+            destroy_colour,
+        );
+        retained.invalidate_range_except_addr(
+            entry.stencil_addr,
+            stencil_guest_bytes(key),
+            keep_colour_addr,
+            destroy_colour,
+        );
         committed.record(key, entry.stencil_addr, entry.payload, entry.bytes, destroy);
     }
 }
@@ -2241,9 +2252,23 @@ pub(super) fn depth_copy_texel_bytes(format: vk::Format) -> Option<u64> {
 /// readbacks themselves stay in the chain outcome - they are
 /// what those passes drew - only their standing as the
 /// surface's current image ends.
-pub(super) fn mark_superseded(ranges: &[(u32, u64)], live: &mut [bool], addr: u32, range: u64) {
-    for ((target_addr, target_range), live) in ranges.iter().zip(live.iter_mut()) {
-        if ranges_overlap(addr, range, *target_addr, *target_range) {
+pub(super) fn mark_superseded(
+    ranges: &[(u32, u64)],
+    live: &mut [bool],
+    addr: u32,
+    range: u64,
+    keep: Option<usize>,
+) {
+    for (index, ((target_addr, target_range), live)) in
+        ranges.iter().zip(live.iter_mut()).enumerate()
+    {
+        // The final composite keeps standing over its own
+        // depth store: the store aliases the picture the
+        // chain presents, and retiring it leaves the frame
+        // with no final image at all - black where the
+        // composite drew. An earlier surface a store
+        // overwrites still ends, as guest bytes say.
+        if Some(index) != keep && ranges_overlap(addr, range, *target_addr, *target_range) {
             *live = false;
         }
     }
@@ -2310,7 +2335,12 @@ pub(super) fn depth_sample_shape(
         || texture.levels > 1
         || (require_unwritten && !texture.guest_bytes_unwritten)
         || texture.gamma
-        || texture.texel != TexelSeam::Rgba8
+        // F32/F32M descriptors widen to the half seam
+        // as ordinary textures; the plane sample is the
+        // same descriptor either way.
+        || !(texture.texel == TexelSeam::Rgba8
+            || (matches!(texture.base_format, 0x12 | 0x13)
+                && texture.texel == TexelSeam::Rgba16Float))
         || texture.width == 0
         || texture.height == 0
         || texture.compressed.is_some()

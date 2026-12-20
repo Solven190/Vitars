@@ -131,6 +131,239 @@ impl TexelSeam {
             TexelSeam::Rg32Float => 8,
         }
     }
+
+    /// The seam an ordinary guest texture of `base_format`
+    /// decodes onto. Float formats carry values past one
+    /// and below a byte step, and signed formats carry
+    /// values below zero: through the byte seam both clamp
+    /// to `[0, 1]` at eight bits, which a tone-map or a
+    /// normal read answers as black. They widen to half
+    /// lanes, unclamped; F32F32 keeps its exact 32-bit
+    /// lanes. Unsigned and byte formats keep their exact
+    /// byte semantics, gamma included.
+    pub fn for_base_format(base_format: u32) -> TexelSeam {
+        match base_format {
+            // F16, F16F16, F32, F32M, SE5M9M9M9,
+            // F11F11F10, U2F10F10F10, F16F16F16F16.
+            0x0b | 0x11 | 0x12 | 0x13 | 0x19 | 0x1a | 0x9a | 0x1b => TexelSeam::Rgba16Float,
+            // S8, S5S5U6, S8S8, S16, S8S8S8S8, S16S16,
+            // S32, S16S16S16S16, S8S8S8.
+            0x01 | 0x06 | 0x08 | 0x0a | 0x0d | 0x10 | 0x18 | 0x1d | 0x99 => {
+                TexelSeam::Rgba16Float
+            }
+            0x1e => TexelSeam::Rg32Float,
+            _ => TexelSeam::Rgba8,
+        }
+    }
+}
+
+/// Whether `base_format` widens to the half seam: a float
+/// or signed descriptor whose sample carries values the
+/// byte seam clamps away. F16F16F16F16 is already half
+/// lanes whole and answers false; its decode is identity.
+pub fn wide_base_format(base_format: u32) -> bool {
+    matches!(
+        base_format,
+        0x0b | 0x11 | 0x12 | 0x13 | 0x19 | 0x1a | 0x9a
+            | 0x01 | 0x06 | 0x08 | 0x0a | 0x0d | 0x10 | 0x18 | 0x1d | 0x99
+    )
+}
+
+/// Decode an IEEE-754 half-float to f32.
+pub fn half_to_f32(h: u16) -> f32 {
+    let sign = (h >> 15) & 1;
+    let exp = ((h >> 10) & 0x1f) as i32;
+    let mant = (h & 0x3ff) as f32;
+    let v = if exp == 0 {
+        mant * 2f32.powi(-24)
+    } else if exp == 0x1f {
+        if h & 0x3ff == 0 {
+            f32::INFINITY
+        } else {
+            f32::NAN
+        }
+    } else {
+        (mant / 1024.0 + 1.0) * 2f32.powi(exp - 15)
+    };
+    if sign == 1 { -v } else { v }
+}
+
+/// Encode an f32 as an IEEE-754 half-float,
+/// round-to-nearest-even, overflow saturating to
+/// infinity and underflow through the subnormals.
+pub fn f32_to_half(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let half = m >> shift;
+        let round = u32::from(
+            (m >> (shift - 1)) & 1 == 1 && (m & ((1 << (shift - 1)) - 1) != 0 || half & 1 == 1),
+        );
+        return sign | (half + round) as u16;
+    }
+    let half = ((e as u32) << 10) | (mant >> 13);
+    let round = u32::from(mant & 0x1000 != 0 && (mant & 0x0fff != 0 || half & 1 == 1));
+    sign | (half + round) as u16
+}
+
+/// One guest texel of a wide base format as the float
+/// lanes a sample reads, routed by the selector exactly
+/// as the byte decode routes its lanes - the same fills,
+/// the same outer-lane swaps - with the lane values
+/// themselves unclamped: float lanes keep values past
+/// one and below a byte step, signed lanes keep their
+/// sign. The one decoder the ordinary texture decode,
+/// the target overlay and the conversion shader mirror,
+/// so the three spellings of a sample cannot drift.
+/// `None` for a base that does not widen.
+pub fn decode_wide_texel(base_format: u32, sel: u32, guest: &[u8]) -> Option<[f32; 4]> {
+    let byte = |i: usize| guest.get(i).copied().unwrap_or(0);
+    let word16 = |i: usize| u16::from_le_bytes([byte(i * 2), byte(i * 2 + 1)]);
+    let word32 = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
+    let snorm = |v: i32, max: i32| (v as f32 / max as f32).max(-1.0);
+    let small = |bits: u32, mant_bits: u32| -> f32 {
+        let exp = bits >> mant_bits;
+        let mant = bits & ((1 << mant_bits) - 1);
+        let scale = (1u32 << mant_bits) as f32;
+        if exp == 0 {
+            mant as f32 / scale * f32::from_bits(113 << 23)
+        } else {
+            (1.0 + mant as f32 / scale) * f32::from_bits((exp + 112) << 23)
+        }
+    };
+    let swizzle1 = |r: f32| match sel {
+        0 => [r, 0.0, 0.0, 1.0],
+        1 => [r, 0.0, 0.0, 0.0],
+        2 => [r, 1.0, 1.0, 1.0],
+        3 => [r, r, r, r],
+        4 => [r, r, r, 0.0],
+        5 => [r, r, r, 1.0],
+        6 => [0.0, 0.0, 0.0, r],
+        _ => [1.0, 1.0, 1.0, r],
+    };
+    let swizzle2 = |r: f32, g: f32| match sel {
+        1 => [r, g, 0.0, 0.0],
+        2 => [r, r, r, g],
+        3 => [g, g, g, r],
+        4 => [r, g, r, g],
+        5 => [g, r, 0.0, 0.0],
+        _ => [r, g, 0.0, 1.0],
+    };
+    let swizzle4 = |b0: f32, b1: f32, b2: f32, b3: f32| match sel {
+        1 => [b2, b1, b0, b3],
+        2 => [b3, b2, b1, b0],
+        3 => [b1, b2, b3, b0],
+        _ => [b0, b1, b2, b3],
+    };
+    Some(match base_format {
+        // F16, S16, S8: one lane under SWIZZLE1.
+        0x0b => swizzle1(half_to_f32(word16(0))),
+        0x0a => swizzle1(snorm(word16(0) as i16 as i32, 32767)),
+        0x01 => swizzle1(snorm(byte(0) as i8 as i32, 127)),
+        // F16F16, S16S16, S8S8: two lanes under SWIZZLE2.
+        0x11 => swizzle2(half_to_f32(word16(0)), half_to_f32(word16(1))),
+        0x10 => swizzle2(
+            snorm(word16(0) as i16 as i32, 32767),
+            snorm(word16(1) as i16 as i32, 32767),
+        ),
+        0x08 => swizzle2(
+            snorm(byte(0) as i8 as i32, 127),
+            snorm(byte(1) as i8 as i32, 127),
+        ),
+        // F32, F32M by magnitude, S32: one lane.
+        0x12 => swizzle1(f32::from_bits(word32)),
+        0x13 => swizzle1(f32::from_bits(word32).abs()),
+        0x18 => swizzle1((word32 as i32 as f64 / i32::MAX as f64).max(-1.0) as f32),
+        // S5S5U6: signed 5-bit lanes over a 6-bit lane,
+        // SWIZZLE3 BGR/RGB as the byte decode routes it.
+        0x06 => {
+            let w = word16(0) as u32;
+            let s5 = |v: u32| {
+                let s = if v & 0x10 != 0 { v as i32 - 32 } else { v as i32 };
+                (s as f32 / 15.0).clamp(-1.0, 1.0)
+            };
+            let hi = s5((w >> 11) & 0x1f);
+            let mid = s5((w >> 6) & 0x1f);
+            let lo = (w & 0x3f) as f32 / 63.0;
+            if sel == 1 {
+                [hi, mid, lo, 1.0]
+            } else {
+                [lo, mid, hi, 1.0]
+            }
+        }
+        // S8S8S8S8 and S16S16S16S16 under SWIZZLE4.
+        0x0d => swizzle4(
+            snorm(byte(0) as i8 as i32, 127),
+            snorm(byte(1) as i8 as i32, 127),
+            snorm(byte(2) as i8 as i32, 127),
+            snorm(byte(3) as i8 as i32, 127),
+        ),
+        0x1d => swizzle4(
+            snorm(word16(0) as i16 as i32, 32767),
+            snorm(word16(1) as i16 as i32, 32767),
+            snorm(word16(2) as i16 as i32, 32767),
+            snorm(word16(3) as i16 as i32, 32767),
+        ),
+        // S8S8S8: opaque, selector 1 swaps the outer lanes.
+        0x99 => {
+            let lanes = [
+                snorm(byte(0) as i8 as i32, 127),
+                snorm(byte(1) as i8 as i32, 127),
+                snorm(byte(2) as i8 as i32, 127),
+            ];
+            if sel == 1 {
+                [lanes[2], lanes[1], lanes[0], 1.0]
+            } else {
+                [lanes[0], lanes[1], lanes[2], 1.0]
+            }
+        }
+        // SE5M9M9M9 under its shared exponent, opaque.
+        0x19 => {
+            let scale = f32::from_bits(((word32 >> 27) + 103) << 23);
+            let m = |sh: u32| ((word32 >> sh) & 0x1ff) as f32 * scale;
+            if sel == 1 {
+                [m(18), m(9), m(0), 1.0]
+            } else {
+                [m(0), m(9), m(18), 1.0]
+            }
+        }
+        // F11F11F10, opaque, the 10-bit lane at the top.
+        0x1a => {
+            let c0 = small(word32 & 0x7ff, 6);
+            let c1 = small((word32 >> 11) & 0x7ff, 6);
+            let c2 = small((word32 >> 22) & 0x3ff, 5);
+            if sel == 1 {
+                [c2, c1, c0, 1.0]
+            } else {
+                [c0, c1, c2, 1.0]
+            }
+        }
+        // U2F10F10F10 under a 2-bit unorm alpha.
+        0x9a => {
+            let ten = |sh: u32| small((word32 >> sh) & 0x3ff, 5);
+            let a = ((word32 >> 30) & 0x3) as f32 / 3.0;
+            if sel == 1 {
+                [ten(20), ten(10), ten(0), a]
+            } else {
+                [ten(0), ten(10), ten(20), a]
+            }
+        }
+        _ => return None,
+    })
 }
 
 
@@ -1500,7 +1733,9 @@ pub fn float_color_format(format: u32) -> bool {
     static WIDE: OnceLock<bool> = OnceLock::new();
     let member = match format & 0xff80_0000 {
         0x2100_0000 => true,
-        0x4100_0000 | 0xF000_0000 | 0x0080_0000 | 0x1080_0000 => *WIDE.get_or_init(|| {
+        // SE5M9M9M9 with the packed floats: a byte
+        // attachment clamps its HDR lanes to black.
+        0x3100_0000 | 0x4100_0000 | 0xF000_0000 | 0x0080_0000 | 0x1080_0000 => *WIDE.get_or_init(|| {
             crate::knobs::var("VITARS_GXM_FLOAT_TARGETS_WIDE").map(|v| v.trim() != "0").unwrap_or(true)
         }),
         _ => false,
@@ -1875,7 +2110,48 @@ pub const GXM_BASE_FORMAT_YUV422: u32 = 0x92;
 
 #[cfg(test)]
 mod tests {
-    use super::color_format_to_texture_format;
+    use super::{TexelSeam, color_format_to_texture_format, decode_wide_texel, wide_base_format};
+
+    #[test]
+    fn seam_table_widens_float_and_signed_only() {
+        for base in [0x0b, 0x11, 0x12, 0x13, 0x19, 0x1a, 0x9a, 0x1b] {
+            assert_eq!(TexelSeam::for_base_format(base), TexelSeam::Rgba16Float, "{base:#x}");
+        }
+        for base in [0x01, 0x06, 0x08, 0x0a, 0x0d, 0x10, 0x18, 0x1d, 0x99] {
+            assert_eq!(TexelSeam::for_base_format(base), TexelSeam::Rgba16Float, "{base:#x}");
+            assert!(wide_base_format(base), "{base:#x}");
+        }
+        assert_eq!(TexelSeam::for_base_format(0x1e), TexelSeam::Rg32Float);
+        // Unsigned, byte, depth and block formats keep
+        // the byte seam and its gamma spelling.
+        for base in [0x00, 0x0c, 0x0e, 0x0f, 0x15, 0x17, 0x1c, 0x1f, 0x88, 0x98] {
+            assert_eq!(TexelSeam::for_base_format(base), TexelSeam::Rgba8, "{base:#x}");
+            assert!(!wide_base_format(base), "{base:#x}");
+        }
+    }
+
+    #[test]
+    fn wide_decode_keeps_hdr_and_sign() {
+        // F32 past one and below zero, unclamped.
+        let lanes = decode_wide_texel(0x12, 0, &2.5f32.to_le_bytes()).unwrap();
+        assert_eq!(lanes, [2.5, 0.0, 0.0, 1.0]);
+        let lanes = decode_wide_texel(0x12, 0, &(-0.25f32).to_le_bytes()).unwrap();
+        assert_eq!(lanes[0], -0.25);
+        // S8S8S8S8 negative lanes keep their sign.
+        let lanes = decode_wide_texel(0x0d, 0, &[0x80, 0xc0, 0x7f, 0x00]).unwrap();
+        assert_eq!(lanes[0], -1.0);
+        assert!((lanes[1] + 64.0 / 127.0).abs() < 1e-6);
+        assert_eq!(lanes[2], 1.0);
+        // SE5M9M9M9 past one under its shared exponent.
+        let word = (20u32 << 27) | (256 << 18) | (128 << 9) | 64;
+        let lanes = decode_wide_texel(0x19, 0, &word.to_le_bytes()).unwrap();
+        assert!(lanes[0] > 0.0 && lanes[2] > 1.0, "{lanes:?}");
+        assert_eq!(lanes[3], 1.0);
+        // Selector routing: SWIZZLE1 RRRR, S5S5U6 swap.
+        let lanes = decode_wide_texel(0x01, 3, &[0x7f]).unwrap();
+        assert_eq!(lanes, [1.0; 4]);
+        assert!(decode_wide_texel(0x0c, 0, &[1, 2, 3, 4]).is_none());
+    }
 
     #[test]
     fn colour_format_mapping_names_exact_and_fallback_spellings() {

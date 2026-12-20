@@ -78,6 +78,33 @@ fn colour_encode_wgsl(spec: ColourConvertSpec) -> String {
                     4,
                 )
             }
+            // SE5M9M9M9: the finest shared exponent the
+            // largest lane fits, lanes past one kept.
+            0x3100_0000 => {
+                let lanes = if cs == 1 {
+                    ["c.b", "c.g", "c.r"]
+                } else {
+                    ["c.r", "c.g", "c.b"]
+                };
+                format!(
+                    "var se5 = (31u << 27u) | (0x1ffu << 18u) | (0x1ffu << 9u) | 0x1ffu;\n\
+                     for (var exp = 0u; exp <= 31u; exp++) {{\n\
+                         let scale = exp2(24.0 - f32(exp));\n\
+                         let m0 = u32(floor(max({}, 0.0) * scale + 0.5));\n\
+                         let m1 = u32(floor(max({}, 0.0) * scale + 0.5));\n\
+                         let m2 = u32(floor(max({}, 0.0) * scale + 0.5));\n\
+                         if (m0 <= 0x1ffu && m1 <= 0x1ffu && m2 <= 0x1ffu) {{\n\
+                             se5 = (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;\n\
+                             break;\n\
+                         }}\n\
+                     }}\n\
+                     {}",
+                    lanes[0],
+                    lanes[1],
+                    lanes[2],
+                    guest_bytes("se5", 4)
+                )
+            }
             // U2F10F10F10 under a 2-bit unorm alpha, red
             // at the top under selector 1.
             _ => {
@@ -339,7 +366,18 @@ fn swizzle2_f_wgsl(r: &str, g: &str, sel: u32) -> String {
     }
 }
 
-/// The decode half of a float descriptor's conversion: a
+/// SWIZZLE4 over memory-order float lanes.
+fn swizzle4_f_wgsl(lanes: [&str; 4], sel: u32) -> String {
+    let [b0, b1, b2, b3] = lanes;
+    match sel {
+        1 => format!("vec4<f32>({b2}, {b1}, {b0}, {b3})"),
+        2 => format!("vec4<f32>({b3}, {b2}, {b1}, {b0})"),
+        3 => format!("vec4<f32>({b1}, {b2}, {b3}, {b0})"),
+        _ => format!("vec4<f32>({b0}, {b1}, {b2}, {b3})"),
+    }
+}
+
+/// The decode half of a wide descriptor's conversion: a
 /// WGSL `vec4<f32>` expression over the guest bytes, the
 /// lane values themselves unclamped, as the CPU float
 /// decode spells them. The conversion writes half
@@ -373,6 +411,66 @@ fn colour_decode_float_wgsl(spec: ColourConvertSpec) -> String {
                 format!("vec4<f32>({c2}, {c1}, {c0}, 1.0)")
             } else {
                 format!("vec4<f32>({c0}, {c1}, {c2}, 1.0)")
+            }
+        }
+        // Signed lanes keep their sign, as the shared
+        // CPU decoder spells them.
+        0x01 => swizzle1_f_wgsl("max(f32(bitcast<i32>(g0 << 24u) >> 24u) / 127.0, -1.0)", ts),
+        0x08 => swizzle2_f_wgsl(
+            "max(f32(bitcast<i32>(g0 << 24u) >> 24u) / 127.0, -1.0)",
+            "max(f32(bitcast<i32>(g1 << 24u) >> 24u) / 127.0, -1.0)",
+            ts,
+        ),
+        0x0a => swizzle1_f_wgsl(
+            "max(f32(bitcast<i32>(w16 << 16u) >> 16u) / 32767.0, -1.0)",
+            ts,
+        ),
+        0x10 => swizzle2_f_wgsl(
+            "max(f32(bitcast<i32>(w16 << 16u) >> 16u) / 32767.0, -1.0)",
+            "max(f32(bitcast<i32>(w32 & 0xffff0000u) >> 16u) / 32767.0, -1.0)",
+            ts,
+        ),
+        0x18 => swizzle1_f_wgsl("max(f32(bitcast<i32>(w32)) / 2147483647.0, -1.0)", ts),
+        0x06 => {
+            let s5 = |sh: u32| {
+                format!(
+                    "clamp(f32(bitcast<i32>(((w16 >> {sh}u) & 0x1fu) << 27u) >> 27u) / 15.0, -1.0, 1.0)"
+                )
+            };
+            let lo = "f32(w16 & 0x3fu) / 63.0";
+            if ts == 1 {
+                format!("vec4<f32>({}, {}, {lo}, 1.0)", s5(11), s5(6))
+            } else {
+                format!("vec4<f32>({lo}, {}, {}, 1.0)", s5(6), s5(11))
+            }
+        }
+        0x0d => swizzle4_f_wgsl(
+            [
+                "max(f32(bitcast<i32>(g0 << 24u) >> 24u) / 127.0, -1.0)",
+                "max(f32(bitcast<i32>(g1 << 24u) >> 24u) / 127.0, -1.0)",
+                "max(f32(bitcast<i32>(g2 << 24u) >> 24u) / 127.0, -1.0)",
+                "max(f32(bitcast<i32>(g3 << 24u) >> 24u) / 127.0, -1.0)",
+            ],
+            ts,
+        ),
+        0x1d => swizzle4_f_wgsl(
+            [
+                "max(f32(bitcast<i32>(w16 << 16u) >> 16u) / 32767.0, -1.0)",
+                "max(f32(bitcast<i32>(w32 & 0xffff0000u) >> 16u) / 32767.0, -1.0)",
+                // An 8-byte descriptor never converts -
+                // no surface texel spells its width - so
+                // the high lanes are never read here.
+                "0.0",
+                "0.0",
+            ],
+            ts,
+        ),
+        0x99 => {
+            let lane = |g: &str| format!("max(f32(bitcast<i32>({g} << 24u) >> 24u) / 127.0, -1.0)");
+            if ts == 1 {
+                format!("vec4<f32>({}, {}, {}, 1.0)", lane("g2"), lane("g1"), lane("g0"))
+            } else {
+                format!("vec4<f32>({}, {}, {}, 1.0)", lane("g0"), lane("g1"), lane("g2"))
             }
         }
         // U2F10F10F10 under a 2-bit unorm alpha.
@@ -559,7 +657,7 @@ fn colour_decode_wgsl(spec: ColourConvertSpec) -> String {
 /// the sampler reads: half texels where the descriptor
 /// is float, the byte image otherwise.
 pub(super) fn convert_format(spec: ColourConvertSpec) -> vk::Format {
-    if descriptor_is_float(spec.descriptor_base) {
+    if descriptor_is_wide(spec.descriptor_base) {
         vk::Format::R16G16B16A16_SFLOAT
     } else {
         vk::Format::R8G8B8A8_UNORM
@@ -760,7 +858,7 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
              return {decode};\n\
          }}\n",
         encode = colour_encode_wgsl(spec),
-        decode = if descriptor_is_float(spec.descriptor_base) {
+        decode = if descriptor_is_wide(spec.descriptor_base) {
             colour_decode_float_wgsl(spec)
         } else {
             format!("vec4<f32>({}) / 255.0", colour_decode_wgsl(spec))

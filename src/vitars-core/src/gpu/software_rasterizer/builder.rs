@@ -1720,7 +1720,11 @@ impl RenderSceneBuilder {
             addr_mode_u: t.u_addr_mode,
             addr_mode_v: t.v_addr_mode,
             lod_min: t.lod_min,
-            gamma: t.gamma != 0,
+            // Gamma is a byte spelling: a wide seam's
+            // lanes are linear values already, and an
+            // sRGB view of them would darken what the
+            // widening kept.
+            gamma: t.gamma != 0 && texel == vitars_platform::gpu::TexelSeam::Rgba8,
             compressed,
             // The guest's own bytes for a texture whose decode is a permutation, so the
             // uploader can do it on the GPU instead of expanding it here. `rgba` above is still

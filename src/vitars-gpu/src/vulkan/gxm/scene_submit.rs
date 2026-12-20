@@ -814,7 +814,7 @@ impl GxmSceneRenderer {
                         format: convert_format(*spec),
                         usage: vk::ImageUsageFlags::SAMPLED
                             | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                        view_kind: if descriptor_is_float(spec.descriptor_base) {
+                        view_kind: if descriptor_is_wide(spec.descriptor_base) {
                             0
                         } else if *gamma {
                             1

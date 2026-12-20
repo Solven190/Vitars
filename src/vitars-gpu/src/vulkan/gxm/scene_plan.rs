@@ -1497,7 +1497,7 @@ impl GxmSceneRenderer {
             let sample_format = match &convert {
                 ConvertBind::Byte { format, .. } => *format,
                 ConvertBind::Shader { spec, .. }
-                    if descriptor_is_float(spec.descriptor_base) =>
+                    if descriptor_is_wide(spec.descriptor_base) =>
                 {
                     vk::Format::R16G16B16A16_SFLOAT
                 }
@@ -1512,7 +1512,7 @@ impl GxmSceneRenderer {
             // format under a byte view, uploaded whole.
             let (image_format, usage, flags) = match &convert {
                 ConvertBind::Shader { spec, .. }
-                    if descriptor_is_float(spec.descriptor_base) =>
+                    if descriptor_is_wide(spec.descriptor_base) =>
                 (
                     vk::Format::R16G16B16A16_SFLOAT,
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
@@ -1621,7 +1621,7 @@ impl GxmSceneRenderer {
                 matches!(
                     &convert,
                     ConvertBind::Shader { spec, .. }
-                        if descriptor_is_float(spec.descriptor_base)
+                        if descriptor_is_wide(spec.descriptor_base)
                 ),
             ) || !device
                     .image_format_properties(image_format, usage, flags)
@@ -2002,7 +2002,7 @@ impl GxmSceneRenderer {
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
     ) -> PlanResult<usize> {
-        let float = descriptor_is_float(spec.descriptor_base);
+        let float = descriptor_is_wide(spec.descriptor_base);
         let sample_format = if float {
             vk::Format::R16G16B16A16_SFLOAT
         } else if texture.gamma {

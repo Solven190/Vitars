@@ -110,7 +110,7 @@ pub(super) struct ColourRef {
 /// carry alpha one, and a composition seed from the GPU
 /// image forces that lane on the GPU instead.
 pub(super) fn alpha_not_stored(guest_format: u32) -> bool {
-    guest_format & 0xff80_0000 == 0x2100_0000
+    matches!(guest_format & 0xff80_0000, 0x2100_0000 | 0x3100_0000)
 }
 
 /// Whether a GPU seed of `guest_format` held as `kind`
@@ -463,7 +463,7 @@ pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
     // store overlapping a surface ends its standing.
     let mut standing = vec![true; scenes.len()];
     let mut ranges: Vec<(u32, u64)> = Vec::with_capacity(scenes.len());
-    for scene in scenes {
+    for (index, scene) in scenes.iter().enumerate() {
         let Some(target) = scene.target.as_ref() else {
             ranges.push((0, 0));
             continue;
@@ -473,14 +473,16 @@ pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
             target_bytes(target),
         ));
         if let Some((addr, range)) = depth_store_range(scene, crate::gpu_state::zls_on()) {
+            let keep = (index + 1 == scenes.len()).then(|| ranges.len() - 1);
             let mut live: Vec<bool> = standing[..ranges.len()].to_vec();
-            mark_superseded(&ranges, &mut live, addr, range);
+            mark_superseded(&ranges, &mut live, addr, range, keep);
             let (plane_width, plane_height) = plane_extent(scene);
             mark_superseded(
                 &ranges,
                 &mut live,
                 scene.stencil_addr,
                 (plane_width as u64).saturating_mul(plane_height as u64),
+                keep,
             );
             standing[..ranges.len()].copy_from_slice(&live);
         }
@@ -824,11 +826,25 @@ impl RetainedTargets {
         range: u64,
         destroy: &mut dyn FnMut(ColourImage),
     ) {
+        self.invalidate_range_except_addr(addr, range, None, destroy);
+    }
+
+    /// As `invalidate_range`, sparing the retained colour
+    /// at `keep_addr`: the final composite a depth store
+    /// aliases, which stays the presented picture.
+    pub(super) fn invalidate_range_except_addr(
+        &mut self,
+        addr: u32,
+        range: u64,
+        keep_addr: Option<u32>,
+        destroy: &mut dyn FnMut(ColourImage),
+    ) {
         let dropped: Vec<RetainedKey> = self
             .images
             .keys()
             .filter(|key| {
-                ranges_overlap(
+                Some(key.0) != keep_addr
+                    && ranges_overlap(
                     addr,
                     range,
                     key.0,

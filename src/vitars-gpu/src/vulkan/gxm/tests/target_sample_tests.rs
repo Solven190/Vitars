@@ -642,11 +642,11 @@ fn a_float_descriptor_overlay_preserves_hdr_and_small_values() {
             1.0
         ]
     );
-    assert!(descriptor_is_float(0x9a));
-    assert!(descriptor_is_float(0x1a));
-    assert!(descriptor_is_float(0x0b));
-    assert!(!descriptor_is_float(0x0c));
-    assert!(!descriptor_is_float(0x0e));
+    assert!(descriptor_is_wide(0x9a));
+    assert!(descriptor_is_wide(0x1a));
+    assert!(descriptor_is_wide(0x0b));
+    assert!(!descriptor_is_wide(0x0c));
+    assert!(!descriptor_is_wide(0x0e));
 }
 
 #[test]
@@ -873,12 +873,18 @@ fn target_sample_bytes_reconstructs_offset_and_padded_views() {
     // At base+4 each row is the surface row shifted one
     // texel, its last texel the next row's first word; the
     // final texel lies past the surface and reads zero.
+    // S8S8S8S8 lanes are signed: the reconstruction is
+    // half texels of the snorm values, never the raw
+    // bytes a byte view would permute.
     let bytes = target_sample_bytes(&word, 0x1000, 4, 2, 4, 0x1100_0000, false, &readback)
         .expect("word view");
-    let mut expected: Vec<u8> = (4..36).collect();
-    expected.extend(36..64);
-    expected.extend([0; 4]);
-    assert_eq!(bytes, expected);
+    assert_eq!(bytes.len(), 8 * 2 * 8);
+    let lane = |i: usize| {
+        vitars_platform::gpu::half_to_f32(u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]))
+    };
+    assert!((lane(0) - 4.0 / 127.0).abs() < 0.001);
+    assert!((lane(3) - 7.0 / 127.0).abs() < 0.001);
+    assert!(bytes[bytes.len() - 8..].iter().all(|b| *b == 0));
     // The float view at a tight row against a padded guest
     // pitch (stride 5, pitch 40): its second row reads the
     // first row's padding as zero, then the second row.
@@ -1697,10 +1703,16 @@ fn conversion_predicates_are_exact_or_cpu() {
     // The logged offset view: the descriptor starts four
     // bytes into the surfaces, so the copies land at the
     // surfaces' base and the upload reads the byte space
-    // shifted by the offset.
+    // shifted by the offset. Spelled S8S8S8S8 it is no
+    // byte view - signed lanes widen - so the copies
+    // serve the U8U8U8U8 spelling of the same offset.
+    let mut signed = word.clone();
+    signed.data_addr += 4;
+    signed.base_format = 0x0d;
+    signed.gamma = false;
+    assert!(byte_view_parts(&signed, &[raw, reformatted]).is_none());
     let mut offset = word.clone();
     offset.data_addr += 4;
-    offset.base_format = 0x0d;
     offset.gamma = false;
     let (offset_parts, _, offset_at, _) =
         byte_view_parts(&offset, &[raw, reformatted]).expect("offset byte view");

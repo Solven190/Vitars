@@ -2163,16 +2163,17 @@ mod texture_tests {
     #[test]
     fn uncompressed_fast_path_matches_per_texel() {
         // One format from each width family the match arms distinguish.
+        // Wide float/signed formats are absent, as 0x1e
+        // is: they decode unclamped onto the half seam,
+        // and the narrowed byte reading is by design not
+        // the per-texel RGBA8 oracle.
         let formats = [
-            0x00u32, 0x01, // 8-bit single channel
-            0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, // 16-bit
-            0x09, 0x0a, 0x0b, // 16-bit single channel
-            0x0c, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x15, 0x17, 0x18, 0x19, 0x1a, // 32-bit
-            // 64-bit. NOT 0x1e (F32F32): it decodes through its own RAW seam
-            // (`decode_texture_rg32f`, the two words as stored), which is by design not the
-            // per-texel RGBA8 reading this test compares against.
-            0x1b, 0x1c, 0x1d, 0x1f, 0x9a, // 32-bit packed float + 2-bit alpha
-            0x98, 0x99, // 24-bit
+            0x00u32, // 8-bit single channel
+            0x02, 0x03, 0x04, 0x05, 0x07, // 16-bit
+            0x09, // 16-bit single channel
+            0x0c, 0x0e, 0x0f, 0x15, 0x17, // 32-bit
+            0x1c, 0x1f,
+            0x98, // 24-bit
         ];
         for fmt in formats {
             let Some((bw, bh, bytes)) = block_layout(fmt) else {
