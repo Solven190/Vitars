@@ -833,6 +833,10 @@ pub const OVERRIDABLE: &[&str] = &[
     // (the default, exact) or `frame` (faster, one scene of staleness the first time a
     // texture changes). Reachable from the browser because that is where the check costs
     // the most.
+    // Texture anisotropy cap from Settings: `1` is the device behaviour,
+    // `4`/`8`/`16` sharpen grazing-angle textures where every filter is
+    // linear. Read through `texture_anisotropy` below.
+    "VITARS_TEXTURE_ANISOTROPY",
     "VITARS_TEXTURE_CHECK",
     "VITARS_TEX_CACHE_MB",
     // Turns the compressed-texture upload OFF, for an A/B against the plain decode. That is the
@@ -911,6 +915,10 @@ pub const OVERRIDABLE: &[&str] = &[
     // A/B arm for resetting the viewport to the whole target at `sceGxmBeginScene` (`0` keeps
     // the last scene's). Browser-reachable for the same reason as `VITARS_REGION_CLIP_SCENE`.
     "VITARS_VIEWPORT_SCENE",
+    // Presentation vsync from Settings: on matches the screen refresh
+    // (FIFO), `0` prefers mailbox/immediate where the surface offers
+    // them. Read through `flag_or` at swapchain creation.
+    "VITARS_VSYNC",
     // The direct Vulkan presentation takes the Android window from wgpu
     // by default (gfx.rs `Gfx::from_window`; the Settings record carries
     // the same default), falling back to wgpu on the same window if it
@@ -1087,6 +1095,26 @@ pub fn flag_or(name: &str, default: bool) -> bool {
         Err(_) => default,
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
     }
+}
+
+/// The texture anisotropy cap: 1 unless Settings named 4, 8 or 16.
+pub fn texture_anisotropy() -> u32 {
+    // Parsed under the lock without cloning: sampler planning asks
+    // per bound texture.
+    let parse = |v: &str| match v.trim() {
+        "4" => 4,
+        "8" => 8,
+        "16" => 16,
+        _ => 1,
+    };
+    if let Some(v) = overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get("VITARS_TEXTURE_ANISOTROPY")
+    {
+        return parse(v);
+    }
+    std::env::var("VITARS_TEXTURE_ANISOTROPY").map(|v| parse(&v)).unwrap_or(1)
 }
 
 /// Set a knob for this process, for a platform where the environment cannot be.

@@ -91,12 +91,17 @@ private fun PadSettings.normalized(): PadSettings = copy(
 )
 
 private val SCALING_VALUES = setOf("fit", "integer", "stretch")
+private val ANTI_ALIASING_VALUES = setOf("native", "off")
+private val ANISOTROPY_VALUES = setOf(1, 4, 8, 16)
 
 data class Settings(
     @SerializedName("pauseOnBlur") val pauseOnBlur: Boolean = true,
     @SerializedName("showFps") val showFps: Boolean = false,
     @SerializedName("scaling") val scaling: String = "fit",
     @SerializedName("vulkanPresent") val vulkanPresent: Boolean = true,
+    @SerializedName("antiAliasing") val antiAliasing: String = "native",
+    @SerializedName("textureAnisotropy") val textureAnisotropy: Int = 1,
+    @SerializedName("vsync") val vsync: Boolean = true,
     @SerializedName("lockLandscape") val lockLandscape: Boolean = true,
     @SerializedName("pad") val pad: PadSettings = PadSettings(),
     @SerializedName("stickDeadzone") val stickDeadzone: Float = 0.14f,
@@ -111,6 +116,8 @@ data class Settings(
 // Loaded settings after merge: unknown values fall back, ranges clamped.
 private fun Settings.normalized(): Settings = copy(
     scaling = if (scaling in SCALING_VALUES) scaling else "fit",
+    antiAliasing = if (antiAliasing in ANTI_ALIASING_VALUES) antiAliasing else "native",
+    textureAnisotropy = if (textureAnisotropy in ANISOTROPY_VALUES) textureAnisotropy else 1,
     pad = (pad ?: PadSettings()).normalized(),
     stickDeadzone = stickDeadzone.coerceIn(0f, 0.5f),
     profile = if (profile.isNullOrEmpty()) "default" else profile

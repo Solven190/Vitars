@@ -1197,10 +1197,19 @@ impl GxmSceneRenderer {
                             device,
                             planned.textures[texture].format,
                         );
+                        let all_linear = bound.tex.min_filter_linear
+                            && bound.tex.mag_filter_linear
+                            && bound.tex.mip_filter != 0
+                            && !nearest;
                         let key = SamplerKey {
                             min_linear: bound.tex.min_filter_linear && !nearest,
                             mag_linear: bound.tex.mag_filter_linear && !nearest,
                             mip_linear: bound.tex.mip_filter != 0 && !nearest,
+                            anisotropy: if all_linear {
+                                device.sampler_anisotropy()
+                            } else {
+                                1
+                            },
                             addr_u: bound.tex.addr_mode_u,
                             addr_v: bound.tex.addr_mode_v,
                             lod_min: effective_lod_min(
@@ -1249,6 +1258,7 @@ impl GxmSceneRenderer {
                             addr_v: 2,
                             lod_min: 0,
                             max_lod_bits: 0.0f32.to_bits(),
+                            anisotropy: 1,
                         };
                         (texture, key)
                     }

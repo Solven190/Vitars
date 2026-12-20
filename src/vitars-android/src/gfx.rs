@@ -296,7 +296,15 @@ impl WgpuGfx {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width,
             height,
-            present_mode: wgpu::PresentMode::Fifo,
+            present_mode: if vitars_platform::knobs::flag_or("VITARS_VSYNC", true) {
+                wgpu::PresentMode::Fifo
+            } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+                wgpu::PresentMode::Immediate
+            } else {
+                wgpu::PresentMode::Fifo
+            },
             alpha_mode,
             view_formats,
             desired_maximum_frame_latency: 2,

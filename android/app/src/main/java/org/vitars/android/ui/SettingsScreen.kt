@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
@@ -97,6 +98,16 @@ fun SettingsScreen(
         store.saveGlobal(next)
     }
 
+    val antiAliasingOptions = listOf(
+        "native" to stringResource(R.string.graphics_native),
+        "off" to stringResource(R.string.anti_aliasing_off)
+    )
+    val anisotropyOptions = listOf(
+        "1" to stringResource(R.string.graphics_native),
+        "4" to stringResource(R.string.texture_filtering_aniso_4),
+        "8" to stringResource(R.string.texture_filtering_aniso_8),
+        "16" to stringResource(R.string.texture_filtering_aniso_16)
+    )
     val scalingOptions = listOf(
         "fit" to stringResource(R.string.scaling_fit),
         "integer" to stringResource(R.string.scaling_integer),
@@ -158,13 +169,51 @@ fun SettingsScreen(
                     onChange = { update(current.copy(showFps = it)) }
                 )
             },
+            SettingRowDef(stringResource(R.string.lock_landscape)) {
+                SwitchRow(
+                    label = stringResource(R.string.lock_landscape),
+                    checked = current.lockLandscape,
+                    onChange = { update(current.copy(lockLandscape = it)) }
+                )
+            }
+        )),
+        Triple(stringResource(R.string.graphics), Icons.Filled.Monitor, listOf(
             SettingRowDef(stringResource(R.string.scaling)) {
                 SelectionRow(
                     label = stringResource(R.string.scaling),
+                    description = stringResource(R.string.scaling_desc),
                     valueLabel = scalingOptions.firstOrNull { it.first == current.scaling }?.second ?: current.scaling,
                     options = scalingOptions,
                     selected = current.scaling,
                     onSelect = { update(current.copy(scaling = it)) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.anti_aliasing)) {
+                SelectionRow(
+                    label = stringResource(R.string.anti_aliasing),
+                    description = stringResource(R.string.anti_aliasing_desc),
+                    valueLabel = antiAliasingOptions.firstOrNull { it.first == current.antiAliasing }?.second ?: current.antiAliasing,
+                    options = antiAliasingOptions,
+                    selected = current.antiAliasing,
+                    onSelect = { update(current.copy(antiAliasing = it)) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.texture_filtering)) {
+                SelectionRow(
+                    label = stringResource(R.string.texture_filtering),
+                    description = stringResource(R.string.texture_filtering_desc),
+                    valueLabel = anisotropyOptions.firstOrNull { it.first == current.textureAnisotropy.toString() }?.second ?: current.textureAnisotropy.toString(),
+                    options = anisotropyOptions,
+                    selected = current.textureAnisotropy.toString(),
+                    onSelect = { update(current.copy(textureAnisotropy = it.toInt())) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.vsync)) {
+                SwitchRow(
+                    label = stringResource(R.string.vsync),
+                    description = stringResource(R.string.vsync_desc),
+                    checked = current.vsync,
+                    onChange = { update(current.copy(vsync = it)) }
                 )
             },
             SettingRowDef(stringResource(R.string.vulkan_present)) {
@@ -173,13 +222,6 @@ fun SettingsScreen(
                     description = stringResource(R.string.vulkan_present_desc),
                     checked = current.vulkanPresent,
                     onChange = { update(current.copy(vulkanPresent = it)) }
-                )
-            },
-            SettingRowDef(stringResource(R.string.lock_landscape)) {
-                SwitchRow(
-                    label = stringResource(R.string.lock_landscape),
-                    checked = current.lockLandscape,
-                    onChange = { update(current.copy(lockLandscape = it)) }
                 )
             }
         )),
@@ -502,7 +544,7 @@ private fun ActionRow(label: String, onClick: () -> Unit) {
 
 // Selection row: whole row opens a glass dialog.
 @Composable
-private fun SelectionRow(label: String, valueLabel: String, options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit) {
+private fun SelectionRow(label: String, description: String? = null, valueLabel: String, options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     var open by remember { mutableStateOf(false) }
     Row(
@@ -516,6 +558,9 @@ private fun SelectionRow(label: String, valueLabel: String, options: List<Pair<S
                 fontWeight = FontWeight.Medium,
                 color = scheme.onSurface
             )
+            if (description != null) {
+                Text(description, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+            }
             Text(valueLabel, style = MaterialTheme.typography.bodyMedium, color = scheme.primary, modifier = Modifier.padding(top = 8.dp))
         }
     }

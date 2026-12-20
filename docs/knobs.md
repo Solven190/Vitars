@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-486 knobs.
+488 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -455,6 +455,7 @@ during boot.
 | `VITARS_SYNC_RESOLVE_ASYNC` | src/vitars-core/src/host/resolve.rs | `VITARS_SYNC_RESOLVE_ASYNC=0` - the arm back to reading a sync point's geometry inline under the host lock. |
 | `VITARS_SYSTEM_FONT` | src/vitars-core/src/font/system.rs | The resolved substitute: its bytes and a human-readable account of where they came from. |
 | `VITARS_TEXENC_SHRINK_SCRATCH` | src/vitars-gpu/src/texenc.rs | [[vitars-never-trade-quality]] Whether a texture the kept LARGEST-SEEN scratch cannot fit is given a scratch sized for itself instead of being refused to the CPU (`VITARS_TEXENC_SHRINK_SCRATCH=0` is the arm back). |
+| `VITARS_TEXTURE_ANISOTROPY` | src/vitars-frontend/src/settings.rs | The `VITARS_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
 | `VITARS_TEXTURE_CHECK` | src/vitars-core/src/host/snapshot_cache.rs | How a retained texture snapshot is re-validated (`VITARS_TEXTURE_CHECK`): `scene` (default, exact), `frame` (faster, not exact) or `bytes` (exact, slower, ignores the guest-store stamps - the A/B that falsifies them). |
 | `VITARS_TEX_CACHE_MB` | src/vitars-platform/src/gpu.rs | The texture-cache budget in bytes: [`GAME_RESIDENT_CEILING_MB`] unless `VITARS_TEX_CACHE_MB` overrides it. |
 | `VITARS_TEX_COMPRESS` | src/vitars-core/src/gpu/software_rasterizer/texture.rs | ON, and the only reason to set `VITARS_TEX_COMPRESS=0` is to A/B against the plain decode. |
@@ -482,6 +483,7 @@ during boot.
 | `VITARS_VIDEO_HARDWARE` | src/vitars-platform/src/video.rs | A GUEST MOVIE DECODES IN SOFTWARE ON THE DESKTOP. |
 | `VITARS_VIEWPORT_SCENE` | src/vitars-core/src/hle/gxm/handlers/scene.rs | - |
 | `VITARS_VPK` | src/vitars-package/src/stream.rs | A homebrew VPK (`VITARS_VPK=<file>`): probed as `vpk`, imported as files + a module the loader accepts. |
+| `VITARS_VSYNC` | src/vitars-android/src/gfx.rs | The `VITARS_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
 | `VITARS_VULKAN_PRESENT` | src/vitars-android/src/gfx.rs | `VITARS_VULKAN_PRESENT=0` (the Settings toggle, off) keeps the wgpu path; unset is on, matching the Settings default, so a surface created before the run knobs land still gets Vulkan. |
 | `VITARS_WARM_BY_FORMAT` | src/vitars-gpu/src/gpu_state.rs | Whether `warm_pipelines` predicts a never-encoded target's pipelines from its guest colour format (`GxmRenderer::pass_shapes_by_format`). |
 | `VITARS_WARM_NEW_TARGETS` | src/vitars-gpu/src/gpu_state.rs | Whether `warm_pipelines` guesses the shape of a target with no recorded one from the offscreen arm's rule (`GxmRenderer::offscreen_shape`) instead of leaving its pipelines to a synchronous build in the encode. |

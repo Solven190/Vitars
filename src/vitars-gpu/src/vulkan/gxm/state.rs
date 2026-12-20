@@ -888,6 +888,9 @@ pub(super) struct SamplerKey {
     pub(super) addr_v: u32,
     pub(super) lod_min: u32,
     pub(super) max_lod_bits: u32,
+    /// Anisotropy level, 1 unless Settings raised it and every
+    /// filter is linear.
+    pub(super) anisotropy: u32,
 }
 
 /// One staging-to-image copy of a planned texture: one mip

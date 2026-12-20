@@ -723,6 +723,14 @@ fn native_boot_inner(
         .map(|global| effective(&global, None))
         .unwrap_or_default();
     apply_run_knobs(&settings);
+    tracing::info!(
+        target: "vitars::android",
+        "graphics settings scaling {:?} anti-aliasing {:?} anisotropy {} vsync {}",
+        settings.scaling,
+        settings.anti_aliasing,
+        settings.texture_anisotropy,
+        settings.vsync
+    );
     // The port's own choice wins over the shared base set.
     apply_knob("VITARS_SMP", "0");
     let scaling = match settings.scaling {

@@ -155,11 +155,22 @@ pub(super) const RAW_SAMPLER_FLAG: u32 = 0x8000_0000;
 /// dots on a black guard, batter and catcher alike).
 pub(super) const MIP_NEAREST_SAMPLER_FLAG: u32 = 0x4000_0000;
 
+/// Anisotropy level (1/4/8/16) folded into bits 24..29 of a sampler-mode
+/// key's `u`, so the sampler and bind-group caches cannot reuse a level
+/// Settings has since changed. Zero reads as 1, the device behaviour.
+pub(super) const ANISOTROPY_SAMPLER_SHIFT: u32 = 24;
+pub(super) const ANISOTROPY_SAMPLER_MASK: u32 = 0x1f << ANISOTROPY_SAMPLER_SHIFT;
+
 /// The sampler-mode key of a guest texture: its filter, its address modes, and whether it
 /// blends between mip levels. See [`MIP_NEAREST_SAMPLER_FLAG`].
 pub(super) fn sampler_mode(t: &GxmTexture) -> (u8, u32, u32) {
     let mip = if t.mip_filter == 0 { MIP_NEAREST_SAMPLER_FLAG } else { 0 };
-    (t.filter_bits(), t.addr_mode_u | mip, t.addr_mode_v | (t.lod_min.min(15) << LOD_MIN_SAMPLER_SHIFT))
+    let aniso = vitars_platform::knobs::texture_anisotropy() << ANISOTROPY_SAMPLER_SHIFT;
+    (
+        t.filter_bits(),
+        t.addr_mode_u | mip | aniso,
+        t.addr_mode_v | (t.lod_min.min(15) << LOD_MIN_SAMPLER_SHIFT),
+    )
 }
 
 /// Where a sampler-mode key's `v` carries the texture's LOD min (4 bits) above its address
@@ -188,9 +199,21 @@ pub(super) fn make_gxp_sampler(device: &wgpu::Device, filters: u8, u: u32, v: u3
     let raw = u & RAW_SAMPLER_FLAG != 0;
     let mip_nearest = raw || u & MIP_NEAREST_SAMPLER_FLAG != 0;
     let (min_filter, mag_filter) = sampler_filters(filters, raw);
+    // Anisotropy only where every filter is linear, as on Vulkan;
+    // wgpu validation caps the level at 16.
+    let level = (u & ANISOTROPY_SAMPLER_MASK) >> ANISOTROPY_SAMPLER_SHIFT;
+    let anisotropy = if !raw
+        && !mip_nearest
+        && min_filter == wgpu::FilterMode::Linear
+        && mag_filter == wgpu::FilterMode::Linear
+    {
+        level.clamp(1, 16) as u16
+    } else {
+        1
+    };
     device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some(if raw { "gxp-sampler-raw" } else { "gxp-sampler" }),
-        address_mode_u: gxm_addr_mode(u & !(RAW_SAMPLER_FLAG | MIP_NEAREST_SAMPLER_FLAG)),
+        address_mode_u: gxm_addr_mode(u & !(RAW_SAMPLER_FLAG | MIP_NEAREST_SAMPLER_FLAG | ANISOTROPY_SAMPLER_MASK)),
         address_mode_v: gxm_addr_mode(v & ((1 << LOD_MIN_SAMPLER_SHIFT) - 1)),
         address_mode_w: wgpu::AddressMode::Repeat,
         lod_min_clamp: ((v >> LOD_MIN_SAMPLER_SHIFT) & 0xf) as f32,
@@ -199,6 +222,7 @@ pub(super) fn make_gxp_sampler(device: &wgpu::Device, filters: u8, u: u32, v: u3
         // A minified surface reads a level sized for it (see `build_mip_chain`), and blends
         // two levels only when the guest asked for that - see [`MIP_NEAREST_SAMPLER_FLAG`].
         mipmap_filter: if mip_nearest { wgpu::MipmapFilterMode::Nearest } else { wgpu::MipmapFilterMode::Linear },
+        anisotropy_clamp: anisotropy,
         ..Default::default()
     })
 }

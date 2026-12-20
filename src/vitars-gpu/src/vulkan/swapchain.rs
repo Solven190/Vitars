@@ -1219,7 +1219,7 @@ fn create_swapchain(
     };
     let (extent, display_extent) = choose_extents(&caps, width, height, transform);
     eprintln!(
-        "gxm vulkan: swapchain current_transform {:?} supported {:?} current_extent {}x{} image {}x{} display {}x{} chosen {:?}",
+        "gxm vulkan: swapchain current_transform {:?} supported {:?} current_extent {}x{} image {}x{} display {}x{} chosen {:?} present {:?} vsync {}",
         caps.current_transform,
         caps.supported_transforms,
         caps.current_extent.width,
@@ -1228,7 +1228,9 @@ fn create_swapchain(
         extent.height,
         display_extent.width,
         display_extent.height,
-        transform
+        transform,
+        choose_present_mode(&modes, vitars_platform::knobs::flag_or("VITARS_VSYNC", true)),
+        vitars_platform::knobs::flag_or("VITARS_VSYNC", true)
     );
     if extent.width == 0 || extent.height == 0 {
         return Err((false, VulkanError::SurfaceUnsized));
@@ -1247,7 +1249,7 @@ fn create_swapchain(
         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
         .pre_transform(transform.flag())
         .composite_alpha(choose_alpha(&caps))
-        .present_mode(choose_present_mode(&modes))
+        .present_mode(choose_present_mode(&modes, vitars_platform::knobs::flag_or("VITARS_VSYNC", true)))
         .clipped(true)
         .old_swapchain(old);
     let loader = ash::khr::swapchain::Device::new(&device.instance.instance, device.handle());
@@ -1603,8 +1605,17 @@ fn choose_format(formats: &[vk::SurfaceFormatKHR]) -> vk::SurfaceFormatKHR {
 }
 
 /// FIFO is the one mode every surface must offer and matches the wgpu
-/// surface's vsync; nothing here wants tearing or unbounded queuing yet.
-fn choose_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+/// surface's vsync, so it is the default. With vsync off, mailbox then
+/// immediate win where offered; a surface offering only FIFO keeps it,
+/// which the swapchain log names.
+fn choose_present_mode(modes: &[vk::PresentModeKHR], vsync: bool) -> vk::PresentModeKHR {
+    if !vsync {
+        for mode in [vk::PresentModeKHR::MAILBOX, vk::PresentModeKHR::IMMEDIATE] {
+            if modes.contains(&mode) {
+                return mode;
+            }
+        }
+    }
     if modes.contains(&vk::PresentModeKHR::FIFO) {
         vk::PresentModeKHR::FIFO
     } else {
@@ -1733,8 +1744,21 @@ mod tests {
     #[test]
     fn fifo_is_chosen_when_offered() {
         let modes = [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::FIFO];
-        assert_eq!(choose_present_mode(&modes), vk::PresentModeKHR::FIFO);
-        assert_eq!(choose_present_mode(&[]), vk::PresentModeKHR::FIFO);
+        assert_eq!(choose_present_mode(&modes, true), vk::PresentModeKHR::FIFO);
+        assert_eq!(choose_present_mode(&[], true), vk::PresentModeKHR::FIFO);
+        // Vsync off prefers mailbox, then immediate, then FIFO.
+        let all = [
+            vk::PresentModeKHR::FIFO,
+            vk::PresentModeKHR::IMMEDIATE,
+            vk::PresentModeKHR::MAILBOX,
+        ];
+        assert_eq!(choose_present_mode(&all, false), vk::PresentModeKHR::MAILBOX);
+        assert_eq!(choose_present_mode(&modes, false), vk::PresentModeKHR::IMMEDIATE);
+        assert_eq!(
+            choose_present_mode(&[vk::PresentModeKHR::FIFO], false),
+            vk::PresentModeKHR::FIFO
+        );
+        assert_eq!(choose_present_mode(&[], false), vk::PresentModeKHR::FIFO);
     }
 
     #[test]

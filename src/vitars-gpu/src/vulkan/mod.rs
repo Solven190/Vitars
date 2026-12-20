@@ -333,6 +333,9 @@ pub struct Device {
     /// composition seed, a multisampled destination read)
     /// shades once per sample instead of once per pixel.
     sample_rate_shading: bool,
+    /// Sampler anisotropy ceiling on this device, 1 where the
+    /// feature is not offered. The Settings cap clamps to it.
+    max_sampler_anisotropy: f32,
 }
 
 impl Device {
@@ -448,9 +451,16 @@ impl Device {
             vk::PhysicalDeviceShaderFloat16Int8Features::default()
                 .shader_float16(shader_float16);
         let sample_rate_shading = features.sample_rate_shading == vk::TRUE;
+        let sampler_anisotropy = features.sampler_anisotropy == vk::TRUE;
+        let max_sampler_anisotropy = if sampler_anisotropy {
+            limits.max_sampler_anisotropy.max(1.0)
+        } else {
+            1.0
+        };
         let enabled = vk::PhysicalDeviceFeatures::default()
             .dual_src_blend(dual_src_blend)
-            .sample_rate_shading(sample_rate_shading);
+            .sample_rate_shading(sample_rate_shading)
+            .sampler_anisotropy(sampler_anisotropy);
         let priorities = [1.0f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(graphics_family)
@@ -520,6 +530,7 @@ impl Device {
             dual_src_blend,
             shader_float16,
             sample_rate_shading,
+            max_sampler_anisotropy,
         })
     }
 
@@ -544,6 +555,13 @@ impl Device {
     /// Whether this device shades per sample on request.
     pub(crate) fn sample_rate_shading(&self) -> bool {
         self.sample_rate_shading
+    }
+
+    /// The anisotropy a sampler may use: the Settings cap clamped
+    /// to this device, 1 (the device behaviour) unless raised.
+    pub(crate) fn sampler_anisotropy(&self) -> u32 {
+        let cap = vitars_platform::knobs::texture_anisotropy();
+        (cap as f32).min(self.max_sampler_anisotropy) as u32
     }
 
     pub fn loader_version(&self) -> u32 {

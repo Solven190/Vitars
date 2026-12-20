@@ -609,9 +609,10 @@ pub(super) fn state_dedup() -> bool {
 /// exists for is the measurement: a render change that cannot be turned off cannot be
 /// priced, and the phone is where the price is.
 pub(crate) fn no_multisample() -> bool {
-    use std::sync::OnceLock;
-    static OFF: OnceLock<bool> = OnceLock::new();
-    *OFF.get_or_init(|| vitars_platform::knobs::flag("VITARS_GXM_NO_MULTISAMPLE"))
+    // Read per call, never latched: the Settings anti-aliasing row
+    // writes this knob at every boot, and a title restarted in the
+    // same process must see its new value.
+    vitars_platform::knobs::flag("VITARS_GXM_NO_MULTISAMPLE")
 }
 
 /// Whether a target whose DEPTH a later pass samples must be refused its multisampled

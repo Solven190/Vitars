@@ -1876,7 +1876,9 @@ impl GxmSceneRenderer {
             .mip_lod_bias(0.0)
             .min_lod(key.lod_min as f32)
             .max_lod(f32::from_bits(key.max_lod_bits))
-            .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK);
+            .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK)
+            .anisotropy_enable(key.anisotropy > 1)
+            .max_anisotropy(key.anisotropy.max(1) as f32);
         // SAFETY: info outlives the call.
         let sampler =
             unsafe { device.handle().create_sampler(&info, None) }.map_err(VulkanError::from)?;
