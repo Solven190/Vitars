@@ -1415,6 +1415,19 @@ fn convert_bind(
                 return None;
             }
             let spec = convert_spec(texture, &surfaces[index])?;
+            // A byte-mapped conversion replays one
+            // surface's byte space and zeroes its padding:
+            // another surface whose tight rows the
+            // descriptor touches may have written bytes
+            // in that drift, which only the composite
+            // overlay spells.
+            if spec.byte_map != [0; 4]
+                && surfaces.iter().enumerate().any(|(other, surface)| {
+                    other != index && surface_tight_intersects_descriptor(texture, surface)
+                })
+            {
+                return None;
+            }
             ready(spec).then_some(ConvertBind::Shader { spec, source: gpu })
         };
         // The claiming surface first: where it converts,

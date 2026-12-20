@@ -760,18 +760,56 @@ fn convert_spec_inner(
     // descriptor whole.
     let pitch = surface.stride_px.max(surface.width) as u128 * bpp;
     let offset = texture.data_addr.checked_sub(surface.addr)? as u128;
-    if pitch == 0
-        || texture.row_bytes as u128 != pitch
-        || !offset.is_multiple_of(bpp)
-        || offset % pitch + texture.width as u128 * bpp > surface.width as u128 * bpp
-        || offset / pitch + texture.height as u128 > surface.height as u128
-    {
+    if pitch == 0 || !offset.is_multiple_of(bpp) {
         return None;
     }
-    let src_offset = (
-        u32::try_from(offset % pitch / bpp).ok()?,
-        u32::try_from(offset / pitch).ok()?,
-    );
+    let translated = texture.row_bytes as u128 == pitch
+        && offset % pitch + texture.width as u128 * bpp <= surface.width as u128 * bpp
+        && offset / pitch + texture.height as u128 <= surface.height as u128;
+    // A descriptor pitched differently from the surface
+    // it names - the logged 360x204 tight-row view over a
+    // 384-stride surface - reads the surface's byte
+    // space row by row, drifting through pitch padding
+    // the overlay spells as zero guest bytes. The shader
+    // replays that byte space exactly where the
+    // descriptor is anchored at the surface (the
+    // overlay's zero grace) and its last texel stays
+    // inside the surface span plus one pitch row. A
+    // self-window is a rectangle judgement, so the
+    // window spelling never takes this arm.
+    let stride_px = surface.stride_px.max(surface.width) as u128;
+    let row_texels = texture.row_bytes as u128 / bpp;
+    let last_texel =
+        offset / bpp + (texture.height as u128 - 1) * row_texels + texture.width as u128;
+    let byte_mapped = !allow_square
+        && (texture.row_bytes as u128).is_multiple_of(bpp)
+        && row_texels >= texture.width as u128
+        && offset <= TARGET_SAMPLE_SLACK as u128
+        && surface.width > 0
+        && surface.height > 0
+        && last_texel <= stride_px * (surface.height as u128 + 1);
+    if !translated && !byte_mapped {
+        return None;
+    }
+    let (src_offset, byte_map) = if translated {
+        (
+            (
+                u32::try_from(offset % pitch / bpp).ok()?,
+                u32::try_from(offset / pitch).ok()?,
+            ),
+            [0; 4],
+        )
+    } else {
+        (
+            (u32::try_from(offset / bpp).ok()?, 0),
+            [
+                u32::try_from(row_texels).ok()?,
+                u32::try_from(stride_px).ok()?,
+                surface.width,
+                surface.height,
+            ],
+        )
+    };
     Some(super::retained_colour::ColourConvertSpec {
         surface_base: base,
         colour_selector: normalised_colour_selector(base, (surface.format >> 20) & 3),
@@ -779,6 +817,7 @@ fn convert_spec_inner(
         descriptor_selector: normalised_descriptor_selector(texture.base_format, selector(texture)),
         float_source: kind == ColourKind::Float16,
         src_offset,
+        byte_map,
     })
 }
 

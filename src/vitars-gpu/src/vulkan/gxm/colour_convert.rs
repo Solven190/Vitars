@@ -519,13 +519,48 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
     };
     // The window's translation, baked into the load: at
     // offset zero the shader is the one it always was.
-    let load = if spec.src_offset == (0, 0) {
-        "textureLoad(src_tex, vec2<i32>(pos.xy), 0)".to_string()
-    } else {
-        format!(
-            "textureLoad(src_tex, vec2<i32>(pos.xy) + vec2<i32>({}, {}), 0)",
-            spec.src_offset.0, spec.src_offset.1
+    // A byte-mapped descriptor reads the surface's byte
+    // space at its own pitch: the texel index divides by
+    // the surface stride, and a texel landing in pitch
+    // padding or past the surface is zero guest bytes,
+    // exactly as the CPU overlay spells it - so the
+    // encode is discarded there, not the load alone.
+    let (load, zero_pad) = if spec.byte_map != [0; 4] {
+        let [_, _, width, height] = spec.byte_map;
+        (
+            format!(
+                "textureLoad(src_tex, vec2<i32>(i32(min(src_x, {}u)), \
+                 i32(min(src_y, {}u))), 0)",
+                width - 1,
+                height - 1
+            ),
+            "if (!inside) { g0 = 0u; g1 = 0u; g2 = 0u; g3 = 0u; }\n".to_string(),
         )
+    } else if spec.src_offset == (0, 0) {
+        (
+            "textureLoad(src_tex, vec2<i32>(pos.xy), 0)".to_string(),
+            String::new(),
+        )
+    } else {
+        (
+            format!(
+                "textureLoad(src_tex, vec2<i32>(pos.xy) + vec2<i32>({}, {}), 0)",
+                spec.src_offset.0, spec.src_offset.1
+            ),
+            String::new(),
+        )
+    };
+    let byte_index = if spec.byte_map != [0; 4] {
+        let [row_texels, stride_px, width, height] = spec.byte_map;
+        format!(
+            "let texel = {}u + u32(pos.y) * {row_texels}u + u32(pos.x);\n\
+             let src_x = texel % {stride_px}u;\n\
+             let src_y = texel / {stride_px}u;\n\
+             let inside = src_x < {width}u && src_y < {height}u;\n",
+            spec.src_offset.0
+        )
+    } else {
+        String::new()
     };
     format!(
         "@group(0) @binding(0) var src_tex: texture_2d<f32>;\n\
@@ -618,6 +653,7 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
              return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);\n\
          }}\n\
          @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
+             {byte_index}\
              let c = {load};\n\
              {lanes}\
              var g0 = 0u;\n\
@@ -625,6 +661,7 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
              var g2 = 0u;\n\
              var g3 = 0u;\n\
              {encode}\
+             {zero_pad}\
              let w16 = g0 | (g1 << 8u);\n\
              let w32 = w16 | (g2 << 16u) | (g3 << 24u);\n\
              return vec4<f32>({decode}) / 255.0;\n\

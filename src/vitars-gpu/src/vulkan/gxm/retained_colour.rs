@@ -182,6 +182,13 @@ pub(super) struct ColourConvertSpec {
     pub(super) descriptor_selector: u32,
     pub(super) float_source: bool,
     pub(super) src_offset: (u32, u32),
+    /// Byte-space mapping where the descriptor's pitch
+    /// differs from the surface's: `[descriptor row
+    /// texels, surface stride texels, surface width,
+    /// surface height]`, with `src_offset.0` the first
+    /// texel's index in the surface's byte space. Zero
+    /// is the plain translated window above.
+    pub(super) byte_map: [u32; 4],
 }
 
 /// One surface's tight rows copied into a byte-view

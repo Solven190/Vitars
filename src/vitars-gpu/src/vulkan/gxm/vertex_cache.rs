@@ -29,7 +29,13 @@ const VERTEX_CACHE_CAP: usize = 64 << 20;
 /// Cap on resident geometry bytes, and on resident buffers:
 /// past either, geometry keeps the arena path it always had.
 const GPU_GEOMETRY_CAP: usize = 64 << 20;
-const GPU_GEOMETRY_BLOBS: usize = 1024;
+// Blob count, not bytes, was the binding cap on the
+// logged gameplay chain: 8007 KB resident of the 64 MB
+// byte cap, yet 3660 KB of arena geometry a chain
+// because the 1024 buffers were spent on earlier
+// scenes. 4096 small buffers stay well inside driver
+// allocation limits while covering a full scene set.
+const GPU_GEOMETRY_BLOBS: usize = 4096;
 
 /// One geometry blob uploaded once and bound from its own
 /// buffer ever after.
@@ -304,12 +310,18 @@ impl VertexCache {
             return (packed, held_buffer);
         }
         if !self.may_promote(was_hit, packed.len() + tail_zero) {
-            if was_hit && let Some(entry) = self.repacked.get_mut(&key) {
-                entry.gpu_failed = true;
-            }
+            // A cap refusal is not a failure: room may
+            // free when the cache clears, so the blob
+            // stays promotable instead of arena-bound
+            // for the cache's whole life.
             return (packed, None);
         }
-        let blob = upload_blob(device, &packed, tail_zero, vk::BufferUsageFlags::VERTEX_BUFFER);
+        let blob = upload_blob(
+            device,
+            &packed,
+            tail_zero,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        );
         match blob {
             Some(blob) => {
                 self.gpu_bytes += blob.len;
@@ -398,9 +410,7 @@ impl VertexCache {
             return (clamped, any_clamped, held_buffer);
         }
         if !self.may_promote(was_hit, clamped.len()) {
-            if was_hit && let Some(entry) = self.clamped.get_mut(&key) {
-                entry.gpu_failed = true;
-            }
+            // Cap refusal, not failure: see packed_gpu.
             return (clamped, any_clamped, None);
         }
         match upload_blob(device, &clamped, 0, vk::BufferUsageFlags::INDEX_BUFFER) {
@@ -495,5 +505,11 @@ mod tests {
         // uploads, however small.
         assert!(!cache.may_promote(false, 16));
         assert!(cache.may_promote(true, 16));
+        // The logged gameplay chain held 8007 KB resident
+        // yet arena-copied 3660 KB a chain: the old 1024
+        // blob cap, not the byte cap, refused promotion.
+        cache.gpu_blobs = 1024;
+        cache.gpu_bytes = 8007 * 1024;
+        assert!(cache.may_promote(true, 3660 * 1024));
     }
 }

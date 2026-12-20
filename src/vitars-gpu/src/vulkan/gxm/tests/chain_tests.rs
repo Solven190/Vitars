@@ -294,6 +294,7 @@ fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
                     descriptor_selector: 0,
                     float_source: true,
                     src_offset: (0, 0),
+                    byte_map: [0; 4],
                 }
             );
             assert_eq!((source.width, source.height), (8, 4));

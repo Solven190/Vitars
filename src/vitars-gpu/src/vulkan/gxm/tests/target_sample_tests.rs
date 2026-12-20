@@ -1445,6 +1445,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_selector: 0,
             float_source: true,
             src_offset: (0, 0),
+            byte_map: [0; 4],
         })
     );
     let padded = byte_view(0x1000, 8, 4, 0x9a, 0, 40);
@@ -1459,16 +1460,44 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_selector: 1,
             float_source: true,
             src_offset: (0, 0),
+            byte_map: [0; 4],
         })
     );
-    // An offset running past the surface's width, another
-    // pitch, a mip chain and a square extent keep the CPU
+    // An offset or pitch that is no translated window
+    // still converts as a byte-space map where anchored;
+    // a mip chain and a square extent keep the CPU
     // reconstruction.
     let mut offset = tex.clone();
     offset.data_addr += 4;
-    assert!(convert_spec(&offset, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
+    assert_eq!(
+        convert_spec(&offset, &surface(0x1000, 8, 4, 8, 0x4100_0000))
+            .map(|spec| (spec.src_offset, spec.byte_map)),
+        Some(((1, 0), [8, 8, 8, 4]))
+    );
     let wrong_pitch = byte_view(0x1000, 8, 4, 0x9a, 0, 36);
-    assert!(convert_spec(&wrong_pitch, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
+    assert_eq!(
+        convert_spec(&wrong_pitch, &surface(0x1000, 8, 4, 8, 0x4100_0000))
+            .map(|spec| spec.byte_map),
+        Some([9, 8, 8, 4])
+    );
+    // The logged gameplay materialisation: a 360x204
+    // tight-row 0x9a descriptor over its own 360x204
+    // surface at stride 384, format 0x41000000. It paid
+    // a fence wait and CPU overlay every chain; the
+    // byte map converts it on the GPU instead.
+    let logged = byte_view(0x8b1b_c8c0, 360, 204, 0x9a, 0, 1440);
+    assert_eq!(
+        convert_spec(&logged, &surface(0x8b1b_c8c0, 360, 204, 384, 0x4100_0000))
+            .map(|spec| (spec.src_offset, spec.byte_map, spec.float_source)),
+        Some(((0, 0), [360, 384, 360, 204], true))
+    );
+    // Unanchored byte drift keeps the reconstruction:
+    // padding bytes past the slack are not proven zero.
+    let mut drifted = logged.clone();
+    drifted.data_addr += 8192;
+    assert!(
+        convert_spec(&drifted, &surface(0x8b1b_c8c0, 360, 204, 384, 0x4100_0000)).is_none()
+    );
     let mut mips = tex.clone();
     mips.levels = 2;
     assert!(convert_spec(&mips, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
@@ -1487,6 +1516,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_selector: 0,
             float_source: true,
             src_offset: (0, 0),
+            byte_map: [0; 4],
         })
     );
     assert_eq!(
@@ -1498,6 +1528,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_selector: 0,
             float_source: true,
             src_offset: (0, 0),
+            byte_map: [0; 4],
         })
     );
     // A byte-kind surface converts from its byte lanes: a
@@ -1514,6 +1545,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_selector: 1,
             float_source: false,
             src_offset: (0, 0),
+            byte_map: [0; 4],
         })
     );
     let packed = byte_view(0x1000, 8, 4, 0x05, 0, 16);
@@ -1526,6 +1558,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             descriptor_selector: 0,
             float_source: false,
             src_offset: (0, 0),
+            byte_map: [0; 4],
         })
     );
 
@@ -1671,6 +1704,7 @@ fn colour_conversion_shaders_translate() {
         descriptor_selector,
         float_source: true,
         src_offset: (0, 0),
+        byte_map: [0; 4],
     };
     let unswapped = colour_convert_wgsl(spec(2, 0));
     assert!(unswapped.contains("packed_word(c.r, 6u) | (packed_word(c.g, 6u) << 11u)"));
@@ -1700,6 +1734,7 @@ fn colour_conversion_shaders_translate() {
                             descriptor_selector,
                             float_source,
                             src_offset: (0, 0),
+                            byte_map: [0; 4],
                         };
                         assert!(
                             wgsl_to_spirv(&colour_convert_wgsl(spec)).is_ok(),
@@ -1851,6 +1886,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
             descriptor_selector: 0,
             float_source: true,
             src_offset: (128, 384),
+            byte_map: [0; 4],
         }
     );
     assert!(colour_convert_wgsl(spec).contains(
@@ -1858,10 +1894,22 @@ fn logged_subrectangle_samples_and_converts_exactly() {
     ));
     let whole = ColourConvertSpec {
         src_offset: (0, 0),
+        byte_map: [0; 4],
         ..spec
     };
     assert!(colour_convert_wgsl(whole)
         .contains("textureLoad(src_tex, vec2<i32>(pos.xy), 0)"));
+    // The logged byte-mapped shape divides its texel
+    // index by the surface stride and zeroes padding.
+    let mapped = ColourConvertSpec {
+        src_offset: (0, 0),
+        byte_map: [360, 384, 360, 204],
+        ..spec
+    };
+    let wgsl = colour_convert_wgsl(mapped);
+    assert!(wgsl.contains("texel % 384u"), "{wgsl}");
+    assert!(wgsl.contains("if (!inside)"), "{wgsl}");
+    assert!(wgsl_to_spirv(&wgsl).is_ok(), "{wgsl}");
     // Chain level: the reader's shape is eligible, the
     // shader bind answers without materialising, and the
     // CPU fallback reconstructs the same window.

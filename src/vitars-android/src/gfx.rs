@@ -739,6 +739,7 @@ impl Gfx {
                     scene_builder: RenderSceneBuilder::new(),
                     ineligible_logged: HashSet::new(),
                     scenes_logged: false,
+                    present_shape_logged: None,
                     drawn_logged: false,
                     malformed_logged: false,
                     pending_error: None,
@@ -1060,6 +1061,9 @@ pub(crate) struct VulkanGfx {
     /// a title that never qualifies cannot fill the log per frame.
     ineligible_logged: HashSet<IneligibleReason>,
     scenes_logged: bool,
+    /// Last present shape logged, so a black frame names
+    /// its path and targets once per distinct shape.
+    present_shape_logged: Option<String>,
     drawn_logged: bool,
     malformed_logged: bool,
     pending_error: Option<String>,
@@ -1180,6 +1184,51 @@ impl VulkanGfx {
             self.scene_builder.begin_frame();
         }
         let path = frame_path(scenes, fresh, cpu_frame.is_some());
+        if fresh {
+            // One line per distinct present shape: which
+            // path presents, at what display extent, and
+            // every scene target it draws - the readings
+            // that separate a black intermediate presented
+            // whole from a correct target drawn black.
+            let shape = format!(
+                "present shape path {path:?} display {}x{} cpu {} scenes [{}]",
+                display.0,
+                display.1,
+                cpu_frame.is_some(),
+                scenes
+                    .iter()
+                    .take(16)
+                    .map(|scene| match &scene.color {
+                        Some(color) => format!(
+                            "{} draws {:#x} {}x{} stride {} format {:#x} gamma {} scale {} msaa {} depth {:#x} early {}",
+                            scene.draws.len(),
+                            color.data_addr,
+                            color.width,
+                            color.height,
+                            color.stride_pixels,
+                            color.format,
+                            color.gamma,
+                            color.scale_mode,
+                            scene.multisample,
+                            scene.depth.map_or(0, |depth| depth.depth_addr),
+                            scene.completed_early
+                        ),
+                        None => format!(
+                            "{} draws no-colour msaa {} depth {:#x} early {}",
+                            scene.draws.len(),
+                            scene.multisample,
+                            scene.depth.map_or(0, |depth| depth.depth_addr),
+                            scene.completed_early
+                        ),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            );
+            if self.present_shape_logged.as_deref() != Some(&shape) {
+                tracing::info!(target: "vitars::gxm", "{shape}");
+                self.present_shape_logged = Some(shape);
+            }
+        }
         // The retained picture is already on screen at this size: the
         // shell presents on every loop iteration while the guest runs,
         // and re-presenting the same full-screen quad each time is

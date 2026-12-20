@@ -837,6 +837,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             sched.imports_total(),
             sched.arm_report(),
             sched.host().import_class_totals(),
+            sched.host().import_class_time_us(),
         );
         sched.frames() + 1
     };

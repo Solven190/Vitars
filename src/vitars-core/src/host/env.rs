@@ -11,6 +11,11 @@ pub struct VitaEnv {
     import_classes: Vec<u8>,
     /// Dispatches per timing class, cumulative.
     import_class_counts: [u64; 5],
+    /// Host wall microseconds per timing class,
+    /// cumulative: counts alone cannot split a guest
+    /// bucket between capture work inside handlers and
+    /// time the guest never spent in a handler at all.
+    import_class_us: [u64; 5],
     pub state: VitaState,
     /// The cross-engine host-call digest for the frame in progress - see [`NidDigest`].
     /// Inert (and untouched) unless `VITARS_NID_DIGEST` asked for it.
@@ -75,6 +80,7 @@ impl VitaEnv {
             imports,
             import_classes,
             import_class_counts: [0; 5],
+            import_class_us: [0; 5],
             state: VitaState::new(base, mem_bytes, world),
             nid_digest: NidDigest::default(),
         }
@@ -95,6 +101,11 @@ impl VitaEnv {
     /// else. The frame timing line differences these.
     pub fn import_class_totals(&self) -> [u64; 5] {
         self.import_class_counts
+    }
+
+    /// Cumulative host wall microseconds by timing class.
+    pub fn import_class_time_us(&self) -> [u64; 5] {
+        self.import_class_us
     }
 
     /// The `(library_nid, func_nid)` pair a dense import index dispatches to, or
@@ -698,6 +709,7 @@ impl ImportDispatch for VitaEnv {
                 }
             }
         }
+        let handler_started = std::time::Instant::now();
         self.state.guest_call_begin();
         // Any handler may stop to wait on a guest call, and must then leave the register
         // file exactly as the guest handed it over - the engine re-dispatches from it. See
@@ -707,6 +719,8 @@ impl ImportDispatch for VitaEnv {
             let mut ctx = GuestCtx::new(regs, vfp, mem, base);
             vita::dispatch(library_nid, func_nid, &mut ctx, &mut self.state)
         };
+        self.import_class_us[class as usize] = self.import_class_us[class as usize]
+            .saturating_add(handler_started.elapsed().as_micros() as u64);
         if self.state.guest_call_end() {
             (*regs, *vfp) = saved;
             // The dispatch replays when the guest call returns and

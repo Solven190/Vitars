@@ -24,11 +24,12 @@ static GUEST: Mutex<Duration> = Mutex::new(Duration::ZERO);
 /// family. Together they split the guest bucket into
 /// guest execution, host calls and scheduler rounds,
 /// which have entirely different fixes.
-static GUEST_WORK: Mutex<(u64, u64, u64, [u64; 5])> = Mutex::new((0, 0, 0, [0; 5]));
+static GUEST_WORK: Mutex<(u64, u64, u64, [u64; 5], [u64; 5])> =
+    Mutex::new((0, 0, 0, [0; 5], [0; 5]));
 
 /// Last cumulative counter totals seen, differenced by
 /// [`record_guest_counters`].
-static GUEST_TOTALS: Mutex<Option<(u64, u64, u64, [u64; 5])>> = Mutex::new(None);
+static GUEST_TOTALS: Mutex<Option<(u64, u64, u64, [u64; 5], [u64; 5])>> = Mutex::new(None);
 
 /// Charge the guest work since the last call to the
 /// next present, from cumulative scheduler totals read
@@ -39,9 +40,10 @@ pub(crate) fn record_guest_counters(
     imports: u64,
     retired: u64,
     classes: [u64; 5],
+    class_us: [u64; 5],
 ) {
     let mut totals = GUEST_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((last_rounds, last_imports, last_retired, last_classes)) = *totals {
+    if let Some((last_rounds, last_imports, last_retired, last_classes, last_us)) = *totals {
         let mut work = GUEST_WORK.lock().unwrap_or_else(|e| e.into_inner());
         work.0 = work.0.saturating_add(rounds.saturating_sub(last_rounds));
         work.1 = work.1.saturating_add(imports.saturating_sub(last_imports));
@@ -49,11 +51,14 @@ pub(crate) fn record_guest_counters(
         for (held, (now, last)) in work.3.iter_mut().zip(classes.iter().zip(&last_classes)) {
             *held = held.saturating_add(now.saturating_sub(*last));
         }
+        for (held, (now, last)) in work.4.iter_mut().zip(class_us.iter().zip(&last_us)) {
+            *held = held.saturating_add(now.saturating_sub(*last));
+        }
     }
-    *totals = Some((rounds, imports, retired, classes));
+    *totals = Some((rounds, imports, retired, classes, class_us));
 }
 
-fn take_guest_work() -> (u64, u64, u64, [u64; 5]) {
+fn take_guest_work() -> (u64, u64, u64, [u64; 5], [u64; 5]) {
     std::mem::take(&mut *GUEST_WORK.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -127,6 +132,9 @@ impl FrameTiming {
         for (held, delta) in self.guest_work.3.iter_mut().zip(&guest_work.3) {
             *held += delta;
         }
+        for (held, delta) in self.guest_work.4.iter_mut().zip(&guest_work.4) {
+            *held += delta;
+        }
         self.build += parts.build;
         self.draw += parts.draw;
         self.finish += parts.finish;
@@ -147,7 +155,9 @@ impl FrameTiming {
              {:.1} scenes/present): guest {:.1}ms build {:.1}ms draw {:.1}ms \
              present {:.1}ms avg, worst total {:.1}ms, guest work {:.0} rounds \
              {:.0} imports {:.0}k retired/present (gxm-set {:.0} gxm {:.0} \
-             lwmutex {:.0} clock/thread {:.0} other {:.0}), draw split \
+             lwmutex {:.0} clock/thread {:.0} other {:.0}; host ms \
+             gxm-set {:.1} gxm {:.1} lwmutex {:.1} clock/thread {:.1} \
+             other {:.1}), draw split \
              finish {:.1}ms wait {:.1}ms",
             self.presents,
             self.fresh,
@@ -166,6 +176,11 @@ impl FrameTiming {
             self.guest_work.3[2] as f64 / n,
             self.guest_work.3[3] as f64 / n,
             self.guest_work.3[4] as f64 / n,
+            self.guest_work.4[0] as f64 / n / 1000.0,
+            self.guest_work.4[1] as f64 / n / 1000.0,
+            self.guest_work.4[2] as f64 / n / 1000.0,
+            self.guest_work.4[3] as f64 / n / 1000.0,
+            self.guest_work.4[4] as f64 / n / 1000.0,
             avg(self.finish),
             avg(self.wait),
         );
