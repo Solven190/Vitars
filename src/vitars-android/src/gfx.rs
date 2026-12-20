@@ -1233,15 +1233,50 @@ impl VulkanGfx {
                         }
                     }
                 }
+                // Per-draw order: which blend and state the
+                // world composite itself carries, which the
+                // distinct lists cannot separate.
+                let draws: Vec<String> = scene
+                    .draws
+                    .iter()
+                    .take(24)
+                    .enumerate()
+                    .map(|(index, draw)| {
+                        let state = &draw.render_state;
+                        let unit0 = draw
+                            .textures
+                            .iter()
+                            .find(|tex| tex.unit == 0)
+                            .map_or_else(
+                                || "none".to_string(),
+                                |tex| format!("{:#x}/{:#x}", tex.data_addr, tex.base_format),
+                            );
+                        format!(
+                            "{index}: blend {}/{} {}/{} depth {:#x}/{} stencil {:#x}/{:#x} cull {:#x} vz {}/{} unit0 {unit0}",
+                            draw.blend.color_func,
+                            draw.blend.alpha_func,
+                            draw.blend.color_src,
+                            draw.blend.color_dst,
+                            state.front_depth_func,
+                            state.front_depth_write,
+                            state.front_stencil_func,
+                            state.front_stencil_ref,
+                            state.cull_mode,
+                            state.viewport[4],
+                            state.viewport[5]
+                        )
+                    })
+                    .collect();
                 format!(
-                    " final zls {:#x} stencil {:#x} load {:#x} bg {:#x}/{:#x} blends [{}] bindings [{}]",
+                    " final zls {:#x} stencil {:#x} load {:#x} bg {:#x}/{:#x} blends [{}] bindings [{}] draws [{}]",
                     scene.depth.map_or(0, |depth| depth.zls_control),
                     scene.depth.map_or(0, |depth| depth.stencil_addr),
                     scene.depth.map_or(0, |depth| depth.load_addr),
                     scene.depth.map_or(0, |depth| depth.background_depth),
                     scene.depth.map_or(0, |depth| depth.background_control),
                     blends.join("; "),
-                    bindings.join("; ")
+                    bindings.join("; "),
+                    draws.join("; ")
                 )
             });
             let shape = format!(

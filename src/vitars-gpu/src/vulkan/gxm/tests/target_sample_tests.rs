@@ -1703,14 +1703,14 @@ fn conversion_predicates_are_exact_or_cpu() {
     // The logged offset view: the descriptor starts four
     // bytes into the surfaces, so the copies land at the
     // surfaces' base and the upload reads the byte space
-    // shifted by the offset. Spelled S8S8S8S8 it is no
-    // byte view - signed lanes widen - so the copies
-    // serve the U8U8U8U8 spelling of the same offset.
+    // shifted by the offset. Spelled S8S8S8S8 the same
+    // copies serve it, sampled as SNORM.
     let mut signed = word.clone();
     signed.data_addr += 4;
     signed.base_format = 0x0d;
+    signed.texel = TexelSeam::Rgba16Float;
     signed.gamma = false;
-    assert!(byte_view_parts(&signed, &[raw, reformatted]).is_none());
+    assert!(byte_view_parts(&signed, &[raw, reformatted]).is_some());
     let mut offset = word.clone();
     offset.data_addr += 4;
     offset.gamma = false;

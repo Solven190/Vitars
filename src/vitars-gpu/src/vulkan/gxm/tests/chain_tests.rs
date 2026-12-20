@@ -495,10 +495,10 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
         float_shader: true,
         byte: true,
     };
-    // The logged offset view spelled S8S8S8S8: signed
-    // lanes widen to halves, so no byte conversion binds
-    // it and the reconstruction materialises half texels
-    // with gamma cleared.
+    // The logged offset view spelled S8S8S8S8: the
+    // copied byte space samples as SNORM, the signed
+    // decode whole, so it binds a byte conversion and
+    // never materialises.
     let offset_reader = reader(0x8ac5_fec4, 1440, 0x0d, TexelSeam::Rgba16Float, 5760);
     let (scene_out, direct) = substitute_rendered(
         &offset_reader,
@@ -507,24 +507,24 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
             slot(0x8ac5_fec0, 720, 0, true, ColourKind::Srgb8),
         ],
         &mut RetainedTargets::new(),
-        &|gpu| Ok(vec![7; 720 * 408 * gpu.kind.bytes_per_texel()].into()),
+        &|_| panic!("signed view must not materialise"),
         &mut |_| true,
         support,
     )
     .expect("offset view sample");
-    assert!(!direct.iter().any(|(_, _, _, bind)| matches!(
-        bind,
-        SampleBind::Convert(ConvertBind::Byte { .. })
-    )));
-    let tex = &scene_out.draws[0]
-        .gxp
-        .as_ref()
-        .expect("gxp")
-        .textures[0]
-        .tex;
-    assert_eq!(tex.texel, TexelSeam::Rgba16Float);
-    assert!(!tex.gamma);
-    assert_eq!(tex.rgba.len(), 1440 * 408 * 8);
+    assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
+    match &direct[0].3 {
+        SampleBind::Convert(ConvertBind::Byte {
+            offset,
+            texel_bytes,
+            format,
+            ..
+        }) => {
+            assert_eq!((*offset, *texel_bytes), (4, 4));
+            assert_eq!(*format, vk::Format::R8G8B8A8_SNORM);
+        }
+        _ => panic!("signed view binds a SNORM byte conversion"),
+    }
     let half_reader = reader(0x8aa0_9e00, 720, 0x1b, TexelSeam::Rgba16Float, 5760);
     let (scene_out, direct) = substitute_rendered(
         &half_reader,

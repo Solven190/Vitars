@@ -1471,6 +1471,9 @@ fn convert_bind(
             });
         }
         let format = match texture.texel {
+            TexelSeam::Rgba16Float if texture.base_format == 0x0d => {
+                vk::Format::R8G8B8A8_SNORM
+            }
             TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
             TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
             _ if texture.gamma => vk::Format::R8G8B8A8_SRGB,

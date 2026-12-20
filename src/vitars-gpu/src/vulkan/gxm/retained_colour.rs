@@ -286,6 +286,8 @@ pub(super) fn convert_support(device: &Device) -> ConvertSupport {
                 .is_some(),
         byte: unorm.contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
             && srgb.contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
+            && features(vk::Format::R8G8B8A8_SNORM)
+                .contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
             && [
                 vk::Format::R32G32_UINT,
                 vk::Format::R8G8B8A8_UNORM,

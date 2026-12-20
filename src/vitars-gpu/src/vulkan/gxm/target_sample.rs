@@ -870,9 +870,11 @@ pub(super) fn byte_view_parts(
     surfaces: &[TargetSurface],
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     let texel_bytes: u32 = match (texture.base_format, texture.texel) {
-        // S8S8S8S8 is no byte view: its signed lanes
-        // widen, they do not permute.
         (0x0c, TexelSeam::Rgba8) => 4,
+        // S8S8S8S8 samples the copied byte space as
+        // SNORM: Vulkan's max(c/127, -1) is the signed
+        // decode whole, -128 clamp included.
+        (0x0d, TexelSeam::Rgba16Float) if !texture.gamma => 4,
         (0x1b, TexelSeam::Rgba16Float) | (0x1e, TexelSeam::Rg32Float)
             if selector(texture) == 0 && !texture.gamma =>
         {
