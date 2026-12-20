@@ -315,6 +315,17 @@ pub fn texture_budget_pressure() -> bool {
 /// same bytes, or nobody asks.
 pub struct Texels(std::sync::Arc<TexelsInner>);
 
+/// Lazy decodes actually forced by a read, cumulative.
+/// Differenced around a chain, it names decode work the
+/// plan paid for textures a cache identity already held.
+static FORCED_DECODES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// [`FORCED_DECODES`] so far.
+pub fn forced_decodes_total() -> u64 {
+    FORCED_DECODES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 
 struct TexelsInner {
     ready: std::sync::OnceLock<Vec<u8>>,
@@ -381,7 +392,10 @@ impl std::ops::Deref for Texels {
     /// `t.rgba.get(..)` call site keeps its meaning; what changes is when the work happens.
     fn deref(&self) -> &Vec<u8> {
         self.0.ready.get_or_init(|| match &self.0.make {
-            Some(f) => f(),
+            Some(f) => {
+                FORCED_DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                f()
+            }
             // Unreachable: `ready` sets the cell, `lazy` sets `make`. An empty buffer is the
             // only honest answer that is not a panic inside a `Deref`.
             None => Vec::new(),

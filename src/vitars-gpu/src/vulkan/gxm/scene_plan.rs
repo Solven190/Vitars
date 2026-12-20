@@ -1770,23 +1770,34 @@ impl GxmSceneRenderer {
         // per-binding checks above still ran, and the decoded
         // length still answers for this spelling's faces.
         if let Some(&index) = texture_index.get(&identity) {
-            // The key is a hash of identity inputs, not a proof of equal
-            // pixels. Reuse only when the decoded bytes match exactly;
-            // a collision uploads its own image instead. A retained
-            // hit carries no source copy, so it verifies against the
-            // cache entry it names.
+            // Identity first, without reading the texels:
+            // a lazy decode the planned image or the
+            // retained cache already answers by identity
+            // is never forced to prove the hit, and its
+            // length is the held image's, which already
+            // passed the shape. Only where no identity
+            // answers are the bytes read, for the exact
+            // compare a hash collision owes: the key is a
+            // hash of identity inputs, not a proof of
+            // equal pixels.
             let existing = &planned.textures[index];
-            let verified = existing
+            let mut held_len = (!existing.source.is_empty()).then_some(existing.source.len());
+            let identity_hit = existing
                 .source_id
                 .as_ref()
                 .is_some_and(|id| id.same_decode(&texture.rgba))
-                || existing.source == texture.rgba.as_slice()
                 || existing.cached.is_some_and(|(_, view)| {
-                    self.state
-                        .textures
-                        .lookup(cache_key, &texture.rgba, Some(&texture.rgba))
-                        .is_some_and(|cached| cached.view == view)
+                    match self.state.textures.lookup(cache_key, &texture.rgba) {
+                        Some((cached, len)) if cached.view == view => {
+                            held_len = Some(len);
+                            true
+                        }
+                        _ => false,
+                    }
                 });
+            let verified = identity_hit
+                || (!planned.textures[index].source.is_empty()
+                    && planned.textures[index].source == texture.rgba.as_slice());
             if verified {
                 if !linear_proof_holds(
                     device,
@@ -1800,10 +1811,14 @@ impl GxmSceneRenderer {
                     ));
                     return Err(IneligibleReason::Texture.into());
                 }
-                if texture.rgba.len() != shape.expected_bytes {
+                // The held length judges the shape: an
+                // identity hit never reads its own bytes
+                // to learn it, and a content hit compared
+                // equal to the held source.
+                if held_len.is_some_and(|len| len != shape.expected_bytes) {
                     note_texture_refusal(format!(
                         "decoded {} bytes, shape expects {} ({}x{} faces {})",
-                        texture.rgba.len(),
+                        held_len.unwrap_or(0),
                         shape.expected_bytes,
                         texture.width,
                         texture.height,
@@ -1811,6 +1826,7 @@ impl GxmSceneRenderer {
                     ));
                     return Err(IneligibleReason::Texture.into());
                 }
+                self.state.texture_hits += 1;
                 return Ok(index);
             }
         }
@@ -1842,27 +1858,24 @@ impl GxmSceneRenderer {
             ));
             return Err(IneligibleReason::Texture.into());
         }
-        if texture.rgba.len() != shape.expected_bytes {
-            note_texture_refusal(format!(
-                "decoded {} bytes, shape expects {} ({}x{} faces {})",
-                texture.rgba.len(),
-                shape.expected_bytes,
-                texture.width,
-                texture.height,
-                texture.faces
-            ));
-            return Err(IneligibleReason::Texture.into());
-        }
         // A retained image with these exact bytes samples as
         // it stands: no staging, no mip chain, no upload.
         // Nothing between planning and execution evicts, and
         // eviction itself waits for a scene fence, so the
         // image outlives the submission that names it.
-        if let Some(cached) =
-            self.state
-                .textures
-                .lookup(cache_key, &texture.rgba, Some(&texture.rgba))
+        if let Some((cached, held_len)) =
+            self.state.textures.lookup(cache_key, &texture.rgba)
         {
+            // The held length judges this spelling's
+            // shape; reading the decode to learn it is
+            // exactly the forced work the hit avoids.
+            if held_len != shape.expected_bytes {
+                note_texture_refusal(format!(
+                    "decoded {held_len} bytes, shape expects {} ({}x{} faces {})",
+                    shape.expected_bytes, texture.width, texture.height, texture.faces
+                ));
+                return Err(IneligibleReason::Texture.into());
+            }
             let cached = (cached.image, cached.view);
             let index = planned.textures.len();
             planned.textures.push(PlannedTexture {
@@ -1884,8 +1897,24 @@ impl GxmSceneRenderer {
                 upload_bytes: 0,
             });
             texture_index.entry(identity).or_insert(index);
+            self.state.texture_hits += 1;
             return Ok(index);
         }
+        // Miss path only: the upload reads these bytes
+        // whole, so their length is judged here and
+        // never in front of an identity hit.
+        if texture.rgba.len() != shape.expected_bytes {
+            note_texture_refusal(format!(
+                "decoded {} bytes, shape expects {} ({}x{} faces {})",
+                texture.rgba.len(),
+                shape.expected_bytes,
+                texture.width,
+                texture.height,
+                texture.faces
+            ));
+            return Err(IneligibleReason::Texture.into());
+        }
+        self.state.texture_misses += 1;
         let staging_start = planned.staging.len();
         // A mip chain is built only for a single RGBA8 face;
         // every other shape uploads its decoded source as
@@ -1951,6 +1980,8 @@ impl GxmSceneRenderer {
             linear_proven: linear,
             upload_bytes: (planned.staging.len() - staging_start) as u64,
         });
+        self.state.texture_upload_bytes +=
+            (planned.staging.len() - staging_start) as u64;
         texture_index.entry(identity).or_insert(index);
         Ok(index)
     }

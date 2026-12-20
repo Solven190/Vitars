@@ -72,6 +72,9 @@ pub(super) struct TextureCache<T> {
     bytes: u64,
     cap: u64,
     clock: u64,
+    /// Uploads retained here, cumulative: the promotions
+    /// a chain paid an upload for, differenced per chain.
+    promotions: u64,
 }
 
 impl<T> TextureCache<T> {
@@ -81,51 +84,59 @@ impl<T> TextureCache<T> {
             bytes: 0,
             cap,
             clock: 0,
+            promotions: 0,
         }
     }
 
-    /// The entry for `key` holding `source`: identity first,
-    /// so an older same-key entry never pays a full byte
-    /// compare in front of the decode that names itself, and
-    /// bytes only where no identity answers.
-    fn find(
-        &self,
-        key: TextureCacheKey,
-        source: &[u8],
-        source_id: Option<&Texels>,
-    ) -> Option<usize> {
-        if let Some(wanted) = source_id
-            && let Some(index) = self.entries.iter().position(|entry| {
-                entry.key == key
-                    && entry
-                        .source_id
-                        .as_ref()
-                        .is_some_and(|held| held.same_decode(wanted))
-            })
-        {
+    /// The entry for `key` holding `source`'s decode:
+    /// identity first, without reading the texels, so a
+    /// lazy decode a retained image already answers is
+    /// never forced just to prove the hit. Only an
+    /// identity miss reads them, for the byte compare
+    /// that decides a content hit.
+    fn find(&self, key: TextureCacheKey, source: &Texels) -> Option<usize> {
+        if let Some(index) = self.entries.iter().position(|entry| {
+            entry.key == key
+                && entry
+                    .source_id
+                    .as_ref()
+                    .is_some_and(|held| held.same_decode(source))
+        }) {
             return Some(index);
         }
+        if !self.entries.iter().any(|entry| entry.key == key) {
+            return None;
+        }
+        let bytes: &[u8] = source;
         self.entries
             .iter()
-            .position(|entry| entry.key == key && entry.source == source)
+            .position(|entry| entry.key == key && entry.source == bytes)
     }
 
-    /// The retained payload for `key`, only when its stored
-    /// bytes match `source` exactly; a hit counts as used.
+    /// The retained payload for `key` and its held
+    /// source length, only when the decode's identity or
+    /// its bytes match exactly; a hit counts as used,
+    /// never forces a lazy decode the identity already
+    /// answers, and the held length lets a caller judge
+    /// its shape without reading that decode.
+    /// caller can judge its shape against the held bytes
+    /// without reading a lazy decode the identity hit
+    /// already answered.
     pub(super) fn lookup(
         &mut self,
         key: TextureCacheKey,
-        source: &[u8],
-        source_id: Option<&Texels>,
-    ) -> Option<&T> {
-        let index = self.find(key, source, source_id
-
-
-
-        )?;
+        source: &Texels,
+    ) -> Option<(&T, usize)> {
+        let index = self.find(key, source)?;
         self.clock += 1;
         self.entries[index].last_used = self.clock;
-        Some(&self.entries[index].payload)
+        let entry = &self.entries[index];
+        Some((&entry.payload, entry.source.len()))
+    }
+
+    /// Uploads retained so far; see `promotions`.
+    pub(super) fn promotions(&self) -> u64 {
+        self.promotions
     }
 
     /// Retain one uploaded texture, returning the payloads
@@ -147,17 +158,30 @@ impl<T> TextureCache<T> {
             return vec![payload];
         }
         let mut evicted = Vec::new();
-        if let Some(index) = self.find(
-            key
-                  , &source, source_id.as_ref()
-
-
-        ) {
+        // The upload already materialised these bytes, so
+        // the replace check compares them directly.
+        let replaced = self
+            .entries
+            .iter()
+            .position(|entry| {
+                entry.key == key
+                    && match (&entry.source_id, &source_id) {
+                        (Some(held), Some(wanted)) => held.same_decode(wanted),
+                        _ => false,
+                    }
+            })
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .position(|entry| entry.key == key && entry.source == source)
+            });
+        if let Some(index) = replaced {
             let old = self.entries.remove(index);
             self.bytes -= old.bytes;
             evicted.push(old.payload);
         }
         self.clock += 1;
+        self.promotions += 1;
         self.bytes += bytes;
         self.entries.push(Entry {
             key,
@@ -211,17 +235,17 @@ mod tests {
     fn lookup_verifies_the_bytes_not_the_key_alone() {
         let mut cache = TextureCache::new(1024);
         assert!(cache.insert(key(1), vec![7; 16], None, 16, "a").is_empty());
-        assert_eq!(cache.lookup(key(1), &[7; 16], None), Some(&"a"));
+        assert_eq!(cache.lookup(key(1), &Texels::ready(vec![7; 16])), Some((&"a", 16)));
         // Same key, changed pixels: no hit, and the new
         // content is retained beside the old.
-        assert_eq!(cache.lookup(key(1), &[8; 16], None), None);
+        assert_eq!(cache.lookup(key(1), &Texels::ready(vec![8; 16])), None);
         assert!(cache.insert(key(1), vec![8; 16], None, 16, "b").is_empty());
-        assert_eq!(cache.lookup(key(1), &[7; 16], None), Some(&"a"));
-        assert_eq!(cache.lookup(key(1), &[8; 16], None), Some(&"b"));
+        assert_eq!(cache.lookup(key(1), &Texels::ready(vec![7; 16])), Some((&"a", 16)));
+        assert_eq!(cache.lookup(key(1), &Texels::ready(vec![8; 16])), Some((&"b", 16)));
         // Same pixels under another shape: no hit.
         let mut other = key(1);
         other.levels = 3;
-        assert_eq!(cache.lookup(other, &[7; 16], None), None);
+        assert_eq!(cache.lookup(other, &Texels::ready(vec![7; 16])), None);
     }
 
     #[test]
@@ -236,11 +260,11 @@ mod tests {
         // The same decode hits by identity; a different
         // decode with changed pixels still misses, and one
         // with the same pixels hits by content.
-        assert_eq!(cache.lookup(key(1), &[7; 16], Some(&decode)), Some(&"a"));
+        assert_eq!(cache.lookup(key(1), &decode), Some((&"a", 16)));
         let changed = Texels::ready(vec![8; 16]);
-        assert_eq!(cache.lookup(key(1), &[8; 16], Some(&changed)), None);
+        assert_eq!(cache.lookup(key(1), &changed), None);
         let same = Texels::ready(vec![7; 16]);
-        assert_eq!(cache.lookup(key(1), &[7; 16], Some(&same)), Some(&"a"));
+        assert_eq!(cache.lookup(key(1), &same), Some((&"a", 16)));
         // A rebuilt decode carrying the builder identity hits
         // the retained entry without a byte compare, and an
         // older same-key entry never shadows it.
@@ -256,7 +280,29 @@ mod tests {
                 .insert(key(2), vec![9; 16], Some(first), 16, "new")
                 .is_empty()
         );
-        assert_eq!(cache.lookup(key(2), &[7; 16], Some(&rebuilt)), Some(&"new"));
+        assert_eq!(cache.lookup(key(2), &rebuilt), Some((&"new", 16)));
+    }
+
+    #[test]
+    fn identity_hit_never_forces_the_lazy_decode() {
+        let mut cache = TextureCache::new(1024);
+        let first = Texels::lazy_with_id(77, || vec![9; 16]);
+        assert!(
+            cache
+                .insert(key(1), vec![9; 16], Some(first), 16, "a")
+                .is_empty()
+        );
+        // The rebuilt decode panics if read: an identity
+        // hit must answer from the identity alone and
+        // leave it unresident.
+        let rebuilt = Texels::lazy_with_id(77, || panic!("identity hit forced a decode"));
+        assert_eq!(cache.lookup(key(1), &rebuilt), Some((&"a", 16)));
+        assert!(!rebuilt.resident());
+        // A different identity still reads for the byte
+        // compare, and changed bytes miss.
+        let changed = Texels::lazy_with_id(78, || vec![8; 16]);
+        assert_eq!(cache.lookup(key(1), &changed), None);
+        assert!(changed.resident());
     }
 
     #[test]
@@ -266,11 +312,11 @@ mod tests {
         assert!(cache.insert(key(1), vec![1; 16], None, 16, 1).is_empty());
         assert!(cache.insert(key(2), vec![2; 16], None, 16, 2).is_empty());
         // Touching the first makes the second the eviction.
-        assert_eq!(cache.lookup(key(1), &[1; 16], None), Some(&1));
+        assert_eq!(cache.lookup(key(1), &Texels::ready(vec![1; 16])), Some((&1, 16)));
         assert_eq!(cache.insert(key(3), vec![3; 16], None, 16, 3), vec![2]);
-        assert_eq!(cache.lookup(key(2), &[2; 16], None), None);
-        assert_eq!(cache.lookup(key(1), &[1; 16], None), Some(&1));
-        assert_eq!(cache.lookup(key(3), &[3; 16], None), Some(&3));
+        assert_eq!(cache.lookup(key(2), &Texels::ready(vec![2; 16])), None);
+        assert_eq!(cache.lookup(key(1), &Texels::ready(vec![1; 16])), Some((&1, 16)));
+        assert_eq!(cache.lookup(key(3), &Texels::ready(vec![3; 16])), Some((&3, 16)));
     }
 
     #[test]
@@ -278,13 +324,13 @@ mod tests {
         let mut cache = TextureCache::new(64);
         // Too large for the cap alone: returned unretained.
         assert_eq!(cache.insert(key(1), vec![1; 16], None, 100, 1), vec![1]);
-        assert_eq!(cache.lookup(key(1), &[1; 16], None), None);
+        assert_eq!(cache.lookup(key(1), &Texels::ready(vec![1; 16])), None);
         // Reinserting the same key and bytes replaces the
         // old payload instead of doubling the accounting.
         assert!(cache.insert(key(2), vec![2; 16], None, 16, 2).is_empty());
         assert_eq!(cache.insert(key(2), vec![2; 16], None, 16, 3), vec![2]);
-        assert_eq!(cache.lookup(key(2), &[2; 16], None), Some(&3));
+        assert_eq!(cache.lookup(key(2), &Texels::ready(vec![2; 16])), Some((&3, 16)));
         assert_eq!(cache.drain(), vec![3]);
-        assert_eq!(cache.lookup(key(2), &[2; 16], None), None);
+        assert_eq!(cache.lookup(key(2), &Texels::ready(vec![2; 16])), None);
     }
 }

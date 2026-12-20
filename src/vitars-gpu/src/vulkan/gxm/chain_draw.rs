@@ -27,6 +27,9 @@ impl GxmSceneRenderer {
                 samplers_created: 0,
                 passes_created: 0,
                 resources_created: 0,
+                texture_hits: 0,
+                texture_misses: 0,
+                texture_upload_bytes: 0,
                 render_passes: Vec::new(),
                 seed_pipelines: Vec::new(),
                 alpha_fix: None,
@@ -858,6 +861,13 @@ impl GxmSceneRenderer {
         let overlay_seeds = std::cell::Cell::new(0u64);
         let scene_stats = std::cell::Cell::new(SceneStats::default());
         let vertex_before = self.state.vertices.stats();
+        let texture_before = (
+            vitars_platform::gpu::forced_decodes_total(),
+            self.state.texture_hits,
+            self.state.texture_misses,
+            self.state.texture_upload_bytes,
+            self.state.textures.promotions(),
+        );
         let created_before = (
             self.state.pipelines_created,
             self.state.samplers_created,
@@ -1271,6 +1281,12 @@ impl GxmSceneRenderer {
                 arena_bytes: stats.arena_bytes,
                 vertex_hits: vertex_after.0 - vertex_before.0,
                 vertex_misses: vertex_after.1 - vertex_before.1,
+                forced_decodes: vitars_platform::gpu::forced_decodes_total()
+                    .saturating_sub(texture_before.0),
+                texture_hits: self.state.texture_hits - texture_before.1,
+                texture_misses: self.state.texture_misses - texture_before.2,
+                texture_upload_bytes: self.state.texture_upload_bytes - texture_before.3,
+                texture_promotions: self.state.textures.promotions() - texture_before.4,
             },
         }))
     }

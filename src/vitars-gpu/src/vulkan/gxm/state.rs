@@ -2762,6 +2762,14 @@ pub(super) struct GxmState {
     pub(super) samplers_created: u64,
     pub(super) passes_created: u64,
     pub(super) resources_created: u64,
+    /// Ordinary-texture plan verdicts, cumulative and
+    /// differenced per chain: dedup and retained-cache
+    /// hits, misses that upload, and their upload bytes.
+    /// Beside the forced-decode count they name whether
+    /// plan time is decode, upload or neither.
+    pub(super) texture_hits: u64,
+    pub(super) texture_misses: u64,
+    pub(super) texture_upload_bytes: u64,
     pub(super) render_passes: Vec<RenderPasses>,
     pub(super) seed_pipelines: Vec<CachedSeed>,
     pub(super) alpha_fix: Option<CachedAlphaFix>,
