@@ -280,8 +280,8 @@ impl VitaState {
     /// what the guest's own buffer does: two calls setting different uniforms leave both set.
     /// An F16 parameter, a record we could not read, or a write past the ceiling is
     /// dropped here rather than banked.
-    pub fn set_uniforms(&mut self, ctx: &mut GuestCtx, at: u32, values: &[f32]) {
-        let end = at as usize + values.len();
+    pub fn set_uniforms(&mut self, ctx: &mut GuestCtx, at: u32, src: &[u8], count: usize) {
+        let end = at as usize + count;
         // Same ceiling the reserved buffers are clamped to: a register offset past it is a
         // record we misread, not a uniform, and growing the bank to match it would turn a bad
         // read into an allocation.
@@ -292,11 +292,13 @@ impl VitaState {
         if bank == 0 {
             return;
         }
-        for (i, v) in values.iter().enumerate() {
-            ctx.write_u32(
-                bank + SA_BANK_DATA + (at as usize + i) as u32 * 4,
-                v.to_bits(),
-            );
+        for i in 0..count {
+            // The source word verbatim; a component past a short
+            // source is the zero the handler's copy also wrote.
+            let word = src
+                .get(i * 4..i * 4 + 4)
+                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            ctx.write_u32(bank + SA_BANK_DATA + (at as usize + i) as u32 * 4, word);
         }
         // The gap between the old high-water mark and `at` is already zero - `clear_sa_bank`
         // left it that way for this scene - which is what the `Vec`'s `resize(end, 0.0)` used
@@ -316,8 +318,14 @@ impl VitaState {
     /// clearing it - the same thing the guest's own buffer does, and the same thing
     /// `vita::gxm::set_uniform_data_f` does to the reserved buffer. The two must agree, or
     /// which one a draw reads decides what it renders.
-    pub fn set_uniform_halves(&mut self, ctx: &mut GuestCtx, at_half: u32, values: &[f32]) {
-        let end_reg = (at_half as usize + values.len()).div_ceil(2);
+    pub fn set_uniform_halves(
+        &mut self,
+        ctx: &mut GuestCtx,
+        at_half: u32,
+        src: &[u8],
+        count: usize,
+    ) {
+        let end_reg = (at_half as usize + count).div_ceil(2);
         if end_reg > MAX_DEFAULT_UNIFORM_REGS as usize {
             return;
         }
@@ -325,11 +333,14 @@ impl VitaState {
         if bank == 0 {
             return;
         }
-        for (i, v) in values.iter().enumerate() {
+        for i in 0..count {
             let component = at_half as usize + i;
             let addr = bank + SA_BANK_DATA + (component / 2) as u32 * 4;
             let word = ctx.read_u32(addr);
-            let h = u32::from(crate::software_rasterizer::f32_to_half(*v));
+            let value = src
+                .get(i * 4..i * 4 + 4)
+                .map_or(0.0, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+            let h = u32::from(crate::software_rasterizer::f32_to_half(value));
             ctx.write_u32(
                 addr,
                 if component.is_multiple_of(2) {

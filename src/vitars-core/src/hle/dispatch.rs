@@ -34,6 +34,8 @@ pub mod fios2;
 pub mod gesture;
 #[path = "gxm/handlers/mod.rs"]
 pub mod gxm;
+#[path = "gxm/fast_imports.rs"]
+pub mod fast_imports;
 #[path = "gxm/gxmctx.rs"]
 pub mod gxmctx;
 #[path = "gxm/gxmprog.rs"]

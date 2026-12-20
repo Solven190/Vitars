@@ -142,6 +142,10 @@ pub const OVERRIDABLE: &[&str] = &[
     // no environment to set, can reach the opt-in through the override table.
     "VITARS_EXPLICIT_BOUNDS",
     "VITARS_FAST_FORWARD",
+    // `0`: every import dispatches through the host again; the default answers
+    // trivial context setters in the Dynarmic engine without the host lock.
+    // Read at engine construction - set it before the run starts.
+    "VITARS_FAST_IMPORTS",
     // `1`: a fiber's backing thread runs at its runner's priority and mask (default: priority 0xA0, any core).
     "VITARS_FIBER_RUNNER_PRIORITY",
     "VITARS_FLAGS_WIDE_C",

@@ -516,6 +516,7 @@ fn main_seq_block_flip_call_guest_quantum_resume() {
         0x4_0000,
         &seq_externs(),
         &[],
+        &[],
         false,
         host.clone(),
         64,
@@ -747,6 +748,7 @@ fn thumb_entries_force_thumb_thread_entries() {
         &code,
         BASE,
         0x4_0000,
+        &[],
         &[],
         &[],
         true,
@@ -1395,6 +1397,7 @@ fn coherence_engine(
         0x4_0000,
         externs,
         &[],
+        &[],
         false,
         host,
         quantum_ticks,
@@ -1801,4 +1804,122 @@ fn protected_page_guest_store_stamps_dirty() {
         ],
         "guest store and host write both stamp; untouched page stays clean"
     );
+}
+
+/// Fast imports: a context setter and a cached GetThreadId are
+/// answered in the engine (the host never sees them), an unknown
+/// import still crosses, and the counters split the two.
+#[derive(Default)]
+struct FastMock {
+    calls: Vec<u32>,
+}
+
+impl ImportDispatch for FastMock {
+    fn dispatch(
+        &mut self,
+        index: u32,
+        regs: &mut [u32; 16],
+        _vfp: &mut [u32; 16],
+        _mem: &mut dyn RuntimeMemory,
+        _base: u32,
+    ) -> SvcOutcome {
+        self.calls.push(index);
+        regs[0] = match index {
+            // First GetThreadId answer; a second host answer would
+            // differ, so a stale-cache or no-cache run shows.
+            2 if self.calls.iter().filter(|&&c| c == 2).count() == 1 => 0x777,
+            2 => 0x888,
+            _ => 0x111,
+        };
+        SvcOutcome::Continue
+    }
+}
+
+fn fast_engine(context: u32) -> (DynarmicEngine<FastMock>, Arc<Mutex<FastMock>>) {
+    let mut code = vec![0u8; 0x100];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE92D_4000); // push {lr}
+    put(0x04, 0xE59F_0074); // ldr r0, [pc, #0x74] -> literal at 0x80
+    put(0x08, 0xE3A0_1007); // mov r1, #7
+    put(0x0C, bl(BASE + 0xC, STUB)); // import 0: sceGxmSetCullMode
+    put(0x10, 0xE59F_0068); // ldr r0, [pc, #0x68]
+    put(0x14, 0xE3A0_1009); // mov r1, #9
+    put(0x18, bl(BASE + 0x18, STUB + 4)); // import 1: unknown NID
+    put(0x1C, bl(BASE + 0x1C, STUB + 8)); // import 2: sceKernelGetThreadId
+    put(0x20, bl(BASE + 0x20, STUB + 8)); // again: cached, fast
+    put(0x24, 0xE8BD_8000); // pop {pc}
+    put(0x80, context);
+    let host = Arc::new(Mutex::new(FastMock::default()));
+    let externs: Vec<(u32, u32)> = (0..3).map(|i| (STUB + i * 4, i)).collect();
+    let import_nids = [
+        (0, vitars_core::nid::gxm::SET_CULL_MODE),
+        (0, 0xDEAD_BEEF),
+        (0, vitars_core::nid::libkernel::GET_THREAD_ID),
+    ];
+    let engine = DynarmicEngine::new(
+        &code,
+        BASE,
+        0x4_0000,
+        &externs,
+        &[],
+        &import_nids,
+        false,
+        host.clone(),
+        1_000_000,
+        DEFAULT_CODE_CACHE,
+        16,
+    )
+    .expect("engine");
+    (engine, host)
+}
+
+#[test]
+fn fast_imports_skip_the_host() {
+    const CTX: u32 = BASE + 0x8000;
+    let (engine, host) = fast_engine(CTX);
+    let main = engine
+        .spawn_main(BASE, BASE + 0x3_0000, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
+    assert_eq!(
+        scheduler.run_frames(u64::MAX, 10_000),
+        RunReport::Finished(0x777),
+        "second GetThreadId returns the cached id"
+    );
+    assert_eq!(
+        host.lock().unwrap().calls,
+        vec![1, 2],
+        "only the unknown import and the first GetThreadId cross"
+    );
+    let word = engine.read_guest(CTX + 4, 4);
+    assert_eq!(
+        u32::from_le_bytes(word.try_into().unwrap()),
+        7,
+        "cull mode stored by the fast path"
+    );
+    assert_eq!(engine.imports_total(), 4, "fast imports still count as imports");
+    assert_eq!(engine.guest_stats()[13], 2, "two fast imports");
+}
+
+#[test]
+fn fast_import_on_a_code_page_falls_back() {
+    // The context sits in the page the entry code was fetched from:
+    // the store would touch a code page, so the host path runs.
+    let (engine, host) = fast_engine(BASE + 0x40);
+    let main = engine
+        .spawn_main(BASE, BASE + 0x3_0000, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
+    assert_eq!(
+        scheduler.run_frames(u64::MAX, 10_000),
+        RunReport::Finished(0x777)
+    );
+    assert_eq!(
+        host.lock().unwrap().calls,
+        vec![0, 1, 2],
+        "the setter crossed to the host"
+    );
+    assert_eq!(engine.guest_stats()[13], 1, "only the cached GetThreadId was fast");
 }

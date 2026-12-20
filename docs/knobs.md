@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-488 knobs.
+489 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -107,6 +107,7 @@ during boot.
 | `VITARS_DYNARMIC_DIR` | src/vitars-dynarmic/build.rs | - |
 | `VITARS_EAGER_FILES` | src/vitars-desktop/src/retail.rs | Load, decrypt, link, and stand up the title in `dir` for live execution over the shared `input` cell (or a playbook run, which owns the pad). |
 | `VITARS_FAST_FORWARD` | src/vitars-core/src/hle/media/sce_audio.rs | The host wall clock in microseconds when `sceAudioOutOutput` should pace on it (see [`out_output`]), else `None`: no clock installed, `VITARS_AUDIO_WALL=0`, or the run is still below `VITARS_FAST_FORWARD` (a fast-forward is not real time by definition). |
+| `VITARS_FAST_IMPORTS` | src/vitars-dynarmic/src/engine.rs | Whether trivial imports are answered in the engine, without the host lock (`VITARS_FAST_IMPORTS=0` is the arm back to dispatching every import through the host). |
 | `VITARS_FIBER_RUNNER_PRIORITY` | src/vitars-core/src/host/host_calls.rs | OFF by default; `VITARS_FIBER_RUNNER_PRIORITY=1` turns it on. |
 | `VITARS_FIND_WORD` | src/vitars-native/tests/retail_boot_probe.rs | The span `VITARS_FIND_WORD` searches: from the image base up through the guest heap. |
 | `VITARS_FORCE_READY` | src/vitars-native/tests/retail_boot_probe.rs | - |

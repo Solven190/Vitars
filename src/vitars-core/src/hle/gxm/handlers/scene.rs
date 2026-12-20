@@ -698,14 +698,17 @@ pub(in crate::vita) fn set_uniform_data_f(ctx: &mut GuestCtx, st: &mut VitaState
     // guest access from the host is a boundary crossing in the browser, and the sampled
     // host-call table read this handler at w25 per call, ~120 calls a frame on a football
     // title - a matrix at a time, sixteen reads and sixteen writes for 64 bytes.
+    // The source snapshot is the one allocation left: it is what makes
+    // an overlapping source/destination copy read the old bytes, and
+    // the non-half path writes it straight through. Components past a
+    // short source read as zero, exactly as the materialised values
+    // did - `src_component` is that rule, shared by every consumer below.
     let n = component_count as usize;
     let src = ctx.read_bytes(source, n * 4);
-    let values: Vec<f32> = (0..n)
-        .map(|i| {
-            src.get(i * 4..i * 4 + 4)
-                .map_or(0.0, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        })
-        .collect();
+    let src_component = |i: usize| {
+        src.get(i * 4..i * 4 + 4)
+            .map_or(0.0, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
     // Faithful copy into the reserved buffer (in case the guest reads it back, and because a
     // recompiled shader reads this buffer verbatim).
     let first = base * if half { 2 } else { 1 } + component_offset;
@@ -718,10 +721,10 @@ pub(in crate::vita) fn set_uniform_data_f(ctx: &mut GuestCtx, st: &mut VitaState
             let hi_word = (first + n as u32 - 1) / 2;
             let addr = uniform_buffer + lo_word * 4;
             let mut words = ctx.read_bytes(addr, ((hi_word - lo_word + 1) * 4) as usize);
-            for (i, v) in values.iter().enumerate() {
+            for i in 0..n {
                 let component = first + i as u32;
                 let at = ((component / 2 - lo_word) * 4) as usize;
-                let h = f32_to_half(*v).to_le_bytes();
+                let h = f32_to_half(src_component(i)).to_le_bytes();
                 if at + 4 <= words.len() {
                     let half_at = at + if component.is_multiple_of(2) { 0 } else { 2 };
                     words[half_at..half_at + 2].copy_from_slice(&h);
@@ -730,11 +733,29 @@ pub(in crate::vita) fn set_uniform_data_f(ctx: &mut GuestCtx, st: &mut VitaState
             ctx.write_bytes(addr, &words);
         }
     } else {
-        let bytes: Vec<u8> = values
-            .iter()
-            .flat_map(|v| v.to_bits().to_le_bytes())
-            .collect();
-        ctx.write_bytes(uniform_buffer + first * 4, &bytes);
+        // The source bytes ARE the destination bytes (a component is
+        // one f32 word either side), so they go straight through; a
+        // short source's missing tail is the zeros the materialised
+        // values used to supply, bounded by what guest memory can
+        // actually receive.
+        let dest = uniform_buffer + first * 4;
+        // A source ending mid-component supplies that component as
+        // zero whole, as the materialised values did; only whole
+        // components copy through.
+        let whole = src.len() & !3;
+        ctx.write_bytes(dest, &src[..whole]);
+        if whole < n * 4 && dest >= ctx.base {
+            let limit = u64::from(ctx.base) + ctx.mem.len() as u64;
+            let writable = limit.saturating_sub(u64::from(dest)) as usize;
+            let mut tail = (n * 4).min(writable).saturating_sub(whole);
+            let mut at = dest.wrapping_add(whole as u32);
+            while tail > 0 {
+                let chunk = tail.min(64);
+                ctx.write_bytes(at, &[0u8; 64][..chunk]);
+                at = at.wrapping_add(chunk as u32);
+                tail -= chunk;
+            }
+        }
     }
     report_uniform_write(
         ctx,
@@ -743,7 +764,8 @@ pub(in crate::vita) fn set_uniform_data_f(ctx: &mut GuestCtx, st: &mut VitaState
         base,
         component_offset,
         half,
-        &values,
+        &src,
+        n,
         source,
     );
     tracing::trace!(
@@ -757,9 +779,9 @@ pub(in crate::vita) fn set_uniform_data_f(ctx: &mut GuestCtx, st: &mut VitaState
         "setUniformDataF"
     );
     if half {
-        st.set_uniform_halves(ctx, base * 2 + component_offset, &values);
+        st.set_uniform_halves(ctx, base * 2 + component_offset, &src, n);
     } else {
-        st.set_uniforms(ctx, base + component_offset, &values);
+        st.set_uniforms(ctx, base + component_offset, &src, n);
     }
     ctx.ret(0);
 }
@@ -786,7 +808,8 @@ pub(in crate::vita) fn report_uniform_write(
     base: u32,
     component_offset: u32,
     half: bool,
-    values: &[f32],
+    src: &[u8],
+    count: usize,
     // The guest address the values were READ FROM, which is where the next question goes: a
     // uniform whose VALUE is wrong was handed that value by whoever filled this struct, and a
     // store watch cannot be pointed at it without the address. The write DESTINATION is already
@@ -816,12 +839,12 @@ pub(in crate::vita) fn report_uniform_write(
         }
         (a, n)
     });
-    if (addrs.is_empty() && names.is_empty()) || values.is_empty() {
+    if (addrs.is_empty() && names.is_empty()) || count == 0 {
         return;
     }
     // The byte range this call touched, in the buffer's own addressing.
     let first = base * if half { 2 } else { 1 } + component_offset;
-    let last = first + values.len() as u32 - 1;
+    let last = first + count as u32 - 1;
     let (lo, hi) = match half {
         true => (buffer + (first / 2) * 4, buffer + (last / 2) * 4 + 3),
         false => (buffer + first * 4, buffer + last * 4 + 3),
@@ -841,6 +864,14 @@ pub(in crate::vita) fn report_uniform_write(
     {
         return;
     }
+    // Materialised only here, on the watch's rare hit: the handler
+    // itself moves source bytes, not values.
+    let values: Vec<f32> = (0..count)
+        .map(|i| {
+            src.get(i * 4..i * 4 + 4)
+                .map_or(0.0, |b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        })
+        .collect();
     // At WARN on `vitars::gxm`, not `eprintln!`: a browser has no stderr the panel can show,
     // and this watch exists to be read on the engine where the write happens.
     tracing::warn!(

@@ -269,6 +269,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
             mem_bytes,
             &extern_pairs,
             &[],
+            &[],
             thumb,
             host.clone(),
             dynarmic_quantum_ticks(quantum_fuel),
@@ -330,6 +331,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
             linked.mem_bytes,
             &externs,
             &redirects,
+            &linked.imports,
             true,
             host.clone(),
             ticks,
@@ -514,7 +516,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
 
     /// Cumulative guest-execution counters for the frame
     /// timing split; see the engine's `guest_stats`.
-    pub fn guest_stats(&self) -> [u64; 13] {
+    pub fn guest_stats(&self) -> [u64; 14] {
         self.inner.engine().guest_stats()
     }
 

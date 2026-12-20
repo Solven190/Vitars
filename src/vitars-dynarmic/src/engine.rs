@@ -55,6 +55,7 @@ use std::sync::{Arc, Mutex};
 
 use vitars_core::host_calls::{GuestMemory as RuntimeMemory, SliceMemory, dirty_runs_from_pages};
 use vitars_core::sched::{FiberEnd, GuestEngine, GuestThread, Stop, ThreadHandle, ThreadStep};
+use vitars_core::vita::fast_imports::{self, FastImport};
 use vitars_core::{ImportDispatch, Reentry, SvcOutcome};
 
 use crate::backend::{
@@ -468,6 +469,11 @@ struct GuestStats {
     maintenance_exits: AtomicU64,
     isb_exits: AtomicU64,
     run_exits: AtomicU64,
+    /// Imports answered in the engine without the host lock (see
+    /// `vitars_core::vita::fast_imports`): the share of the import
+    /// count that never crossed, so the frame line can split host
+    /// calls from fast ones instead of reading a drop as less work.
+    fast_imports: AtomicU64,
 }
 
 struct Shared<H> {
@@ -494,6 +500,10 @@ struct Shared<H> {
     dirty: DirtyTracker,
     externs: TrapMap<u32>,
     redirects: TrapMap<(u32, bool)>,
+    /// Per-import-index fast form, built at construction from the
+    /// import NIDs; empty when `VITARS_FAST_IMPORTS=0` or the caller
+    /// supplied no NIDs, which is the host path for everything.
+    fast_imports: Vec<Option<FastImport>>,
     thumb_entries: bool,
     handles: Mutex<Vec<JitHandle>>,
     /// Finished threads' backends, code cache warm, for the next spawn.
@@ -950,9 +960,9 @@ impl<H> DynarmicEngine<H> {
     /// writer (guest, host, maintenance), data callbacks,
     /// invalidation ranges, invalidation bytes, whole
     /// cache clears, cache-maintenance exits, ISB exits,
-    /// backend runs, thread spawns. Atomics only; no
-    /// lock is taken.
-    pub fn guest_stats(&self) -> [u64; 13] {
+    /// backend runs, thread spawns, fast imports. Atomics
+    /// only; no lock is taken.
+    pub fn guest_stats(&self) -> [u64; 14] {
         let stats = &self.shared.stats;
         [
             stats.code_fetches.load(Ordering::Relaxed),
@@ -968,6 +978,7 @@ impl<H> DynarmicEngine<H> {
             stats.isb_exits.load(Ordering::Relaxed),
             stats.run_exits.load(Ordering::Relaxed),
             self.shared.spawn_count.load(Ordering::Relaxed),
+            stats.fast_imports.load(Ordering::Relaxed),
         ]
     }
 
@@ -1045,6 +1056,14 @@ impl<H> DynarmicEngine<H> {
     }
 }
 
+/// Whether trivial imports are answered in the engine, without the
+/// host lock (`VITARS_FAST_IMPORTS=0` is the arm back to dispatching
+/// every import through the host). Read once at engine construction,
+/// so set it before the run starts.
+fn fast_imports_enabled() -> bool {
+    vitars_core::knobs::flag_or("VITARS_FAST_IMPORTS", true)
+}
+
 impl<H: ImportDispatch> DynarmicEngine<H> {
     /// Stand up shared guest memory seeded with `code` at `base`.
     /// `externs` maps import stub address to dense import index;
@@ -1060,6 +1079,9 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
     /// one aligned word (2 bytes apart, where no single fetch word
     /// can trap both in both modes), or a stub inside the return
     /// sentinel's word. Import indices have no width limit.
+    /// `import_nids` is the `(library_nid, func_nid)` pair per dense
+    /// import index (the linker's `imports`); it only builds the
+    /// fast-import table, and an empty slice disables that table.
     /// `thumb_entries` says every thread entry (spawn, main, entry
     /// sequence) starts in Thumb state even when its address is even:
     /// the retail linker and host strip the Thumb bit from entry
@@ -1074,6 +1096,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         mem_bytes: u32,
         externs: &[(u32, u32)],
         redirects: &[(u32, u32, bool)],
+        import_nids: &[(u32, u32)],
         thumb_entries: bool,
         host: Arc<Mutex<H>>,
         quantum_ticks: u64,
@@ -1151,6 +1174,22 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         } else {
             None
         };
+        let fast_table: Vec<Option<FastImport>> = if fast_imports_enabled() {
+            import_nids
+                .iter()
+                .map(|&(_, func_nid)| fast_imports::fast_import(func_nid))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let fast_count = fast_table.iter().filter(|spec| spec.is_some()).count();
+        if fast_count > 0 {
+            tracing::info!(
+                target: "vitars::status",
+                "dynarmic: {fast_count} of {} imports take the fast path",
+                import_nids.len()
+            );
+        }
         Some(Self {
             shared: Arc::new(Shared {
                 host,
@@ -1163,6 +1202,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 base,
                 externs: extern_map,
                 redirects: redirect_map,
+                fast_imports: fast_table,
                 thumb_entries,
                 handles: Mutex::new(Vec::new()),
                 backend_pool: Mutex::new(Vec::new()),
@@ -1194,6 +1234,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             mem_bytes,
             externs,
             redirects,
+            &[],
             false,
             host,
             DEFAULT_QUANTUM_TICKS,
@@ -1354,6 +1395,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             seeded_tp: tls_base,
             tp_change_logged: false,
             last_import: None,
+            thread_id_cache: None,
         })
     }
 }
@@ -1412,6 +1454,12 @@ pub struct DynarmicThread<H> {
     /// Last import dispatched on this thread, `(index, lr)`, named
     /// in a fault report so the death can be tied to a service.
     last_import: Option<(u32, u32)>,
+    /// The id `sceKernelGetThreadId` last reported on this thread,
+    /// for its fast form. Dropped at every resume boundary and after
+    /// every host-path dispatch: the fiber mapping behind the answer
+    /// can only observably change at those points (see
+    /// `FastImport::ThreadId`).
+    thread_id_cache: Option<u32>,
 }
 
 struct CallFrame {
@@ -1507,6 +1555,50 @@ impl<H: ImportDispatch> DynarmicThread<H> {
         }
         let mut vfp = [0u32; 16];
         vfp.copy_from_slice(&backend.state().ext_regs[..16]);
+        // The fast path: a trivial import answered here, before the
+        // host lock, with the handler's exact stores and return (see
+        // `vitars_core::vita::fast_imports` for the contract and what
+        // it deliberately does not reproduce). A plan that would land
+        // a store on a code page falls back whole, before any store,
+        // so compiled-code invalidation stays the host path's job.
+        let spec = self
+            .shared
+            .fast_imports
+            .get(index as usize)
+            .copied()
+            .flatten();
+        if let Some(spec) = spec
+            && let Some(plan) = fast_imports::plan(
+                spec,
+                &regs,
+                &vfp,
+                mem_bytes,
+                self.shared.base,
+                self.thread_id_cache,
+            )
+            && !plan.writes[..plan.write_count].iter().any(|&(addr, _)| {
+                fast_imports::store_offset(addr, self.shared.base, mem_bytes.len()).is_some()
+                    && touches_code_page(&self.shared.code_pages, self.shared.base, addr, 4)
+            })
+        {
+            for &(addr, value) in &plan.writes[..plan.write_count] {
+                if let Some(off) =
+                    fast_imports::store_offset(addr, self.shared.base, mem_bytes.len())
+                {
+                    // The host write's own side effects, in its order:
+                    // the bytes, then the dirty stamp.
+                    mem_bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
+                    self.shared.dirty.stamp_range(off, 4);
+                }
+            }
+            regs[0] = plan.ret;
+            backend.state_mut().regs = regs;
+            self.shared
+                .stats
+                .fast_imports
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(SvcOutcome::Continue);
+        }
         let outcome = {
             let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
             host.set_current_thread(self.thid);
@@ -1521,6 +1613,15 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             // the service wrote into a code page are stale.
             self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
             outcome
+        };
+        // A host-path answer refreshes the thread-id cache; any other
+        // host dispatch drops it, because a host call is where the
+        // fiber mapping behind the answer can move.
+        self.thread_id_cache = match spec {
+            Some(FastImport::ThreadId) if matches!(outcome, SvcOutcome::Continue) => {
+                Some(regs[0])
+            }
+            _ => None,
         };
         let state = backend.state_mut();
         state.regs = regs;
@@ -1592,6 +1693,10 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
         if self.finished || self.backend.is_none() {
             return ThreadStep::Finished(FiberEnd::Returned(0));
         }
+        // The thread-id cache does not survive a scheduler boundary:
+        // another thread may have moved this thread's fiber mapping
+        // while it was not running.
+        self.thread_id_cache = None;
         // Context switch: drop any load-exclusive record, exactly
         // as the old engine's per-resume monitor clear. Exits inside
         // the resume (imports, guest calls, hints that continue) do
