@@ -1065,7 +1065,7 @@ pub(crate) struct VulkanGfx {
     scenes_logged: bool,
     /// Last present shape logged, so a black frame names
     /// its path and targets once per distinct shape.
-    present_shape_logged: Option<String>,
+    present_shape_logged: Option<u64>,
     drawn_logged: bool,
     malformed_logged: bool,
     pending_error: Option<String>,
@@ -1199,6 +1199,74 @@ impl VulkanGfx {
             // composite blended to black, a depth store
             // aliasing it and a binding naming the wrong
             // surface, which the target list alone cannot.
+            // Cheap signature first: formatting the shape
+            // every fresh present cost unaccounted present
+            // time; only a changed signature formats it.
+            let mut sig = 0xcbf29ce484222325u64;
+            let mut mix = |v: u64| {
+                sig ^= v;
+                sig = sig.wrapping_mul(0x100000001b3);
+            };
+            mix(display.0 as u64);
+            mix(display.1 as u64);
+            mix(cpu_frame.is_some() as u64);
+            mix(path as u64);
+            for scene in scenes.iter().take(16) {
+                mix(scene.draws.len() as u64);
+                mix(scene.multisample as u64);
+                mix(scene.completed_early as u64);
+                if let Some(color) = &scene.color {
+                    mix(color.data_addr as u64);
+                    mix(color.width as u64);
+                    mix(color.height as u64);
+                    mix(color.stride_pixels as u64);
+                    mix(color.format as u64);
+                    mix(color.gamma as u64);
+                    mix(color.scale_mode as u64);
+                }
+                if let Some(depth) = &scene.depth {
+                    mix(depth.depth_addr as u64);
+                    mix(depth.zls_control as u64);
+                }
+            }
+            if let Some(scene) = scenes.last() {
+                if let Some(depth) = &scene.depth {
+                    mix(depth.stencil_addr as u64);
+                    mix(depth.load_addr as u64);
+                    mix(depth.background_depth as u64);
+                    mix(depth.background_control as u64);
+                }
+                for draw in scene.draws.iter().take(24) {
+                    mix(draw.blend.color_mask as u64);
+                    mix(draw.blend.color_func as u64);
+                    mix(draw.blend.alpha_func as u64);
+                    mix(draw.blend.color_src as u64);
+                    mix(draw.blend.alpha_src as u64);
+                    mix(draw.blend.color_dst as u64);
+                    mix(draw.blend.alpha_dst as u64);
+                    let state = &draw.render_state;
+                    mix(state.front_depth_func as u64);
+                    mix(state.front_depth_write as u64);
+                    mix(state.front_stencil_func as u64);
+                    mix(state.front_stencil_ref as u64);
+                    mix(state.cull_mode as u64);
+                    mix(state.viewport[4].to_bits() as u64);
+                    mix(state.viewport[5].to_bits() as u64);
+                    for tex in draw.textures.iter().chain(draw.vertex_textures.iter()) {
+                        mix(tex.unit as u64);
+                        mix(tex.data_addr as u64);
+                        mix(tex.width as u64);
+                        mix(tex.height as u64);
+                        mix(tex.base_format as u64);
+                        mix(tex.swizzle as u64);
+                        mix(tex.gamma as u64);
+                        mix(tex.stride as u64);
+                        mix(tex.faces as u64);
+                        mix(tex.levels as u64);
+                    }
+                }
+            }
+            if self.present_shape_logged != Some(sig) {
             let final_detail = scenes.last().map(|scene| {
                 let mut blends: Vec<String> = Vec::new();
                 let mut bindings: Vec<String> = Vec::new();
@@ -1318,9 +1386,8 @@ impl VulkanGfx {
                     .join("; "),
                 final_detail.unwrap_or_default()
             );
-            if self.present_shape_logged.as_deref() != Some(&shape) {
-                tracing::info!(target: "vitars::gxm", "{shape}");
-                self.present_shape_logged = Some(shape);
+            tracing::info!(target: "vitars::gxm", "{shape}");
+            self.present_shape_logged = Some(sig);
             }
         }
         // The retained picture is already on screen at this size: the
