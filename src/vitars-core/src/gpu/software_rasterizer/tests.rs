@@ -228,6 +228,73 @@ mod geometry_tests {
     }
 
     #[test]
+    fn recompiled_ndc_quad_with_large_bank_is_not_mvp() {
+        // A post/composite quad: positions already clip-space, parameter bank
+        // sixteen floats. Bank size alone must not make it MVP space, or the
+        // sticky guest cull mode culls the whole quad.
+        let quad = [
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+        ];
+        let mut d = located_draw([0.0; 3], &quad, [0.25; 16]);
+        d.indices = [0u16, 1, 2, 0, 2, 3]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<u8>>()
+            .into();
+        d.index_count = 6;
+        assert!(matches!(
+            interpret_draw_for(&d, true).space,
+            Space::Ndc
+        ));
+        // Fixed-function placement keeps the bank-size heuristic.
+        assert!(matches!(
+            interpret_draw_for(&d, false).space,
+            Space::Mvp(_)
+        ));
+        // Object-space positions stay MVP even when recompiled.
+        let mesh = [
+            [-2.0, -2.0, 0.0],
+            [2.0, -2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [-2.0, 2.0, 0.0],
+        ];
+        let mut d = located_draw([0.0; 3], &mesh, [0.25; 16]);
+        d.indices = [0u16, 1, 2, 0, 2, 3]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<u8>>()
+            .into();
+        d.index_count = 6;
+        assert!(matches!(
+            interpret_draw_for(&d, true).space,
+            Space::Mvp(_)
+        ));
+        // A pixel-space post quad (depth write off) is likewise not MVP.
+        let pixels = [
+            [0.0, 0.0, 0.0],
+            [720.0, 0.0, 0.0],
+            [720.0, 408.0, 0.0],
+            [0.0, 408.0, 0.0],
+        ];
+        let mut d = located_draw([0.0; 3], &pixels, [0.25; 16]);
+        d.indices = [0u16, 1, 2, 0, 2, 3]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<u8>>()
+            .into();
+        d.index_count = 6;
+        std::sync::Arc::make_mut(&mut d.render_state).front_depth_write =
+            SCE_GXM_DEPTH_WRITE_DISABLED;
+        assert!(matches!(
+            interpret_draw_for(&d, true).space,
+            Space::Ndc
+        ));
+    }
+
+    #[test]
     fn locate_groups_draws_by_placement_and_projects_them() {
         // An MVP that just translates z into w, so a vertex at z=1 lands at the centre
         // of the raster: the projection is exercised without inventing a camera.

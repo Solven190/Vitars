@@ -3351,6 +3351,41 @@ pub(super) fn positions_are_ndc(d: &Draw, layout: &Layout) -> bool {
     inside && spans
 }
 
+/// Indexed variant of [`positions_are_ndc`] for small draws: a fullscreen/post quad
+/// whose uniform bank reaches sixteen floats is not an MVP draw, however large its
+/// parameter bank. Bounded to 64 indices so geometry never pays the walk.
+pub(super) fn indexed_positions_are_ndc(d: &Draw, layout: &Layout) -> bool {
+    let count = d.index_count as usize;
+    if !(3..=64).contains(&count) {
+        return false;
+    }
+    let stride = d.vertex_stride.max(1) as usize;
+    let nverts = d.vertices.len() / stride;
+    let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    for i in 0..count {
+        let v = index_at(d, i);
+        if v >= nverts {
+            return false;
+        }
+        let v = decode_vertex(d, layout, v);
+        for k in 0..2 {
+            if !v.pos[k].is_finite() {
+                return false;
+            }
+            lo[k] = lo[k].min(v.pos[k]);
+            hi[k] = hi[k].max(v.pos[k]);
+        }
+    }
+    let inside = lo.iter().chain(hi.iter()).all(|c| c.abs() <= 1.001);
+    let ndc = inside && (hi[0] - lo[0]) >= 0.5 && (hi[1] - lo[1]) >= 0.5;
+    // Pixel-space fullscreen quad: origin-anchored, panel-sized span.
+    let pixel = lo.iter().all(|c| *c >= -0.001)
+        && hi.iter().all(|c| *c <= 4096.0)
+        && (hi[0] - lo[0]) >= 32.0
+        && (hi[1] - lo[1]) >= 32.0;
+    ndc || pixel
+}
+
 /// Recover a draw's [`DrawInterp`] the same way for both render paths.
 pub(super) fn interpret_draw(d: &Draw) -> DrawInterp {
     interpret_draw_for(d, false)
@@ -3372,7 +3407,12 @@ pub(super) fn interpret_draw_for(d: &Draw, recompiled: bool) -> DrawInterp {
     // Recover the draw's coordinate space (see `Space`). A 4x4 MVP uniform is the 3D
     // cube path (depth-tested, opaque). Otherwise a 2D draw: a texcoord marks a
     // pixel-space sprite, a bare position is an NDC fullscreen pass.
-    let space = if d.uniforms.len() >= 16 {
+    // On the recompiled path space only gates culling: a small NDC quad is a
+    // fullscreen pass even when its parameter bank reaches sixteen floats, and
+    // the sticky guest cull mode must not cull it.
+    let space = if recompiled && indexed_positions_are_ndc(d, &layout) {
+        Space::Ndc
+    } else if d.uniforms.len() >= 16 {
         let mut m = [0f32; 16];
         m.copy_from_slice(&d.uniforms[..16]);
         Space::Mvp(m)
