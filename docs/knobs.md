@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-484 knobs.
+485 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -53,6 +53,7 @@ during boot.
 | `VITARS_CLOCK_EVERY` | src/vitars-desktop/src/session.rs | `VITARS_CLOCK_EVERY=<frames>`: every that many guest frames, one line of how far the GAME clock, the WALL and the SOUND moved over the window. |
 | `VITARS_CLOCK_TRACE` | src/vitars-core/src/kernel/sched.rs | - |
 | `VITARS_CLOCK_WALL_STEP_MS` | src/vitars-core/src/kernel/state_clock.rs | `VITARS_CLOCK_WALL_STEP_MS` sets the clamp (default 12). |
+| `VITARS_CODE_CACHE_MB` | src/vitars-native/src/threaded.rs | The Dynarmic code cache a backend gets: `VITARS_CODE_CACHE_MB` clamped to the backend's own bounds, else its 32 MiB default. |
 | `VITARS_CODE_RANGE` | src/vitars-core/src/hle/dispatch.rs | The guest code range scanned for the game-level caller in [`dispatch`] (env `VITARS_CODE_RANGE=lo-hi`, hex). |
 | `VITARS_COMPACT_SPARSE` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_COMPACT_SPARSE=0` is the NEGATIVE CONTROL for the compaction: the `min..=max` window for every draw, which is what this path did before. |
 | `VITARS_CONSOLE` | src/vitars-frontend/src/settings.rs | The `VITARS_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
@@ -331,7 +332,7 @@ during boot.
 | `VITARS_JPEG_BENCH` | src/vitars-core/src/hle/media/jpeg.rs | `VITARS_JPEG_BENCH=<path to a .jpg>` selects the image. |
 | `VITARS_LATE_RETIRE_SUPERSEDED` | src/vitars-core/src/capture/capture.rs | `VITARS_LATE_RETIRE_SUPERSEDED=0`: the arm back for [`Capture::retire_oldest_untaken_frame`] - retire every resolved scene of an old untaken frame and keep every pending one. |
 | `VITARS_LINK_NO_BODY_MEMO` | src/vitars-shader/src/link/mod.rs | A stage body's WGSL text, emitted once per distinct program blob: the text is a function of the program alone, and a title links each program into many pairs (22% of a link was this emission, repeated for every pair). |
-| `VITARS_LINK_NO_MEMO` | src/vitars-shader/src/link/mod.rs | A TRANSLATION IS A FUNCTION OF ITS INPUTS, SO IT IS DONE ONCE AND AHEAD WHEN IT CAN BE. |
+| `VITARS_LINK_NO_MEMO` | src/vitars-shader/src/link/mod.rs | - |
 | `VITARS_LINK_NO_RC_MEMO` | src/vitars-shader/src/link/mod.rs | A program's decode, done once per distinct blob. |
 | `VITARS_LINK_OLD_F16` | src/vitars-shader/src/link/emit.rs | Whether `expr` can only ever hold a value that is ALREADY exactly a 16-bit float, so the store rounding it would round nothing. |
 | `VITARS_LINK_OLD_PARSE` | src/vitars-shader/src/link/emit.rs | Split `line` into the store it performs, if it is one of the recognised shapes, and the right-hand text that store did not account for. |
