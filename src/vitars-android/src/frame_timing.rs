@@ -103,7 +103,7 @@ pub(crate) struct FrameTiming {
     skipped: u32,
     scenes: u32,
     guest: Duration,
-    guest_work: (u64, u64, u64, [u64; 5]),
+    guest_work: (u64, u64, u64, [u64; 5], [u64; 5]),
     build: Duration,
     draw: Duration,
     finish: Duration,
