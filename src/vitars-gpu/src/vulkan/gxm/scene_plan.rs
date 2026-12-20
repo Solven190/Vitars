@@ -1201,6 +1201,22 @@ impl GxmSceneRenderer {
                         (texture, key)
                     }
                     None => {
+                        // A linked unit the capture left unbound while
+                        // it bound others is a silent black path: name
+                        // it once per shape instead of painting zero.
+                        note_once_bit(
+                            (stage as u32 * 32 + (*unit as u32).min(31)) % 64,
+                            || {
+                                let captured: Vec<String> = bound_textures
+                                    .iter()
+                                    .map(|t| t.unit.to_string())
+                                    .collect();
+                                format!(
+                                    "dummy texture bound: stage {stage} linked unit {unit} draw {draw_index} captured units [{}]",
+                                    captured.join(",")
+                                )
+                            },
+                        );
                         let texture = plan_dummy_texture(planned, *cube_sampler)?;
                         let key = SamplerKey {
                             min_linear: false,
@@ -1485,6 +1501,7 @@ impl GxmSceneRenderer {
                 cube: false,
                 format: sample_format,
                 source: Vec::new(),
+                source_len: 0,
                 source_id: None,
                 copies: Vec::new(),
                 depth_sample: None,
@@ -1673,6 +1690,7 @@ impl GxmSceneRenderer {
                 cube: false,
                 format: sample_format,
                 source: Vec::new(),
+                source_len: 0,
                 source_id: None,
                 copies: Vec::new(),
                 depth_sample: None,
@@ -1791,7 +1809,7 @@ impl GxmSceneRenderer {
             // hash of identity inputs, not a proof of
             // equal pixels.
             let existing = &planned.textures[index];
-            let mut held_len = (!existing.source.is_empty()).then_some(existing.source.len());
+            let mut held_len = (existing.source_len != 0).then_some(existing.source_len);
             let identity_hit = existing
                 .source_id
                 .as_ref()
@@ -1896,6 +1914,7 @@ impl GxmSceneRenderer {
                 cube: shape.cube,
                 format: shape.format,
                 source: Vec::new(),
+                source_len: held_len,
                 source_id: Some(texture.rgba.clone()),
                 copies: Vec::new(),
                 depth_sample: None,
@@ -1979,7 +1998,8 @@ impl GxmSceneRenderer {
             layers: shape.layers,
             cube: shape.cube,
             format: shape.format,
-            source: texture.rgba.to_vec(),
+            source: if texture.rgba.has_decode_id() { Vec::new() } else { texture.rgba.to_vec() },
+            source_len: texture.rgba.len(),
             source_id: Some(texture.rgba.clone()),
             copies,
             depth_sample: None,
@@ -2104,6 +2124,7 @@ impl GxmSceneRenderer {
             cube: false,
             format: sample_format,
             source: Vec::new(),
+            source_len: 0,
             source_id: None,
             copies: Vec::new(),
             depth_sample: None,

@@ -189,10 +189,19 @@ pub(super) fn chain_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
                     named.join(",")
                 }
             };
+            let sa_lanes = |bytes: &[u8]| {
+                let lanes: Vec<u32> = bytes
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                let nonzero = lanes.iter().filter(|lane| **lane != 0).count();
+                format!("{nonzero}/{} first{:x?}", lanes.len(), &lanes[..lanes.len().min(4)])
+            };
             lines.push(format!(
                 "scene {scene_index} draw {draw_index}: pair {:016x} fprog {:#x} frag-enabled {} \
                  blend {:?} depth func {} write {} bias {:?} cull {} two-sided {} \
-                 stencil-front {:?} stencil-back {:?} indices {} prim {} frag-bind [{}] vert-bind [{}]",
+                 stencil-front {:?} stencil-back {:?} indices {} prim {} viewport {:?} enable {:#x} clip {:#x}{:?} \
+                 frag-sa {} vert-sa {} frag-bind [{}] vert-bind [{}]",
                 pair_id(&gxp.vprog, &gxp.fprog),
                 gxp.fprog_header,
                 gxp.fragment_program_enabled,
@@ -206,6 +215,12 @@ pub(super) fn chain_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
                 &gxp.stencil[7..],
                 gxp.index_count,
                 gxp.primitive,
+                draw.viewport,
+                draw.viewport_enable,
+                draw.region_clip.mode,
+                draw.region_clip.rect,
+                sa_lanes(&gxp.frag_sa),
+                sa_lanes(&gxp.vert_sa),
                 bindings(&gxp.textures),
                 bindings(&gxp.vertex_textures),
             ));

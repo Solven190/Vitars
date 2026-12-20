@@ -612,6 +612,8 @@ impl Texels {
     /// Whether both handles name the one decode: the bytes are
     /// immutable once produced, so identity proves equality
     /// without comparing a whole texture.
+    pub fn has_decode_id(&self) -> bool { self.0.decode_id != 0 }
+
     pub fn same_decode(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
             || (self.0.decode_id != 0 && self.0.decode_id == other.0.decode_id)

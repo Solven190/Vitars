@@ -101,17 +101,18 @@ pub(crate) fn secondary_attr_init(
             if src.bank != Bank::SecondaryAttr {
                 continue;
             }
-            // A texture sample's SECOND source is the SAMPLER, not data: it names the four
-            // texture-control words describing the texture, which live above the default
-            // uniform buffer by construction. The unit is resolved from the container's own
-            // texture-control table at decode, so those registers are never read as uniforms -
-            // counting them makes a shader look like it reads past its buffer, and the read
-            // channels here are the COORDINATE's count, which says nothing about the sampler.
-            if matches!(instr.op, Op::Tex { .. } | Op::TexGather { .. }) && i == 1 {
-                continue;
-            }
+            // A texture sample's second source, when present, is its LOD/bias operand:
+            // the sampler itself is resolved at decode and never enters `srcs`. Its
+            // channel count is its own, not the coordinate count `read` carries.
+            let channels: [bool; 4] = match (i, instr.op) {
+                (1, Op::Tex { lod: crate::ir::TexLod::Bias | crate::ir::TexLod::Level, .. }) => {
+                    [true, false, false, false]
+                }
+                (1, Op::Tex { lod: crate::ir::TexLod::Gradient, .. }) => [true; 4],
+                _ => read,
+            };
             for c in 0..4 {
-                if !read[c] {
+                if !channels[c] {
                     continue;
                 }
                 let Some((reg, _)) = instr.source_register(src, c) else {
@@ -324,14 +325,29 @@ pub(crate) fn secondary_attr_init(
                         .collect();
                 let lits: Vec<String> =
                     program.literals.iter().map(|(r, _)| format!("sa[{r}]")).collect();
+                let containers: Vec<String> = program
+                    .containers
+                    .iter()
+                    .map(|c| format!("{}@{}x{}", c.index, c.base_sa, c.size_regs))
+                    .collect();
+                let controls: Vec<String> = program
+                    .texture_control
+                    .iter()
+                    .map(|(b, u)| format!("sa[{b}]unit{u}"))
+                    .collect();
                 let provenance = format!(
-                    "it is {} by the secondary program, and the read is {}; SA-carried extent sa[0..{uniform_regs}), container literals at [{}], memory windows [{}]",
+                    "it is {} by the secondary program, and the read is {}; SA-carried extent sa[0..{uniform_regs}), header default {} secondary regs {} sa-base-from-container {}, containers [{}], texture-control [{}], container literals at [{}], memory windows [{}]",
                     if written.contains(&reg) { "WRITTEN" } else { "never written" },
                     if needed_strict.contains(&reg) {
                         "IN THE SECONDARY itself, ahead of any write that covers it"
                     } else {
                         "in the primary"
                     },
+                    program.default_uniform_regs,
+                    program.secondary_reg_count,
+                    program.sa_base_from_container,
+                    containers.join(" "),
+                    controls.join(" "),
                     lits.join(" "),
                     windows.join(" "),
                 );

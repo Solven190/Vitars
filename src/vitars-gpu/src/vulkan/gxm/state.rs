@@ -887,6 +887,7 @@ pub(super) struct PlannedTexture {
     /// Empty for a depth conversion, whose dedupe names its spec
     /// and source image instead.
     pub(super) source: Vec<u8>,
+    pub(super) source_len: usize,
     /// The decode `source` came from, when it came from one:
     /// a repeat bind of the same decode dedupes by identity
     /// instead of comparing the whole texture again.
@@ -1200,6 +1201,7 @@ pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> Plan
         cube,
         format: vk::Format::R8G8B8A8_UNORM,
         source: vec![0; 4],
+        source_len: 4,
         source_id: None,
         copies,
         depth_sample: None,

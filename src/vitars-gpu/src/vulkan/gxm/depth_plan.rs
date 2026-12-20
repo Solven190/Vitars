@@ -177,6 +177,7 @@ impl GxmSceneRenderer {
             cube: false,
             format,
             source: Vec::new(),
+            source_len: 0,
             source_id: None,
             copies: Vec::new(),
             depth_sample: Some(DepthSamplePlan {
