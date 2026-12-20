@@ -90,6 +90,49 @@ fn bucket_buffer(bytes: u64) -> u64 {
     bytes.checked_next_power_of_two().unwrap_or(bytes)
 }
 
+/// Descriptor and set counts bucketed like buffers, so
+/// draw-count jitter still fits a pooled set.
+fn bucket_count(count: u32) -> u32 {
+    count.max(1).checked_next_power_of_two().unwrap_or(count)
+}
+
+/// Pinned bytes at real attachment sizes, derived from
+/// the shape's own formats: colour, multisampled colour,
+/// depth at its sample count, destination, seed, buffers.
+fn pinned_bytes(meta: ScenePoolMeta) -> u64 {
+    let texels = u64::from(meta.shape.width) * u64::from(meta.shape.height);
+    let samples = u64::from(meta.shape.samples.max(1));
+    let colour = match meta.shape.colour_format {
+        vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32_UINT => 8,
+        _ => 4,
+    };
+    let depth = match meta.shape.depth_format {
+        vk::Format::D32_SFLOAT_S8_UINT => 8,
+        _ => 4,
+    };
+    let msaa = if meta.shape.samples > 1 {
+        texels * samples * colour
+    } else {
+        0
+    };
+    let dest = if meta.shape.dest {
+        texels * samples * colour
+    } else {
+        0
+    };
+    let seed = if meta.shape.seed && meta.shape.samples > 1 {
+        u64::from(meta.shape.seed_width) * u64::from(meta.shape.seed_height) * colour
+    } else {
+        0
+    };
+    meta.buffers.iter().sum::<u64>()
+        + texels * colour
+        + msaa
+        + texels * samples * depth
+        + dest
+        + seed
+}
+
 /// The shape one converted image was created for, whole:
 /// extent and layering, image format and usage, which views
 /// it carries, and the conversion pass its framebuffer was
@@ -494,9 +537,9 @@ pub(super) fn scene_needs(
             // add their sampled images here.
             let mut descriptors = set_plan.descriptors;
             descriptors[2] += convert_images + seed_sets;
-            descriptors
+            descriptors.map(bucket_count)
         },
-        sets: (set_plan.sets + convert_count + seed_sets).max(1),
+        sets: bucket_count(set_plan.sets + convert_count + seed_sets),
     }
 }
 
@@ -690,14 +733,7 @@ pub(super) fn recycle_scene_resources(
         // and depth attachments, the multisampled image at
         // its sample count, seed and destination images.
         // The incoming set counts against the cap too.
-        let pinned = |meta: ScenePoolMeta| {
-            let texels = u64::from(meta.shape.width) * u64::from(meta.shape.height);
-            meta.buffers.iter().sum::<u64>()
-                + texels * (24 + u64::from(meta.shape.samples.max(1)) * 24)
-                + u64::from(meta.shape.seed_width)
-                    * u64::from(meta.shape.seed_height)
-                    * 8
-        };
+        let pinned = pinned_bytes;
         let pooled_bytes: u64 = pooled
             .iter()
             .filter_map(|held| held.meta)
@@ -718,4 +754,38 @@ pub(super) fn recycle_scene_resources(
         }
     }
     pooled.push(res);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_bucket_and_pinned_is_real() {
+        assert_eq!(bucket_count(0), 1);
+        assert_eq!(bucket_count(328), 512);
+        assert_eq!(bucket_count(512), 512);
+        let meta = ScenePoolMeta {
+            shape: SceneShape {
+                width: 960,
+                height: 544,
+                colour_format: vk::Format::R8G8B8A8_UNORM,
+                depth_format: vk::Format::D32_SFLOAT,
+                samples: 1,
+                colour_usage: vk::ImageUsageFlags::empty(),
+                depth_usage: vk::ImageUsageFlags::empty(),
+                msaa_usage: vk::ImageUsageFlags::empty(),
+                seed: false,
+                seed_width: 0,
+                seed_height: 0,
+                dest: false,
+                render_pass: vk::RenderPass::null(),
+            },
+            buffers: [1024, 2048, 4096],
+            descriptors: [0; 7],
+            sets: 1,
+        };
+        // Buffers plus 12 bytes a texel, no phantom MSAA.
+        assert_eq!(pinned_bytes(meta), 7168 + 960 * 544 * 8);
+    }
 }

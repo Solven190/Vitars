@@ -17,6 +17,7 @@
 //! split, in either mode.
 
 use super::*;
+use ash::vk::Handle as _;
 
 /// Largest arena tail pad a shared range may ask for.
 const PAD_CAP: u64 = 1 << 20;
@@ -112,14 +113,35 @@ pub(super) fn plan_scene_sets(
     // one set bindable under another pipeline.
     let mut texture_sets: Vec<usize> = Vec::new();
     let mut draw_texture_set: Vec<usize> = Vec::with_capacity(draws.len());
+    // Hash first, exact compare on the bucket: the linear
+    // scan over every set a draw was quadratic in draws.
+    let mut buckets: std::collections::HashMap<u64, Vec<usize>> =
+        std::collections::HashMap::new();
     for (index, draw) in draws.iter().enumerate() {
-        let found = texture_sets.iter().position(|&rep| {
-            draws[rep].samplers == draw.samplers && draws[rep].textures == draw.textures
+        let mut hash = 0xcbf29ce484222325u64;
+        let mut mix = |value: u64| {
+            hash ^= value;
+            hash = hash.wrapping_mul(0x100000001b3);
+        };
+        mix(draw.samplers.0 as u64);
+        mix(draw.samplers.1 as u64);
+        for &(binding, texture, sampler) in draw.textures {
+            mix(u64::from(binding));
+            mix(texture as u64);
+            mix(sampler.as_raw());
+        }
+        let found = buckets.get(&hash).and_then(|slots| {
+            slots.iter().copied().find(|&slot| {
+                let rep = texture_sets[slot];
+                draws[rep].samplers == draw.samplers
+                    && draws[rep].textures == draw.textures
+            })
         });
         draw_texture_set.push(match found {
             Some(slot) => slot,
             None => {
                 texture_sets.push(index);
+                buckets.entry(hash).or_default().push(texture_sets.len() - 1);
                 texture_sets.len() - 1
             }
         });
