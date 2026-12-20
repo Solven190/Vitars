@@ -1039,31 +1039,26 @@ pub(super) fn texture_shape(
     })
 }
 
-/// Whether a binding samples nearest whatever the guest
-/// filter says: the float seams, and every wide
-/// descriptor, whose RGBA16F image is the shared
-/// spelling every zero fullscreen link sampled linearly
-/// on the phone. A same-size post pass reads texel
-/// centres, where nearest is exact; demanding linear
-/// filtering of the format also refused scenes on a
-/// device without it.
-pub(super) fn sampler_nearest(texture: &GxmTexture) -> bool {
-    texture.texel != TexelSeam::Rgba8
-        || (descriptor_is_wide(texture.base_format)
-            && matches!(
-                texture.base_format,
-                0x0b | 0x11 | 0x12 | 0x13 | 0x19 | 0x1a | 0x9a
-            ))
+/// Whether the guest filter asks for linear sampling at
+/// `levels`: magnification and minification always can,
+/// mip filtering only across a chain the sampler may
+/// actually reach. The device side is judged per format
+/// by `linear_filter_supported`, so a float surface the
+/// guest filters linearly samples linearly where the
+/// device carries it (the downscale post passes), and
+/// falls back to nearest, never a refusal, where not.
+pub(super) fn texture_filter_linear(texture: &GxmTexture, levels: u32) -> bool {
+    texture.min_filter_linear
+        || texture.mag_filter_linear
+        || (texture.mip_filter != 0 && levels > 1)
 }
 
-/// Whether sampling `texture` at `levels` can filter linearly:
-/// magnification and minification always can, mip filtering
-/// only across a chain the sampler may actually reach.
-pub(super) fn texture_filter_linear(texture: &GxmTexture, levels: u32) -> bool {
-    !sampler_nearest(texture)
-        && (texture.min_filter_linear
-            || texture.mag_filter_linear
-            || (texture.mip_filter != 0 && levels > 1))
+/// Whether `format` can be sampled with linear filtering
+/// on this device.
+pub(super) fn linear_filter_supported(device: &Device, format: vk::Format) -> bool {
+    device
+        .format_features(format)
+        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
 }
 
 /// Whether a format's optimal-tiling features carry an

@@ -1190,11 +1190,13 @@ impl GxmSceneRenderer {
                         {
                             self_refills.push(texture);
                         }
-                        // The float seams and wide RGBA16F
-                        // descriptors bind nearest, whatever
-                        // the guest asked: linear filtering
-                        // there is the shared failing spelling.
-                        let nearest = sampler_nearest(&bound.tex);
+                        // Linear where the guest asked and
+                        // the planned format carries it on
+                        // this device; nearest otherwise.
+                        let nearest = !linear_filter_supported(
+                            device,
+                            planned.textures[texture].format,
+                        );
                         let key = SamplerKey {
                             min_linear: bound.tex.min_filter_linear && !nearest,
                             mag_linear: bound.tex.mag_filter_linear && !nearest,
@@ -1452,7 +1454,8 @@ impl GxmSceneRenderer {
                 (colour.view, colour.kind.format())
             };
             let target_bytes = target_bytes(target);
-            let linear = texture_filter_linear(texture, 1);
+            let linear = texture_filter_linear(texture, 1)
+                && linear_filter_supported(device, sample_format);
             // The per-binding checks run before the dedup:
             // a repeat binding spells its own sampler state
             // and address, and either can refuse where the
@@ -1577,7 +1580,8 @@ impl GxmSceneRenderer {
                     vk::ImageCreateFlags::empty(),
                 ),
             };
-            let linear = texture_filter_linear(texture, 1);
+            let linear = texture_filter_linear(texture, 1)
+                && linear_filter_supported(device, image_format);
             // Per-binding checks before the dedup, device
             // proofs after it, as on the direct path.
             let refused = || {
@@ -1796,7 +1800,8 @@ impl GxmSceneRenderer {
                 ),
             );
         }
-        let linear = texture_filter_linear(texture, shape.levels);
+        let linear = texture_filter_linear(texture, shape.levels)
+            && linear_filter_supported(device, shape.format);
         let identity = (
             texture.key,
             texture.width,
@@ -2091,7 +2096,8 @@ impl GxmSceneRenderer {
         } else {
             vk::Format::R8G8B8A8_UNORM
         };
-        let linear = texture_filter_linear(texture, 1);
+        let linear = texture_filter_linear(texture, 1)
+            && linear_filter_supported(device, sample_format);
         let refused = |detail: String| {
             note_texture_refusal(detail);
             IneligibleReason::Texture

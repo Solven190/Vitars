@@ -315,19 +315,17 @@ fn cull_and_sampler_follow_the_software_and_wide_rules() {
     assert_eq!(effective_cull_mode(&DrawSpace::Pixel, 2), 0);
     assert_eq!(effective_cull_mode(&DrawSpace::Mvp([0.0; 16]), 1), 1);
     assert_eq!(effective_cull_mode(&DrawSpace::Mvp([0.0; 16]), 3), 3);
-    // A wide descriptor binds nearest: the RGBA16F
-    // linear path is the shared failing spelling.
+    // A wide descriptor the guest filters linearly asks
+    // for linear; the device format proof decides.
     let mut bound = textured_draw(2, 0.0, 1.0);
     let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
     tex.base_format = 0x9a;
     tex.texel = TexelSeam::Rgba16Float;
     tex.min_filter_linear = true;
     tex.mag_filter_linear = true;
-    assert!(sampler_nearest(tex));
-    assert!(!texture_filter_linear(tex, 1));
+    assert!(texture_filter_linear(tex, 1));
     tex.base_format = 0x0c;
     tex.texel = TexelSeam::Rgba8;
-    assert!(!sampler_nearest(tex));
     assert!(texture_filter_linear(tex, 1));
 }
 
@@ -1613,7 +1611,9 @@ fn block_texture_guest_ranges_are_exact() {
     tex.texel = TexelSeam::Rg32Float;
     tex.min_filter_linear = true;
     tex.mag_filter_linear = true;
-    assert!(!texture_filter_linear(&tex, 1));
+    // Guest linear is honoured where the device format
+    // carries it; the proof is per format, not per seam.
+    assert!(texture_filter_linear(&tex, 1));
 }
 
 #[test]

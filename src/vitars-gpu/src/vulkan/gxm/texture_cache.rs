@@ -70,6 +70,11 @@ struct Entry<T> {
 /// Vulkan device.
 pub(super) struct TextureCache<T> {
     entries: Vec<Entry<T>>,
+    /// Entry indices by key, so a lookup scans only the
+    /// contents retained under its own key instead of
+    /// every retained texture (1444 hits a chain against
+    /// hundreds of entries was plan time).
+    index: std::collections::HashMap<TextureCacheKey, Vec<usize>>,
     bytes: u64,
     cap: u64,
     clock: u64,
@@ -82,6 +87,7 @@ impl<T> TextureCache<T> {
     pub(super) fn new(cap: u64) -> Self {
         Self {
             entries: Vec::new(),
+            index: std::collections::HashMap::new(),
             bytes: 0,
             cap,
             clock: 0,
@@ -96,25 +102,47 @@ impl<T> TextureCache<T> {
     /// identity miss reads them, for the byte compare
     /// that decides a content hit.
     fn find(&self, key: TextureCacheKey, source: &Texels) -> Option<usize> {
-        // Newest first: a frame's working set was retained
-        // or hit most recently, so the linear scan meets
-        // it before the cold entries it would evict.
-        if let Some(index) = self.entries.iter().rposition(|entry| {
-            entry.key == key
-                && entry
-                    .source_id
-                    .as_ref()
-                    .is_some_and(|held| held.same_decode(source))
+        let slots = self.index.get(&key)?;
+        // Newest first within the key: a title flipping
+        // between contents hits its latest first.
+        if let Some(&index) = slots.iter().rev().find(|&&index| {
+            self.entries[index]
+                .source_id
+                .as_ref()
+                .is_some_and(|held| held.same_decode(source))
         }) {
             return Some(index);
         }
-        if !self.entries.iter().any(|entry| entry.key == key) {
-            return None;
-        }
         let bytes: &[u8] = source;
-        self.entries
-            .iter()
-            .rposition(|entry| entry.key == key && !entry.source.is_empty() && entry.source == bytes)
+        slots.iter().rev().copied().find(|&index| {
+            let entry = &self.entries[index];
+            !entry.source.is_empty() && entry.source == bytes
+        })
+    }
+
+    /// Remove the entry at `index`, keeping the key index
+    /// exact as later entries shift down.
+    fn remove_entry(&mut self, index: usize) -> Entry<T> {
+        let old = self.entries.remove(index);
+        if let Some(slots) = self.index.get_mut(&old.key) {
+            slots.retain(|&slot| slot != index);
+            for slot in slots.iter_mut() {
+                if *slot > index {
+                    *slot -= 1;
+                }
+            }
+            if slots.is_empty() {
+                self.index.remove(&old.key);
+            }
+        }
+        for slots in self.index.values_mut() {
+            for slot in slots.iter_mut() {
+                if *slot > index {
+                    *slot -= 1;
+                }
+            }
+        }
+        old
     }
 
     /// The retained payload for `key` and its held
@@ -165,29 +193,36 @@ impl<T> TextureCache<T> {
         let mut evicted = Vec::new();
         // The upload already materialised these bytes, so
         // the replace check compares them directly.
-        let replaced = self
-            .entries
+        let slots = self.index.get(&key).cloned().unwrap_or_default();
+        let replaced = slots
             .iter()
-            .position(|entry| {
-                entry.key == key
-                    && match (&entry.source_id, &source_id) {
-                        (Some(held), Some(wanted)) => held.same_decode(wanted),
-                        _ => false,
-                    }
+            .copied()
+            .find(|&index| {
+                match (&self.entries[index].source_id, &source_id) {
+                    (Some(held), Some(wanted)) => held.same_decode(wanted),
+                    _ => false,
+                }
             })
             .or_else(|| {
-                self.entries
-                    .iter()
-                    .position(|entry| entry.key == key && !entry.source.is_empty() && !source.is_empty() && entry.source == source)
+                slots.iter().copied().find(|&index| {
+                    let entry = &self.entries[index];
+                    !entry.source.is_empty()
+                        && !source.is_empty()
+                        && entry.source == source
+                })
             });
         if let Some(index) = replaced {
-            let old = self.entries.remove(index);
+            let old = self.remove_entry(index);
             self.bytes -= old.bytes;
             evicted.push(old.payload);
         }
         self.clock += 1;
         self.promotions += 1;
         self.bytes += bytes;
+        self.index
+            .entry(key)
+            .or_default()
+            .push(self.entries.len());
         self.entries.push(Entry {
             key,
             source,
@@ -208,7 +243,7 @@ impl<T> TextureCache<T> {
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(index, _)| index)
                 .expect("bytes over the cap means an entry exists");
-            let old = self.entries.remove(index);
+            let old = self.remove_entry(index);
             self.bytes -= old.bytes;
             evicted.push(old.payload);
         }
@@ -218,6 +253,7 @@ impl<T> TextureCache<T> {
     /// Every retained payload, for the owner to destroy.
     pub(super) fn drain(&mut self) -> Vec<T> {
         self.bytes = 0;
+        self.index.clear();
         self.entries.drain(..).map(|entry| entry.payload).collect()
     }
 }
