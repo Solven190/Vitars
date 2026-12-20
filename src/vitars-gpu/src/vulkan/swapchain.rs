@@ -599,6 +599,7 @@ impl Presentation {
                 extent,
                 clear_colour,
                 upload,
+                (texture_width, texture_height),
             );
             Ok(())
         });
@@ -709,6 +710,7 @@ impl Presentation {
                 extent,
                 clear_colour,
                 image.image,
+                (image.width, image.height),
             );
             Ok(())
         });

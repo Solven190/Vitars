@@ -1980,36 +1980,28 @@ impl GxmSceneRenderer {
             return Err(IneligibleReason::Texture.into());
         }
         self.state.texture_misses += 1;
-        // Name each distinct miss once: address and shape
-        // decide churn against genuinely dynamic content.
-        {
-            static LOGGED: std::sync::OnceLock<
-                std::sync::Mutex<std::collections::HashSet<(u32, u32, u32, u32)>>,
-            > = std::sync::OnceLock::new();
-            let first = LOGGED
-                .get_or_init(Default::default)
-                .lock()
-                .map(|mut logged| {
-                    logged.insert((
-                        texture.data_addr,
-                        texture.width,
-                        texture.height,
-                        texture.base_format,
-                    ))
-                })
-                .unwrap_or(false);
-            if first {
-                eprintln!(
-                    "gxm vulkan: texture miss addr {:#x} {}x{} fmt {:#x} levels {} bytes {}",
+        // Name each distinct miss once, under the shared
+        // diagnostic cap: address and shape decide churn
+        // against genuinely dynamic content, and a title
+        // streaming endless distinct textures must not
+        // grow the logged set or the log without bound.
+        note_once_keyed(
+            format!(
+                "texture miss {:#x} {}x{} fmt {:#x}",
+                texture.data_addr, texture.width, texture.height, texture.base_format
+            ),
+            || {
+                format!(
+                    "texture miss addr {:#x} {}x{} fmt {:#x} levels {} bytes {}",
                     texture.data_addr,
                     texture.width,
                     texture.height,
                     texture.base_format,
                     shape.levels,
                     shape.expected_bytes
-                );
-            }
-        }
+                )
+            },
+        );
         let staging_start = planned.staging.len();
         // A mip chain is built only for a single RGBA8 face;
         // every other shape uploads its decoded source as

@@ -39,6 +39,51 @@ pub(super) fn sampled_counts_carry(
             || counts.is_some_and(|counts| counts.contains(sample_flags(samples))))
 }
 
+/// Whether a depth or stencil plane sample filters
+/// linearly within its one converted level. Mip
+/// filtering alone does not count: the conversion
+/// carries a single level and the sampler's max lod
+/// is zero, so no mip blend ever happens, and a
+/// mip-only ask must not force the half-float
+/// spelling or a refusal.
+fn depth_sample_linear(
+    min_filter_linear: bool,
+    mag_filter_linear: bool,
+    mip_filter: u32,
+) -> bool {
+    let _ = mip_filter;
+    min_filter_linear || mag_filter_linear
+}
+
+/// The converted image's format: the first candidate
+/// the device can attach and sample, filtering
+/// linearly where the binding asks. Where no
+/// candidate filters linearly, the first attachable
+/// sampled candidate still serves and the sampler
+/// downgrades to nearest, as every other planned
+/// texture's sampler does, instead of refusing the
+/// whole chain for a filtering nicety. `None` only
+/// where no candidate attaches and samples at all.
+fn depth_convert_format(
+    candidates: &[vk::Format],
+    linear: bool,
+    features: impl Fn(vk::Format) -> vk::FormatFeatureFlags,
+) -> Option<vk::Format> {
+    let usable = |format: &vk::Format, linear: bool| {
+        let features = features(*format);
+        features.contains(
+            vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE,
+        ) && (!linear
+            || features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR))
+    };
+    candidates
+        .iter()
+        .find(|format| usable(format, linear))
+        .or_else(|| candidates.iter().find(|format| usable(format, false)))
+        .copied()
+}
+
 impl GxmSceneRenderer {
     /// Plan a depth or stencil plane sample against the
     /// retained surface it names, or `None` when no retained
@@ -46,7 +91,9 @@ impl GxmSceneRenderer {
     /// guest texel exactly: a float image for a depth lane -
     /// 32-bit where the device filters it or the binding
     /// points, half float where linear filtering needs it, as
-    /// on the wgpu chain - and RGBA8 for a stencil byte.
+    /// on the wgpu chain, and the exact 32-bit spelling
+    /// sampled nearest where neither filters - and RGBA8
+    /// for a stencil byte.
     pub(super) fn plan_depth_texture(
         &mut self,
         device: &Device,
@@ -119,8 +166,11 @@ impl GxmSceneRenderer {
         if spec.needs_stencil() && !has_stencil(source_format) {
             return refuse(IneligibleReason::StencilState);
         }
-        let linear =
-            texture.min_filter_linear || texture.mag_filter_linear || texture.mip_filter != 0;
+        let linear = depth_sample_linear(
+            texture.min_filter_linear,
+            texture.mag_filter_linear,
+            texture.mip_filter,
+        );
         let candidates: &[vk::Format] = match spec.plane {
             DepthPlane::Stencil => &[vk::Format::R8G8B8A8_UNORM],
             DepthPlane::Depth => &[
@@ -128,24 +178,16 @@ impl GxmSceneRenderer {
                 vk::Format::R16G16B16A16_SFLOAT,
             ],
         };
-        let format = candidates
-            .iter()
-            .copied()
-            .find(|format| {
-                let features = device.format_features(*format);
-                features.contains(
-                    vk::FormatFeatureFlags::COLOR_ATTACHMENT
-                        | vk::FormatFeatureFlags::SAMPLED_IMAGE,
-                ) && (!linear
-                    || features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR))
-            })
-            .ok_or_else(|| {
-                note_texture_refusal(format!(
-                    "depth convert format none linear {linear} plane {:?}",
-                    spec.plane
-                ));
-                IneligibleReason::Texture
-            })?;
+        let format = depth_convert_format(candidates, linear, |format| {
+            device.format_features(format)
+        })
+        .ok_or_else(|| {
+            note_texture_refusal(format!(
+                "depth convert format none linear {linear} plane {:?}",
+                spec.plane
+            ));
+            IneligibleReason::Texture
+        })?;
         let source_samples = key.4;
         let expand = source_samples > 1
             && (texture.width != key.1 || texture.height != key.2);
@@ -407,5 +449,78 @@ impl GxmSceneRenderer {
                 Err(error)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{depth_convert_format, depth_sample_linear};
+    use ash::vk;
+
+    #[test]
+    fn mip_filtering_alone_never_asks_for_linear() {
+        // (min, mag, mip, linear): only min/mag decide.
+        let table = [
+            (false, false, 0, false),
+            (false, false, 1, false),
+            (true, false, 0, true),
+            (false, true, 0, true),
+            (true, true, 1, true),
+        ];
+        for (min, mag, mip, linear) in table {
+            assert_eq!(
+                depth_sample_linear(min, mag, mip),
+                linear,
+                "min {min} mag {mag} mip {mip}"
+            );
+        }
+    }
+
+    #[test]
+    fn convert_format_falls_back_instead_of_refusing() {
+        use vk::FormatFeatureFlags as F;
+        let attach_sample = F::COLOR_ATTACHMENT | F::SAMPLED_IMAGE;
+        let filtering = attach_sample | F::SAMPLED_IMAGE_FILTER_LINEAR;
+        let depth = [
+            vk::Format::R32G32B32A32_SFLOAT,
+            vk::Format::R16G16B16A16_SFLOAT,
+        ];
+        // (linear, 32-bit features, 16-bit features, chosen)
+        let table = [
+            // Linear and both filter: the exact spelling.
+            (true, filtering, filtering, Some(depth[0])),
+            // Linear and only half float filters: half float.
+            (true, attach_sample, filtering, Some(depth[1])),
+            // Linear and neither filters: the exact spelling
+            // sampled nearest, not a chain refusal.
+            (true, attach_sample, attach_sample, Some(depth[0])),
+            // Linear, 32-bit cannot attach, 16-bit cannot
+            // filter: the first attachable sampled format.
+            (true, F::SAMPLED_IMAGE, attach_sample, Some(depth[1])),
+            // Nearest never pays for filtering support.
+            (false, attach_sample, filtering, Some(depth[0])),
+            // Nothing attaches and samples: no format.
+            (true, F::SAMPLED_IMAGE, F::COLOR_ATTACHMENT, None),
+            (false, F::empty(), F::empty(), None),
+        ];
+        for (linear, wide, half, chosen) in table {
+            let features = |format| {
+                if format == depth[0] {
+                    wide
+                } else {
+                    half
+                }
+            };
+            assert_eq!(
+                depth_convert_format(&depth, linear, features),
+                chosen,
+                "linear {linear} wide {wide:?} half {half:?}"
+            );
+        }
+        // The stencil spelling falls back the same way.
+        assert_eq!(
+            depth_convert_format(&[vk::Format::R8G8B8A8_UNORM], true, |_| attach_sample),
+            Some(vk::Format::R8G8B8A8_UNORM)
+        );
     }
 }

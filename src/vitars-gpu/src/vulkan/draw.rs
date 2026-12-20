@@ -48,10 +48,21 @@ fn fs_main() -> @location(0) vec4<f32> {
 /// The textured scene's shaders, in the same WGSL form: clip position and
 /// texture coordinate arrive per vertex, and the fragment stage samples
 /// the bound texture, the pieces a GXM textured draw needs beyond the
-/// solid one.
+/// solid one. Sampling is sharp-bilinear, as the wgpu present scaler
+/// spells it: inside a source texel the output is that texel's exact
+/// colour, and across the seam between two texels it blends over
+/// exactly one output pixel, so the panel picture scaled to the
+/// screen stays crisp without nearest dropping or doubling columns.
+/// The source extent arrives as a push constant (WGSL `immediate`),
+/// and the texels-per-output-pixel footprint comes from the uv
+/// derivatives: each source axis takes the length of its texel
+/// coordinate's screen gradient, so a quarter turn or mirror of the
+/// present quad - which exchanges or negates the derivative
+/// components - leaves the footprint, and the picture, unchanged.
 const TEXTURED_WGSL: &str = "
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
+var<immediate> source_size: vec2<f32>;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -68,7 +79,29 @@ fn vs_main(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> Vert
 
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-    let c = textureSample(tex, samp, uv);
+    let src = max(source_size, vec2<f32>(1.0));
+    // This output pixel's centre in source texel units, and how many
+    // texels one output pixel spans along each source axis.
+    let texel = uv * src;
+    let dx = dpdx(texel);
+    let dy = dpdy(texel);
+    let footprint = vec2<f32>(
+        length(vec2<f32>(dx.x, dy.x)),
+        length(vec2<f32>(dx.y, dy.y)),
+    );
+    // Capped at one texel per output pixel: past it (a downscale)
+    // the seam pull would only drag samples onto texel boundaries,
+    // and the cap makes the arithmetic below plain bilinear. The
+    // floor keeps a constant uv (zero footprint) off a division by
+    // zero; it then snaps to the nearest texel centre.
+    let scale = clamp(footprint, vec2<f32>(1e-6), vec2<f32>(1.0));
+    // The nearest source-texel seam; within half an output pixel of
+    // it the sample slides across the seam linearly (one output
+    // pixel of blend), elsewhere it sits on a texel centre.
+    let seam = floor(texel + vec2<f32>(0.5));
+    let offset = clamp((texel - seam) / scale, vec2<f32>(-0.5), vec2<f32>(0.5));
+    let sharp_uv = (seam + offset) / src;
+    let c = textureSampleLevel(tex, samp, sharp_uv, 0.0);
     return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 ";
@@ -1225,9 +1258,9 @@ fn create_descriptor_layout(d: &ash::Device) -> Result<vk::DescriptorSetLayout, 
 }
 
 /// The present quad's sampler: linear both ways, clamped, matching the
-/// wgpu present scaler. The guest picture is scaled from panel size to
-/// the phone screen here; nearest made that scale visibly pixelated
-/// where the wgpu path resampled smoothly.
+/// wgpu present scaler. The sharp-bilinear fragment stage sits on
+/// texel centres inside a texel and crosses a seam over one output
+/// pixel; the linear sampler is what blends that one pixel.
 fn create_sampler(d: &ash::Device) -> Result<vk::Sampler, VulkanError> {
     let sampler_info = vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::LINEAR)
@@ -1288,7 +1321,15 @@ fn create_textured_pipeline(
     // SAFETY: module_info and the words it borrows outlive the call.
     res.shader_module = unsafe { d.create_shader_module(&module_info, None) }?;
     let set_layouts = [descriptor_layout];
-    let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+    // The fragment stage's source extent, eight bytes every device
+    // carries (the push-constant floor is 128).
+    let push_ranges = [vk::PushConstantRange::default()
+        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+        .offset(0)
+        .size(8)];
+    let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default()
+        .set_layouts(&set_layouts)
+        .push_constant_ranges(&push_ranges);
     // SAFETY: pipeline_layout_info outlives the call.
     res.pipeline_layout = unsafe { d.create_pipeline_layout(&pipeline_layout_info, None) }?;
     let stages = [
@@ -1606,11 +1647,15 @@ impl SceneDraw {
 
     /// Record the scene into `command`, which the caller has begun:
     /// upload the texture, then clear `framebuffer` to `clear_colour`
-    /// and far depth and draw the vertices through `render_pass`. The
-    /// caller ends the command buffer and owns submission; an offscreen
-    /// caller records its copy-out after this, a presenting caller
-    /// leaves the image ready to present through the pass's final
-    /// layout.
+    /// and far depth and draw the vertices through `render_pass`.
+    /// `source` is the extent of the image the descriptor names -
+    /// the scene's own texture, or an external final image whose
+    /// extent the retained scene's dummy texture does not carry -
+    /// pushed for the sharp-bilinear scaler. The caller ends the
+    /// command buffer and owns submission; an offscreen caller
+    /// records its copy-out after this, a presenting caller leaves
+    /// the image ready to present through the pass's final layout.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &self,
         device: &Device,
@@ -1620,6 +1665,7 @@ impl SceneDraw {
         extent: vk::Extent2D,
         clear_colour: [f32; 4],
         upload: bool,
+        source: (u32, u32),
     ) {
         let d = device.handle();
         let texture_range = vk::ImageSubresourceRange {
@@ -1724,6 +1770,16 @@ impl SceneDraw {
                 &[],
             );
             d.cmd_bind_vertex_buffers(command, 0, &[self.res.vertex_buffer], &[0]);
+            let mut source_size = [0u8; 8];
+            source_size[..4].copy_from_slice(&(source.0 as f32).to_ne_bytes());
+            source_size[4..].copy_from_slice(&(source.1 as f32).to_ne_bytes());
+            d.cmd_push_constants(
+                command,
+                self.pipeline_layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                &source_size,
+            );
             d.cmd_draw(command, self.vertex_count, 1, 0, 0);
             d.cmd_end_render_pass(command);
         }
@@ -1744,6 +1800,7 @@ impl SceneDraw {
         extent: vk::Extent2D,
         clear_colour: [f32; 4],
         image: vk::Image,
+        source: (u32, u32),
     ) {
         let d = device.handle();
         let range = vk::ImageSubresourceRange {
@@ -1791,6 +1848,7 @@ impl SceneDraw {
             extent,
             clear_colour,
             false,
+            source,
         );
         // SAFETY: as above.
         unsafe {
@@ -1815,7 +1873,7 @@ impl SceneDraw {
 /// Draw a textured scene over a `width`×`height` offscreen target and
 /// read the pixels back, row-major, four bytes per texel. Vertices are
 /// drawn in order as triangles from a vertex buffer, sampling the RGBA8
-/// texture (nearest, clamped) through the fragment stage, against a
+/// texture (sharp-bilinear, clamped) through the fragment stage, against a
 /// depth attachment cleared to far and tested less-than with writes on:
 /// a nearer triangle drawn first keeps its texels against a farther one
 /// drawn over it, which is the order a GXM scene's opaque draws rely on.
@@ -2011,6 +2069,7 @@ fn draw_textured_scene_format(
         extent,
         [0.0, 0.0, 0.0, 0.0],
         true,
+        (texture_width, texture_height),
     );
     // SAFETY: recording continues on the live command buffer; the target
     // outlives the submission through the scene and its target.
@@ -2342,6 +2401,86 @@ mod tests {
                         [0, 255, 0, 255]
                     };
                     assert_eq!(texel, expected, "texel {index}");
+                }
+            }
+            Err(VulkanError::LoaderUnavailable(why)) => {
+                eprintln!("no usable Vulkan on this host - skipping: {why}");
+            }
+            Err(VulkanError::NoGraphicsDevice) => {
+                eprintln!("Vulkan present but no graphics device - skipping");
+            }
+            Err(other) => panic!("Vulkan device open failed: {other}"),
+        }
+    }
+
+    /// The present scaler is sharp-bilinear: a 2x1 black/white
+    /// picture scaled to 7 or 8 output pixels keeps every
+    /// interior pixel pure, blending across the source seam
+    /// over at most one output pixel, where plain bilinear
+    /// spreads the blend over several. The same holds with
+    /// the quad turned a quarter turn (1x7 and 1x8), as a
+    /// rotated swapchain presents it. Hosts without Vulkan
+    /// skip.
+    #[test]
+    fn the_host_present_scaler_blends_only_at_the_seam() {
+        match Device::open() {
+            Ok(device) => {
+                let quad = |turned: bool| {
+                    let corners = [
+                        (-1.0, -1.0, 0.0, 0.0),
+                        (1.0, -1.0, 1.0, 0.0),
+                        (-1.0, 1.0, 0.0, 1.0),
+                        (1.0, -1.0, 1.0, 0.0),
+                        (1.0, 1.0, 1.0, 1.0),
+                        (-1.0, 1.0, 0.0, 1.0),
+                    ];
+                    corners.map(|(x, y, u, v)| SceneVertex {
+                        position: [x, y, 0.5],
+                        // Turned: u runs down the screen and v
+                        // across it, as the inverse presentation
+                        // transform leaves a quarter-turned quad.
+                        uv: if turned { [v, u] } else { [u, v] },
+                    })
+                };
+                let texture = [0, 0, 0, 255, 255, 255, 255, 255];
+                for turned in [false, true] {
+                    for size in [7, 8] {
+                        let (width, height) = if turned { (1, size) } else { (size, 1) };
+                        let pixels = draw_textured_scene(
+                            &device,
+                            width,
+                            height,
+                            &quad(turned),
+                            2,
+                            1,
+                            &texture,
+                        )
+                        .expect("present scaler scene on the host device");
+                        let values: Vec<u8> = pixels
+                            .chunks_exact(4)
+                            .map(|texel| {
+                                assert_eq!(
+                                    [texel[1], texel[2], texel[3]],
+                                    [texel[0], texel[0], 255],
+                                    "grey opaque texel"
+                                );
+                                texel[0]
+                            })
+                            .collect();
+                        assert_eq!(values.len(), size as usize);
+                        assert_eq!(values.first(), Some(&0), "black interior: {values:?}");
+                        assert_eq!(values.last(), Some(&255), "white interior: {values:?}");
+                        assert!(
+                            values.windows(2).all(|pair| pair[0] <= pair[1]),
+                            "one black-to-white transition: {values:?}"
+                        );
+                        let blended =
+                            values.iter().filter(|value| **value != 0 && **value != 255).count();
+                        assert!(
+                            blended <= 1,
+                            "at most one blended seam pixel, turned {turned} size {size}: {values:?}"
+                        );
+                    }
                 }
             }
             Err(VulkanError::LoaderUnavailable(why)) => {
