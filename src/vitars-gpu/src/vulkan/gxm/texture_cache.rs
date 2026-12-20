@@ -126,11 +126,6 @@ impl<T> TextureCache<T> {
         let old = self.entries.remove(index);
         if let Some(slots) = self.index.get_mut(&old.key) {
             slots.retain(|&slot| slot != index);
-            for slot in slots.iter_mut() {
-                if *slot > index {
-                    *slot -= 1;
-                }
-            }
             if slots.is_empty() {
                 self.index.remove(&old.key);
             }
@@ -359,6 +354,24 @@ mod tests {
         assert_eq!(cache.lookup(key(2), &Texels::ready(vec![2; 16])), None);
         assert_eq!(cache.lookup(key(1), &Texels::ready(vec![1; 16])), Some((&1, 16)));
         assert_eq!(cache.lookup(key(3), &Texels::ready(vec![3; 16])), Some((&3, 16)));
+    }
+
+    #[test]
+    fn same_key_contents_survive_removal_of_the_earliest() {
+        let mut cache = TextureCache::new(1024);
+        assert!(cache.insert(key(1), vec![1; 16], 16, None, 16, "a").is_empty());
+        assert!(cache.insert(key(2), vec![9; 16], 16, None, 16, "x").is_empty());
+        assert!(cache.insert(key(1), vec![2; 16], 16, None, 16, "b").is_empty());
+        assert!(cache.insert(key(1), vec![3; 16], 16, None, 16, "c").is_empty());
+        // Replacing the earliest same-key content removes
+        // index 0; the later contents must stay reachable.
+        assert_eq!(
+            cache.insert(key(1), vec![1; 16], 16, None, 16, "a2"),
+            vec!["a"]
+        );
+        assert_eq!(cache.lookup(key(1), &Texels::ready(vec![2; 16])), Some((&"b", 16)));
+        assert_eq!(cache.lookup(key(1), &Texels::ready(vec![3; 16])), Some((&"c", 16)));
+        assert_eq!(cache.lookup(key(2), &Texels::ready(vec![9; 16])), Some((&"x", 16)));
     }
 
     #[test]

@@ -1581,7 +1581,7 @@ impl GxmSceneRenderer {
                 ),
             };
             let linear = texture_filter_linear(texture, 1)
-                && linear_filter_supported(device, image_format);
+                && linear_filter_supported(device, sample_format);
             // Per-binding checks before the dedup, device
             // proofs after it, as on the direct path.
             let refused = || {
@@ -2234,7 +2234,7 @@ fn linear_proof_holds(
     if !linear || planned.linear_proven {
         return true;
     }
-    if !texture_format_usable(device.format_features(format), true) {
+    if !linear_filter_supported(device, format) {
         return false;
     }
     planned.linear_proven = true;
