@@ -249,6 +249,18 @@ fn run_on_guest_worker<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'sta
     }
 }
 
+/// Apply one title's knobs. Overrides are process-wide and sticky,
+/// so an unnamed signature knob is forced off for this title.
+fn apply_run_knobs(settings: &vitars_frontend::settings::Settings) {
+    let knobs = settings.run_knobs();
+    for (name, value) in &knobs {
+        apply_knob(name, value);
+    }
+    if !knobs.contains_key("VITARS_SIGNATURE") {
+        apply_knob("VITARS_SIGNATURE", "0");
+    }
+}
+
 /// Apply a knob only when the engine allows it from outside the environment.
 fn apply_knob(name: &str, value: &str) -> bool {
     if !OVERRIDABLE.contains(&name) {
@@ -710,9 +722,7 @@ fn native_boot_inner(
     let settings = parsed
         .map(|global| effective(&global, None))
         .unwrap_or_default();
-    for (name, value) in settings.run_knobs() {
-        apply_knob(&name, &value);
-    }
+    apply_run_knobs(&settings);
     // The port's own choice wins over the shared base set.
     apply_knob("VITARS_SMP", "0");
     let scaling = match settings.scaling {
@@ -778,11 +788,22 @@ fn native_boot_inner(
     jboolean::from(true)
 }
 
+/// No determinism signature unless asked: folding hashes every
+/// retired scene's geometry, and nothing on Android reads it.
+fn apply_signature_policy(sched: &mut ThreadedScheduler<VitaEnv>) {
+    sched
+        .host()
+        .state
+        .capture
+        .set_signature_wanted(vitars_core::knobs::flag("VITARS_SIGNATURE"));
+}
+
 /// Install the `sceGxmEndScene` hook on the shared renderer slot.
 fn install_completion_hook(
     sched: &mut ThreadedScheduler<VitaEnv>,
     renderer: Arc<Mutex<Option<vitars_native::GeneralRenderer>>>,
 ) {
+    apply_signature_policy(sched);
     let hook = move |scenes: &[Scene]| -> Vec<(u32, u32, u32, Vec<u8>)> {
         let mut slot = renderer.lock().unwrap_or_else(|e| e.into_inner());
         match slot.as_mut() {
@@ -1098,10 +1119,10 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .filter(|v| v.is_object());
     let settings = effective(&global, patch.as_ref());
-    for (name, value) in settings.run_knobs() {
-        apply_knob(&name, &value);
-    }
+    apply_run_knobs(&settings);
     apply_knob("VITARS_SMP", "0");
+    // The hook read the previous title's knobs; this title's win.
+    apply_signature_policy(&mut next);
     let scaling = match settings.scaling {
         vitars_frontend::settings::Scaling::Integer => gfx::Scaling::Integer,
         vitars_frontend::settings::Scaling::Stretch => gfx::Scaling::Stretch,
