@@ -1707,6 +1707,22 @@ impl Capture {
         self.dropped_pending.remove(&id)
     }
 
+    /// Take every scene through the LAST completed flip, leaving the frame
+    /// still being built in place. `None` when no flip has completed since
+    /// the last take: the caller must not present a partial frame, because
+    /// drawing half a frame and then the rest next slice pays the chain
+    /// twice and shows a picture the guest never flipped.
+    pub fn take_completed_frame_scenes(&mut self) -> Option<Vec<Scene>> {
+        let end = *self.flip_ends.back()?;
+        self.flip_ends.clear();
+        let first = self.scenes_pushed - self.scenes.len() as u64;
+        let n = end.saturating_sub(first).min(self.scenes.len() as u64) as usize;
+        let next = self.scenes.split_off(n);
+        let taken = self.take_frame_scenes();
+        self.scenes.extend(next);
+        Some(taken)
+    }
+
     /// Take the scenes of the OLDEST display frame whose flip has not been taken yet, and
     /// only those - [`Capture::take_frame_scenes`] for a run where the NEXT frame's scenes may
     /// already be arriving (the parallel scheduler presenting frame N while its guest threads
@@ -2056,6 +2072,26 @@ mod flip_take_tests {
         // With no flip recorded it is the ordinary take.
         c.push_scene(Scene::default());
         assert_eq!(c.take_scenes_through_flip().len(), 1);
+    }
+
+    #[test]
+    fn a_completed_take_refuses_a_partial_frame() {
+        let mut c = Capture::new();
+        c.set_signature_wanted(false);
+        c.push_scene(Scene::default());
+        assert!(c.take_completed_frame_scenes().is_none(), "no flip yet");
+        assert_eq!(c.scenes.len(), 1, "the partial frame stays whole");
+        c.push_scene(Scene::default());
+        c.end_frame();
+        c.push_scene(Scene::default());
+        assert_eq!(c.take_completed_frame_scenes().map(|s| s.len()), Some(2));
+        assert_eq!(c.scenes.len(), 1, "the next frame under way stays");
+        assert!(c.take_completed_frame_scenes().is_none());
+        c.end_frame();
+        assert_eq!(c.take_completed_frame_scenes().map(|s| s.len()), Some(1));
+        // A flip with no scenes is still a completed frame.
+        c.end_frame();
+        assert_eq!(c.take_completed_frame_scenes().map(|s| s.len()), Some(0));
     }
 
     #[test]

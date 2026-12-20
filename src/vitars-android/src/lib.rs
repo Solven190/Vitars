@@ -98,6 +98,9 @@ struct BridgeState {
     /// Save root passed at boot.
     save_root: String,
     scaling: gfx::Scaling,
+    /// Scaling the last actual present used, so a settings change
+    /// re-presents the retained picture even without a new flip.
+    presented_scaling: Option<gfx::Scaling>,
     input: Arc<SharedInput>,
     audio_ring: Arc<AudioRing>,
     sched: Option<Arc<Mutex<ThreadedScheduler<VitaEnv>>>>,
@@ -135,6 +138,7 @@ impl Default for BridgeState {
             game_dir: String::new(),
             save_root: String::new(),
             scaling: gfx::Scaling::Fit,
+            presented_scaling: None,
             input: Arc::new(SharedInput::default()),
             audio_ring: shared_audio_ring().clone(),
             sched: None,
@@ -1238,13 +1242,23 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
             }
         },
     };
-    gfx.resize(width.max(1) as u32, height.max(1) as u32);
+    let resized = gfx.resize(width.max(1) as u32, height.max(1) as u32);
     gfx.set_scaling(scaling);
-    let (scenes, presents, display, cpu_frame) = {
+    let scaling_changed = lock_bridge().presented_scaling != Some(scaling);
+    let (scenes, presents, display, cpu_frame, flipped) = {
         let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = sched.host();
         let display = host.state.display_size();
-        let scenes = host.state.capture.take_frame_scenes();
+        // Present only a completed frame. The run slice returns on its
+        // wall-clock budget mid-frame; taking every scene then split one
+        // guest frame across several presents, redrawing its chain each
+        // time. Scenes of the frame still being built stay captured
+        // until its flip. A CPU display frame is its own present event
+        // (a title that never queues a GXM flip still shows), and a new
+        // or resized surface re-presents the retained picture once.
+        let completed = host.state.capture.take_completed_frame_scenes();
+        let flipped = completed.is_some();
+        let scenes = completed.unwrap_or_default();
         // Bound retained presents: a scene-less title must not grow this
         // without limit while waiting for scenes that may never come.
         if scenes.is_empty() && host.state.capture.presents.len() > 4096 {
@@ -1266,8 +1280,22 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
             None if scenes.is_empty() && !gfx_existed => retained_cpu,
             None => None,
         };
-        (scenes, presents, display, cpu_frame)
+        (scenes, presents, display, cpu_frame, flipped)
     };
+    if !flipped && cpu_frame.is_none() && gfx_existed && !resized && !scaling_changed {
+        // Mid-frame slice: nothing new reached the panel, and the
+        // retained picture is already on it. Report success so the
+        // shell loops straight back into the guest instead of paying
+        // a present (and a frame-timing charge) for half a frame.
+        let mut state = lock_bridge();
+        if state.boot_epoch == epoch {
+            state.gfx = Some(gfx);
+            clear_error(&mut state);
+        } else {
+            gfx.release();
+        }
+        return jboolean::from(true);
+    }
     let fresh = !scenes.is_empty();
     {
         let mut state = lock_bridge();
@@ -1347,6 +1375,9 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
         return jboolean::from(ok);
     }
     state.gfx = Some(gfx);
+    if ok {
+        state.presented_scaling = Some(scaling);
+    }
     if let Some(message) = pending {
         set_error(&mut state, message);
     } else if ok {

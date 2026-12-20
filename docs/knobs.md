@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-485 knobs.
+486 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -448,6 +448,7 @@ during boot.
 | `VITARS_STAMP_VERIFY` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_STAMP_VERIFY=1` - see the check in `TextureSnapshots::get_or_read`. |
 | `VITARS_STRICT_DRAWS` | src/vitars-core/src/gpu/software_rasterizer/builder.rs | `VITARS_STRICT_DRAWS`: turn any dropped draw into a hard failure instead of a report. |
 | `VITARS_SUBRECT_POOL` | src/vitars-gpu/src/gpu_state.rs | The 2026-09-28 memory bounds, each with its arm back (`=0`): `VITARS_SUBRECT_POOL` (reuse sub-rectangle copy textures), `VITARS_RESIDENT_COMPACT_EARLY` (compact a resident heap below its budget instead of doubling), `VITARS_ARENA_TRIM` (drop idle trailing pass arenas), `VITARS_STAGING_TRIM` (destroy surplus free staging chunks). |
+| `VITARS_SURFACE_STATS` | src/vitars-gpu/src/vulkan/gxm/mod.rs | Submitted chains so far: with `VITARS_SURFACE_STATS=1` every thirtieth carries the per-scene surface-statistics diagnostic (see `surface_stats`), so a black frame's first zero pass is named in a diagnostic run. |
 | `VITARS_SW_CHAIN` | src/vitars-native/src/wgpu_render.rs | The GPU counterpart of the software rasterizer's `VITARS_SW_CHAIN`. |
 | `VITARS_SW_CHAIN_DIR` | src/vitars-core/src/gpu/software_rasterizer/scene.rs | - |
 | `VITARS_SW_POST` | src/vitars-core/src/gpu/software_rasterizer/scene.rs | - |

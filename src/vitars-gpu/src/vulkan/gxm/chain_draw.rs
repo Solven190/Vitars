@@ -846,25 +846,28 @@ impl GxmSceneRenderer {
                 *readback = false;
             }
         }
-        // Every thirtieth chain carries the surface diagnostic:
-        // every pass reads back so the finish can name the first
-        // zero surface, and the non-final scenes' draw states are
-        // captured now. The original readback selection travels
-        // with the chain so the diagnostic bytes are cleared
-        // before commit and nothing downstream can tell.
+        // With `VITARS_SURFACE_STATS=1`, every thirtieth chain carries
+        // the surface diagnostic: every pass reads back so the finish
+        // can name the first zero surface, and the non-final scenes'
+        // draw states are captured now. The original readback
+        // selection travels with the chain so the diagnostic bytes are
+        // cleared before commit and nothing downstream can tell. Off
+        // by default: forcing every pass to read back one chain in
+        // thirty is a diagnostic tax ordinary play must not pay.
         self.chains_submitted += 1;
-        let mut surface_diag =
-            (self.chains_submitted.is_multiple_of(SURFACE_STATS_EVERY)).then(|| {
-                let diag = ChainSurfaceDiag {
-                    chain: self.chains_submitted,
-                    readbacks: readbacks.clone(),
-                    draw_lines: chain_draw_lines(scenes),
-                    verdict_lines: Vec::new(),
-                    dummy_start: dummy_binds_total(),
-                };
-                readbacks.iter_mut().for_each(|readback| *readback = true);
-                diag
-            });
+        let surface_stats = vitars_platform::knobs::flag("VITARS_SURFACE_STATS")
+            && self.chains_submitted.is_multiple_of(SURFACE_STATS_EVERY);
+        let mut surface_diag = surface_stats.then(|| {
+            let diag = ChainSurfaceDiag {
+                chain: self.chains_submitted,
+                readbacks: readbacks.clone(),
+                draw_lines: chain_draw_lines(scenes),
+                verdict_lines: Vec::new(),
+                dummy_start: dummy_binds_total(),
+            };
+            readbacks.iter_mut().for_each(|readback| *readback = true);
+            diag
+        });
         // Passes submitted but not yet waited, by target
         // index: each pass submits as soon as it is recorded,
         // so the GPU executes it while the CPU plans and

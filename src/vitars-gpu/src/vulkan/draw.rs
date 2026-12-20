@@ -1224,12 +1224,14 @@ fn create_descriptor_layout(d: &ash::Device) -> Result<vk::DescriptorSetLayout, 
     Ok(unsafe { d.create_descriptor_set_layout(&layout_info, None) }?)
 }
 
-/// The scene's sampler: nearest both ways, clamped, as a CPU frame or
-/// guest texture presented 1:1 or scaled by the quad wants.
+/// The present quad's sampler: linear both ways, clamped, matching the
+/// wgpu present scaler. The guest picture is scaled from panel size to
+/// the phone screen here; nearest made that scale visibly pixelated
+/// where the wgpu path resampled smoothly.
 fn create_sampler(d: &ash::Device) -> Result<vk::Sampler, VulkanError> {
     let sampler_info = vk::SamplerCreateInfo::default()
-        .mag_filter(vk::Filter::NEAREST)
-        .min_filter(vk::Filter::NEAREST)
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
         .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)

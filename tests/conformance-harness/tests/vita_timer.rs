@@ -17,14 +17,15 @@ use vitars_native::{DeterministicWorld, HostAbi, VitaEnv, Vm};
 const TIMER: &[u8] =
     include_bytes!("../../conformance-vita/timer-src/timer.velf");
 
-/// The deterministic transcript kernel.c prints. Lock/wait succeed (return 0),
-/// handles are valid, the event-flag pattern round-trips (set 0x5, read 0x5), and
-/// the clock is monotonic.
+/// The deterministic transcript timer.c prints. Opening a timer by name
+/// mints a fresh alias uid for the same timer (the kernel-object open
+/// rule the unit tests pin), so `same_id` is 0 while the alias still
+/// names the created timer.
 const EXPECTED: &str = "\
 create: id_ok=1 get=0 zero_before_start=1
 start: first=0 second_is_error=1
 running: never_backward=1 work=1
-open: same_id=1
+open: same_id=0
 stop: ret=0 stable=1 kept_count=1
 restop: is_error=1
 unknown: is_error=1

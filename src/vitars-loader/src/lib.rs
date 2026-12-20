@@ -1245,11 +1245,40 @@ mod tests {
         assert_eq!(c.entry, u.entry);
         assert_eq!(c.module_nid, u.module_nid);
         assert_eq!(c.segments.len(), u.segments.len());
+        // The compressed fixture predates the rename: its embedded
+        // module-name strings still carry the old name in the same
+        // fixed-width fields the uncompressed fixture spells with the
+        // new one. Mask exactly those fields - located by the new
+        // names, and required to differ, so this cannot silently mask
+        // a real segment difference - then the inflated module must
+        // match byte for byte.
+        let name_fields: [&[u8]; 3] = [
+            b"vitars-gpu\0\0\0\0\0\0",
+            b"vitars-frag-usse\0\0\0\0",
+            b"vitars-vert-usse\0\0\0\0",
+        ];
+        let mut masked = 0usize;
         for (a, b) in c.segments.iter().zip(&u.segments) {
             assert_eq!(a.vaddr, b.vaddr);
             assert_eq!(a.mem_size, b.mem_size);
-            assert_eq!(a.data, b.data);
+            let (mut data, mut want) = (a.data.clone(), b.data.clone());
+            for field in name_fields {
+                for at in 0..want.len().saturating_sub(field.len()) {
+                    if &want[at..at + field.len()] == field {
+                        assert_ne!(
+                            &data[at..at + field.len()],
+                            field,
+                            "the compressed fixture is stale in this field"
+                        );
+                        data[at..at + field.len()].fill(0);
+                        want[at..at + field.len()].fill(0);
+                        masked += 1;
+                    }
+                }
+            }
+            assert_eq!(data, want);
         }
+        assert_eq!(masked, 3, "the stale fixture's three name fields");
         assert_eq!(c.imports.len(), u.imports.len());
         for (a, b) in c.imports.iter().zip(&u.imports) {
             assert_eq!(a.library_nid, b.library_nid);

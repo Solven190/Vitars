@@ -156,10 +156,12 @@ impl FrameTiming {
             return None;
         }
         let n = f64::from(self.presents);
-        // Build/draw/present happen only on presented (non-skipped)
-        // frames, so their averages divide by those, not by skips.
-        let presented = f64::from(self.fresh.max(1));
-        let avg = |d: Duration| d.as_secs_f64() * 1000.0 / presented;
+        // One denominator for every average: per present, which is per
+        // completed guest frame now that mid-frame slices no longer
+        // present. Dividing build/draw by non-skipped presents while
+        // guest divided by all presents made the parts sum to more
+        // than the frame they were meant to split.
+        let avg = |d: Duration| d.as_secs_f64() * 1000.0 / n;
         let line = format!(
             "frame timing over {} presents ({} presented, {} retained skipped, \
              {:.1} scenes/present): guest {:.1}ms build {:.1}ms draw {:.1}ms \
@@ -256,5 +258,30 @@ mod tests {
         }
         let line = line.expect("window fills");
         assert!(line.contains("0 presented, 30 retained skipped"), "{line}");
+
+        // Every average shares the per-present denominator, skipped
+        // presents included, so the parts sum to the frame.
+        let mut timing = FrameTiming::default();
+        record_guest(Duration::from_millis(300));
+        let mut line = None;
+        for i in 0..WINDOW {
+            let parts = if i % 2 == 0 {
+                PresentParts {
+                    build: Duration::from_millis(2),
+                    draw: Duration::from_millis(4),
+                    present: Duration::from_millis(2),
+                    scenes: 6,
+                    ..Default::default()
+                }
+            } else {
+                skipped
+            };
+            line = timing.record(parts).or(line);
+        }
+        let line = line.expect("window fills");
+        assert!(line.contains("guest 10.0ms"), "{line}");
+        assert!(line.contains("build 1.0ms"), "{line}");
+        assert!(line.contains("draw 2.0ms"), "{line}");
+        assert!(line.contains("3.0 scenes/present"), "{line}");
     }
 }

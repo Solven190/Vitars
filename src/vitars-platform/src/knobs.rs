@@ -62,12 +62,12 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_CLOCK_WALL_FLOOR",
     // Per-tick clamp (ms) of that floor; held (gated/paused) time is never counted.
     "VITARS_CLOCK_WALL_STEP_MS",
-    // `0` = the negative control for the sparse-draw compaction (the min..max window read).
-    "VITARS_COMPACT_SPARSE",
     // Dynarmic code cache per backend, in MB (default 32, clamped 8..=128): the arm
     // back if the larger cache's resident cost ever outweighs the retranslation it
     // removes. Read in `vitars-native`'s threaded engine.
     "VITARS_CODE_CACHE_MB",
+    // `0` = the negative control for the sparse-draw compaction (the min..max window read).
+    "VITARS_COMPACT_SPARSE",
     // Mirror the run's status notes and heartbeat to the browser console. Off by default:
     // a clean run's console shows warnings and nothing else; the panel carries the rest.
     "VITARS_CONSOLE",
@@ -816,6 +816,10 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_STRUCTURED_CF",
     // `0`: sub-rectangle copy textures are dropped each frame instead of pooled.
     "VITARS_SUBRECT_POOL",
+    // `1`: every thirtieth Vulkan chain reads every pass back for the
+    // per-scene surface-statistics diagnostic. Off by default: the
+    // readback tax belongs to a diagnostic run, not ordinary play.
+    "VITARS_SURFACE_STATS",
     // `0`: a sync point (sceGxmFinish) reads its deferred geometry inline under the host lock.
     "VITARS_SYNC_RESOLVE_ASYNC",
     // Path of the font that STANDS IN for the console's system font, which is not shipped.

@@ -359,11 +359,12 @@ impl WgpuGfx {
         &self.adapter_name
     }
 
-    /// Reconfigure for a new surface size.
-    pub fn resize(&mut self, width: u32, height: u32) {
+    /// Reconfigure for a new surface size. True when the size changed,
+    /// so the caller re-presents the retained picture once.
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
         let (width, height) = (width.max(1), height.max(1));
         if width == self.config.width && height == self.config.height {
-            return;
+            return false;
         }
         self.config.width = width;
         self.config.height = height;
@@ -373,6 +374,7 @@ impl WgpuGfx {
         if let Some(surface) = &self.surface {
             surface.configure(&self.device, &self.config);
         }
+        true
     }
 
     /// Drop the surface and release the native window reference.
@@ -816,7 +818,7 @@ impl Gfx {
         }
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) {
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
         match self {
             Gfx::Wgpu(gfx) => gfx.resize(width, height),
             Gfx::Vulkan(gfx) => gfx.resize(width, height),
@@ -1089,17 +1091,16 @@ pub(crate) struct VulkanGfx {
 unsafe impl Send for VulkanGfx {}
 
 impl VulkanGfx {
-    fn resize(&mut self, width: u32, height: u32) {
-        // Any resize call may mean a recreated surface at the same
-        // size: the retained picture must present once more.
-        self.presented = None;
+    fn resize(&mut self, width: u32, height: u32) -> bool {
         let (width, height) = (width.max(1), height.max(1));
         if width == self.width && height == self.height {
-            // The shell resizes at the same size every
-            // present; only a real change recreates the
-            // swapchain and owes the held chain its finish.
-            return;
+            // The shell resizes at the same size every present; only a
+            // real change recreates the swapchain, owes the held chain
+            // its finish, and invalidates the retained-skip record.
+            // Clearing it here made every retained present redraw.
+            return false;
         }
+        self.presented = None;
         if let Err(why) = self.finish_pending_quiet() {
             self.broken = Some(why);
         }
@@ -1113,6 +1114,7 @@ impl VulkanGfx {
                 Err(error) => self.broken = Some(format!("Vulkan resize failed: {error}")),
             }
         }
+        true
     }
 
     fn release(&mut self) {

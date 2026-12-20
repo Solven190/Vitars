@@ -14,7 +14,8 @@
  *   - starting returns 0, and starting a second time is an ERROR, not a silent
  *     restart that would throw away what it had already counted;
  *   - a running timer never goes BACKWARD between two reads;
- *   - sceKernelOpenTimer resolves the SAME timer by the name it was created with;
+ *   - sceKernelOpenTimer resolves the SAME timer by name, under a fresh alias uid
+ *     (same_id prints 0: an open is a new handle, not the creator's);
  *   - a stopped timer is STABLE (two reads agree, so it is not still counting) and
  *     KEEPS what it counted rather than resetting;
  *   - stopping an already stopped timer is an error, like the double start;

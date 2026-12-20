@@ -1,7 +1,7 @@
 //! Sampled per-scene surface statistics: the black-frame diagnostic.
 //!
 //! A chain that presents black with no refusal leaves one question
-//! no timing line answers: which pass first held zero. Every
+//! no timing line answers: which pass first held zero. With `VITARS_SURFACE_STATS=1`, every
 //! thirtieth submitted chain therefore reads every pass back (the
 //! readback machinery the final and small writebacks already use),
 //! and the finish logs, per scene, how many sampled texels carry
@@ -14,7 +14,7 @@
 //! writeback selection and the presented final image see exactly
 //! the chain an unsampled frame would have produced; the only cost
 //! is one chain in thirty paying its passes' readback copies and a
-//! bounded sample scan.
+//! bounded sample scan, which is why it is off unless asked for.
 
 use super::*;
 

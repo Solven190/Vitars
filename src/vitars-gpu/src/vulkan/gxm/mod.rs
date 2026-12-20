@@ -574,10 +574,10 @@ pub struct GxmSceneRenderer {
     /// chain or scene may submit until its finish, as the
     /// surface stores and graveyard are its state.
     chain_pending: bool,
-    /// Submitted chains so far: every thirtieth carries the
-    /// per-scene surface-statistics diagnostic (see
-    /// `surface_stats`), so a black frame's first zero pass
-    /// is named without taxing the steady chain.
+    /// Submitted chains so far: with `VITARS_SURFACE_STATS=1`
+    /// every thirtieth carries the per-scene surface-statistics
+    /// diagnostic (see `surface_stats`), so a black frame's
+    /// first zero pass is named in a diagnostic run.
     chains_submitted: u64,
 }
 

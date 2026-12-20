@@ -1803,10 +1803,16 @@ mod conformance {
         assert_eq!(out.len(), (blocks * 8.0) as usize);
         // A 2048x2048 atlas is 256 times this area. Ten seconds for one would be unusable on a
         // phone, so this fails long before a user would notice, and prints the real figure.
-        assert!(
-            ms < 400.0,
-            "encoding 256x256 took {ms} ms, which scales to an unusable atlas"
-        );
+        // Optimised builds only, like the RGBA twin below: unoptimised, the
+        // figure measures rustc's debug output under parallel test load.
+        if cfg!(debug_assertions) {
+            eprintln!("etc2 encode: unoptimised build, so the budget is not asserted");
+        } else {
+            assert!(
+                ms < 400.0,
+                "encoding 256x256 took {ms} ms, which scales to an unusable atlas"
+            );
+        }
     }
 
     /// The RGBA8 throughput, which is the one the device actually pays.

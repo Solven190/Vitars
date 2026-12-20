@@ -558,6 +558,12 @@ fun PlayerScreen(
                 }
                 booted = true
                 val pcm = ShortArray(4096)
+                // Samples the track could not take yet, kept for the
+                // next loop instead of blocking this thread on write:
+                // a full 4096-short poll is ~42 ms of audio, and the
+                // blocking write stalled the guest/present loop for it.
+                var pendingPcm = ShortArray(0)
+                var pendingOffset = 0
                 var frames = 0
                 var last = System.currentTimeMillis()
                 var trackPaused = false
@@ -621,12 +627,31 @@ fun PlayerScreen(
                         fps = 0
                         break
                     }
-                    val n = NativeBridge.nativePollAudio(pcm, pcm.size)
-                    var offset = 0
-                    while (offset < n && running.get()) {
-                        val written = track.write(pcm, offset, n - offset)
-                        if (written <= 0 || written % NativeBridge.CHANNEL_COUNT != 0) break
-                        offset += written
+                    // Drain what the track owes first, then poll only
+                    // once it is empty so the native ring, not this
+                    // loop, holds the backlog. Writes never block.
+                    if (pendingOffset < pendingPcm.size) {
+                        val written = track.write(
+                            pendingPcm, pendingOffset,
+                            pendingPcm.size - pendingOffset,
+                            AudioTrack.WRITE_NON_BLOCKING
+                        )
+                        if (written > 0 && written % NativeBridge.CHANNEL_COUNT == 0) {
+                            pendingOffset += written
+                        }
+                    }
+                    if (pendingOffset >= pendingPcm.size) {
+                        pendingPcm = ShortArray(0)
+                        pendingOffset = 0
+                        val n = NativeBridge.nativePollAudio(pcm, pcm.size)
+                        if (n > 0) {
+                            val written = track.write(pcm, 0, n, AudioTrack.WRITE_NON_BLOCKING)
+                            val taken = if (written > 0 && written % NativeBridge.CHANNEL_COUNT == 0) written else 0
+                            if (taken < n) {
+                                pendingPcm = pcm.copyOfRange(taken, n)
+                                pendingOffset = 0
+                            }
+                        }
                     }
                     if (result == 0 && presented) frames++
                     val now = System.currentTimeMillis()
