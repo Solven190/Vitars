@@ -38,6 +38,14 @@ pub(super) struct ChainSurfaceDiag {
     pub(super) chain: u64,
     pub(super) readbacks: Vec<bool>,
     pub(super) draw_lines: Vec<String>,
+    /// Per-scene substitution verdicts, collected as each
+    /// scene substitutes: which bindings bound directly,
+    /// converted, reconstructed on the CPU, or were left
+    /// to the guest bytes / depth conversion.
+    pub(super) verdict_lines: Vec<String>,
+    /// Dummy binds counted before this chain, so the
+    /// finish names this chain's own dummy total.
+    pub(super) dummy_start: u64,
 }
 
 /// One surface's sampled channel statistics.
@@ -160,6 +168,28 @@ pub(super) fn chain_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
     let mut lines = Vec::new();
     let non_final = scenes.len().saturating_sub(1).min(MAX_LOGGED_SCENES);
     for (scene_index, scene) in scenes[..non_final].iter().enumerate() {
+        // The scene's own surfaces: a depth or stencil
+        // store aliasing a colour surface is named here
+        // beside the draws it could supersede.
+        lines.push(format!(
+            "scene {scene_index} header: target {} depth {:#x} stencil {:#x} depth-load {:#x} zls {:#x} draws {}",
+            scene.target.as_ref().map_or_else(
+                || "none".to_string(),
+                |target| format!(
+                    "{:#x} {}x{} fmt {:#x} gamma {}",
+                    target.data_addr,
+                    target.width,
+                    target.height,
+                    target.format,
+                    target.gamma
+                )
+            ),
+            scene.depth_addr,
+            scene.stencil_addr,
+            scene.depth_load_addr,
+            scene.zls_control,
+            scene.draws.len()
+        ));
         for (draw_index, draw) in scene.draws.iter().take(MAX_LOGGED_DRAWS).enumerate() {
             let Some(gxp) = draw.gxp.as_ref() else {
                 lines.push(format!(
@@ -174,17 +204,29 @@ pub(super) fn chain_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
                     .take(MAX_LOGGED_BINDINGS)
                     .map(|bound| {
                         format!(
-                            "u{}@{:#x} {}x{} fmt {:#x}",
+                            "u{}@{:#x} {}x{} fmt {:#x} swizzle {:#x} row {} gamma {} unwritten {} filter {}/{}/{} texel {:?}",
                             bound.unit,
                             bound.tex.data_addr,
                             bound.tex.width,
                             bound.tex.height,
-                            bound.tex.base_format
+                            bound.tex.base_format,
+                            bound.tex.swizzle,
+                            bound.tex.row_bytes,
+                            bound.tex.gamma,
+                            bound.tex.guest_bytes_unwritten,
+                            bound.tex.min_filter_linear,
+                            bound.tex.mag_filter_linear,
+                            bound.tex.mip_filter,
+                            bound.tex.texel
                         )
                     })
                     .collect();
                 if textures.len() > MAX_LOGGED_BINDINGS {
-                    format!("{} +{} more", named.join(","), textures.len() - MAX_LOGGED_BINDINGS)
+                    format!(
+                        "{} +{} more",
+                        named.join(","),
+                        textures.len() - MAX_LOGGED_BINDINGS
+                    )
                 } else {
                     named.join(",")
                 }
@@ -195,13 +237,51 @@ pub(super) fn chain_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
                     .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                     .collect();
                 let nonzero = lanes.iter().filter(|lane| **lane != 0).count();
-                format!("{nonzero}/{} first{:x?}", lanes.len(), &lanes[..lanes.len().min(4)])
+                format!(
+                    "{nonzero}/{} first{:x?}",
+                    lanes.len(),
+                    &lanes[..lanes.len().min(4)]
+                )
+            };
+            // Declared sampler units (arrays expanded) and
+            // the texture-control table a SMP resolves
+            // through, per stage: a linked unit neither
+            // names is the dummy-bind shape, named here
+            // beside the captured bindings.
+            let declared = |blob: &[u8]| {
+                vitars_shader::Program::parse(blob).map_or_else(
+                    |_| "unparsed".to_string(),
+                    |program| {
+                        let units: Vec<String> = program
+                            .parameters
+                            .iter()
+                            .filter(|param| {
+                                param.category == vitars_shader::ParamCategory::Sampler
+                                    && param.resource_index >= 0
+                            })
+                            .flat_map(|param| {
+                                (0..param.array_size.clamp(1, 16))
+                                    .map(move |at| (param.resource_index as u32 + at).to_string())
+                            })
+                            .collect();
+                        let control: Vec<String> = program
+                            .texture_control
+                            .iter()
+                            .map(|(base, unit)| format!("sa{base}->u{unit}"))
+                            .collect();
+                        format!(
+                            "declared [{}] tex-control [{}]",
+                            units.join(","),
+                            control.join(",")
+                        )
+                    },
+                )
             };
             lines.push(format!(
                 "scene {scene_index} draw {draw_index}: pair {:016x} fprog {:#x} frag-enabled {} \
-                 blend {:?} depth func {} write {} bias {:?} cull {} two-sided {} \
+                 blend {:?} depth func {} write {} bias {:?} cull {}/{} space {} two-sided {} \
                  stencil-front {:?} stencil-back {:?} indices {} prim {} viewport {:?} enable {:#x} clip {:#x}{:?} \
-                 frag-sa {} vert-sa {} frag-bind [{}] vert-bind [{}]",
+                 frag-sa {} vert-sa {} frag-bind [{}] vert-bind [{}] frag {} vert {}",
                 pair_id(&gxp.vprog, &gxp.fprog),
                 gxp.fprog_header,
                 gxp.fragment_program_enabled,
@@ -210,6 +290,12 @@ pub(super) fn chain_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
                 gxp.depth_write,
                 gxp.depth_bias,
                 gxp.cull_mode,
+                effective_cull_mode(&draw.space, gxp.cull_mode),
+                match draw.space {
+                    DrawSpace::Mvp(_) => "mvp",
+                    DrawSpace::Ndc => "ndc",
+                    DrawSpace::Pixel => "pixel",
+                },
                 gxp.two_sided,
                 &gxp.stencil[..7],
                 &gxp.stencil[7..],
@@ -223,6 +309,8 @@ pub(super) fn chain_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
                 sa_lanes(&gxp.vert_sa),
                 bindings(&gxp.textures),
                 bindings(&gxp.vertex_textures),
+                declared(&gxp.fprog),
+                declared(&gxp.vprog),
             ));
         }
         if scene.draws.len() > MAX_LOGGED_DRAWS {
@@ -244,6 +332,16 @@ pub(super) fn log_chain_surface_stats(targets: &mut [GxmChainTarget], diag: &Cha
     for line in &diag.draw_lines {
         tracing::info!(target: "vitars::gxm", "gxm vulkan: surface diag chain {} {line}", diag.chain);
     }
+    for line in &diag.verdict_lines {
+        tracing::info!(target: "vitars::gxm", "gxm vulkan: surface diag chain {} {line}", diag.chain);
+    }
+    tracing::info!(
+        target: "vitars::gxm",
+        "gxm vulkan: surface diag chain {} dummy-binds chain {} total {}",
+        diag.chain,
+        dummy_binds_total().saturating_sub(diag.dummy_start),
+        dummy_binds_total()
+    );
     let total = targets.len();
     for (index, target) in targets.iter_mut().enumerate() {
         if index < MAX_LOGGED_SCENES {

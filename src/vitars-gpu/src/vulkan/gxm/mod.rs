@@ -68,22 +68,20 @@ use std::sync::Arc;
 
 use ash::vk;
 use vitars_platform::gpu::{
-    GxmDraw, GxmTexture, GxpRecompile, GxpTex, RenderScene, RttTarget, SCE_GXM_VIEWPORT_DISABLED,
-    TexelSeam, Texels,
+    DrawSpace, GxmDraw, GxmTexture, GxpRecompile, GxpTex, RenderScene, RttTarget,
+    SCE_GXM_VIEWPORT_DISABLED, TexelSeam, Texels,
 };
 
+use crate::gpu_state::{self_window_sampling, self_window_scene_start};
 use crate::gxm::{
     ClipStats, DEPTH_FIT_RECIP_W, NegW, ZFix, attr_fill, build_mip_chain, draw_dual_source,
-    fragment_reads_dest,
-    gxm_viewport_depth, inject_clip_fixup, measure_clip, mips_for_texture, no_multisample,
-    read_attr_component,
+    fragment_reads_dest, gxm_viewport_depth, inject_clip_fixup, measure_clip, mips_for_texture,
+    no_multisample, read_attr_component,
 };
-use crate::gpu_state::{self_window_sampling, self_window_scene_start};
 
 use super::draw::{
     check_target_extent, create_image, create_image_layers, create_image_mutable,
-    create_image_samples, host_buffer,
-    wgsl_to_spirv,
+    create_image_samples, host_buffer, wgsl_to_spirv,
 };
 use super::{Device, VulkanError};
 

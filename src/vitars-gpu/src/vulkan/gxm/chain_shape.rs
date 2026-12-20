@@ -634,22 +634,9 @@ pub(super) fn chain_shape_counted(
         // the guest chain would have left.
         live.push(target.data_addr != 0 && draws_anything);
         drew.push(target.data_addr != 0 && draws_anything);
-        ranges.push((
-            target.data_addr,
-            target_bytes(target),
-        ));
-        if let Some((addr, range)) = depth_store_range(scene, crate::gpu_state::zls_on()) {
-            let keep = (index + 1 == scenes.len()).then(|| live.len() - 1);
-            mark_superseded(&ranges, &mut live, addr, range, keep);
-            let (plane_width, plane_height) = plane_extent(scene);
-            mark_superseded(
-                &ranges,
-                &mut live,
-                scene.stencil_addr,
-                (plane_width as u64).saturating_mul(plane_height as u64),
-                keep,
-            );
-        }
+        ranges.push((target.data_addr, target_bytes(target)));
+        let keep = (index + 1 == scenes.len()).then(|| live.len() - 1);
+        mark_depth_store_superseded(&ranges, &mut live, scene, crate::gpu_state::zls_on(), keep);
     }
     if let Some((_, reason)) = first {
         if families.len() > 1 || capped {
@@ -1049,7 +1036,7 @@ pub(super) fn dry_run_refusals(
                 );
             }
             if !matches!(gxp.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000)
-                && cull_flags(gxp.cull_mode).is_none()
+                && cull_flags(effective_cull_mode(&draw.space, gxp.cull_mode)).is_none()
             {
                 push(
                     IneligibleReason::BlendState,
@@ -1750,19 +1737,31 @@ pub(super) fn substitute_rendered<'a>(
                 let plane_shaped = depth_sample_shape(tex, false).is_some();
                 let range = texture_guest_bytes(tex);
                 // The latest standing surface claiming this
-                // descriptor: an exact spelling of it binds
-                // its GPU image whole, with no readback, no
-                // reconstruction and no upload.
+                // descriptor, priced range and all.
                 let claiming = standing
                     .iter()
                     .rev()
                     .copied()
                     .find(|&index| overlaps(tex.data_addr, range, &live[index].surface));
-                if let Some(index) = claiming
-                    && let Some(gpu) = live[index].gpu
-                    && gpu.sampleable
-                    && direct_sample(tex, &live[index].surface)
-                {
+                // Direct binding is the first answer, over
+                // every standing surface, not only the
+                // claiming one: a neighbour may claim the
+                // priced range through its padding while an
+                // earlier surface spells the descriptor
+                // exactly, and its image binds whole - no
+                // conversion, copy or readback link for a
+                // zero to hide in - where no later surface's
+                // tight rows wrote over the descriptor.
+                let direct_at = standing.iter().enumerate().rev().find_map(|(at, &index)| {
+                    let gpu = live[index].gpu?;
+                    (gpu.direct_view_ready()
+                        && direct_sample(tex, &live[index].surface)
+                        && !standing[at + 1..].iter().any(|&later| {
+                            surface_tight_intersects_descriptor(tex, &live[later].surface)
+                        }))
+                    .then_some(gpu)
+                });
+                if let Some(gpu) = direct_at {
                     direct.push((
                         draw_index,
                         vertex,
@@ -1932,7 +1931,13 @@ pub(super) fn substitute_rendered<'a>(
                         overlay_memo.insert(overlay_key(false, tex), bytes.clone());
                         Action::Cpu(bytes)
                     }
-                    None if !plane_shaped && claiming.is_some() => {
+                    // A claimed descriptor no exact answer
+                    // spells refuses named, plane-shaped at a
+                    // colour base included: that address is
+                    // the colour surface's, and leaving the
+                    // guest bytes standing binds the zeroes
+                    // the GPU never wrote there.
+                    None if claiming.is_some() && (!plane_shaped || at_live_base) => {
                         let surface = live[claiming.expect("checked")].surface;
                         note_texture_refusal_keyed(
                             format!(
@@ -1990,25 +1995,37 @@ pub(super) fn substitute_rendered<'a>(
                         // record order, as live passes do.
                         let held = retained.sample_overlay_keys(tex.data_addr, range);
                         if held.is_empty()
-                            || (plane_shaped
-                                && !held.iter().any(|key| key.0 == tex.data_addr))
+                            || (plane_shaped && !held.iter().any(|key| key.0 == tex.data_addr))
                         {
                             Action::Leave
-                        } else if let Some(key) = held.last().copied()
-                            && let Some(entry) = retained.images.get(&key)
-                            && let Some(gpu) = entry.reference(key)
-                            && gpu.sampleable
-                            && direct_sample(
-                                tex,
-                                &TargetSurface {
+                        } else if let Some(gpu) =
+                            held.iter().enumerate().rev().find_map(|(at, key)| {
+                                let surface = TargetSurface {
                                     addr: key.0,
                                     width: key.1,
                                     height: key.2,
                                     stride_px: key.3,
                                     format: key.4,
                                     gamma: key.5,
-                                },
-                            )
+                                };
+                                let gpu = retained.images.get(key)?.reference(*key)?;
+                                (gpu.direct_view_ready()
+                                    && direct_sample(tex, &surface)
+                                    && !held[at + 1..].iter().any(|later| {
+                                        surface_tight_intersects_descriptor(
+                                            tex,
+                                            &TargetSurface {
+                                                addr: later.0,
+                                                width: later.1,
+                                                height: later.2,
+                                                stride_px: later.3,
+                                                format: later.4,
+                                                gamma: later.5,
+                                            },
+                                        )
+                                    }))
+                                .then_some(gpu)
+                            })
                         {
                             direct.push((
                                 draw_index,
@@ -2101,21 +2118,21 @@ pub(super) fn substitute_rendered<'a>(
                                                 format: key.4,
                                                 gamma: key.5,
                                             },
-                                        retained.images[key]
-                                            .cpu
-                                            .as_deref()
-                                            .unwrap_or(&[]),
+                                            retained.images[key].cpu.as_deref().unwrap_or(&[]),
                                         )
                                     })
                                     .collect();
                                 match overlay_sample_bytes(tex, &surfaces) {
                                     Some(bytes) => {
                                         let bytes = Texels::ready(bytes);
-                                    overlay_memo
-                                        .insert(overlay_key(true, tex), bytes.clone());
+                                        overlay_memo.insert(overlay_key(true, tex), bytes.clone());
                                         Action::Cpu(bytes)
                                     }
-                                    None if plane_shaped => Action::Leave,
+                                    None if plane_shaped
+                                        && !held.iter().any(|key| key.0 == tex.data_addr) =>
+                                    {
+                                        Action::Leave
+                                    }
                                     None => {
                                         let key = held.last().expect("held checked");
                                         note_texture_refusal_keyed(

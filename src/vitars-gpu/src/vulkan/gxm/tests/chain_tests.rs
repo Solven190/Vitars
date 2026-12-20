@@ -144,6 +144,191 @@ fn direct_sample_is_exact_or_cpu() {
     tex.width = 16;
     tex.row_bytes = 64;
     assert!(!direct_sample(tex, &raw));
+    // A float surface sampled in its own spelling binds
+    // its RGBA16F attachment whole: U2F10F10F10 (the
+    // logged 0x9a fullscreen link), F11F11F10 and
+    // SE5M9M9M9, whose alpha the view forces to one.
+    // A crossed spelling, gamma, or a selector the
+    // surface was not written under keeps the exact
+    // conversion/reconstruction fallback.
+    tex.width = 8;
+    tex.row_bytes = 32;
+    tex.gamma = false;
+    tex.swizzle = 0;
+    for (surface_format, base_format) in [
+        (0x4100_0000, 0x9a),
+        (0x2100_0000, 0x1a),
+        (0x3100_0000, 0x19),
+    ] {
+        let mut float = surface;
+        float.format = surface_format;
+        tex.base_format = base_format;
+        tex.texel = TexelSeam::Rgba16Float;
+        assert!(direct_sample(tex, &float), "{base_format:#x}");
+        tex.gamma = true;
+        assert!(!direct_sample(tex, &float), "gamma {base_format:#x}");
+        tex.gamma = false;
+        tex.swizzle = 0x1000;
+        assert!(!direct_sample(tex, &float), "selector {base_format:#x}");
+        tex.swizzle = 0;
+    }
+    let mut float = surface;
+    float.format = 0x4100_0000;
+    tex.base_format = 0x1a;
+    assert!(!direct_sample(tex, &float), "crossed float spelling");
+    // The surface's own selector spelling binds whole:
+    // encode and decode under one selector cancel, for
+    // the byte and raw64 identities alike.
+    let mut selected = surface;
+    selected.format = 0x0010_0000;
+    tex.base_format = 0x0c;
+    tex.texel = TexelSeam::Rgba8;
+    tex.swizzle = 0x1000;
+    assert!(direct_sample(tex, &selected));
+    tex.swizzle = 0;
+    assert!(!direct_sample(tex, &selected));
+}
+
+#[test]
+fn direct_bind_wins_over_a_neighbouring_priced_claim() {
+    // The latest standing surface claims the descriptor
+    // through its priced padding alone; the earlier
+    // surface spells it exactly and no later tight row
+    // touches it, so its image binds directly instead of
+    // materialising through the overlay.
+    let mut reader_draw = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut reader_draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 32;
+        tex.guest_bytes_unwritten = true;
+    }
+    let mut reader = scene(vec![reader_draw]);
+    reader.target.as_mut().expect("target").data_addr = 0x3000;
+    let slot = |addr: u32, height: u32, stride_px: u32| {
+        let mut slot = LiveColour::new(TargetSurface {
+            addr,
+            width: 8,
+            height,
+            stride_px,
+            format: 0,
+            gamma: false,
+        });
+        slot.gpu = Some(null_colour(8, height).reference(0));
+        slot
+    };
+    let mut live = [slot(0x1000, 4, 8), slot(0x0fc0, 1, 64)];
+    let (scene_out, direct) = substitute_rendered(
+        &reader,
+        &mut live,
+        &mut RetainedTargets::new(),
+        &|_| panic!("direct bind must not materialise"),
+        &mut |_| false,
+        ConvertSupport::default(),
+    )
+    .expect("direct sample");
+    assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(direct.len(), 1);
+    assert!(matches!(direct[0].3, SampleBind::Direct(_)));
+}
+
+#[test]
+fn a_plane_spelling_at_a_colour_base_refuses_named() {
+    // A U8 descriptor at a live colour surface's base
+    // names that surface, not a stencil plane: where no
+    // exact answer spells it, substitution refuses
+    // instead of leaving the stale guest bytes standing.
+    let mut reader_draw = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut reader_draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 64;
+        tex.height = 4;
+        tex.base_format = 0x00;
+        tex.row_bytes = 64;
+        tex.rgba = Texels::ready(vec![0; 64 * 4 * 4]);
+        tex.guest_bytes_unwritten = true;
+    }
+    let mut reader = scene(vec![reader_draw]);
+    reader.target.as_mut().expect("target").data_addr = 0x3000;
+    let mut slot = LiveColour::new(TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 4,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
+    });
+    slot.gpu = Some(null_colour(8, 4).reference(0));
+    let result = substitute_rendered(
+        &reader,
+        &mut [slot],
+        &mut RetainedTargets::new(),
+        &|_| panic!("refusal must not materialise"),
+        &mut |_| false,
+        ConvertSupport::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(PlanError::Ineligible(IneligibleReason::Texture))
+    ));
+}
+
+#[test]
+fn a_depth_only_store_does_not_supersede_through_its_stencil_address() {
+    // DF32 writes no stencil plane: a stencil address
+    // aliasing the colour surface must not end its
+    // standing. The format-aware store ranges say so.
+    let mut stored = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    stored.depth_addr = 0x9000;
+    stored.stencil_addr = 0x1000;
+    stored.zls_control = 0x0004_4000 | 0x4;
+    let mut final_pass = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    final_pass.target.as_mut().expect("target").data_addr = 0x3000;
+    assert_eq!(chain_retains(&[stored, final_pass]), [true, true]);
+    // S8 writes no depth plane, D16 writes two bytes a
+    // sample, and a stride under the width never shrinks
+    // a range below the tight extent.
+    let ranges = |format: u32| {
+        let mut pass = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        pass.depth_addr = 0x9000;
+        pass.stencil_addr = 0xa000;
+        pass.zls_control = format | 0x4;
+        depth_store_ranges(&pass, true).expect("store ranges")
+    };
+    assert_eq!(ranges(0x0004_4000)[1].1, 0, "DF32 stencil");
+    assert_eq!(ranges(0x0002_2000)[0].1, 0, "S8 depth");
+    // The stride spelling floors at 32 samples a row.
+    assert_eq!(ranges(0x0244_4000)[0].1, 32 * 4 * 2, "D16 depth");
+    assert_eq!(ranges(0x0006_6000)[1].1, 32 * 4, "DF32_S8 stencil");
+}
+
+#[test]
+fn cull_and_sampler_follow_the_software_and_wide_rules() {
+    // Only MVP-space draws cull, as the software
+    // rasteriser spells it; a fullscreen/2D draw keeps
+    // both windings whatever the sticky guest mode says.
+    assert_eq!(effective_cull_mode(&DrawSpace::Ndc, 1), 0);
+    assert_eq!(effective_cull_mode(&DrawSpace::Pixel, 2), 0);
+    assert_eq!(effective_cull_mode(&DrawSpace::Mvp([0.0; 16]), 1), 1);
+    assert_eq!(effective_cull_mode(&DrawSpace::Mvp([0.0; 16]), 3), 3);
+    // A wide descriptor binds nearest: the RGBA16F
+    // linear path is the shared failing spelling.
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.base_format = 0x9a;
+    tex.texel = TexelSeam::Rgba16Float;
+    tex.min_filter_linear = true;
+    tex.mag_filter_linear = true;
+    assert!(sampler_nearest(tex));
+    assert!(!texture_filter_linear(tex, 1));
+    tex.base_format = 0x0c;
+    tex.texel = TexelSeam::Rgba8;
+    assert!(!sampler_nearest(tex));
+    assert!(texture_filter_linear(tex, 1));
 }
 
 #[test]
@@ -235,11 +420,10 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
 }
 
 #[test]
-fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
-    // A U2F10F10F10 surface sampled in its own form: no
-    // view of the half attachment spells the packed guest
-    // texel, so the conversion shader answers where the
-    // overlay reconstruction materialised the surface.
+fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
+    // A U2F10F10F10 surface sampled in its own form binds
+    // the half attachment whole, ahead of the conversion
+    // shader that read zero on the phone.
     let mut bound = textured_draw(2, 0.0, 1.0);
     {
         let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
@@ -280,33 +464,25 @@ fn float_sample_converts_on_the_gpu_and_falls_back_to_the_cpu() {
             byte: false,
         },
     )
-    .expect("converted sample");
+    .expect("direct sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
     assert_eq!(direct.len(), 1);
     assert_eq!((direct[0].0, direct[0].1, direct[0].2), (0, false, 0));
     match &direct[0].3 {
-        SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
-            assert_eq!(
-                *spec,
-                ColourConvertSpec {
-                    surface_base: 0x4100_0000,
-                    colour_selector: 0,
-                    descriptor_base: 0x9a,
-                    descriptor_selector: 0,
-                    float_source: true,
-                    src_offset: (0, 0),
-                    byte_map: [0; 4],
-                }
-            );
+        SampleBind::Direct(source) => {
             assert_eq!((source.width, source.height), (8, 4));
             assert_eq!(source.kind, ColourKind::Float16);
         }
-        _ => panic!("float sample binds a conversion"),
+        _ => panic!("float sample binds directly"),
     }
-    // Without device support the same spelling keeps the
-    // CPU reconstruction whole: the materialised halves
+    // A gamma spelling no view spells keeps the CPU
+    // reconstruction whole: the materialised halves
     // encode to the guest word and decode back to half
     // texels on the float seam, never clamped bytes.
+    let mut reader = reader;
+    Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .gamma = true;
     let readback: Arc<[u8]> = [0x3c00u16, 0x3800, 0x3400, 0x3c00]
         .into_iter()
         .flat_map(u16::to_le_bytes)

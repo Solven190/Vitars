@@ -163,6 +163,21 @@ pub(super) fn cull_flags(mode: u32) -> Option<vk::CullModeFlags> {
     })
 }
 
+/// The cull mode a draw actually rasterises under, as
+/// the software rasteriser spells it: only an MVP-space
+/// draw has a meaningful facing, so only it culls. A
+/// fullscreen or 2D draw's winding is
+/// submission-defined, and the sticky guest mode a
+/// geometry pass left set must not cull the quad a
+/// post pass draws with it.
+pub(super) fn effective_cull_mode(space: &DrawSpace, mode: u32) -> u32 {
+    if matches!(space, DrawSpace::Mvp(_)) {
+        mode
+    } else {
+        0
+    }
+}
+
 /// One guest texture address mode as a Vulkan address mode. The
 /// border variants take the wgpu chain's spelling - repeat for
 /// repeat-ignore-border, clamp for the border clamps - since
@@ -849,6 +864,20 @@ impl CachedAlphaFix {
     }
 }
 
+/// Dummy texture binds since process start: a counter
+/// nothing evicts, so a sampled diagnostic chain names
+/// how many silent-zero binds it paid even where the
+/// once-per-unit log line fell outside the excerpt.
+static DUMMY_BINDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn note_dummy_bind() -> u64 {
+    DUMMY_BINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+pub(super) fn dummy_binds_total() -> u64 {
+    DUMMY_BINDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One sampler state, exactly as created.
 #[derive(PartialEq, Eq, Hash, Clone, Copy)]
 pub(super) struct SamplerKey {
@@ -1010,24 +1039,37 @@ pub(super) fn texture_shape(
     })
 }
 
+/// Whether a binding samples nearest whatever the guest
+/// filter says: the float seams, and every wide
+/// descriptor, whose RGBA16F image is the shared
+/// spelling every zero fullscreen link sampled linearly
+/// on the phone. A same-size post pass reads texel
+/// centres, where nearest is exact; demanding linear
+/// filtering of the format also refused scenes on a
+/// device without it.
+pub(super) fn sampler_nearest(texture: &GxmTexture) -> bool {
+    texture.texel != TexelSeam::Rgba8
+        || (descriptor_is_wide(texture.base_format)
+            && matches!(
+                texture.base_format,
+                0x0b | 0x11 | 0x12 | 0x13 | 0x19 | 0x1a | 0x9a
+            ))
+}
+
 /// Whether sampling `texture` at `levels` can filter linearly:
 /// magnification and minification always can, mip filtering
 /// only across a chain the sampler may actually reach.
 pub(super) fn texture_filter_linear(texture: &GxmTexture, levels: u32) -> bool {
-    // The 32-bit float seam binds unfilterable with a nearest
-    // sampler on the wgpu chain; demanding linear filtering of
-    // its format here refused scenes that chain draws.
-    texture.texel != TexelSeam::Rg32Float
+    !sampler_nearest(texture)
         && (texture.min_filter_linear
-        || texture.mag_filter_linear
-        || (texture.mip_filter != 0 && levels > 1))
+            || texture.mag_filter_linear
+            || (texture.mip_filter != 0 && levels > 1))
 }
 
 /// Whether a format's optimal-tiling features carry an
 /// uploaded sampled image, filtering linearly when asked.
 pub(super) fn texture_format_usable(features: vk::FormatFeatureFlags, linear: bool) -> bool {
-    let mut required =
-        vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
+    let mut required = vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::TRANSFER_DST;
     if linear {
         required |= vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
     }
@@ -2080,10 +2122,13 @@ pub(super) fn depth_writeback_plan(
 pub(super) fn depth_store_ranges(scene: &RenderScene, zls_on: bool) -> Option<[(u32, u64); 2]> {
     depth_store_range(scene, zls_on)?;
     let target = scene.target.as_ref()?;
-    let stride = (((scene.zls_control >> 3) & 0xff) + 1) * 32;
     // Rows land at the stored height: a multisampled
-    // plane's rows are sample rows.
-    let (_, scale_y) = sample_scale_for_count(scene_samples(target));
+    // plane's rows are sample rows. A stride spelling
+    // under the stored width never shrinks the range
+    // below the tight extent the store wrote.
+    let (scale_x, scale_y) = sample_scale_for_count(scene_samples(target));
+    let stride =
+        ((((scene.zls_control >> 3) & 0xff) + 1) * 32).max(target.width.saturating_mul(scale_x));
     let rows = |sample: u64| {
         (stride as u64)
             .saturating_mul(sample)
@@ -2272,6 +2317,27 @@ pub(super) fn mark_superseded(
         // overwrites still ends, as guest bytes say.
         if Some(index) != keep && ranges_overlap(addr, range, *target_addr, *target_range) {
             *live = false;
+        }
+    }
+}
+
+/// Mark what one scene's depth store supersedes, at the
+/// ranges its guest format actually writes: a depth-only
+/// format writes no stencil plane however its stencil
+/// address aliases a colour surface, a stencil-only
+/// format no depth plane, and each plane lands at its
+/// own stride. Pricing both planes tight and always
+/// retired colour surfaces no store ever touched.
+pub(super) fn mark_depth_store_superseded(
+    ranges: &[(u32, u64)],
+    live: &mut [bool],
+    scene: &RenderScene,
+    zls_on: bool,
+    keep: Option<usize>,
+) {
+    if let Some(store_ranges) = depth_store_ranges(scene, zls_on) {
+        for (addr, range) in store_ranges {
+            mark_superseded(ranges, live, addr, range, keep);
         }
     }
 }

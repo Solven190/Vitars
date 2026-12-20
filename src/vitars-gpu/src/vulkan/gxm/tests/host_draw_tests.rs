@@ -85,8 +85,12 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     );
     assert_eq!(texel(&pixels, 0, 0), [128, 128, 0, 191]);
 
-    // Cull: this winding is kept by guest CW and discarded by CCW.
+    // Cull: an MVP draw's winding is kept by guest CW
+    // and discarded by CCW; the same draw in NDC space
+    // (a fullscreen pass) keeps both windings, as the
+    // software rasteriser spells it.
     let mut cw = draw([1.0, 0.0, 0.0, 1.0]);
+    cw.space = DrawSpace::Mvp([0.0; 16]);
     cw.gxp.as_mut().expect("gxp").cull_mode = 1;
     let pixels = drawn(
         renderer
@@ -95,6 +99,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     );
     assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
     let mut ccw = draw([1.0, 0.0, 0.0, 1.0]);
+    ccw.space = DrawSpace::Mvp([0.0; 16]);
     ccw.gxp.as_mut().expect("gxp").cull_mode = 2;
     let pixels = drawn(
         renderer
@@ -102,6 +107,14 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             .expect("ccw scene"),
     );
     assert_eq!(texel(&pixels, 0, 0), [0, 0, 0, 255]);
+    let mut fullscreen = draw([1.0, 0.0, 0.0, 1.0]);
+    fullscreen.gxp.as_mut().expect("gxp").cull_mode = 2;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![fullscreen]), clear)
+            .expect("fullscreen cull scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
 
     // Stencil: a masked-off NEVER draw replaces the reference,
     // then an EQUAL draw paints only where it landed.
@@ -344,6 +357,7 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
     // The reversed winding swaps which cull mode keeps the draw.
     for (cull_mode, want) in [(1, [0, 0, 0, 255]), (2, [255, 0, 0, 255])] {
         let mut reversed = draw([1.0, 0.0, 0.0, 1.0]);
+        reversed.space = DrawSpace::Mvp([0.0; 16]);
         {
             let gxp = reversed.gxp.as_mut().expect("gxp");
             gxp.cull_mode = cull_mode;

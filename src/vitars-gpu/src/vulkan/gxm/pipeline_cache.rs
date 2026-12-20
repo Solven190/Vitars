@@ -210,15 +210,14 @@ impl GxmSceneRenderer {
                     0x0400_0000 | 0x1400_0000 => vk::PrimitiveTopology::LINE_LIST,
                     0x0800_0000 => vk::PrimitiveTopology::POINT_LIST,
                     _ => vk::PrimitiveTopology::TRIANGLE_LIST,
-                },
-            );
+                });
             // Viewport, scissor and stencil reference are per-draw.
             let viewport_state = vk::PipelineViewportStateCreateInfo::default()
                 .viewport_count(1)
                 .scissor_count(1);
             let has_faces = !matches!(key.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000);
             let cull = if has_faces {
-                cull_flags(gxp.cull_mode).ok_or_else(|| refuse_err(IneligibleReason::BlendState))?
+                cull_flags(key.cull_mode).ok_or_else(|| refuse_err(IneligibleReason::BlendState))?
             } else {
                 vk::CullModeFlags::NONE
             };

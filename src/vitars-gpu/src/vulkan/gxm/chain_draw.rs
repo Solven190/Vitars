@@ -853,15 +853,18 @@ impl GxmSceneRenderer {
         // with the chain so the diagnostic bytes are cleared
         // before commit and nothing downstream can tell.
         self.chains_submitted += 1;
-        let surface_diag = (self.chains_submitted.is_multiple_of(SURFACE_STATS_EVERY)).then(|| {
-            let diag = ChainSurfaceDiag {
-                chain: self.chains_submitted,
-                readbacks: readbacks.clone(),
-                draw_lines: chain_draw_lines(scenes),
-            };
-            readbacks.iter_mut().for_each(|readback| *readback = true);
-            diag
-        });
+        let mut surface_diag =
+            (self.chains_submitted.is_multiple_of(SURFACE_STATS_EVERY)).then(|| {
+                let diag = ChainSurfaceDiag {
+                    chain: self.chains_submitted,
+                    readbacks: readbacks.clone(),
+                    draw_lines: chain_draw_lines(scenes),
+                    verdict_lines: Vec::new(),
+                    dummy_start: dummy_binds_total(),
+                };
+                readbacks.iter_mut().for_each(|readback| *readback = true);
+                diag
+            });
         // Passes submitted but not yet waited, by target
         // index: each pass submits as soon as it is recorded,
         // so the GPU executes it while the CPU plans and
@@ -968,14 +971,62 @@ impl GxmSceneRenderer {
                     return Ok(ChainSubmission::Ineligible(reason));
                 }
                 Err(PlanError::Vulkan(error)) => {
-                    let _ =
-                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live);
+                    let _ = self.drain_flights(
+                        device,
+                        &mut flights.borrow_mut(),
+                        &mut targets,
+                        &mut live,
+                    );
                     self.recycle_live(&mut live);
                     self.invalidate_chain(scenes);
                     return Err(error);
                 }
             };
             substitute_time += substitute_started.elapsed();
+            // The diagnostic chain names each binding's
+            // substitution verdict: direct, converted,
+            // CPU-reconstructed, or left to the guest
+            // bytes / depth conversion at plan time.
+            if let Some(diag) = surface_diag.as_mut()
+                && index < 16
+            {
+                let mut verdicts: Vec<String> = Vec::new();
+                for (draw_index, draw) in scene.draws.iter().take(6).enumerate() {
+                    let Some(gxp) = draw.gxp.as_ref() else {
+                        continue;
+                    };
+                    for (vertex, bound_textures) in
+                        [(false, &gxp.textures), (true, &gxp.vertex_textures)]
+                    {
+                        for bound in bound_textures.iter().take(8) {
+                            let action = direct
+                                .iter()
+                                .find(|(at, stage, unit, _)| {
+                                    *at == draw_index
+                                        && *stage == vertex
+                                        && *unit == bound.unit as u32
+                                })
+                                .map_or("leave", |(_, _, _, bind)| match bind {
+                                    SampleBind::Direct(_) => "direct",
+                                    SampleBind::Convert(ConvertBind::Shader { .. }) => {
+                                        "convert-shader"
+                                    }
+                                    SampleBind::Convert(ConvertBind::Byte { .. }) => "convert-byte",
+                                    SampleBind::Earlier => "cpu-or-self",
+                                });
+                            verdicts.push(format!(
+                                "d{draw_index}{}u{}:{action}",
+                                if vertex { "v" } else { "f" },
+                                bound.unit
+                            ));
+                        }
+                    }
+                }
+                diag.verdict_lines.push(format!(
+                    "scene {index} substitution [{}]",
+                    verdicts.join(" ")
+                ));
+            }
             // Everything left in the iteration: conversion
             // counting, chain start, planning, recording and
             // submitting the scene; the plan and submit
@@ -1136,20 +1187,15 @@ impl GxmSceneRenderer {
                     // its own included: none of them is the
                     // surface a later pass composes onto or
                     // samples.
-                    if let Some((addr, range)) =
-                        depth_store_range(scene, crate::gpu_state::zls_on())
                     {
                         let mut standing: Vec<bool> =
                             live.iter().map(|slot| slot.standing).collect();
                         let keep = (index + 1 == scenes.len()).then(|| live.len() - 1);
-                        mark_superseded(&ranges, &mut standing, addr, range, keep);
-                        // The store writes the stencil plane too.
-                        let (plane_width, plane_height) = plane_extent(scene);
-                        mark_superseded(
+                        mark_depth_store_superseded(
                             &ranges,
                             &mut standing,
-                            scene.stencil_addr,
-                            (plane_width as u64).saturating_mul(plane_height as u64),
+                            scene,
+                            crate::gpu_state::zls_on(),
                             keep,
                         );
                         for (slot, standing) in live.iter_mut().zip(standing) {

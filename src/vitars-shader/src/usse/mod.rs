@@ -749,13 +749,44 @@ pub fn decode_shader(program: &Program) -> Shader {
             _ => continue,
         };
         match program.sampler_unit_at(2 * ordinal as u32) {
+            // The texture-control table resolved the unit,
+            // but no SAMPLER parameter declares it (array
+            // elements included): the two tables disagree,
+            // and sampling the unit anyway binds whatever
+            // the capture left there. Block by name; a
+            // table carrying no sampler rows at all is not
+            // evidence against the control table.
+            Some(unit)
+                if unit <= u8::MAX as u32
+                    && program.declares_samplers()
+                    && !program.sampler_declared(unit) =>
+            {
+                instr.blocked =
+                    Some("SMP resolves to a texture unit no SAMPLER parameter declares");
+            }
             Some(unit) if unit <= u8::MAX as u32 => {
                 match instr.op {
-                    Op::Tex { coords, coord_half, lod, .. } => {
-                        instr.op = Op::Tex { unit: unit as u8, coords, coord_half, lod };
+                    Op::Tex {
+                        coords,
+                        coord_half,
+                        lod,
+                        ..
+                    } => {
+                        instr.op = Op::Tex {
+                            unit: unit as u8,
+                            coords,
+                            coord_half,
+                            lod,
+                        };
                     }
-                    Op::TexGather { coords, coord_half, .. } => {
-                        instr.op = Op::TexGather { unit: unit as u8, coords, coord_half };
+                    Op::TexGather {
+                        coords, coord_half, ..
+                    } => {
+                        instr.op = Op::TexGather {
+                            unit: unit as u8,
+                            coords,
+                            coord_half,
+                        };
                         // A gather writes four TEXELS of ONE component, and where its four F16
                         // coefficients land is fixed by how many registers those texels take.
                         // With a single-component sampler that is four, which is what the

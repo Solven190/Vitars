@@ -520,15 +520,24 @@ impl GxmSceneRenderer {
             gxp.primitive,
             0x0000_0000 | 0x0400_0000 | 0x0800_0000 | 0x0C00_0000 | 0x1000_0000 | 0x1400_0000
         ) {
-            return refuse_detail(IneligibleReason::Primitive, format!("primitive {:#x}", gxp.primitive));
+            return refuse_detail(
+                IneligibleReason::Primitive,
+                format!("primitive {:#x}", gxp.primitive),
+            );
         }
         if !gxp.frag_store_windows.is_empty() {
-            return refuse_detail(IneligibleReason::StoreWindow, format!("{} captured store window(s)", gxp.frag_store_windows.len()));
+            return refuse_detail(
+                IneligibleReason::StoreWindow,
+                format!("{} captured store window(s)", gxp.frag_store_windows.len()),
+            );
         }
         if !matches!(gxp.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000)
-            && cull_flags(gxp.cull_mode).is_none()
+            && cull_flags(effective_cull_mode(&draw.space, gxp.cull_mode)).is_none()
         {
-            return refuse_detail(IneligibleReason::BlendState, format!("cull mode {}", gxp.cull_mode));
+            return refuse_detail(
+                IneligibleReason::BlendState,
+                format!("cull mode {}", gxp.cull_mode),
+            );
         }
         let [
             _mask,
@@ -785,7 +794,7 @@ impl GxmSceneRenderer {
             depth_write: gxp.depth_write,
             depth_func: gxp.depth_func,
             depth_bias: gxp.depth_bias,
-            cull_mode: gxp.cull_mode,
+            cull_mode: effective_cull_mode(&draw.space, gxp.cull_mode),
             stencil: gxp.stencil,
             two_sided: gxp.two_sided,
             depth_format,
@@ -1181,10 +1190,11 @@ impl GxmSceneRenderer {
                         {
                             self_refills.push(texture);
                         }
-                        // The 32-bit float seam binds nearest,
-                        // as on the wgpu chain: it is unfilterable
-                        // there whatever the guest asked.
-                        let nearest = bound.tex.texel == TexelSeam::Rg32Float;
+                        // The float seams and wide RGBA16F
+                        // descriptors bind nearest, whatever
+                        // the guest asked: linear filtering
+                        // there is the shared failing spelling.
+                        let nearest = sampler_nearest(&bound.tex);
                         let key = SamplerKey {
                             min_linear: bound.tex.min_filter_linear && !nearest,
                             mag_linear: bound.tex.mag_filter_linear && !nearest,
@@ -1203,25 +1213,27 @@ impl GxmSceneRenderer {
                     None => {
                         // A linked unit the capture left unbound while
                         // it bound others is a silent black path: name
-                        // it once per shape instead of painting zero.
-                        // A dedicated word, never a shared bit:
-                        // a dummy bind is a silent black path
-                        // and its line must not be suppressed
-                        // by an unrelated diagnostic, while the
-                        // steady path pays one atomic read.
+                        // it once per stage and unit instead of
+                        // painting zero, and count every bind in a
+                        // counter nothing evicts, so a diagnostic
+                        // chain names its dummy total even where
+                        // this line fell outside the excerpt.
                         {
-                            use std::sync::atomic::{AtomicU64, Ordering};
-                            static LOGGED: AtomicU64 = AtomicU64::new(0);
-                            let mask =
-                                1u64 << ((stage as u32 * 32 + (*unit as u32).min(31)) % 64);
-                            if LOGGED.fetch_or(mask, Ordering::Relaxed) & mask == 0 {
-                                let captured: Vec<String> = bound_textures
-                                    .iter()
-                                    .map(|t| t.unit.to_string())
-                                    .collect();
+                            let total = note_dummy_bind();
+                            static LOGGED: std::sync::OnceLock<
+                                std::sync::Mutex<std::collections::HashSet<(usize, u8)>>,
+                            > = std::sync::OnceLock::new();
+                            let first = LOGGED
+                                .get_or_init(Default::default)
+                                .lock()
+                                .map(|mut logged| logged.insert((stage, *unit)))
+                                .unwrap_or(false);
+                            if first {
+                                let captured: Vec<String> =
+                                    bound_textures.iter().map(|t| t.unit.to_string()).collect();
                                 tracing::info!(
                                     target: "vitars::gxm",
-                                    "gxm vulkan: dummy texture bound: stage {stage} linked unit {unit} draw {draw_index} captured units [{}]",
+                                    "gxm vulkan: dummy texture bound: stage {stage} linked unit {unit} draw {draw_index} captured units [{}] dummy-total {total}",
                                     captured.join(",")
                                 );
                             }
@@ -1424,10 +1436,7 @@ impl GxmSceneRenderer {
             // through its own view.
             let (sample_view, sample_format) = if colour.kind == ColourKind::Raw64 {
                 match texture.base_format {
-                    0x1b => (
-                        colour.sample_views[0],
-                        vk::Format::R16G16B16A16_SFLOAT,
-                    ),
+                    0x1b => (colour.sample_views[0], vk::Format::R16G16B16A16_SFLOAT),
                     0x1e => (colour.sample_views[1], vk::Format::R32G32_SFLOAT),
                     _ => (vk::ImageView::null(), colour.kind.format()),
                 }
@@ -1435,11 +1444,14 @@ impl GxmSceneRenderer {
                 (colour.present_view, vk::Format::R8G8B8A8_UNORM)
             } else if colour.kind == ColourKind::Unorm8 && texture.gamma {
                 (colour.sample_views[0], vk::Format::R8G8B8A8_SRGB)
+            } else if colour.kind == ColourKind::Float16 && alpha_not_stored(colour.guest_format) {
+                // The guest format stores no alpha: the
+                // alpha-one view spells the lane it reads.
+                (colour.sample_views[0], vk::Format::R16G16B16A16_SFLOAT)
             } else {
                 (colour.view, colour.kind.format())
             };
-            let target_bytes =
-                target_bytes(target);
+            let target_bytes = target_bytes(target);
             let linear = texture_filter_linear(texture, 1);
             // The per-binding checks run before the dedup:
             // a repeat binding spells its own sampler state

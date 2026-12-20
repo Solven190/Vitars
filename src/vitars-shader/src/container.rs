@@ -544,8 +544,29 @@ impl Program {
         self.parameters.iter().find(|p| {
             p.category == ParamCategory::Sampler
                 && p.resource_index >= 0
-                && p.resource_index as u32 == unit
+                && (p.resource_index as u32
+                    ..(p.resource_index as u32).saturating_add(p.array_size.max(1)))
+                    .contains(&unit)
         })
+    }
+
+    /// Whether a SAMPLER parameter declares `unit`, array
+    /// elements included: an array at base unit `b` with
+    /// length `n` declares `b..b + n`, so a high unit a
+    /// `SMP` resolves to is checked against the whole
+    /// declaration, not its base alone.
+    pub fn sampler_declared(&self, unit: u32) -> bool {
+        self.sampler_at(unit).is_some()
+    }
+
+    /// Whether the parameter table declares any sampler
+    /// at all: the witness that an undeclared resolved
+    /// unit is a mismatch rather than a table that simply
+    /// carries no sampler rows.
+    pub fn declares_samplers(&self) -> bool {
+        self.parameters
+            .iter()
+            .any(|p| p.category == ParamCategory::Sampler)
     }
 
     /// Every NON-DEFAULT uniform buffer this program reads DIRECTLY out of the SA register
@@ -2500,5 +2521,29 @@ mod tests {
         assert_eq!(p.unaddressable_texture_controls(), vec![(7, 1)]);
         // ...and no sampler field names it, which is why the instruction blocks.
         assert!((0..64).all(|f| p.sampler_unit_at(2 * f).is_none()));
+    }
+
+    /// A sampler array declares every unit from its base:
+    /// a high unit inside the array is declared (and takes
+    /// the array parameter's cube/component spelling),
+    /// while a unit past the array is not.
+    #[test]
+    fn a_sampler_array_declares_its_high_units() {
+        let params = [P {
+            name: "Maps",
+            category: 2,
+            ptype: 0,
+            comp: 4,
+            container: 0,
+            array: 4,
+            res: 8,
+        }];
+        let p = Program::parse(&build_blob(true, &params, &[0u64])).unwrap();
+        assert!(p.sampler_declared(8));
+        assert!(p.sampler_declared(11), "the array's last unit");
+        assert!(!p.sampler_declared(12), "past the array");
+        assert!(!p.sampler_declared(7), "before the array");
+        assert_eq!(p.sampler_at(11).map(|param| param.resource_index), Some(8));
+        assert!(p.sampler_at(12).is_none());
     }
 }

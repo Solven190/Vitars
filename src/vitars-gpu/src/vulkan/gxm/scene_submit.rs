@@ -644,21 +644,38 @@ impl GxmSceneRenderer {
                             view
                         };
                         let mut sample_views = [vk::ImageView::null(); 2];
-                        if planned.colour != ColourKind::Float16 && sampleable {
-                            let formats: &[vk::Format] = match planned.colour {
-                                ColourKind::Raw64 => &[
-                                    vk::Format::R16G16B16A16_SFLOAT,
-                                    vk::Format::R32G32_SFLOAT,
-                                ],
-                                ColourKind::Unorm8 => &[vk::Format::R8G8B8A8_SRGB],
-                                _ => &[],
+                        if sampleable {
+                            // A float surface whose guest format
+                            // stores no alpha samples through an
+                            // alpha-one view of the same texels,
+                            // so a direct bind reads the alpha
+                            // the guest format spells, not the
+                            // fragment's.
+                            let alpha_one = vk::ComponentMapping {
+                                r: vk::ComponentSwizzle::R,
+                                g: vk::ComponentSwizzle::G,
+                                b: vk::ComponentSwizzle::B,
+                                a: vk::ComponentSwizzle::ONE,
                             };
-                            for (slot, format) in sample_views.iter_mut().zip(formats) {
-                                let format = *format;
+                            let identity = vk::ComponentMapping::default();
+                            let views: &[(vk::Format, vk::ComponentMapping)] = match planned.colour
+                            {
+                                ColourKind::Raw64 => &[
+                                    (vk::Format::R16G16B16A16_SFLOAT, identity),
+                                    (vk::Format::R32G32_SFLOAT, identity),
+                                ],
+                                ColourKind::Unorm8 => &[(vk::Format::R8G8B8A8_SRGB, identity)],
+                                ColourKind::Float16 => {
+                                    &[(vk::Format::R16G16B16A16_SFLOAT, alpha_one)]
+                                }
+                                ColourKind::Srgb8 => &[],
+                            };
+                            for (slot, (format, components)) in sample_views.iter_mut().zip(views) {
                                 let info = vk::ImageViewCreateInfo::default()
                                     .image(image)
                                     .view_type(vk::ImageViewType::TYPE_2D)
-                                    .format(format)
+                                    .format(*format)
+                                    .components(*components)
                                     .subresource_range(vk::ImageSubresourceRange {
                                         aspect_mask: vk::ImageAspectFlags::COLOR,
                                         base_mip_level: 0,
@@ -678,6 +695,11 @@ impl GxmSceneRenderer {
                                                 if created != vk::ImageView::null() {
                                                     d.destroy_image_view(created, None);
                                                 }
+                                            }
+                                            if present_view != vk::ImageView::null()
+                                                && present_view != view
+                                            {
+                                                d.destroy_image_view(present_view, None);
                                             }
                                             d.destroy_image_view(view, None);
                                             d.destroy_image(image, None);

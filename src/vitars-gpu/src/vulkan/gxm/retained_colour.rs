@@ -33,9 +33,11 @@ pub(super) struct ColourImage {
     /// bytes present exactly as the CPU picture held them.
     /// Null when the kind cannot present directly.
     pub(super) present_view: vk::ImageView,
-    /// Reinterpretation views a raw64 surface samples
-    /// through, bit for bit: its words as four halves and
-    /// as two floats. Null for every other kind.
+    /// Reinterpretation views a surface samples through:
+    /// a raw64 surface's words as four halves and as two
+    /// floats, an unorm surface as sRGB, and a float
+    /// surface through an alpha-one view of its own
+    /// texels. Null where the kind spells none.
     pub(super) sample_views: [vk::ImageView; 2],
     pub(super) width: u32,
     pub(super) height: u32,
@@ -103,6 +105,20 @@ pub(super) struct ColourRef {
     pub(super) kind: ColourKind,
     pub(super) guest_format: u32,
     pub(super) sampleable: bool,
+}
+
+impl ColourRef {
+    /// Whether the view a direct bind of this image
+    /// samples through exists: a float surface whose
+    /// guest format stores no alpha binds its alpha-one
+    /// view, and without it the exact fallback answers
+    /// instead of a refusal at plan time.
+    pub(super) fn direct_view_ready(&self) -> bool {
+        self.sampleable
+            && !(self.kind == ColourKind::Float16
+                && alpha_not_stored(self.guest_format)
+                && self.sample_views[0] == vk::ImageView::null())
+    }
 }
 
 /// Whether a guest colour format is F11F11F10, whose
@@ -470,24 +486,11 @@ pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
             ranges.push((0, 0));
             continue;
         };
-        ranges.push((
-            target.data_addr,
-            target_bytes(target),
-        ));
-        if let Some((addr, range)) = depth_store_range(scene, crate::gpu_state::zls_on()) {
-            let keep = (index + 1 == scenes.len()).then(|| ranges.len() - 1);
-            let mut live: Vec<bool> = standing[..ranges.len()].to_vec();
-            mark_superseded(&ranges, &mut live, addr, range, keep);
-            let (plane_width, plane_height) = plane_extent(scene);
-            mark_superseded(
-                &ranges,
-                &mut live,
-                scene.stencil_addr,
-                (plane_width as u64).saturating_mul(plane_height as u64),
-                keep,
-            );
-            standing[..ranges.len()].copy_from_slice(&live);
-        }
+        ranges.push((target.data_addr, target_bytes(target)));
+        let keep = (index + 1 == scenes.len()).then(|| ranges.len() - 1);
+        let mut live: Vec<bool> = standing[..ranges.len()].to_vec();
+        mark_depth_store_superseded(&ranges, &mut live, scene, crate::gpu_state::zls_on(), keep);
+        standing[..ranges.len()].copy_from_slice(&live);
     }
     scenes
         .iter()
