@@ -168,6 +168,17 @@ pub(crate) fn mips_for_texture(t: &GxmTexture) -> bool {
     mips_for_seam(t.texel)
 }
 
+/// The most levels a generated chain for this texture may
+/// hold: the guest's declared count, because the device
+/// never samples past it, so a partial chain grown to 1x1
+/// filters minified surfaces the hardware reads sharper.
+/// A one-level texture reaches a chain only through the
+/// diagnostic arm in [`mips_for_texture`], which restores
+/// the invented full chain whole, so it stays uncapped.
+pub(crate) fn mip_chain_cap(t: &GxmTexture) -> u32 {
+    if t.levels > 1 { t.levels } else { u32::MAX }
+}
+
 /// Whether a texture the guest gave ONE level gets no generated chain (see [`mips_for_texture`]).
 fn guest_levels_rule() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

@@ -2190,8 +2190,14 @@ impl GxmSceneRenderer {
         // stacked layers, one copy per face.
         let mut copies = Vec::with_capacity((shape.levels * shape.layers) as usize);
         if shape.levels > 1 {
-            let (chain, chain_levels) =
-                build_mip_chain(texture.width, texture.height, 1, &texture.rgba, texture.gamma);
+            let (chain, chain_levels) = build_mip_chain(
+                texture.width,
+                texture.height,
+                1,
+                &texture.rgba,
+                texture.gamma,
+                shape.levels,
+            );
             debug_assert_eq!(chain_levels, shape.levels);
             let mut cursor = 0usize;
             for level in 0..shape.levels {

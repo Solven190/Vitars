@@ -803,10 +803,10 @@ mod mip_gamma_tests {
         let level0 = vec![
             255, 255, 255, 0, 255, 255, 255, 64, 0, 0, 0, 128, 0, 0, 0, 255,
         ];
-        let (gamma, levels) = build_mip_chain(2, 2, 1, &level0, true);
+        let (gamma, levels) = build_mip_chain(2, 2, 1, &level0, true, u32::MAX);
         assert_eq!(levels, 2);
         assert_eq!(&gamma[16..], [188, 188, 188, 112]);
-        let (plain, _) = build_mip_chain(2, 2, 1, &level0, false);
+        let (plain, _) = build_mip_chain(2, 2, 1, &level0, false, u32::MAX);
         assert_eq!(&plain[16..], [128, 128, 128, 112]);
     }
 
@@ -817,7 +817,7 @@ mod mip_gamma_tests {
         // carries 2/5 of it. Dropping the last column gave 0.
         let mut level0 = vec![0u8; 5 * 4];
         level0[16..20].copy_from_slice(&[255, 255, 255, 255]);
-        let (chain, levels) = build_mip_chain(5, 1, 1, &level0, false);
+        let (chain, levels) = build_mip_chain(5, 1, 1, &level0, false, u32::MAX);
         assert_eq!(levels, 3);
         assert_eq!(&chain[20..28], [0, 0, 0, 0, 102, 102, 102, 102]);
 
@@ -826,14 +826,14 @@ mod mip_gamma_tests {
         // row and column gave 0.
         let mut level0 = vec![0u8; 3 * 3 * 4];
         level0[32..36].copy_from_slice(&[255, 255, 255, 255]);
-        let (chain, _) = build_mip_chain(3, 3, 1, &level0, false);
+        let (chain, _) = build_mip_chain(3, 3, 1, &level0, false, u32::MAX);
         assert_eq!(&chain[36..40], [28, 28, 28, 28]);
 
         // 3x1 gamma, one white of three: a third in linear
         // space re-encodes to 156, not the byte mean 85.
         let mut level0 = vec![0u8; 3 * 4];
         level0[8..12].copy_from_slice(&[255, 255, 255, 255]);
-        let (chain, _) = build_mip_chain(3, 1, 1, &level0, true);
+        let (chain, _) = build_mip_chain(3, 1, 1, &level0, true, u32::MAX);
         assert_eq!(&chain[12..16], [156, 156, 156, 85]);
     }
 
@@ -848,11 +848,21 @@ mod mip_gamma_tests {
         for texel in level0[3 * 5 * 4..].chunks_exact_mut(4) {
             texel.copy_from_slice(&[0, 0, 255, 255]);
         }
-        let (chain, levels) = build_mip_chain(3, 5, 2, &level0, false);
+        let (chain, levels) = build_mip_chain(3, 5, 2, &level0, false, u32::MAX);
         assert_eq!(levels, 3);
         assert_eq!(chain.len(), (15 + 2 + 1) * 4 * 2);
         assert_eq!(&chain[60..72], [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]);
         let second = (15 + 2 + 1) * 4;
         assert_eq!(&chain[second + 60..second + 72], [0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_capped_chain_stops_at_the_named_level_count() {
+        // 8x8 capped at two levels: level 0 and 4x4 only,
+        // however far the extent could halve.
+        let level0 = vec![255u8; 8 * 8 * 4];
+        let (chain, levels) = build_mip_chain(8, 8, 1, &level0, false, 2);
+        assert_eq!(levels, 2);
+        assert_eq!(chain.len(), (64 + 16) * 4);
     }
 }

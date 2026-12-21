@@ -340,8 +340,11 @@ pub(crate) fn build_mip_chain(
     layers: u32,
     level0: &[u8],
     srgb: bool,
+    max_levels: u32,
 ) -> (Vec<u8>, u32) {
-    let levels = 32 - w.max(h).max(1).leading_zeros();
+    // Capped at the guest's declared levels where the
+    // caller names them: see `mip_chain_cap`.
+    let levels = (32 - w.max(h).max(1).leading_zeros()).min(max_levels.max(1));
     let layer_texels = (w as usize) * (h as usize);
     // Exact chain size, so the output never regrows: level
     // extents halve with the same floor the filter uses.
@@ -732,7 +735,7 @@ pub(super) fn upload_gxp_texture(
     let (data, mip_level_count) = if !mips_for_texture(t) {
         (data, 1)
     } else {
-        build_mip_chain(w, h, layers, &data, t.gamma)
+        build_mip_chain(w, h, layers, &data, t.gamma, mip_chain_cap(t))
     };
     // Count the bytes that ACTUALLY cross into the driver, mips included. The decoder's
     // output is the level-0 size; the mip chain adds a third more, and a tally taken from

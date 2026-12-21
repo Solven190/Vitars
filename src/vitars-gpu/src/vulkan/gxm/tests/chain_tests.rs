@@ -980,6 +980,19 @@ fn cube_and_float_texture_shapes_are_exact() {
         texture_shape(&gamma, false, &limits).expect("gamma").format,
         vk::Format::R8G8B8A8_SRGB
     );
+    // A generated chain stops at the guest's declared level
+    // count: the device never samples past it, so a partial
+    // chain must not grow to 1x1. A declaration past the
+    // extent still ends at 1x1, and one level stays one.
+    for (guest_levels, want) in [(2, 2), (99, 7), (1, 1)] {
+        let mut partial = flat.clone();
+        partial.width = 64;
+        partial.height = 64;
+        partial.levels = guest_levels;
+        partial.rgba = Texels::ready(vec![0; 64 * 64 * 4]);
+        let shape = texture_shape(&partial, false, &limits).expect("partial chain shape");
+        assert_eq!(shape.levels, want, "guest levels {guest_levels}");
+    }
     // Linear filtering is required only where it can happen:
     // a mip-linear sampler clamped to one level filters
     // nothing between levels.

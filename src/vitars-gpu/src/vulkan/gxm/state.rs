@@ -1152,7 +1152,11 @@ pub(super) fn texture_shape(
     let levels = if cube || texture.faces != 1 || texture.texel != TexelSeam::Rgba8 {
         1
     } else if mips_for_texture(texture) {
-        32 - texture.width.max(texture.height).max(1).leading_zeros()
+        // The chain stops at the guest's declared levels;
+        // the sampler's max LOD and the lod-min clamp both
+        // read this count, so they inherit the stop.
+        (32 - texture.width.max(texture.height).max(1).leading_zeros())
+            .min(mip_chain_cap(texture))
     } else {
         1
     };
