@@ -78,6 +78,7 @@ fn null_colour(width: u32, height: u32) -> ColourImage {
 
 mod chain_tests;
 mod depth_tests;
+mod gamma_stencil_pin_tests;
 mod host_draw_tests;
 mod self_msaa_tests;
 mod target_sample_tests;
