@@ -244,8 +244,12 @@ impl GxmSceneRenderer {
             samples = if ColourKind::of(target) == ColourKind::Raw64 {
                 1
             } else {
-                target_sample_count(target.multisample, target.msaa_downscale, no_multisample())
-                    .ok_or_else(|| refuse_err(IneligibleReason::TargetMsaa))?
+                target_sample_count(
+                    target.multisample,
+                    target.msaa_downscale,
+                    vitars_platform::knobs::msaa_mode(),
+                )
+                .ok_or_else(|| refuse_err(IneligibleReason::TargetMsaa))?
             };
         }
         check_target_extent(device, target.width, target.height)

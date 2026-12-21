@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-493 knobs.
+494 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -61,7 +61,7 @@ during boot.
 | `VITARS_CPU_SHARE_FROM` | src/vitars-core/src/kernel/sched.rs | `VITARS_CPU_SHARE_FROM=<frame>` - see the reset in `SchedCore::on_suspended`. |
 | `VITARS_CTRL_READ_NEW` | src/vitars-core/src/hle/input/ctrl.rs | A blocking read returns `count` samples (the default) unless `VITARS_CTRL_READ_NEW=1`. |
 | `VITARS_DBG_CALLSITES` | src/vitars-core/src/hle/dispatch.rs | Diagnostic call-site profiler (`VITARS_DBG_CALLSITES`): counts host calls keyed by (function NID, guest return address). |
-| `VITARS_DEBUG_CAPTURE` | src/vitars-frontend/src/settings.rs | The `VITARS_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
+| `VITARS_DEBUG_CAPTURE` | src/vitars-frontend/src/settings.rs | - |
 | `VITARS_DECODE_CACHE_MB` | src/vitars-core/src/gpu/software_rasterizer/builder.rs | `VITARS_DECODE_CACHE_MB` overrides it; `=256` is the arm back to the old default. |
 | `VITARS_DEFER_GEOMETRY` | src/vitars-core/src/host/resolve.rs | `VITARS_DEFER_GEOMETRY=0` restores the draw-time read. |
 | `VITARS_DEFER_WINDOW_BYTES` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_DEFER_WINDOW_BYTES=1` - the arm BACK to skipping the draw-time snapshot of a guest-memory window and letting the end-of-scene resolve supply its bytes outright. |
@@ -146,7 +146,7 @@ during boot.
 | `VITARS_GXM_GUEST_STENCIL` | src/vitars-gpu/src/gpu_state.rs | Whether a scene whose depth-stencil surface FORCE_LOADs a separate STENCIL plane that a fragment program's guest-memory stores wrote loads that plane from the renderer's mirror of the memory, and whether a FORCE_STORE of such a plane writes the mirror back (see `GxmRenderer::load_guest_stencil`). |
 | `VITARS_GXM_HOLD_FLIP` | src/vitars-gpu/src/gpu_state.rs | `VITARS_GXM_HOLD_FLIP=0` is the old rule. |
 | `VITARS_GXM_NO_INPUT_DEST` | src/vitars-gpu/src/vulkan/gxm/dest_input.rs | Whether destination reads take the input-attachment path at all: the opt-out knob restores the split-and-copy serving whole, for a device whose feedback loop misbehaves. |
-| `VITARS_GXM_NO_MULTISAMPLE` | src/vitars-gpu/src/gxm/rtt.rs | A/B instrument: force every pass to ONE sample, whatever the guest asked for. |
+| `VITARS_GXM_NO_MULTISAMPLE` | src/vitars-frontend/src/settings.rs | The `VITARS_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
 | `VITARS_GXM_RTT_CLEAR_EVERY_FRAME` | src/vitars-gpu/src/gpu_state.rs | `VITARS_GXM_RTT_CLEAR_EVERY_FRAME=1` - restore the pre-2026-09-12 behaviour, in which the frame's FIRST pass into an offscreen render target cleared it to transparent black even though earlier frames had rendered into it. |
 | `VITARS_GXM_RTT_WRITEBACK` | src/vitars-core/src/gpu/rtt_writeback.rs | `VITARS_GXM_RTT_WRITEBACK=<max texels>` - the size cap on a written-back target, in texels. |
 | `VITARS_GXM_SHARE_PROGRAMS` | src/vitars-core/src/hle/gxm/handlers/program.rs | int sceGxmShaderPatcherCreateFragmentProgram(patcher, programId, outputFormat, multisampleMode, blendInfo, vertexProgram, fragmentProgram)  -- 7 args. |
@@ -326,7 +326,7 @@ during boot.
 | `VITARS_INLINE_IMPORTS` | src/vitars-dynarmic/src/engine.rs | Whether Continue imports dispatch inside the SVC callback, without a JIT exit per import (`VITARS_INLINE_IMPORTS=0` is the arm back to exiting on every import). |
 | `VITARS_INPLACE_COMPARE` | src/vitars-core/src/host/resolve.rs | `VITARS_INPLACE_COMPARE=0`: skip the in-place compare of a dirty snapshot range (see `get_or_read_vertices`) - the negative control for its exactness. |
 | `VITARS_INSTANCED_MEMO` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_INSTANCED_MEMO=0` - the negative control for the instanced expansion memo, which re-reads and re-expands every frame the way it did before. |
-| `VITARS_INTERNAL_RESOLUTION` | src/vitars-frontend/src/settings.rs | The `VITARS_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
+| `VITARS_INTERNAL_RESOLUTION` | src/vitars-gpu/src/vulkan/gxm/tests/host_draw_tests.rs | Internal resolution 2x: the chain's final pass renders at twice the guest extent and box-resolves back, so a diagonal edge gains intermediate texels the native pass cannot spell, at the guest readback size. |
 | `VITARS_IO_BANDWIDTH_KIBPS` | src/vitars-core/src/hle/io/iofilemgr.rs | Modelled sequential read bandwidth, in KiB per second (`VITARS_IO_BANDWIDTH_KIBPS`; `0` disables the model entirely). |
 | `VITARS_IO_JOURNAL_FULL` | src/vitars-core/src/hle/io/files.rs | `VITARS_IO_JOURNAL_FULL=1`: every read also carries a hash of ALL its bytes. |
 | `VITARS_IO_PARK_THRESHOLD_US` | src/vitars-core/src/hle/io/iofilemgr.rs | Every knob below (`VITARS_IO_BANDWIDTH_KIBPS`, `VITARS_IO_REQUEST_US`, `VITARS_IO_PARK_THRESHOLD_US`) used to read `std::env::var` directly, which a host embedder supplying knobs through its own table cannot set - so the whole storage model was UNCONFIGURABLE there, and an A/B against it silently ran a single arm [[vitars-a-verdict-over-a-broken-key-is-void]]. |
@@ -366,6 +366,7 @@ during boot.
 | `VITARS_MP4_GUEST_OPS` | src/vitars-core/src/hle/media/video.rs | The body of [`mp4_open_file`], as a plain function so it can use guard clauses. |
 | `VITARS_MP4_READ_AHEAD_MS` | src/vitars-core/src/hle/media/video.rs | [`READ_AHEAD_US`], or `VITARS_MP4_READ_AHEAD_MS` - the arm for a player that keeps its own clock and wants a deeper prebuffer than two frames. |
 | `VITARS_MP4_UNITS` | src/vitars-core/src/hle/media/video.rs | `VITARS_MP4_UNITS=none`: never return an access unit. |
+| `VITARS_MSAA` | src/vitars-frontend/src/settings.rs | The `VITARS_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
 | `VITARS_NAME` | src/vitars-desktop/src/shell.rs | - |
 | `VITARS_NGS_BLOCK_STATE` | src/vitars-core/src/hle/media/ngs.rs | SceInt32 sceNgsVoiceSetParamsBlock(SceNgsHVoice voice, const SceNgsModuleParamHeader *pParamData, SceUInt32 uSize, SceInt32 *pnErrorCount)  Apply a whole block of module parameters in one call - the batch form of lock / write / [`voice_unlock_params`], and the form this title's music path uses. |
 | `VITARS_NGS_CB_SYNC` | src/vitars-core/src/hle/media/sce_audio.rs | Whether `sceAudioOutOutput` runs the NGS callbacks its mix raised on its own thread before returning (the device's order) - see [`out_output`]. |

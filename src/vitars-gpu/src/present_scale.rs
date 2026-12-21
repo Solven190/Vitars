@@ -48,6 +48,129 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
   return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
 
+
+fn present_luma(c: vec3<f32>) -> f32 {
+  return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+fn present_tap(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
+  let q = clamp(p, vec2<f32>(0.5), src - vec2<f32>(0.5));
+  return textureSampleLevel(img, smp, q / src, 0.0);
+}
+
+// FXAA over the source picture: luma edge search along the
+// edge direction, blended only where the edge contrast clears
+// the threshold, so flat areas and text interiors stay exact.
+fn present_fxaa(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
+  let c = present_tap(p, src);
+  let n = present_tap(p + vec2<f32>(0.0, -1.0), src);
+  let s = present_tap(p + vec2<f32>(0.0, 1.0), src);
+  let e = present_tap(p + vec2<f32>(1.0, 0.0), src);
+  let w = present_tap(p + vec2<f32>(-1.0, 0.0), src);
+  let ne = present_tap(p + vec2<f32>(1.0, -1.0), src);
+  let nw = present_tap(p + vec2<f32>(-1.0, -1.0), src);
+  let se = present_tap(p + vec2<f32>(1.0, 1.0), src);
+  let sw = present_tap(p + vec2<f32>(-1.0, 1.0), src);
+  let luma_c = present_luma(c.rgb);
+  let luma_n = present_luma(n.rgb);
+  let luma_s = present_luma(s.rgb);
+  let luma_e = present_luma(e.rgb);
+  let luma_w = present_luma(w.rgb);
+  let luma_ne = present_luma(ne.rgb);
+  let luma_nw = present_luma(nw.rgb);
+  let luma_se = present_luma(se.rgb);
+  let luma_sw = present_luma(sw.rgb);
+  let luma_min = min(luma_c, min(min(luma_n, luma_s), min(luma_e, luma_w)));
+  let luma_max = max(luma_c, max(max(luma_n, luma_s), max(luma_e, luma_w)));
+  if (luma_max - luma_min < max(0.0312, luma_max * 0.125)) {
+    return c;
+  }
+  var dir = vec2<f32>(
+    -((luma_nw + luma_ne) - (luma_sw + luma_se)),
+    (luma_nw + luma_sw) - (luma_ne + luma_se));
+  let dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * 0.03125, 0.0078125);
+  let rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+  dir = clamp(dir * rcp, vec2<f32>(-8.0), vec2<f32>(8.0));
+  let a = 0.5 * (present_tap(p - dir / 6.0, src) + present_tap(p + dir / 6.0, src));
+  let b = a * 0.5 + 0.25 * (present_tap(p - dir * 0.5, src) + present_tap(p + dir * 0.5, src));
+  let luma_b = present_luma(b.rgb);
+  if (luma_b < luma_min || luma_b > luma_max) {
+    return vec4<f32>(a.rgb, c.a);
+  }
+  return vec4<f32>(b.rgb, c.a);
+}
+
+fn present_kernel(x: f32) -> f32 {
+  let a = abs(x);
+  if (a < 1.0) {
+    return ((1.5 * a - 2.5) * a) * a + 1.0;
+  }
+  if (a < 2.0) {
+    return (((-0.5 * a + 2.5) * a - 4.0) * a) + 2.0;
+  }
+  return 0.0;
+}
+
+// FSR upscaling in one pass, in the FSR 1 shape: edge adaptive
+// reconstruction (EASU) over the twelve texels around the
+// output pixel, its kernel stretched along the local edge so
+// reconstruction follows the edge instead of crossing it, then
+// contrast adaptive sharpening (RCAS) whose strength falls as
+// local contrast rises. The result is clamped to the tap
+// range, so sharpening cannot ring past the source colours
+// and a flat area comes back exact.
+fn present_fsr(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
+  let base = floor(p - vec2<f32>(0.5));
+  let offs = array<vec2<f32>, 12>(
+    vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0),
+    vec2<f32>(-1.0, 0.0), vec2<f32>(0.0, 0.0),
+    vec2<f32>(1.0, 0.0), vec2<f32>(2.0, 0.0),
+    vec2<f32>(-1.0, 1.0), vec2<f32>(0.0, 1.0),
+    vec2<f32>(1.0, 1.0), vec2<f32>(2.0, 1.0),
+    vec2<f32>(0.0, 2.0), vec2<f32>(1.0, 2.0));
+  var taps: array<vec4<f32>, 12>;
+  var lumas: array<f32, 12>;
+  for (var i = 0u; i < 12u; i++) {
+    taps[i] = present_tap(base + offs[i] + vec2<f32>(0.5), src);
+    lumas[i] = present_luma(taps[i].rgb);
+  }
+  let grad = vec2<f32>(
+    ((lumas[4] + lumas[8]) - (lumas[3] + lumas[7])) * 0.5
+      + ((lumas[5] + lumas[9]) - (lumas[2] + lumas[6])) * 0.125,
+    ((lumas[7] + lumas[8]) - (lumas[3] + lumas[4])) * 0.5
+      + ((lumas[10] + lumas[11]) - (lumas[0] + lumas[1])) * 0.125);
+  let grad_len = length(grad);
+  var normal = vec2<f32>(0.0, 1.0);
+  if (grad_len > 0.00001) {
+    normal = grad / grad_len;
+  }
+  let edge = vec2<f32>(-normal.y, normal.x);
+  let stretch = mix(1.0, 0.45, clamp(grad_len * 2.0, 0.0, 1.0));
+  var sum = vec3<f32>(0.0);
+  var wsum = 0.0;
+  var lo = taps[3].rgb;
+  var hi = taps[3].rgb;
+  for (var i = 0u; i < 12u; i++) {
+    let d = base + offs[i] + vec2<f32>(0.5) - p;
+    let w = present_kernel(dot(d, normal))
+      * present_kernel(dot(d, edge) * stretch);
+    sum += taps[i].rgb * w;
+    wsum += w;
+    lo = min(lo, taps[i].rgb);
+    hi = max(hi, taps[i].rgb);
+  }
+  var col = clamp(sum / max(wsum, 0.00001), lo, hi);
+  let c = present_tap(p, src);
+  let cross = 0.25 * (present_tap(p + vec2<f32>(0.0, -1.0), src)
+    + present_tap(p + vec2<f32>(0.0, 1.0), src)
+    + present_tap(p + vec2<f32>(1.0, 0.0), src)
+    + present_tap(p + vec2<f32>(-1.0, 0.0), src));
+  let contrast = present_luma(hi) - present_luma(lo);
+  let amp = 0.3 * clamp(1.0 - contrast * 1.5, 0.0, 1.0);
+  col = clamp(col + (c.rgb - cross.rgb) * amp, lo, hi);
+  return vec4<f32>(col, c.a);
+}
+
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   // Source texels per output pixel, per axis.
@@ -58,10 +181,18 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   // the seam linearly (one output pixel of blend), elsewhere it sits on a texel centre.
   let seam = floor(t + 0.5);
   let off = clamp((t - seam) / max(d, vec2<f32>(1e-6)), vec2<f32>(-0.5), vec2<f32>(0.5));
-  // Mode 1 is plain bilinear at this pixel's own centre, mode 2
-  // snaps to the centre of the texel the centre falls in (the
-  // linear sampler then returns that texel whole), and mode 0 is
-  // the sharp-bilinear seam sample above.
+  // Mode 4 is FSR reconstruction and mode 3 FXAA, both over
+  // the source texels at this pixel's centre. Mode 1 is plain
+  // bilinear at this pixel's own centre, mode 2 snaps to the
+  // centre of the texel the centre falls in (the linear sampler
+  // then returns that texel whole), and mode 0 is the
+  // sharp-bilinear seam sample above.
+  if (u.mode.x > 3.5) {
+    return present_fsr(t, u.src);
+  }
+  if (u.mode.x > 2.5) {
+    return present_fxaa(t, u.src);
+  }
   var uv = (seam + off) / u.src;
   if (u.mode.x > 1.5) {
     uv = (floor(t) + vec2<f32>(0.5)) / u.src;
@@ -363,6 +494,8 @@ mod tests {
             (PresentFilter::SharpBilinear, 0.0f32),
             (PresentFilter::Bilinear, 1.0),
             (PresentFilter::Nearest, 2.0),
+            (PresentFilter::Fxaa, 3.0),
+            (PresentFilter::Fsr, 4.0),
         ] {
             let u = uniform_bytes((960.0, 544.0), (1920, 1088), (0, 0), filter);
             let slot = |i: usize| f32::from_le_bytes(u[i * 4..i * 4 + 4].try_into().unwrap());
@@ -488,6 +621,37 @@ mod tests {
         assert!(
             bilinear.windows(2).all(|pair| pair[0] <= pair[1]),
             "one black-to-white transition: {bilinear:?}"
+        );
+        // FXAA blends the step instead of stepping, and FSR's
+        // transition is no wider than bilinear's with its seam
+        // neighbours closer to the extremes. The diagonal and
+        // flat proofs live on the direct Vulkan present quad,
+        // which shares the shader algorithm.
+        let fxaa = scale(PresentFilter::Fxaa);
+        assert!(
+            fxaa.iter().any(|value| *value != 0 && *value != 255),
+            "fxaa blends the step: {fxaa:?}"
+        );
+        assert!(
+            fxaa.windows(2).all(|pair| pair[0] <= pair[1]),
+            "fxaa one transition: {fxaa:?}"
+        );
+        let fsr = scale(PresentFilter::Fsr);
+        let fsr_blended = fsr
+            .iter()
+            .filter(|value| **value != 0 && **value != 255)
+            .count();
+        assert!(
+            fsr_blended <= blended,
+            "fsr transition no wider than bilinear: fsr {fsr:?} bilinear {bilinear:?}"
+        );
+        assert!(
+            fsr[2] <= bilinear[2] && fsr[4] >= bilinear[4],
+            "fsr seam neighbours closer to the extremes: fsr {fsr:?} bilinear {bilinear:?}"
+        );
+        assert!(
+            fsr.windows(2).all(|pair| pair[0] <= pair[1]),
+            "fsr one transition: {fsr:?}"
         );
     }
 

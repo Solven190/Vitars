@@ -904,7 +904,9 @@ impl GxmRenderer {
                 // `ensure_display_msaa`. Not for a gamma surface, for the offscreen arm's
                 // reason (`ensure_rtt`): which values a resolve averages there is unmeasured.
                 let want_samples = match (disp.as_ref(), scene.target) {
-                    (Some(_), Some(t)) if !no_multisample() && !want_srgb => gxm_sample_count(t.multisample),
+                    (Some(_), Some(t)) if !want_srgb => {
+                        msaa_samples(t.multisample, t.msaa_downscale, false)
+                    }
                     _ => 1,
                 };
                 let msaa_pass = match disp.as_ref() {

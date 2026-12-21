@@ -138,8 +138,7 @@ impl GxmRenderer {
         // address 0x8e20b030 every frame, and with the address alone each pass rebuilt the
         // other's target and threw its draws away.
         let key = (addr, width, height);
-        let want_samples =
-            if no_multisample() || gamma { 1 } else { gxm_sample_count(multisample) };
+        let want_samples = msaa_samples(multisample, msaa_downscale, gamma);
         // Gaining a depth reader is a reason to rebuild: the depth texture it already has
         // was created without `TEXTURE_BINDING` and cannot be sampled. Gaining, losing or
         // CHANGING the sample count is the same kind of event - the attachments themselves
@@ -328,7 +327,7 @@ impl GxmRenderer {
         }
         if msaa.is_some() {
             report_multisample_granted(addr, width, height, multisample, samples);
-        } else if gxm_sample_count(multisample) > 1 && !no_multisample() {
+        } else if msaa_samples(multisample, msaa_downscale, false) > 1 {
             // The guest asked and did not get it. `gamma` and `sample_depth` are the two
             // reasons, and they are reported here - at the one place that knows both -
             // rather than half here and half at encode time.

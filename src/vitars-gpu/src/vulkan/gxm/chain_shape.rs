@@ -985,7 +985,7 @@ pub(super) fn dry_run_refusals(
                 target_sample_count(
                     target.multisample,
                     target.msaa_downscale,
-                    no_multisample(),
+                    vitars_platform::knobs::msaa_mode(),
                 )
             };
             if samples.is_none() {

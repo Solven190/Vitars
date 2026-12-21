@@ -182,7 +182,7 @@ impl GxmRenderer {
                             guess_new
                                 && (raw64_color_format(t.format)
                                     || t.gamma
-                                    || crate::gpu_state::gxm_sample_count(t.multisample) <= 1)
+                                    || msaa_samples(t.multisample, t.msaa_downscale, t.gamma) <= 1)
                         })
                         .map(|t| vec![self.offscreen_shape(&t)])
                 })

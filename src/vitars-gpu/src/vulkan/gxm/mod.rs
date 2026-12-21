@@ -78,7 +78,7 @@ use crate::gxm::{
     draw_dual_source,
     fragment_reads_dest, fragment_window_dependent, gxm_viewport_depth, inject_clip_fixup,
     measure_clip, mip_chain_cap, mips_for_texture,
-    no_multisample, read_attr_component,
+    read_attr_component,
 };
 
 use super::draw::{

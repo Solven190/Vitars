@@ -91,10 +91,10 @@ private fun PadSettings.normalized(): PadSettings = copy(
 )
 
 private val SCALING_VALUES = setOf("fit", "integer", "stretch")
-private val ANTI_ALIASING_VALUES = setOf("native", "off")
+private val ANTI_ALIASING_VALUES = setOf("native", "off", "msaa2x", "msaa4x")
 private val ANISOTROPY_VALUES = setOf(1, 2, 4, 8, 16)
 private val INTERNAL_RESOLUTION_VALUES = setOf("native", "double")
-private val PRESENT_FILTER_VALUES = setOf("sharp-bilinear", "bilinear", "nearest")
+private val PRESENT_FILTER_VALUES = setOf("sharp-bilinear", "bilinear", "nearest", "fxaa", "fsr")
 
 data class Settings(
     @SerializedName("pauseOnBlur") val pauseOnBlur: Boolean = true,

@@ -604,6 +604,9 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_MP4_GUEST_IO_KB",
     "VITARS_MP4_GUEST_OPS",
     "VITARS_MP4_READ_AHEAD_MS",
+    // The anti-aliasing row: native, off, or a forced MSAA count (2 or 4).
+    // Read through `msaa_mode` below.
+    "VITARS_MSAA",
     // One params state per voice: a params block and a lock/unlock write the same thing.
     "VITARS_NGS_BLOCK_STATE",
     // `0`: the NGS callbacks a grain raised run on the serial callback thread, not on the audio thread.
@@ -1169,6 +1172,12 @@ pub enum PresentFilter {
     Bilinear,
     /// The nearest source texel, hard edges.
     Nearest,
+    /// FXAA edge smoothing over the source picture, then the
+    /// scale to the screen.
+    Fxaa,
+    /// FSR upscaling: edge adaptive reconstruction of the
+    /// source picture with contrast adaptive sharpening.
+    Fsr,
 }
 
 impl PresentFilter {
@@ -1179,18 +1188,25 @@ impl PresentFilter {
             PresentFilter::Bilinear
         } else if value.eq_ignore_ascii_case("nearest") {
             PresentFilter::Nearest
+        } else if value.eq_ignore_ascii_case("fxaa") {
+            PresentFilter::Fxaa
+        } else if value.eq_ignore_ascii_case("fsr") {
+            PresentFilter::Fsr
         } else {
             PresentFilter::SharpBilinear
         }
     }
 
     /// The mode the present shaders branch on, pushed or uniformed
-    /// beside the source extent: 0 sharp, 1 bilinear, 2 nearest.
+    /// beside the source extent: 0 sharp, 1 bilinear, 2 nearest,
+    /// 3 FXAA, 4 FSR.
     pub fn mode(self) -> f32 {
         match self {
             PresentFilter::SharpBilinear => 0.0,
             PresentFilter::Bilinear => 1.0,
             PresentFilter::Nearest => 2.0,
+            PresentFilter::Fxaa => 3.0,
+            PresentFilter::Fsr => 4.0,
         }
     }
 }
@@ -1210,6 +1226,89 @@ pub fn present_filter() -> PresentFilter {
     }
     std::env::var("VITARS_PRESENT_FILTER")
         .map(|v| PresentFilter::parse(&v))
+        .unwrap_or_default()
+}
+
+/// The anti-aliasing Settings named: the guest's own multisample
+/// mode, none, or a forced MSAA count on eligible passes. Native
+/// is the default and the device behaviour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MsaaMode {
+    /// Honour each title's multisample mode, as the device does.
+    #[default]
+    Native,
+    /// Force single-sample passes.
+    Off,
+    /// Force 2 samples per pixel where the pass shape allows it.
+    Force2,
+    /// Force 4 samples per pixel where the pass shape allows it.
+    Force4,
+}
+
+impl MsaaMode {
+    /// The Settings/knob spelling; anything else reads as native.
+    pub fn parse(value: &str) -> MsaaMode {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "1" => MsaaMode::Off,
+            "2" | "msaa2x" | "2x" => MsaaMode::Force2,
+            "4" | "msaa4x" | "4x" => MsaaMode::Force4,
+            _ => MsaaMode::Native,
+        }
+    }
+
+    /// The sample count one target rasterises at under this mode,
+    /// or `None` when the guest mode has no exact spelling (the
+    /// caller refuses or falls back by name, as it did before the
+    /// setting existed). `guest_mode` is the target's
+    /// `SceGxmMultisampleMode` (0 none, 1 is 2x, 2 is 4x) and
+    /// `msaa_downscale` whether its colour surface stores the
+    /// resolve. A forced count only replaces the guest's where
+    /// the stored picture stays the resolved image: a surface
+    /// storing raw samples keeps the guest count, because its
+    /// guest memory layout is that count's sample grid and a
+    /// different count would write the wrong bytes at the wrong
+    /// size. Every other refusal (gamma surfaces on the wgpu
+    /// path, raw64, a device without the count) stays with the
+    /// caller that already owned it.
+    pub fn samples(self, guest_mode: u32, msaa_downscale: bool) -> Option<u32> {
+        let guest = match guest_mode {
+            0 => 1,
+            1 => 2,
+            2 => 4,
+            _ => return None,
+        };
+        Some(match self {
+            MsaaMode::Native => guest,
+            MsaaMode::Off => 1,
+            MsaaMode::Force2 | MsaaMode::Force4
+                if guest > 1 && !msaa_downscale =>
+            {
+                guest
+            }
+            MsaaMode::Force2 => 2,
+            MsaaMode::Force4 => 4,
+        })
+    }
+}
+
+/// The anti-aliasing mode Settings named, native unless it named
+/// off or a forced count. The older no-multisample A/B knob still
+/// wins when set, so a diagnostic run can price MSAA off without
+/// editing the Settings row. Read per pass, so a title restarted
+/// in the same process sees its new value.
+pub fn msaa_mode() -> MsaaMode {
+    if flag("VITARS_GXM_NO_MULTISAMPLE") {
+        return MsaaMode::Off;
+    }
+    if let Some(v) = overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get("VITARS_MSAA")
+    {
+        return MsaaMode::parse(v);
+    }
+    std::env::var("VITARS_MSAA")
+        .map(|v| MsaaMode::parse(&v))
         .unwrap_or_default()
 }
 
@@ -1408,6 +1507,8 @@ mod tests {
             ("sharp-bilinear", PresentFilter::SharpBilinear),
             ("bilinear", PresentFilter::Bilinear),
             ("nearest", PresentFilter::Nearest),
+            ("fxaa", PresentFilter::Fxaa),
+            ("fsr", PresentFilter::Fsr),
             // An unlisted value keeps the behaviour presents always had.
             ("cubic", PresentFilter::SharpBilinear),
             ("", PresentFilter::SharpBilinear),
@@ -1420,12 +1521,56 @@ mod tests {
         assert_eq!(PresentFilter::SharpBilinear.mode(), 0.0);
         assert_eq!(PresentFilter::Bilinear.mode(), 1.0);
         assert_eq!(PresentFilter::Nearest.mode(), 2.0);
+        assert_eq!(PresentFilter::Fxaa.mode(), 3.0);
+        assert_eq!(PresentFilter::Fsr.mode(), 4.0);
         set_override("VITARS_PRESENT_FILTER", "sharp-bilinear");
         for (value, want) in [("1", 1), ("2", 2), ("4", 4), ("8", 8), ("16", 16), ("3", 1)] {
             set_override("VITARS_TEXTURE_ANISOTROPY", value);
             assert_eq!(texture_anisotropy(), want, "{value:?}");
         }
         set_override("VITARS_TEXTURE_ANISOTROPY", "1");
+    }
+
+    #[test]
+    fn msaa_mode_reads_the_settings_values_and_decides_counts() {
+        let _guard = override_lock();
+        set_override("VITARS_GXM_NO_MULTISAMPLE", "0");
+        for (value, want) in [
+            ("native", MsaaMode::Native),
+            ("off", MsaaMode::Off),
+            ("2", MsaaMode::Force2),
+            ("4", MsaaMode::Force4),
+            ("msaa2x", MsaaMode::Force2),
+            ("msaa4x", MsaaMode::Force4),
+            ("8", MsaaMode::Native),
+            ("", MsaaMode::Native),
+        ] {
+            set_override("VITARS_MSAA", value);
+            assert_eq!(msaa_mode(), want, "{value:?}");
+        }
+        // The diagnostic A/B knob still forces one sample.
+        set_override("VITARS_MSAA", "4");
+        set_override("VITARS_GXM_NO_MULTISAMPLE", "1");
+        assert_eq!(msaa_mode(), MsaaMode::Off);
+        set_override("VITARS_GXM_NO_MULTISAMPLE", "0");
+        set_override("VITARS_MSAA", "native");
+        // Native is the guest count exactly, off is one sample,
+        // and a forced count replaces the guest's only where the
+        // surface stores the resolve. A raw-sample surface keeps
+        // the guest count, and an unknown guest mode stays
+        // unspellable under every setting.
+        assert_eq!(MsaaMode::Native.samples(0, false), Some(1));
+        assert_eq!(MsaaMode::Native.samples(1, true), Some(2));
+        assert_eq!(MsaaMode::Native.samples(2, false), Some(4));
+        assert_eq!(MsaaMode::Off.samples(2, true), Some(1));
+        assert_eq!(MsaaMode::Force2.samples(0, false), Some(2));
+        assert_eq!(MsaaMode::Force4.samples(0, false), Some(4));
+        assert_eq!(MsaaMode::Force4.samples(1, true), Some(4));
+        assert_eq!(MsaaMode::Force2.samples(2, true), Some(2));
+        assert_eq!(MsaaMode::Force4.samples(1, false), Some(2));
+        assert_eq!(MsaaMode::Force2.samples(2, false), Some(4));
+        assert_eq!(MsaaMode::Force4.samples(3, true), None);
+        assert_eq!(MsaaMode::Native.samples(3, true), None);
     }
 
     #[test]

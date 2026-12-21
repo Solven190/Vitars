@@ -72,7 +72,8 @@ pub enum Scaling {
     Stretch,
 }
 
-/// Anti-aliasing: the guest's own multisample request, or none.
+/// Anti-aliasing: the guest's own multisample request, none, or
+/// a forced MSAA count on eligible passes.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum AntiAliasing {
@@ -80,6 +81,14 @@ pub enum AntiAliasing {
     Native,
     /// Force single-sample passes. Faster, rougher edges.
     Off,
+    /// Force MSAA 2x where the pass shape allows it. A surface
+    /// storing raw samples keeps the guest count, because its
+    /// memory layout is that count's sample grid.
+    #[serde(rename = "msaa2x")]
+    Msaa2x,
+    /// Force MSAA 4x, with the same raw-surface exception.
+    #[serde(rename = "msaa4x")]
+    Msaa4x,
 }
 
 /// How the finished picture is filtered in the final scale to the
@@ -97,6 +106,13 @@ pub enum PresentFilter {
     /// The nearest source texel, hard edges.
     #[serde(rename = "nearest")]
     Nearest,
+    /// FXAA edge smoothing over the source picture.
+    #[serde(rename = "fxaa")]
+    Fxaa,
+    /// FSR upscaling: edge adaptive reconstruction with
+    /// contrast adaptive sharpening.
+    #[serde(rename = "fsr")]
+    Fsr,
 }
 
 /// Internal resolution: the guest's own extent, or twice it.
@@ -266,8 +282,18 @@ impl Settings {
         k.insert(
             "VITARS_GXM_NO_MULTISAMPLE".into(),
             match self.anti_aliasing {
-                AntiAliasing::Native => "0",
                 AntiAliasing::Off => "1",
+                _ => "0",
+            }
+            .into(),
+        );
+        k.insert(
+            "VITARS_MSAA".into(),
+            match self.anti_aliasing {
+                AntiAliasing::Native => "native",
+                AntiAliasing::Off => "off",
+                AntiAliasing::Msaa2x => "2",
+                AntiAliasing::Msaa4x => "4",
             }
             .into(),
         );
@@ -310,6 +336,8 @@ impl Settings {
                 PresentFilter::SharpBilinear => "sharp-bilinear",
                 PresentFilter::Bilinear => "bilinear",
                 PresentFilter::Nearest => "nearest",
+                PresentFilter::Fxaa => "fxaa",
+                PresentFilter::Fsr => "fsr",
             }
             .into(),
         );
@@ -423,6 +451,7 @@ mod tests {
         assert_eq!(d.present_filter, PresentFilter::SharpBilinear);
         let k = d.run_knobs();
         assert_eq!(k["VITARS_GXM_NO_MULTISAMPLE"], "0");
+        assert_eq!(k["VITARS_MSAA"], "native");
         assert_eq!(k["VITARS_TEXTURE_ANISOTROPY"], "1");
         assert_eq!(k["VITARS_VSYNC"], "1");
         assert_eq!(k["VITARS_INTERNAL_RESOLUTION"], "1");
@@ -439,6 +468,7 @@ mod tests {
         }));
         let k = off.run_knobs();
         assert_eq!(k["VITARS_GXM_NO_MULTISAMPLE"], "1");
+        assert_eq!(k["VITARS_MSAA"], "off");
         assert_eq!(k["VITARS_TEXTURE_ANISOTROPY"], "8");
         assert_eq!(k["VITARS_VSYNC"], "0");
         assert_eq!(k["VITARS_INTERNAL_RESOLUTION"], "2");
@@ -448,6 +478,23 @@ mod tests {
         }));
         assert_eq!(bilinear.present_filter, PresentFilter::Bilinear);
         assert_eq!(bilinear.run_knobs()["VITARS_PRESENT_FILTER"], "bilinear");
+        for (value, want, knob) in [
+            ("msaa2x", AntiAliasing::Msaa2x, "2"),
+            ("msaa4x", AntiAliasing::Msaa4x, "4"),
+        ] {
+            let forced = Settings::from_value(&json!({ "antiAliasing": value }));
+            assert_eq!(forced.anti_aliasing, want, "{value}");
+            assert_eq!(forced.run_knobs()["VITARS_MSAA"], knob, "{value}");
+            assert_eq!(forced.run_knobs()["VITARS_GXM_NO_MULTISAMPLE"], "0", "{value}");
+        }
+        for (value, want) in [
+            ("fxaa", PresentFilter::Fxaa),
+            ("fsr", PresentFilter::Fsr),
+        ] {
+            let filter = Settings::from_value(&json!({ "presentFilter": value }));
+            assert_eq!(filter.present_filter, want, "{value}");
+            assert_eq!(filter.run_knobs()["VITARS_PRESENT_FILTER"], value);
+        }
         assert_eq!(bilinear.run_knobs()["VITARS_TEXTURE_ANISOTROPY"], "2");
         // An unlisted anisotropy level clamps to the device behaviour.
         let odd = Settings::from_value(&json!({ "textureAnisotropy": 3 }));

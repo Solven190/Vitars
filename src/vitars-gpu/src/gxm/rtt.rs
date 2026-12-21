@@ -600,19 +600,30 @@ pub(super) fn state_dedup() -> bool {
     *ON.get_or_init(|| vitars_platform::knobs::var("VITARS_GXM_STATE_DEDUP").ok().as_deref() != Some("0"))
 }
 
-/// A/B instrument: force every pass to ONE sample, whatever the guest asked for.
+/// The sample count one target rasterises at on this path, under
+/// the anti-aliasing setting. The decision (native guest count,
+/// off, or a forced count, with raw-sample surfaces keeping the
+/// guest count) is `MsaaMode::samples`, shared with direct
+/// Vulkan; this path then spells any multisampled count as
+/// [`MSAA_SAMPLES`], the one count WebGPU guarantees, so a forced
+/// or guest 2x rasterises at 4 here and the grant report names
+/// that. A gamma surface stays single-sample for the resolve
+/// reason `ensure_rtt` reports, and an unknown guest mode stays
+/// single-sample rather than inventing a count.
 ///
-/// This is not a quality setting and there is no per-platform default to pick. The sample
-/// count is the guest's own `SceGxmRenderTargetParams::multisampleMode` and it is honoured
-/// on every engine - see [`gxm_sample_count`] for why multisampling (one shader invocation
-/// per pixel) is the faithful reading of that request and supersampling is not. What this
-/// exists for is the measurement: a render change that cannot be turned off cannot be
-/// priced, and the phone is where the price is.
-pub(crate) fn no_multisample() -> bool {
-    // Read per call, never latched: the Settings anti-aliasing row
-    // writes this knob at every boot, and a title restarted in the
-    // same process must see its new value.
-    vitars_platform::knobs::flag("VITARS_GXM_NO_MULTISAMPLE")
+/// Read per call, never latched: the Settings anti-aliasing row
+/// writes its knob at every boot, and a title restarted in the
+/// same process must see its new value. The no-multisample A/B
+/// knob still forces one sample through `msaa_mode`, so MSAA can
+/// be priced off on the phone without editing the row.
+pub(crate) fn msaa_samples(multisample: u32, msaa_downscale: bool, gamma: bool) -> u32 {
+    if gamma {
+        return 1;
+    }
+    match vitars_platform::knobs::msaa_mode().samples(multisample, msaa_downscale) {
+        Some(samples) if samples > 1 => MSAA_SAMPLES,
+        _ => 1,
+    }
 }
 
 /// Whether a target whose DEPTH a later pass samples must be refused its multisampled
@@ -628,8 +639,10 @@ pub(super) fn msaa_refused_for_depth(sample_depth: bool) -> bool {
     sample_depth && crate::gpu_state::compat_mode()
 }
 
-/// Say - once per target - that a target the guest created MULTISAMPLED got a multisampled
-/// attachment, and at how many samples. The refusals are [`report_multisample_refused`].
+/// Say - once per target - that a target got a multisampled
+/// attachment, and at how many samples: the guest asked, or the
+/// anti-aliasing setting forced the count. The refusals are
+/// [`report_multisample_refused`].
 ///
 /// The guest asking and us obliging used to be indistinguishable in a log: the runtime
 /// reported the request unconditionally and the renderer silently ignored it, so a reader
@@ -643,10 +656,22 @@ pub(super) fn report_multisample_granted(addr: u32, w: u32, h: u32, mode: u32, s
         return;
     }
     // 2X served with 4 samples is the one place this path is not exact, so it is named
-    // every time rather than folded into the same sentence as an exact grant.
-    let exact = if mode == 1 {
+    // every time rather than folded into the same sentence as an exact grant. A forced
+    // count on a single-sample guest target is named too: the setting, not the title,
+    // is why this pass multisamples.
+    let setting = vitars_platform::knobs::msaa_mode();
+    let exact = if mode == 1 && setting == vitars_platform::knobs::MsaaMode::Native {
         " - the guest asked for 2X and WebGPU guarantees only 1 and 4, so this pass is \
          antialiased MORE finely than the title asked"
+    } else if setting == vitars_platform::knobs::MsaaMode::Force2 {
+        " - Settings forced MSAA 2x and WebGPU guarantees only 1 and 4, so this pass \
+         rasterises at 4 samples on this path"
+    } else if matches!(
+        setting,
+        vitars_platform::knobs::MsaaMode::Force2 | vitars_platform::knobs::MsaaMode::Force4
+    ) && mode == 0
+    {
+        " - Settings forced this count on a single-sample guest target"
     } else {
         ""
     };

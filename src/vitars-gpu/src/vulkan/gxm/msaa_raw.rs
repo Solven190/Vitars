@@ -43,15 +43,21 @@ pub(super) fn sample_scale_for_count(samples: u32) -> (u32, u32) {
 
 /// Whether `target` stores raw samples in guest memory:
 /// a multisampled mode without the downscale resolve,
-/// actually rasterised multisampled. The no-multisample
-/// diagnostic knob forces one sample on both paths, so
-/// under it the surface is the resolved image as the
-/// wgpu path keeps it; a raw64 surface rasterises
-/// single-sample here either way.
+/// actually rasterised multisampled. Anti-aliasing off
+/// forces one sample on both paths, so under it the
+/// surface is the resolved image as the wgpu path keeps
+/// it; a forced count keeps the guest count here, so the
+/// raw grid is still the guest's. A raw64 surface
+/// rasterises single-sample here either way.
 pub(super) fn raw_msaa(target: &RttTarget) -> bool {
     !target.msaa_downscale
         && sample_scale(target.multisample).is_some()
-        && !no_multisample()
+        && target_sample_count(
+            target.multisample,
+            target.msaa_downscale,
+            vitars_platform::knobs::msaa_mode(),
+        )
+        .is_some_and(|samples| samples > 1)
         && !vitars_platform::gpu::raw64_color_format(target.format)
 }
 
@@ -72,15 +78,19 @@ pub(super) fn stored_extent(target: &RttTarget) -> (u32, u32) {
 }
 
 /// The sample count a scene rasterises at: one for a
-/// raw64 surface or under the diagnostic knob, the
-/// guest's exact count otherwise, one where the mode is
-/// unknown and planning refuses by name anyway.
+/// raw64 surface, the anti-aliasing setting's decision
+/// otherwise, one where the guest mode is unknown and
+/// planning refuses by name anyway.
 pub(super) fn scene_samples(target: &RttTarget) -> u32 {
     if vitars_platform::gpu::raw64_color_format(target.format) {
         1
     } else {
-        target_sample_count(target.multisample, target.msaa_downscale, no_multisample())
-            .unwrap_or(1)
+        target_sample_count(
+            target.multisample,
+            target.msaa_downscale,
+            vitars_platform::knobs::msaa_mode(),
+        )
+        .unwrap_or(1)
     }
 }
 

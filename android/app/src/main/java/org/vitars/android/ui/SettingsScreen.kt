@@ -100,7 +100,9 @@ fun SettingsScreen(
 
     val antiAliasingOptions = listOf(
         "native" to stringResource(R.string.graphics_native),
-        "off" to stringResource(R.string.anti_aliasing_off)
+        "off" to stringResource(R.string.anti_aliasing_off),
+        "msaa2x" to stringResource(R.string.anti_aliasing_msaa_2x),
+        "msaa4x" to stringResource(R.string.anti_aliasing_msaa_4x)
     )
     val anisotropyOptions = listOf(
         "1" to stringResource(R.string.graphics_native),
@@ -116,7 +118,9 @@ fun SettingsScreen(
     val presentFilterOptions = listOf(
         "sharp-bilinear" to stringResource(R.string.present_filter_sharp_bilinear),
         "bilinear" to stringResource(R.string.present_filter_bilinear),
-        "nearest" to stringResource(R.string.present_filter_nearest)
+        "nearest" to stringResource(R.string.present_filter_nearest),
+        "fxaa" to stringResource(R.string.present_filter_fxaa),
+        "fsr" to stringResource(R.string.present_filter_fsr)
     )
     val scalingOptions = listOf(
         "fit" to stringResource(R.string.scaling_fit),

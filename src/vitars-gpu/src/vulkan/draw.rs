@@ -80,6 +80,129 @@ fn vs_main(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> Vert
     return out;
 }
 
+
+fn present_luma(c: vec3<f32>) -> f32 {
+  return dot(c, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+fn present_tap(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
+  let q = clamp(p, vec2<f32>(0.5), src - vec2<f32>(0.5));
+  return textureSampleLevel(tex, samp, q / src, 0.0);
+}
+
+// FXAA over the source picture: luma edge search along the
+// edge direction, blended only where the edge contrast clears
+// the threshold, so flat areas and text interiors stay exact.
+fn present_fxaa(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
+  let c = present_tap(p, src);
+  let n = present_tap(p + vec2<f32>(0.0, -1.0), src);
+  let s = present_tap(p + vec2<f32>(0.0, 1.0), src);
+  let e = present_tap(p + vec2<f32>(1.0, 0.0), src);
+  let w = present_tap(p + vec2<f32>(-1.0, 0.0), src);
+  let ne = present_tap(p + vec2<f32>(1.0, -1.0), src);
+  let nw = present_tap(p + vec2<f32>(-1.0, -1.0), src);
+  let se = present_tap(p + vec2<f32>(1.0, 1.0), src);
+  let sw = present_tap(p + vec2<f32>(-1.0, 1.0), src);
+  let luma_c = present_luma(c.rgb);
+  let luma_n = present_luma(n.rgb);
+  let luma_s = present_luma(s.rgb);
+  let luma_e = present_luma(e.rgb);
+  let luma_w = present_luma(w.rgb);
+  let luma_ne = present_luma(ne.rgb);
+  let luma_nw = present_luma(nw.rgb);
+  let luma_se = present_luma(se.rgb);
+  let luma_sw = present_luma(sw.rgb);
+  let luma_min = min(luma_c, min(min(luma_n, luma_s), min(luma_e, luma_w)));
+  let luma_max = max(luma_c, max(max(luma_n, luma_s), max(luma_e, luma_w)));
+  if (luma_max - luma_min < max(0.0312, luma_max * 0.125)) {
+    return c;
+  }
+  var dir = vec2<f32>(
+    -((luma_nw + luma_ne) - (luma_sw + luma_se)),
+    (luma_nw + luma_sw) - (luma_ne + luma_se));
+  let dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * 0.03125, 0.0078125);
+  let rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
+  dir = clamp(dir * rcp, vec2<f32>(-8.0), vec2<f32>(8.0));
+  let a = 0.5 * (present_tap(p - dir / 6.0, src) + present_tap(p + dir / 6.0, src));
+  let b = a * 0.5 + 0.25 * (present_tap(p - dir * 0.5, src) + present_tap(p + dir * 0.5, src));
+  let luma_b = present_luma(b.rgb);
+  if (luma_b < luma_min || luma_b > luma_max) {
+    return vec4<f32>(a.rgb, c.a);
+  }
+  return vec4<f32>(b.rgb, c.a);
+}
+
+fn present_kernel(x: f32) -> f32 {
+  let a = abs(x);
+  if (a < 1.0) {
+    return ((1.5 * a - 2.5) * a) * a + 1.0;
+  }
+  if (a < 2.0) {
+    return (((-0.5 * a + 2.5) * a - 4.0) * a) + 2.0;
+  }
+  return 0.0;
+}
+
+// FSR upscaling in one pass, in the FSR 1 shape: edge adaptive
+// reconstruction (EASU) over the twelve texels around the
+// output pixel, its kernel stretched along the local edge so
+// reconstruction follows the edge instead of crossing it, then
+// contrast adaptive sharpening (RCAS) whose strength falls as
+// local contrast rises. The result is clamped to the tap
+// range, so sharpening cannot ring past the source colours
+// and a flat area comes back exact.
+fn present_fsr(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
+  let base = floor(p - vec2<f32>(0.5));
+  let offs = array<vec2<f32>, 12>(
+    vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0),
+    vec2<f32>(-1.0, 0.0), vec2<f32>(0.0, 0.0),
+    vec2<f32>(1.0, 0.0), vec2<f32>(2.0, 0.0),
+    vec2<f32>(-1.0, 1.0), vec2<f32>(0.0, 1.0),
+    vec2<f32>(1.0, 1.0), vec2<f32>(2.0, 1.0),
+    vec2<f32>(0.0, 2.0), vec2<f32>(1.0, 2.0));
+  var taps: array<vec4<f32>, 12>;
+  var lumas: array<f32, 12>;
+  for (var i = 0u; i < 12u; i++) {
+    taps[i] = present_tap(base + offs[i] + vec2<f32>(0.5), src);
+    lumas[i] = present_luma(taps[i].rgb);
+  }
+  let grad = vec2<f32>(
+    ((lumas[4] + lumas[8]) - (lumas[3] + lumas[7])) * 0.5
+      + ((lumas[5] + lumas[9]) - (lumas[2] + lumas[6])) * 0.125,
+    ((lumas[7] + lumas[8]) - (lumas[3] + lumas[4])) * 0.5
+      + ((lumas[10] + lumas[11]) - (lumas[0] + lumas[1])) * 0.125);
+  let grad_len = length(grad);
+  var normal = vec2<f32>(0.0, 1.0);
+  if (grad_len > 0.00001) {
+    normal = grad / grad_len;
+  }
+  let edge = vec2<f32>(-normal.y, normal.x);
+  let stretch = mix(1.0, 0.45, clamp(grad_len * 2.0, 0.0, 1.0));
+  var sum = vec3<f32>(0.0);
+  var wsum = 0.0;
+  var lo = taps[3].rgb;
+  var hi = taps[3].rgb;
+  for (var i = 0u; i < 12u; i++) {
+    let d = base + offs[i] + vec2<f32>(0.5) - p;
+    let w = present_kernel(dot(d, normal))
+      * present_kernel(dot(d, edge) * stretch);
+    sum += taps[i].rgb * w;
+    wsum += w;
+    lo = min(lo, taps[i].rgb);
+    hi = max(hi, taps[i].rgb);
+  }
+  var col = clamp(sum / max(wsum, 0.00001), lo, hi);
+  let c = present_tap(p, src);
+  let cross = 0.25 * (present_tap(p + vec2<f32>(0.0, -1.0), src)
+    + present_tap(p + vec2<f32>(0.0, 1.0), src)
+    + present_tap(p + vec2<f32>(1.0, 0.0), src)
+    + present_tap(p + vec2<f32>(-1.0, 0.0), src));
+  let contrast = present_luma(hi) - present_luma(lo);
+  let amp = 0.3 * clamp(1.0 - contrast * 1.5, 0.0, 1.0);
+  col = clamp(col + (c.rgb - cross.rgb) * amp, lo, hi);
+  return vec4<f32>(col, c.a);
+}
+
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let src = max(params.xy, vec2<f32>(1.0));
@@ -103,17 +226,27 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     // pixel of blend), elsewhere it sits on a texel centre.
     let seam = floor(texel + vec2<f32>(0.5));
     let offset = clamp((texel - seam) / scale, vec2<f32>(-0.5), vec2<f32>(0.5));
-    // Mode 1 is plain bilinear at the quad's own uv, mode 2 snaps
-    // to the centre of the texel this pixel falls in (the linear
-    // sampler then returns that texel whole), and mode 0 is the
+    // Mode 4 is FSR reconstruction and mode 3 FXAA, both over
+    // the source texels at this pixel's centre, so a turned or
+    // mirrored quad filters the same picture. Mode 1 is plain
+    // bilinear at the quad's own uv, mode 2 snaps to the centre
+    // of the texel this pixel falls in (the linear sampler then
+    // returns that texel whole), and mode 0 is the
     // sharp-bilinear seam sample above.
-    var sample_uv = (seam + offset) / src;
-    if (params.z > 1.5) {
-        sample_uv = (floor(texel) + vec2<f32>(0.5)) / src;
-    } else if (params.z > 0.5) {
-        sample_uv = uv;
+    var c = vec4<f32>(0.0);
+    if (params.z > 3.5) {
+        c = present_fsr(texel, src);
+    } else if (params.z > 2.5) {
+        c = present_fxaa(texel, src);
+    } else {
+        var sample_uv = (seam + offset) / src;
+        if (params.z > 1.5) {
+            sample_uv = (floor(texel) + vec2<f32>(0.5)) / src;
+        } else if (params.z > 0.5) {
+            sample_uv = uv;
+        }
+        c = textureSampleLevel(tex, samp, sample_uv, 0.0);
     }
-    let c = textureSampleLevel(tex, samp, sample_uv, 0.0);
     return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 ";
@@ -2339,13 +2472,34 @@ mod tests {
         assert!(words.len() > 20, "a real module: {} words", words.len());
         // The direct shaders are authored in Vulkan clip space,
         // so translation must not negate position y for WebGPU:
-        // this WGSL negates nothing, so an OpFNegate (127) in
-        // the module is that flip, which double-flipped guest
-        // scenes against their own clip fixup.
+        // an OpFNegate (127) in the vertex function is that
+        // flip, which double-flipped guest scenes against
+        // their own clip fixup. The fragment present filters
+        // negate legitimately, so the ban is vertex-scoped:
+        // find the vertex entry point's function id, then walk
+        // that function alone.
+        let mut vertex_fn = None;
         let mut at = 5;
         while at < words.len() {
-            assert_ne!(words[at] & 0xffff, 127, "no OpFNegate epilogue");
-            at += (words[at] >> 16).max(1) as usize;
+            let (op, len) = (words[at] & 0xffff, (words[at] >> 16).max(1) as usize);
+            if op == 15 && words[at + 1] == 0 {
+                vertex_fn = Some(words[at + 2]);
+            }
+            at += len;
+        }
+        let vertex_fn = vertex_fn.expect("a vertex entry point");
+        let mut in_vertex = false;
+        let mut at = 5;
+        while at < words.len() {
+            let (op, len) = (words[at] & 0xffff, (words[at] >> 16).max(1) as usize);
+            match op {
+                // OpFunction: result id is the third word.
+                54 => in_vertex = words[at + 2] == vertex_fn,
+                56 => in_vertex = false,
+                127 if in_vertex => panic!("no OpFNegate epilogue in the vertex function"),
+                _ => {}
+            }
+            at += len;
         }
     }
 
@@ -2565,6 +2719,8 @@ mod tests {
             (PresentFilter::SharpBilinear, 0.0f32),
             (PresentFilter::Bilinear, 1.0),
             (PresentFilter::Nearest, 2.0),
+            (PresentFilter::Fxaa, 3.0),
+            (PresentFilter::Fsr, 4.0),
         ] {
             let push = present_push((960, 544), filter);
             let slot = |i: usize| f32::from_ne_bytes(push[i * 4..i * 4 + 4].try_into().unwrap());
@@ -2573,6 +2729,8 @@ mod tests {
             assert_eq!(slot(3), 0.0, "{filter:?} spare slot stays clear");
         }
         // The shader the pipeline builds branches on that slot.
+        assert!(TEXTURED_WGSL.contains("params.z > 3.5"), "fsr branch");
+        assert!(TEXTURED_WGSL.contains("params.z > 2.5"), "fxaa branch");
         assert!(TEXTURED_WGSL.contains("params.z > 1.5"), "nearest branch");
         assert!(TEXTURED_WGSL.contains("params.z > 0.5"), "bilinear branch");
     }
@@ -2664,6 +2822,109 @@ mod tests {
             }
             Err(other) => panic!("Vulkan device open failed: {other}"),
         }
+    }
+
+    /// FXAA and FSR on the host device (lavapipe on the work
+    /// host): a diagonal staircase gains intermediate texels
+    /// under both where nearest steps, FSR keeps a step edge
+    /// sharper than bilinear, and a flat picture comes back
+    /// exact under both. Hosts without Vulkan skip.
+    #[test]
+    fn fxaa_and_fsr_filter_the_present_quad() {
+        use vitars_platform::knobs::PresentFilter;
+        let device = match Device::open() {
+            Ok(device) => device,
+            Err(VulkanError::LoaderUnavailable(why)) => {
+                eprintln!("no usable Vulkan on this host - skipping: {why}");
+                return;
+            }
+            Err(VulkanError::NoGraphicsDevice) => {
+                eprintln!("Vulkan present but no graphics device - skipping");
+                return;
+            }
+            Err(other) => panic!("Vulkan device open failed: {other}"),
+        };
+        let quad = [
+            (-1.0, -1.0, 0.0, 0.0),
+            (1.0, -1.0, 1.0, 0.0),
+            (-1.0, 1.0, 0.0, 1.0),
+            (1.0, -1.0, 1.0, 0.0),
+            (1.0, 1.0, 1.0, 1.0),
+            (-1.0, 1.0, 0.0, 1.0),
+        ]
+        .map(|(x, y, u, v)| SceneVertex {
+            position: [x, y, 0.5],
+            uv: [u, v],
+        });
+        let grey = |pixels: &[u8]| -> Vec<u8> {
+            pixels
+                .chunks_exact(4)
+                .map(|texel| {
+                    assert_eq!(
+                        [texel[1], texel[2], texel[3]],
+                        [texel[0], texel[0], 255],
+                        "grey opaque texel"
+                    );
+                    texel[0]
+                })
+                .collect()
+        };
+        // An 8x8 diagonal half-plane scaled to 32x32.
+        let mut diagonal = Vec::new();
+        for y in 0..8 {
+            for x in 0..8 {
+                let v = if x > y { 255 } else { 0 };
+                diagonal.extend_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let scale = |filter: PresentFilter, texture: &[u8], tw: u32, th: u32, w: u32, h: u32| {
+            grey(
+                &draw_textured_scene_filtered(&device, w, h, &quad, tw, th, texture, filter)
+                    .expect("present filter scene on the host device"),
+            )
+        };
+        let intermediate = |values: &[u8]| {
+            values.iter().filter(|v| **v != 0 && **v != 255).count()
+        };
+        let nearest = scale(PresentFilter::Nearest, &diagonal, 8, 8, 32, 32);
+        assert_eq!(intermediate(&nearest), 0, "nearest steps: {nearest:?}");
+        for filter in [PresentFilter::Fxaa, PresentFilter::Fsr] {
+            let values = scale(filter, &diagonal, 8, 8, 32, 32);
+            assert!(
+                intermediate(&values) >= 16,
+                "{filter:?} smooths the diagonal staircase: {} intermediate texels",
+                intermediate(&values)
+            );
+            assert!(values.contains(&0), "{filter:?} keeps black");
+            assert!(values.contains(&255), "{filter:?} keeps white");
+        }
+        // A flat picture is exact under both filters.
+        let flat = [128u8, 128, 128, 255].repeat(16);
+        for filter in [PresentFilter::Fxaa, PresentFilter::Fsr] {
+            let values = scale(filter, &flat, 4, 4, 16, 16);
+            assert!(
+                values.iter().all(|v| *v == 128),
+                "{filter:?} flat picture exact: {values:?}"
+            );
+        }
+        // A 2x1 step scaled to 7: FSR's transition is no wider
+        // than bilinear's and its seam neighbours sit closer to
+        // the extremes.
+        let step = [0, 0, 0, 255, 255, 255, 255, 255];
+        let bilinear = scale(PresentFilter::Bilinear, &step, 2, 1, 7, 1);
+        let fsr = scale(PresentFilter::Fsr, &step, 2, 1, 7, 1);
+        assert!(
+            fsr.windows(2).all(|pair| pair[0] <= pair[1]),
+            "fsr one transition: {fsr:?}"
+        );
+        assert!(
+            intermediate(&fsr) <= intermediate(&bilinear),
+            "fsr transition no wider than bilinear: fsr {fsr:?} bilinear {bilinear:?}"
+        );
+        assert!(
+            fsr[2] <= bilinear[2] && fsr[4] >= bilinear[4],
+            "fsr seam neighbours closer to the extremes: fsr {fsr:?} bilinear {bilinear:?}"
+        );
     }
 
     /// Two scenes through one cached pipeline bind the very same

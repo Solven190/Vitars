@@ -9,31 +9,19 @@ use super::*;
 
 /// The sample count one target rasterises at, or `None` when its
 /// multisample state has no exact spelling here. The guest mode
-/// is the whole decision - 0 = NONE, 1 = 2X, 2 = 4X, exactly,
-/// where the wgpu path can only build 4 - and a multisampled
-/// pass is only carried when the colour surface stores the
-/// downscale resolve, because that resolved image is what this
-/// renderer retains, samples and reads back; a surface storing
-/// raw samples would need per-sample writeback. The
-/// no-multisample A/B knob forces one sample on both paths, so
-/// the pictures stay comparable while it is set.
+/// is the native decision - 0 = NONE, 1 = 2X, 2 = 4X, exactly,
+/// where the wgpu path can only build 4 - and the anti-aliasing
+/// setting may force one sample or a count of its own. A forced
+/// count never replaces the guest's on a surface storing raw
+/// samples: its stored extent is that count's sample grid, so
+/// the decision itself lives in `MsaaMode::samples`, shared with
+/// the wgpu path, and this is its Vulkan spelling.
 pub(super) fn target_sample_count(
     multisample: u32,
-    _msaa_downscale: bool,
-    no_multisample: bool,
+    msaa_downscale: bool,
+    mode: vitars_platform::knobs::MsaaMode,
 ) -> Option<u32> {
-    // The downscale bit names where the samples land -
-    // resolved into the surface or stored raw at the
-    // stored extent - never whether they rasterise.
-    if no_multisample {
-        return Some(1);
-    }
-    match multisample {
-        0 => Some(1),
-        1 => Some(2),
-        2 => Some(4),
-        _ => None,
-    }
+    mode.samples(multisample, msaa_downscale)
 }
 
 /// One sample count as its Vulkan flag. Only the counts

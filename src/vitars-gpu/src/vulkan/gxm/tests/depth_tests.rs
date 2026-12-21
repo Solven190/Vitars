@@ -10,14 +10,24 @@ use super::*;
 /// the drawing half.
 #[test]
 fn multisampled_targets_resolve_and_seed_on_vulkan() {
-    assert_eq!(target_sample_count(0, false, false), Some(1));
-    assert_eq!(target_sample_count(0, true, false), Some(1));
-    assert_eq!(target_sample_count(1, true, false), Some(2));
-    assert_eq!(target_sample_count(2, true, false), Some(4));
-    assert_eq!(target_sample_count(1, false, false), Some(2));
-    assert_eq!(target_sample_count(2, false, false), Some(4));
-    assert_eq!(target_sample_count(3, true, false), None);
-    assert_eq!(target_sample_count(2, false, true), Some(1));
+    use vitars_platform::knobs::MsaaMode;
+    assert_eq!(target_sample_count(0, false, MsaaMode::Native), Some(1));
+    assert_eq!(target_sample_count(0, true, MsaaMode::Native), Some(1));
+    assert_eq!(target_sample_count(1, true, MsaaMode::Native), Some(2));
+    assert_eq!(target_sample_count(2, true, MsaaMode::Native), Some(4));
+    assert_eq!(target_sample_count(1, false, MsaaMode::Native), Some(2));
+    assert_eq!(target_sample_count(2, false, MsaaMode::Native), Some(4));
+    assert_eq!(target_sample_count(3, true, MsaaMode::Native), None);
+    assert_eq!(target_sample_count(2, false, MsaaMode::Off), Some(1));
+    // A forced count replaces the guest's where the surface
+    // stores the resolve, and keeps the guest count where it
+    // stores raw samples at that count's grid.
+    assert_eq!(target_sample_count(0, false, MsaaMode::Force2), Some(2));
+    assert_eq!(target_sample_count(0, false, MsaaMode::Force4), Some(4));
+    assert_eq!(target_sample_count(1, true, MsaaMode::Force4), Some(4));
+    assert_eq!(target_sample_count(2, true, MsaaMode::Force2), Some(2));
+    assert_eq!(target_sample_count(1, false, MsaaMode::Force4), Some(2));
+    assert_eq!(target_sample_count(2, false, MsaaMode::Force2), Some(4));
     // The retained image is the resolved one either way, so
     // its identity does not split on the sample state.
     let plain = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -160,6 +170,37 @@ fn multisampled_targets_resolve_and_seed_on_vulkan() {
         "a single-sample edge steps: {pixels:?}"
     );
     assert_eq!(renderer.cached_pipelines(), 2);
+
+    // The anti-aliasing setting end to end: forcing MSAA on
+    // the single-sample guest target blends its diagonal edge
+    // exactly as the guest's own multisample mode did above,
+    // and forcing it off steps the guest multisampled target.
+    for (value, scene, blended) in [
+        ("4", &single, true),
+        ("2", &single, true),
+        ("off", &msaa, false),
+    ] {
+        vitars_platform::knobs::set_override("VITARS_MSAA", value);
+        let outcome = renderer.draw_scene(&device, scene, clear);
+        vitars_platform::knobs::set_override("VITARS_MSAA", "native");
+        let pixels = match outcome.expect("forced msaa scene") {
+            GxmSceneOutcome::Drawn(pixels) => pixels,
+            GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa) => {
+                eprintln!("device cannot attach the forced count - skipping");
+                return;
+            }
+            GxmSceneOutcome::Ineligible(reason) => {
+                panic!("forced msaa scene refused: {}", reason.as_str())
+            }
+        };
+        let intermediate = pixels
+            .chunks_exact(4)
+            .any(|t| t[0] > 0 && t[0] < 255 && t[1] == 0 && t[3] == 255);
+        assert_eq!(
+            intermediate, blended,
+            "VITARS_MSAA={value} edge blending: {pixels:?}"
+        );
+    }
 
     // Composition: a red multisampled pass, then a green
     // diagonal into the same target. The second pass seeds
