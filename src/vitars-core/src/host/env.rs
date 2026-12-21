@@ -9,6 +9,14 @@ pub struct VitaEnv {
     /// [`import_class`]), resolved once at construction so a
     /// dispatch counts itself with one array increment.
     import_classes: Vec<u8>,
+    /// Per import index, its GXM sub-class (see
+    /// [`gxm_subclass`]), or `u8::MAX` outside the
+    /// non-setter GXM class. The class total alone
+    /// cannot split draw capture (hundreds of calls)
+    /// from the flip/wait resolve (one call carrying
+    /// every deferred draw's geometry read), and
+    /// those have entirely different fixes.
+    import_gxm_subs: Vec<u8>,
     /// Dispatches per timing class, cumulative.
     import_class_counts: [u64; 5],
     /// Host wall microseconds per timing class,
@@ -16,6 +24,11 @@ pub struct VitaEnv {
     /// bucket between capture work inside handlers and
     /// time the guest never spent in a handler at all.
     import_class_us: [u64; 5],
+    /// Dispatches and host wall microseconds per GXM
+    /// sub-class, cumulative. Their sums are the
+    /// non-setter GXM class totals above.
+    import_gxm_sub_counts: [u64; 6],
+    import_gxm_sub_us: [u64; 6],
     pub state: VitaState,
     /// The cross-engine host-call digest for the frame in progress - see [`NidDigest`].
     /// Inert (and untouched) unless `VITARS_NID_DIGEST` asked for it.
@@ -76,11 +89,18 @@ impl VitaEnv {
             .iter()
             .map(|&(_, func_nid)| import_class(crate::nid::name(func_nid)))
             .collect();
+        let import_gxm_subs = imports
+            .iter()
+            .map(|&(_, func_nid)| gxm_subclass(crate::nid::name(func_nid)))
+            .collect();
         VitaEnv {
             imports,
             import_classes,
+            import_gxm_subs,
             import_class_counts: [0; 5],
             import_class_us: [0; 5],
+            import_gxm_sub_counts: [0; 6],
+            import_gxm_sub_us: [0; 6],
             state: VitaState::new(base, mem_bytes, world),
             nid_digest: NidDigest::default(),
         }
@@ -98,13 +118,20 @@ impl VitaEnv {
 
     /// Cumulative dispatches and host wall microseconds
     /// by timing class: GXM setters, other GXM, lwmutex,
-    /// clock/thread, and everything else. The frame
-    /// timing line differences these. One call for both:
+    /// clock/thread, and everything else, then the same
+    /// pair split by GXM sub-class (see [`gxm_subclass`]).
+    /// The frame timing line differences these. One call
+    /// for all of them:
     /// callers hold the host behind a mutex guard, and
     /// two guard temporaries in one expression deadlock
     /// on the second lock.
-    pub fn import_class_stats(&self) -> ([u64; 5], [u64; 5]) {
-        (self.import_class_counts, self.import_class_us)
+    pub fn import_class_stats(&self) -> ([u64; 5], [u64; 5], [u64; 6], [u64; 6]) {
+        (
+            self.import_class_counts,
+            self.import_class_us,
+            self.import_gxm_sub_counts,
+            self.import_gxm_sub_us,
+        )
     }
 
     /// The `(library_nid, func_nid)` pair a dense import index dispatches to, or
@@ -633,6 +660,14 @@ impl ImportDispatch for VitaEnv {
         let (library_nid, func_nid) = self.imports.get(index as usize).copied().unwrap_or((0, 0));
         let class = self.import_classes.get(index as usize).copied().unwrap_or(4);
         self.import_class_counts[class as usize] += 1;
+        let gxm_sub = self
+            .import_gxm_subs
+            .get(index as usize)
+            .copied()
+            .unwrap_or(u8::MAX);
+        if gxm_sub != u8::MAX {
+            self.import_gxm_sub_counts[gxm_sub as usize] += 1;
+        }
         self.state.capture.record_call(func_nid, self.state.current);
         self.state.capture.record_last_call(
             func_nid,
@@ -728,8 +763,13 @@ impl ImportDispatch for VitaEnv {
             let mut ctx = GuestCtx::new(regs, vfp, mem, base);
             vita::dispatch(library_nid, func_nid, &mut ctx, &mut self.state)
         };
-        self.import_class_us[class as usize] = self.import_class_us[class as usize]
-            .saturating_add(handler_started.elapsed().as_micros() as u64);
+        let handler_us = handler_started.elapsed().as_micros() as u64;
+        self.import_class_us[class as usize] =
+            self.import_class_us[class as usize].saturating_add(handler_us);
+        if gxm_sub != u8::MAX {
+            self.import_gxm_sub_us[gxm_sub as usize] =
+                self.import_gxm_sub_us[gxm_sub as usize].saturating_add(handler_us);
+        }
         if self.state.guest_call_end() {
             (*regs, *vfp) = saved;
             // The dispatch replays when the guest call returns and
@@ -1339,9 +1379,35 @@ fn import_class(name: &str) -> u8 {
     }
 }
 
+/// The sub-class of one non-setter GXM import, by its
+/// service name: 0 draw capture, 1 scene begin/end,
+/// 2 display-queue flip, 3 GPU wait/finish, 4 transfer
+/// engine, 5 every other GXM call; `u8::MAX` outside
+/// that family. The flip and the waits are separate
+/// because each is where the deferred geometry of
+/// every ended scene is read, so one such call can
+/// carry more host time than hundreds of draws, and
+/// the class total cannot tell that from draw capture
+/// itself. Diagnostic only; resolved once per import
+/// index at construction, never per dispatch.
+fn gxm_subclass(name: &str) -> u8 {
+    match name {
+        "sceGxmDraw" | "sceGxmDrawInstanced" | "sceGxmDrawPrecomputed" => 0,
+        "sceGxmBeginScene" | "sceGxmBeginSceneEx" | "sceGxmEndScene" | "sceGxmMidSceneFlush" => 1,
+        "sceGxmDisplayQueueAddEntry" => 2,
+        "sceGxmFinish"
+        | "sceGxmNotificationWait"
+        | "sceGxmDisplayQueueFinish"
+        | "sceGxmWaitEvent" => 3,
+        _ if name.starts_with("sceGxmTransfer") => 4,
+        _ if name.starts_with("sceGxm") && !name.starts_with("sceGxmSet") => 5,
+        _ => u8::MAX,
+    }
+}
+
 #[cfg(test)]
 mod import_class_tests {
-    use super::{import_class, VitaEnv};
+    use super::{gxm_subclass, import_class, VitaEnv};
     use std::sync::Mutex;
 
     // The Android shell reads these through a mutex
@@ -1351,9 +1417,12 @@ mod import_class_tests {
     #[test]
     fn stats_come_from_one_host_guard() {
         let host = Mutex::new(VitaEnv::with_default_world(Vec::new(), 0, 0x1000));
-        let (counts, micros) = host.lock().unwrap().import_class_stats();
+        let (counts, micros, sub_counts, sub_micros) =
+            host.lock().unwrap().import_class_stats();
         assert_eq!(counts, [0; 5]);
         assert_eq!(micros, [0; 5]);
+        assert_eq!(sub_counts, [0; 6]);
+        assert_eq!(sub_micros, [0; 6]);
     }
 
     #[test]
@@ -1366,5 +1435,32 @@ mod import_class_tests {
         assert_eq!(import_class("sceKernelDelayThread"), 3);
         assert_eq!(import_class("sceCtrlPeekBufferPositive"), 4);
         assert_eq!(import_class("<unknown>"), 4);
+    }
+
+    // Every non-setter GXM name lands in exactly one
+    // sub-class, so the sub-class sums reproduce the
+    // class total; setters and other families land in
+    // none, so nothing is double-counted.
+    #[test]
+    fn gxm_subclasses_split_the_non_setter_family() {
+        assert_eq!(gxm_subclass("sceGxmDraw"), 0);
+        assert_eq!(gxm_subclass("sceGxmDrawInstanced"), 0);
+        assert_eq!(gxm_subclass("sceGxmDrawPrecomputed"), 0);
+        assert_eq!(gxm_subclass("sceGxmBeginScene"), 1);
+        assert_eq!(gxm_subclass("sceGxmBeginSceneEx"), 1);
+        assert_eq!(gxm_subclass("sceGxmEndScene"), 1);
+        assert_eq!(gxm_subclass("sceGxmMidSceneFlush"), 1);
+        assert_eq!(gxm_subclass("sceGxmDisplayQueueAddEntry"), 2);
+        assert_eq!(gxm_subclass("sceGxmFinish"), 3);
+        assert_eq!(gxm_subclass("sceGxmNotificationWait"), 3);
+        assert_eq!(gxm_subclass("sceGxmDisplayQueueFinish"), 3);
+        assert_eq!(gxm_subclass("sceGxmWaitEvent"), 3);
+        assert_eq!(gxm_subclass("sceGxmTransferCopy"), 4);
+        assert_eq!(gxm_subclass("sceGxmTransferDownscale"), 4);
+        assert_eq!(gxm_subclass("sceGxmReserveVertexDefaultUniformBuffer"), 5);
+        assert_eq!(gxm_subclass("sceGxmPrecomputedDrawSetParams"), 5);
+        assert_eq!(gxm_subclass("sceGxmSetFragmentTexture"), u8::MAX);
+        assert_eq!(gxm_subclass("sceKernelLockLwMutex"), u8::MAX);
+        assert_eq!(gxm_subclass("<unknown>"), u8::MAX);
     }
 }

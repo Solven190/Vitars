@@ -14,6 +14,25 @@ use std::time::Duration;
 /// Presents per summary line.
 const WINDOW: u32 = 30;
 
+/// One window's guest-work counters: rounds, imports,
+/// retired, import-class counts and microseconds, JIT
+/// counters, then the non-setter GXM counts and
+/// microseconds split by sub-class (draw, scene, flip,
+/// wait, transfer, other - see the core's
+/// `gxm_subclass`). The sub-class sums are the GXM
+/// class totals; the split is what separates draw
+/// capture from the flip/wait geometry resolve.
+type GuestWork = (
+    u64,
+    u64,
+    u64,
+    [u64; 5],
+    [u64; 5],
+    [u64; 15],
+    [u64; 6],
+    [u64; 6],
+);
+
 /// Guest-run time since the last present, charged to the next one.
 static GUEST: Mutex<Duration> = Mutex::new(Duration::ZERO);
 
@@ -24,13 +43,12 @@ static GUEST: Mutex<Duration> = Mutex::new(Duration::ZERO);
 /// family. Together they split the guest bucket into
 /// guest execution, host calls and scheduler rounds,
 /// which have entirely different fixes.
-static GUEST_WORK: Mutex<(u64, u64, u64, [u64; 5], [u64; 5], [u64; 15])> =
-    Mutex::new((0, 0, 0, [0; 5], [0; 5], [0; 15]));
+static GUEST_WORK: Mutex<GuestWork> =
+    Mutex::new((0, 0, 0, [0; 5], [0; 5], [0; 15], [0; 6], [0; 6]));
 
 /// Last cumulative counter totals seen, differenced by
 /// [`record_guest_counters`].
-static GUEST_TOTALS: Mutex<Option<(u64, u64, u64, [u64; 5], [u64; 5], [u64; 15])>> =
-    Mutex::new(None);
+static GUEST_TOTALS: Mutex<Option<GuestWork>> = Mutex::new(None);
 
 /// Charge the guest work since the last call to the
 /// next present, from cumulative scheduler totals read
@@ -43,10 +61,20 @@ pub(crate) fn record_guest_counters(
     classes: [u64; 5],
     class_us: [u64; 5],
     jit: [u64; 15],
+    gxm_subs: [u64; 6],
+    gxm_sub_us: [u64; 6],
 ) {
     let mut totals = GUEST_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((last_rounds, last_imports, last_retired, last_classes, last_us, last_jit)) =
-        *totals
+    if let Some((
+        last_rounds,
+        last_imports,
+        last_retired,
+        last_classes,
+        last_us,
+        last_jit,
+        last_subs,
+        last_sub_us,
+    )) = *totals
     {
         let mut work = GUEST_WORK.lock().unwrap_or_else(|e| e.into_inner());
         work.0 = work.0.saturating_add(rounds.saturating_sub(last_rounds));
@@ -61,11 +89,19 @@ pub(crate) fn record_guest_counters(
         for (held, (now, last)) in work.5.iter_mut().zip(jit.iter().zip(&last_jit)) {
             *held = held.saturating_add(now.saturating_sub(*last));
         }
+        for (held, (now, last)) in work.6.iter_mut().zip(gxm_subs.iter().zip(&last_subs)) {
+            *held = held.saturating_add(now.saturating_sub(*last));
+        }
+        for (held, (now, last)) in work.7.iter_mut().zip(gxm_sub_us.iter().zip(&last_sub_us)) {
+            *held = held.saturating_add(now.saturating_sub(*last));
+        }
     }
-    *totals = Some((rounds, imports, retired, classes, class_us, jit));
+    *totals = Some((
+        rounds, imports, retired, classes, class_us, jit, gxm_subs, gxm_sub_us,
+    ));
 }
 
-fn take_guest_work() -> (u64, u64, u64, [u64; 5], [u64; 5], [u64; 15]) {
+fn take_guest_work() -> GuestWork {
     std::mem::take(&mut *GUEST_WORK.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -110,7 +146,7 @@ pub(crate) struct FrameTiming {
     skipped: u32,
     scenes: u32,
     guest: Duration,
-    guest_work: (u64, u64, u64, [u64; 5], [u64; 5], [u64; 15]),
+    guest_work: GuestWork,
     build: Duration,
     draw: Duration,
     finish: Duration,
@@ -145,6 +181,12 @@ impl FrameTiming {
         for (held, delta) in self.guest_work.5.iter_mut().zip(&guest_work.5) {
             *held += delta;
         }
+        for (held, delta) in self.guest_work.6.iter_mut().zip(&guest_work.6) {
+            *held += delta;
+        }
+        for (held, delta) in self.guest_work.7.iter_mut().zip(&guest_work.7) {
+            *held += delta;
+        }
         self.build += parts.build;
         self.draw += parts.draw;
         self.finish += parts.finish;
@@ -169,7 +211,9 @@ impl FrameTiming {
              {:.0} imports ({:.0} fast, {:.0} inline) {:.0}k retired/present (gxm-set {:.0} gxm {:.0} \
              lwmutex {:.0} clock/thread {:.0} other {:.0}; host ms \
              gxm-set {:.1} gxm {:.1} lwmutex {:.1} clock/thread {:.1} \
-             other {:.1}; jit fetch {:.0}k uniq {:.0}k cb {:.0}k inval {:.0} ranges \
+             other {:.1}; gxm split draw {:.0}/{:.1}ms scene {:.0}/{:.1}ms \
+             flip {:.0}/{:.1}ms wait {:.0}/{:.1}ms transfer {:.0}/{:.1}ms \
+             other {:.0}/{:.1}ms; jit fetch {:.0}k uniq {:.0}k cb {:.0}k inval {:.0} ranges \
              {:.0}KB (guest {:.0} host {:.0} maint {:.0}) clears {:.1} maint {:.0} \
              isb {:.0} runs {:.0} spawns {:.1}/present), draw split \
              finish {:.1}ms wait {:.1}ms",
@@ -197,6 +241,18 @@ impl FrameTiming {
             self.guest_work.4[2] as f64 / n / 1000.0,
             self.guest_work.4[3] as f64 / n / 1000.0,
             self.guest_work.4[4] as f64 / n / 1000.0,
+            self.guest_work.6[0] as f64 / n,
+            self.guest_work.7[0] as f64 / n / 1000.0,
+            self.guest_work.6[1] as f64 / n,
+            self.guest_work.7[1] as f64 / n / 1000.0,
+            self.guest_work.6[2] as f64 / n,
+            self.guest_work.7[2] as f64 / n / 1000.0,
+            self.guest_work.6[3] as f64 / n,
+            self.guest_work.7[3] as f64 / n / 1000.0,
+            self.guest_work.6[4] as f64 / n,
+            self.guest_work.7[4] as f64 / n / 1000.0,
+            self.guest_work.6[5] as f64 / n,
+            self.guest_work.7[5] as f64 / n / 1000.0,
             self.guest_work.5[0] as f64 / n / 1000.0,
             self.guest_work.5[1] as f64 / n / 1000.0,
             self.guest_work.5[5] as f64 / n / 1000.0,
