@@ -795,24 +795,14 @@ impl GxmSceneRenderer {
                 format!("cull mode {}", gxp.cull_mode),
             );
         }
-        let [
-            _mask,
-            color_func,
-            alpha_func,
-            color_src,
-            color_dst,
-            alpha_src,
-            alpha_dst,
-        ] = gxp.blend_state;
-        if blend_component(color_func, color_src, color_dst).is_none()
-            || blend_component(alpha_func, alpha_src, alpha_dst).is_none()
-        {
-            return refuse_detail(IneligibleReason::BlendState, format!("blend state {:?}", gxp.blend_state));
-        }
         if !has_stencil(depth_format) && !stencil_is_default(&gxp.stencil, gxp.two_sided) {
             return refuse(IneligibleReason::StencilState);
         }
 
+        let alpha_single = scene
+            .target
+            .as_ref()
+            .is_some_and(|target| planned.colour.alpha_single(target));
         let colour_masked_off = if gxp.fragment_program_enabled {
             colour_write_mask(gxp.blend_state[0], true).is_empty()
         } else {
@@ -842,10 +832,7 @@ impl GxmSceneRenderer {
                 dest_multisampled: planned.samples > 1 && fragment_reads_dest(&gxp.fprog),
                 guest_attrs: Vec::new(),
                 colour_output_masked_off: colour_masked_off,
-                alpha_to_red: scene
-                    .target
-                    .as_ref()
-                    .is_some_and(|target| planned.colour.alpha_single(target)),
+                alpha_to_red: alpha_single,
                 patched_against: (!gxp.fprog_patched_vprog.is_empty())
                     .then(|| gxp.fprog_patched_vprog.clone()),
             },
@@ -867,6 +854,20 @@ impl GxmSceneRenderer {
         // this only fires if the arm changed under us.
         if !device.shader_float16() && linked.wgsl.contains("enable f16") {
             return refuse_detail(IneligibleReason::LinkFailed, "linked module enables f16".to_string());
+        }
+        // Judged after the link, where a dual-source or
+        // recovered dest blend replacing the guest equations
+        // is known: only an equation the pipeline blends
+        // with can refuse for an unspellable factor.
+        if !guest_blend_state_spellable(
+            gxp.blend_state,
+            gxp.fragment_program_enabled,
+            planned.colour == ColourKind::Raw64,
+            alpha_single,
+            linked.dual_source,
+            linked.dest_blend.is_some(),
+        ) {
+            return refuse_detail(IneligibleReason::BlendState, format!("blend state {:?}", gxp.blend_state));
         }
         // A destination read the dual-source lowering did
         // not take is served by an attachment copy bound at
@@ -1062,10 +1063,7 @@ impl GxmSceneRenderer {
             two_sided: gxp.two_sided,
             depth_format,
             colour: planned.colour,
-            alpha_single: scene
-                .target
-                .as_ref()
-                .is_some_and(|target| planned.colour.alpha_single(target)),
+            alpha_single,
             samples: planned.samples,
             needs_dest: linked.reads_dest_color,
             dest_input: planned.dest_input,

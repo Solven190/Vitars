@@ -1047,11 +1047,19 @@ pub(super) fn dry_run_refusals(
                     ),
                 );
             }
-            let [_mask, color_func, alpha_func, color_src, color_dst, alpha_src, alpha_dst] =
-                gxp.blend_state;
-            if blend_component(color_func, color_src, color_dst).is_none()
-                || blend_component(alpha_func, alpha_src, alpha_dst).is_none()
-            {
+            // The determinable unused-equation cases only:
+            // a dual-source or dest blend replacing the guest
+            // equations is the link's to say, and linking
+            // here would compile beside the software frame.
+            let colour = ColourKind::of(target);
+            if !guest_blend_state_spellable(
+                gxp.blend_state,
+                gxp.fragment_program_enabled,
+                colour == ColourKind::Raw64,
+                colour.alpha_single(target),
+                false,
+                false,
+            ) {
                 push(
                     IneligibleReason::BlendState,
                     format!("blend state {:?}", gxp.blend_state),

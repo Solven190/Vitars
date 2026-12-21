@@ -933,6 +933,65 @@ fn guest_state_tables_map_exactly() {
         alpha_single_write_mask(0xf, false),
         vk::ColorComponentFlags::empty()
     );
+    // Factor 11 in both equations refuses only where an
+    // equation is blended with: replaced by a dual-source
+    // or dest blend, disabled on raw64, unwritten, or
+    // fragment-disabled, it is never evaluated; plain, it
+    // still refuses. The colour equation alone is unused
+    // on an alpha-single target and under an alpha-only
+    // mask, the alpha equation under an RGB-only mask;
+    // alpha-single still refuses factor 11 in the alpha
+    // equation it blends its channel by.
+    let factor11 = [15, 1, 1, 11, 11, 11, 11];
+    let spellable = |state, fragment, raw64, single, dual, dest| {
+        guest_blend_state_spellable(state, fragment, raw64, single, dual, dest)
+    };
+    assert!(!spellable(factor11, true, false, false, false, false));
+    assert!(spellable(factor11, true, false, false, true, false));
+    assert!(spellable(factor11, true, false, false, false, true));
+    assert!(spellable(factor11, true, true, false, false, false));
+    assert!(spellable(
+        [0, 1, 1, 11, 11, 11, 11],
+        true,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(spellable(factor11, false, false, false, false, false));
+    assert!(spellable(
+        [15, 1, 1, 11, 11, 4, 5],
+        true,
+        false,
+        true,
+        false,
+        false
+    ));
+    assert!(!spellable(factor11, true, false, true, false, false));
+    assert!(spellable(
+        [0xe, 1, 1, 4, 5, 11, 11],
+        true,
+        false,
+        true,
+        false,
+        false
+    ));
+    assert!(spellable(
+        [0x1, 1, 1, 11, 11, 4, 5],
+        true,
+        false,
+        false,
+        false,
+        false
+    ));
+    assert!(spellable(
+        [0xe, 1, 1, 4, 5, 11, 11],
+        true,
+        false,
+        false,
+        false,
+        false
+    ));
     assert_eq!(cull_flags(1), Some(vk::CullModeFlags::BACK));
     assert_eq!(cull_flags(2), Some(vk::CullModeFlags::FRONT));
     assert_eq!(cull_flags(3), None);

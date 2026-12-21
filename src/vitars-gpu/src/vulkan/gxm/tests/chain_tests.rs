@@ -1483,6 +1483,150 @@ fn the_host_draws_destination_reads() {
     }
 }
 
+/// Factor 11 (`DST_ALPHA_SATURATE`) has no exact Vulkan
+/// spelling and a plain draw carrying it refuses by name
+/// (the host draw test). Where the guest blend equations
+/// are not the ones the pipeline blends with - a
+/// dual-source or recovered dest blend replacing them,
+/// blending disabled on a raw64 target, no channel
+/// written, the fragment program disabled, or an
+/// alpha-single target blending by its alpha equation
+/// alone - the factor is never evaluated and the scene
+/// draws. Each scene below refused whole as blend state
+/// before. Hosts without Vulkan skip.
+#[test]
+fn the_host_draws_unused_factor11_blend_state() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // Factor 11 in both equations, both functions ADD.
+    let factor11 = [15, 1, 1, 11, 11, 11, 11];
+
+    // Dual-source: destination plus green is yellow, the
+    // ROP blending `G + dst * F` over the guest equations.
+    if device.dual_src_blend() {
+        let red = draw([1.0, 0.0, 0.0, 1.0]);
+        let mut over = draw([0.0, 1.0, 0.0, 0.0]);
+        {
+            let gxp = over.gxp.as_mut().expect("gxp");
+            gxp.fprog = dual_dest_fragment().into();
+            gxp.blend_state = factor11;
+        }
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![red, over]), clear)
+                .expect("dual-source factor11 scene"),
+        );
+        assert!(pixels.chunks_exact(4).all(|t| t == [255, 255, 0, 255]));
+        assert!(
+            renderer.state.pipelines.iter().any(|p| p.key.dual_source),
+            "dual-source pipeline built"
+        );
+    }
+
+    // Dest blend: yellow modulated by red is red, the
+    // recovered equation blending over the guest one.
+    let yellow = draw([1.0, 1.0, 0.0, 1.0]);
+    let mut over = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = over.gxp.as_mut().expect("gxp");
+        gxp.fprog = modulate_dest_fragment().into();
+        gxp.blend_state = factor11;
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![yellow, over]), clear)
+            .expect("dest-blend factor11 scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    assert!(
+        renderer
+            .state
+            .pipelines
+            .iter()
+            .any(|p| p.key.dest_blend.is_some()),
+        "dest-blend pipeline built: {:?}",
+        renderer
+            .state
+            .pipelines
+            .iter()
+            .map(|p| (p.key.dual_source, p.key.dest_blend, p.key.needs_dest))
+            .collect::<Vec<_>>()
+    );
+
+    // Raw64: blending is disabled, so the equations are
+    // never evaluated and the register words draw.
+    let mut raw_draw = draw([1.0, 0.0, 0.0, 1.0]);
+    raw_draw.gxp.as_mut().expect("gxp").blend_state = factor11;
+    let mut raw = scene(vec![raw_draw]);
+    raw.target.as_mut().expect("target").format = 0x1100_0000;
+    match renderer.draw_scene(&device, &raw, clear).expect("raw64 factor11 scene") {
+        GxmSceneOutcome::Drawn(pixels) => {
+            assert_eq!(pixels.len(), 8 * 4 * 8);
+            assert!(pixels.chunks_exact(8).all(|t| t == &pixels[..8]));
+        }
+        GxmSceneOutcome::Ineligible(IneligibleReason::BlendState) => {
+            panic!("raw64 factor11 scene refused as blend state")
+        }
+        GxmSceneOutcome::Ineligible(reason) => {
+            eprintln!(
+                "device cannot draw the raw64 target ({}) - skipping that scene",
+                reason.as_str()
+            );
+        }
+    }
+
+    // No channel written: the blend result lands nowhere.
+    let mut masked = draw([1.0, 0.0, 0.0, 1.0]);
+    masked.gxp.as_mut().expect("gxp").blend_state = [0, 1, 1, 11, 11, 11, 11];
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![masked]), clear)
+            .expect("mask-0 factor11 scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 0, 255]));
+
+    // Fragment program disabled: the write mask is empty
+    // whatever the guest mask says.
+    let mut disabled = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = disabled.gxp.as_mut().expect("gxp");
+        gxp.blend_state = factor11;
+        gxp.fragment_program_enabled = false;
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![disabled]), clear)
+            .expect("fragment-disabled factor11 scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 0, 255]));
+
+    // Alpha-single: the one stored channel blends by the
+    // alpha equation alone, so factor 11 in the colour
+    // equation is never evaluated.
+    let mut single = draw([0.0, 0.0, 0.0, 1.0]);
+    single.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 11, 11, 4, 5];
+    let mut alpha_scene = scene(vec![single]);
+    alpha_scene.target.as_mut().expect("target").format = 0x8090_0000;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &alpha_scene, clear)
+            .expect("alpha-single factor11 scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+}
+
 /// Guest-memory windows and vertex samplers draw on the real
 /// loader: a vertex window, a fragment window, a vertex
 /// sampler, and an unbound fragment unit's zero texel. Each

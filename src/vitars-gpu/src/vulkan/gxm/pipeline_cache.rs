@@ -286,10 +286,31 @@ impl GxmSceneRenderer {
                 alpha_src,
                 alpha_dst,
             ] = gxp.blend_state;
-            let (cs, cd, co) = blend_component(color_func, color_src, color_dst)
-                .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
-            let (asrc, adst, ao) = blend_component(alpha_func, alpha_src, alpha_dst)
-                .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?;
+            // Only an equation the pipeline blends with is
+            // evaluated; an unused one takes replace, which
+            // the overrides below overwrite or the write
+            // mask and disabled blending discard.
+            let (colour_used, alpha_used) = guest_blend_equations_used(
+                gxp.blend_state[0],
+                gxp.fragment_program_enabled,
+                key.colour == ColourKind::Raw64,
+                key.alpha_single,
+                key.dual_source,
+                key.dest_blend.is_some(),
+            );
+            let replace = (vk::BlendFactor::ONE, vk::BlendFactor::ZERO, vk::BlendOp::ADD);
+            let (cs, cd, co) = if colour_used {
+                blend_component(color_func, color_src, color_dst)
+                    .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?
+            } else {
+                replace
+            };
+            let (asrc, adst, ao) = if alpha_used {
+                blend_component(alpha_func, alpha_src, alpha_dst)
+                    .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?
+            } else {
+                replace
+            };
             // A dual-source lowering wins over both, as on
             // the wgpu chain: the shader emits `G` and `F`,
             // and the ROP makes them `G + dst * F`. An ALU

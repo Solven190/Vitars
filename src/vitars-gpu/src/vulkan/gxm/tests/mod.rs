@@ -147,6 +147,53 @@ fn dual_dest_fragment() -> Vec<u8> {
     )
 }
 
+/// Destination times the interpolated colour, moved to the
+/// output whole: the modulate shape `lower_dest_blend`
+/// recovers as pipeline state, so the linked module carries
+/// a dest blend and reads no destination.
+fn modulate_dest_fragment() -> Vec<u8> {
+    let mul = asm::alu(
+        vitars_shader::ir::Op::Mul,
+        false,
+        Dest::new(Bank::Temp, 0),
+        [true; 4],
+        Src::reg(Bank::Output, 0),
+        Src::reg(Bank::PrimaryAttr, 0),
+    )
+    .expect("mul");
+    // A real VMOV epilogue: the tail match keys on it, where
+    // `asm::mov` assembles an add of zero.
+    let mov = asm::vmov(
+        asm::MoveKind::Mov,
+        false,
+        Dest::new(Bank::Output, 0),
+        [true; 4],
+        (Bank::Temp, 0),
+        [0, 1, 2, 3],
+        None,
+        None,
+    )
+    .expect("vmov");
+    gxpwrite::write(
+        &ProgramSpec::fragment(vec![mul, mov])
+            .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+            .with_default_uniform_regs(16)
+            .with_containers(vec![
+                ContainerSpec {
+                    index: 14,
+                    base_sa: 0,
+                    size_regs: 16,
+                },
+                ContainerSpec {
+                    index: 16,
+                    base_sa: 16,
+                    size_regs: 4,
+                },
+            ])
+            .with_registers(4, 20, 8),
+    )
+}
+
 /// Colour is the destination plus the interpolated colour:
 /// the output bank is read before it is written, so the
 /// program declares the destination texture.

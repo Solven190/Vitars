@@ -163,8 +163,68 @@ pub(super) fn alpha_single_write_mask(
     }
 }
 
+/// Which guest blend equations a pipeline actually blends
+/// with, `(colour, alpha)`: neither where a dual-source or
+/// recovered dest blend replaces both, blending is
+/// disabled on a raw64 target, or no channel is written
+/// (mask 0, or the fragment program disabled); the alpha
+/// equation alone on an alpha-single target, whose stored
+/// channel it blends; and otherwise each equation only
+/// where its channels are written. An equation outside
+/// this is never evaluated, so an unspellable factor in
+/// it - factor 11 - refuses nothing.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn guest_blend_equations_used(
+    mask: u8,
+    fragment_enabled: bool,
+    raw64: bool,
+    alpha_single: bool,
+    dual_source: bool,
+    dest_blend: bool,
+) -> (bool, bool) {
+    if raw64 || dual_source || dest_blend {
+        return (false, false);
+    }
+    if alpha_single {
+        return (
+            false,
+            !alpha_single_write_mask(mask, fragment_enabled).is_empty(),
+        );
+    }
+    let written = colour_write_mask(mask, fragment_enabled);
+    let colour = written.contains(vk::ColorComponentFlags::R)
+        || written.contains(vk::ColorComponentFlags::G)
+        || written.contains(vk::ColorComponentFlags::B);
+    (colour, written.contains(vk::ColorComponentFlags::A))
+}
+
+/// Whether every guest blend equation the pipeline blends
+/// with (see [`guest_blend_equations_used`]) has an exact
+/// Vulkan spelling.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn guest_blend_state_spellable(
+    blend_state: [u8; 7],
+    fragment_enabled: bool,
+    raw64: bool,
+    alpha_single: bool,
+    dual_source: bool,
+    dest_blend: bool,
+) -> bool {
+    let (colour_used, alpha_used) = guest_blend_equations_used(
+        blend_state[0],
+        fragment_enabled,
+        raw64,
+        alpha_single,
+        dual_source,
+        dest_blend,
+    );
+    (!colour_used || blend_component(blend_state[1], blend_state[3], blend_state[4]).is_some())
+        && (!alpha_used
+            || blend_component(blend_state[2], blend_state[5], blend_state[6]).is_some())
+}
+
 /// The guest cull mode as Vulkan cull flags, against
-/// `FrontFace::CLOCKWISE` (see the pipeline creation for why that
+/// `FrontFace::COUNTER_CLOCKWISE` (see the pipeline creation for why that
 /// front-face choice keeps this mapping, the stencil faces and the
 /// shader's `front_facing` in the wgpu renderer's measured sense):
 /// guest CW discards the back face, guest CCW the front. An unknown
