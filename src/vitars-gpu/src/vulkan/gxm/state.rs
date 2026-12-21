@@ -645,6 +645,10 @@ pub(super) struct PlanSpares {
     pub(super) draws: Vec<PlannedDraw>,
     pub(super) textures: Vec<PlannedTexture>,
     pub(super) geometry: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
+    /// The scene texture dedup indexes, returned cleared
+    /// after planning so their maps refill instead of
+    /// reallocating a scene.
+    pub(super) dedup: TextureDedup,
 }
 
 impl PlanSpares {
@@ -3430,6 +3434,20 @@ mod tests {
         assert_eq!(spares.staging.as_ptr(), staging_ptr);
         assert!(spares.draws.is_empty() && spares.textures.is_empty());
         assert!(spares.geometry.is_empty());
+    }
+
+    #[test]
+    fn dedup_clear_empties_every_index_keeping_allocations() {
+        let mut dedup = TextureDedup::default();
+        dedup.identity.insert((1, 2, 3, 4, 5, 6), 0);
+        dedup.direct.insert((1, 2, 3), 1);
+        dedup.convert.insert(9, vec![2, 3]);
+        let identity_cap = dedup.identity.capacity();
+        dedup.clear();
+        assert!(dedup.identity.is_empty() && dedup.direct.is_empty());
+        assert!(dedup.self_window.is_empty() && dedup.depth.is_empty());
+        assert!(dedup.convert.is_empty());
+        assert_eq!(dedup.identity.capacity(), identity_cap);
     }
 
     #[test]

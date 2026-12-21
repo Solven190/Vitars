@@ -32,6 +32,20 @@ pub(super) struct TextureDedup {
     pub(super) depth: HashMap<(i32, u32, u32, DepthSampleSpec, u64, u32, bool), usize>,
 }
 
+impl TextureDedup {
+    /// Empty every index for the next scene, keeping the
+    /// map allocations. Convert buckets drop with their
+    /// keys: keeping cleared buckets would grow the map
+    /// by every hash any scene ever named.
+    pub(super) fn clear(&mut self) {
+        self.identity.clear();
+        self.direct.clear();
+        self.convert.clear();
+        self.self_window.clear();
+        self.depth.clear();
+    }
+}
+
 /// The direct binds of one scene indexed by the draw,
 /// stage and unit they answer, first bind winning - the
 /// same answer the per-sampler linear find gave, without
@@ -590,7 +604,7 @@ impl GxmSceneRenderer {
         };
         // Texture images deduplicated by content identity plus every
         // property that changes the image; sampler state is separate.
-        let mut dedup = TextureDedup::default();
+        let mut dedup = std::mem::take(&mut self.state.spares.dedup);
         let direct_index = direct_bind_index(direct);
         // The Settings anisotropy cap, read once a scene
         // instead of once a sampler: the knob cannot move
@@ -642,6 +656,8 @@ impl GxmSceneRenderer {
                 planned.arena[base + 20..base + 24].copy_from_slice(&depth_fit.1.to_le_bytes());
             }
         }
+        dedup.clear();
+        self.state.spares.dedup = dedup;
         Ok(planned)
     }
 
