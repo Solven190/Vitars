@@ -2992,6 +2992,15 @@ impl RenderPasses {
     }
 }
 
+/// The three per-draw plan families timed inside
+/// `plan_draw`; everything else plan does is the rest.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PlanSplit {
+    pub(super) pipeline: std::time::Duration,
+    pub(super) geometry: std::time::Duration,
+    pub(super) texture: std::time::Duration,
+}
+
 /// Pipeline, sampler and clip-verdict state kept across scenes. The
 /// render passes are cached with them, one set per depth format
 /// and sample count a scene has named: pipelines are created
@@ -3027,6 +3036,10 @@ pub(super) struct GxmState {
     pub(super) texture_hits: u64,
     pub(super) texture_misses: u64,
     pub(super) texture_upload_bytes: u64,
+    /// Plan time split by family, cumulative and
+    /// differenced per chain for the timing line. The
+    /// scene-level rest is plan minus these three.
+    pub(super) plan_split: PlanSplit,
     pub(super) render_passes: Vec<RenderPasses>,
     pub(super) seed_pipelines: Vec<CachedSeed>,
     pub(super) alpha_fix: Option<CachedAlphaFix>,

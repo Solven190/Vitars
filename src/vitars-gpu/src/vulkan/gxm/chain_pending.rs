@@ -127,6 +127,11 @@ pub(super) struct PendingTiming {
     pub(super) record: std::time::Duration,
     pub(super) substitute: std::time::Duration,
     pub(super) plan: std::time::Duration,
+    pub(super) plan_pipeline: std::time::Duration,
+    pub(super) plan_geometry: std::time::Duration,
+    pub(super) plan_texture: std::time::Duration,
+    pub(super) retained_scans: u64,
+    pub(super) retained_held: u64,
     pub(super) submit: std::time::Duration,
     pub(super) pipelines_created: u64,
     pub(super) samplers_created: u64,
@@ -412,6 +417,11 @@ impl GxmSceneRenderer {
         timing.finish_cpu += finish_cpu;
         timing.substitute += pending.timing.substitute;
         timing.plan += pending.timing.plan;
+        timing.plan_pipeline += pending.timing.plan_pipeline;
+        timing.plan_geometry += pending.timing.plan_geometry;
+        timing.plan_texture += pending.timing.plan_texture;
+        timing.retained_scans += pending.timing.retained_scans;
+        timing.retained_held += pending.timing.retained_held;
         timing.submit += pending.timing.submit;
         timing.pipelines_created += pending.timing.pipelines_created;
         timing.samplers_created += pending.timing.samplers_created;
@@ -456,7 +466,7 @@ impl GxmSceneRenderer {
             let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {:.0} forced-decodes {:.0} tex-hits {:.0} tex-misses {:.0} tex-uploadKB {:.0} tex-promotions/chain, {} pipelines {} samplers held, {} resident geometry KB, substitute {:.1}ms plan {:.1}ms submit {:.1}ms, pipe-new {:.1} sampler-new {:.1} pass-new {:.1} res-new {:.1}/chain mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms (shape {:.1}ms, {:.0} claimed bindings {:.0} distinct) post {:.1}ms commit {:.1}ms",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {:.0} forced-decodes {:.0} tex-hits {:.0} tex-misses {:.0} tex-uploadKB {:.0} tex-promotions/chain, {} pipelines {} samplers held, {} resident geometry KB, substitute {:.1}ms plan {:.1}ms (pipe {:.1} geom {:.1} tex {:.1} rest {:.1}) retained {:.0} held {:.0} scans/chain submit {:.1}ms, pipe-new {:.1} sampler-new {:.1} pass-new {:.1} res-new {:.1}/chain mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms (shape {:.1}ms, {:.0} claimed bindings {:.0} distinct) post {:.1}ms commit {:.1}ms",
                 timing.count,
                 timing.record.as_secs_f64() * 1000.0 / count,
                 timing.drain.as_secs_f64() * 1000.0 / count,
@@ -484,6 +494,20 @@ impl GxmSceneRenderer {
                 self.state.vertices.gpu_bytes() / 1024,
                 timing.substitute.as_secs_f64() * 1000.0 / count,
                 timing.plan.as_secs_f64() * 1000.0 / count,
+                timing.plan_pipeline.as_secs_f64() * 1000.0 / count,
+                timing.plan_geometry.as_secs_f64() * 1000.0 / count,
+                timing.plan_texture.as_secs_f64() * 1000.0 / count,
+                plan_rest(
+                    timing.plan,
+                    timing.plan_pipeline,
+                    timing.plan_geometry,
+                    timing.plan_texture,
+                )
+                .as_secs_f64()
+                    * 1000.0
+                    / count,
+                timing.retained_held as f64 / count,
+                timing.retained_scans as f64 / count,
                 timing.submit.as_secs_f64() * 1000.0 / count,
                 timing.pipelines_created as f64 / count,
                 timing.samplers_created as f64 / count,

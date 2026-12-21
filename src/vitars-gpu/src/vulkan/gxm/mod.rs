@@ -465,6 +465,20 @@ use target_sample::*;
 use texture_cache::*;
 use vertex_cache::VertexCache;
 
+/// Plan time outside the three timed per-draw families:
+/// scene setup, uniforms, arena appends and the draw
+/// bookkeeping between them. Saturating, because the
+/// families are timed inside plan and clock granularity
+/// must never make the rest negative.
+fn plan_rest(
+    plan: std::time::Duration,
+    pipeline: std::time::Duration,
+    geometry: std::time::Duration,
+    texture: std::time::Duration,
+) -> std::time::Duration {
+    plan.saturating_sub(pipeline + geometry + texture)
+}
+
 /// Accumulated chain counters for the timing line.
 #[derive(Default)]
 struct ChainTiming {
@@ -490,6 +504,11 @@ struct ChainTiming {
     // proves it instead of assuming it.
     substitute: std::time::Duration,
     plan: std::time::Duration,
+    plan_pipeline: std::time::Duration,
+    plan_geometry: std::time::Duration,
+    plan_texture: std::time::Duration,
+    retained_scans: u64,
+    retained_held: u64,
     submit: std::time::Duration,
     // Objects created inside the record loop, by family:
     // a steady chain creates none, so any of these

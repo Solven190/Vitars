@@ -791,3 +791,10 @@ fn retain_depth_flags_match_the_exact_sample_rule() {
     let scenes = [bound(0x3000, 8, 4, 0x12), writer];
     assert_eq!(retain_depth_flags(&scenes), vec![false, false]);
 }
+
+#[test]
+fn plan_rest_is_what_the_timed_families_leave() {
+    let ms = std::time::Duration::from_millis;
+    assert_eq!(plan_rest(ms(22), ms(3), ms(5), ms(9)), ms(5));
+    assert_eq!(plan_rest(ms(4), ms(3), ms(5), ms(9)), ms(0));
+}

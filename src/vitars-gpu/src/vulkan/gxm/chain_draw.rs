@@ -30,6 +30,7 @@ impl GxmSceneRenderer {
                 texture_hits: 0,
                 texture_misses: 0,
                 texture_upload_bytes: 0,
+                plan_split: PlanSplit::default(),
                 render_passes: Vec::new(),
                 seed_pipelines: Vec::new(),
                 alpha_fix: None,
@@ -718,6 +719,7 @@ impl GxmSceneRenderer {
         depth_writeback_texels: u32,
     ) -> Result<ChainSubmission, VulkanError> {
         let submit_started = std::time::Instant::now();
+        let retained_scans_before = self.state.retained.scans;
         if self.chain_pending {
             return Err(VulkanError::InvalidDraw(
                 "chain submitted while the previous chain is unfinished",
@@ -908,6 +910,7 @@ impl GxmSceneRenderer {
             self.state.resources_created,
         );
         let plan_before = self.plan_time;
+        let plan_split_before = self.state.plan_split;
         let submit_before = self.submit_time;
         let record_started = std::time::Instant::now();
         // The record split for the timing line: the two
@@ -1354,6 +1357,11 @@ impl GxmSceneRenderer {
                 record: recorded,
                 substitute: substitute_time,
                 plan: self.plan_time - plan_before,
+                plan_pipeline: self.state.plan_split.pipeline - plan_split_before.pipeline,
+                plan_geometry: self.state.plan_split.geometry - plan_split_before.geometry,
+                plan_texture: self.state.plan_split.texture - plan_split_before.texture,
+                retained_scans: self.state.retained.scans - retained_scans_before,
+                retained_held: self.state.retained.images.len() as u64,
                 submit: self.submit_time - submit_before,
                 pipelines_created: self.state.pipelines_created - created_before.0,
                 samplers_created: self.state.samplers_created - created_before.1,

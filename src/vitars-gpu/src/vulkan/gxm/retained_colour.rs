@@ -574,6 +574,9 @@ pub(super) struct RetainedTargets {
     pub(super) bytes: usize,
     pub(super) frame: u64,
     seq: u64,
+    /// Whole-store walks, cumulative and differenced per
+    /// chain for the timing line, beside the held count.
+    pub(super) scans: u64,
 }
 
 /// One retained surface's identity: address, stored extent,
@@ -632,12 +635,14 @@ impl RetainedTargets {
             bytes: 0,
             frame: 0,
             seq: 0,
+            scans: 0,
         }
     }
 
     /// A new frame chain: age the store and drop images
     /// nothing has touched past the reclaim horizon.
     pub(super) fn begin_frame(&mut self, destroy: &mut dyn FnMut(ColourImage)) {
+        self.scans += 1;
         self.frame += 1;
         let frame = self.frame;
         let expired: Vec<RetainedKey> = self
@@ -659,7 +664,8 @@ impl RetainedTargets {
     /// Whether the latest surface overlapping `key` is `key`
     /// itself, so a first pass into it loads its own image
     /// rather than a reformatted neighbour's.
-    fn latest_is(&self, key: RetainedKey) -> bool {
+    fn latest_is(&mut self, key: RetainedKey) -> bool {
+        self.scans += 1;
         let range = surface_bytes(key.3, key.1, key.2, key.4);
         self.images
             .iter()
@@ -712,6 +718,7 @@ impl RetainedTargets {
     /// both is what guest memory holds, exactly as live
     /// passes overlay within a frame.
     pub(super) fn sample_overlay_keys(&mut self, addr: u32, range: u64) -> Vec<RetainedKey> {
+        self.scans += 1;
         let mut keys: Vec<RetainedKey> = self
             .images
             .keys()
@@ -794,6 +801,7 @@ impl RetainedTargets {
     /// retires overlapping retained surfaces. The entry
     /// stays for its CPU snapshot until commit replaces it.
     pub(super) fn take_gpu(&mut self, image: vk::Image) -> Option<ColourImage> {
+        self.scans += 1;
         self.images
             .values_mut()
             .find(|entry| {
@@ -844,6 +852,7 @@ impl RetainedTargets {
         keep_addr: Option<u32>,
         destroy: &mut dyn FnMut(ColourImage),
     ) {
+        self.scans += 1;
         let dropped: Vec<RetainedKey> = self
             .images
             .keys()
@@ -866,5 +875,33 @@ impl RetainedTargets {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_scans_count_every_store_walk() {
+        let mut retained = RetainedTargets::new();
+        let key = (0x1000, 64, 64, 64, 0, false);
+        retained.record(
+            key,
+            None,
+            Some(Arc::from(vec![0u8; 64 * 64 * 4])),
+            64 * 64 * 4,
+            &mut |_| {},
+        );
+        assert_eq!(retained.scans, 0);
+        assert_eq!(retained.sample_overlay_keys(0x1000, 16), vec![key]);
+        let _ = retained.start(key, [0.0; 4], false);
+        retained.invalidate_range(0x8000, 16, &mut |_| {});
+        assert_eq!(retained.scans, 3);
+        retained.begin_frame(&mut |_| {});
+        assert!(retained.take_gpu(vk::Image::null()).is_none());
+        let _ = retained.start(key, [0.0; 4], true);
+        assert_eq!(retained.scans, 5);
+        assert_eq!(retained.images.len(), 1);
     }
 }

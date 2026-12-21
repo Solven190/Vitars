@@ -962,7 +962,10 @@ impl GxmSceneRenderer {
             dest_blend: linked.dest_blend,
             primitive: gxp.primitive,
         };
-        let pipeline = self.pipeline(device, key, &linked, gxp, render_pass)?;
+        let pipeline_started = std::time::Instant::now();
+        let pipeline = self.pipeline(device, key, &linked, gxp, render_pass);
+        self.state.plan_split.pipeline += pipeline_started.elapsed();
+        let pipeline = pipeline?;
 
         // Vertices, repacked.
         let guest_stride = gxp.vertex_stride as usize;
@@ -990,6 +993,7 @@ impl GxmSceneRenderer {
                 fill.map(f32::to_bits),
             )
         }));
+        let geometry_started = std::time::Instant::now();
         let (packed, vertex_buffer, layout_key) = self.state.vertices.packed_gpu(
             device,
             &gxp.vertices,
@@ -1025,6 +1029,7 @@ impl GxmSceneRenderer {
                     packed
             },
         );
+        self.state.plan_split.geometry += geometry_started.elapsed();
         // The layout list comes back cleared where the
         // cache did not keep it; the guest list is spent.
         if layout_key.capacity() >= self.state.spares.layout_key.capacity() {
@@ -1075,6 +1080,7 @@ impl GxmSceneRenderer {
         // attributes under robust access on the wgpu chain;
         // clamp it to an appended zero vertex for the same
         // fetch instead of refusing the scene whole.
+        let geometry_started = std::time::Instant::now();
         let (indices, clamped, index_buffer) = self.state.vertices.clamped_gpu(
             device,
             &gxp.indices,
@@ -1101,6 +1107,7 @@ impl GxmSceneRenderer {
                     (indices, clamped)
             },
         );
+        self.state.plan_split.geometry += geometry_started.elapsed();
         if clamped && !gxp.index_u32 && vertex_count > u16::MAX as usize {
             return refuse(IneligibleReason::Index);
         }
@@ -1323,6 +1330,7 @@ impl GxmSceneRenderer {
                         let direct_colour = direct
                             .get(&(draw_index, stage == 1, *unit as u32))
                             .copied();
+                        let texture_started = std::time::Instant::now();
                         let texture = self.plan_texture(
                             device,
                             scene,
@@ -1334,7 +1342,9 @@ impl GxmSceneRenderer {
                             direct_colour,
                             drawn,
                             draw,
-                        )?;
+                        );
+                        self.state.plan_split.texture += texture_started.elapsed();
+                        let texture = texture?;
                         if matches!(
                             planned.textures[texture].colour_sample,
                             Some(ColourSamplePlan::SelfWindow {
