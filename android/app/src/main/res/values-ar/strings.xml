@@ -13,8 +13,6 @@
     <string name="advanced">متقدم</string>
     <string name="pause_on_blur">إيقاف مؤقت عند فقدان التركيز</string>
     <string name="show_fps">عرض معدل الإطارات</string>
-    <string name="vulkan_present">العرض المباشر عبر Vulkan</string>
-    <string name="vulkan_present_desc">يرسم عبر Vulkan مباشرة، مع رجوع تلقائي عند عدم توفره</string>
     <string name="scaling">التحجيم</string>
     <string name="scaling_fit">ملاءمة</string>
     <string name="scaling_integer">تحجيم صحيح</string>

@@ -109,16 +109,9 @@ fn take_guest_work() -> GuestWork {
 pub(crate) fn record_guest(elapsed: Duration) {
     let mut guest = GUEST.lock().unwrap_or_else(|e| e.into_inner());
     // Cap the charge: a session that never reaches a Vulkan present
-    // (wgpu fallback, no surface, guest exit) must not dump minutes
+    // (backend rebuild, no surface, guest exit) must not dump minutes
     // of guest time into the next title's first summary.
     *guest = (*guest + elapsed).min(Duration::from_secs(5));
-}
-
-/// Drop accumulated guest time without charging it: the wgpu path
-/// and fallback presents do not emit the breakdown.
-pub(crate) fn drain_guest() {
-    let _ = take_guest();
-    let _ = take_guest_work();
 }
 
 fn take_guest() -> Duration {

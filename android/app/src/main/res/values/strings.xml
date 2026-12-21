@@ -13,8 +13,6 @@
     <string name="advanced">Advanced</string>
     <string name="pause_on_blur">Pause when the app loses focus</string>
     <string name="show_fps">Show FPS</string>
-    <string name="vulkan_present">Direct Vulkan presentation</string>
-    <string name="vulkan_present_desc">Draws through Vulkan directly, with automatic fallback if it is unavailable</string>
     <string name="scaling">Scaling</string>
     <string name="scaling_fit">Fit</string>
     <string name="scaling_integer">Integer</string>

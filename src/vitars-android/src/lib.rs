@@ -41,7 +41,6 @@ use vitars_native::{
     BootContent, RunReport, SaveStore, ThreadedScheduler, VitaEnv, boot_retail_exec_content,
 };
 use vitars_platform::knobs::{OVERRIDABLE, set_override};
-use vitars_core::capture::Scene;
 use vitars_core::vita::services::common_dialog::SaveDataDialogPageKind;
 
 use audio::{AudioRing, DEVICE_CHANNELS, DEVICE_SAMPLE_RATE, JniAudioSink};
@@ -107,7 +106,6 @@ struct BridgeState {
     save: Option<SaveStore>,
     gfx: Option<Gfx>,
     last_cpu_frame: Option<vitars_core::capture::DisplayFrame>,
-    renderer: Arc<Mutex<Option<vitars_native::GeneralRenderer>>>,
     last_error: String,
     /// Boot generation; shutdown bumps it.
     boot_epoch: u64,
@@ -145,7 +143,6 @@ impl Default for BridgeState {
             save: None,
             gfx: None,
             last_cpu_frame: None,
-            renderer: Arc::new(Mutex::new(None)),
             last_error: String::new(),
             boot_epoch: 0,
             booting: Arc::new(AtomicBool::new(false)),
@@ -700,12 +697,11 @@ fn native_boot_inner(
     save_root: String,
     token: jlong,
 ) -> jboolean {
-    let (input, audio_ring, renderer, epoch, files_dir) = {
+    let (input, audio_ring, epoch, files_dir) = {
         let state = lock_bridge();
         (
             state.input.clone(),
             state.audio_ring.clone(),
-            state.renderer.clone(),
             token as u64,
             state.files_dir.clone(),
         )
@@ -757,7 +753,7 @@ fn native_boot_inner(
     };
     // Guest audio goes to the shared ring Kotlin polls.
     sched.host().state.audio = Box::new(JniAudioSink::new(audio_ring));
-    install_completion_hook(&mut sched, renderer.clone());
+    apply_signature_policy(&mut sched);
     // Saves restore before the guest runs; a corrupt container fails the boot.
     // An imported title stores param.sfo under files/, a raw dump at the root.
     let sfo = std::fs::read(format!("{game_dir}/sce_sys/param.sfo"))
@@ -805,25 +801,6 @@ fn apply_signature_policy(sched: &mut ThreadedScheduler<VitaEnv>) {
         .state
         .capture
         .set_signature_wanted(vitars_core::knobs::flag("VITARS_SIGNATURE"));
-}
-
-/// Install the `sceGxmEndScene` hook on the shared renderer slot.
-fn install_completion_hook(
-    sched: &mut ThreadedScheduler<VitaEnv>,
-    renderer: Arc<Mutex<Option<vitars_native::GeneralRenderer>>>,
-) {
-    apply_signature_policy(sched);
-    let available = {
-        let renderer = renderer.clone();
-        move || renderer.lock().unwrap_or_else(|e| e.into_inner()).is_some()
-    };
-    let hook = move |scenes: &[Scene]| -> Option<Vec<(u32, u32, u32, Vec<u8>)>> {
-        let mut slot = renderer.lock().unwrap_or_else(|e| e.into_inner());
-        slot.as_mut().map(|renderer| renderer.complete_scenes(scenes))
-    };
-    let state = &mut sched.host().state;
-    state.complete_scene_now = Some(Box::new(hook));
-    state.complete_scene_available = Some(Box::new(available));
 }
 
 /// Run the guest for up to `max_frames` display frames. Returns 0 when the
@@ -1064,15 +1041,12 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         input.clear();
         let audio_ring = state.audio_ring.clone();
         audio_ring.clear();
-        let renderer = state.renderer.clone();
         state.booting.store(true, Ordering::Release);
         state.summary_emitted = false;
         reset_stall(&mut state);
-        Some((
-            path, game_dir, save_root, files_dir, input, audio_ring, renderer,
-        ))
+        Some((path, game_dir, save_root, files_dir, input, audio_ring))
     };
-    let Some((path, game_dir, save_root, files_dir, input, audio_ring, renderer)) =
+    let Some((path, game_dir, save_root, files_dir, input, audio_ring)) =
         load_exec
     else {
         set_error(
@@ -1102,7 +1076,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         }
     };
     next.host().state.audio = Box::new(JniAudioSink::new(audio_ring));
-    install_completion_hook(&mut next, renderer);
+    apply_signature_policy(&mut next);
     // Fresh title and save store for the new executable.
     let sfo = std::fs::read(format!("{game_dir}/sce_sys/param.sfo"))
         .or_else(|_| std::fs::read(format!("{game_dir}/files/sce_sys/param.sfo")))
@@ -1186,12 +1160,11 @@ pub unsafe extern "system" fn Java_org_vitars_android_NativeBridge_nativePresent
 }
 
 fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: jint) -> jboolean {
-    let (sched, renderer, scaling, epoch) = {
+    let (sched, scaling, epoch) = {
         let mut state = lock_bridge();
         match state.sched.clone() {
             Some(sched) => (
                 sched,
-                state.renderer.clone(),
                 state.scaling,
                 state.boot_epoch,
             ),
@@ -1256,7 +1229,6 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
                 window,
                 width.max(1) as u32,
                 height.max(1) as u32,
-                renderer.clone(),
             ) {
                 Ok(gfx) => gfx,
                 Err(message) => {
@@ -1269,7 +1241,6 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
             window,
             width.max(1) as u32,
             height.max(1) as u32,
-            renderer.clone(),
         ) {
             Ok(gfx) => gfx,
             Err(message) => {
@@ -1343,9 +1314,8 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
             }
         }
     }
-    // A panic inside the GPU stack (a descriptor-pool error wgpu-hal cannot
-    // represent, say) must not unwind through here leaving a half-used device
-    // and a renderer bound to it: contain it, drop both, and let the next
+    // A panic inside the GPU stack must not unwind through here leaving
+    // a half-used device: contain it, drop it, and let the next
     // present rebuild from the surface.
     let presented = catch_unwind(AssertUnwindSafe(|| {
         gfx.present(
@@ -1383,7 +1353,6 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
             drop(gfx);
             let mut state = lock_bridge();
             if state.boot_epoch == epoch {
-                *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 set_error(&mut state, format!("present panicked: {reason}"));
             }
             return jboolean::from(false);
@@ -1392,12 +1361,11 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
     let pending = gfx.take_pending_error();
     if !ok && gfx.is_lost() {
         // A lost device never recovers: retaining this Gfx would fail every
-        // later present the same way. Drop it (and the renderer bound to its
-        // device) so the next present builds a fresh one.
+        // later present the same way. Drop it so the next present builds
+        // a fresh one.
         drop(gfx);
         let mut state = lock_bridge();
         if state.boot_epoch == epoch {
-            *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
             set_error(
                 &mut state,
                 pending.unwrap_or_else(|| "present: GPU device lost".to_string()),
@@ -2111,7 +2079,7 @@ fn native_poll_audio(mut env: EnvUnowned, out: JShortArray, max_samples: jint) -
     samples.len() as jint
 }
 
-/// Drop the scheduler and renderer, flush saves, release the surface.
+/// Drop the scheduler, flush saves, release the surface.
 ///
 /// # Safety
 ///
@@ -2154,9 +2122,6 @@ fn native_shutdown(epoch: jlong) {
     }
     if let Some(mut gfx) = state.gfx.take() {
         gfx.release();
-    }
-    if let Ok(mut renderer) = state.renderer.lock() {
-        *renderer = None;
     }
     state.save = None;
 }
