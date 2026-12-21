@@ -933,7 +933,8 @@ fn cube_and_float_texture_shapes_are_exact() {
         .tex
         .clone();
     // A cube: six square RGBA8 faces stacked in the source,
-    // one level whatever chain the guest declared.
+    // carrying the generated chain the guest's declared
+    // levels allow, as the wgpu path builds per face.
     tex.width = 4;
     tex.height = 4;
     tex.faces = 6;
@@ -941,21 +942,37 @@ fn cube_and_float_texture_shapes_are_exact() {
     tex.rgba = Texels::ready(vec![0; 4 * 4 * 4 * 6]);
     let shape = texture_shape(&tex, true, &limits).expect("cube shape");
     assert_eq!(shape.format, vk::Format::R8G8B8A8_UNORM);
-    assert_eq!((shape.layers, shape.cube, shape.levels), (6, true, 1));
+    assert_eq!((shape.layers, shape.cube, shape.levels), (6, true, 3));
     assert_eq!(shape.expected_bytes, 4 * 4 * 4 * 6);
-    // The same texture on a 2D sampler binds face 0; a
-    // non-square cube and another face count refuse. A flat
-    // square texture on a cube sampler replicates into six
-    // faces, as on the wgpu path: the source carries one
-    // face, the image six.
+    // The same texture on a 2D sampler binds face 0, chain
+    // and all; a non-square cube and another face count
+    // refuse. A flat square texture on a cube sampler
+    // replicates into six faces, as on the wgpu path: the
+    // source carries one face, the image six, and the one
+    // chain serves every replicated face. A cube the guest
+    // gave one level stays one level.
     let shape = texture_shape(&tex, false, &limits).expect("cube face 0 shape");
-    assert_eq!((shape.layers, shape.faces, shape.cube), (1, 6, false));
+    assert_eq!(
+        (shape.layers, shape.faces, shape.cube, shape.levels),
+        (1, 6, false, 3)
+    );
     let mut flat = tex.clone();
     flat.faces = 1;
     flat.rgba = Texels::ready(vec![0; 4 * 4 * 4]);
     let shape = texture_shape(&flat, true, &limits).expect("flat cube shape");
-    assert_eq!((shape.layers, shape.faces, shape.cube), (6, 1, true));
+    assert_eq!(
+        (shape.layers, shape.faces, shape.cube, shape.levels),
+        (6, 1, true, 3)
+    );
     assert_eq!(shape.expected_bytes, 4 * 4 * 4);
+    let mut mipless = tex.clone();
+    mipless.levels = 1;
+    assert_eq!(
+        texture_shape(&mipless, true, &limits)
+            .expect("mipless cube shape")
+            .levels,
+        1
+    );
     let mut oblong = tex.clone();
     oblong.height = 2;
     assert!(texture_shape(&oblong, true, &limits).is_none());
@@ -1024,20 +1041,26 @@ fn cube_and_float_texture_shapes_are_exact() {
         false
     ));
     // Image properties must carry the whole shape: a cube
-    // past the format's layer cap refuses at planning.
+    // past the format's layer or mip-level cap refuses at
+    // planning.
     let properties = vk::ImageFormatProperties {
         max_extent: vk::Extent3D {
             width: 4096,
             height: 4096,
             depth: 1,
         },
-        max_mip_levels: 1,
+        max_mip_levels: 3,
         max_array_layers: 6,
         ..Default::default()
     };
     assert!(texture_format_fits(&properties, &tex, &shape));
     let capped = vk::ImageFormatProperties {
         max_array_layers: 1,
+        ..properties
+    };
+    assert!(!texture_format_fits(&capped, &tex, &shape));
+    let capped = vk::ImageFormatProperties {
+        max_mip_levels: 1,
         ..properties
     };
     assert!(!texture_format_fits(&capped, &tex, &shape));
@@ -1268,6 +1291,145 @@ fn the_host_draws_cube_and_float_textures() {
             other => panic!("float scene failed: {other:?}"),
         }
     }
+}
+
+/// The real loader, where the host has one: a cube map
+/// samples the GENERATED mip chain on every face, as the
+/// wgpu path uploads per face. Each 4x4 face is its colour
+/// at the border and black at the centre, and the sampler's
+/// LOD floor pins sampling to the 1x1 level, whose texel is
+/// the border-weighted average (12 of 16 texels coloured).
+/// A level-0-only upload samples the black centre instead,
+/// and a chain uploaded to layer 0 alone leaves the other
+/// faces' coarse levels unwritten. The flat texture
+/// replicated onto a cube sampler and the cube bound to a
+/// 2D sampler take the same chain.
+#[test]
+fn the_host_samples_generated_cube_mips_on_every_face() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // One face: border coloured, centre 2x2 black.
+    let face = |colour: [u8; 4]| -> Vec<u8> {
+        (0..16)
+            .flat_map(|i| {
+                let (x, y) = (i % 4, i / 4);
+                if (1..3).contains(&x) && (1..3).contains(&y) {
+                    [0, 0, 0, 255]
+                } else {
+                    colour
+                }
+            })
+            .collect()
+    };
+    let colours: [[u8; 4]; 6] = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+        [0, 255, 255, 255],
+        [255, 0, 255, 255],
+    ];
+    // The 1x1 mip: 12 border texels of 16 at full colour.
+    let mip = |colour: [u8; 4]| {
+        [
+            (colour[0] as u32 * 12 / 16) as u8,
+            (colour[1] as u32 * 12 / 16) as u8,
+            (colour[2] as u32 * 12 / 16) as u8,
+            255,
+        ]
+    };
+    // A GPU-blitted chain rounds its averages where the CPU
+    // chain truncates, so a channel may land one step off;
+    // an unwritten or level-0 face is nowhere near.
+    let near_mip = |texel: &[u8], colour: [u8; 4]| {
+        texel
+            .iter()
+            .zip(mip(colour))
+            .all(|(got, want)| (*got as i32 - want as i32).abs() <= 1)
+    };
+    let pin_to_coarsest = |draw: &mut GxmDraw, faces: u32, rgba: Vec<u8>| {
+        let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.width = 4;
+        tex.height = 4;
+        tex.faces = faces;
+        tex.row_bytes = 16;
+        tex.levels = 3;
+        tex.lod_min = 2;
+        tex.mip_filter = 1;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.rgba = Texels::ready(rgba);
+    };
+    let cube_rgba: Vec<u8> = colours.iter().flat_map(|c| face(*c)).collect();
+    for (direction, colour) in [
+        ([1.0, 0.0, 0.0], colours[0]),
+        ([-1.0, 0.0, 0.0], colours[1]),
+        ([0.0, 1.0, 0.0], colours[2]),
+        ([0.0, -1.0, 0.0], colours[3]),
+        ([0.0, 0.0, 1.0], colours[4]),
+        ([0.0, 0.0, -1.0], colours[5]),
+    ] {
+        let mut draw = cube_draw(direction);
+        pin_to_coarsest(&mut draw, 6, cube_rgba.clone());
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![draw]), clear)
+                .expect("cube mip scene"),
+        );
+        assert!(
+            pixels.chunks_exact(4).all(|t| near_mip(t, colour)),
+            "direction {direction:?} sampled {:?}, not the face's 1x1 mip {:?}",
+            &pixels[..4],
+            mip(colour)
+        );
+    }
+    // A flat texture replicated over the cube faces: the
+    // one generated chain lands on every layer.
+    for direction in [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0]] {
+        let mut draw = cube_draw(direction);
+        pin_to_coarsest(&mut draw, 1, face(colours[0]));
+        Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0]
+            .tex
+            .key = 0x5eef;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![draw]), clear)
+                .expect("flat cube mip scene"),
+        );
+        assert!(
+            pixels.chunks_exact(4).all(|t| near_mip(t, colours[0])),
+            "replicated direction {direction:?} sampled {:?}",
+            &pixels[..4]
+        );
+    }
+    // The cube on a 2D sampler binds face 0 with its chain.
+    let mut draw = textured_draw(2, 0.5, 0.5);
+    pin_to_coarsest(&mut draw, 6, cube_rgba);
+    Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .key = 0x5ef0;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![draw]), clear)
+            .expect("cube face 0 mip scene"),
+    );
+    assert!(
+        pixels.chunks_exact(4).all(|t| near_mip(t, colours[0])),
+        "face 0 on a 2D sampler sampled {:?}",
+        &pixels[..4]
+    );
 }
 
 /// The authored window/sampler pairs link to the bindings the

@@ -2457,59 +2457,73 @@ impl GxmSceneRenderer {
                 .staging
                 .reserve(want.max(planned.staging.capacity()));
         }
-        // A mip chain is built only for a single RGBA8 face;
-        // every other shape uploads its decoded source as
-        // stacked layers, one copy per face.
+        // A mip chain is built per face the image actually
+        // samples: every cube face, the one flat face a cube
+        // sampler replicates, or face 0 of a cube on a 2D
+        // sampler. Every other shape uploads its decoded
+        // source as stacked layers, one copy per face.
         let mut copies = Vec::with_capacity((shape.levels * shape.layers) as usize);
-        // The image bytes the cache accounts, chain whole
-        // however it is produced; staging below may carry
-        // level 0 alone where the GPU generates the rest.
+        // One face's chain bytes; the cache accounts the
+        // chain whole over every layer however it is
+        // produced, while staging below may carry level 0
+        // alone where the GPU generates the rest.
         let chain_bytes: usize = (0..shape.levels)
             .map(|level| {
                 (texture.width >> level).max(1) as usize
                     * (texture.height >> level).max(1) as usize
                     * shape.bytes_per_texel
             })
-            .sum::<usize>()
-            * shape.layers as usize;
+            .sum();
         if shape.levels > 1 && !generate_mips {
-            // The chain builds straight into staging at
+            // The chains build straight into staging at
             // the alignment each level's copy would have
             // taken through `arena_push`: every level is
             // a whole number of texels, so the levels sit
             // back to back at the same offsets, and the
             // planning budget refuses at the same size.
+            // Layer-major, as the wgpu upload lays them out:
+            // every level of one face, then the next face.
+            let built_faces = if shape.cube { shape.faces } else { 1 };
             let base = planned
                 .staging
                 .len()
                 .next_multiple_of(shape.bytes_per_texel.max(1));
-            if base + chain_bytes > 512 * 1024 * 1024 {
+            if base + chain_bytes * built_faces as usize > 512 * 1024 * 1024 {
                 return Err(refuse_err(IneligibleReason::ResourceLimit).into());
             }
             planned.staging.resize(base, 0);
+            let face_bytes = shape.expected_bytes / shape.faces as usize;
             let chain_levels = build_mip_chain_into(
                 &mut planned.staging,
                 texture.width,
                 texture.height,
-                1,
-                &texture.rgba,
+                built_faces,
+                &texture.rgba[..face_bytes * built_faces as usize],
                 texture.gamma,
                 shape.levels,
             );
             debug_assert_eq!(chain_levels, shape.levels);
-            debug_assert_eq!(planned.staging.len(), base + chain_bytes);
-            let mut cursor = base;
-            for level in 0..shape.levels {
-                let w = (texture.width >> level).max(1);
-                let h = (texture.height >> level).max(1);
-                copies.push(PlannedCopy {
-                    offset: cursor as u64,
-                    width: w,
-                    height: h,
-                    level,
-                    layer: 0,
-                });
-                cursor += w as usize * h as usize * shape.bytes_per_texel;
+            debug_assert_eq!(
+                planned.staging.len(),
+                base + chain_bytes * built_faces as usize
+            );
+            for layer in 0..shape.layers {
+                // A replicated flat face reads the one built
+                // chain from every layer; a cube face reads
+                // its own.
+                let mut cursor = base + (layer % shape.faces) as usize * chain_bytes;
+                for level in 0..shape.levels {
+                    let w = (texture.width >> level).max(1);
+                    let h = (texture.height >> level).max(1);
+                    copies.push(PlannedCopy {
+                        offset: cursor as u64,
+                        width: w,
+                        height: h,
+                        level,
+                        layer,
+                    });
+                    cursor += w as usize * h as usize * shape.bytes_per_texel;
+                }
             }
         } else {
             let face_bytes = shape.expected_bytes / shape.faces as usize;
@@ -2562,7 +2576,7 @@ impl GxmSceneRenderer {
             direct: false,
             linear_proven: linear,
             upload_bytes: if shape.levels > 1 {
-                chain_bytes as u64
+                (chain_bytes * shape.layers as usize) as u64
             } else {
                 (planned.staging.len() - staging_start) as u64
             },

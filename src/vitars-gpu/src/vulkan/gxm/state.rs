@@ -1241,20 +1241,22 @@ pub(super) struct TextureShape {
 /// Judge one bound texture's shape against the sampler that
 /// reads it. A cube sampler takes the six square faces the
 /// guest captured, stacked in the decoded source in face
-/// order, at one level: the sampler's LOD clamp then pins
-/// every sample to that level, as the guest's own chain is
-/// not decoded. A flat square texture bound to a cube unit -
-/// the dummy a title binds when the effect that unit feeds
-/// is switched off - is replicated into all six faces, as
-/// on the wgpu path, rather than refusing the scene whole.
-/// A 2D sampler takes one face. The float
-/// seams upload in their exact formats at eight bytes a
-/// texel, save an RG32F binding the planner respells as
-/// half float where linear filtering needs it (see
-/// `rg32_upload_format`); gamma selects the sRGB spelling
-/// for RGBA8 alone, as on the wgpu path. Anything else - a face count or
-/// extent the sampler cannot name, an extent past the
-/// device's image limits - is `None`, and the scene refuses
+/// order, with the generated mip chain the guest's declared
+/// levels allow built per face, as on the wgpu path: the
+/// guest's own chain is not decoded, so each face's level 0
+/// is box-filtered down instead. A flat square texture
+/// bound to a cube unit - the dummy a title binds when the
+/// effect that unit feeds is switched off - is replicated
+/// into all six faces, as on the wgpu path, rather than
+/// refusing the scene whole. A 2D sampler takes one face.
+/// The float seams upload in their exact formats at eight
+/// bytes a texel, save an RG32F binding the planner
+/// respells as half float where linear filtering needs it
+/// (see `rg32_upload_format`); gamma selects the sRGB
+/// spelling for RGBA8 alone, as on the wgpu path. Anything
+/// else - a face count or extent the sampler cannot name,
+/// an extent past the device's image limits - is `None`,
+/// and the scene refuses
 /// whole rather than binding a view of the wrong dimension.
 pub(super) fn texture_shape(
     texture: &GxmTexture,
@@ -1294,9 +1296,10 @@ pub(super) fn texture_shape(
         .checked_mul(texture.height as usize)?
         .checked_mul(bytes_per_texel)?
         .checked_mul(texture.faces as usize)?;
-    let levels = if cube || texture.faces != 1 || texture.texel != TexelSeam::Rgba8 {
-        1
-    } else if mips_for_texture(texture) {
+    // The same predicate the wgpu uploader and its budget
+    // share: RGBA8 alone, and only where the guest declared
+    // a chain, cube faces included.
+    let levels = if mips_for_texture(texture) {
         // The chain stops at the guest's declared levels;
         // the sampler's max LOD and the lod-min clamp both
         // read this count, so they inherit the stop.

@@ -2582,7 +2582,7 @@ impl GxmSceneRenderer {
                         base_mip_level: level,
                         level_count: 1,
                         base_array_layer: 0,
-                        layer_count: 1,
+                        layer_count: texture.layers,
                     };
                     let level_barrier = |level: u32,
                                          src_access: vk::AccessFlags,
@@ -2638,7 +2638,7 @@ impl GxmSceneRenderer {
                                     aspect_mask: vk::ImageAspectFlags::COLOR,
                                     mip_level: level - 1,
                                     base_array_layer: 0,
-                                    layer_count: 1,
+                                    layer_count: texture.layers,
                                 })
                                 .src_offsets([
                                     vk::Offset3D::default(),
@@ -2648,7 +2648,7 @@ impl GxmSceneRenderer {
                                     aspect_mask: vk::ImageAspectFlags::COLOR,
                                     mip_level: level,
                                     base_array_layer: 0,
-                                    layer_count: 1,
+                                    layer_count: texture.layers,
                                 })
                                 .dst_offsets([
                                     vk::Offset3D::default(),
