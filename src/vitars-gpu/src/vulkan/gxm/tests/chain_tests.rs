@@ -979,8 +979,12 @@ fn cube_and_float_texture_shapes_are_exact() {
     let mut three = tex.clone();
     three.faces = 3;
     assert!(texture_shape(&three, true, &limits).is_none());
-    // The float seams upload at eight bytes a texel, one
-    // level, in their exact Vulkan formats.
+    // The float seams upload at eight bytes a texel in
+    // their exact Vulkan formats. One declared level
+    // stays one; a declared chain is the shape's
+    // candidate, capped at the declaration, for the
+    // planner to keep where the device generates it and
+    // drop to one level where it cannot.
     for (seam, format) in [
         (TexelSeam::Rgba16Float, vk::Format::R16G16B16A16_SFLOAT),
         (TexelSeam::Rg32Float, vk::Format::R32G32_SFLOAT),
@@ -996,6 +1000,35 @@ fn cube_and_float_texture_shapes_are_exact() {
         assert_eq!((shape.layers, shape.cube, shape.levels), (1, false, 1));
         assert_eq!(shape.bytes_per_texel, 8);
         assert_eq!(shape.expected_bytes, 16);
+        float.width = 64;
+        float.height = 64;
+        float.rgba = Texels::ready(vec![0; 64 * 64 * 8]);
+        for (guest_levels, want) in [(2, 2), (99, 7)] {
+            float.levels = guest_levels;
+            let shape = texture_shape(&float, false, &limits).expect("float chain shape");
+            assert_eq!(shape.levels, want, "{seam:?} guest levels {guest_levels}");
+        }
+        // A float cube carries the candidate per face.
+        float.width = 4;
+        float.height = 4;
+        float.faces = 6;
+        float.levels = 3;
+        float.rgba = Texels::ready(vec![0; 4 * 4 * 8 * 6]);
+        let shape = texture_shape(&float, true, &limits).expect("float cube shape");
+        assert_eq!((shape.layers, shape.cube, shape.levels), (6, true, 3));
+    }
+    // Generation needs the whole blit-and-filter set: any
+    // one missing drops a float chain to one level.
+    let generation = vk::FormatFeatureFlags::BLIT_SRC
+        | vk::FormatFeatureFlags::BLIT_DST
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    assert!(mip_generation_supported(generation));
+    for missing in [
+        vk::FormatFeatureFlags::BLIT_SRC,
+        vk::FormatFeatureFlags::BLIT_DST,
+        vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    ] {
+        assert!(!mip_generation_supported(generation & !missing));
     }
     // Gamma still selects the sRGB spelling for RGBA8 alone.
     let mut gamma = flat.clone();
@@ -1430,6 +1463,140 @@ fn the_host_samples_generated_cube_mips_on_every_face() {
         "face 0 on a 2D sampler sampled {:?}",
         &pixels[..4]
     );
+}
+
+/// The real loader, where the host has one: a float texture
+/// the guest declared levels for samples the GENERATED
+/// chain, as RGBA8 does. Each 4x4 face is its colour at the
+/// border and the centre colour in the middle 2x2, and the
+/// sampler's LOD floor pins sampling to the 1x1 level, whose
+/// texel is the border-weighted average (12 of 16 texels).
+/// Where the device cannot blit the upload format linearly
+/// the image stays one level and the same pin lands on the
+/// centre texel instead: the downgrade is exact, never a
+/// refusal and never an unwritten chain. The cube spelling
+/// generates per face like the flat one.
+#[test]
+fn the_host_samples_generated_float_mips() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let centre = |i: usize| (1..3).contains(&(i % 4)) && (1..3).contains(&(i / 4));
+    let half = |value: f32| crate::gxm::f32_to_half(value).to_le_bytes();
+    let rgba16_face: Vec<u8> = (0..16)
+        .flat_map(|i| {
+            if centre(i) {
+                [half(0.0), half(0.0), half(0.0), half(1.0)].concat()
+            } else {
+                [half(1.0), half(0.0), half(0.0), half(1.0)].concat()
+            }
+        })
+        .collect();
+    let rg32_face: Vec<u8> = (0..16)
+        .flat_map(|i| {
+            let lanes: [f32; 2] = if centre(i) { [0.0, 1.0] } else { [1.0, 0.0] };
+            lanes.into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>()
+        })
+        .collect();
+    let generation =
+        |format: vk::Format| mip_generation_supported(device.format_features(format));
+    let near = |texel: &[u8], want: [u8; 4]| {
+        texel
+            .iter()
+            .zip(want)
+            .all(|(got, want)| (*got as i32 - want as i32).abs() <= 1)
+    };
+    // (seam, face bytes, upload format, 1x1 mip, centre texel)
+    let seams: [(TexelSeam, Vec<u8>, vk::Format, [u8; 4], [u8; 4]); 2] = [
+        (
+            TexelSeam::Rgba16Float,
+            rgba16_face.clone(),
+            vk::Format::R16G16B16A16_SFLOAT,
+            [191, 0, 0, 255],
+            [0, 0, 0, 255],
+        ),
+        (
+            TexelSeam::Rg32Float,
+            rg32_face,
+            // The spelling a linear ask uploads in on this
+            // device: exact lanes, or half where only the
+            // half lanes filter.
+            rg32_upload_format(true, |format| device.format_features(format)).0,
+            [191, 64, 0, 255],
+            [0, 255, 0, 255],
+        ),
+    ];
+    for (index, (seam, face, format, mip, centre_texel)) in seams.into_iter().enumerate() {
+        let mut draw = textured_draw(2, 0.5, 0.5);
+        let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.key = 0xf10a + index as u64;
+        tex.width = 4;
+        tex.height = 4;
+        tex.faces = 1;
+        tex.texel = seam;
+        tex.row_bytes = 32;
+        tex.levels = 3;
+        tex.lod_min = 2;
+        tex.mip_filter = 1;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.rgba = Texels::ready(face);
+        let want = if generation(format) { mip } else { centre_texel };
+        match renderer.draw_scene(&device, &scene(vec![draw]), clear) {
+            Ok(GxmSceneOutcome::Drawn(pixels)) => assert!(
+                pixels.chunks_exact(4).all(|t| near(t, want)),
+                "{seam:?} sampled {:?}, not {want:?} (generation {})",
+                &pixels[..4],
+                generation(format)
+            ),
+            Ok(GxmSceneOutcome::Ineligible(IneligibleReason::Texture)) => {
+                eprintln!("device cannot sample {seam:?} - skipping that seam");
+            }
+            other => panic!("float mip scene failed: {other:?}"),
+        }
+    }
+    // The float cube: every face carries the generated chain.
+    let mut draw = cube_draw([1.0, 0.0, 0.0]);
+    let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.key = 0xf10c;
+    tex.width = 4;
+    tex.height = 4;
+    tex.faces = 6;
+    tex.texel = TexelSeam::Rgba16Float;
+    tex.row_bytes = 32;
+    tex.levels = 3;
+    tex.lod_min = 2;
+    tex.mip_filter = 1;
+    tex.min_filter_linear = true;
+    tex.mag_filter_linear = true;
+    tex.rgba = Texels::ready(rgba16_face.repeat(6));
+    let want = if generation(vk::Format::R16G16B16A16_SFLOAT) {
+        [191, 0, 0, 255]
+    } else {
+        [0, 0, 0, 255]
+    };
+    match renderer.draw_scene(&device, &scene(vec![draw]), clear) {
+        Ok(GxmSceneOutcome::Drawn(pixels)) => assert!(
+            pixels.chunks_exact(4).all(|t| near(t, want)),
+            "float cube sampled {:?}, not {want:?}",
+            &pixels[..4]
+        ),
+        Ok(GxmSceneOutcome::Ineligible(IneligibleReason::Texture)) => {
+            eprintln!("device cannot sample a float cube - skipping");
+        }
+        other => panic!("float cube mip scene failed: {other:?}"),
+    }
 }
 
 /// The authored window/sampler pairs link to the bindings the

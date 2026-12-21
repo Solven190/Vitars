@@ -1240,7 +1240,10 @@ pub(super) struct TextureShape {
 /// The float seams upload in their exact formats at eight
 /// bytes a texel, save an RG32F binding the planner
 /// respells as half float where linear filtering needs it
-/// (see `rg32_upload_format`); gamma selects the sRGB
+/// (see `rg32_upload_format`), and a float texture the
+/// guest declared levels for carries that chain as a
+/// candidate the planner keeps only where the device
+/// generates it on the GPU; gamma selects the sRGB
 /// spelling for RGBA8 alone, as on the wgpu path. Anything
 /// else - a face count or extent the sampler cannot name,
 /// an extent past the device's image limits - is `None`,
@@ -1284,10 +1287,12 @@ pub(super) fn texture_shape(
         .checked_mul(texture.height as usize)?
         .checked_mul(bytes_per_texel)?
         .checked_mul(texture.faces as usize)?;
-    // The same predicate the wgpu uploader and its budget
-    // share: RGBA8 alone, and only where the guest declared
-    // a chain, cube faces included.
-    let levels = if mips_for_texture(texture) {
+    // RGBA8 takes the predicate the wgpu uploader and its
+    // budget share; a float seam takes its declared chain
+    // as a candidate, cube faces included, which the
+    // planner alone can keep or drop to one level, since
+    // only it knows whether the device blits the format.
+    let levels = if mips_for_texture(texture) || float_mips_declared(texture) {
         // The chain stops at the guest's declared levels;
         // the sampler's max LOD and the lod-min clamp both
         // read this count, so they inherit the stop.
@@ -1306,6 +1311,18 @@ pub(super) fn texture_shape(
         expected_bytes,
         half_convert: false,
     })
+}
+
+/// Whether a format's optimal-tiling features carry a
+/// mip chain generated on the GPU: every level blits
+/// linearly down from the one below, so the format must
+/// be a blit source and destination and filter linearly.
+pub(super) fn mip_generation_supported(features: vk::FormatFeatureFlags) -> bool {
+    features.contains(
+        vk::FormatFeatureFlags::BLIT_SRC
+            | vk::FormatFeatureFlags::BLIT_DST
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    )
 }
 
 /// The upload spelling of an RG32F texture, and whether

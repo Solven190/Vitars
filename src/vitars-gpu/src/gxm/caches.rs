@@ -187,11 +187,28 @@ fn guest_levels_rule() -> bool {
 
 /// Whether a chain is built for a seam, ignoring the per-texture exception above.
 pub(super) fn mips_for_seam(texel: TexelSeam) -> bool {
-    texel == TexelSeam::Rgba8 && {
-        // Cached: asked per texture priced or uploaded.
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| vitars_platform::knobs::var("VITARS_GXP_MIPS").ok().as_deref() != Some("0"))
-    }
+    texel == TexelSeam::Rgba8 && generated_mips_on()
+}
+
+/// Whether generated mip chains are on at all
+/// (`VITARS_GXP_MIPS=0` is the arm back to level 0 alone).
+fn generated_mips_on() -> bool {
+    // Cached: asked per texture priced or uploaded.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| vitars_platform::knobs::var("VITARS_GXP_MIPS").ok().as_deref() != Some("0"))
+}
+
+/// Whether a float texture declares a chain the direct
+/// Vulkan path may generate on the GPU. The wgpu uploader
+/// builds its chain on the CPU in RGBA8 alone, so
+/// [`mips_for_texture`] stays false for the float seams
+/// and this predicate is the Vulkan shape's alone: the
+/// guest declared more than one level, and generated
+/// chains are on. Whether the device can actually blit
+/// the upload format is the planner's judgement, and a
+/// device that cannot keeps the one level it always had.
+pub(crate) fn float_mips_declared(t: &GxmTexture) -> bool {
+    t.levels > 1 && t.texel != TexelSeam::Rgba8 && generated_mips_on()
 }
 
 /// Upper bound on the repacked-geometry cache, in distinct meshes. A frame here submits a

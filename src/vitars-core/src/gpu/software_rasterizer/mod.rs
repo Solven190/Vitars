@@ -942,6 +942,7 @@ pub(super) fn index_at(d: &Draw, i: usize) -> usize {
 
 mod builder;
 mod scene;
+mod silent_state;
 mod texture;
 
 pub use builder::*;

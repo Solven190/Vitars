@@ -2199,17 +2199,65 @@ impl GxmSceneRenderer {
             );
         }
         // An RG32F binding respells as half float where
-        // its linear ask needs it: one level always, so
-        // the ask is judged at one level and a mip-only
-        // ask never forces the narrower lanes. The format
-        // keys the dedup and the retained cache below, so
-        // a point binding of the same texels keeps its own
-        // exact image beside the half one.
+        // its linear ask needs it, the ask judged at the
+        // declared levels: a mip-linear ask over a chain
+        // the half lanes can generate and filter takes
+        // them, where the exact lanes would keep one
+        // level and step. The format keys the dedup and
+        // the retained cache below, so a point binding of
+        // the same texels keeps its own exact image beside
+        // the half one.
         if texture.texel == TexelSeam::Rg32Float {
             (shape.format, shape.half_convert) = rg32_upload_format(
-                texture_filter_linear(texture, 1),
+                texture_filter_linear(texture, shape.levels),
                 |format| device.format_features(format),
             );
+        }
+        // A mip chain the device can blit is generated on
+        // the GPU from level 0 at upload. A float chain
+        // exists only that way - the CPU chain spells
+        // RGBA8 alone - so where the upload format cannot
+        // blit linearly, or the format's image answer
+        // cannot carry the chain's levels, layers and
+        // transfer source, the float image keeps the one
+        // level it always had instead of refusing a scene
+        // that drew before the declaration was honoured.
+        // Judged here, before the identity and cache keys
+        // name the level count, so a downgraded binding
+        // keys as the one-level image it uploads. RGBA8
+        // keeps its CPU chain where the blit is missing.
+        let mut generate_mips = shape.levels > 1
+            && mip_generation_supported(device.format_features(shape.format));
+        if shape.levels > 1 && texture.texel != TexelSeam::Rgba8 {
+            let flags = if shape.cube {
+                vk::ImageCreateFlags::CUBE_COMPATIBLE
+            } else {
+                vk::ImageCreateFlags::empty()
+            };
+            let fits = generate_mips
+                && device
+                    .image_format_properties(
+                        shape.format,
+                        vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | vk::ImageUsageFlags::TRANSFER_SRC,
+                        flags,
+                    )
+                    .is_some_and(|properties| {
+                        texture_format_fits(&properties, texture, &shape)
+                    });
+            if !fits {
+                shape.levels = 1;
+                generate_mips = false;
+                // A half respelling the mip ask alone
+                // forced buys nothing once the chain is
+                // gone: the exact lanes stand again, rather
+                // than point sampling narrower ones.
+                if shape.half_convert && !texture_filter_linear(texture, 1) {
+                    shape.format = vk::Format::R32G32_SFLOAT;
+                    shape.half_convert = false;
+                }
+            }
         }
         let linear = texture_filter_linear(texture, shape.levels)
             && linear_filter_supported(device, shape.format);
@@ -2311,24 +2359,19 @@ impl GxmSceneRenderer {
             ));
             return Err(IneligibleReason::Texture.into());
         }
-        // A mip chain the device can blit is generated on
-        // the GPU from level 0 at upload: building it on
-        // the CPU in planning was the chain's whole plan
-        // cost on a title whose declared levels had just
-        // started reaching this backend (22 misses a chain,
-        // 158ms of texture plan, 32MB staged, against 6
-        // misses and 8MB before the declaration arrived).
-        // The blit filters linearly in the format's own
-        // space - sRGB levels average in linear light, as
-        // the CPU chain's gamma table did - and a format
-        // the device cannot blit linearly keeps the CPU
-        // chain whole.
-        let generate_mips = shape.levels > 1
-            && device.format_features(shape.format).contains(
-                vk::FormatFeatureFlags::BLIT_SRC
-                    | vk::FormatFeatureFlags::BLIT_DST
-                    | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
-            );
+        // Generating the chain on the GPU, where the
+        // device blits it, is what keeps planning cheap:
+        // building it on the CPU in planning was the
+        // chain's whole plan cost on a title whose declared
+        // levels had just started reaching this backend
+        // (22 misses a chain, 158ms of texture plan, 32MB
+        // staged, against 6 misses and 8MB before the
+        // declaration arrived). The blit filters linearly
+        // in the format's own space - sRGB levels average
+        // in linear light, as the CPU chain's gamma table
+        // did, and float levels average in float - and an
+        // RGBA8 format the device cannot blit linearly
+        // keeps the CPU chain whole.
         // The format's own image answer: a cube or float shape the
         // device cannot create refuses here, not at upload.
         let flags = if shape.cube {
@@ -2443,8 +2486,11 @@ impl GxmSceneRenderer {
         // reallocates and copies the whole staging arena
         // again for nearly every miss in a scene.
         // Staging texels: four bytes under the half
-        // respelling, the decoded width otherwise. A mip
-        // chain is RGBA8 alone, so its width never halves.
+        // respelling, the decoded width otherwise. That
+        // is also the image's texel width in every
+        // spelling, so the chain accounting below prices
+        // a half-respelled chain at four bytes a texel,
+        // not the decoded eight.
         let staging_bpt = if shape.half_convert {
             4
         } else {
@@ -2475,7 +2521,7 @@ impl GxmSceneRenderer {
             .map(|level| {
                 (texture.width >> level).max(1) as usize
                     * (texture.height >> level).max(1) as usize
-                    * shape.bytes_per_texel
+                    * staging_bpt
             })
             .sum();
         if shape.levels > 1 && !generate_mips {

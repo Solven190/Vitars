@@ -364,6 +364,11 @@ pub struct RenderSceneBuilder {
     /// the bytes is O(n) but sequential, and it replaces an allocation plus an expansion of
     /// three times the size.
     index_cache: crate::fasthash::FxHashMap<IndexKey, (Arc<[u8]>, Arc<[u8]>)>,
+    /// Guest state this builder hands the renderer
+    /// unapplied, counted per built draw and logged
+    /// aggregated over a window of scenes: see
+    /// `silent_state`.
+    silent_state: super::silent_state::SilentStateWindow,
 }
 
 /// What an expanded index buffer is a function of - see `RenderSceneBuilder::index_cache`.
@@ -1205,6 +1210,7 @@ impl RenderSceneBuilder {
             encode_deferred: Vec::new(),
             last_empty: None,
             index_cache: Default::default(),
+            silent_state: Default::default(),
         }
     }
 
@@ -2362,6 +2368,17 @@ impl RenderSceneBuilder {
             // the REST of the body, and on this title it is the whole of `build`.
             drop(_body);
             let _record = crate::perf::scope(crate::perf::Phase::BuildRecord);
+            // The state this draw carries unapplied,
+            // counted where the draw is built whole: a
+            // dropped draw renders nothing and counts
+            // nothing. See `silent_state`.
+            self.silent_state.count_draw(
+                &d.render_state,
+                d.textures
+                    .iter()
+                    .chain(d.vertex_textures.iter())
+                    .map(|t| (t.u_addr_mode, t.v_addr_mode)),
+            );
             draws.push(GxmDraw {
                 space: to_draw_space(&interp.space),
                 vertices,
@@ -2444,6 +2461,9 @@ impl RenderSceneBuilder {
         };
         BUILD_WORK.lock().unwrap().add(&work);
         tally.report_if_total(&mut self.last_empty);
+        if let Some(line) = self.silent_state.finish_scene() {
+            tracing::info!(target: "vitars::gxm", "{line}");
+        }
         // Carry where this scene draws to, so a renderer can keep the result addressable
         // for a later pass that samples it (see `RttTarget`).
         if let Some(c) = scene.color.as_ref() {
