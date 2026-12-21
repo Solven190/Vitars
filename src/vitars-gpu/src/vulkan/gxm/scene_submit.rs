@@ -1552,7 +1552,6 @@ impl GxmSceneRenderer {
             res.cached_textures[index] = true;
             let evicted = self.state.textures.insert(
                 key,
-                std::mem::take(&mut texture.source),
                 texture.source_len,
                 texture.source_id.take(),
                 texture.upload_bytes,

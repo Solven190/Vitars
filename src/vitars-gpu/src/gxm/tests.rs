@@ -795,7 +795,7 @@ mod dest_geom_gate_tests {
 /// averages plain either way.
 #[cfg(test)]
 mod mip_gamma_tests {
-    use super::build_mip_chain;
+    use super::{build_mip_chain, build_mip_chain_into};
 
     #[test]
     fn a_gamma_mip_level_averages_in_linear_space() {
@@ -835,6 +835,23 @@ mod mip_gamma_tests {
         level0[8..12].copy_from_slice(&[255, 255, 255, 255]);
         let (chain, _) = build_mip_chain(3, 1, 1, &level0, true, u32::MAX);
         assert_eq!(&chain[12..16], [156, 156, 156, 85]);
+    }
+
+    #[test]
+    fn a_chain_built_into_staging_matches_the_fresh_vector() {
+        // The miss path appends the chain onto a staging
+        // arena that already holds earlier uploads: the
+        // appended bytes must be the fresh chain's exactly,
+        // prefix untouched, odd extents and gamma included.
+        for (w, h, gamma) in [(5, 3, false), (5, 3, true), (16, 16, true), (1, 7, false)] {
+            let level0: Vec<u8> = (0..w * h * 4).map(|i| (i * 37 % 251) as u8).collect();
+            let (fresh, levels) = build_mip_chain(w, h, 1, &level0, gamma, u32::MAX);
+            let mut staging = vec![0xAB; 13];
+            let into_levels = build_mip_chain_into(&mut staging, w, h, 1, &level0, gamma, u32::MAX);
+            assert_eq!(into_levels, levels);
+            assert_eq!(&staging[..13], [0xAB; 13]);
+            assert_eq!(&staging[13..], fresh.as_slice());
+        }
     }
 
     #[test]

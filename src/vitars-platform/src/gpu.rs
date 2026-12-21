@@ -609,6 +609,14 @@ impl Texels {
         self.0.ready.get().map_or(0, |v| v.len())
     }
 
+    /// The decoded bytes if they already exist, without
+    /// forcing the decode: a content compare against a
+    /// held decode reads these instead of keeping a second
+    /// copy of the same immutable bytes beside the handle.
+    pub fn resident_bytes(&self) -> Option<&[u8]> {
+        self.0.ready.get().map(Vec::as_slice)
+    }
+
     /// Whether both handles name the one decode: the bytes are
     /// immutable once produced, so identity proves equality
     /// without comparing a whole texture.

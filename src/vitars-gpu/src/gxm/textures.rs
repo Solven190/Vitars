@@ -342,6 +342,26 @@ pub(crate) fn build_mip_chain(
     srgb: bool,
     max_levels: u32,
 ) -> (Vec<u8>, u32) {
+    let mut out = Vec::new();
+    let levels = build_mip_chain_into(&mut out, w, h, layers, level0, srgb, max_levels);
+    (out, levels)
+}
+
+/// [`build_mip_chain`] appended onto `out` instead of a
+/// fresh vector: the direct-Vulkan miss path builds the
+/// chain straight into its staging arena, so the chain
+/// crosses host memory once, not once into a temporary
+/// and again into staging. Bytes and level offsets from
+/// the append point are the fresh vector's exactly.
+pub(crate) fn build_mip_chain_into(
+    out: &mut Vec<u8>,
+    w: u32,
+    h: u32,
+    layers: u32,
+    level0: &[u8],
+    srgb: bool,
+    max_levels: u32,
+) -> u32 {
     // Capped at the guest's declared levels where the
     // caller names them: see `mip_chain_cap`.
     let levels = (32 - w.max(h).max(1).leading_zeros()).min(max_levels.max(1));
@@ -357,7 +377,7 @@ pub(crate) fn build_mip_chain(
         }
         total
     };
-    let mut out = Vec::with_capacity(chain_bytes(w, h) * layers as usize);
+    out.reserve(chain_bytes(w, h) * layers as usize);
     for layer in 0..layers as usize {
         let base = layer * layer_texels * 4;
         out.extend_from_slice(&level0[base..base + layer_texels * 4]);
@@ -407,7 +427,7 @@ pub(crate) fn build_mip_chain(
             sh = dh;
         }
     }
-    (out, levels)
+    levels
 }
 
 /// The SLOT an uploaded texture belongs to: the guest texture it came from, bound the way
@@ -731,11 +751,21 @@ pub(super) fn upload_gxp_texture(
     // meaningless in exactly the way averaging depths is.
     // The SAME predicate the budget uses - see `uploaded_texture_bytes` for why they share
     // one function rather than each writing it out.
-    let data = replicate(&data, repeat).into_owned();
+    // No owned copy of level 0 on the ordinary path: the
+    // chain builder reads the borrowed decode directly,
+    // and a level-0-only upload hands the borrow over.
+    // Only the replicating cube-dummy shape materialises
+    // its repeated faces first, as before.
     let (data, mip_level_count) = if !mips_for_texture(t) {
-        (data, 1)
+        (replicate(&data, repeat), 1)
+    } else if repeat == 1 {
+        let (chain, levels) = build_mip_chain(w, h, layers, &data, t.gamma, mip_chain_cap(t));
+        (std::borrow::Cow::Owned(chain), levels)
     } else {
-        build_mip_chain(w, h, layers, &data, t.gamma, mip_chain_cap(t))
+        let replicated = replicate(&data, repeat).into_owned();
+        let (chain, levels) =
+            build_mip_chain(w, h, layers, &replicated, t.gamma, mip_chain_cap(t));
+        (std::borrow::Cow::Owned(chain), levels)
     };
     // Count the bytes that ACTUALLY cross into the driver, mips included. The decoder's
     // output is the level-0 size; the mip chain adds a third more, and a tally taken from

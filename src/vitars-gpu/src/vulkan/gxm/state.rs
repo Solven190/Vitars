@@ -1039,15 +1039,14 @@ pub(super) struct PlannedTexture {
     pub(super) layers: u32,
     pub(super) cube: bool,
     pub(super) format: vk::Format,
-    /// Level-0 decoded bytes, kept so a dedupe hit is verified against
-    /// the actual pixels rather than trusting the texture key alone.
-    /// Empty for a depth conversion, whose dedupe names its spec
-    /// and source image instead.
-    pub(super) source: Vec<u8>,
     pub(super) source_len: usize,
-    /// The decode `source` came from, when it came from one:
-    /// a repeat bind of the same decode dedupes by identity
-    /// instead of comparing the whole texture again.
+    /// The decode this image uploads, when it uploads one:
+    /// a repeat bind of the same decode dedupes by identity,
+    /// and its resident bytes verify a dedupe hit against
+    /// the actual pixels instead of trusting the texture
+    /// key alone, so no second copy of level 0 is kept.
+    /// `None` for a conversion, whose dedupe names its
+    /// spec and source image instead.
     pub(super) source_id: Option<Texels>,
     pub(super) copies: Vec<PlannedCopy>,
     /// The retained depth-stencil surface this image is converted
@@ -1062,8 +1061,8 @@ pub(super) struct PlannedTexture {
     /// texel, which are never retained.
     pub(super) cache_key: Option<TextureCacheKey>,
     /// The retained image and view a cache hit samples
-    /// instead of uploading: `source` and `copies` are then
-    /// empty, and the image rests in shader-read-only layout.
+    /// instead of uploading: `copies` is then empty, and
+    /// the image rests in shader-read-only layout.
     pub(super) cached: Option<(vk::Image, vk::ImageView)>,
     /// A retained colour image bound directly: `cached`
     /// names it, it rests in transfer-source layout rather
@@ -1345,7 +1344,17 @@ pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> Plan
     if let Some(index) = planned
         .textures
         .iter()
-        .position(|texture| texture.cube == cube && texture.width == 1 && texture.source == [0; 4])
+        .position(|texture| {
+            texture.cube == cube
+                && texture.width == 1
+                && texture.height == 1
+                && texture.source_len == 4
+                && texture.source_id.is_none()
+                && texture.cache_key.is_none()
+                && texture.cached.is_none()
+                && texture.depth_sample.is_none()
+                && texture.colour_sample.is_none()
+        })
     {
         return Ok(index);
     }
@@ -1369,7 +1378,6 @@ pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> Plan
         layers,
         cube,
         format: vk::Format::R8G8B8A8_UNORM,
-        source: vec![0; 4],
         source_len: 4,
         source_id: None,
         copies,

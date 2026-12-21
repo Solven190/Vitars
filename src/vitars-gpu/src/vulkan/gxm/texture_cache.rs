@@ -53,12 +53,14 @@ impl CachedTextureImage {
 
 struct Entry<T> {
     key: TextureCacheKey,
-    source: Vec<u8>,
     source_len: usize,
-    /// The decode `source` came from, kept alive so its
+    /// The decode this image uploaded, kept alive so its
     /// identity can never be recycled by another decode:
     /// a repeat bind of the same decode hits by identity
-    /// instead of comparing the whole texture each scene.
+    /// instead of comparing the whole texture each scene,
+    /// and its resident bytes answer the content compare
+    /// a different decode owes, so no second copy of
+    /// level 0 is retained beside the handle.
     source_id: Option<Texels>,
     bytes: u64,
     last_used: u64,
@@ -115,8 +117,11 @@ impl<T> TextureCache<T> {
         }
         let bytes: &[u8] = source;
         slots.iter().rev().copied().find(|&index| {
-            let entry = &self.entries[index];
-            !entry.source.is_empty() && entry.source == bytes
+            self.entries[index]
+                .source_id
+                .as_ref()
+                .and_then(Texels::resident_bytes)
+                .is_some_and(|held| !held.is_empty() && held == bytes)
         })
     }
 
@@ -175,7 +180,6 @@ impl<T> TextureCache<T> {
     pub(super) fn insert(
         &mut self,
         key: TextureCacheKey,
-        source: Vec<u8>,
         source_len: usize,
         source_id: Option<Texels>,
         upload_bytes: u64,
@@ -187,7 +191,8 @@ impl<T> TextureCache<T> {
         }
         let mut evicted = Vec::new();
         // The upload already materialised these bytes, so
-        // the replace check compares them directly.
+        // the replace check compares the resident decodes
+        // directly, forcing neither.
         let slots = self.index.get(&key).cloned().unwrap_or_default();
         let replaced = slots
             .iter()
@@ -199,11 +204,14 @@ impl<T> TextureCache<T> {
                 }
             })
             .or_else(|| {
+                let wanted = source_id.as_ref().and_then(Texels::resident_bytes);
                 slots.iter().copied().find(|&index| {
-                    let entry = &self.entries[index];
-                    !entry.source.is_empty()
-                        && !source.is_empty()
-                        && entry.source == source
+                    let held = self.entries[index]
+                        .source_id
+                        .as_ref()
+                        .and_then(Texels::resident_bytes);
+                    matches!((held, wanted), (Some(held), Some(wanted))
+                        if !held.is_empty() && held == wanted)
                 })
             });
         if let Some(index) = replaced {
@@ -220,7 +228,6 @@ impl<T> TextureCache<T> {
             .push(self.entries.len());
         self.entries.push(Entry {
             key,
-            source,
             source_len,
             source_id,
             bytes,
@@ -271,12 +278,12 @@ mod tests {
     #[test]
     fn lookup_verifies_the_bytes_not_the_key_alone() {
         let mut cache = TextureCache::new(1024);
-        assert!(cache.insert(key(1), vec![7; 16], 16, None, 16, "a").is_empty());
+        assert!(cache.insert(key(1), 16, Some(Texels::ready(vec![7; 16])), 16, "a").is_empty());
         assert_eq!(cache.lookup(key(1), &Texels::ready(vec![7; 16])), Some((&"a", 16)));
         // Same key, changed pixels: no hit, and the new
         // content is retained beside the old.
         assert_eq!(cache.lookup(key(1), &Texels::ready(vec![8; 16])), None);
-        assert!(cache.insert(key(1), vec![8; 16], 16, None, 16, "b").is_empty());
+        assert!(cache.insert(key(1), 16, Some(Texels::ready(vec![8; 16])), 16, "b").is_empty());
         assert_eq!(cache.lookup(key(1), &Texels::ready(vec![7; 16])), Some((&"a", 16)));
         assert_eq!(cache.lookup(key(1), &Texels::ready(vec![8; 16])), Some((&"b", 16)));
         // Same pixels under another shape: no hit.
@@ -291,7 +298,7 @@ mod tests {
         let decode = Texels::ready(vec![7; 16]);
         assert!(
             cache
-                .insert(key(1), vec![7; 16], 16, Some(decode.clone()), 16, "a")
+                .insert(key(1), 16, Some(decode.clone()), 16, "a")
                 .is_empty()
         );
         // The same decode hits by identity; a different
@@ -309,12 +316,12 @@ mod tests {
         let rebuilt = Texels::lazy_with_id(41, || vec![9; 16]);
         assert!(
             cache
-                .insert(key(2), vec![7; 16], 16, None, 16, "old")
+                .insert(key(2), 16, Some(Texels::ready(vec![7; 16])), 16, "old")
                 .is_empty()
         );
         assert!(
             cache
-                .insert(key(2), vec![9; 16], 16, Some(first), 16, "new")
+                .insert(key(2), 16, Some(first), 16, "new")
                 .is_empty()
         );
         assert_eq!(cache.lookup(key(2), &rebuilt), Some((&"new", 16)));
@@ -326,7 +333,7 @@ mod tests {
         let first = Texels::lazy_with_id(77, || vec![9; 16]);
         assert!(
             cache
-                .insert(key(1), vec![9; 16], 16, Some(first), 16, "a")
+                .insert(key(1), 16, Some(first), 16, "a")
                 .is_empty()
         );
         // The rebuilt decode panics if read: an identity
@@ -346,11 +353,11 @@ mod tests {
     fn eviction_is_least_recently_used_under_the_cap() {
         // Each entry counts 32 bytes; the cap holds two.
         let mut cache = TextureCache::new(64);
-        assert!(cache.insert(key(1), vec![1; 16], 16, None, 16, 1).is_empty());
-        assert!(cache.insert(key(2), vec![2; 16], 16, None, 16, 2).is_empty());
+        assert!(cache.insert(key(1), 16, Some(Texels::ready(vec![1; 16])), 16, 1).is_empty());
+        assert!(cache.insert(key(2), 16, Some(Texels::ready(vec![2; 16])), 16, 2).is_empty());
         // Touching the first makes the second the eviction.
         assert_eq!(cache.lookup(key(1), &Texels::ready(vec![1; 16])), Some((&1, 16)));
-        assert_eq!(cache.insert(key(3), vec![3; 16], 16, None, 16, 3), vec![2]);
+        assert_eq!(cache.insert(key(3), 16, Some(Texels::ready(vec![3; 16])), 16, 3), vec![2]);
         assert_eq!(cache.lookup(key(2), &Texels::ready(vec![2; 16])), None);
         assert_eq!(cache.lookup(key(1), &Texels::ready(vec![1; 16])), Some((&1, 16)));
         assert_eq!(cache.lookup(key(3), &Texels::ready(vec![3; 16])), Some((&3, 16)));
@@ -359,14 +366,14 @@ mod tests {
     #[test]
     fn same_key_contents_survive_removal_of_the_earliest() {
         let mut cache = TextureCache::new(1024);
-        assert!(cache.insert(key(1), vec![1; 16], 16, None, 16, "a").is_empty());
-        assert!(cache.insert(key(2), vec![9; 16], 16, None, 16, "x").is_empty());
-        assert!(cache.insert(key(1), vec![2; 16], 16, None, 16, "b").is_empty());
-        assert!(cache.insert(key(1), vec![3; 16], 16, None, 16, "c").is_empty());
+        assert!(cache.insert(key(1), 16, Some(Texels::ready(vec![1; 16])), 16, "a").is_empty());
+        assert!(cache.insert(key(2), 16, Some(Texels::ready(vec![9; 16])), 16, "x").is_empty());
+        assert!(cache.insert(key(1), 16, Some(Texels::ready(vec![2; 16])), 16, "b").is_empty());
+        assert!(cache.insert(key(1), 16, Some(Texels::ready(vec![3; 16])), 16, "c").is_empty());
         // Replacing the earliest same-key content removes
         // index 0; the later contents must stay reachable.
         assert_eq!(
-            cache.insert(key(1), vec![1; 16], 16, None, 16, "a2"),
+            cache.insert(key(1), 16, Some(Texels::ready(vec![1; 16])), 16, "a2"),
             vec!["a"]
         );
         assert_eq!(cache.lookup(key(1), &Texels::ready(vec![2; 16])), Some((&"b", 16)));
@@ -378,12 +385,12 @@ mod tests {
     fn oversized_and_replaced_entries_come_back() {
         let mut cache = TextureCache::new(64);
         // Too large for the cap alone: returned unretained.
-        assert_eq!(cache.insert(key(1), vec![1; 16], 16, None, 100, 1), vec![1]);
+        assert_eq!(cache.insert(key(1), 16, Some(Texels::ready(vec![1; 16])), 100, 1), vec![1]);
         assert_eq!(cache.lookup(key(1), &Texels::ready(vec![1; 16])), None);
         // Reinserting the same key and bytes replaces the
         // old payload instead of doubling the accounting.
-        assert!(cache.insert(key(2), vec![2; 16], 16, None, 16, 2).is_empty());
-        assert_eq!(cache.insert(key(2), vec![2; 16], 16, None, 16, 3), vec![2]);
+        assert!(cache.insert(key(2), 16, Some(Texels::ready(vec![2; 16])), 16, 2).is_empty());
+        assert_eq!(cache.insert(key(2), 16, Some(Texels::ready(vec![2; 16])), 16, 3), vec![2]);
         assert_eq!(cache.lookup(key(2), &Texels::ready(vec![2; 16])), Some((&3, 16)));
         assert_eq!(cache.drain(), vec![3]);
         assert_eq!(cache.lookup(key(2), &Texels::ready(vec![2; 16])), None);

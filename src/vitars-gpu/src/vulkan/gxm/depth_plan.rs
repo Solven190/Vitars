@@ -220,7 +220,6 @@ impl GxmSceneRenderer {
             layers: 1,
             cube: false,
             format,
-            source: Vec::new(),
             source_len: 0,
             source_id: None,
             copies: Vec::new(),

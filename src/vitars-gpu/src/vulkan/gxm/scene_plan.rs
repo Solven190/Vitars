@@ -1693,7 +1693,6 @@ impl GxmSceneRenderer {
                 layers: 1,
                 cube: false,
                 format: sample_format,
-                source: Vec::new(),
                 source_len: 0,
                 source_id: None,
                 copies: Vec::new(),
@@ -1897,7 +1896,6 @@ impl GxmSceneRenderer {
                 layers: 1,
                 cube: false,
                 format: sample_format,
-                source: Vec::new(),
                 source_len: 0,
                 source_id: None,
                 copies: Vec::new(),
@@ -2033,9 +2031,18 @@ impl GxmSceneRenderer {
                         _ => false,
                     }
                 });
+            // The held decode's own resident bytes answer
+            // the content compare: they are the immutable
+            // level 0 the planned image uploads, so no
+            // second copy is kept beside the handle. A
+            // held decode not yet resident answers nothing
+            // here rather than forcing its decode.
             let verified = identity_hit
-                || (!planned.textures[index].source.is_empty()
-                    && planned.textures[index].source == texture.rgba.as_slice());
+                || planned.textures[index]
+                    .source_id
+                    .as_ref()
+                    .and_then(Texels::resident_bytes)
+                    .is_some_and(|held| held == texture.rgba.as_slice());
             if verified {
                 if !linear_proof_holds(
                     device,
@@ -2123,7 +2130,6 @@ impl GxmSceneRenderer {
                 layers: shape.layers,
                 cube: shape.cube,
                 format: shape.format,
-                source: Vec::new(),
                 source_len: held_len,
                 source_id: Some(texture.rgba.clone()),
                 copies: Vec::new(),
@@ -2177,20 +2183,49 @@ impl GxmSceneRenderer {
             },
         );
         let staging_start = planned.staging.len();
-        // Reserve the miss's whole upload up front: staging
-        // otherwise doubles through megabytes of copies a
-        // chain. A mip chain is under twice level 0.
-        planned.staging.reserve(if shape.levels > 1 {
+        // Reserve the miss's whole upload up front. A mip
+        // chain is under twice level 0. Growth at least
+        // doubles the capacity: an exact reserve a miss
+        // reallocates and copies the whole staging arena
+        // again for nearly every miss in a scene.
+        let want = if shape.levels > 1 {
             shape.expected_bytes * 2
         } else {
             shape.expected_bytes * shape.layers as usize / shape.faces.max(1) as usize
-        });
+        };
+        if planned.staging.capacity() - planned.staging.len() < want {
+            planned
+                .staging
+                .reserve(want.max(planned.staging.capacity()));
+        }
         // A mip chain is built only for a single RGBA8 face;
         // every other shape uploads its decoded source as
         // stacked layers, one copy per face.
         let mut copies = Vec::with_capacity((shape.levels * shape.layers) as usize);
         if shape.levels > 1 {
-            let (chain, chain_levels) = build_mip_chain(
+            // The chain builds straight into staging at
+            // the alignment each level's copy would have
+            // taken through `arena_push`: every level is
+            // a whole number of texels, so the levels sit
+            // back to back at the same offsets, and the
+            // planning budget refuses at the same size.
+            let base = planned
+                .staging
+                .len()
+                .next_multiple_of(shape.bytes_per_texel.max(1));
+            let chain_bytes: usize = (0..shape.levels)
+                .map(|level| {
+                    (texture.width >> level).max(1) as usize
+                        * (texture.height >> level).max(1) as usize
+                        * shape.bytes_per_texel
+                })
+                .sum();
+            if base + chain_bytes > 512 * 1024 * 1024 {
+                return Err(refuse_err(IneligibleReason::ResourceLimit).into());
+            }
+            planned.staging.resize(base, 0);
+            let chain_levels = build_mip_chain_into(
+                &mut planned.staging,
                 texture.width,
                 texture.height,
                 1,
@@ -2199,24 +2234,19 @@ impl GxmSceneRenderer {
                 shape.levels,
             );
             debug_assert_eq!(chain_levels, shape.levels);
-            let mut cursor = 0usize;
+            debug_assert_eq!(planned.staging.len(), base + chain_bytes);
+            let mut cursor = base;
             for level in 0..shape.levels {
                 let w = (texture.width >> level).max(1);
                 let h = (texture.height >> level).max(1);
-                let bytes = w as usize * h as usize * shape.bytes_per_texel;
-                let offset = arena_push(
-                    &mut planned.staging,
-                    &chain[cursor..cursor + bytes],
-                    shape.bytes_per_texel,
-                )?;
                 copies.push(PlannedCopy {
-                    offset,
+                    offset: cursor as u64,
                     width: w,
                     height: h,
                     level,
                     layer: 0,
                 });
-                cursor += bytes;
+                cursor += w as usize * h as usize * shape.bytes_per_texel;
             }
         } else {
             let face_bytes = shape.expected_bytes / shape.faces as usize;
@@ -2244,7 +2274,6 @@ impl GxmSceneRenderer {
             layers: shape.layers,
             cube: shape.cube,
             format: shape.format,
-            source: if texture.rgba.has_decode_id() { Vec::new() } else { texture.rgba.to_vec() },
             source_len: texture.rgba.len(),
             source_id: Some(texture.rgba.clone()),
             copies,
@@ -2366,7 +2395,6 @@ impl GxmSceneRenderer {
             layers: 1,
             cube: false,
             format: sample_format,
-            source: Vec::new(),
             source_len: 0,
             source_id: None,
             copies: Vec::new(),
