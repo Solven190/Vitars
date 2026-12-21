@@ -2,7 +2,7 @@ use super::*;
 use crate::capture::{BoundTexture, Draw};
 use std::sync::Arc;
 use vitars_platform::gpu::{
-    BlockFamily, BlockFormat, CompressedUpload, TexelSeam,
+    BlockFamily, BlockFormat, CompressedUpload, GuestMips, TexelSeam, Texels,
 };
 
 
@@ -298,6 +298,80 @@ pub fn level_view(t: &BoundTexture, face: u32, level: u32) -> Option<BoundTextur
     })
 }
 
+/// Name a guest mip decode whose length is not the
+/// level's extent, on a doubling cadence. The resize
+/// that follows keeps later levels aligned either way.
+fn report_guest_mip_length_mismatch(got: usize, want: usize) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::warn!(
+            target: "vitars::gxm",
+            "guest mip length mismatch ({n} so far): decoded {got} bytes, level extent {want}; padded or truncated"
+        );
+    }
+}
+
+/// The guest's own levels below level 0, decoded lazily
+/// layer-major, or `None` where the snapshot does not
+/// hold the whole declared chain. Each level decodes
+/// through [`level_view`], so it takes exactly the
+/// decode a level-0 texture of that size would; the
+/// presence check is layout arithmetic alone and the
+/// decode runs only where an uploader reads it, on a
+/// cache miss. A video frame declares one level and
+/// never reaches here.
+pub(super) fn guest_mips(t: &BoundTexture) -> Option<GuestMips> {
+    if t.width == 0 || t.height == 0 || matches!(t.base_format, YUV420P2 | YUV420P3 | YUV422) {
+        return None;
+    }
+    let levels = t
+        .levels
+        .min(t.declared_levels)
+        .min(max_mip_levels(t.width, t.height));
+    if levels < 2 {
+        return None;
+    }
+    for face in 0..t.faces.max(1) {
+        for level in 1..levels {
+            level_view(t, face, level)?;
+        }
+    }
+    let bpt = seam_for_format(t.base_format).bytes_per_texel();
+    let bytes = (1..levels)
+        .map(|level| (t.width >> level).max(1) as usize * (t.height >> level).max(1) as usize * bpt)
+        .sum::<usize>()
+        * t.faces.max(1) as usize;
+    let src = t.clone();
+    Some(GuestMips {
+        levels,
+        bytes,
+        texels: Texels::lazy(move || {
+            let seam = seam_for_format(src.base_format);
+            let bpt = seam.bytes_per_texel();
+            let mut out = Vec::new();
+            for face in 0..src.faces.max(1) {
+                for level in 1..levels {
+                    let view = level_view(&src, face, level).expect("checked above");
+                    let (w, h, mut bytes, _) = decode_texture_seam(&view);
+                    // The uploader's length contract is the
+                    // level's own extent in the seam; a
+                    // decode answering another length pads
+                    // or truncates rather than shifting
+                    // every later level.
+                    let want = (w as usize) * (h as usize) * bpt;
+                    if bytes.len() != want {
+                        report_guest_mip_length_mismatch(bytes.len(), want);
+                    }
+                    bytes.resize(want, 0);
+                    out.extend_from_slice(&bytes);
+                }
+            }
+            out
+        }),
+    })
+}
+
 /// The guest base formats that ARE a WebGPU block format, bit for bit.
 ///
 /// `UBC1`/`UBC2`/`UBC3` are BC1/BC2/BC3 (DXT1/3/5) - the same 4x4 blocks with the same
@@ -567,6 +641,11 @@ pub(super) fn passthrough_source(t: &BoundTexture) -> Option<CompressedUpload> {
     // refusal - there is nothing to fix about it, and a line that fires for every PVRTC texture
     // in the title would bury the refusals that ARE actionable.
     let format = block_format_for(t.base_format)?;
+    // The generated-chain arm ships no guest chain:
+    // declining here lets the transcode generate one.
+    if !guest_levels_rule() {
+        return None;
+    }
     // A PASSTHROUGH THIS ADAPTER CANNOT TAKE IS NOT A PASSTHROUGH, IT IS A DEAD END.
     //
     // The guest's `UBC1/2/3` are BC, and this returned a BC upload for them on EVERY adapter.
@@ -681,23 +760,68 @@ pub(super) fn passthrough_source(t: &BoundTexture) -> Option<CompressedUpload> {
 /// and the power-of-two padding a swizzled level's Morton order runs over. A second
 /// implementation of that addressing is exactly the kind of duplicate that drifts, and its
 /// failure mode is a texture read plausibly out of the wrong bytes.
-/// How many levels the GPU expansion builds for `t`: a full chain, EXCEPT for a texture the guest
-/// gave ONE level - the device has no level 1 for it and reads level 0 whatever the derivatives
-/// say. The same rule the CPU upload applies (`mips_for_texture` in the platform's GXM caches,
-/// whose comment carries the measurement); `VITARS_GXP_MIPS_GUEST_LEVELS=0` is the arm back
-/// for both.
-///
-/// Judged on the DECLARED levels: the snapshot holds level 0 alone whenever no compressed
-/// consumer could ship the guest's chain, and reading the snapshot here made the expansion
-/// single-level for exactly the textures whose declaration asked for a chain.
+/// How many levels the GPU expansion builds for `t`:
+/// the guest's declared chain, capped there because the
+/// device never samples past it. A texture the guest
+/// gave ONE level gets no chain - the device reads
+/// level 0 whatever the derivatives say. The same rule
+/// the CPU upload applies (`mips_for_texture` in the
+/// platform's GXM caches, whose comment carries the
+/// measurement); `VITARS_GXP_MIPS_GUEST_LEVELS=0` is
+/// the arm back to a full generated chain for both.
 pub(super) fn expanded_levels(t: &BoundTexture, w: u32, h: u32) -> u32 {
+    expanded_levels_rule(t.declared_levels, w, h, guest_levels_rule())
+}
+
+/// Whether guest-authored levels are selected
+/// (`VITARS_GXP_MIPS_GUEST_LEVELS=0` generates instead).
+fn guest_levels_rule() -> bool {
     static GUEST_LEVELS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let rule = *GUEST_LEVELS
-        .get_or_init(|| crate::knobs::var("VITARS_GXP_MIPS_GUEST_LEVELS").ok().as_deref() != Some("0"));
-    if rule && t.declared_levels <= 1 {
+    *GUEST_LEVELS
+        .get_or_init(|| crate::knobs::var("VITARS_GXP_MIPS_GUEST_LEVELS").ok().as_deref() != Some("0"))
+}
+
+pub(super) fn expanded_levels_rule(declared: u32, w: u32, h: u32, rule: bool) -> u32 {
+    if !rule {
+        max_mip_levels(w, h)
+    } else if declared <= 1 {
         1
     } else {
+        declared.min(max_mip_levels(w, h))
+    }
+}
+
+/// Chain length a transcode builds: the declared
+/// count where the guest declared levels (the device
+/// never samples past it), else the full chain this
+/// path has always supplied a mipless texture. The
+/// generated-chain arm builds the full chain whole.
+fn transcoded_levels(t: &BoundTexture) -> u32 {
+    transcoded_levels_rule(t.declared_levels, t.width, t.height, guest_levels_rule())
+}
+
+pub(super) fn transcoded_levels_rule(declared: u32, w: u32, h: u32, rule: bool) -> u32 {
+    if rule && declared > 1 {
+        declared.min(max_mip_levels(w, h))
+    } else {
         max_mip_levels(w, h)
+    }
+}
+
+/// Source levels the expansion decodes from the guest:
+/// every snapshotted level up to the chain it builds.
+/// A snapshot that came up short leaves the levels
+/// below it to the box filter, as the CPU path does.
+/// The generated-chain arm decodes level 0 alone.
+fn guest_src_levels(t: &BoundTexture, w: u32, h: u32) -> u32 {
+    guest_src_levels_rule(t.levels, expanded_levels(t, w, h), guest_levels_rule())
+}
+
+pub(super) fn guest_src_levels_rule(snapshot: u32, expanded: u32, rule: bool) -> u32 {
+    if rule {
+        snapshot.min(expanded).max(1)
+    } else {
+        1
     }
 }
 
@@ -720,18 +844,10 @@ pub fn raw_source(t: &BoundTexture) -> Option<vitars_platform::gpu::GpuRawExpand
     let (w, h) = (t.width.max(1), t.height.max(1));
     let swizzled = swizzled_type(t.tex_type);
     let mut src_levels = Vec::new();
-    // LEVEL 0 ONLY, BECAUSE THE CPU PATH THIS REPLACES USES LEVEL 0 ONLY.
-    //
-    // `build_mip_chain` box-filters the whole chain down from the decoded level 0 and never
-    // looks at the guest's own levels; the GPU `halve` shader is that same filter, arithmetic
-    // for arithmetic. Feeding the guest's levels in here instead would produce a DIFFERENT
-    // picture - probably a more faithful one, since the hardware samples exactly those - but
-    // this change is a cost change and has to be bit-identical to be judged as one. The guest's
-    // own mips are a separate question with its own evidence to gather.
-    // (Written as a clamp on the snapshotted level count, which was a constant `0..1`
-    // however many levels the guest has - the clamp never chose anything. Said plainly
-    // instead.)
-    for level in 0..1u32 {
+    // The guest's own levels, decoded by the shader
+    // level for level; only a level the snapshot does
+    // not hold is box-filtered from the one above.
+    for level in 0..guest_src_levels(t, w, h) {
         let l = level_layout(t.base_format, t.tex_type, w, h, level)?;
         let off = level_offset(t.base_format, t.tex_type, w, h, level)?;
         // A level the guest's allocation does not actually reach is not a level - the CPU path
@@ -746,7 +862,11 @@ pub fn raw_source(t: &BoundTexture) -> Option<vitars_platform::gpu::GpuRawExpand
             height: l.height,
             // For an uncompressed level the "block" is one texel, so this carries the ROW
             // STRIDE IN TEXELS, which is what a LINEAR level addresses through.
-            blocks_x: if level == 0 { t.stride / 4 } else { l.width },
+            blocks_x: if level == 0 {
+                t.stride / 4
+            } else {
+                l.stride / 4
+            },
             blocks_y: l.height,
             padded_x: if swizzled {
                 l.width.next_power_of_two()
@@ -810,19 +930,8 @@ pub fn block_source(t: &BoundTexture) -> Option<vitars_platform::gpu::GpuRawExpa
     let (w, h) = (t.width.max(1), t.height.max(1));
     let swizzled = swizzled_type(t.tex_type);
     let mut src_levels = Vec::new();
-    // LEVEL 0 ONLY, AND EVERY LEVEL BELOW IT GENERATED - because that is what the CPU path
-    // this replaces does, and this change is about WHERE the decode runs, nothing else.
-    //
-    // Taking the guest's OWN declared levels here instead would be a quiet change of mip
-    // policy: `decode_texture_rgba8_counted` decodes level 0 and `build_mip_chain` box-filters
-    // the rest, so a texture whose guest chain differs from a generated one would start
-    // sampling differently the moment this path claimed it - visible only as a minified
-    // surface changing, on the device, with nothing to say why. Whether the guest's chain
-    // should be preferred is a real question and it already has a history
-    // (`mips_for_texture`: tried 2026-08-28b and REVERTED); it does not get decided as a side
-    // effect of moving a decode onto the GPU. `raw_source` takes level 0 only for the same
-    // reason.
-    for level in 0..1u32 {
+    // The guest's own levels, as in `raw_source`.
+    for level in 0..guest_src_levels(t, w, h) {
         let l = level_layout(t.base_format, t.tex_type, w, h, level)?;
         let off = level_offset(t.base_format, t.tex_type, w, h, level)?;
         if (off as usize).saturating_add(l.bytes as usize) > t.pixels.len() {
@@ -1091,10 +1200,11 @@ pub(super) fn transcoded_source(
         // NOT resumable, and it does not need to be: a texture whose encode is deferred takes the
         // ordinary RGBA8 path, which decodes exactly these bytes anyway, so the decode is work
         // the frame was going to do either way. Only the ENCODE was ever the 354 ms.
-        let want = max_mip_levels(t.width, t.height);
+        let want = transcoded_levels(t);
+        let src_levels = guest_src_levels(t, t.width, t.height);
         let mut levels: Vec<(u32, u32, Vec<u8>)> = Vec::new();
         for level in 0..want {
-            if level < t.levels
+            if level < src_levels
                 && let Some(view) = level_view(t, 0, level)
             {
                 let (w, h, rgba, seam) = decode_texture_seam(&view);
@@ -1322,7 +1432,7 @@ pub(super) fn gpu_transcode(t: &BoundTexture, force_format: Option<BlockFormat>)
     // its failure mode is a texture decoded plausibly out of the wrong bytes.
     let swizzled = swizzled_type(t.tex_type);
     let mut src_levels = Vec::new();
-    for level in 0..t.levels {
+    for level in 0..guest_src_levels(t, t.width, t.height) {
         let l = level_layout(t.base_format, t.tex_type, t.width, t.height, level)?;
         let off = level_offset(t.base_format, t.tex_type, t.width, t.height, level)?;
         // A level the guest's allocation does not actually reach is not a level. The CPU path
@@ -1353,7 +1463,7 @@ pub(super) fn gpu_transcode(t: &BoundTexture, force_format: Option<BlockFormat>)
     if src_levels.is_empty() {
         return None;
     }
-    let levels = max_mip_levels(t.width, t.height);
+    let levels = transcoded_levels(t);
     report_transcoded(t.base_format, format);
     Some(CompressedUpload {
         format,
@@ -2123,6 +2233,7 @@ pub(super) fn predicted_texture_bytes(
     faces: u32,
     texel: TexelSeam,
     compressed: Option<&CompressedUpload>,
+    guest_levels: u32,
 ) -> usize {
     if let Some(c) = compressed
         && c.format.family() == vitars_platform::gpu::block_family()
@@ -2134,8 +2245,10 @@ pub(super) fn predicted_texture_bytes(
         * (faces.max(1) as usize)
         * texel.bytes_per_texel();
     // The same 4/3 the uploader's own budget uses for a chain it builds, and the same reason:
-    // rounding UP is the safe direction for a budget.
-    if texel == TexelSeam::Rgba8 {
+    // rounding UP is the safe direction for a budget. A
+    // float texture holds a chain only where the guest
+    // authored one.
+    if texel == TexelSeam::Rgba8 || guest_levels > 1 {
         level0 * 4 / 3
     } else {
         level0

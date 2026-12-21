@@ -694,13 +694,7 @@ pub(super) fn decode_texture_pixels(
             *t
         }
         None => {
-            let t = build_texture_template(
-                unit,
-                binding.words,
-                exact_format,
-                byte_stride,
-                vitars_platform::gpu::block_compression_available(),
-            );
+            let t = build_texture_template(unit, binding.words, exact_format, byte_stride);
             if cache.templates.len() >= TEXTURE_TEMPLATE_CAP {
                 // ONLY THE TEMPLATES, and only the coldest quarter of them.
                 //
@@ -1096,16 +1090,11 @@ pub(super) fn report_unexpandable_palette(
 /// because a dropped binding is re-bound every frame like any other and re-deriving the drop is
 /// the same work as re-deriving the answer.
 ///
-/// `compressed_consumer` is whether anything downstream can ship the guest's own compressed
-/// blocks (`vitars_platform::gpu::block_compression_available`, read by the caller so this
-/// stays a pure function of its inputs). It decides how much of the chain is SNAPSHOTTED,
-/// never what the guest declared - see the mip count below.
 pub(super) fn build_texture_template(
     unit: u32,
     words: [u32; 4],
     exact_format: Option<u32>,
     byte_stride: u32,
-    compressed_consumer: bool,
 ) -> Option<TextureTemplate> {
     let [w0, w1, w2, w3] = words;
     let tex_type = (w1 >> 29) & 0x7;
@@ -1178,39 +1167,39 @@ pub(super) fn build_texture_template(
     } else {
         1
     };
-    // THE DECLARED MIP COUNT AND THE SNAPSHOTTED ONE ARE DIFFERENT FACTS.
+    // THE WHOLE DECLARED CHAIN IS SNAPSHOTTED, because
+    // the hardware samples the guest's own levels and a
+    // generated chain is a different picture wherever
+    // the guest authored its levels differently from a
+    // box filter of level 0. `mip_count` is control word
+    // 0 bits 17-20 (`vita::gxm::texword0::MIP_COUNT`),
+    // stored as the count MINUS ONE
+    // (`vita::gxm::mip_count_of_field`), parsed
+    // unconditionally and clamped to the levels the size
+    // can have, because a title that builds its own
+    // words can put anything there.
     //
-    // `mip_count` is control word 0 bits 17-20 (`vita::gxm::texword0::MIP_COUNT`), stored as
-    // the count MINUS ONE (`vita::gxm::mip_count_of_field`). It is parsed UNCONDITIONALLY and
-    // clamped to the levels the size can have, because a title that builds its own words can
-    // put anything there. The declaration is sampler state: it is what tells a renderer that
-    // generates its chain from level 0 whether the device had levels to sample and where they
-    // stopped.
+    // The compare cost is bounded by the dirty map, not
+    // by the chain: revalidation reads one stamp byte
+    // per 4 KB page per scene, and a written range
+    // re-reads only its dirty page runs, so the chain's
+    // extra third adds page stamps, never a per-scene
+    // byte compare of bytes no store touched. Only the
+    // first read and a real change move the chain bytes,
+    // and the retained snapshot grows by that same
+    // third for a texture that declares levels.
     //
-    // How much of that chain is READ is a separate question, and the answer is still "only
-    // what a consumer can use". The chain is ~33% more guest bytes per texture, and those
-    // bytes are re-COMPARED against guest memory once per scene to decide whether the snapshot
-    // is stale - a compare this project has measured at 40% of a frame. The only consumer of
-    // the guest's own levels is the compressed upload path, which cannot box-filter blocks;
-    // the decoded path generates its chain from level 0 and never looks at the rest. So with
-    // no compressed consumer the snapshot is level 0 alone - but the DECLARATION stands.
-    // This used to force the one count to 1 in that case, and since the direct-Vulkan backend
-    // never has a compressed consumer, every texture it sampled declared one level and its
-    // generated mip chain was dead code.
-    //
-    // A strided texture has ONE level either way (its mip-count bits are stride bits) laid
-    // out at its own pitch, which the mip-chain arithmetic knows nothing about.
+    // A strided texture has ONE level either way (its
+    // mip-count bits are stride bits) laid out at its
+    // own pitch, which the mip-chain arithmetic knows
+    // nothing about.
     let max_levels = crate::software_rasterizer::max_mip_levels(width, height);
     let declared_levels = if strided {
         1
     } else {
         crate::vita::gxm::mip_count_of_field((w0 >> 17) & 0xf).clamp(1, max_levels)
     };
-    let snapshot_levels = if compressed_consumer {
-        declared_levels
-    } else {
-        1
-    };
+    let snapshot_levels = declared_levels;
     // The snapshot chain's byte extent, and the level-0 fallback the caller drops to when the
     // guest's allocation turns out not to reach that far. `level_offset` walks every level,
     // which is exactly the sort of per-draw arithmetic this memo exists to stop repeating.
@@ -1231,10 +1220,7 @@ pub(super) fn build_texture_template(
         chain
     };
     // A cube packed at its level-0 size has no room for a chain between its faces, whatever it
-    // declares - so it is read, and sampled, as the level 0 it stores. Judged against the
-    // DECLARED chain, not the snapshot's: with no compressed consumer the snapshot is level 0
-    // and fits by construction, which would let an impossible declaration through to the
-    // renderer as a chain to generate for faces that store none.
+    // declares - so it is read, and sampled, as the level 0 it stores.
     let (declared_levels, snapshot_levels, chain) =
         if faces > 1 && face_bytes < chain_of(declared_levels) {
             (1, 1, level0)

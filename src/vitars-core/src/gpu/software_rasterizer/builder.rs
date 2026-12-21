@@ -1526,6 +1526,7 @@ impl RenderSceneBuilder {
                         g.faces,
                         g.texel,
                         g.compressed.as_ref(),
+                        g.guest_mips.as_ref().map_or(1, |m| m.levels),
                     );
                     e.insert((epoch, bytes));
                     (bytes, true)
@@ -1570,8 +1571,14 @@ impl RenderSceneBuilder {
         let has_compressed = compressed.is_some();
         // What this entry will actually HOLD, priced without forcing the decode - see
         // [`resident_texture_bytes`].
-        let cost =
-            predicted_texture_bytes(width, height, t.faces.max(1), texel, compressed.as_ref());
+        let cost = predicted_texture_bytes(
+            width,
+            height,
+            t.faces.max(1),
+            texel,
+            compressed.as_ref(),
+            t.levels.min(t.declared_levels),
+        );
         self.decode_cache_bytes += cost;
         // The budget, floored at ONE FRAME's working set - see `decode_frame_high`. Eviction
         // is per entry and never takes something this frame has already decoded, because that
@@ -1694,9 +1701,7 @@ impl RenderSceneBuilder {
             }),
             // The guest's own mip DECLARATION, so the uploader can read it rather than assume
             // a chain - see `GxmTexture::levels`. Not `t.levels`: that is how much of the
-            // chain the snapshot holds, which is level 0 alone whenever no compressed
-            // consumer could ship the guest's blocks, and feeding it here is what made
-            // every generated chain on that backend dead.
+            // chain the snapshot holds, which a short read can cut to level 0.
             levels: t.declared_levels,
             mip_filter: t.mip_filter,
             base_format: t.base_format,
@@ -1802,6 +1807,7 @@ impl RenderSceneBuilder {
                     block_source(t)
                 }
             }),
+            guest_mips: guest_mips(t),
         };
         // THE PREVIOUS DECODE OF THIS SAME GUEST TEXTURE IS DROPPED HERE, and the choice
         // between dropping it and merely marking it for eviction was MEASURED, both ways, on

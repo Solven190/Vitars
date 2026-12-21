@@ -2713,9 +2713,8 @@ mod texture_tests {
                     "{w}x{h} was encoded at a reduced size"
                 );
                 assert_eq!(
-                    c.levels,
-                    max_mip_levels(w, h),
-                    "{w}x{h} must carry its whole chain, down to the last level"
+                    c.levels, levels,
+                    "{w}x{h} must carry its declared chain, no level past it"
                 );
                 // And the bytes must actually be there for every level of that full chain - a
                 // correct header over a short buffer is the same defect wearing a disguise.
@@ -3273,10 +3272,9 @@ mod declared_levels_tests {
     use super::*;
 
     /// **THE RENDERER READS THE DECLARATION, NOT THE SNAPSHOT.** A texture whose snapshot
-    /// holds level 0 alone - every texture on a backend with no compressed consumer -
-    /// still declares the guest's mip count to the builder, and two bindings of one image
-    /// differing only in that declaration do not share a decode-cache entry: the second
-    /// would inherit the first binding's chain decision.
+    /// came up short still declares the guest's mip count to the builder, and two bindings
+    /// of one image differing only in that declaration do not share a decode-cache entry:
+    /// the second would inherit the first binding's chain decision.
     #[test]
     fn the_builder_carries_declared_levels_not_snapshotted_ones() {
         let mut t = BoundTexture {
@@ -3315,7 +3313,94 @@ mod declared_levels_tests {
         );
         t.declared_levels = 1;
         let g = builder.texture(&t, &mut work);
-        assert_eq!(g.levels, 1, "a one-level binding of the same image stays one level");
+        assert_eq!(
+            g.levels, 1,
+            "a one-level binding of the same image stays one level"
+        );
         assert_eq!(g.raw.as_ref().map(|r| r.levels), Some(1));
+    }
+    /// Guest levels decode as authored, level for
+    /// level, and the GPU expansion plan names every
+    /// one as a source level instead of generating.
+    #[test]
+    fn guest_levels_decode_as_authored() {
+        // 8x8 linear U8U8U8U8, four declared levels,
+        // each a solid colour the box filter of level 0
+        // (red) could never produce below it.
+        let colours = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 0, 255],
+        ];
+        let mut pixels = vec![0u8; 256 + 128 + 64 + 32];
+        let mut at = 0usize;
+        for (level, colour) in colours.iter().enumerate() {
+            let (w, h) = (8 >> level, 8 >> level);
+            for y in 0..h {
+                for x in 0..w {
+                    let off = at + y * 32 + x * 4;
+                    pixels[off..off + 4].copy_from_slice(colour);
+                }
+            }
+            at += 32 * h;
+        }
+        let t = BoundTexture {
+            pixels_id: crate::capture::next_pixels_id(),
+            unit: 0,
+            base_format: 0x0c,
+            swizzle: 0,
+            tex_type: 3,
+            width: 8,
+            height: 8,
+            stride: 32,
+            faces: 1,
+            face_bytes: pixels.len() as u32,
+            levels: 4,
+            declared_levels: 4,
+            data_addr: 0x2000,
+            pixels: Arc::from(pixels),
+            u_addr_mode: 0,
+            v_addr_mode: 0,
+            lod_bias: 0,
+            lod_min: 0,
+            min_filter: 1,
+            mag_filter: 1,
+            mip_filter: 1,
+            gamma: 0,
+            yuv_profile: 0,
+        };
+        let mut builder = RenderSceneBuilder::new();
+        let mut work = BuildWork::default();
+        let g = builder.texture(&t, &mut work);
+        let mips = g.guest_mips.as_ref().expect("guest chain");
+        assert_eq!(mips.levels, 4);
+        assert_eq!(mips.bytes, (16 + 4 + 1) * 4);
+        assert_eq!(&mips.texels[..64], [0, 255, 0, 255].repeat(16).as_slice());
+        assert_eq!(&mips.texels[64..80], [0, 0, 255, 255].repeat(4).as_slice());
+        assert_eq!(&mips.texels[80..84], &[255, 255, 0, 255]);
+        assert_eq!(
+            g.raw.as_ref().map(|r| r.src_levels.len()),
+            Some(4),
+            "the expansion decodes the guest levels"
+        );
+    }
+
+    /// `VITARS_GXP_MIPS_GUEST_LEVELS=0` restores the
+    /// generated chain: level 0 alone is decoded from
+    /// the guest and the full chain is built from it,
+    /// whatever the guest declared or snapshotted.
+    #[test]
+    fn guest_levels_knob_off_generates_the_chain() {
+        // 16x16 declares three levels; the full chain is five.
+        assert_eq!(expanded_levels_rule(3, 16, 16, true), 3);
+        assert_eq!(expanded_levels_rule(3, 16, 16, false), 5);
+        assert_eq!(expanded_levels_rule(1, 16, 16, true), 1);
+        assert_eq!(expanded_levels_rule(1, 16, 16, false), 5);
+        assert_eq!(transcoded_levels_rule(3, 16, 16, true), 3);
+        assert_eq!(transcoded_levels_rule(3, 16, 16, false), 5);
+        assert_eq!(guest_src_levels_rule(3, 3, true), 3);
+        assert_eq!(guest_src_levels_rule(3, 5, false), 1);
+        assert_eq!(guest_src_levels_rule(1, 3, true), 1);
     }
 }

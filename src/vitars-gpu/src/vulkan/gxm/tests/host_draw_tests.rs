@@ -264,6 +264,45 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         "mip staging bytes"
     );
 
+    // Guest-authored levels upload as written, never
+    // regenerated from level 0: level 0 is red, the
+    // guest's level 1 green and level 2 blue, and the
+    // LOD floor pins the sample to level 2. A generated
+    // chain reads red there. Staging carries every
+    // level (16 + 8 + 4 bytes) even where the device
+    // blits, because the bytes are the guest's.
+    let mut guest = textured_draw(2, 0.0, 1.0);
+    {
+        let gxp = guest.gxp.as_mut().expect("gxp");
+        gxp.viewport = [0.5, 0.5, 0.5, -0.5, 0.5, 0.5];
+        let tex = &mut Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.key = 0x600d;
+        tex.width = 4;
+        tex.rgba = Texels::ready([255, 0, 0, 255].repeat(4));
+        tex.guest_mips = Some(GuestMips {
+            levels: 3,
+            bytes: 12,
+            texels: Texels::ready([[0, 255, 0, 255].repeat(2), vec![0, 0, 255, 255]].concat()),
+        });
+        tex.min_filter_linear = true;
+        tex.levels = 3;
+        tex.mip_filter = 1;
+        tex.lod_min = 2;
+    }
+    guest.viewport = guest.gxp.as_ref().expect("gxp").viewport;
+    let staged_before = renderer.state.texture_upload_bytes;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![guest]), clear)
+            .expect("guest mip scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [0, 0, 255, 255], "guest level 2");
+    assert_eq!(
+        renderer.state.texture_upload_bytes - staged_before,
+        28,
+        "guest mip staging bytes"
+    );
+
     // Orientation: a guest triangle in the top-left NDC quadrant
     // lands top-left under the ordinary negative yScale and
     // bottom-left when yScale is positive.

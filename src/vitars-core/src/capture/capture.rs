@@ -279,20 +279,16 @@ pub struct BoundTexture {
     /// and level-0-alone is the "distant road reads as white speckle" failure
     /// ([[vitars-textures-need-mips]]).
     ///
-    /// 1 when the guest declared no mips, when no compressed consumer can ship the chain
-    /// (the decoded path generates its own, so the guest bytes would be re-compared every
-    /// scene for no reader), when the read of the fuller chain failed (a texture whose
-    /// allocation genuinely ends after level 0 - reported, never assumed), or for a CUBE
-    /// map packed at its level-0 size. What the guest DECLARED is [`Self::declared_levels`];
-    /// the two are different facts and neither may stand in for the other.
+    /// The declared count, except 1 when the guest declared no mips, when the read of the
+    /// fuller chain failed (a texture whose allocation genuinely ends after level 0 -
+    /// reported, never assumed), or for a CUBE map packed at its level-0 size. What the
+    /// guest DECLARED is [`Self::declared_levels`]; the two are different facts and
+    /// neither may stand in for the other.
     pub levels: u32,
     /// Mip levels the guest's control words declare, counting level 0, clamped to the size.
     ///
-    /// Sampler state, not a statement about `pixels`: it is what tells a renderer that
-    /// generates its chain from level 0 whether the device had levels to sample and where
-    /// they stopped. It used to be forced to 1 whenever the chain was not snapshotted,
-    /// which on the direct-Vulkan backend (no compressed consumer, ever) made every
-    /// texture single-level and the generated chain dead code.
+    /// Sampler state, not a statement about `pixels`: it is what tells a renderer whether
+    /// the device had levels to sample and where they stopped.
     pub declared_levels: u32,
     pub data_addr: u32,
     /// The raw guest bytes of the texture, exactly as laid out in guest memory.

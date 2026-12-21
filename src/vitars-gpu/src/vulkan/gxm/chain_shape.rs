@@ -730,6 +730,7 @@ fn target_tight_descriptor(target: &RttTarget) -> GxmTexture {
         compressed: None,
         raw: None,
         planar_yuv: None,
+        guest_mips: None,
     }
 }
 

@@ -14,7 +14,7 @@ fn words(tex_type: u32, mag: u32, min_bits: u32) -> [u32; 4] {
 #[test]
 fn a_strided_texture_takes_its_recorded_byte_stride() {
     let fmt = Some(0x0c00_0000);
-    let t = build_texture_template(0, words(6, 1, 0), fmt, 2048, false).expect("template");
+    let t = build_texture_template(0, words(6, 1, 0), fmt, 2048).expect("template");
     assert_eq!(t.stride, 2048, "the recorded pitch");
     assert!(
         t.read_len >= 2048 * 63 + 128 * 4,
@@ -22,10 +22,10 @@ fn a_strided_texture_takes_its_recorded_byte_stride() {
         t.read_len
     );
     // With no recorded stride it falls back to the width-derived pitch, as before.
-    let t0 = build_texture_template(0, words(6, 1, 0), fmt, 0, false).expect("template");
+    let t0 = build_texture_template(0, words(6, 1, 0), fmt, 0).expect("template");
     assert_eq!(t0.stride, 128 * 4);
     // A NON-strided texture ignores a stray recorded stride.
-    let lin = build_texture_template(0, words(3, 1, 0), fmt, 2048, false).expect("template");
+    let lin = build_texture_template(0, words(3, 1, 0), fmt, 2048).expect("template");
     assert_eq!(lin.stride, 128 * 4);
 }
 
@@ -138,31 +138,16 @@ fn words_declaring(declared: u32) -> [u32; 4] {
     w
 }
 
-/// **THE GUEST'S DECLARED MIP COUNT IS NOT THE SNAPSHOT'S.** With no compressed consumer
-/// (the direct-Vulkan backend, which uploads decoded RGBA and generates its chain), the
-/// chain bytes are not read - `read_len` is level 0 alone, so the per-scene compare does
-/// not pay for them - but the declaration itself must survive, because it is the only
-/// fact that tells the renderer to generate a chain at all. Forcing it to 1 here made
-/// every Vulkan texture single-level however many levels the guest declared.
+/// **THE WHOLE DECLARED CHAIN IS SNAPSHOTTED.** The
+/// hardware samples the guest's own levels, so every
+/// backend reads them; revalidation is bounded by the
+/// dirty-page stamps, not by the chain bytes. The
+/// level-0 fallback extent stays beside it for a read
+/// that comes up short.
 #[test]
-fn declared_mip_levels_survive_a_level_zero_snapshot() {
+fn the_declared_chain_is_snapshotted_whole() {
     let fmt = Some(0x0c00_0000);
-    let level0 = 128 * 64 * 4;
-    let t = build_texture_template(0, words_declaring(5), fmt, 0, false).expect("template");
-    assert_eq!(t.declared_levels, 5, "the guest's declaration is parsed");
-    assert_eq!(t.snapshot_levels, 1, "but only level 0 is snapshotted");
-    assert_eq!(t.read_len, level0, "and only level 0 is read");
-    assert_eq!(t.level0_read_len, level0);
-    assert_eq!(t.face_bytes, level0);
-}
-
-/// **A COMPRESSED CONSUMER STILL SNAPSHOTS THE WHOLE DECLARED CHAIN.** The passthrough
-/// cannot box-filter blocks, so the guest's own levels are the only chain it can ship;
-/// decoupling the declaration must not shrink that read.
-#[test]
-fn a_compressed_consumer_snapshots_the_declared_chain() {
-    let fmt = Some(0x0c00_0000);
-    let t = build_texture_template(0, words_declaring(5), fmt, 0, true).expect("template");
+    let t = build_texture_template(0, words_declaring(5), fmt, 0).expect("template");
     assert_eq!(t.declared_levels, 5);
     assert_eq!(t.snapshot_levels, 5);
     // 128x64, 64x32, 32x16, 16x8, 8x4 at four bytes a texel.
@@ -178,13 +163,16 @@ fn a_compressed_consumer_snapshots_the_declared_chain() {
 #[test]
 fn the_declared_mip_count_is_clamped_to_the_size() {
     let fmt = Some(0x0c00_0000);
-    let t = build_texture_template(0, words_declaring(13), fmt, 0, false).expect("template");
+    let t = build_texture_template(0, words_declaring(13), fmt, 0).expect("template");
     assert_eq!(t.declared_levels, 8);
-    assert_eq!(t.snapshot_levels, 1);
+    assert_eq!(t.snapshot_levels, 8);
     let mut w = words_declaring(1);
     w[0] |= 0xf << 17;
-    let t = build_texture_template(0, w, fmt, 0, false).expect("template");
-    assert_eq!(t.declared_levels, 1, "a zero-decoding field still has level 0");
+    let t = build_texture_template(0, w, fmt, 0).expect("template");
+    assert_eq!(
+        t.declared_levels, 1,
+        "a zero-decoding field still has level 0"
+    );
 }
 
 /// **A STRIDED TEXTURE DECLARES ONE LEVEL**: its mip-count bits are stride bits, so
@@ -194,22 +182,21 @@ fn a_strided_texture_declares_one_level() {
     let fmt = Some(0x0c00_0000);
     let mut w = words(6, 1, 0);
     w[0] |= 4 << 17;
-    let t = build_texture_template(0, w, fmt, 2048, false).expect("template");
+    let t = build_texture_template(0, w, fmt, 2048).expect("template");
     assert_eq!(t.declared_levels, 1);
     assert_eq!(t.snapshot_levels, 1);
 }
 
 /// **A CUBE PACKED AT ITS LEVEL-0 SIZE DECLARES ONE LEVEL.** A 16x16 cube's faces sit
 /// one level apart, so there is no room between them for the chain its control word
-/// claims; the layout is the evidence and the declaration does not override it. This
-/// holds with no compressed consumer too, where the snapshot alone would not reveal it.
+/// claims; the layout is the evidence and the declaration does not override it.
 #[test]
 fn a_packed_cube_declares_one_level() {
     let fmt = Some(0x0c00_0000);
     // CUBE (type 2) stores log2 sizes: 4,4 is 16x16. Declares five levels.
     let w0 = (1 << 12) | (4 << 17);
     let w1 = (2 << 29) | (0x0c << 24) | (4 << 16) | 4;
-    let t = build_texture_template(0, [w0, w1, 0x1000, 0], fmt, 0, false).expect("template");
+    let t = build_texture_template(0, [w0, w1, 0x1000, 0], fmt, 0).expect("template");
     assert_eq!((t.width, t.height, t.faces), (16, 16, 6));
     assert_eq!(t.declared_levels, 1);
     assert_eq!(t.snapshot_levels, 1);

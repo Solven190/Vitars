@@ -75,10 +75,9 @@ use vitars_platform::gpu::{
 use crate::gpu_state::{self_window_sampling, self_window_scene_start};
 use crate::gxm::{
     ClipStats, DEPTH_FIT_RECIP_W, NegW, ZFix, attr_fill, average_rgba8, build_mip_chain_into,
-    draw_dual_source,
-    fragment_reads_dest, fragment_window_dependent, gxm_viewport_depth, inject_clip_fixup,
-    float_mips_declared, measure_clip, mip_chain_cap, mips_for_texture,
-    read_attr_component,
+    draw_dual_source, float_mips_declared, fragment_reads_dest, fragment_window_dependent,
+    guest_chain_selected, guest_levels_rule, guest_mip_bytes, gxm_viewport_depth,
+    inject_clip_fixup, measure_clip, mip_chain_cap, mips_for_texture, read_attr_component,
 };
 
 use super::draw::{

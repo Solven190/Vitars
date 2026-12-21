@@ -40,7 +40,7 @@ use vitars_platform::gpu::{GxmTexture, RttTarget, TexelSeam, Texels};
 
 use super::msaa_raw::stored_extent;
 use super::state::ColourKind;
-use crate::gxm::{f32_to_half, half_to_f32, mips_for_texture};
+use crate::gxm::{f32_to_half, float_guest_chain_present, half_to_f32, mips_for_texture};
 
 /// How far past a target's base a sampled texture may start
 /// and still take the zero grace, matching the wgpu chain's
@@ -660,6 +660,7 @@ pub(super) fn direct_sample(texture: &GxmTexture, surface: &TargetSurface) -> bo
         && (matches!(kind, ColourKind::Unorm8 | ColourKind::Srgb8)
             || texture.gamma == surface.gamma)
         && !mips_for_texture(texture)
+        && !float_guest_chain_present(texture)
         && guest_bytes_per_pixel(surface.format).is_some_and(|bpp| {
             texture.row_bytes as u64
                 == surface.stride_px.max(surface.width) as u64 * bpp as u64
@@ -790,6 +791,7 @@ fn convert_spec_inner(
             && matches!(base, 0xF000_0000 | 0x0080_0000 | 0x1080_0000)
             && !matches!(texture.base_format, 0x0b | 0x11 | 0x12 | 0x13))
         || mips_for_texture(texture)
+        || float_guest_chain_present(texture)
     {
         return None;
     }
@@ -921,6 +923,7 @@ pub(super) fn byte_view_parts(
     if texture.width == texture.height
         || !texture.row_bytes.is_multiple_of(texel_bytes)
         || mips_for_texture(texture)
+        || float_guest_chain_present(texture)
         || !exact_overlay_sample(texture, surfaces)
     {
         return None;
@@ -1199,6 +1202,7 @@ pub(super) fn target_descriptor(target: &RttTarget) -> Option<GxmTexture> {
         compressed: None,
         raw: None,
         planar_yuv: None,
+        guest_mips: None,
     })
 }
 

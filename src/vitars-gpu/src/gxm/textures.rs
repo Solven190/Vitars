@@ -745,20 +745,40 @@ pub(super) fn upload_gxp_texture(
         v.resize(need, 0);
         std::borrow::Cow::Owned(v)
     };
-    // THE HALF SEAM UPLOADS LEVEL 0 ONLY, deliberately, and it is not the "level-0-only
-    // reads as white speckle" mistake. That one was about IMAGES, which are minified and
-    // need a filtered chain. A texture on this seam is a DATA lookup fetched at an explicit
-    // LOD 0 by a vertex program - the case that has no derivatives and never minifies - so a
-    // chain would be bytes nothing samples, and box-averaging coordinates would be
-    // meaningless in exactly the way averaging depths is.
-    // The SAME predicate the budget uses - see `uploaded_texture_bytes` for why they share
-    // one function rather than each writing it out.
+    // A generated chain is built for RGBA8 alone; the
+    // half seam uploads level 0 unless the guest
+    // authored levels, which ship as written (the half
+    // format filters). Box-averaging data lanes would
+    // be meaningless, and a data lookup fetched at LOD 0
+    // never reads them, but a minified half image the
+    // guest gave levels samples exactly those.
+    // The SAME predicates the budget uses - see
+    // `uploaded_texture_bytes`.
     // No owned copy of level 0 on the ordinary path: the
     // chain builder reads the borrowed decode directly,
     // and a level-0-only upload hands the borrow over.
     // Only the replicating cube-dummy shape materialises
     // its repeated faces first, as before.
-    let (data, mip_level_count) = if !mips_for_texture(t) {
+    let guest_levels = guest_chain_levels(t).filter(|_| {
+        t.guest_mips
+            .as_ref()
+            .is_some_and(|mips| mips.texels.len() == mips.bytes)
+    });
+    let (data, mip_level_count) = if let Some(levels) = guest_levels {
+        // Layer-major: level 0 then the guest levels, per
+        // face, the whole face chain replicated where a
+        // cube sampler takes a flat texture.
+        let mips = t.guest_mips.as_ref().expect("judged above");
+        let face0 = (w as usize) * (h as usize) * bpt;
+        let guest_face = mips.bytes / faces as usize;
+        let mut chain = Vec::with_capacity((face0 + guest_face) * layers as usize);
+        for layer in 0..layers as usize {
+            let face = layer % faces as usize;
+            chain.extend_from_slice(&data[face * face0..(face + 1) * face0]);
+            chain.extend_from_slice(&mips.texels[face * guest_face..(face + 1) * guest_face]);
+        }
+        (std::borrow::Cow::Owned(chain), levels)
+    } else if !mips_for_texture(t) {
         (replicate(&data, repeat), 1)
     } else if repeat == 1 {
         let (chain, levels) = build_mip_chain(w, h, layers, &data, t.gamma, mip_chain_cap(t));

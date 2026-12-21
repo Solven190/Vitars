@@ -1,7 +1,7 @@
 use super::*;
 use vitars_platform::gpu::{
-    DrawSpace, GpuRawExpand, GxmMaterial, GxpAttr, GxpTex, RegionClip, RttTarget, SourceCodec,
-    SrcLevel, Texels,
+    DrawSpace, GpuRawExpand, GuestMips, GxmMaterial, GxpAttr, GxpTex, RegionClip, RttTarget,
+    SourceCodec, SrcLevel, Texels,
 };
 use vitars_shader::gxpwrite::{
     self, ContainerSpec, InterpolantSpec, ParamSpec, ProgramSpec, VertexOutputs,
@@ -610,6 +610,7 @@ fn textured_draw(addr_mode: u32, uv_left: f32, uv_right: f32) -> GxmDraw {
             compressed: None,
             raw: None,
             planar_yuv: None,
+            guest_mips: None,
         },
     }]);
     textured
@@ -819,6 +820,7 @@ fn retain_depth_flags_match_the_exact_sample_rule() {
                 compressed: None,
                 raw: None,
                 planar_yuv: None,
+                guest_mips: None,
             },
         }]);
         scene(vec![d])

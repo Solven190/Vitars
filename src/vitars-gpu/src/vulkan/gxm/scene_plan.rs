@@ -2213,20 +2213,42 @@ impl GxmSceneRenderer {
                 |format| device.format_features(format),
             );
         }
-        // A mip chain the device can blit is generated on
-        // the GPU from level 0 at upload. A float chain
-        // exists only that way - the CPU chain spells
-        // RGBA8 alone - so where the upload format cannot
-        // blit linearly, or the format's image answer
-        // cannot carry the chain's levels, layers and
-        // transfer source, the float image keeps the one
-        // level it always had instead of refusing a scene
-        // that drew before the declaration was honoured.
+        // The guest's own levels, where the snapshot held
+        // the whole declared chain, upload as written:
+        // generating over them samples a chain the guest
+        // never authored. Judged by level count and byte
+        // length alone, so a cache hit never forces the
+        // lazy decode to prove it.
+        let guest_chain = guest_chain_selected(
+            guest_levels_rule(),
+            shape.levels,
+            texture
+                .guest_mips
+                .as_ref()
+                .map(|mips| (mips.levels, mips.bytes)),
+            guest_mip_bytes(
+                texture.width,
+                texture.height,
+                shape.levels,
+                shape.bytes_per_texel,
+                shape.faces,
+            ),
+        );
+        // A chain the guest did not author is generated
+        // on the GPU from level 0 where the device can
+        // blit it. A float chain exists only that way or
+        // as the guest's own - the CPU chain spells RGBA8
+        // alone - so where neither holds, or the format's
+        // image answer cannot carry the chain's levels
+        // and layers, the float image keeps the one level
+        // it always had instead of refusing a scene that
+        // drew before the declaration was honoured.
         // Judged here, before the identity and cache keys
         // name the level count, so a downgraded binding
         // keys as the one-level image it uploads. RGBA8
         // keeps its CPU chain where the blit is missing.
         let mut generate_mips = shape.levels > 1
+            && !guest_chain
             && mip_generation_supported(device.format_features(shape.format));
         if shape.levels > 1 && texture.texel != TexelSeam::Rgba8 {
             let flags = if shape.cube {
@@ -2234,13 +2256,17 @@ impl GxmSceneRenderer {
             } else {
                 vk::ImageCreateFlags::empty()
             };
-            let fits = generate_mips
+            let fits = (generate_mips || guest_chain)
                 && device
                     .image_format_properties(
                         shape.format,
                         vk::ImageUsageFlags::SAMPLED
                             | vk::ImageUsageFlags::TRANSFER_DST
-                            | vk::ImageUsageFlags::TRANSFER_SRC,
+                            | if generate_mips {
+                                vk::ImageUsageFlags::TRANSFER_SRC
+                            } else {
+                                vk::ImageUsageFlags::empty()
+                            },
                         flags,
                     )
                     .is_some_and(|properties| {
@@ -2524,7 +2550,68 @@ impl GxmSceneRenderer {
                     * staging_bpt
             })
             .sum();
-        if shape.levels > 1 && !generate_mips {
+        if guest_chain && shape.levels > 1 {
+            // The guest's chain stages whole, level for
+            // level per face the image samples; a
+            // replicated flat face reads the one staged
+            // chain from every layer. The decode is read
+            // here, on the miss, and nowhere on a hit.
+            let mips = texture.guest_mips.as_ref().expect("judged above");
+            if mips.texels.len() != mips.bytes {
+                note_texture_refusal(format!(
+                    "guest mip bytes {} of {} declared",
+                    mips.texels.len(),
+                    mips.bytes
+                ));
+                return Err(IneligibleReason::Texture.into());
+            }
+            let built_faces = if shape.cube { shape.faces } else { 1 };
+            let face_bytes = shape.expected_bytes / shape.faces as usize;
+            let guest_face_bytes = mips.bytes / shape.faces as usize;
+            let mut offsets = Vec::with_capacity((built_faces * shape.levels) as usize);
+            for face in 0..built_faces as usize {
+                // Level 0 from the decode, the rest from
+                // the guest chain, each piece converted
+                // where the half respelling asks.
+                let mut cursor = 0usize;
+                for level in 0..shape.levels {
+                    let w = (texture.width >> level).max(1) as usize;
+                    let h = (texture.height >> level).max(1) as usize;
+                    let piece = w * h * shape.bytes_per_texel;
+                    let src = if level == 0 {
+                        &texture.rgba[face * face_bytes..face * face_bytes + piece]
+                    } else {
+                        let at = face * guest_face_bytes + cursor;
+                        cursor += piece;
+                        &mips.texels[at..at + piece]
+                    };
+                    let offset = if shape.half_convert {
+                        let staged = piece / shape.bytes_per_texel * staging_bpt;
+                        let offset = arena_reserve(&mut planned.staging, staged, staging_bpt)?;
+                        rg32_to_half_into(
+                            &mut planned.staging[offset as usize..offset as usize + staged],
+                            src,
+                        );
+                        offset
+                    } else {
+                        arena_push(&mut planned.staging, src, staging_bpt)?
+                    };
+                    offsets.push(offset);
+                }
+            }
+            for layer in 0..shape.layers {
+                let face = (layer % shape.faces) as usize;
+                for level in 0..shape.levels {
+                    copies.push(PlannedCopy {
+                        offset: offsets[face * shape.levels as usize + level as usize],
+                        width: (texture.width >> level).max(1),
+                        height: (texture.height >> level).max(1),
+                        level,
+                        layer,
+                    });
+                }
+            }
+        } else if shape.levels > 1 && !generate_mips {
             // The chains build straight into staging at
             // the alignment each level's copy would have
             // taken through `arena_push`: every level is

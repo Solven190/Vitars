@@ -275,6 +275,7 @@ mod texture_budget_accounting_tests {
             gamma: false,
             compressed: None,
             planar_yuv: None,
+            guest_mips: None,
         }
     }
 
@@ -339,6 +340,54 @@ mod texture_budget_accounting_tests {
         let got = uploaded_texture_bytes(&tex(512, 128, 1, TexelSeam::Rgba16Float));
         assert_eq!(got, 512 * 128 * 8, "the half seam is 8 bytes per texel");
         assert_eq!(got, as_rgba8 * 2, "the old accounting was exactly half this");
+    }
+
+    /// `VITARS_GXP_MIPS_GUEST_LEVELS=0` selects no
+    /// guest chain on any seam, so the upload
+    /// generates (RGBA8) or keeps level 0 (float).
+    #[test]
+    fn guest_chain_knob_off_selects_no_guest_levels() {
+        for seam in [TexelSeam::Rgba8, TexelSeam::Rgba16Float] {
+            let mut t = tex(16, 16, 1, seam);
+            t.levels = 3;
+            let bytes = super::guest_mip_bytes(16, 16, 3, seam.bytes_per_texel(), 1);
+            t.guest_mips = Some(vitars_platform::gpu::GuestMips {
+                levels: 3,
+                bytes,
+                texels: vitars_platform::gpu::Texels::ready(vec![0; bytes]),
+            });
+            assert_eq!(super::guest_chain_levels_rule(&t, true, true), Some(3));
+            assert_eq!(super::guest_chain_levels_rule(&t, false, true), None);
+            assert_eq!(super::guest_chain_levels_rule(&t, true, false), None);
+        }
+        assert!(super::guest_chain_selected(true, 3, Some((3, 80)), 80));
+        assert!(!super::guest_chain_selected(false, 3, Some((3, 80)), 80));
+        assert!(!super::guest_chain_selected(true, 3, None, 80));
+        assert!(!super::guest_chain_selected(true, 3, Some((3, 79)), 80));
+    }
+
+    /// A retained float surface reroutes only for a
+    /// guest chain actually held: a declaration with
+    /// no chain, or unwritten guest bytes, keeps the
+    /// direct level-0 bind.
+    #[test]
+    fn float_reroute_needs_a_held_guest_chain() {
+        let mut t = tex(16, 16, 1, TexelSeam::Rgba16Float);
+        t.levels = 3;
+        assert!(!super::float_guest_chain_present_rule(&t, true, true));
+        let bytes = super::guest_mip_bytes(16, 16, 3, 8, 1);
+        t.guest_mips = Some(vitars_platform::gpu::GuestMips {
+            levels: 3,
+            bytes,
+            texels: vitars_platform::gpu::Texels::ready(vec![0; bytes]),
+        });
+        assert!(super::float_guest_chain_present_rule(&t, true, true));
+        assert!(!super::float_guest_chain_present_rule(&t, false, true));
+        t.guest_bytes_unwritten = true;
+        assert!(!super::float_guest_chain_present_rule(&t, true, true));
+        t.guest_bytes_unwritten = false;
+        t.guest_mips.as_mut().expect("chain").bytes -= 8;
+        assert!(!super::float_guest_chain_present_rule(&t, true, true));
     }
 
     /// A cube map uploads six layers and only one was ever priced. Asserted against the

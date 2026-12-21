@@ -664,6 +664,22 @@ impl std::fmt::Debug for Texels {
     }
 }
 
+/// The guest's own decoded mip levels below level 0, when
+/// the snapshot held them: `texels` is layer-major (every
+/// level of face 0 from level 1 down, then face 1), in
+/// the same seam as [`GxmTexture::rgba`], produced on
+/// first read. `levels` counts level 0, so it names the
+/// whole chain the guest authored, never past the
+/// declaration in [`GxmTexture::levels`].
+#[derive(Clone, Debug)]
+pub struct GuestMips {
+    pub levels: u32,
+    /// Decoded byte count of `texels`, known from the
+    /// shape alone so a planner can judge the chain
+    /// without forcing the decode on a cache hit.
+    pub bytes: usize,
+    pub texels: Texels,
+}
 
 #[derive(Clone, Debug)]
 pub struct GxmTexture {
@@ -750,18 +766,17 @@ pub struct GxmTexture {
     /// Mip levels the GUEST'S texture declares, counting level 0, and whether it asked the
     /// hardware to FILTER between them (`sceGxmTextureSetMipFilter`, 0 = disabled).
     ///
-    /// The DECLARATION, never how much of the chain was snapshotted: the snapshot holds
-    /// level 0 alone whenever no compressed consumer could ship the guest's blocks (the
-    /// direct-Vulkan backend, always), and the two were once one count - which forced
-    /// this to 1 there and made every generated chain dead. `rgba` is level 0 and
-    /// `compressed` carries its own level count; nothing here reads guest levels out of
-    /// either by this number.
+    /// The DECLARATION, never how much of the chain was snapshotted: a short snapshot
+    /// read can cut the held chain to level 0 while the declaration stands. `rgba` is
+    /// level 0, [`Self::guest_mips`] the decoded levels below it, and `compressed`
+    /// carries its own level count.
     ///
     /// # These are carried so `mips_for_texture` can READ the guest instead of guessing
-    /// The decoded path builds a chain for every RGBA8 texture, and that is right whenever the
-    /// guest HAS a chain the hardware samples: we decode level 0 only, so without one a minified
-    /// surface is point-sampled from the full-size image and a distant road reads as white
-    /// speckle ([[vitars-textures-need-mips]]).
+    /// The decoded path builds a chain for every RGBA8 texture the guest declared levels
+    /// for, from the guest's own levels where the snapshot held them and generated from
+    /// level 0 where it did not: without a chain a minified surface is point-sampled from
+    /// the full-size image and a distant road reads as white speckle
+    /// ([[vitars-textures-need-mips]]).
     ///
     /// It is wrong for a texture the guest gave ONE level and told the hardware not to filter
     /// between levels - that is a surface the DEVICE samples from its base level alone, so a
@@ -791,6 +806,15 @@ pub struct GxmTexture {
     /// on the GPU also shrinks what crosses to the driver from RGBA to the guest's own 4:2:0
     /// bytes. `rgba` remains the fallback and produces the same picture.
     pub planar_yuv: Option<PlanarYuvSource>,
+    /// The guest-authored levels below level 0, decoded.
+    /// `None` where the snapshot held level 0 alone (its
+    /// read came up short, or the texture declares one
+    /// level): the uploader then generates the declared
+    /// chain from level 0, as it always has. Where this
+    /// is present the hardware samples these texels, so
+    /// generating over them would sample a chain the
+    /// guest never wrote.
+    pub guest_mips: Option<GuestMips>,
 }
 
 

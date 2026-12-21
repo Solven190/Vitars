@@ -50,7 +50,7 @@ pub(super) fn texture_upload_bytes(t: &GxmTexture, passthrough: bool) -> usize {
     let (w, h) = (t.width.max(1) as usize, t.height.max(1) as usize);
     let layers = t.faces.max(1) as usize;
     let level0 = w * h * layers * t.texel.bytes_per_texel();
-    if mips_for_texture(t) {
+    if mips_for_texture(t) || guest_chain_levels(t).is_some() {
         // A full chain sums to just under 4/3 of level 0; the exact walk is not worth it
         // for a budget, and rounding UP is the safe direction for one.
         level0 * 4 / 3
@@ -179,8 +179,12 @@ pub(crate) fn mip_chain_cap(t: &GxmTexture) -> u32 {
     if t.levels > 1 { t.levels } else { u32::MAX }
 }
 
-/// Whether a texture the guest gave ONE level gets no generated chain (see [`mips_for_texture`]).
-fn guest_levels_rule() -> bool {
+/// Whether guest-authored levels are selected: a
+/// texture the guest gave ONE level gets no generated
+/// chain (see [`mips_for_texture`]), and a declared
+/// chain uploads as written instead of generated.
+/// `VITARS_GXP_MIPS_GUEST_LEVELS=0` generates instead.
+pub(crate) fn guest_levels_rule() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| vitars_platform::knobs::var("VITARS_GXP_MIPS_GUEST_LEVELS").ok().as_deref() != Some("0"))
 }
@@ -198,6 +202,86 @@ fn generated_mips_on() -> bool {
     *ON.get_or_init(|| vitars_platform::knobs::var("VITARS_GXP_MIPS").ok().as_deref() != Some("0"))
 }
 
+/// Decoded bytes of the guest levels below level 0
+/// for one shape, layer-major over `faces`.
+pub(crate) fn guest_mip_bytes(
+    width: u32,
+    height: u32,
+    levels: u32,
+    bytes_per_texel: usize,
+    faces: u32,
+) -> usize {
+    (1..levels)
+        .map(|level| {
+            (width >> level).max(1) as usize * (height >> level).max(1) as usize * bytes_per_texel
+        })
+        .sum::<usize>()
+        * faces as usize
+}
+
+/// Levels of the guest's own chain the wgpu CPU upload
+/// ships whole, or `None` where it generates (RGBA8)
+/// or keeps level 0 (the float seams). The half seam
+/// is filterable, so its guest chain uploads; the
+/// 32-bit seam is unfilterable and stays one level.
+/// Judged by count and byte length, never by reading
+/// the lazy decode.
+pub(crate) fn guest_chain_levels(t: &GxmTexture) -> Option<u32> {
+    guest_chain_levels_rule(t, guest_levels_rule(), generated_mips_on())
+}
+
+pub(crate) fn guest_chain_levels_rule(
+    t: &GxmTexture,
+    rule: bool,
+    generated_on: bool,
+) -> Option<u32> {
+    if !rule || !generated_on {
+        return None;
+    }
+    let mips = t.guest_mips.as_ref()?;
+    let want = match t.texel {
+        TexelSeam::Rgba8
+            if t.levels > 1
+                && !matches!(
+                    t.base_format,
+                    vitars_platform::gpu::GXM_BASE_FORMAT_YUV420P2
+                        | vitars_platform::gpu::GXM_BASE_FORMAT_YUV420P3
+                        | vitars_platform::gpu::GXM_BASE_FORMAT_YUV422
+                ) =>
+        {
+            (32 - t.width.max(t.height).max(1).leading_zeros()).min(mip_chain_cap(t))
+        }
+        TexelSeam::Rgba16Float => mips.levels,
+        _ => return None,
+    };
+    guest_chain_selected(
+        rule,
+        want,
+        Some((mips.levels, mips.bytes)),
+        guest_mip_bytes(
+            t.width,
+            t.height,
+            want,
+            t.texel.bytes_per_texel(),
+            t.faces.max(1),
+        ),
+    )
+    .then_some(want)
+}
+
+/// Whether the guest chain is the selected chain:
+/// the knob selects it, and count and byte length
+/// match the shape whole. Judged without reading
+/// the lazy decode.
+pub(crate) fn guest_chain_selected(
+    rule: bool,
+    levels: u32,
+    mips: Option<(u32, usize)>,
+    want_bytes: usize,
+) -> bool {
+    rule && levels > 1 && mips.is_some_and(|(held, bytes)| held == levels && bytes == want_bytes)
+}
+
 /// Whether a float texture declares a chain the direct
 /// Vulkan path may generate on the GPU. The wgpu uploader
 /// builds its chain on the CPU in RGBA8 alone, so
@@ -209,6 +293,41 @@ fn generated_mips_on() -> bool {
 /// device that cannot keeps the one level it always had.
 pub(crate) fn float_mips_declared(t: &GxmTexture) -> bool {
     t.levels > 1 && t.texel != TexelSeam::Rgba8 && generated_mips_on()
+}
+
+/// Whether a declared float chain is actually held
+/// as guest levels a retained bind must reroute for.
+/// A declaration alone reroutes nothing: with no
+/// guest chain held, or guest bytes unwritten (the
+/// pixels live only in the retained surface), the
+/// direct level-0 bind stands until a retained
+/// chain can be generated from it.
+pub(crate) fn float_guest_chain_present(t: &GxmTexture) -> bool {
+    float_guest_chain_present_rule(t, guest_levels_rule(), generated_mips_on())
+}
+
+pub(crate) fn float_guest_chain_present_rule(
+    t: &GxmTexture,
+    rule: bool,
+    generated_on: bool,
+) -> bool {
+    let levels = (32 - t.width.max(t.height).max(1).leading_zeros()).min(mip_chain_cap(t));
+    t.levels > 1
+        && t.texel != TexelSeam::Rgba8
+        && generated_on
+        && !t.guest_bytes_unwritten
+        && guest_chain_selected(
+            rule,
+            levels,
+            t.guest_mips.as_ref().map(|mips| (mips.levels, mips.bytes)),
+            guest_mip_bytes(
+                t.width,
+                t.height,
+                levels,
+                t.texel.bytes_per_texel(),
+                t.faces.max(1),
+            ),
+        )
 }
 
 /// Upper bound on the repacked-geometry cache, in distinct meshes. A frame here submits a

@@ -238,7 +238,7 @@ during boot.
 | `VITARS_GXP_MEM_STORE` | src/vitars-shader/src/link/emit.rs | `0` refuses a fragment program that STORES to guest memory (0xF0 in the absolute address mode), which is what every build did before the store windows existed - see `module::resolve_store_windows`. |
 | `VITARS_GXP_MEM_WINDOW_PER_DRAW` | src/vitars-shader/src/link/emit.rs | `0` sizes a fragment program's statically unbounded memory windows at their DECLARED extent instead of per draw from the draw's own inputs - see `reach::DrawReach`. |
 | `VITARS_GXP_MIPS` | src/vitars-gpu/src/gxm/caches.rs | Whether generated mip chains are on at all (`VITARS_GXP_MIPS=0` is the arm back to level 0 alone). |
-| `VITARS_GXP_MIPS_GUEST_LEVELS` | src/vitars-core/src/gpu/software_rasterizer/texture.rs | The same rule the CPU upload applies (`mips_for_texture` in the platform's GXM caches, whose comment carries the measurement); `VITARS_GXP_MIPS_GUEST_LEVELS=0` is the arm back for both. |
+| `VITARS_GXP_MIPS_GUEST_LEVELS` | src/vitars-core/src/gpu/software_rasterizer/texture.rs | Whether guest-authored levels are selected (`VITARS_GXP_MIPS_GUEST_LEVELS=0` generates instead). |
 | `VITARS_GXP_NAN_SITES` | src/vitars-gpu/src/gxm/clip.rs | Interpret a pair's vertex program over its OWN mesh and measure what it says about the projection: how many vertices land in front of the eye and how many behind, and how clip `z` relates to clip `w`. |
 | `VITARS_GXP_NATIVE_F16` | src/vitars-gpu/src/gxm/pass_timestamps.rs | Build both pipelines for a `color_format` render target. |
 | `VITARS_GXP_NEGW` | src/vitars-gpu/src/gxm/gxp_types.rs | How to choose the clip-`w` sign correction (`VITARS_GXP_NEGW`). |
