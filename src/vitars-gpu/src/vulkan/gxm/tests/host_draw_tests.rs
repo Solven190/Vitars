@@ -1586,6 +1586,80 @@ fn linear_float_ask_and_anisotropy_draw_instead_of_refusing() {
     assert!(right[1] > right[0] && right[2] == 0 && right[3] == 255, "{right:?}");
 }
 
+/// An RG32F texture sampled at the exact midpoint of
+/// (1, 0) and (0, 1) blends to half in both lanes where
+/// the device filters either spelling - the exact lanes
+/// or the half respelling - and steps to one whole texel
+/// under point filtering, the control. Where neither
+/// spelling filters, the linear ask downgrades to that
+/// same whole texel instead of refusing.
+#[test]
+fn rg32_linear_midpoint_blends_and_point_steps() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(_)) | Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("no usable Vulkan on this host - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let (format, _) = rg32_upload_format(true, |format| device.format_features(format));
+    let filters = linear_filter_supported(&device, format);
+    let rg32 = |linear: bool| {
+        // Constant u at the texel boundary: every pixel
+        // samples the midpoint itself.
+        let mut draw = textured_draw(2, 0.5, 0.5);
+        let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.texel = TexelSeam::Rg32Float;
+        tex.base_format = 0x1e;
+        tex.row_bytes = 16;
+        tex.min_filter_linear = linear;
+        tex.mag_filter_linear = linear;
+        let mut bytes = Vec::new();
+        for value in [1.0f32, 0.0, 0.0, 1.0] {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        tex.rgba = Texels::ready(bytes);
+        draw
+    };
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![rg32(true)]), clear)
+            .expect("linear rg32 scene"),
+    );
+    for texel in pixels.chunks_exact(4) {
+        assert_eq!(texel[2], 0, "blue from an RG texel");
+        assert_eq!(texel[3], 255, "alpha from an RG texel");
+        if filters {
+            assert!(
+                (126..=129).contains(&texel[0]) && (126..=129).contains(&texel[1]),
+                "midpoint blends both lanes to half: {texel:?}"
+            );
+        } else {
+            assert!(
+                [texel[0], texel[1]] == [255, 0] || [texel[0], texel[1]] == [0, 255],
+                "unfilterable linear downgrades whole: {texel:?}"
+            );
+        }
+    }
+    // The point control at the same midpoint: one whole
+    // texel, never the blend.
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![rg32(false)]), clear)
+            .expect("point rg32 scene"),
+    );
+    for texel in pixels.chunks_exact(4) {
+        assert!(
+            [texel[0], texel[1], texel[2], texel[3]] == [255, 0, 0, 255]
+                || [texel[0], texel[1], texel[2], texel[3]] == [0, 255, 0, 255],
+            "point steps to a whole texel: {texel:?}"
+        );
+    }
+}
+
 /// Internal resolution 2x: the chain's final pass renders
 /// at twice the guest extent and box-resolves back, so a
 /// diagonal edge gains intermediate texels the native pass

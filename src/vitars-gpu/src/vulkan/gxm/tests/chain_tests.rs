@@ -1036,6 +1036,69 @@ fn cube_and_float_texture_shapes_are_exact() {
     assert!(!texture_format_fits(&capped, &tex, &shape));
 }
 
+/// The RG32F upload spelling across device shapes: half
+/// lanes only where a linear ask cannot filter the exact
+/// lanes but can filter the half ones.
+#[test]
+fn rg32_upload_format_spells_half_only_for_unfilterable_linear() {
+    let sampled_dst = vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::TRANSFER_DST;
+    let linear = sampled_dst | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    // Mali-like: exact lanes sample but do not filter,
+    // half lanes do all three - a linear ask respells.
+    let mali = |format| match format {
+        vk::Format::R16G16_SFLOAT => linear,
+        _ => sampled_dst,
+    };
+    assert_eq!(
+        rg32_upload_format(true, mali),
+        (vk::Format::R16G16_SFLOAT, true)
+    );
+    // A point ask on the same device keeps exact lanes.
+    assert_eq!(
+        rg32_upload_format(false, mali),
+        (vk::Format::R32G32_SFLOAT, false)
+    );
+    // Lavapipe-like: the exact lanes filter, so a linear
+    // ask keeps them whole.
+    assert_eq!(
+        rg32_upload_format(true, |_| linear),
+        (vk::Format::R32G32_SFLOAT, false)
+    );
+    // Neither filters: exact lanes stand and the sampler
+    // downgrades, never a half image that still steps.
+    assert_eq!(
+        rg32_upload_format(true, |_| sampled_dst),
+        (vk::Format::R32G32_SFLOAT, false)
+    );
+    // Half lanes that filter but cannot receive an upload
+    // do not respell either.
+    let no_dst = |format| match format {
+        vk::Format::R16G16_SFLOAT => {
+            vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+        }
+        _ => sampled_dst,
+    };
+    assert_eq!(
+        rg32_upload_format(true, no_dst),
+        (vk::Format::R32G32_SFLOAT, false)
+    );
+    // The conversion writes each lane's half bits in
+    // order, at half the source length.
+    let src: Vec<u8> = [1.0f32, 0.0, 0.0, 1.0, 0.5, -0.25]
+        .iter()
+        .flat_map(|lane| lane.to_le_bytes())
+        .collect();
+    let mut dst = vec![0u8; src.len() / 2];
+    rg32_to_half_into(&mut dst, &src);
+    let halves: Vec<u16> = dst
+        .chunks_exact(2)
+        .map(|half| u16::from_le_bytes(half.try_into().expect("two bytes")))
+        .collect();
+    assert_eq!(halves, [0x3c00, 0x0000, 0x0000, 0x3c00, 0x3800, 0xb400]);
+}
+
 /// The real loader, where the host has one: a cube map
 /// samples the face its direction names, and the float
 /// seams sample their exact texels. Hosts without Vulkan

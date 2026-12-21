@@ -1141,6 +1141,13 @@ pub(super) struct TextureShape {
     pub(super) levels: u32,
     pub(super) bytes_per_texel: usize,
     pub(super) expected_bytes: usize,
+    /// The decoded RG32F lanes respell as half float on
+    /// upload: `format` is then R16G16_SFLOAT and staging
+    /// carries four bytes a texel, while `bytes_per_texel`
+    /// and `expected_bytes` still name the decoded source.
+    /// Set by the planner, which alone knows the device;
+    /// `texture_shape` leaves it false.
+    pub(super) half_convert: bool,
 }
 
 /// Judge one bound texture's shape against the sampler that
@@ -1154,8 +1161,10 @@ pub(super) struct TextureShape {
 /// on the wgpu path, rather than refusing the scene whole.
 /// A 2D sampler takes one face. The float
 /// seams upload in their exact formats at eight bytes a
-/// texel; gamma selects the sRGB spelling for RGBA8 alone,
-/// as on the wgpu path. Anything else - a face count or
+/// texel, save an RG32F binding the planner respells as
+/// half float where linear filtering needs it (see
+/// `rg32_upload_format`); gamma selects the sRGB spelling
+/// for RGBA8 alone, as on the wgpu path. Anything else - a face count or
 /// extent the sampler cannot name, an extent past the
 /// device's image limits - is `None`, and the scene refuses
 /// whole rather than binding a view of the wrong dimension.
@@ -1216,7 +1225,47 @@ pub(super) fn texture_shape(
         levels,
         bytes_per_texel,
         expected_bytes,
+        half_convert: false,
     })
+}
+
+/// The upload spelling of an RG32F texture, and whether
+/// its lanes convert to half float on the way: the exact
+/// R32G32_SFLOAT wherever the guest points or the device
+/// filters it linearly, and R16G16_SFLOAT only where a
+/// linear ask meets a device that cannot filter the
+/// 32-bit lanes but can sample, receive and filter the
+/// half lanes. Where neither filters, the exact spelling
+/// stands and the sampler downgrades to nearest, as
+/// before. The trade is precision for the interpolation
+/// the guest asked for: half lanes round to about three
+/// decimal digits and saturate past their range, where
+/// nearest sampling of exact lanes would step visibly
+/// across every texel boundary instead. Mirrors the
+/// depth conversion's candidate judgement.
+pub(super) fn rg32_upload_format(
+    linear_ask: bool,
+    features: impl Fn(vk::Format) -> vk::FormatFeatureFlags,
+) -> (vk::Format, bool) {
+    if linear_ask
+        && !features(vk::Format::R32G32_SFLOAT)
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+        && texture_format_usable(features(vk::Format::R16G16_SFLOAT), true)
+    {
+        (vk::Format::R16G16_SFLOAT, true)
+    } else {
+        (vk::Format::R32G32_SFLOAT, false)
+    }
+}
+
+/// Convert decoded RG32F lanes into half-float staging
+/// bytes, lane for lane: `dst` is half `src`'s length.
+pub(super) fn rg32_to_half_into(dst: &mut [u8], src: &[u8]) {
+    debug_assert_eq!(dst.len() * 2, src.len());
+    for (dst, src) in dst.chunks_exact_mut(2).zip(src.chunks_exact(4)) {
+        let lane = f32::from_le_bytes(src.try_into().expect("four bytes"));
+        dst.copy_from_slice(&crate::gxm::f32_to_half(lane).to_le_bytes());
+    }
 }
 
 /// Whether the guest filter asks for linear sampling at

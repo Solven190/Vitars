@@ -1955,7 +1955,7 @@ impl GxmSceneRenderer {
         }
         let target_bytes =
             target_bytes(target);
-        let Some(shape) = texture_shape(texture, cube_sampler, limits) else {
+        let Some(mut shape) = texture_shape(texture, cube_sampler, limits) else {
             note_texture_refusal(format!(
                 "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
                 texture.width, texture.height, texture.faces, texture.base_format, texture.texel
@@ -2009,6 +2009,19 @@ impl GxmSceneRenderer {
                     "addr modes {} {} format {:#x}",
                     texture.addr_mode_u, texture.addr_mode_v, texture.base_format
                 ),
+            );
+        }
+        // An RG32F binding respells as half float where
+        // its linear ask needs it: one level always, so
+        // the ask is judged at one level and a mip-only
+        // ask never forces the narrower lanes. The format
+        // keys the dedup and the retained cache below, so
+        // a point binding of the same texels keeps its own
+        // exact image beside the half one.
+        if texture.texel == TexelSeam::Rg32Float {
+            (shape.format, shape.half_convert) = rg32_upload_format(
+                texture_filter_linear(texture, 1),
+                |format| device.format_features(format),
             );
         }
         let linear = texture_filter_linear(texture, shape.levels)
@@ -2217,10 +2230,19 @@ impl GxmSceneRenderer {
         // doubles the capacity: an exact reserve a miss
         // reallocates and copies the whole staging arena
         // again for nearly every miss in a scene.
+        // Staging texels: four bytes under the half
+        // respelling, the decoded width otherwise. A mip
+        // chain is RGBA8 alone, so its width never halves.
+        let staging_bpt = if shape.half_convert {
+            4
+        } else {
+            shape.bytes_per_texel
+        };
         let want = if shape.levels > 1 {
             shape.expected_bytes * 2
         } else {
-            shape.expected_bytes * shape.layers as usize / shape.faces.max(1) as usize
+            shape.expected_bytes / shape.bytes_per_texel * staging_bpt * shape.layers as usize
+                / shape.faces.max(1) as usize
         };
         if planned.staging.capacity() - planned.staging.len() < want {
             planned
@@ -2279,13 +2301,28 @@ impl GxmSceneRenderer {
             }
         } else {
             let face_bytes = shape.expected_bytes / shape.faces as usize;
+            let staging_face_bytes = face_bytes / shape.bytes_per_texel * staging_bpt;
             for layer in 0..shape.layers {
                 let start = (layer % shape.faces) as usize * face_bytes;
-                let offset = arena_push(
-                    &mut planned.staging,
-                    &texture.rgba[start..start + face_bytes],
-                    shape.bytes_per_texel,
-                )?;
+                let offset = if shape.half_convert {
+                    // Convert straight into the staging
+                    // reservation: no half-sized temporary
+                    // beside the decoded source.
+                    let offset =
+                        arena_reserve(&mut planned.staging, staging_face_bytes, staging_bpt)?;
+                    rg32_to_half_into(
+                        &mut planned.staging
+                            [offset as usize..offset as usize + staging_face_bytes],
+                        &texture.rgba[start..start + face_bytes],
+                    );
+                    offset
+                } else {
+                    arena_push(
+                        &mut planned.staging,
+                        &texture.rgba[start..start + face_bytes],
+                        shape.bytes_per_texel,
+                    )?
+                };
                 copies.push(PlannedCopy {
                     offset,
                     width: texture.width,
