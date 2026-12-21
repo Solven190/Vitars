@@ -932,6 +932,13 @@ pub const OVERRIDABLE: &[&str] = &[
     // (FIFO), `0` prefers mailbox/immediate where the surface offers
     // them. Read through `flag_or` at swapchain creation.
     "VITARS_VSYNC",
+    // The direct Vulkan presentation takes the Android window from wgpu
+    // by default (gfx.rs `Gfx::from_window`; the Settings record carries
+    // the same default), falling back to wgpu on the same window if it
+    // cannot open or a present fails. `=0` is the opt-out arm. An
+    // eligible guest GXM frame draws on Vulkan pipelines there; every
+    // other frame software-renders whole before presenting through Vulkan.
+    "VITARS_VULKAN_PRESENT",
     // The format-keyed pipeline warm fallback (gpu.rs `warm_by_format`); `=0` is the arm back.
     "VITARS_WARM_BY_FORMAT",
     // `0`: a target with no recorded pass shape is left to synchronous pipeline builds in the
@@ -1304,7 +1311,7 @@ mod tests {
         const UNSET: &str = "VITARS_FLAG_OR_UNSET_ARM_TEST";
         assert!(flag_or(UNSET, true), "unset must read as the default");
         assert!(!flag(UNSET), "the plain flag keeps its unset-is-off rule");
-        const NAME: &str = "VITARS_VSYNC";
+        const NAME: &str = "VITARS_VULKAN_PRESENT";
         set_override(NAME, "0");
         assert!(!flag_or(NAME, true), "=0 must opt out of the default");
         set_override(NAME, "1");

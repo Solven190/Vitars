@@ -229,6 +229,14 @@ fun SettingsScreen(
                     checked = current.vsync,
                     onChange = { update(current.copy(vsync = it)) }
                 )
+            },
+            SettingRowDef(stringResource(R.string.vulkan_present)) {
+                SwitchRow(
+                    label = stringResource(R.string.vulkan_present),
+                    description = stringResource(R.string.vulkan_present_desc),
+                    checked = current.vulkanPresent,
+                    onChange = { update(current.copy(vulkanPresent = it)) }
+                )
             }
         )),
         Triple(stringResource(R.string.controls), Icons.Filled.VideogameAsset, listOf(

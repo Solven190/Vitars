@@ -1,16 +1,27 @@
-//! Direct Vulkan backend: the Android renderer and presenter.
+//! Direct Vulkan backend, built beside the wgpu renderer.
 //!
-//! This module loads the system Vulkan loader, enumerates the physical
-//! devices, picks the one the direct renderer will use and opens its
-//! logical device with one graphics queue. It also creates the window
-//! surface and its swapchain (see `swapchain`) for Android and for
-//! Win32, Xlib, Xcb and Wayland desktop windows. The Android frame
-//! loop wires it in unconditionally: a CPU frame and a fresh guest
-//! GXM frame present as a textured quad, `gxm` draws eligible guest
-//! scenes whole through recompiled-shader Vulkan pipelines, refused
-//! whole with a named reason otherwise, and the Android loop keeps
-//! every refused frame on the whole-frame software picture through
-//! the same quad. There is no second backend behind it on Android.
+//! Stage 3 moves GXM rendering onto Vulkan directly, one proven slice at a
+//! time, and removes wgpu only after the direct path carries the frame. This
+//! module loads the system Vulkan loader, enumerates the physical devices,
+//! picks the one the direct renderer will use and opens its logical device
+//! with one graphics queue. It also creates the window surface
+//! and its swapchain (see `swapchain`) for Android and for Win32, Xlib,
+//! Xcb and Wayland desktop windows, which presents a cleared frame
+//! or a textured GXM scene drawn into the acquired image against its
+//! depth attachment, and `draw` carries the first GXM draws into an
+//! offscreen target: a solid-colour triangle, then that same textured
+//! scene from a vertex buffer.
+//! The Android frame loop wires it in by default
+//! (`VITARS_VULKAN_PRESENT=0` opts out):
+//! the direct path takes the window over before any wgpu surface exists
+//! and falls back to wgpu on the same window if it cannot open or a
+//! present fails, so a host without Vulkan - and every run with the
+//! setting off - renders exactly as before. A CPU frame and a fresh guest GXM
+//! frame present as a textured quad. `gxm` draws eligible guest
+//! scenes whole through recompiled-shader Vulkan pipelines into an
+//! offscreen target, refused whole with a named reason otherwise;
+//! the Android loop routes a fresh single-scene frame through it and
+//! keeps every other frame on the whole-frame software picture.
 
 use std::ffi::CStr;
 

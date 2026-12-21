@@ -1,30 +1,49 @@
-//! Android surface: the `ANativeWindow` plus the direct Vulkan
-//! presentation, the only backend. A fresh guest GXM frame draws
-//! through the direct Vulkan scene renderer when every scene is
-//! eligible whole; every other frame - a CPU picture, a chain shape
-//! the renderer cannot carry, a scene it refuses - keeps the
-//! whole-frame software picture through the same textured quad. If
-//! Vulkan cannot open the error is filed for the bridge; a present
-//! failure files its error and reports the backend lost so the
-//! bridge drops it and the next present rebuilds Vulkan on the
-//! surface. There is no second backend to fall back to.
+//! Android surface: the `ANativeWindow` plus the shared GXM renderer.
+//!
+//! Two backends can own the window, never both at once. The fallback is
+//! wgpu, mirroring the desktop window path: one surface, one device, the
+//! guest frame rendered once into the scaler stage at the guest's display
+//! size, then scaled onto the surface. By default the direct Vulkan
+//! presentation takes the window instead, before any wgpu
+//! surface exists. A fresh guest GXM frame draws through the direct
+//! Vulkan scene renderer when every scene is eligible whole - a chain
+//! whose later passes sample or compose onto earlier targets
+//! included - and its final target is presented as a textured quad,
+//! with the small targets written back to guest memory; every other
+//! frame - a CPU picture, a chain shape the renderer cannot carry, a
+//! scene it refuses - keeps the whole-frame software picture through
+//! the same quad. If Vulkan cannot open, or a present through it
+//! fails, the wgpu backend is built on the same window and carries
+//! the frame, so the default can never leave a title without a picture
+//! path. The wgpu renderer itself lives in a shared slot so the
+//! guest's `sceGxmEndScene` completion hook (installed at boot,
+//! before any surface exists) can use it too.
 
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::frame_timing::{FrameTiming, PresentParts};
 
+use pollster::block_on;
 use vitars_core::capture::{DisplayFrame, Scene};
-use vitars_core::rtt_writeback::apply_rtt_writebacks;
 use vitars_core::software_rasterizer::RenderSceneBuilder;
+use vitars_gpu::present_scale::Scaler;
 use vitars_gpu::vulkan::{
     ChainSubmission, GxmChainTarget, GxmFinalImage, GxmSceneRenderer, IneligibleReason, PendingChain,
     PresentOutcome, PresentTransform, Presentation, SceneVertex,
 };
+use vitars_gpu::{depth_format, device_limits, note_device_error, wanted_features};
+use vitars_native::{GeneralRenderer, apply_rtt_writebacks};
 
 // Background clear, matching the desktop shell and the retired browser path.
 pub const CLEAR: [u8; 4] = [16, 16, 24, 255];
+
+/// Presents in a row that may fail before the run stops, mirroring the
+/// desktop surface helper.
+const ACQUIRE_FAILURE_LIMIT: u32 = 240;
 
 #[cfg(target_os = "android")]
 #[link(name = "android")]
@@ -75,114 +94,764 @@ pub enum Scaling {
     Stretch,
 }
 
-/// GPU state bound to the Kotlin surface. The bridge talks to this
-/// type only; direct Vulkan is the one backend behind it.
-pub(crate) type Gfx = VulkanGfx;
+/// GPU state bound to the Kotlin surface.
+pub(crate) struct WgpuGfx {
+    instance: wgpu::Instance,
+    surface: Option<wgpu::Surface<'static>>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    scaler: Scaler,
+    scaling: Scaling,
+    depth: Option<((u32, u32), wgpu::TextureView)>,
+    render_format: wgpu::TextureFormat,
+    renderer: Arc<Mutex<Option<GeneralRenderer>>>,
+    adapter_name: String,
+    window: *mut c_void,
+    acquire_failures: u32,
+    lost: Arc<Mutex<Option<String>>>,
+    /// Surface error filed once for the bridge to surface, drained by
+    /// [`Gfx::take_pending_error`].
+    pending_error: Option<String>,
+    /// Whether a surface error was already filed for this surface.
+    error_reported: bool,
+    /// The last CPU-presented frame shown, kept so a rebuilt stage (a new
+    /// surface, a size change) can be refilled with the picture the guest
+    /// last presented instead of clearing until its next present. Cleared
+    /// when a GXM frame supersedes it.
+    last_cpu_frame: Option<DisplayFrame>,
+    /// Whether a failed CPU-frame upload was already reported.
+    cpu_upload_warned: bool,
+}
 
-impl VulkanGfx {
-    /// Build the backend for an already-acquired native window. Takes
-    /// ownership of the window reference; releases it on failure.
+// SAFETY: the native window pointer is only touched through `&mut self`
+// methods, and every `Gfx` lives behind the bridge lock, so the pointer is
+// never used from two threads at once.
+unsafe impl Send for WgpuGfx {}
+
+impl WgpuGfx {
+    /// Build device, surface and scaler for an already-acquired native window.
+    /// Takes ownership of the window reference; releases it on failure.
+    /// A new surface means a new device, so any renderer bound to the old
+    /// device is dropped here; the next present builds a fresh one.
     pub fn from_window(
         window: *mut c_void,
         width: u32,
         height: u32,
-    ) -> Result<Gfx, String> {
-        let (width, height) = (width.max(1), height.max(1));
-        #[cfg(not(target_os = "android"))]
+        renderer: Arc<Mutex<Option<GeneralRenderer>>>,
+    ) -> Result<WgpuGfx, String> {
         {
-            let _ = (width, height);
+            let mut slot = renderer.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = None;
+        }
+        let built = Self::build(window, width.max(1), height.max(1), renderer);
+        if built.is_err() {
             release_window(window);
-            Err("direct Vulkan presentation needs an Android window".to_string())
         }
-        #[cfg(target_os = "android")]
-        {
-            let presentation = match Presentation::open_android(window, width, height) {
-                Ok(presentation) => presentation,
-                Err(error) => {
-                    release_window(window);
-                    return Err(format!(
-                        "direct Vulkan presentation could not open: {error}"
-                    ));
-                }
-            };
-            let adapter_name = presentation.device().candidate().name.clone();
-            tracing::info!(
-                target: "vitars::gxm",
-                "direct Vulkan presentation owns the window ({adapter_name}); \
-                 eligible GXM frames draw on Vulkan pipelines, \
-                 other frames present through Vulkan as a textured quad"
-            );
-            // The Vulkan renderer uploads decoded RGBA, never BC blocks;
-            // without this the builder transcodes PVRTC/BC textures to BC
-            // on every miss and the result is thrown away.
-            vitars_platform::gpu::set_block_family(
-                vitars_platform::gpu::BlockFamily::None,
-            );
-            let scene_renderer = GxmSceneRenderer::new(presentation.device());
-            Ok(VulkanGfx {
-                pending: None,
-                pending_since: None,
-                pending_writebacks: Vec::new(),
-                owed_writebacks: Vec::new(),
-                scene_renderer: Some(scene_renderer),
-                presentation: Some(presentation),
-                window,
-                width,
-                height,
-                scaling: Scaling::Fit,
-                adapter_name,
-                last_picture: None,
-                last_image: None,
-                picture_seq: 0,
-                scene_builder: RenderSceneBuilder::new(),
-                ineligible_logged: HashSet::new(),
-                scenes_logged: false,
-                present_shape_logged: None,
-                drawn_logged: false,
-                malformed_logged: false,
-                pending_error: None,
-                broken: None,
-                cpu_warned: false,
-                presented: None,
-                timing: FrameTiming::default(),
-                last_build: std::time::Duration::ZERO,
-                last_draw: std::time::Duration::ZERO,
-                last_finish: std::time::Duration::ZERO,
-                last_wait: std::time::Duration::ZERO,
-            })
-        }
+        built
     }
 
+    fn create_surface(
+        instance: &wgpu::Instance,
+        window: *mut c_void,
+    ) -> Result<wgpu::Surface<'static>, String> {
+        let window_handle =
+            NonNull::new(window).ok_or_else(|| "native window pointer is null".to_string())?;
+        unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Android(
+                    raw_window_handle::AndroidDisplayHandle::new(),
+                )),
+                raw_window_handle: raw_window_handle::RawWindowHandle::AndroidNdk(
+                    raw_window_handle::AndroidNdkWindowHandle::new(window_handle),
+                ),
+            })
+        }
+        .map_err(|e| format!("create_surface: {e}"))
+    }
+
+    fn build(
+        window: *mut c_void,
+        width: u32,
+        height: u32,
+        renderer: Arc<Mutex<Option<GeneralRenderer>>>,
+    ) -> Result<WgpuGfx, String> {
+        // Vulkan alone first: an all-backends instance creates
+        // a surface on every backend it offers, and the GLES
+        // backend connecting the window through EGL leaves it
+        // in use for the Vulkan surface created next, which
+        // wgpu-hal panics on instead of refusing. Only a
+        // graceful Vulkan failure retries with every backend,
+        // so a device with no Vulkan adapter still gets GLES.
+        let mut first_error = None;
+        for backends in wgpu_backend_attempts() {
+            match Self::build_with_backends(window, width, height, renderer.clone(), backends) {
+                Ok(gfx) => return Ok(gfx),
+                Err(error) => match first_error {
+                    None => first_error = Some(error),
+                    Some(first) => {
+                        return Err(format!("{error} (Vulkan-only attempt: {first})"));
+                    }
+                },
+            }
+        }
+        unreachable!("backend attempts are never empty")
+    }
+
+    fn build_with_backends(
+        window: *mut c_void,
+        width: u32,
+        height: u32,
+        renderer: Arc<Mutex<Option<GeneralRenderer>>>,
+        backends: wgpu::Backends,
+    ) -> Result<WgpuGfx, String> {
+        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+        descriptor.backends = backends;
+        let instance = wgpu::Instance::new(descriptor);
+        let surface = Self::create_surface(&instance, window)?;
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+            apply_limit_buckets: false,
+        }))
+        .map_err(|_| "no GPU adapter for the surface".to_string())?;
+        let adapter_name = adapter.get_info().name;
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("vitars-android"),
+            required_features: wanted_features(&adapter),
+            required_limits: device_limits(&adapter),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|e| format!("request_device: {e}"))?;
+        let lost = Arc::new(Mutex::new(None::<String>));
+        let lost_hook = lost.clone();
+        device.on_uncaptured_error(Arc::new(move |e| {
+            let msg = e.to_string();
+            tracing::error!(target: "vitars::gxm", "wgpu uncaptured error: {msg}");
+            // Pair key the message names, when it names one.
+            let mut pair: Option<u64> = None;
+            let mut rest = msg.as_str();
+            while let Some(at) = rest.find("gxp:") {
+                rest = &rest[at + "gxp:".len()..];
+                let hex = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_hexdigit()).len();
+                if let Ok(key) = u64::from_str_radix(&rest[..hex], 16) {
+                    pair = Some(key);
+                    break;
+                }
+                rest = &rest[hex..];
+            }
+            // Attribute a named pair; other errors are reported, not assumed fatal.
+            let newly = note_device_error("wgpu", &msg);
+            if let Some(key) = pair {
+                if newly > 0 {
+                    tracing::error!(
+                        target: "vitars::fault",
+                        "fault [graphics] gxp pair {key:016x}: the device refused this pipeline ({msg}); draws using it are dropped"
+                    );
+                }
+            } else {
+                // An uncaptured validation or allocation error is not by
+                // itself device loss; the device-lost callback below is the
+                // authority for rebuilding the device.
+                tracing::error!(
+                    target: "vitars::fault",
+                    "fault [graphics] wgpu device: uncaptured device error ({msg})"
+                );
+            }
+        }));
+        device.set_device_lost_callback(move |reason, message| {
+            tracing::error!(
+                target: "vitars::fault",
+                "fault [graphics] wgpu device lost ({reason:?}): {message}"
+            );
+            if let Ok(mut lost) = lost_hook.lock() {
+                *lost = Some(message);
+            }
+        });
+        let caps = surface.get_capabilities(&adapter);
+        let format = caps
+            .formats
+            .first()
+            .copied()
+            .ok_or_else(|| "surface offers no texture format".to_string())?;
+        let alpha_mode = caps
+            .alpha_modes
+            .first()
+            .copied()
+            .ok_or_else(|| "surface offers no alpha mode".to_string())?;
+        let render_format = format.remove_srgb_suffix();
+        // A non-sRGB view of the surface, for the render format when it
+        // differs: views in any other format must be declared here.
+        let view_formats = if render_format == format {
+            vec![]
+        } else {
+            vec![render_format]
+        };
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width,
+            height,
+            present_mode: if vitars_platform::knobs::flag_or("VITARS_VSYNC", true) {
+                wgpu::PresentMode::Fifo
+            } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                wgpu::PresentMode::Mailbox
+            } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+                wgpu::PresentMode::Immediate
+            } else {
+                wgpu::PresentMode::Fifo
+            },
+            alpha_mode,
+            view_formats,
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+        let scaler = Scaler::new(&device, render_format);
+        Ok(WgpuGfx {
+            instance,
+            surface: Some(surface),
+            device,
+            queue,
+            config,
+            scaler,
+            scaling: Scaling::Fit,
+            depth: None,
+            render_format,
+            renderer,
+            adapter_name,
+            window,
+            acquire_failures: 0,
+            lost,
+            pending_error: None,
+            error_reported: false,
+            last_cpu_frame: None,
+            cpu_upload_warned: false,
+        })
+    }
+
+    /// Take the pending surface error for the bridge, if one was filed.
     pub fn take_pending_error(&mut self) -> Option<String> {
         self.pending_error.take()
     }
 
-    /// A present failure parks its error in `broken`; the backend is
-    /// then lost and the bridge drops and rebuilds it.
+    /// Whether the device-loss callback has fired. A lost device never recovers,
+    /// so the caller drops this `Gfx` and the next present builds a fresh one.
     pub fn is_lost(&self) -> bool {
-        self.broken.is_some()
+        self.lost.lock().map(|lost| lost.is_some()).unwrap_or(false)
     }
 
+    /// File a surface error for the bridge, once per surface.
+    fn file_error(&mut self, message: String) {
+        if !self.error_reported {
+            self.error_reported = true;
+            self.pending_error = Some(message);
+        }
+    }
+
+    /// The scaling mode for the next present.
     pub fn set_scaling(&mut self, scaling: Scaling) {
         self.scaling = scaling;
     }
 
+    /// The raw native window this surface was built from.
     pub fn window(&self) -> *mut c_void {
         self.window
     }
 
+    /// Adapter name, for diagnostics.
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
 
-    /// Finish a held chain with guest access at hand, landing its
-    /// writebacks, before the backend is released for a window change.
+    /// Reconfigure for a new surface size. True when the size changed,
+    /// so the caller re-presents the retained picture once.
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
+        let (width, height) = (width.max(1), height.max(1));
+        if width == self.config.width && height == self.config.height {
+            return false;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.acquire_failures = 0;
+        self.error_reported = false;
+        self.pending_error = None;
+        if let Some(surface) = &self.surface {
+            surface.configure(&self.device, &self.config);
+        }
+        true
+    }
+
+    /// Drop the surface and release the native window reference.
+    pub fn release(&mut self) {
+        self.surface.take();
+        release_window(std::mem::replace(&mut self.window, std::ptr::null_mut()));
+    }
+
+    fn acquire_frame(&mut self) -> Acquire {
+        // Outdated needs one reconfigure and retry; Lost needs a recreated
+        // surface. Two attempts bound recovery work inside one present.
+        for attempt in 0..2 {
+            if self.surface.is_none() {
+                match Self::create_surface(&self.instance, self.window) {
+                    Ok(surface) => {
+                        surface.configure(&self.device, &self.config);
+                        self.surface = Some(surface);
+                    }
+                    Err(message) => {
+                        self.acquire_failures = self.acquire_failures.saturating_add(1);
+                        if self.acquire_failures >= ACQUIRE_FAILURE_LIMIT {
+                            self.file_error(format!("surface recreate failed: {message}"));
+                            return Acquire::Fatal;
+                        }
+                        return Acquire::Skip;
+                    }
+                }
+            }
+            let Some(surface) = self.surface.as_ref() else {
+                return Acquire::Fatal;
+            };
+            match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(texture) => {
+                    self.acquire_failures = 0;
+                    self.error_reported = false;
+                    return Acquire::Frame { texture, reconfigure_after_present: false };
+                }
+                wgpu::CurrentSurfaceTexture::Suboptimal(texture) => {
+                    self.acquire_failures = 0;
+                    self.error_reported = false;
+                    // Configure only after this texture is presented:
+                    // configuring while it is alive panics in wgpu.
+                    return Acquire::Frame { texture, reconfigure_after_present: true };
+                }
+                wgpu::CurrentSurfaceTexture::Occluded => return Acquire::Skip,
+                wgpu::CurrentSurfaceTexture::Outdated if attempt == 0 => {
+                    if let Some(surface) = &self.surface {
+                        surface.configure(&self.device, &self.config);
+                    }
+                }
+                wgpu::CurrentSurfaceTexture::Lost if attempt == 0 => {
+                    self.surface.take();
+                    match Self::create_surface(&self.instance, self.window) {
+                        Ok(surface) => {
+                            surface.configure(&self.device, &self.config);
+                            self.surface = Some(surface);
+                        }
+                        Err(message) => {
+                            self.file_error(format!("surface recreate failed: {message}"));
+                            return Acquire::Fatal;
+                        }
+                    }
+                }
+                other => {
+                    self.acquire_failures = self.acquire_failures.saturating_add(1);
+                    if self.acquire_failures >= ACQUIRE_FAILURE_LIMIT {
+                        tracing::error!(
+                            target: "vitars::gxm",
+                            "surface {other:?} {} presents in a row",
+                            self.acquire_failures
+                        );
+                        self.file_error(format!(
+                            "surface produced no texture for {} presents in a row",
+                            self.acquire_failures
+                        ));
+                        return Acquire::Fatal;
+                    }
+                    return Acquire::Skip;
+                }
+            }
+        }
+        Acquire::Skip
+    }
+
+    /// Present one guest frame: encode `scenes` once into the stage at the
+    /// guest's display size, scale it onto the surface, then write the small
+    /// render targets back into guest memory. `fresh` is false when the guest
+    /// produced no new scenes and the previous stage is re-scaled.
+    /// `cpu_frame` is a frame presented from guest memory with no GXM scene
+    /// behind it; it is the picture when `scenes` is empty, and dropped when
+    /// scenes exist (they are the newer picture this take carries).
+    /// Returns true when a frame reached the screen or was legitimately
+    /// skipped; false only when the device is lost.
+    pub fn present(
+        &mut self,
+        scenes: &[Scene],
+        presents: &[u32],
+        display: (u32, u32),
+        fresh: bool,
+        cpu_frame: Option<DisplayFrame>,
+        mut read_guest: impl FnMut(u32, usize) -> Vec<u8>,
+        mut write_guest: impl FnMut(u32, &[u8]),
+    ) -> bool {
+        if let Some(why) = self.lost.lock().ok().and_then(|lost| lost.clone()) {
+            tracing::error!(target: "vitars::gxm", "GPU device lost ({why})");
+            self.file_error(format!("GPU device lost ({why})"));
+            return false;
+        }
+        // Retain a CPU picture before acquiring: an occluded or timed-out
+        // surface must not discard the only copy of the presented frame.
+        let cpu_arrived = cpu_frame.is_some();
+        if let Some(cpu) = cpu_frame {
+            self.last_cpu_frame = Some(cpu);
+        }
+        let (frame, reconfigure_after_present) = match self.acquire_frame() {
+            Acquire::Frame { texture, reconfigure_after_present } => {
+                (texture, reconfigure_after_present)
+            }
+            Acquire::Skip => return true,
+            Acquire::Fatal => return false,
+        };
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(self.render_format),
+            ..Default::default()
+        });
+        let (fw, fh) = (frame.texture.width(), frame.texture.height());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        // A CPU frame is the picture only with no scenes beside it. It is
+        // uploaded when it arrives, and again when the stage it was uploaded
+        // into is gone (a rebuilt surface), so the last presented picture
+        // survives a rebuild; a fresh GXM frame supersedes it.
+        let mut show_cpu = false;
+        if cpu_arrived || (scenes.is_empty() && self.scaler.current().is_none() && self.last_cpu_frame.is_some()) {
+            // Capture only hands over a CPU frame that is still the latest
+            // picture, so it wins over scenes from before it.
+            show_cpu = true;
+        } else if fresh {
+            self.last_cpu_frame = None;
+        }
+        if show_cpu {
+            let cpu = self
+                .last_cpu_frame
+                .as_ref()
+                .expect("show_cpu set with a frame");
+            let (dw, dh) = (cpu.width.max(1), cpu.height.max(1));
+            self.scaler.stage(&self.device, self.render_format, dw, dh);
+            if self.scaler.upload_rgba(&self.queue, dw, dh, &cpu.rgba) {
+                let rect = scale_rect(self.scaling, (dw, dh), (fw, fh));
+                self.scaler
+                    .encode_rect(&self.queue, &mut encoder, &view, rect);
+            } else {
+                if !self.cpu_upload_warned {
+                    self.cpu_upload_warned = true;
+                    tracing::warn!(
+                        target: "vitars::display",
+                        "display: CPU frame upload refused for stage format {:?}; clearing instead",
+                        self.render_format
+                    );
+                }
+                clear_view(&mut encoder, &view);
+            }
+            self.queue.submit([encoder.finish()]);
+        } else if fresh {
+            let (dw, dh) = (display.0.max(1), display.1.max(1));
+            self.scaler.stage(&self.device, self.render_format, dw, dh);
+            if self.depth.as_ref().map(|d| d.0) != Some((dw, dh)) {
+                self.depth = Some(((dw, dh), make_depth(&self.device, dw, dh)));
+            }
+            let mut encoded = false;
+            if let (Some(stage), Some((_, depth))) = (self.scaler.current(), self.depth.as_ref()) {
+                // Held from encode through submit: the renderer recalls its
+                // staging belt at the top of each chain, trusting the previous
+                // encoder has been submitted by then.
+                let mut slot = self.renderer.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.is_none() {
+                    *slot = Some(GeneralRenderer::from_device(
+                        self.device.clone(),
+                        self.queue.clone(),
+                        self.render_format,
+                        self.adapter_name.clone(),
+                        false,
+                    ));
+                }
+                if let Some(renderer) = slot.as_mut() {
+                    renderer.set_presented(presents);
+                    renderer.encode_present(
+                        &mut encoder,
+                        &stage.view,
+                        depth,
+                        &stage.texture,
+                        scenes,
+                        presents,
+                        (dw, dh),
+                        CLEAR,
+                    );
+                    let rect = scale_rect(self.scaling, (dw, dh), (fw, fh));
+                    self.scaler
+                        .encode_rect(&self.queue, &mut encoder, &view, rect);
+                    encoded = true;
+                }
+            }
+            if !encoded {
+                clear_view(&mut encoder, &view);
+            }
+            self.queue.submit([encoder.finish()]);
+            let wb = self
+                .renderer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|r| r.rtt_writebacks())
+                .unwrap_or_default();
+            apply_rtt_writebacks(&wb, scenes, &mut read_guest, &mut write_guest);
+        } else if let Some(stage) = self.scaler.current() {
+            let rect = scale_rect(
+                self.scaling,
+                (stage.texture.width(), stage.texture.height()),
+                (fw, fh),
+            );
+            self.scaler
+                .encode_rect(&self.queue, &mut encoder, &view, rect);
+            self.queue.submit([encoder.finish()]);
+        } else {
+            clear_view(&mut encoder, &view);
+            self.queue.submit([encoder.finish()]);
+        }
+        self.queue.present(frame);
+        if reconfigure_after_present
+            && let Some(surface) = &self.surface
+        {
+            surface.configure(&self.device, &self.config);
+        }
+        true
+    }
+}
+
+impl Drop for WgpuGfx {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Which backend owns the window. The direct Vulkan presentation only
+/// takes it when the knob asks and opening it succeeded; every other
+/// combination is wgpu, including a Vulkan open that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendChoice {
+    Wgpu,
+    Vulkan,
+    /// The knob asked for Vulkan and it could not open: wgpu, with the
+    /// failure logged, never a window with no backend.
+    WgpuFallback,
+}
+
+/// Open the direct Vulkan presentation when the knob asks, on the one
+/// platform with a window to hand it. `None` means no attempt was made.
+fn attempt_vulkan(
+    window: *mut c_void,
+    width: u32,
+    height: u32,
+    knob_on: bool,
+) -> Option<Result<Presentation, vitars_gpu::vulkan::VulkanError>> {
+    #[cfg(target_os = "android")]
+    {
+        knob_on.then(|| Presentation::open_android(window, width, height))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (window, width, height, knob_on);
+        None
+    }
+}
+
+/// Backend sets the wgpu build tries, in order: Vulkan alone,
+/// then every backend. See `WgpuGfx::build` for why the order
+/// is load-bearing on an Android window.
+fn wgpu_backend_attempts() -> [wgpu::Backends; 2] {
+    [wgpu::Backends::VULKAN, wgpu::Backends::all()]
+}
+
+fn backend_choice(knob_on: bool, vulkan_opened: Option<bool>) -> BackendChoice {
+    match (knob_on, vulkan_opened) {
+        (true, Some(true)) => BackendChoice::Vulkan,
+        (true, Some(false)) => BackendChoice::WgpuFallback,
+        _ => BackendChoice::Wgpu,
+    }
+}
+
+/// GPU state bound to the Kotlin surface, on whichever backend owns the
+/// window. The bridge talks to this type only; the backend choice and
+/// the fallback between them stay inside.
+pub(crate) enum Gfx {
+    Wgpu(Box<WgpuGfx>),
+    // Only constructed where a window can be handed to Vulkan.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    Vulkan(Box<VulkanGfx>),
+}
+
+impl Gfx {
+    /// Build the backend for an already-acquired native window. Takes
+    /// ownership of the window reference; releases it on failure.
+    ///
+    /// The direct Vulkan presentation is opened first and takes the
+    /// window over: no wgpu surface is created on it, so the window
+    /// never carries two swapchains. If Vulkan cannot open, the failure
+    /// is logged and wgpu is built on the same window instead.
+    /// `VITARS_VULKAN_PRESENT=0` (the Settings toggle, off) keeps the
+    /// wgpu path; unset is on, matching the Settings default, so a
+    /// surface created before the run knobs land still gets Vulkan.
+    pub fn from_window(
+        window: *mut c_void,
+        width: u32,
+        height: u32,
+        renderer: Arc<Mutex<Option<GeneralRenderer>>>,
+    ) -> Result<Gfx, String> {
+        let (width, height) = (width.max(1), height.max(1));
+        let knob_on = vitars_platform::knobs::flag_or("VITARS_VULKAN_PRESENT", true);
+        // The attempt happens before any wgpu surface exists, so the
+        // window never carries two swapchains; the choice below then
+        // decides who owns it from the attempt's outcome alone.
+        let attempt = attempt_vulkan(window, width, height, knob_on);
+        match backend_choice(knob_on, attempt.as_ref().map(|result| result.is_ok())) {
+            BackendChoice::Vulkan => {
+                let presentation = attempt
+                    .expect("Vulkan chosen only after an attempt")
+                    .expect("Vulkan chosen only when the attempt opened");
+                let adapter_name = presentation.device().candidate().name.clone();
+                tracing::info!(
+                    target: "vitars::gxm",
+                    "direct Vulkan presentation owns the window ({adapter_name}); \
+                     eligible GXM frames draw on Vulkan pipelines, \
+                     other frames present through Vulkan as a textured quad"
+                );
+                // Bound to the presentation's device; dropped before
+                // it in `release` and on the wgpu fallback.
+                // The Vulkan renderer uploads decoded RGBA, never BC blocks;
+                // without this the builder transcodes PVRTC/BC textures to BC
+                // on every miss and the result is thrown away.
+                vitars_platform::gpu::set_block_family(
+                    vitars_platform::gpu::BlockFamily::None,
+                );
+                let scene_renderer = GxmSceneRenderer::new(presentation.device());
+                // A renderer bound to a previous wgpu device must not
+                // survive into a backend that has no wgpu device.
+                *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Ok(Gfx::Vulkan(Box::new(VulkanGfx {
+                    pending: None,
+                    pending_since: None,
+                    pending_writebacks: Vec::new(),
+                    owed_writebacks: Vec::new(),
+                    scene_renderer: Some(scene_renderer),
+                    presentation: Some(presentation),
+                    window,
+                    width,
+                    height,
+                    scaling: Scaling::Fit,
+                    renderer,
+                    adapter_name,
+                    last_picture: None,
+                    last_image: None,
+                    picture_seq: 0,
+                    scene_builder: RenderSceneBuilder::new(),
+                    ineligible_logged: HashSet::new(),
+                    scenes_logged: false,
+                    present_shape_logged: None,
+                    drawn_logged: false,
+                    malformed_logged: false,
+                    pending_error: None,
+                    broken: None,
+                    cpu_warned: false,
+                    presented: None,
+                    timing: FrameTiming::default(),
+                    last_build: std::time::Duration::ZERO,
+                    last_draw: std::time::Duration::ZERO,
+                    last_finish: std::time::Duration::ZERO,
+                    last_wait: std::time::Duration::ZERO,
+                })))
+            }
+            BackendChoice::WgpuFallback => {
+                let error = attempt
+                    .expect("fallback chosen only after an attempt")
+                    .err()
+                    .expect("fallback chosen only when the attempt failed");
+                tracing::warn!(
+                    target: "vitars::gxm",
+                    "direct Vulkan presentation could not open ({error}); \
+                     falling back to wgpu on the same window"
+                );
+                WgpuGfx::from_window(window, width, height, renderer)
+                    .map(|gfx| Gfx::Wgpu(Box::new(gfx)))
+            }
+            BackendChoice::Wgpu => {
+                if knob_on {
+                    tracing::warn!(
+                        target: "vitars::gxm",
+                        "direct Vulkan presentation needs an Android window; using wgpu"
+                    );
+                }
+                WgpuGfx::from_window(window, width, height, renderer)
+                    .map(|gfx| Gfx::Wgpu(Box::new(gfx)))
+            }
+        }
+    }
+
+    pub fn take_pending_error(&mut self) -> Option<String> {
+        match self {
+            Gfx::Wgpu(gfx) => gfx.take_pending_error(),
+            Gfx::Vulkan(gfx) => gfx.pending_error.take(),
+        }
+    }
+
+    pub fn is_lost(&self) -> bool {
+        match self {
+            Gfx::Wgpu(gfx) => gfx.is_lost(),
+            // A failed Vulkan present falls back to wgpu in place; the
+            // backend itself is never reported lost to the bridge.
+            Gfx::Vulkan(_) => false,
+        }
+    }
+
+    pub fn set_scaling(&mut self, scaling: Scaling) {
+        match self {
+            Gfx::Wgpu(gfx) => gfx.set_scaling(scaling),
+            Gfx::Vulkan(gfx) => gfx.scaling = scaling,
+        }
+    }
+
+    pub fn window(&self) -> *mut c_void {
+        match self {
+            Gfx::Wgpu(gfx) => gfx.window(),
+            Gfx::Vulkan(gfx) => gfx.window,
+        }
+    }
+
+    pub fn adapter_name(&self) -> &str {
+        match self {
+            Gfx::Wgpu(gfx) => gfx.adapter_name(),
+            Gfx::Vulkan(gfx) => &gfx.adapter_name,
+        }
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) -> bool {
+        match self {
+            Gfx::Wgpu(gfx) => gfx.resize(width, height),
+            Gfx::Vulkan(gfx) => gfx.resize(width, height),
+        }
+    }
+
+    pub fn release(&mut self) {
+        match self {
+            Gfx::Wgpu(gfx) => gfx.release(),
+            Gfx::Vulkan(gfx) => gfx.release(),
+        }
+    }
+
+    /// Finish a held Vulkan chain with guest access at
+    /// hand, landing its writebacks, before the backend
+    /// is released for a window change. The wgpu backend
+    /// holds nothing across presents.
     pub fn finish_held(
         &mut self,
         read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
         write_guest: &mut impl FnMut(u32, &[u8]),
     ) {
-        if let Err(why) = self.finish_pending(read_guest, write_guest) {
+        if let Gfx::Vulkan(gfx) = self
+            && let Err(why) = gfx.finish_pending(read_guest, write_guest)
+        {
             tracing::warn!(
                 target: "vitars::gxm",
                 "held Vulkan chain finish failed before window change ({why})"
@@ -190,39 +859,149 @@ impl VulkanGfx {
         }
     }
 
-    /// Present one guest frame. A Vulkan failure files the error,
-    /// marks the backend lost, and reports false; the bridge drops
-    /// this backend and the next present rebuilds Vulkan.
+    /// Present one guest frame on whichever backend owns the window,
+    /// with the same contract as the wgpu path. A Vulkan present that
+    /// fails rebuilds the wgpu backend on the same window and presents
+    /// this same frame through it, so the failure costs one rebuild,
+    /// not the title's picture.
     #[allow(clippy::too_many_arguments)]
     pub fn present(
         &mut self,
         scenes: &[Scene],
-        _presents: &[u32],
+        presents: &[u32],
         display: (u32, u32),
         fresh: bool,
         cpu_frame: Option<DisplayFrame>,
         mut read_guest: impl FnMut(u32, usize) -> Vec<u8>,
         mut write_guest: impl FnMut(u32, &[u8]),
     ) -> bool {
-        match self.present_inner(
-            scenes,
-            display,
-            fresh,
-            cpu_frame.as_ref(),
-            &mut read_guest,
-            &mut write_guest,
-        ) {
-            Ok(ok) => ok,
-            Err(why) => {
-                tracing::warn!(
-                    target: "vitars::gxm",
-                    "direct Vulkan present failed ({why}); backend lost, \
-                     the next present rebuilds it"
+        match self {
+            Gfx::Wgpu(gfx) => {
+                crate::frame_timing::drain_guest();
+                gfx.present(
+                scenes,
+                presents,
+                display,
+                fresh,
+                cpu_frame,
+                read_guest,
+                write_guest,
+                )
+            }
+            Gfx::Vulkan(gfx) => match gfx.present(
+                scenes,
+                display,
+                fresh,
+                cpu_frame.as_ref(),
+                &mut read_guest,
+                &mut write_guest,
+            ) {
+                Ok(ok) => ok,
+                Err(why) => self.fall_back(
+                    why,
+                    scenes,
+                    presents,
+                    display,
+                    fresh,
+                    cpu_frame,
+                    &mut read_guest,
+                    &mut write_guest,
+                ),
+            },
+        }
+    }
+
+    /// Give the window back to wgpu after the Vulkan path failed: the
+    /// presentation (and its swapchain) is dropped before any wgpu
+    /// surface is created on the window, then this frame is presented
+    /// through wgpu. Only a wgpu build failure on top of the Vulkan
+    /// failure reports false, with the error filed for the bridge.
+    #[allow(clippy::too_many_arguments)]
+    fn fall_back(
+        &mut self,
+        why: String,
+        scenes: &[Scene],
+        presents: &[u32],
+        display: (u32, u32),
+        fresh: bool,
+        cpu_frame: Option<DisplayFrame>,
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+        write_guest: &mut impl FnMut(u32, &[u8]),
+    ) -> bool {
+        let Gfx::Vulkan(gfx) = self else {
+            unreachable!("fall_back is only called on the Vulkan backend");
+        };
+        tracing::warn!(
+            target: "vitars::gxm",
+            "direct Vulkan present failed ({why}); falling back to wgpu on the same window"
+        );
+        let (window, width, height, scaling) = (gfx.window, gfx.width, gfx.height, gfx.scaling);
+        let renderer = gfx.renderer.clone();
+        // A held chain finishes before its renderer and
+        // device go; its frame already presented, so the
+        // wgpu present below is this frame only, never a
+        // double present of the held one.
+        if let Err(why) = gfx.finish_pending(read_guest, write_guest) {
+            tracing::warn!(
+                target: "vitars::gxm",
+                "held Vulkan chain finish failed before fallback ({why})"
+            );
+        }
+        // The scene renderer's caches go before the device they were
+        // created on, and the swapchain before the wgpu surface
+        // exists; the window reference itself is handed over, not
+        // released.
+        drop(gfx.scene_renderer.take());
+        drop(gfx.presentation.take());
+        match WgpuGfx::from_window(window, width, height, renderer) {
+            Ok(mut wgpu) => {
+                // The window reference now belongs to wgpu; forget it
+                // here so dropping the Vulkan backend cannot release
+                // the reference wgpu owns. The retained CPU picture
+                // carries over, so a scene-less frame after the
+                // fallback still shows it instead of clearing.
+                gfx.window = std::ptr::null_mut();
+                // Completed-early scenes were never rendered by a wgpu
+                // target while Vulkan owned the window, so the wgpu
+                // present would filter them out and lose them. Clear
+                // the mark on a clone: the renderer here is newly built
+                // with empty targets and the draws are snapshotted, so
+                // rendering them now is exact, not a double render.
+                let uncompleted: Vec<Scene>;
+                let scenes = if scenes.iter().any(|scene| scene.completed_early) {
+                    uncompleted = scenes
+                        .iter()
+                        .cloned()
+                        .map(|mut scene| {
+                            scene.completed_early = false;
+                            scene
+                        })
+                        .collect();
+                    &uncompleted
+                } else {
+                    scenes
+                };
+                wgpu.last_cpu_frame = gfx.last_picture.take();
+                wgpu.set_scaling(scaling);
+                let ok = wgpu.present(
+                    scenes,
+                    presents,
+                    display,
+                    fresh,
+                    cpu_frame,
+                    read_guest,
+                    write_guest,
                 );
-                self.pending_error = Some(format!(
-                    "direct Vulkan present failed: {why}"
+                *self = Gfx::Wgpu(Box::new(wgpu));
+                ok
+            }
+            Err(message) => {
+                // from_window released the window reference on failure;
+                // forget it here so release cannot release it twice.
+                gfx.window = std::ptr::null_mut();
+                gfx.pending_error = Some(format!(
+                    "direct Vulkan present failed ({why}) and wgpu fallback failed: {message}"
                 ));
-                self.broken = Some(why);
                 false
             }
         }
@@ -260,7 +1039,7 @@ pub(crate) struct VulkanGfx {
     /// The eligible-scene renderer, retained across frames and
     /// swapchain recreations so its pipeline and sampler caches
     /// persist; its caches name the presentation's device, so it is
-    /// dropped before the presentation in `release`.
+    /// dropped before the presentation in `release` and on fallback.
     /// Declared first so field drop order agrees.
     scene_renderer: Option<GxmSceneRenderer>,
     presentation: Option<Presentation>,
@@ -268,6 +1047,9 @@ pub(crate) struct VulkanGfx {
     width: u32,
     height: u32,
     scaling: Scaling,
+    /// Kept so a fallback can build the wgpu backend (and its renderer)
+    /// without the bridge handing the slot over again.
+    renderer: Arc<Mutex<Option<GeneralRenderer>>>,
     adapter_name: String,
     /// The latest picture - CPU-presented, Vulkan-drawn or
     /// software-rendered GXM: one field, so precedence between them
@@ -295,7 +1077,7 @@ pub(crate) struct VulkanGfx {
     drawn_logged: bool,
     malformed_logged: bool,
     pending_error: Option<String>,
-    /// A failure waiting to be reported lost to the bridge.
+    /// A resize failure waiting for the next present to fall back on.
     broken: Option<String>,
     cpu_warned: bool,
     /// The picture already on screen, as (sequence, width, height,
@@ -312,12 +1094,12 @@ pub(crate) struct VulkanGfx {
     last_wait: std::time::Duration,
 }
 
-// SAFETY: the window pointer and the presentation are
+// SAFETY: same as WgpuGfx - the window pointer and the presentation are
 // only touched through `&mut self` behind the bridge lock.
 unsafe impl Send for VulkanGfx {}
 
 impl VulkanGfx {
-    pub fn resize(&mut self, width: u32, height: u32) -> bool {
+    fn resize(&mut self, width: u32, height: u32) -> bool {
         let (width, height) = (width.max(1), height.max(1));
         if width == self.width && height == self.height {
             // The shell resizes at the same size every present; only a
@@ -343,7 +1125,7 @@ impl VulkanGfx {
         true
     }
 
-    pub fn release(&mut self) {
+    fn release(&mut self) {
         self.presented = None;
         if let Err(why) = self.finish_pending_quiet() {
             tracing::warn!(
@@ -371,9 +1153,9 @@ impl VulkanGfx {
         release_window(std::mem::replace(&mut self.window, std::ptr::null_mut()));
     }
 
-    /// One frame through the Vulkan swapchain. `Err` files the error
-    /// and marks the backend lost for the bridge to rebuild.
-    fn present_inner(
+    /// One frame through the Vulkan swapchain. `Err` asks the caller to
+    /// fall back to wgpu and present this frame there instead.
+    fn present(
         &mut self,
         scenes: &[Scene],
         display: (u32, u32),
@@ -392,7 +1174,7 @@ impl VulkanGfx {
             }
             return Err(why);
         }
-        // Mirror the established picture choice: a CPU frame that
+        // Mirror the wgpu path's picture choice: a CPU frame that
         // arrived is the latest picture, a fresh GXM frame supersedes
         // a retained one, and a retained CPU frame survives rebuilds.
         if cpu_frame.is_none() && fresh && !scenes.is_empty() && !self.scenes_logged {
@@ -688,7 +1470,7 @@ impl VulkanGfx {
             self.picture_seq = self.picture_seq.wrapping_add(1);
         }
         // Out of date presented nothing: recreate at the reported size
-        // and retry once. A second
+        // and retry once, like the wgpu acquire recovery. A second
         // out-of-date skips the frame; the next present retries.
         let present_started = Instant::now();
         let mut presented = false;
@@ -840,10 +1622,10 @@ impl VulkanGfx {
     /// software-render the whole frame when the renderer refuses the
     /// chain or its final readback does not match the target it
     /// names. A drawn chain's small targets are written back to
-    /// guest memory under the same cap and region rule the old path
+    /// guest memory under the same cap and region rule the wgpu path
     /// uses, so a title reading a probe target on the CPU finds the
     /// rendered pixels whichever backend drew them. `Err` is a
-    /// Vulkan failure: the caller files the error and rebuilds.
+    /// Vulkan failure: the caller falls back to wgpu and presents
     /// this same frame there.
     fn draw_eligible_scenes(
         &mut self,
@@ -1126,7 +1908,7 @@ enum FramePath {
     /// A fresh frame with scenes: it may draw on Vulkan pipelines,
     /// whole or not at all, chain included. A completed-early scene
     /// counts here exactly as the software picture includes it - no
-    /// target already holds its image on this path.
+    /// wgpu target already holds its image on this path.
     EligibleScenes,
     /// A fresh frame with no scene: the whole-frame software
     /// picture, which is its clear.
@@ -1255,7 +2037,7 @@ fn crop_writeback(
 
 /// The drawn targets to put back into guest memory, as
 /// `(guest colour address, width, height, straight RGBA8)`: the same
-/// selection the writeback makes - the texel cap, the region a
+/// selection the wgpu writeback makes - the texel cap, the region a
 /// larger target's last draw painted, `skip=sampled`, and only the
 /// target the frame's surface at that address names.
 fn select_writebacks(
@@ -1552,7 +2334,7 @@ fn choose_picture(
 /// Rasterise one fresh guest frame for direct Vulkan presentation:
 /// the whole-frame software picture a refused chain and a malformed
 /// readback fall back to.
-/// Every scene is included, completed-early ones too: unlike the old
+/// Every scene is included, completed-early ones too: unlike the wgpu
 /// present, no renderer target already holds their image on this path
 /// (the completion hook has no renderer to run), and the software
 /// chain builds fresh targets per frame, so including them feeds the
@@ -1620,6 +2402,51 @@ fn quad_vertices(
     ]
 }
 
+/// Clear `view` to the background colour.
+fn clear_view(encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    let color = wgpu::Color {
+        r: 11.0 / 255.0,
+        g: 11.0 / 255.0,
+        b: 18.0 / 255.0,
+        a: 1.0,
+    };
+    let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(color),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+}
+
+/// Depth buffer for the stage size.
+fn make_depth(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("depth"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: depth_format(),
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    tex.create_view(&Default::default())
+}
+
 /// Fit the guest picture inside the surface under `mode`, letterboxed.
 /// Integer scaling falls back to fit when the picture is larger than the
 /// surface (an integer multiple below 1x does not exist).
@@ -1648,9 +2475,40 @@ fn fit_rect((dw, dh): (u32, u32), (fw, fh): (u32, u32)) -> (u32, u32, u32, u32) 
     ((fw.saturating_sub(w)) / 2, (fh.saturating_sub(h)) / 2, w, h)
 }
 
+enum Acquire {
+    Frame {
+        texture: wgpu::SurfaceTexture,
+        reconfigure_after_present: bool,
+    },
+    Skip,
+    Fatal,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vulkan_takes_the_window_only_when_the_knob_asks_and_it_opens() {
+        assert_eq!(backend_choice(false, None), BackendChoice::Wgpu);
+        assert_eq!(backend_choice(false, Some(true)), BackendChoice::Wgpu);
+        assert_eq!(backend_choice(true, Some(true)), BackendChoice::Vulkan);
+        // A failed Vulkan open is a wgpu window, never no backend.
+        assert_eq!(
+            backend_choice(true, Some(false)), BackendChoice::WgpuFallback
+        );
+        assert_eq!(backend_choice(true, None), BackendChoice::Wgpu);
+    }
+
+    #[test]
+    fn wgpu_build_tries_vulkan_alone_before_every_backend() {
+        // An all-backends instance lets GLES connect the
+        // window through EGL first, and the Vulkan surface
+        // created next panics on the window being in use.
+        let attempts = wgpu_backend_attempts();
+        assert_eq!(attempts[0], wgpu::Backends::VULKAN);
+        assert_eq!(attempts[1], wgpu::Backends::all());
+    }
 
     #[test]
     fn cpu_frame_quad_covers_its_rect_upright() {
@@ -1780,7 +2638,7 @@ mod tests {
     }
 
     #[test]
-    fn vulkan_picture_choice_keeps_the_established_precedence() {
+    fn vulkan_picture_choice_matches_the_wgpu_precedence() {
         let cpu = DisplayFrame::blackout(2, 2);
         let scene = Scene::default();
         // A CPU frame that arrived wins over fresh scenes in the take.

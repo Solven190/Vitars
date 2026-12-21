@@ -35,6 +35,8 @@ vitars-core = { path = "../vitars-core" }
 # ROM ingestion (container decrypt, stream import) - a new direct dependency:
 # the Android import path used to reach it through the runtime.
 vitars-package = { path = "../vitars-package" }
+wgpu = { workspace = true }
+pollster = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 # C types for the logcat writer's `__android_log_write` declaration (lib.rs).
