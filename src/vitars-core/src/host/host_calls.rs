@@ -814,8 +814,21 @@ pub struct VitaState {
     /// here before `sceGxmEndScene` returns. Only scenes whose colour target fits the
     /// write-back cap take this path; the frame render then skips them
     /// (`Scene::completed_early`). `None` on a frontend without a renderer.
-    pub complete_scene_now:
-        Option<Box<dyn FnMut(&[crate::capture::Scene]) -> Vec<(u32, u32, u32, Vec<u8>)> + Send>>,
+    pub complete_scene_now: Option<
+        Box<
+            dyn FnMut(&[crate::capture::Scene]) -> Option<Vec<(u32, u32, u32, Vec<u8>)>>
+                + Send,
+        >,
+    >,
+    /// Whether [`Self::complete_scene_now`] can actually run right now, where the
+    /// frontend knows cheaply: on Android the hook reads a shared renderer slot the
+    /// direct Vulkan backend leaves empty, so without this every guest GPU wait
+    /// deep-cloned the frame's scenes into a hook that returned nothing - and the
+    /// scenes were still marked completed early, which they were not. `None` (the
+    /// desktop, whose renderer always stands) means the hook's presence is answer
+    /// enough; the hook itself also answers `None` where it finds no renderer, so
+    /// a backend switch between this check and the call cannot mark either.
+    pub complete_scene_available: Option<Box<dyn Fn() -> bool + Send>>,
     /// The ASYNC form of the same completion, for a frontend whose readback cannot block (the
     /// browser: a GPU map resolves on a later event-loop turn). When set, a small target's
     /// `sceGxmEndScene` records the batch in `pending_early` and BLOCKS the calling thread;

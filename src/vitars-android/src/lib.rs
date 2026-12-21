@@ -813,14 +813,17 @@ fn install_completion_hook(
     renderer: Arc<Mutex<Option<vitars_native::GeneralRenderer>>>,
 ) {
     apply_signature_policy(sched);
-    let hook = move |scenes: &[Scene]| -> Vec<(u32, u32, u32, Vec<u8>)> {
-        let mut slot = renderer.lock().unwrap_or_else(|e| e.into_inner());
-        match slot.as_mut() {
-            Some(renderer) => renderer.complete_scenes(scenes),
-            None => Vec::new(),
-        }
+    let available = {
+        let renderer = renderer.clone();
+        move || renderer.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     };
-    sched.host().state.complete_scene_now = Some(Box::new(hook));
+    let hook = move |scenes: &[Scene]| -> Option<Vec<(u32, u32, u32, Vec<u8>)>> {
+        let mut slot = renderer.lock().unwrap_or_else(|e| e.into_inner());
+        slot.as_mut().map(|renderer| renderer.complete_scenes(scenes))
+    };
+    let state = &mut sched.host().state;
+    state.complete_scene_now = Some(Box::new(hook));
+    state.complete_scene_available = Some(Box::new(available));
 }
 
 /// Run the guest for up to `max_frames` display frames. Returns 0 when the

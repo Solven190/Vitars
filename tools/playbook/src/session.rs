@@ -316,16 +316,16 @@ impl Session {
                 let mut g = gpu.lock().unwrap_or_else(|e| e.into_inner());
                 if g.is_none() {
                     if refused.load(std::sync::atomic::Ordering::Relaxed) {
-                        return Vec::new();
+                        return None;
                     }
                     *g = vitars_native::wgpu_render::GeneralRenderer::new();
                     if g.is_none() {
                         refused.store(true, std::sync::atomic::Ordering::Relaxed);
-                        return Vec::new();
+                        return None;
                     }
                 }
                 let r = g.as_mut().expect("checked above");
-                r.complete_scenes(scenes)
+                Some(r.complete_scenes(scenes))
             }));
         }
     }

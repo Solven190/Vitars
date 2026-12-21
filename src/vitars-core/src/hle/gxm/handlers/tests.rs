@@ -2029,3 +2029,80 @@ mod gxmaddrefprogram_tests {
         assert!(b.iter().all(|&x| x == 0xEE), "guest memory untouched");
     }
 }
+
+/// A completion hook whose renderer is unavailable (the
+/// direct Vulkan backend leaves Android's shared slot
+/// empty) is never called and its scenes are never marked
+/// completed early; the same holds where the hook itself
+/// answers `None`. An available hook that renders marks
+/// them, as before.
+#[cfg(test)]
+mod completion_availability_tests {
+    use super::*;
+    use crate::{DeterministicWorld, SliceMemory, VFP_ARG_COUNT};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn state_with_small_scene() -> VitaState {
+        let mut st = VitaState::new(0, 0x10_0000, Box::new(DeterministicWorld::default()));
+        st.capture.push_scene(crate::capture::Scene {
+            color: Some(ColorSurface {
+                format: 0,
+                surface_type: 0,
+                width: 32,
+                height: 32,
+                stride_pixels: 32,
+                data_addr: 0x8000,
+                scale_mode: 0,
+                gamma: 0,
+            }),
+            ..Default::default()
+        });
+        st
+    }
+
+    fn complete(st: &mut VitaState) -> bool {
+        let mut regs = [0u32; crate::REG_COUNT];
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut bytes = vec![0u8; 0x10_0000];
+        let mut mem = SliceMemory(&mut bytes);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        complete_scenes_through(&mut ctx, st, 1)
+    }
+
+    #[test]
+    fn an_unavailable_completion_hook_is_neither_called_nor_marked() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut st = state_with_small_scene();
+        {
+            let calls = calls.clone();
+            st.complete_scene_now = Some(Box::new(move |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Some(Vec::new())
+            }));
+        }
+        st.complete_scene_available = Some(Box::new(|| false));
+        assert!(!complete(&mut st), "nothing parks");
+        assert_eq!(calls.load(Ordering::Relaxed), 0, "hook not called");
+        assert!(
+            !st.capture.scenes[0].completed_early,
+            "not marked completed"
+        );
+
+        // Available again: the hook runs and the scene marks.
+        st.complete_scene_available = Some(Box::new(|| true));
+        assert!(!complete(&mut st));
+        assert_eq!(calls.load(Ordering::Relaxed), 1, "hook called once");
+        assert!(st.capture.scenes[0].completed_early, "marked completed");
+    }
+
+    #[test]
+    fn a_hook_answering_none_marks_nothing() {
+        let mut st = state_with_small_scene();
+        st.complete_scene_now = Some(Box::new(|_| None));
+        assert!(!complete(&mut st));
+        assert!(
+            !st.capture.scenes[0].completed_early,
+            "not marked completed"
+        );
+    }
+}

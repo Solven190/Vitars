@@ -88,6 +88,16 @@ pub(in crate::vita) fn complete_scenes_through(ctx: &mut GuestCtx, st: &mut Vita
         st.pending_early = Some((st.current_thread(), start, n));
         return true;
     }
+    if st
+        .complete_scene_available
+        .as_ref()
+        .is_some_and(|available| !available())
+    {
+        // The hook stands but its renderer does not (direct Vulkan on Android):
+        // cloning the batch for it is pure waste, and marking the scenes
+        // completed early would be a lie the frame render then skips on.
+        return queued && park_for_resolve(st);
+    }
     // EVERY preceding scene of the frame comes along, not only the small ones: a small
     // target that SAMPLES a big pass rendered earlier in the same frame has to see THIS
     // frame's pass, as the hardware would have completed it first. MEASURED: completing
@@ -99,9 +109,13 @@ pub(in crate::vita) fn complete_scenes_through(ctx: &mut GuestCtx, st: &mut Vita
         .filter(|s| in_batch(s))
         .cloned()
         .collect();
-    let readbacks = {
+    let Some(readbacks) = ({
         let hook = st.complete_scene_now.as_mut().expect("checked above");
         hook(&batch)
+    }) else {
+        // The renderer went away between the availability check and the call:
+        // nothing rendered, so nothing is marked completed early.
+        return queued && park_for_resolve(st);
     };
     let mut written = 0usize;
     for scene in &batch {

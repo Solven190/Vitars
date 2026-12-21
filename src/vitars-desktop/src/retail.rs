@@ -778,7 +778,7 @@ impl RetailGuest {
     /// Install the `sceGxmEndScene` completion hook - see `VitaState::complete_scene_now`.
     pub fn install_complete_scene_hook(
         &self,
-        hook: Box<dyn FnMut(&[Scene]) -> Vec<(u32, u32, u32, Vec<u8>)> + Send>,
+        hook: Box<dyn FnMut(&[Scene]) -> Option<Vec<(u32, u32, u32, Vec<u8>)>> + Send>,
     ) {
         self.sched.host().state.complete_scene_now = Some(hook);
     }
@@ -1214,7 +1214,9 @@ impl RetailGfx {
 
     /// The guest's `sceGxmEndScene` completion over this window's renderer - see
     /// `VitaState::complete_scene_now`. Install it on the guest the window presents.
-    pub(crate) fn completion_hook(&self) -> Box<dyn FnMut(&[Scene]) -> Vec<(u32, u32, u32, Vec<u8>)> + Send> {
+    pub(crate) fn completion_hook(
+        &self,
+    ) -> Box<dyn FnMut(&[Scene]) -> Option<Vec<(u32, u32, u32, Vec<u8>)>> + Send> {
         let r = self.renderer.clone();
         let sums = self.completions.clone();
         Box::new(move |scenes| {
@@ -1246,7 +1248,7 @@ impl RetailGfx {
                     "slow guest completion"
                 );
             }
-            out
+            Some(out)
         })
     }
 
@@ -2276,8 +2278,7 @@ pub fn headless_check(
         let hook_renderer = periodic_shared.clone();
         guest.install_complete_scene_hook(Box::new(move |scenes| {
             let mut g = hook_renderer.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(r) = g.as_mut() else { return Vec::new() };
-            r.complete_scenes(scenes)
+            g.as_mut().map(|r| r.complete_scenes(scenes))
         }));
     }
     let mut frame_ms: Vec<f64> = Vec::new();

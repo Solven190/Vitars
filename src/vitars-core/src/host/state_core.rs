@@ -25,6 +25,7 @@ impl VitaState {
             yuv_profiles: [0, 0],
             precomputed: PrecomputedRecords::default(),
             complete_scene_now: None,
+            complete_scene_available: None,
             complete_scene_async: false,
             pending_early: None,
             base,
