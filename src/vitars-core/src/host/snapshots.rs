@@ -361,6 +361,92 @@ impl TextureSnapshots {
         }
     }
 
+    /// The stamp recorded for `snap`, with its generation, for a memo
+    /// entry to carry - see [`DecodedEntry::stamp`].
+    pub(super) fn proof_stamp(&self, snap: (u32, usize)) -> Option<(u8, u64)> {
+        self.stamps
+            .get(&snap)
+            .map(|&s| (s, self.stamp_generation))
+    }
+
+    /// RE-PROVE A SNAPSHOT FROM THE DIRTY MAP ALONE, or decline.
+    ///
+    /// The cross-scene re-proof of a kept set or decode used to run
+    /// the whole [`Self::get_or_read`] ladder per dependency: recency
+    /// and cadence inserts, the entry clone, the stamp lookup, the
+    /// dirty scan, then [`Self::restamp`] - a stamp insert plus
+    /// `protect_range` re-arming store trapping over every page of
+    /// the texture, every scene. None of that past the scan decides
+    /// anything: the pages were armed when the snapshot was
+    /// established, and a clean scan says nothing accessed them
+    /// since (an access stamps its page at the then-current epoch,
+    /// which is at or after the recorded stamp), so they are still
+    /// armed and the retained bytes are still guest memory's.
+    ///
+    /// What remains is the scan itself, charged to the compare
+    /// phase as the ladder charged it, plus the recency record
+    /// eviction orders by, once per frame. Declining is always
+    /// safe: the caller runs the full ladder, which re-establishes
+    /// every fact this shortcut skipped. It declines when the
+    /// stamps are being falsified (`bytes` check, stamp verify),
+    /// when the epoch renumbered since the stamp was copied
+    /// (generation mismatch), when the snapshot entry itself was
+    /// evicted (its bytes and identity are the cache's to account)
+    /// or is not the very buffer the memo holds (a paletted
+    /// expansion is built from the snapshot, not it, and its
+    /// palette is a second input this scan does not cover), and
+    /// when the map says written or will not answer.
+    ///
+    /// This is also the half of texture proving that needs no guest
+    /// BYTES - only the stamp map and the retained buffers - which
+    /// is what a future resolver worker would need lent to it; see
+    /// `set_resolver_attached` for the edges that remain.
+    ///
+    /// Returns the stamp to store in place of `stamp`.
+    pub(super) fn prove_stamp_clean(
+        &mut self,
+        ctx: &GuestCtx,
+        snap: (u32, usize),
+        stamp: Option<(u8, u64)>,
+        used_frame: &mut u64,
+        held: &Arc<[u8]>,
+    ) -> Option<(u8, u64)> {
+        if texture_check() == TextureCheck::Bytes || stamp_verify() {
+            return None;
+        }
+        let (recorded, generation) = stamp?;
+        // Arming first: a wrap or rebase here renumbers the epoch,
+        // and the generation check below then declines honestly.
+        self.arm_scene_stamp(ctx);
+        if generation != self.stamp_generation || self.scene_stamp == 0 {
+            return None;
+        }
+        if !self
+            .entries
+            .get(&snap)
+            .is_some_and(|entry| Arc::ptr_eq(entry, held))
+        {
+            return None;
+        }
+        let clean = {
+            let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
+            ctx.dirty_since(snap.0, snap.1, recorded) == Some(false)
+        };
+        if !clean {
+            return None;
+        }
+        if *used_frame != self.frame_seq {
+            self.used.insert(snap, self.frame_seq);
+            *used_frame = self.frame_seq;
+        }
+        // Keep the map stamp fresh, or the rebase retain
+        // ages a memo-proven entry out and the next proof
+        // pays the full ladder. No re-arm: see above.
+        self.stamps.insert(snap, self.scene_stamp);
+        self.checked_this_scene.insert(snap);
+        Some((self.scene_stamp, generation))
+    }
+
     /// THE HOST JUST WROTE THIS TEXTURE, SO NOBODY HAS TO FIND OUT WHETHER IT CHANGED.
     ///
     /// A decoded video picture is the one texture in a frame whose bytes are authored by the
@@ -403,6 +489,7 @@ impl TextureSnapshots {
             if wrapped {
                 crate::perf::note_epoch_wrap();
                 self.stamps.clear();
+                self.stamp_generation += 1;
                 self.vertex_stamps.clear();
                 self.index_stamps.clear();
                 self.gather_memo.clear();
@@ -1988,6 +2075,7 @@ impl TextureSnapshots {
         if wrapped {
             crate::perf::note_epoch_wrap();
             self.stamps.clear();
+            self.stamp_generation += 1;
             self.vertex_stamps.clear();
             self.gather_memo.clear();
             self.gather_memo_bytes = 0;
@@ -2096,6 +2184,7 @@ impl TextureSnapshots {
         for (_, st) in self.window_entries.values_mut() {
             *st -= shift;
         }
+        self.stamp_generation += 1;
         crate::perf::note_epoch_rebase();
     }
 
@@ -2449,16 +2538,30 @@ impl TextureSnapshots {
         // answer ("proven earlier in this scene") paid two hashes and a refcount pair it had no
         // use for. It is called once per dependency of every set re-proven in a scene, which is
         // ~1,150 times a frame on a race.
-        let (snap, degraded) = match self.decoded.get(&key) {
+        let (snap, degraded, stamp, mut used_frame) = match self.decoded.get(&key) {
             None => return None,
             Some(e) if e.valid_scene == self.scene_seq => return Some(e.res.clone()),
-            Some(e) => (e.snap, e.degraded),
+            Some(e) => (e.snap, e.degraded, e.stamp, e.used_frame),
         };
-        let pixels = self
+        // Clean stamps answer alone - see `prove_stamp_clean`.
+        let held_pixels = self
             .decoded
             .get(&key)
             .and_then(|e| e.res.as_ref().ok())
             .map(|t| t.pixels.clone());
+        if !degraded
+            && let Some(snap) = snap
+            && let Some(held) = &held_pixels
+            && let Some(stamp) =
+                self.prove_stamp_clean(ctx, snap, stamp, &mut used_frame, held)
+            && let Some(e) = self.decoded.get_mut(&key)
+        {
+            e.stamp = Some(stamp);
+            e.used_frame = used_frame;
+            e.valid_scene = self.scene_seq;
+            return Some(e.res.clone());
+        }
+        let pixels = held_pixels;
         // A dropped or degraded decode is re-attempted each new scene, exactly as it was
         // when this memo died with its scene: a texture that becomes readable is picked up
         // at the next scene, not never.
@@ -2472,8 +2575,11 @@ impl TextureSnapshots {
             // Re-fetched rather than held across the `get_or_read`: that call can clear
             // this very map (its insert enforces the snapshot budget), and then there is
             // nothing left to stamp - which falls through to the rebuild, correctly.
+            let stamp = self.proof_stamp((addr, len));
             if let Some(e) = self.decoded.get_mut(&key) {
                 e.valid_scene = self.scene_seq;
+                e.stamp = stamp;
+                e.used_frame = self.frame_seq;
                 return Some(e.res.clone());
             }
         }
@@ -2525,14 +2631,40 @@ impl TextureSnapshots {
         };
         let e = self.snapshot_sets.get(&key)?;
         let (list, null_drops) = (e.list.clone(), e.null_drops);
-        let mut proven = true;
-        for (dep_key, held) in deps.iter() {
-            // The pointer compare against the SET's own buffer is what makes this exact
-            // even when the per-binding entry was independently rebuilt this scene: a
-            // "valid" decode holding DIFFERENT bytes than this list must kill the list.
-            if !self.decoded_pixels_are(ctx, *dep_key, held) {
-                proven = false;
-                break;
+        // Clean stamps on every dependency answer alone, without the
+        // per-binding ladder below - see `prove_stamp_clean`. A
+        // dependency that declines (written, renumbered, evicted)
+        // falls through to that ladder, which decides as before;
+        // stamps refreshed on the way stay refreshed either way.
+        let mut stamp_proven = true;
+        for dep in deps.iter_mut() {
+            match self.prove_stamp_clean(ctx, dep.snap, dep.stamp, &mut dep.used_frame, &dep.pixels) {
+                Some(stamp) => dep.stamp = Some(stamp),
+                None => {
+                    stamp_proven = false;
+                    break;
+                }
+            }
+        }
+        let mut proven = stamp_proven;
+        if !stamp_proven {
+            proven = true;
+            for dep in deps.iter() {
+                // The pointer compare against the SET's own buffer is what makes this exact
+                // even when the per-binding entry was independently rebuilt this scene: a
+                // "valid" decode holding DIFFERENT bytes than this list must kill the list.
+                if !self.decoded_pixels_are(ctx, dep.key, &dep.pixels) {
+                    proven = false;
+                    break;
+                }
+            }
+            if proven {
+                // Recapture the stamps the ladder just re-established,
+                // so the next scene can take the stamp proof.
+                for dep in deps.iter_mut() {
+                    dep.stamp = self.proof_stamp(dep.snap);
+                    dep.used_frame = self.frame_seq;
+                }
             }
         }
         if !proven {
@@ -2694,15 +2826,18 @@ impl TextureSnapshots {
             // so nothing can have rebuilt it in between. A unit whose decode dropped or
             // degraded (or whose entry the snapshot budget just evicted) makes the whole
             // set per-scene.
-            let pixels = self
-                .decoded
-                .get(&dep_key)
-                .and_then(|e| match (&e.res, e.degraded) {
-                    (Ok(t), false) => Some(t.pixels.clone()),
-                    _ => None,
-                });
-            match (deps.as_mut(), pixels) {
-                (Some(d), Some(p)) => d.push((dep_key, p)),
+            let dep = self.decoded.get(&dep_key).and_then(|e| match (&e.res, e.degraded, e.snap) {
+                (Ok(t), false, Some(snap)) => Some(SetDep {
+                    key: dep_key,
+                    pixels: t.pixels.clone(),
+                    snap,
+                    stamp: e.stamp,
+                    used_frame: e.used_frame,
+                }),
+                _ => None,
+            });
+            match (deps.as_mut(), dep) {
+                (Some(d), Some(dep)) => d.push(dep),
                 _ => deps = None,
             }
         }

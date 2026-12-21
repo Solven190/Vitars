@@ -138,6 +138,18 @@ pub(super) static RESOLVER_ATTACHED: std::sync::atomic::AtomicBool = std::sync::
 /// resume stops holding it across host calls), texture proving stays in
 /// `sceGxmDraw` on Android and only its counters move - see
 /// `Phase::always_timed`.
+///
+/// One edge of that cycle is already gone: re-proving a kept texture
+/// set now needs only the dirty-stamp map and the retained buffers,
+/// no guest bytes and no re-arming (`prove_stamp_clean`). What a
+/// resolver still cannot do without the lock is everything else a
+/// job reads - geometry, uniform windows, a set it cannot prove
+/// (building one reads guest pixels and the host's recorded
+/// formats) - and the stamp map itself is not yet lendable: it
+/// lives behind the same guest-memory object. Lending the stamps
+/// alone would let a worker prove the clean sets and hand the rest
+/// back as misses for the guest thread, with no cycle: the worker
+/// would hold snaps and never wait for guest memory.
 pub fn set_resolver_attached(on: bool) {
     RESOLVER_ATTACHED.store(on, std::sync::atomic::Ordering::SeqCst);
 }

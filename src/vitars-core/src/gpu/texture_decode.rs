@@ -723,14 +723,17 @@ pub(super) fn decode_texture_pixels(
         }
     };
     let scene = cache.scene_seq;
-    let entry = move |res, snap, degraded| DecodedEntry {
+    let frame = cache.frame_seq;
+    let entry = move |res, snap, degraded, stamp| DecodedEntry {
         res,
         snap,
         degraded,
         valid_scene: scene,
+        stamp,
+        used_frame: frame,
     };
     let Some(t) = template else {
-        return entry(Err(1), None, false);
+        return entry(Err(1), None, false, None);
     };
     let mut levels = t.snapshot_levels;
     let mut face_bytes = t.face_bytes;
@@ -769,7 +772,7 @@ pub(super) fn decode_texture_pixels(
             t.width,
             t.height,
         );
-        return entry(Err(2), None, false);
+        return entry(Err(2), None, false, None);
     }
     let snap = Some((t.data_addr, snap_len));
     // A PALETTED TEXTURE IS EXPANDED HERE, ONCE, RATHER THAN AT EVERY TEXEL FETCH.
@@ -799,7 +802,7 @@ pub(super) fn decode_texture_pixels(
                         palette.len(),
                         pal_len,
                     );
-                    return entry(Err(4), None, false);
+                    return entry(Err(4), None, false, None);
                 }
                 // THE EXPANSION IS REMEMBERED AGAINST ITS INPUTS, and the identity with
                 // it. See `TextureSnapshots::expanded_palette` for the measurement: minting a
@@ -871,7 +874,7 @@ pub(super) fn decode_texture_pixels(
                                     t.width,
                                     t.height,
                                 );
-                                return entry(Err(5), None, false);
+                                return entry(Err(5), None, false, None);
                             }
                         }
                     }
@@ -911,6 +914,7 @@ pub(super) fn decode_texture_pixels(
         }),
         snap,
         degraded,
+        snap.and_then(|snap| cache.proof_stamp(snap)),
     )
 }
 

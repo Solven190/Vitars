@@ -13,6 +13,8 @@ struct Counters {
     borrows: Rc<Cell<u32>>,
     /// Times the epoch ran out and the map had to be wiped.
     wraps: Rc<Cell<u32>>,
+    /// Times a proved range was re-armed for store trapping.
+    protects: Rc<Cell<u32>>,
 }
 
 /// Guest memory with a working dirty map: one byte per page holding the epoch of the last
@@ -111,6 +113,9 @@ impl GuestMemory for StampedMemory {
         let first = (off >> 12).saturating_sub(1);
         let last = ((off + len - 1) >> 12).min(self.map.len() - 1).max(first);
         Some(self.map[first..=last].iter().any(|s| s.get() >= stamp))
+    }
+    fn protect_range(&self, _off: usize, _len: usize) {
+        self.c.protects.set(self.c.protects.get() + 1);
     }
     fn dirty_epoch(&self) -> Option<u8> {
         Some(self.epoch.get())
@@ -1495,4 +1500,140 @@ fn a_texture_written_every_scene_is_re_read_every_scene() {
         }
         last = Some(got);
     }
+}
+/// A kept set re-proved in a later scene by clean stamps alone: no byte
+/// compare and no re-arming of store trapping over its pages. The pages
+/// were armed when the snapshot was established and a clean stamp says
+/// nothing accessed them since, so re-arming is pure per-scene work.
+/// A guest store still kills the set, and an epoch renumber still
+/// falls back to the full proof and answers correctly.
+#[test]
+fn a_clean_stamp_reproves_a_kept_set_without_rearming() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[addr as usize..addr as usize + len].fill(3);
+    let words = [0x1111_2222, 0x3333_4444, 0, 0];
+    let binding = TextureBinding {
+        unit: 0,
+        addr,
+        words,
+        from_precomputed: false,
+    };
+    let list: Arc<[crate::capture::BoundTexture]> = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        let pixels = snaps.get_or_read(&ctx, addr, len);
+        let tex = crate::capture::BoundTexture {
+            unit: 0,
+            base_format: 0x0c,
+            swizzle: 0,
+            tex_type: 3,
+            width: 64,
+            height: 64,
+            stride: 256,
+            faces: 1,
+            face_bytes: len as u32,
+            levels: 1,
+            declared_levels: 1,
+            data_addr: addr,
+            pixels,
+            pixels_id: 7,
+            u_addr_mode: 0,
+            v_addr_mode: 0,
+            lod_bias: 0,
+            lod_min: 0,
+            min_filter: 0,
+            mag_filter: 0,
+            mip_filter: 0,
+            gamma: 0,
+            yuv_profile: 0,
+        };
+        snaps.decoded.insert(
+            (addr, words),
+            DecodedEntry {
+                res: Ok(tex.clone()),
+                snap: Some((addr, len)),
+                degraded: false,
+                valid_scene: snaps.scene_seq,
+                stamp: snaps.proof_stamp((addr, len)),
+                used_frame: snaps.frame_seq,
+            },
+        );
+        let list: Arc<[crate::capture::BoundTexture]> = vec![tex].into();
+        snaps.set_insert(42, 9, std::slice::from_ref(&binding), list.clone());
+        list
+    };
+    // Later scene, nothing stored: clean stamps answer alone.
+    c.protects.set(0);
+    c.borrows.set(0);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        let got = snaps
+            .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+            .expect("clean stamps re-prove the kept set");
+        assert!(Arc::ptr_eq(&got, &list));
+    }
+    assert_eq!(c.protects.get(), 0, "no re-arming on a clean proof");
+    assert_eq!(c.borrows.get(), 0, "no byte compare on a clean proof");
+    assert_eq!(snaps.stamps.get(&(addr, len)), Some(&snaps.scene_stamp));
+    assert!(snaps.checked_this_scene.contains(&(addr, len)));
+    // Past the rebase retain window: the map stamp must
+    // advance with each proof, or the retain drops it and
+    // every memo-proven texture pays the full ladder.
+    let first_stamp = snaps.scene_stamp;
+    for _ in 0..140 {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        assert!(
+            snaps
+                .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+                .is_some()
+        );
+        assert_eq!(snaps.stamps.get(&(addr, len)), Some(&snaps.scene_stamp));
+        assert!(snaps.checked_this_scene.contains(&(addr, len)));
+    }
+    assert!(snaps.scene_stamp > first_stamp + 128);
+    assert_eq!(c.protects.get(), 0, "still no re-arming");
+    assert_eq!(c.borrows.get(), 0, "still no byte compare");
+    // Epoch renumber: the recorded stamp is disowned, the full proof
+    // answers, and the next scene is clean-stamp cheap again.
+    mem.epoch.set(254);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        let got = snaps
+            .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+            .expect("full proof after an epoch renumber");
+        assert!(Arc::ptr_eq(&got, &list));
+        assert_eq!(got[0].pixels[0], 3);
+    }
+    c.protects.set(0);
+    c.borrows.set(0);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        assert!(
+            snaps
+                .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+                .is_some()
+        );
+    }
+    assert_eq!(c.protects.get(), 0, "stamp recaptured after renumber");
+    assert_eq!(c.borrows.get(), 0);
+    // A guest store kills the set: the stamp proof declines and the
+    // full proof sees different bytes.
+    mem.guest_store(addr as usize + 5, 9);
+    let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+    snaps.begin_scene();
+    assert!(
+        snaps
+            .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "a stored-into texture must not re-prove"
+    );
 }

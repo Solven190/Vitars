@@ -59,6 +59,12 @@ pub(super) struct TextureSnapshots {
     /// stamps stores. Absent for an entry means "no proof available" and costs a
     /// compare, which is why a wrapped epoch can simply drop the whole map.
     pub(super) stamps: FxHashMap<(u32, usize), u8>,
+    /// Renumberings of the stamp epoch (wrap or rebase). A stamp copied
+    /// into a memo entry ([`DecodedEntry::stamp`], [`SetDep::stamp`]) is
+    /// only comparable while this matches the generation it was taken
+    /// in; a renumber disowns every copy at once, where the maps above
+    /// are shifted or cleared entry by entry.
+    pub(super) stamp_generation: u64,
     /// Total bytes held, so the cache cannot grow without bound across a long run.
     pub(super) bytes: usize,
     /// FRAMES SINCE THE RUN STARTED, and the recency every eviction here orders by.
@@ -407,6 +413,29 @@ pub(super) struct DecodedEntry {
     pub(super) degraded: bool,
     /// Scene this entry was last PROVEN current in ([`TextureSnapshots::scene_seq`]).
     pub(super) valid_scene: u64,
+    /// `(epoch, generation)` the snapshot was last proven at, copied
+    /// out of [`TextureSnapshots::stamps`] so a later scene can
+    /// re-prove from the dirty map alone - see
+    /// [`TextureSnapshots::prove_stamp_clean`]. `None` where no stamp
+    /// was recorded (no dirty tracking, or a dropped binding).
+    pub(super) stamp: Option<(u8, u64)>,
+    /// Frame the snapshot's recency was last recorded in, so the
+    /// stamp proof records it once per frame, not once per scene.
+    pub(super) used_frame: u64,
+}
+
+/// One dependency of a kept set - see [`SetEntry::deps`].
+pub(super) struct SetDep {
+    /// The [`TextureSnapshots::decoded`] key this unit decoded under.
+    pub(super) key: (u32, [u32; 4]),
+    /// The pixel buffer the set's list holds for this unit.
+    pub(super) pixels: Arc<[u8]>,
+    /// The `(addr, len)` snapshot those pixels came from.
+    pub(super) snap: (u32, usize),
+    /// `(epoch, generation)` last proven at - see [`DecodedEntry::stamp`].
+    pub(super) stamp: Option<(u8, u64)>,
+    /// Frame recency was last recorded in - see [`DecodedEntry::used_frame`].
+    pub(super) used_frame: u64,
 }
 
 /// A whole draw's finished texture list, kept across scenes. See
@@ -425,7 +454,7 @@ pub(super) struct SetEntry {
     /// every one of these re-validates to the SAME buffer. `None` marks a set that must not
     /// outlive its scene (a unit was dropped or degraded), so building it - and counting its
     /// drops - stays a per-scene event.
-    pub(super) deps: Option<Vec<((u32, [u32; 4]), Arc<[u8]>)>>,
+    pub(super) deps: Option<Vec<SetDep>>,
     /// How many null-handle units `list` carries. Their per-set-build drop-0 notes are
     /// re-issued when a kept set is re-proven, so the counter keeps its per-scene cadence.
     pub(super) null_drops: u32,
