@@ -516,7 +516,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
 
     /// Cumulative guest-execution counters for the frame
     /// timing split; see the engine's `guest_stats`.
-    pub fn guest_stats(&self) -> [u64; 14] {
+    pub fn guest_stats(&self) -> [u64; 15] {
         self.inner.engine().guest_stats()
     }
 

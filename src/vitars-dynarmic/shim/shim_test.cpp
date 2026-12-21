@@ -19,6 +19,8 @@ struct Mem {
     std::uint32_t exception_kind = 0xFFFFFFFFu;
     bool interpreter = false;
     bool isb = false;
+    int inline_calls = 0;
+    int inline_mode = 0;  // 0: edit r0 and continue; 1: redirect pc
     std::uint32_t fault_addr = 0;
 
     void Put32(std::uint32_t addr, std::uint32_t v) {
@@ -90,6 +92,21 @@ bool Excl64(void* u, std::uint32_t a, std::uint64_t v, std::uint64_t e, bool* do
     *done = cur == e; if (*done) Write64(u, a, v); return true;
 }
 void Svc(void* u, std::uint32_t imm) { M(u)->svc_imm = imm; }
+std::uint32_t SvcInline(void* u, std::uint32_t imm, VitarsDynarmicState* st) {
+    Mem* mem = M(u);
+    ++mem->inline_calls;
+    mem->svc_imm = imm;
+    if (imm == 9) {
+        st->regs[0] += 1000;  // edited state must survive the halt
+        return VITARS_SVC_HALT;
+    }
+    if (mem->inline_mode == 1) {
+        st->regs[15] = 0x40;  // redirect: execution resumes there
+        return VITARS_SVC_CONTINUE;
+    }
+    st->regs[0] += 2;
+    return VITARS_SVC_CONTINUE;
+}
 void Exc(void* u, std::uint32_t pc, std::uint32_t kind) {
     M(u)->exception_pc = pc; M(u)->exception_kind = kind;
 }
@@ -110,7 +127,7 @@ VitarsDynarmicCallbacks CallbacksFor(Mem& mem) {
     cb.read_code32 = ReadCode;
     cb.write_exclusive8 = Excl8; cb.write_exclusive16 = Excl16;
     cb.write_exclusive32 = Excl32; cb.write_exclusive64 = Excl64;
-    cb.call_svc = Svc; cb.exception = Exc; cb.interpreter_fallback = Interp; cb.instruction_barrier = Isb; cb.cache_maintenance = CacheMaint;
+    cb.call_svc = Svc; cb.call_svc_inline = SvcInline; cb.exception = Exc; cb.interpreter_fallback = Interp; cb.instruction_barrier = Isb; cb.cache_maintenance = CacheMaint;
     cb.add_ticks = AddTicks; cb.ticks_remaining = TicksRemaining;
     return cb;
 }
@@ -266,6 +283,60 @@ int main() {
         halt = vitars_dynarmic_run(jit);
         std::printf("after isb halt=0x%x svc=%u\n", halt, mem.svc_imm);
         Check((halt & VITARS_HALT_SVC) != 0 && mem.svc_imm == 3, "resume after isb");
+        vitars_dynarmic_destroy(jit);
+    }
+
+    // Program 5: inline SVC handler. Enabled: svc #7 edits r0 and
+    // continues in the same run, svc #9 halts with its edit
+    // visible. Redirect mode moves pc. Disabled: the old call_svc
+    // path, halting at the first SVC.
+    {
+        Mem mem;
+        mem.Put32(0x0000, 0xE3A00028u);  // mov r0, #40
+        mem.Put32(0x0004, 0xEF000007u);  // svc #7
+        mem.Put32(0x0008, 0xE2800001u);  // add r0, r0, #1
+        mem.Put32(0x000C, 0xEF000009u);  // svc #9
+        mem.Put32(0x0040, 0xE3A0004Du);  // mov r0, #77
+        mem.Put32(0x0044, 0xEF000009u);  // svc #9
+        mem.ticks_remaining = 1000000;
+        auto cb = CallbacksFor(mem);
+        void* jit = vitars_dynarmic_create(&cb, monitor, 0, 8u << 20, nullptr);
+        VitarsDynarmicState st{};
+        st.cpsr = 0x10;
+        vitars_dynarmic_set_state(jit, &st);
+        vitars_dynarmic_set_svc_inline(jit, true);
+        std::uint32_t halt = vitars_dynarmic_run(jit);
+        vitars_dynarmic_get_state(jit, &st);
+        std::printf("inline halt=0x%x r0=%u pc=0x%x calls=%d\n", halt, st.regs[0],
+                    st.regs[15], mem.inline_calls);
+        Check((halt & VITARS_HALT_SVC) != 0 && mem.svc_imm == 9,
+              "inline continue reaches svc #9 in one run");
+        Check(mem.inline_calls == 2, "both SVCs dispatched inline");
+        Check(st.regs[0] == 1043, "halt reports the edited state");
+
+        mem.inline_mode = 1;
+        mem.inline_calls = 0;
+        st = VitarsDynarmicState{};
+        st.cpsr = 0x10;
+        mem.ticks_remaining = 1000000;
+        Check(vitars_dynarmic_reset(jit, &st, true), "reset for redirect");
+        halt = vitars_dynarmic_run(jit);
+        vitars_dynarmic_get_state(jit, &st);
+        Check(mem.inline_calls == 2 && st.regs[0] == 1077,
+              "inline pc redirect executes the target");
+
+        vitars_dynarmic_set_svc_inline(jit, false);
+        mem.inline_calls = 0;
+        mem.svc_imm = 0xFFFFFFFFu;
+        st = VitarsDynarmicState{};
+        st.cpsr = 0x10;
+        mem.ticks_remaining = 1000000;
+        Check(vitars_dynarmic_reset(jit, &st, true), "reset for disabled");
+        halt = vitars_dynarmic_run(jit);
+        vitars_dynarmic_get_state(jit, &st);
+        Check((halt & VITARS_HALT_SVC) != 0 && mem.svc_imm == 7 &&
+                  mem.inline_calls == 0 && st.regs[0] == 40,
+              "disabled inline is the old svc halt");
         vitars_dynarmic_destroy(jit);
     }
 

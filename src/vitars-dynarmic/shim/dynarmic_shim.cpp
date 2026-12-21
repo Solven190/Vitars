@@ -6,8 +6,13 @@
 // Safety rules:
 // - One Shim per guest thread; never shared, never re-entered.
 // - SVC/exception/interpreter callbacks record the exit in Rust and
-//   halt the Jit; HLE dispatch happens after Run returns, never
-//   reentrantly inside the callback.
+//   halt the Jit; HLE dispatch happens after Run returns. The one
+//   exception is the opt-in inline SVC handler: it dispatches a
+//   Continue import inside the callback and execution resumes in
+//   the same run, so a frame of imports pays one JIT exit, not one
+//   per import. Guest registers live in state memory during
+//   CallSVC (the host call spills them), which is what makes
+//   editing them there exact.
 // - A shared ExclusiveMonitor is mandatory (Dynarmic dereferences it
 //   on LDREX/STREX); it outlives every Jit that uses it.
 // - No C++ exception crosses the C ABI; every entry point catches.
@@ -292,6 +297,36 @@ private:
     }
 };
 
+// State exchange shared by get/set_state and the inline SVC
+// handler, so the three can never disagree on the layout or the
+// thread-pointer rule.
+void ReadState(Dynarmic::A32::Jit* jit, const Cp15* cp15, ShimState* out) {
+    std::memcpy(out->regs, jit->Regs().data(), sizeof(out->regs));
+    std::memcpy(out->ext_regs, jit->ExtRegs().data(), sizeof(out->ext_regs));
+    out->cpsr = jit->Cpsr();
+    out->fpscr = jit->Fpscr();
+    // One register, two state fields: both carry it so a state
+    // round-trip cannot resurrect a split.
+    out->tpidruro = cp15->thread_ptr;
+    out->tpidrurw = cp15->thread_ptr;
+}
+
+void WriteState(Dynarmic::A32::Jit* jit, Cp15* cp15, const ShimState* state) {
+    std::memcpy(jit->Regs().data(), state->regs, sizeof(state->regs));
+    std::memcpy(jit->ExtRegs().data(), state->ext_regs, sizeof(state->ext_regs));
+    // SetCpsr also rewrites the location descriptor's Thumb/IT
+    // bits, which is what the block terminal after an SVC
+    // compares before taking the return-stack prediction: an
+    // inline handler that moves pc to lr (and flips the Thumb
+    // bit with it) is seen exactly, never predicted past.
+    // CPSR.E must stay 0 with always_little_endian; mask it out.
+    jit->SetCpsr(state->cpsr & ~(1u << 9));
+    jit->SetFpscr(state->fpscr);
+    // The engine keeps both fields equal; tpidruro is canonical
+    // and tpidrurw only speaks when no TLS base was seeded.
+    cp15->thread_ptr = state->tpidruro != 0 ? state->tpidruro : state->tpidrurw;
+}
+
 class RustCallbacks final : public Dynarmic::A32::UserCallbacks {
 public:
     explicit RustCallbacks(Callbacks cb) : cb_(cb) {}
@@ -299,6 +334,8 @@ public:
     // Set once the Jit exists; callbacks halt through it so Run
     // returns and Rust dispatches the recorded exit.
     Dynarmic::A32::Jit* jit = nullptr;
+    Cp15* cp15 = nullptr;
+    bool svc_inline = false;
 
     std::optional<std::uint32_t> MemoryReadCode(Dynarmic::A32::VAddr vaddr) override {
         std::uint32_t value = 0;
@@ -368,6 +405,43 @@ public:
         Halt(Dynarmic::HaltReason::UserDefined3);
     }
     void CallSVC(std::uint32_t swi) override {
+        if (svc_inline && cb_.call_svc_inline != nullptr && jit != nullptr &&
+            cp15 != nullptr) {
+            ShimState state{};
+            ReadState(jit, cp15, &state);
+#if defined(__aarch64__)
+            // The ARM64 backend loads FPCR from the guest FPSCR
+            // mode bits at Run entry and restores the host FPCR
+            // only when Run returns; its CallSVC trampoline does
+            // not switch. Host dispatch must not run under the
+            // guest rounding mode, FZ or DN, and host FP
+            // exception bits must not accumulate into the guest
+            // FPSCR, so the handler runs with a zeroed FPCR and
+            // the saved FPSR is put back after it. FPCR is then
+            // set from the possibly edited state, whose mode
+            // bits sit at the same positions as FPCR's.
+            std::uint64_t saved_fpsr = 0;
+            __asm__ volatile("mrs %0, fpsr" : "=r"(saved_fpsr));
+            __asm__ volatile("msr fpcr, xzr");
+#endif
+            const std::uint32_t action = cb_.call_svc_inline(cb_.user, swi, &state);
+            WriteState(jit, cp15, &state);
+#if defined(__aarch64__)
+            __asm__ volatile("msr fpsr, %0" ::"r"(saved_fpsr));
+            const std::uint64_t fpcr = state.fpscr & 0x07C00000u;
+            __asm__ volatile("msr fpcr, %0" ::"r"(fpcr));
+#endif
+            if (action == VITARS_SVC_CONTINUE) {
+                // No halt bit: the CheckHalt terminal after the SVC
+                // still stops the run for any halt another callback
+                // or thread raised during dispatch (cache
+                // invalidation from a code-page write, external
+                // halt), and the tick budget still bounds it.
+                return;
+            }
+            Halt(Dynarmic::HaltReason::UserDefined1);
+            return;
+        }
         cb_.call_svc(cb_.user, swi);
         Halt(Dynarmic::HaltReason::UserDefined1);
     }
@@ -449,6 +523,7 @@ struct Shim {
         // fastmem_pointer deliberately left unset.
         jit = std::make_unique<Dynarmic::A32::Jit>(conf);
         callbacks.jit = jit.get();
+        callbacks.cp15 = cp15.get();
         cp15->cb = cb;
         cp15->jit = jit.get();
     }
@@ -586,14 +661,7 @@ bool vitars_dynarmic_get_state(void* handle, ShimState* out) {
         return false;
     }
     try {
-        std::memcpy(out->regs, shim->jit->Regs().data(), sizeof(out->regs));
-        std::memcpy(out->ext_regs, shim->jit->ExtRegs().data(), sizeof(out->ext_regs));
-        out->cpsr = shim->jit->Cpsr();
-        out->fpscr = shim->jit->Fpscr();
-        // One register, two state fields: both carry it so a state
-        // round-trip cannot resurrect a split.
-        out->tpidruro = shim->cp15->thread_ptr;
-        out->tpidrurw = shim->cp15->thread_ptr;
+        ReadState(shim->jit.get(), shim->cp15.get(), out);
         return true;
     } catch (...) {
         return false;
@@ -606,18 +674,17 @@ bool vitars_dynarmic_set_state(void* handle, const ShimState* state) {
         return false;
     }
     try {
-        std::memcpy(shim->jit->Regs().data(), state->regs, sizeof(state->regs));
-        std::memcpy(shim->jit->ExtRegs().data(), state->ext_regs, sizeof(state->ext_regs));
-        // CPSR.E must stay 0 with always_little_endian; mask it out.
-        shim->jit->SetCpsr(state->cpsr & ~(1u << 9));
-        shim->jit->SetFpscr(state->fpscr);
-        // The engine keeps both fields equal; tpidruro is canonical
-        // and tpidrurw only speaks when no TLS base was seeded.
-        shim->cp15->thread_ptr =
-            state->tpidruro != 0 ? state->tpidruro : state->tpidrurw;
+        WriteState(shim->jit.get(), shim->cp15.get(), state);
         return true;
     } catch (...) {
         return false;
+    }
+}
+
+void vitars_dynarmic_set_svc_inline(void* handle, bool enabled) {
+    auto* shim = static_cast<Shim*>(handle);
+    if (shim != nullptr) {
+        shim->callbacks.svc_inline = enabled;
     }
 }
 

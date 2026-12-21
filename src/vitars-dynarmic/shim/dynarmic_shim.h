@@ -14,6 +14,16 @@ extern "C" {
 // stops execution at the faulting access, so the guest never
 // observes a dummy value. Exclusive callbacks return false only on
 // fault; the compare result goes through the out parameter.
+typedef struct VitarsDynarmicState VitarsDynarmicState;
+
+// Action a call_svc_inline callback returns: halt the run with
+// VITARS_HALT_SVC as call_svc always does, or apply the state it
+// edited and keep executing inside the same run.
+enum {
+    VITARS_SVC_HALT = 0,
+    VITARS_SVC_CONTINUE = 1,
+};
+
 typedef struct VitarsDynarmicCallbacks {
     void* user;
     bool (*read8)(void*, uint32_t, uint8_t*);
@@ -30,6 +40,14 @@ typedef struct VitarsDynarmicCallbacks {
     bool (*write_exclusive32)(void*, uint32_t, uint32_t, uint32_t, bool*);
     bool (*write_exclusive64)(void*, uint32_t, uint64_t, uint64_t, bool*);
     void (*call_svc)(void*, uint32_t);
+    // Optional inline SVC handler, used only while enabled with
+    // vitars_dynarmic_set_svc_inline; null or disabled is the
+    // call_svc path above, unchanged. The state carries the guest
+    // registers as the SVC left them (pc past the SVC); the
+    // callback edits it in place and the shim applies it back
+    // before either continuing or halting, so a halt still
+    // reports the edited state.
+    uint32_t (*call_svc_inline)(void*, uint32_t, VitarsDynarmicState*);
     void (*exception)(void*, uint32_t, uint32_t);
     void (*interpreter_fallback)(void*, uint32_t, size_t);
     void (*instruction_barrier)(void*);
@@ -45,14 +63,14 @@ typedef struct VitarsDynarmicCallbacks {
     uint64_t (*ticks_remaining)(void*);
 } VitarsDynarmicCallbacks;
 
-typedef struct VitarsDynarmicState {
+struct VitarsDynarmicState {
     uint32_t regs[16];
     uint32_t ext_regs[64];
     uint32_t cpsr;
     uint32_t fpscr;
     uint32_t tpidruro;
     uint32_t tpidrurw;
-} VitarsDynarmicState;
+};
 
 // Halt-reason bits returned by vitars_dynarmic_run. The low bits mirror
 // Dynarmic::HaltReason; user bits are assigned by this shim.
@@ -98,6 +116,10 @@ void vitars_dynarmic_destroy(void* jit);
 // cleared with vitars_dynarmic_clear_halt. Null handle and C++
 // failures return VITARS_HALT_ERROR, never a fake quantum expiry.
 uint32_t vitars_dynarmic_run(void* jit);
+// Enable the call_svc_inline callback for subsequent runs; with
+// it disabled (the default) an SVC takes the call_svc path.
+// Must not race a run, like the state calls.
+void vitars_dynarmic_set_svc_inline(void* jit, bool enabled);
 void vitars_dynarmic_halt(void* jit);
 void vitars_dynarmic_clear_halt(void* jit, uint32_t halt_reason);
 void vitars_dynarmic_clear_cache(void* jit);

@@ -2,8 +2,11 @@
 //!
 //! Design invariants:
 //! - Dynarmic is the only CPU engine; there is no fallback.
-//! - Guest services keep running through the existing runtime dispatch;
-//!   the CPU backend only reports SVC/host-call exits with full state.
+//! - Guest services keep running through the existing runtime dispatch.
+//!   The CPU backend reports SVC/host-call exits with full state, or
+//!   dispatches a Continue import inside the SVC callback when the
+//!   caller installs a handler (see `SvcHandler`), so a frame of
+//!   imports pays one JIT exit instead of one per import.
 //! - One backend instance per guest thread; no instance is shared.
 //! - Tick budgets map to the existing scheduler quantum so parking,
 //!   virtual time and watchdog behaviour stay identical.
@@ -182,7 +185,44 @@ pub trait GuestMemory {
     -> Result<bool, MemFault>;
     fn write_exclusive64(&mut self, addr: u32, value: u64, expected: u64)
     -> Result<bool, MemFault>;
+    /// The whole guest region as bytes, for an inline SVC handler
+    /// that dispatches a host call against it. `None` (the default)
+    /// means no inline dispatch is possible and the handler must
+    /// halt, leaving dispatch to after the run.
+    fn bytes_mut(&mut self) -> Option<&mut [u8]> {
+        None
+    }
+    /// Whether guest stores this run wrote over fetched code. An
+    /// inline handler that sees this must halt after dispatching:
+    /// the caller invalidates the stale blocks before anything
+    /// executes again, exactly as it does after a run exit.
+    fn code_written(&self) -> bool {
+        false
+    }
 }
+
+/// What an inline SVC handler tells the backend to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvcAction {
+    /// Apply the edited state and keep executing in the same run.
+    /// A halt another callback or thread raised during dispatch
+    /// (cache invalidation, external halt) still stops the run at
+    /// the SVC's block boundary, and the tick budget still bounds
+    /// it, so Continue can never spin past either.
+    Continue,
+    /// Apply the edited state and return `Exit::Svc` from the run,
+    /// exactly as if no handler were installed.
+    Halt,
+}
+
+/// Inline SVC handler: called inside the SVC callback with the
+/// immediate, the full guest state as the SVC left it (pc past the
+/// SVC), and the run's guest memory. It edits the state in place
+/// (a Continue import writes its result and moves pc to lr) and
+/// answers [`SvcAction`]. A panic is caught and reported as
+/// `Exit::HostError`, like every other callback panic.
+pub type SvcHandler<'a> =
+    dyn FnMut(u32, &mut CpuState, &mut dyn GuestMemory) -> SvcAction + 'a;
 
 /// One guest thread's CPU backend.
 pub trait CpuBackend {
@@ -242,7 +282,9 @@ pub fn decode_halt(mask: u32, recorded: Option<Exit>, maintenance: Option<Option
 /// forwards memory/SVC/tick callbacks into Rust through the function
 /// table below. No C++ type crosses this boundary. SVC, exception and
 /// interpreter exits are recorded through callbacks and halt the Jit,
-/// so dispatch happens after `run` returns, never reentrantly.
+/// so dispatch happens after `run` returns; the one exception is the
+/// opt-in inline SVC callback, which may dispatch and continue
+/// inside the callback (see `SvcHandler`).
 #[cfg(feature = "dynarmic-ffi")]
 pub mod ffi {
     use std::ffi::c_void;
@@ -262,6 +304,9 @@ pub mod ffi {
     /// so a halt requested before a run is not lost.
     pub const HALT_RECORDED: u32 =
         HALT_SVC | HALT_EXCEPTION | HALT_INTERPRETER | HALT_MEMORY_FAULT | HALT_ISB;
+    /// Inline SVC actions returned by `call_svc_inline`.
+    pub const SVC_HALT: u32 = 0;
+    pub const SVC_CONTINUE: u32 = 1;
 
     /// Data callbacks return false on guest-memory fault; the shim
     /// then halts with HALT_MEMORY_FAULT before the guest can observe
@@ -283,6 +328,10 @@ pub mod ffi {
         pub write_exclusive32: extern "C" fn(*mut c_void, u32, u32, u32, *mut bool) -> bool,
         pub write_exclusive64: extern "C" fn(*mut c_void, u32, u64, u64, *mut bool) -> bool,
         pub call_svc: extern "C" fn(*mut c_void, u32),
+        /// Inline SVC handler, used only while enabled with
+        /// `vitars_dynarmic_set_svc_inline`: edits the state in
+        /// place and returns `SVC_CONTINUE` or `SVC_HALT`.
+        pub call_svc_inline: extern "C" fn(*mut c_void, u32, *mut ShimState) -> u32,
         pub exception: extern "C" fn(*mut c_void, u32, u32),
         pub interpreter_fallback: extern "C" fn(*mut c_void, u32, usize),
         pub instruction_barrier: extern "C" fn(*mut c_void),
@@ -332,6 +381,9 @@ pub mod ffi {
         /// Returns a halt-reason bitmask; SVC/exception detail arrives
         /// through callbacks before this returns.
         pub fn vitars_dynarmic_run(jit: *mut c_void) -> u32;
+        /// Enable the inline SVC callback for subsequent runs;
+        /// disabled (the default) is the `call_svc` path.
+        pub fn vitars_dynarmic_set_svc_inline(jit: *mut c_void, enabled: bool);
         pub fn vitars_dynarmic_halt(jit: *mut c_void);
         pub fn vitars_dynarmic_clear_halt(jit: *mut c_void, halt_reason: u32);
         pub fn vitars_dynarmic_clear_cache(jit: *mut c_void);
@@ -354,7 +406,10 @@ pub mod ffi {
 #[cfg(feature = "dynarmic-link")]
 pub mod backend {
     use super::ffi;
-    use super::{CpuBackend, CpuState, Exit, GuestMemory, MemFault, decode_halt, exception_exit};
+    use super::{
+        CpuBackend, CpuState, Exit, GuestMemory, MemFault, SvcAction, SvcHandler, decode_halt,
+        exception_exit,
+    };
     use std::cell::Cell;
     use std::ffi::c_void;
     use std::marker::PhantomData;
@@ -487,6 +542,10 @@ pub mod backend {
 
     struct Context {
         mem: Option<*mut dyn GuestMemory>,
+        /// Inline SVC handler for this run, lifetime erased like
+        /// `mem`: installed before the run, cleared after it, and
+        /// only ever called from the SVC callback inside it.
+        svc_handler: Option<*mut SvcHandler<'static>>,
         recorded: Option<Exit>,
         /// CP15 cache maintenance seen this run: `Some(None)` whole
         /// cache, `Some(Some(addr))` one line. Merged conservatively
@@ -612,6 +671,48 @@ pub mod backend {
             c.recorded = Some(Exit::Svc { imm });
         }
     }
+    extern "C" fn cb_svc_inline(user: *mut c_void, imm: u32, state: *mut ffi::ShimState) -> u32 {
+        let c = ctx(user);
+        // A recorded exit or a panicked callback already owns this
+        // run's ending; never dispatch on top of it.
+        if c.recorded.is_some() || c.panicked {
+            return ffi::SVC_HALT;
+        }
+        let Some(handler) = c.svc_handler else {
+            // Inline enabled in the shim but no handler installed:
+            // record and halt, the plain SVC exit.
+            c.recorded = Some(Exit::Svc { imm });
+            return ffi::SVC_HALT;
+        };
+        let mut cpu = cpu_state(unsafe { &*state });
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let handler = unsafe { &mut *handler };
+            match c.memory() {
+                Some(mem) => handler(imm, &mut cpu, mem),
+                None => SvcAction::Halt,
+            }
+        }));
+        match result {
+            Ok(SvcAction::Continue) => {
+                unsafe { *state = shim_state(&cpu) };
+                ffi::SVC_CONTINUE
+            }
+            Ok(SvcAction::Halt) => {
+                unsafe { *state = shim_state(&cpu) };
+                if c.recorded.is_none() {
+                    c.recorded = Some(Exit::Svc { imm });
+                }
+                ffi::SVC_HALT
+            }
+            Err(_) => {
+                // The state is not written back: a panicked handler
+                // may have left it half-edited, and the run reports
+                // HostError either way.
+                c.panicked = true;
+                ffi::SVC_HALT
+            }
+        }
+    }
     extern "C" fn cb_exception(user: *mut c_void, pc: u32, raw: u32) {
         let c = ctx(user);
         if c.recorded.is_none() {
@@ -720,6 +821,10 @@ pub mod backend {
         state: CpuState,
         context: Box<Context>,
         fallback_guard: Option<(u32, usize)>,
+        /// Whether the shim's inline SVC callback is enabled, so a
+        /// run only pays the toggle when the handler presence
+        /// actually changes.
+        svc_inline: bool,
         ticks_used_total: u64,
         _page_table: Option<Arc<PageTable>>,
         _not_sync: PhantomData<Cell<()>>,
@@ -738,6 +843,7 @@ pub mod backend {
             let processor_id = monitor.allocate()?;
             let mut context = Box::new(Context {
                 mem: None,
+                svc_handler: None,
                 recorded: None,
                 maintenance: None,
                 panicked: false,
@@ -760,6 +866,7 @@ pub mod backend {
                 write_exclusive32: cb_exclusive32,
                 write_exclusive64: cb_exclusive64,
                 call_svc: cb_svc,
+                call_svc_inline: cb_svc_inline,
                 exception: cb_exception,
                 interpreter_fallback: cb_interpreter,
                 instruction_barrier: cb_isb,
@@ -792,6 +899,7 @@ pub mod backend {
                 state: CpuState::default(),
                 context,
                 fallback_guard: None,
+                svc_inline: false,
                 ticks_used_total: 0,
                 _page_table: page_table,
                 _not_sync: PhantomData,
@@ -878,6 +986,39 @@ pub mod backend {
             &mut self.state
         }
         fn run(&mut self, mem: &mut dyn GuestMemory, tick_budget: u64) -> Exit {
+            self.run_inner(mem, tick_budget, None)
+        }
+        fn invalidate(&mut self, addr: u32, len: usize) {
+            unsafe { ffi::vitars_dynarmic_invalidate(self.jit, addr, len) }
+        }
+        fn clear_cache(&mut self) {
+            unsafe { ffi::vitars_dynarmic_clear_cache(self.jit) }
+        }
+        fn clear_exclusive(&mut self) {
+            unsafe { ffi::vitars_dynarmic_clear_exclusive(self.jit) }
+        }
+    }
+
+    impl DynarmicBackend {
+        /// Run with an inline SVC handler installed for this run
+        /// (see [`SvcHandler`]). Without one the run is the plain
+        /// recorded-exit path, byte for byte: the shim's inline
+        /// callback stays disabled.
+        pub fn run_with_svc_handler(
+            &mut self,
+            mem: &mut dyn GuestMemory,
+            tick_budget: u64,
+            handler: &mut SvcHandler<'_>,
+        ) -> Exit {
+            self.run_inner(mem, tick_budget, Some(handler))
+        }
+
+        fn run_inner(
+            &mut self,
+            mem: &mut dyn GuestMemory,
+            tick_budget: u64,
+            handler: Option<&mut SvcHandler<'_>>,
+        ) -> Exit {
             if let Some((pc, count)) = self.fallback_guard {
                 if self.state.pc() == pc {
                     return Exit::InterpreterFallback { pc, count };
@@ -897,6 +1038,16 @@ pub mod backend {
                     mem as *mut (dyn GuestMemory + '_),
                 )
             });
+            // Same lifetime erasure as `mem` above.
+            self.context.svc_handler = handler.map(|handler| unsafe {
+                std::mem::transmute::<*mut SvcHandler<'_>, *mut SvcHandler<'static>>(
+                    handler as *mut SvcHandler<'_>,
+                )
+            });
+            if self.svc_inline != self.context.svc_handler.is_some() {
+                self.svc_inline = self.context.svc_handler.is_some();
+                unsafe { ffi::vitars_dynarmic_set_svc_inline(self.jit, self.svc_inline) }
+            }
             self.context.recorded = None;
             self.context.maintenance = None;
             self.context.panicked = false;
@@ -904,6 +1055,7 @@ pub mod backend {
             self.context.ticks_used = 0;
             let mask = unsafe { ffi::vitars_dynarmic_run(self.jit) };
             self.context.mem = None;
+            self.context.svc_handler = None;
             self.ticks_used_total = self
                 .ticks_used_total
                 .saturating_add(self.context.ticks_used);
@@ -919,15 +1071,6 @@ pub mod backend {
                 self.fallback_guard = Some((pc, count));
             }
             exit
-        }
-        fn invalidate(&mut self, addr: u32, len: usize) {
-            unsafe { ffi::vitars_dynarmic_invalidate(self.jit, addr, len) }
-        }
-        fn clear_cache(&mut self) {
-            unsafe { ffi::vitars_dynarmic_clear_cache(self.jit) }
-        }
-        fn clear_exclusive(&mut self) {
-            unsafe { ffi::vitars_dynarmic_clear_exclusive(self.jit) }
         }
     }
 
@@ -1155,6 +1298,87 @@ mod tests {
         assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 9 });
         assert_eq!(backend.state().regs[0], 43);
         assert!(backend.ticks_used_total() >= 5);
+    }
+
+    #[cfg(feature = "dynarmic-link")]
+    #[test]
+    fn backend_inline_svc_continue_and_halt() {
+        use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
+        let monitor = Monitor::new(2).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE, None).unwrap();
+        let mut mem = Mem(vec![0u8; 0x2000]);
+        mem.write32(0x00, 0xE3A0_0028).unwrap(); // mov r0, #40
+        mem.write32(0x04, 0xEF00_0007).unwrap(); // svc #7
+        mem.write32(0x08, 0xE280_0001).unwrap(); // add r0, r0, #1
+        mem.write32(0x0C, 0xEF00_0009).unwrap(); // svc #9
+        let mut calls = Vec::new();
+        let mut handler = |imm: u32, state: &mut CpuState, _mem: &mut dyn GuestMemory| {
+            calls.push((imm, state.regs[15]));
+            match imm {
+                7 => {
+                    state.regs[0] += 2;
+                    state.ext_regs[0] = 0xABCD;
+                    SvcAction::Continue
+                }
+                _ => {
+                    state.regs[0] += 1000;
+                    SvcAction::Halt
+                }
+            }
+        };
+        assert_eq!(
+            backend.run_with_svc_handler(&mut mem, 1_000_000, &mut handler),
+            Exit::Svc { imm: 9 },
+            "one run reaches the halting SVC"
+        );
+        assert_eq!(calls, vec![(7, 0x08), (9, 0x10)], "pc past each SVC");
+        assert_eq!(backend.state().regs[0], 1043, "edits applied both ways");
+        assert_eq!(backend.state().ext_regs[0], 0xABCD, "ext regs applied");
+        // No handler: the plain recorded-exit path, unchanged.
+        assert!(backend.reset(CpuState::default()));
+        assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 7 });
+        assert_eq!(backend.state().regs[0], 40);
+        assert_eq!(calls.len(), 2, "handler not called without install");
+    }
+
+    #[cfg(feature = "dynarmic-link")]
+    #[test]
+    fn backend_inline_svc_external_halt_and_panic() {
+        use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
+        let monitor = Monitor::new(2).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE, None).unwrap();
+        let mut mem = Mem(vec![0u8; 0x2000]);
+        mem.write32(0x00, 0xE3A0_0028).unwrap(); // mov r0, #40
+        mem.write32(0x04, 0xEF00_0007).unwrap(); // svc #7
+        mem.write32(0x08, 0xE280_0001).unwrap(); // add r0, r0, #1
+        mem.write32(0x0C, 0xEF00_0009).unwrap(); // svc #9
+        // An external halt raised during dispatch stops the run
+        // at the SVC boundary even though the handler continues.
+        let handle = backend.handle();
+        let mut handler = |_imm: u32, state: &mut CpuState, _mem: &mut dyn GuestMemory| {
+            state.regs[0] += 2;
+            handle.halt_external();
+            SvcAction::Continue
+        };
+        assert_eq!(
+            backend.run_with_svc_handler(&mut mem, 1_000_000, &mut handler),
+            Exit::External
+        );
+        assert_eq!(backend.state().regs[0], 42, "edit applied before halt");
+        assert_eq!(backend.state().regs[15], 0x08, "pc past the SVC");
+        backend.clear_external_halt();
+        assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 9 });
+        assert_eq!(backend.state().regs[0], 43);
+        // A panicking handler is a host error, never an unwind
+        // through the shim.
+        assert!(backend.reset(CpuState::default()));
+        let mut handler = |_imm: u32, _state: &mut CpuState, _mem: &mut dyn GuestMemory| {
+            panic!("handler boom")
+        };
+        assert_eq!(
+            backend.run_with_svc_handler(&mut mem, 1_000_000, &mut handler),
+            Exit::HostError
+        );
     }
 
     #[cfg(feature = "dynarmic-link")]

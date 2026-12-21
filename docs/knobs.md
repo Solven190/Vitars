@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-490 knobs.
+491 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -323,6 +323,7 @@ during boot.
 | `VITARS_HOSTCALL_WATCH` | src/vitars-core/src/hle/dispatch.rs | `VITARS_HOSTCALL_WATCH=<hex addr>[,<hex addr>...]` - print every host call that passes one of these guest addresses in any of its first four arguments. |
 | `VITARS_HOST_WRITE_WATCH` | src/vitars-core/src/memory/memory.rs | `VITARS_HOST_WRITE_WATCH=<hex addr>[,...]`: report every write a HOST CALL makes to one of those guest addresses, with the bytes and the guest return address that asked for it. |
 | `VITARS_INGEST_DEBUG` | src/vitars-package/src/filesdb.rs | Resolve every non-directory node to its full '/'-separated path (no leading slash), e.g. `"sce_module/libc.suprx"`. |
+| `VITARS_INLINE_IMPORTS` | src/vitars-dynarmic/src/engine.rs | Whether Continue imports dispatch inside the SVC callback, without a JIT exit per import (`VITARS_INLINE_IMPORTS=0` is the arm back to exiting on every import). |
 | `VITARS_INPLACE_COMPARE` | src/vitars-core/src/host/resolve.rs | `VITARS_INPLACE_COMPARE=0`: skip the in-place compare of a dirty snapshot range (see `get_or_read_vertices`) - the negative control for its exactness. |
 | `VITARS_INSTANCED_MEMO` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_INSTANCED_MEMO=0` - the negative control for the instanced expansion memo, which re-reads and re-expands every frame the way it did before. |
 | `VITARS_INTERNAL_RESOLUTION` | src/vitars-frontend/src/settings.rs | The `VITARS_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |

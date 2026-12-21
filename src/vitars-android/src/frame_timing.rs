@@ -24,12 +24,12 @@ static GUEST: Mutex<Duration> = Mutex::new(Duration::ZERO);
 /// family. Together they split the guest bucket into
 /// guest execution, host calls and scheduler rounds,
 /// which have entirely different fixes.
-static GUEST_WORK: Mutex<(u64, u64, u64, [u64; 5], [u64; 5], [u64; 14])> =
-    Mutex::new((0, 0, 0, [0; 5], [0; 5], [0; 14]));
+static GUEST_WORK: Mutex<(u64, u64, u64, [u64; 5], [u64; 5], [u64; 15])> =
+    Mutex::new((0, 0, 0, [0; 5], [0; 5], [0; 15]));
 
 /// Last cumulative counter totals seen, differenced by
 /// [`record_guest_counters`].
-static GUEST_TOTALS: Mutex<Option<(u64, u64, u64, [u64; 5], [u64; 5], [u64; 14])>> =
+static GUEST_TOTALS: Mutex<Option<(u64, u64, u64, [u64; 5], [u64; 5], [u64; 15])>> =
     Mutex::new(None);
 
 /// Charge the guest work since the last call to the
@@ -42,7 +42,7 @@ pub(crate) fn record_guest_counters(
     retired: u64,
     classes: [u64; 5],
     class_us: [u64; 5],
-    jit: [u64; 14],
+    jit: [u64; 15],
 ) {
     let mut totals = GUEST_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((last_rounds, last_imports, last_retired, last_classes, last_us, last_jit)) =
@@ -65,7 +65,7 @@ pub(crate) fn record_guest_counters(
     *totals = Some((rounds, imports, retired, classes, class_us, jit));
 }
 
-fn take_guest_work() -> (u64, u64, u64, [u64; 5], [u64; 5], [u64; 14]) {
+fn take_guest_work() -> (u64, u64, u64, [u64; 5], [u64; 5], [u64; 15]) {
     std::mem::take(&mut *GUEST_WORK.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -110,7 +110,7 @@ pub(crate) struct FrameTiming {
     skipped: u32,
     scenes: u32,
     guest: Duration,
-    guest_work: (u64, u64, u64, [u64; 5], [u64; 5], [u64; 14]),
+    guest_work: (u64, u64, u64, [u64; 5], [u64; 5], [u64; 15]),
     build: Duration,
     draw: Duration,
     finish: Duration,
@@ -166,7 +166,7 @@ impl FrameTiming {
             "frame timing over {} presents ({} presented, {} retained skipped, \
              {:.1} scenes/present): guest {:.1}ms build {:.1}ms draw {:.1}ms \
              present {:.1}ms avg, worst total {:.1}ms, guest work {:.0} rounds \
-             {:.0} imports ({:.0} fast) {:.0}k retired/present (gxm-set {:.0} gxm {:.0} \
+             {:.0} imports ({:.0} fast, {:.0} inline) {:.0}k retired/present (gxm-set {:.0} gxm {:.0} \
              lwmutex {:.0} clock/thread {:.0} other {:.0}; host ms \
              gxm-set {:.1} gxm {:.1} lwmutex {:.1} clock/thread {:.1} \
              other {:.1}; jit fetch {:.0}k uniq {:.0}k cb {:.0}k inval {:.0} ranges \
@@ -185,6 +185,7 @@ impl FrameTiming {
             self.guest_work.0 as f64 / n,
             self.guest_work.1 as f64 / n,
             self.guest_work.5[13] as f64 / n,
+            self.guest_work.5[14] as f64 / n,
             self.guest_work.2 as f64 / n / 1000.0,
             self.guest_work.3[0] as f64 / n,
             self.guest_work.3[1] as f64 / n,

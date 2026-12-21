@@ -2054,3 +2054,358 @@ fn phase_b_fast_imports_skip_the_host_once_cached() {
     assert_eq!(word(PHASE_B_CTX + off::VERTEX_UNIFORM + 4), 64);
     assert_eq!(word(PHASE_B_CTX + off::VERTEX_UNIFORM + 8), BASE + 0x9300);
 }
+
+/// Mock for inline-import equivalence: 0 Continue (r0 and s0
+/// bump), 1 Block once, 2 Flip, 3 CallGuest once, 4 ThreadExit,
+/// 5 Halt, 6 Fatal, 7 Reschedule, 8 lr redirect to a Thumb
+/// target, 9 host code patch.
+#[derive(Default)]
+struct InlineMock {
+    calls: Vec<u32>,
+    blocked_once: bool,
+    guest_call_pending: bool,
+    guest_call_result: Option<(u32, u32)>,
+}
+
+impl ImportDispatch for InlineMock {
+    fn dispatch(
+        &mut self,
+        index: u32,
+        regs: &mut [u32; 16],
+        vfp: &mut [u32; 16],
+        mem: &mut dyn RuntimeMemory,
+        base: u32,
+    ) -> SvcOutcome {
+        self.calls.push(index);
+        match index {
+            0 => {
+                regs[0] += 1;
+                vfp[0] = vfp[0].wrapping_add(0x10);
+                SvcOutcome::Continue
+            }
+            1 if !self.blocked_once => {
+                self.blocked_once = true;
+                SvcOutcome::Block
+            }
+            2 => SvcOutcome::Flip,
+            3 if self.guest_call_result.is_none() => {
+                self.guest_call_pending = true;
+                SvcOutcome::CallGuest
+            }
+            3 => {
+                regs[0] = self.guest_call_result.map_or(0, |(r0, _)| r0);
+                SvcOutcome::Continue
+            }
+            4 => SvcOutcome::ThreadExit,
+            5 => SvcOutcome::Halt,
+            6 => SvcOutcome::Fatal("boom".into()),
+            7 => SvcOutcome::Reschedule,
+            8 => {
+                regs[0] = 55;
+                regs[14] = (BASE + 0x80) | 1;
+                SvcOutcome::Continue
+            }
+            9 => {
+                mem.write(
+                    (GUEST_FN - base) as usize,
+                    &0xE3A0_0003u32.to_le_bytes(), // mov r0, #3
+                );
+                SvcOutcome::Continue
+            }
+            _ => SvcOutcome::Continue,
+        }
+    }
+    fn take_guest_call(&mut self, _thid: i32) -> Option<GuestCall> {
+        if self.guest_call_pending {
+            self.guest_call_pending = false;
+            Some(GuestCall {
+                entry: GUEST_FN,
+                args: vec![41],
+            })
+        } else {
+            None
+        }
+    }
+    fn guest_call_returned(
+        &mut self,
+        _thid: i32,
+        r0: u32,
+        r1: u32,
+        _mem: &dyn RuntimeMemory,
+        _base: u32,
+    ) {
+        self.guest_call_result = Some((r0, r1));
+    }
+    fn take_resume_code(&mut self, _thid: i32) -> Option<u32> {
+        self.blocked_once.then_some(0x1234)
+    }
+    fn take_wakes(&mut self) -> Vec<i32> {
+        vec![0x40]
+    }
+}
+
+fn inline_externs() -> Vec<(u32, u32)> {
+    (0..10).map(|i| (STUB + i * 4, i)).collect()
+}
+
+/// One scenario run with inline dispatch on or off: the report,
+/// the dispatch order, and the guest counters.
+fn run_inline_scenario(
+    inline: bool,
+    code: &[u8],
+    entry: u32,
+    externs: &[(u32, u32)],
+    redirects: &[(u32, u32, bool)],
+) -> (RunReport, Vec<u32>, [u64; 15]) {
+    let host = Arc::new(Mutex::new(InlineMock::default()));
+    let engine =
+        DynarmicEngine::with_defaults(code, BASE, 0x4_0000, externs, redirects, host.clone())
+            .expect("engine");
+    engine.set_inline_imports(inline);
+    let main = engine
+        .spawn_main(entry, STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
+    let report = scheduler.run_frames(u64::MAX, 10_000);
+    let calls = host.lock().unwrap().calls.clone();
+    (report, calls, engine.guest_stats())
+}
+
+/// ARM main: push {lr}; bl stub `first`; optionally bl stub
+/// `second`; pop {pc}. r0 starts at `r0`.
+fn arm_two_imports(first: u32, second: Option<u32>, r0: u32) -> Vec<u8> {
+    let mut code = vec![0u8; 0x400];
+    arm(&mut code, 0x00, 0xE92D_4000); // push {lr}
+    arm(&mut code, 0x04, 0xE3A0_0000 | r0); // mov r0, #r0
+    arm(&mut code, 0x08, bl(BASE + 0x08, STUB + first * 4));
+    let mut at = 0x0C;
+    if let Some(second) = second {
+        arm(&mut code, at, bl(BASE + at as u32, STUB + second * 4));
+        at += 4;
+    }
+    arm(&mut code, at, 0xE8BD_8000); // pop {pc}
+    arm(&mut code, 0x100, 0xE280_0001); // guest fn: add r0, r0, #1
+    arm(&mut code, 0x104, 0xE12F_FF1E); // bx lr
+    code
+}
+
+#[test]
+fn inline_imports_match_exit_dispatch() {
+    let externs = inline_externs();
+    // Every outcome, plus redirect, host and guest code patches:
+    // inline and exit dispatch must agree on the report and the
+    // dispatch order. Non-Continue outcomes dispatch once, in
+    // the callback, and are never re-dispatched after the halt.
+    let mut scenarios: Vec<(&str, Vec<u8>, u32, Vec<(u32, u32)>, Vec<(u32, u32, bool)>)> =
+        Vec::new();
+    let mut add = |name: &'static str, code: Vec<u8>, entry: u32| {
+        scenarios.push((name, code, entry, externs.clone(), Vec::new()));
+    };
+    add("continue", arm_two_imports(0, Some(0), 0), BASE);
+    add("block", arm_two_imports(1, Some(0), 0), BASE);
+    add("flip", arm_two_imports(2, Some(0), 5), BASE);
+    add("call guest", arm_two_imports(3, None, 0), BASE);
+    add("thread exit", arm_two_imports(4, Some(0), 34), BASE);
+    add("halt", arm_two_imports(5, Some(0), 33), BASE);
+    add("fatal", arm_two_imports(6, Some(0), 0), BASE);
+    add("reschedule", arm_two_imports(7, Some(0), 5), BASE);
+    // lr modification: the import returns into a Thumb target
+    // that sets r0 and pops the saved lr.
+    let mut code = arm_two_imports(8, None, 0);
+    thumb16(&mut code, 0x80, 0x2038); // movs r0, #56
+    thumb16(&mut code, 0x82, 0xBD00); // pop {pc}
+    add("lr redirect", code, BASE);
+    // Host code patch mid-import, then re-execute the function.
+    let mut code = vec![0u8; 0x400];
+    arm(&mut code, 0x00, 0xE92D_4000); // push {lr}
+    arm(&mut code, 0x04, bl(BASE + 4, GUEST_FN));
+    arm(&mut code, 0x08, bl(BASE + 8, STUB + 9 * 4));
+    arm(&mut code, 0x0C, bl(BASE + 0x0C, GUEST_FN));
+    arm(&mut code, 0x10, 0xE8BD_8000); // pop {pc}
+    arm(&mut code, 0x100, 0xE3A0_0001); // mov r0, #1
+    arm(&mut code, 0x104, 0xE12F_FF1E); // bx lr
+    add("host code patch", code, BASE);
+    // Guest code patch, import boundary, re-execute.
+    add(
+        "guest code patch",
+        patching_code(bl(BASE + 0x14, STUB), false),
+        BASE,
+    );
+    // Thumb Continue imports, s0 read back at the end (ARM).
+    let mut code = vec![0u8; 0x400];
+    thumb16(&mut code, 0x00, 0xB500); // push {lr}
+    thumb16(&mut code, 0x02, 0x2000); // movs r0, #0
+    put_thumb32(&mut code, 0x04, bl_thumb(BASE + 0x04, STUB));
+    put_thumb32(&mut code, 0x08, bl_thumb(BASE + 0x08, STUB));
+    thumb16(&mut code, 0x0C, 0xBD00); // pop {pc}
+    add("thumb continue", code, BASE | 1);
+    let mut code = arm_two_imports(0, Some(0), 0);
+    arm(&mut code, 0x10, 0xEE10_0A10); // vmov r0, s0
+    arm(&mut code, 0x14, 0xE8BD_8000); // pop {pc}
+    add("s0 modification", code, BASE);
+    // Redirect trap to a Thumb target, then a Continue import.
+    let mut code = arm_two_imports(0, None, 0);
+    arm(&mut code, 0x08, bl(BASE + 0x08, STUB + 0x40)); // redirect stub
+    arm(&mut code, 0x0C, bl(BASE + 0x0C, STUB)); // import 0
+    arm(&mut code, 0x10, 0xE8BD_8000); // pop {pc}
+    thumb16(&mut code, 0x80, 0x2005); // movs r0, #5
+    thumb16(&mut code, 0x82, 0x4770); // bx lr
+    scenarios.push((
+        "redirect",
+        code,
+        BASE,
+        externs.clone(),
+        vec![(STUB + 0x40, BASE + 0x80, true)],
+    ));
+    // IT block: the extern stub falls through as the single IT
+    // slot, so the SVC is predicated and the IT state in the
+    // descriptor must advance past it exactly: taken, the
+    // import runs and returns after the block; not taken, no
+    // dispatch and execution falls through.
+    for (name, cmp_imm, want) in [("it taken", 0u16, 1u32), ("it not taken", 1, 0)] {
+        let mut code = vec![0u8; 0x400];
+        thumb16(&mut code, 0x00, 0xB500); // push {lr}
+        thumb16(&mut code, 0x02, 0x2000); // movs r0, #0
+        thumb16(&mut code, 0x04, 0x4904); // ldr r1, [pc, #16] -> 0x18
+        thumb16(&mut code, 0x06, 0xBF00); // nop
+        put_thumb32(&mut code, 0x08, [0xEA4F, 0x0E01]); // mov.w lr, r1
+        thumb16(&mut code, 0x0C, 0x2800 | cmp_imm); // cmp r0, #imm
+        thumb16(&mut code, 0x0E, 0xBF00); // nop
+        thumb16(&mut code, 0x10, 0xBF08); // it eq
+        // 0x12 is the extern stub itself (synthesized svc, EQ
+        // slot), at 2 mod 4 so the pop after it is past the
+        // stub's synthesized trap word.
+        thumb16(&mut code, 0x14, 0xBD00); // pop {pc}
+        arm(&mut code, 0x18, BASE + 0x15); // return after the IT block
+        let (report, calls, _) =
+            run_inline_scenario(true, &code, BASE | 1, &[(BASE + 0x12, 0)], &[]);
+        assert_eq!(report, RunReport::Finished(want), "{name} inline");
+        assert_eq!(calls, if want == 1 { vec![0] } else { vec![] }, "{name}");
+        scenarios.push((name, code, BASE | 1, vec![(BASE + 0x12, 0)], Vec::new()));
+    }
+
+    for (name, code, entry, externs, redirects) in &scenarios {
+        let (on_report, on_calls, on_stats) =
+            run_inline_scenario(true, code, *entry, externs, redirects);
+        let (off_report, off_calls, off_stats) =
+            run_inline_scenario(false, code, *entry, externs, redirects);
+        assert_eq!(on_report, off_report, "{name}: report");
+        assert_eq!(on_calls, off_calls, "{name}: dispatch order");
+        assert_eq!(off_stats[14], 0, "{name}: nothing inline when off");
+        assert!(
+            on_stats[11] <= off_stats[11],
+            "{name}: inline runs {} > exit runs {}",
+            on_stats[11],
+            off_stats[11]
+        );
+    }
+    // The Continue scenarios really took the inline path.
+    let (_, _, stats) = run_inline_scenario(
+        true,
+        &arm_two_imports(0, Some(0), 0),
+        BASE,
+        &externs,
+        &[],
+    );
+    assert_eq!(stats[14], 2, "two inline imports");
+}
+
+#[test]
+fn inline_imports_collapse_backend_runs() {
+    // 100k Continue imports in one quantum: inline, the backend
+    // runs a handful of times; off, it exits per import.
+    let loop_code = |count: u32| {
+        let mut code = vec![0u8; 0x400];
+        arm(&mut code, 0x00, 0xE92D_4000); // push {lr}
+        arm(&mut code, 0x04, 0xE59F_1010); // ldr r1, [pc, #16] -> 0x1C
+        arm(&mut code, 0x08, 0xE3A0_0000); // mov r0, #0
+        arm(&mut code, 0x0C, bl(BASE + 0x0C, STUB)); // import 0
+        arm(&mut code, 0x10, 0xE251_1001); // subs r1, r1, #1
+        arm(&mut code, 0x14, 0x1AFF_FFFC); // bne 0x0C
+        arm(&mut code, 0x18, 0xE8BD_8000); // pop {pc}
+        arm(&mut code, 0x1C, count);
+        code
+    };
+    let (report, calls, stats) =
+        run_inline_scenario(true, &loop_code(100_000), BASE, &inline_externs(), &[]);
+    assert_eq!(report, RunReport::Finished(100_000));
+    assert_eq!(calls.len(), 100_000, "every import dispatched");
+    assert_eq!(stats[14], 100_000, "every import inline");
+    assert!(
+        stats[11] <= 8,
+        "backend runs collapsed: {} runs for 100k imports",
+        stats[11]
+    );
+    let (report, calls, stats) =
+        run_inline_scenario(false, &loop_code(10_000), BASE, &inline_externs(), &[]);
+    assert_eq!(report, RunReport::Finished(10_000));
+    assert_eq!(calls.len(), 10_000);
+    assert_eq!(stats[14], 0, "nothing inline when off");
+    assert!(
+        stats[11] >= 10_000,
+        "exit dispatch runs per import: {}",
+        stats[11]
+    );
+}
+
+#[test]
+fn inline_imports_still_preempt_at_the_quantum() {
+    // A guest looping on a Continue import forever: inline
+    // dispatch must not defeat the quantum.
+    let mut code = vec![0u8; 0x200];
+    arm(&mut code, 0x00, bl(BASE, STUB));
+    arm(&mut code, 0x04, 0xEAFF_FFFE); // b BASE
+    let host = Arc::new(Mutex::new(InlineMock::default()));
+    let engine = DynarmicEngine::new(
+        &code,
+        BASE,
+        0x4_0000,
+        &inline_externs(),
+        &[],
+        &[],
+        false,
+        host.clone(),
+        1_000,
+        DEFAULT_CODE_CACHE,
+        16,
+    )
+    .expect("engine");
+    let mut main = engine
+        .spawn_main(BASE, STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    assert!(
+        matches!(main.resume(), ThreadStep::Suspended(_)),
+        "quantum suspends the inline loop"
+    );
+    let calls = host.lock().unwrap().calls.len();
+    assert!(calls > 0 && calls < 10_000, "bounded dispatches: {calls}");
+    assert_eq!(
+        engine.guest_stats()[14] as usize,
+        calls,
+        "the bounded dispatches were inline"
+    );
+}
+
+#[test]
+fn inline_handler_leaves_genuine_svc_an_error() {
+    // A genuine guest SVC, even with a trap marker immediate, is
+    // not dispatched by the inline handler.
+    let mut code = vec![0u8; 0x400];
+    thumb16(&mut code, 0x00, 0xDFA5); // svc #0xA5
+    thumb16(&mut code, 0x02, 0x4770); // bx lr
+    arm(&mut code, 0x40, 0xEF5A_DFA5); // svc #0x5ADFA5
+    arm(&mut code, 0x44, 0xE12F_FF1E); // bx lr
+    for entry in [BASE | 1, BASE + 0x40] {
+        for inline in [true, false] {
+            let (report, calls, _) =
+                run_inline_scenario(inline, &code, entry, &inline_externs(), &[]);
+            assert!(
+                matches!(report, RunReport::Error(_)),
+                "genuine SVC at {entry:#x} inline={inline}: {report:?}"
+            );
+            assert!(calls.is_empty(), "nothing dispatched");
+        }
+    }
+}
+
+

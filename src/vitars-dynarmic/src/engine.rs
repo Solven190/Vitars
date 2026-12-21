@@ -16,8 +16,13 @@
 //! indices are not limited by any immediate width. A redirect trap
 //! jumps to its target with every register (lr and r12 included)
 //! preserved; an extern trap dispatches the import and returns
-//! through lr. Entry return uses a sentinel address outside guest
-//! memory with the same dual-mode trap, so `mov pc, lr` in Thumb
+//! through lr. A Continue import dispatches inside the SVC
+//! callback and execution resumes in the same run
+//! (`VITARS_INLINE_IMPORTS=0` restores an exit per import); a
+//! non-Continue outcome dispatches there too and halts with the
+//! outcome recorded for the resume to apply. Entry return uses a
+//! sentinel address outside guest memory with the same dual-mode
+//! trap, so `mov pc, lr` in Thumb
 //! returns just like `bx lr` / `pop {pc}`.
 //!
 //! Memory coherence matches the old engine as far as a JIT cache
@@ -61,7 +66,7 @@ use vitars_core::{ImportDispatch, Reentry, SvcOutcome};
 use crate::backend::{
     DEFAULT_CODE_CACHE, DynarmicBackend, JitHandle, Monitor, PAGE_TABLE_PAGE_BYTES, PageTable,
 };
-use crate::{CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault};
+use crate::{CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault, SvcAction};
 
 /// Guest address of the return sentinel; outside every Vita mapping.
 const RETURN_ADDR: u32 = 0xFFFF_0000;
@@ -474,6 +479,10 @@ struct GuestStats {
     /// count that never crossed, so the frame line can split host
     /// calls from fast ones instead of reading a drop as less work.
     fast_imports: AtomicU64,
+    /// Continue imports dispatched inside the SVC callback,
+    /// without a JIT exit: beside backend runs and the import
+    /// count, the frame line's proof that runs collapsed.
+    inline_imports: AtomicU64,
 }
 
 struct Shared<H> {
@@ -504,6 +513,11 @@ struct Shared<H> {
     /// import NIDs; empty when `VITARS_FAST_IMPORTS=0` or the caller
     /// supplied no NIDs, which is the host path for everything.
     fast_imports: Vec<Option<FastImport>>,
+    /// Dispatch Continue imports inside the SVC callback
+    /// (`VITARS_INLINE_IMPORTS=0` is the arm back to an exit per
+    /// import). Atomic so a front-end can arm it back between
+    /// resumes; read once per run.
+    inline_imports: AtomicBool,
     thumb_entries: bool,
     handles: Mutex<Vec<JitHandle>>,
     /// Finished threads' backends, code cache warm, for the next spawn.
@@ -923,6 +937,12 @@ macro_rules! mem_impl {
 
 impl GuestMemory for MemView<'_> {
     mem_impl!();
+    fn bytes_mut(&mut self) -> Option<&mut [u8]> {
+        Some(self.bytes)
+    }
+    fn code_written(&self) -> bool {
+        !self.code_dirty.is_empty()
+    }
 }
 
 /// The Dynarmic implementation of the scheduler engine seam.
@@ -960,9 +980,9 @@ impl<H> DynarmicEngine<H> {
     /// writer (guest, host, maintenance), data callbacks,
     /// invalidation ranges, invalidation bytes, whole
     /// cache clears, cache-maintenance exits, ISB exits,
-    /// backend runs, thread spawns, fast imports. Atomics
-    /// only; no lock is taken.
-    pub fn guest_stats(&self) -> [u64; 14] {
+    /// backend runs, thread spawns, fast imports, inline
+    /// imports. Atomics only; no lock is taken.
+    pub fn guest_stats(&self) -> [u64; 15] {
         let stats = &self.shared.stats;
         [
             stats.code_fetches.load(Ordering::Relaxed),
@@ -979,7 +999,15 @@ impl<H> DynarmicEngine<H> {
             stats.run_exits.load(Ordering::Relaxed),
             self.shared.spawn_count.load(Ordering::Relaxed),
             stats.fast_imports.load(Ordering::Relaxed),
+            stats.inline_imports.load(Ordering::Relaxed),
         ]
+    }
+
+    /// Arm inline import dispatch on or off between resumes.
+    /// The initial value is `VITARS_INLINE_IMPORTS` (on unless
+    /// `=0`); off is an exit per import, the old path whole.
+    pub fn set_inline_imports(&self, enabled: bool) {
+        self.shared.inline_imports.store(enabled, Ordering::Relaxed);
     }
 
     /// `(guest base, bytes)` of the shared guest memory.
@@ -1062,6 +1090,14 @@ impl<H> DynarmicEngine<H> {
 /// so set it before the run starts.
 fn fast_imports_enabled() -> bool {
     vitars_core::knobs::flag_or("VITARS_FAST_IMPORTS", true)
+}
+
+/// Whether Continue imports dispatch inside the SVC callback,
+/// without a JIT exit per import (`VITARS_INLINE_IMPORTS=0` is
+/// the arm back to exiting on every import). Read once at engine
+/// construction, so set it before the run starts.
+fn inline_imports_enabled() -> bool {
+    vitars_core::knobs::flag_or("VITARS_INLINE_IMPORTS", true)
 }
 
 impl<H: ImportDispatch> DynarmicEngine<H> {
@@ -1203,6 +1239,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 externs: extern_map,
                 redirects: redirect_map,
                 fast_imports: fast_table,
+                inline_imports: AtomicBool::new(inline_imports_enabled()),
                 thumb_entries,
                 handles: Mutex::new(Vec::new()),
                 backend_pool: Mutex::new(Vec::new()),
@@ -1519,24 +1556,45 @@ impl<H> ThreadHandle for DynarmicThread<H> {
     }
 }
 
-impl<H: ImportDispatch> DynarmicThread<H> {
-    /// Handle to halt/invalidate this thread from another host
-    /// thread while it runs.
-    pub fn halt_handle(&self) -> Option<JitHandle> {
-        self.backend.as_ref().map(|b| b.handle())
+/// Return from an import stub through lr, as `bx lr` would:
+/// pc and the Thumb bit from lr, everything else (IT state
+/// included) exactly as the SVC left it.
+fn return_to_caller_state(state: &mut CpuState) {
+    let lr = state.regs[14];
+    state.regs[15] = lr & !1;
+    if lr & 1 != 0 {
+        state.cpsr |= 1 << 5;
+    } else {
+        state.cpsr &= !(1 << 5);
     }
+}
 
-    fn dispatch_import(
+/// The thread fields one import dispatch touches, borrowed
+/// apart from the backend: the inline SVC handler dispatches
+/// while the backend is mid-run, so dispatch takes the guest
+/// state directly instead of reading it back from the backend.
+struct ImportDispatcher<'a, H> {
+    shared: &'a Shared<H>,
+    thid: i32,
+    seeded_tp: u32,
+    tp_change_logged: &'a mut bool,
+    last_import: &'a mut Option<(u32, u32)>,
+    thread_id_cache: &'a mut Option<u32>,
+    gxm_context_cache: &'a mut Option<u32>,
+}
+
+impl<H: ImportDispatch> ImportDispatcher<'_, H> {
+    fn dispatch(
         &mut self,
         index: u32,
+        state: &mut CpuState,
         mem_bytes: &mut [u8],
     ) -> Result<SvcOutcome, FiberEnd> {
-        let backend = self.backend.as_mut().expect("backend present");
-        let mut regs = backend.state().regs;
-        self.last_import = Some((index, regs[14]));
-        let tp = backend.state().tpidruro;
-        if tp != self.seeded_tp && !self.tp_change_logged {
-            self.tp_change_logged = true;
+        let mut regs = state.regs;
+        *self.last_import = Some((index, regs[14]));
+        let tp = state.tpidruro;
+        if tp != self.seeded_tp && !*self.tp_change_logged {
+            *self.tp_change_logged = true;
             tracing::info!(
                 target: "vitars::status",
                 "dynarmic: guest moved thread pointer thid={} {:#x} -> {:#x} pc={:#x} lr={:#x}",
@@ -1562,7 +1620,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             );
         }
         let mut vfp = [0u32; 16];
-        vfp.copy_from_slice(&backend.state().ext_regs[..16]);
+        vfp.copy_from_slice(&state.ext_regs[..16]);
         // The fast path: a trivial import answered here, before the
         // host lock, with the handler's exact stores and return (see
         // `vitars_core::vita::fast_imports` for the contract and what
@@ -1582,8 +1640,8 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                 &vfp,
                 mem_bytes,
                 self.shared.base,
-                self.thread_id_cache,
-                self.gxm_context_cache,
+                *self.thread_id_cache,
+                *self.gxm_context_cache,
             )
             && !plan.writes[..plan.write_count].iter().any(|&(addr, _)| {
                 fast_imports::store_offset(addr, self.shared.base, mem_bytes.len()).is_some()
@@ -1601,7 +1659,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                 }
             }
             regs[0] = plan.ret;
-            backend.state_mut().regs = regs;
+            state.regs = regs;
             self.shared
                 .stats
                 .fast_imports
@@ -1618,7 +1676,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                 &protect,
             );
             let outcome = host.dispatch(index, &mut regs, &mut vfp, &mut slice, self.shared.base);
-            self.gxm_context_cache = Some(host.gxm_context());
+            *self.gxm_context_cache = Some(host.gxm_context());
             // Before the guest runs again: blocks covering anything
             // the service wrote into a code page are stale.
             self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
@@ -1627,16 +1685,54 @@ impl<H: ImportDispatch> DynarmicThread<H> {
         // A host-path answer refreshes the thread-id cache; any other
         // host dispatch drops it, because a host call is where the
         // fiber mapping behind the answer can move.
-        self.thread_id_cache = match spec {
+        *self.thread_id_cache = match spec {
             Some(FastImport::ThreadId) if matches!(outcome, SvcOutcome::Continue) => {
                 Some(regs[0])
             }
             _ => None,
         };
-        let state = backend.state_mut();
         state.regs = regs;
         state.ext_regs[..16].copy_from_slice(&vfp);
         Ok(outcome)
+    }
+
+}
+
+impl<H: ImportDispatch> DynarmicThread<H> {
+    /// Handle to halt/invalidate this thread from another host
+    /// thread while it runs.
+    pub fn halt_handle(&self) -> Option<JitHandle> {
+        self.backend.as_ref().map(|b| b.handle())
+    }
+
+    fn dispatcher(&mut self) -> ImportDispatcher<'_, H> {
+        ImportDispatcher {
+            shared: &self.shared,
+            thid: self.thid,
+            seeded_tp: self.seeded_tp,
+            tp_change_logged: &mut self.tp_change_logged,
+            last_import: &mut self.last_import,
+            thread_id_cache: &mut self.thread_id_cache,
+            gxm_context_cache: &mut self.gxm_context_cache,
+        }
+    }
+
+    /// Dispatch after a run exit: the state round-trips through
+    /// a clone so the dispatcher never borrows the backend.
+    fn dispatch_import(
+        &mut self,
+        index: u32,
+        mem_bytes: &mut [u8],
+    ) -> Result<SvcOutcome, FiberEnd> {
+        let mut state = self
+            .backend
+            .as_ref()
+            .expect("backend present")
+            .state()
+            .clone();
+        let outcome = self.dispatcher().dispatch(index, &mut state, mem_bytes);
+        *self.backend.as_mut().expect("backend present").state_mut() = state;
+        outcome
     }
 
     /// Start the next entry-sequence entry, if any remains.
@@ -1687,14 +1783,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
     }
 
     fn return_to_caller(&mut self) {
-        let state = self.backend.as_mut().expect("backend present").state_mut();
-        let lr = state.regs[14];
-        state.regs[15] = lr & !1;
-        if lr & 1 != 0 {
-            state.cpsr |= 1 << 5;
-        } else {
-            state.cpsr &= !(1 << 5);
-        }
+        return_to_caller_state(self.backend.as_mut().expect("backend present").state_mut());
     }
 }
 
@@ -1773,6 +1862,9 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     state.regs[14]
                 );
             }
+            // An import the inline handler already dispatched,
+            // halted for the resume to apply (see the handler).
+            let mut pending: Option<(u32, Result<SvcOutcome, FiberEnd>)> = None;
             let exit = {
                 let mut view = MemView {
                     bytes: &mut mem_guard,
@@ -1788,11 +1880,76 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     code_dirty: DirtyRanges::default(),
                 };
                 shared.stats.run_exits.fetch_add(1, Ordering::Relaxed);
-                let exit = self
-                    .backend
-                    .as_mut()
-                    .expect("backend present")
-                    .run(&mut view, budget);
+                let backend = self.backend.as_mut().expect("backend present");
+                let exit = if shared.inline_imports.load(Ordering::Relaxed) {
+                    // Dispatch Continue imports inside the SVC
+                    // callback: one JIT exit per quantum or
+                    // non-Continue outcome, not per import. The
+                    // dispatcher borrows thread fields apart from
+                    // the backend, which is mid-run.
+                    let mut dispatcher = ImportDispatcher {
+                        shared: &shared,
+                        thid: self.thid,
+                        seeded_tp: self.seeded_tp,
+                        tp_change_logged: &mut self.tp_change_logged,
+                        last_import: &mut self.last_import,
+                        thread_id_cache: &mut self.thread_id_cache,
+                        gxm_context_cache: &mut self.gxm_context_cache,
+                    };
+                    let mut handler = |imm: u32,
+                                       state: &mut CpuState,
+                                       mem: &mut dyn GuestMemory|
+                     -> SvcAction {
+                        let thumb = state.thumb();
+                        let stub = state.pc().wrapping_sub(if thumb { 2 } else { 4 });
+                        let trap = classify_trap(
+                            imm,
+                            thumb,
+                            stub,
+                            &dispatcher.shared.externs,
+                            &dispatcher.shared.redirects,
+                        );
+                        // Redirect, return and genuine SVCs halt
+                        // exactly as without a handler; only an
+                        // extern import dispatches here.
+                        let Some(SvcTrap::Extern(index)) = trap else {
+                            return SvcAction::Halt;
+                        };
+                        let code_written = mem.code_written();
+                        let Some(bytes) = mem.bytes_mut() else {
+                            return SvcAction::Halt;
+                        };
+                        match dispatcher.dispatch(index, state, bytes) {
+                            Ok(SvcOutcome::Continue) if !code_written => {
+                                // A host write over fetched code
+                                // already queued its invalidation
+                                // and halt bit inside dispatch, so
+                                // this Continue still stops at the
+                                // block boundary before any stale
+                                // block can run.
+                                return_to_caller_state(state);
+                                dispatcher
+                                    .shared
+                                    .stats
+                                    .inline_imports
+                                    .fetch_add(1, Ordering::Relaxed);
+                                SvcAction::Continue
+                            }
+                            outcome => {
+                                // Non-Continue, or guest code
+                                // writes to invalidate first: halt
+                                // with the outcome recorded; the
+                                // resume applies it without
+                                // re-dispatching.
+                                pending = Some((index, outcome));
+                                SvcAction::Halt
+                            }
+                        }
+                    };
+                    backend.run_with_svc_handler(&mut view, budget, &mut handler)
+                } else {
+                    backend.run(&mut view, budget)
+                };
                 // Guest stores into code pages this run: drop the
                 // stale blocks on every thread before the exit is
                 // handled and anything executes again.
@@ -1811,6 +1968,24 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     backend.ticks_used_total()
                 );
             }
+            // The inline handler dispatched this import and
+            // halted with its outcome recorded: apply it, never
+            // re-dispatch. Guest code writes were invalidated
+            // above, before this runs anything again.
+            if matches!(exit, Exit::Svc { .. })
+                && let Some((index, outcome)) = pending.take()
+            {
+                let applied = match outcome {
+                    Ok(outcome) => self.apply_outcome(index, outcome, &mut mem_guard),
+                    Err(end) => Err(end),
+                };
+                match applied {
+                    Ok(Some(step)) => return step,
+                    Ok(None) => continue,
+                    Err(end) => return ThreadStep::Finished(end),
+                }
+            }
+            debug_assert!(pending.is_none(), "pending outcome without an SVC exit");
             // Classified once: the match guards and the
             // handlers read this, not the maps again.
             let trap = match exit {
@@ -2048,6 +2223,19 @@ impl<H: ImportDispatch> DynarmicThread<H> {
         mem_bytes: &mut [u8],
     ) -> Result<Option<ThreadStep>, FiberEnd> {
         let outcome = self.dispatch_import(index, mem_bytes)?;
+        self.apply_outcome(index, outcome, mem_bytes)
+    }
+
+    /// Translate an already-dispatched import's outcome. The
+    /// inline handler dispatches a non-Continue import inside
+    /// the SVC callback and halts with the outcome recorded;
+    /// this applies it after the run, never re-dispatching.
+    fn apply_outcome(
+        &mut self,
+        index: u32,
+        outcome: SvcOutcome,
+        mem_bytes: &mut [u8],
+    ) -> Result<Option<ThreadStep>, FiberEnd> {
         match outcome {
             SvcOutcome::Continue => {
                 self.return_to_caller();

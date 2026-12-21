@@ -528,6 +528,10 @@ pub const OVERRIDABLE: &[&str] = &[
     // `vitars_core`'s `instanced_memo_enabled`.
     // `0` skips the in-place compare of a dirty snapshot range (its exactness control).
     "VITARS_INPLACE_COMPARE",
+    // `0`: every import exits the JIT again; the default dispatches a
+    // Continue import inside the SVC callback. Read at engine
+    // construction - set it before the run starts.
+    "VITARS_INLINE_IMPORTS",
     "VITARS_INSTANCED_MEMO",
     // Internal resolution from Settings: `1` is the device behaviour,
     // `2` renders the chain's final pass at twice the guest extent in
