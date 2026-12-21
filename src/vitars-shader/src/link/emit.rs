@@ -15,8 +15,9 @@ pub(super) fn emit_secondary_body(program: &Program) -> Result<String, EmitError
 
 /// Validate that every SA register a stage reads is either inside its default uniform buffer,
 /// written by the program's own secondary code, or a container literal, and return the literal
-/// initialisers to emit. An SA read anywhere else lands in the texture-control-word region,
-/// which is GPU state rather than shader data.
+/// initialisers to emit. A read the secondary never writes - uninitialised scratch, or a
+/// texture-control word, which is GPU state rather than shader data - binds zero and
+/// reports instead of refusing the pair whole.
 ///
 /// BOTH streams are scanned for reads, and that is not a detail. The secondary program is where
 /// a container literal is most likely to be consumed - its whole job is to fold constants into
@@ -54,6 +55,25 @@ pub(super) fn report_unclaimed_scratch(reg: u32, declared_top: u32) {
     if seen.lock().unwrap_or_else(|e| e.into_inner()).insert((reg, declared_top)) {
         eprintln!(
             "gxp link: sa[{reg}] is read but never written and lies ABOVE this program's whole declared layout (which ends at sa[{declared_top}]) - no container, literal or texture word places anything there, so on hardware it holds whatever the previous draw left and the guest cannot depend on it. Binding it as 0.0 and emitting the pair rather than dropping the draw."
+        );
+    }
+}
+
+/// Report a texture-control SA read bound as zero, once per (register, unit) pair.
+///
+/// The driver lays a bound texture's four control words in the SA file, so a primary read
+/// of one names driver state, not shader data - what value the hardware hands back is not
+/// established here. Binding zero is not a reading of the word; it is the choice that
+/// keeps the frame on the GPU path, where refusing the pair dropped the whole frame to
+/// the software path and its skipped colour and post passes painted black between
+/// correct frames. It reports, so a picture that depends on the word is traceable.
+pub(super) fn report_texture_control_read(reg: u32, unit: u32) {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<(u32, u32)>>> =
+        std::sync::OnceLock::new();
+    let seen = SEEN.get_or_init(Default::default);
+    if seen.lock().unwrap_or_else(|e| e.into_inner()).insert((reg, unit)) {
+        eprintln!(
+            "gxp link: sa[{reg}] is read but never written and holds texture-control words for unit {unit} - the driver value there is not established, so it is bound as 0.0 and the pair links rather than dropping the frame to the software path."
         );
     }
 }
@@ -308,10 +328,20 @@ pub(crate) fn secondary_attr_init(
             //    covers none.
             // A register that IS written but read earlier in the secondary than the write that
             // covers it is a different thing - an ordering problem - and still refuses.
-            if !written.contains(&reg)
-                && !program.texture_control.iter().any(|&(b, _)| (b..b + 4).contains(&reg))
-            {
-                report_unclaimed_scratch(reg, declared_top);
+            if !written.contains(&reg) {
+                // A texture-control word is driver state the
+                // shader was never meant to read as data, and
+                // its value is not established - but refusing
+                // the pair for it costs the whole frame, not
+                // the one value. Zero, reported, as above.
+                match program
+                    .texture_control
+                    .iter()
+                    .find(|&&(b, _)| (b..b + 4).contains(&reg))
+                {
+                    Some(&(_, unit)) => report_texture_control_read(reg, unit),
+                    None => report_unclaimed_scratch(reg, declared_top),
+                }
                 literals.push((reg, 0));
             } else if let Some((text, bits)) = unclaimed_arm_value() {
                 eprintln!(

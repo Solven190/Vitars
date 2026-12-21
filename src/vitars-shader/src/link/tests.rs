@@ -645,6 +645,35 @@ mod tests {
         }
     }
 
+    /// A primary read of a texture-control register the secondary never writes binds zero
+    /// and reports, instead of refusing the pair. MEASURED on a title's post pass: DATA
+    /// container 19 at sa[0] x7, texture control for unit 10 at sa[2], one literal at sa[6],
+    /// no default uniform buffer, and the primary reads sa[2]. Refusing it dropped the whole
+    /// frame to the software path, which skips the colour and post passes that frame is made
+    /// of - the black flicker - where binding zero keeps every other pass exact and names
+    /// the one value nobody has established.
+    #[test]
+    fn a_texture_control_sa_read_binds_zero_instead_of_refusing() {
+        let mut program = fragment_program(Vec::new(), 0);
+        program.secondary_reg_count = 7;
+        program.containers = vec![crate::container::Container {
+            index: 19,
+            base_sa: 0,
+            size_regs: 7,
+        }];
+        program.texture_control = vec![(2, 10)];
+        program.literals = vec![(6, 0x3f80_0000)];
+        let read = instr(
+            Op::Mov,
+            Some(Operand::plain(Bank::Temp, 0, 0)),
+            vec![Operand::plain(Bank::SecondaryAttr, 2, 3)],
+            [true, false, false, false],
+        );
+        let literals = secondary_attr_init(&shader(ProgramKind::Fragment, vec![read]), &program)
+            .expect("the pair links");
+        assert!(literals.contains(&(2, 0)), "sa[2] binds zero: {literals:?}");
+    }
+
     fn texcoord_out(index: u8, base_lane: u32, components: u32) -> OutputVarying {
         OutputVarying { usage: VaryingUsage::TexCoord(index), base_lane, components }
     }
