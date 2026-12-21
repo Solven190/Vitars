@@ -1669,6 +1669,59 @@ fn internal_resolution_double_resolves_the_final_pass() {
     );
 }
 
+/// Internal resolution 2x on a gamma target: the scaled
+/// attachment holds sRGB bytes, so the box resolve
+/// averages in linear space. A white diagonal edge over
+/// black covers one, two or three of a guest texel's four
+/// scaled texels, resolving to 137, 188 or 225 - never
+/// the byte means 64, 128 or 191. Alpha stays plain.
+/// Hosts without Vulkan skip.
+#[test]
+fn internal_resolution_gamma_resolve_averages_in_linear_space() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(_)) | Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("no usable Vulkan on this host - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut tri = draw([1.0, 1.0, 1.0, 1.0]);
+    tri.gxp.as_mut().expect("gxp").vertices = vertices_at(
+        [
+            [-1.0, -1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ],
+        [1.0, 1.0, 1.0, 1.0],
+    )
+    .into();
+    let mut gamma_scene = scene(vec![tri]);
+    gamma_scene.target.as_mut().expect("target").gamma = true;
+    vitars_platform::knobs::set_override("VITARS_INTERNAL_RESOLUTION", "2");
+    let outcome = renderer.draw_chain(&device, &[gamma_scene], clear, 1024);
+    vitars_platform::knobs::set_override("VITARS_INTERNAL_RESOLUTION", "1");
+    let targets = chain_drawn(outcome.expect("scaled gamma chain"));
+    let pixels = &targets[0].rgba;
+    assert_eq!(pixels.len(), 8 * 4 * 4, "guest extent");
+    let mut seen = [false; 3];
+    for texel in pixels.chunks_exact(4) {
+        assert_eq!(texel[0], texel[1], "grey edge {texel:?}");
+        assert_eq!(texel[1], texel[2], "grey edge {texel:?}");
+        assert_eq!(texel[3], 255, "alpha plain {texel:?}");
+        match texel[0] {
+            0 | 255 => {}
+            137 => seen[0] = true,
+            188 => seen[1] = true,
+            225 => seen[2] = true,
+            other => panic!("byte-averaged resolve texel {other} in {pixels:?}"),
+        }
+    }
+    assert!(seen[0] && seen[2], "quarter and three-quarter edge: {pixels:?}");
+}
+
 /// A scaled CPU composition seed stages its upscaled
 /// bytes, four times the guest surface: the staging
 /// buffer the pool sizes for the pass must hold the

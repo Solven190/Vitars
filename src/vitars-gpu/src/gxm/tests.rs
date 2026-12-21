@@ -788,3 +788,25 @@ mod dest_geom_gate_tests {
         assert_eq!(g.begin(), Some(b));
     }
 }
+
+/// A generated mip level of an sRGB texture averages in
+/// linear space, as the hardware sampler filtering the
+/// chain does; a plain texture keeps the byte mean. Alpha
+/// averages plain either way.
+#[cfg(test)]
+mod mip_gamma_tests {
+    use super::build_mip_chain;
+
+    #[test]
+    fn a_gamma_mip_level_averages_in_linear_space() {
+        // 2x2: two white, two black, alphas 0/64/128/255.
+        let level0 = vec![
+            255, 255, 255, 0, 255, 255, 255, 64, 0, 0, 0, 128, 0, 0, 0, 255,
+        ];
+        let (gamma, levels) = build_mip_chain(2, 2, 1, &level0, true);
+        assert_eq!(levels, 2);
+        assert_eq!(&gamma[16..], [188, 188, 188, 112]);
+        let (plain, _) = build_mip_chain(2, 2, 1, &level0, false);
+        assert_eq!(&plain[16..], [128, 128, 128, 112]);
+    }
+}

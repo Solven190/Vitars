@@ -227,6 +227,54 @@ pub(super) fn make_gxp_sampler(device: &wgpu::Device, filters: u8, u: u32, v: u3
     })
 }
 
+/// The rounded mean of four RGBA8 texels. Where the bytes
+/// are sRGB (`srgb`), the colour channels average in linear
+/// space and re-encode, as the hardware sampler filtering
+/// an sRGB image does; alpha is never gamma coded and
+/// averages plain either way. Decode and encode thresholds
+/// are tabled once: a 2x resolve averages a whole frame, so
+/// a `powf` a channel a texel is not affordable there.
+pub(crate) fn average_rgba8(texels: [[u8; 4]; 4], srgb: bool) -> [u8; 4] {
+    if texels.iter().all(|texel| *texel == texels[0]) {
+        return texels[0];
+    }
+    let plain = |c: usize| {
+        ((texels.iter().map(|texel| u32::from(texel[c])).sum::<u32>() + 2) / 4) as u8
+    };
+    if !srgb {
+        return [plain(0), plain(1), plain(2), plain(3)];
+    }
+    struct Tables {
+        decode: [f32; 256],
+        /// Linear value at the half-byte between `b` and
+        /// `b + 1`: a mean past it rounds up to `b + 1`.
+        encode_from: [f32; 255],
+    }
+    static TABLES: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
+    let tables = TABLES.get_or_init(|| {
+        let decode_at = |encoded: f32| {
+            if encoded <= 0.04045 {
+                encoded / 12.92
+            } else {
+                ((encoded + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        Tables {
+            decode: std::array::from_fn(|b| decode_at(b as f32 / 255.0)),
+            encode_from: std::array::from_fn(|b| decode_at((b as f32 + 0.5) / 255.0)),
+        }
+    });
+    let linear = |c: usize| {
+        let mean = texels
+            .iter()
+            .map(|texel| tables.decode[texel[c] as usize])
+            .sum::<f32>()
+            / 4.0;
+        tables.encode_from.partition_point(|&from| mean >= from) as u8
+    };
+    [linear(0), linear(1), linear(2), plain(3)]
+}
+
 /// Box-filter a mip chain down from one RGBA8 image, and return it laid out the way
 /// `TextureDataOrder::LayerMajor` wants (every level of layer 0, then every level of layer 1).
 ///
@@ -235,7 +283,13 @@ pub(super) fn make_gxp_sampler(device: &wgpu::Device, filters: u8, u: u32, v: u3
 /// That is not a subtle difference: the track receding to the horizon covers a 512-texel
 /// texture in a few dozen pixels, and every pixel lands on an unrelated texel, which reads
 /// as dense white SPECKLE over the whole distant road rather than as a road.
-pub(crate) fn build_mip_chain(w: u32, h: u32, layers: u32, level0: &[u8]) -> (Vec<u8>, u32) {
+pub(crate) fn build_mip_chain(
+    w: u32,
+    h: u32,
+    layers: u32,
+    level0: &[u8],
+    srgb: bool,
+) -> (Vec<u8>, u32) {
     let levels = 32 - w.max(h).max(1).leading_zeros();
     let layer_texels = (w as usize) * (h as usize);
     let mut out = Vec::with_capacity(level0.len() * 2);
@@ -249,18 +303,20 @@ pub(crate) fn build_mip_chain(w: u32, h: u32, layers: u32, level0: &[u8]) -> (Ve
             let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
             for y in 0..dh as usize {
                 for x in 0..dw as usize {
-                    for c in 0..4usize {
-                        // Average the up-to-four source texels this one covers. On an odd
-                        // dimension the second sample repeats the first, which is the
-                        // ordinary way a box filter handles a non-power-of-two level.
-                        let x0 = (2 * x).min(sw as usize - 1);
-                        let x1 = (2 * x + 1).min(sw as usize - 1);
-                        let y0 = (2 * y).min(sh as usize - 1);
-                        let y1 = (2 * y + 1).min(sh as usize - 1);
-                        let at = |xx: usize, yy: usize| src[(yy * sw as usize + xx) * 4 + c] as u32;
-                        dst[(y * dw as usize + x) * 4 + c] =
-                            ((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4) as u8;
-                    }
+                    // Average the up-to-four source texels this one covers. On an odd
+                    // dimension the second sample repeats the first, which is the
+                    // ordinary way a box filter handles a non-power-of-two level.
+                    let x0 = (2 * x).min(sw as usize - 1);
+                    let x1 = (2 * x + 1).min(sw as usize - 1);
+                    let y0 = (2 * y).min(sh as usize - 1);
+                    let y1 = (2 * y + 1).min(sh as usize - 1);
+                    let at = |xx: usize, yy: usize| {
+                        let base = (yy * sw as usize + xx) * 4;
+                        [src[base], src[base + 1], src[base + 2], src[base + 3]]
+                    };
+                    let mean = average_rgba8([at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1)], srgb);
+                    dst[(y * dw as usize + x) * 4..(y * dw as usize + x) * 4 + 4]
+                        .copy_from_slice(&mean);
                 }
             }
             out.extend_from_slice(&dst);
@@ -597,7 +653,7 @@ pub(super) fn upload_gxp_texture(
     let (data, mip_level_count) = if !mips_for_texture(t) {
         (data, 1)
     } else {
-        build_mip_chain(w, h, layers, &data)
+        build_mip_chain(w, h, layers, &data, t.gamma)
     };
     // Count the bytes that ACTUALLY cross into the driver, mips included. The decoder's
     // output is the level-0 size; the mip chain adds a third more, and a tally taken from

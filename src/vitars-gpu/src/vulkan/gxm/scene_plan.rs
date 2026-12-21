@@ -2053,7 +2053,7 @@ impl GxmSceneRenderer {
         let mut copies = Vec::with_capacity((shape.levels * shape.layers) as usize);
         if shape.levels > 1 {
             let (chain, chain_levels) =
-                build_mip_chain(texture.width, texture.height, 1, &texture.rgba);
+                build_mip_chain(texture.width, texture.height, 1, &texture.rgba, texture.gamma);
             debug_assert_eq!(chain_levels, shape.levels);
             let mut cursor = 0usize;
             for level in 0..shape.levels {

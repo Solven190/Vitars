@@ -2738,23 +2738,21 @@ impl DepthImage {
 
 /// Box-resolve a 2x RGBA8 readback to the guest extent:
 /// each guest texel is the rounded mean of its four scaled
-/// texels. The scaled final pass's writeback and present
+/// texels, in linear space where the attachment held sRGB
+/// bytes. The scaled final pass's writeback and present
 /// bytes, exactly the supersample resolve the wgpu chain
 /// spells in a shader.
-pub(super) fn box_downscale_2x(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+pub(super) fn box_downscale_2x(pixels: &[u8], width: u32, height: u32, srgb: bool) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
     let mut out = vec![0u8; w * h * 4];
     for y in 0..h {
         for x in 0..w {
-            for c in 0..4 {
-                let mut sum = 2u32; // rounding
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        sum += u32::from(pixels[((2 * y + dy) * 2 * w + 2 * x + dx) * 4 + c]);
-                    }
-                }
-                out[(y * w + x) * 4 + c] = (sum / 4) as u8;
-            }
+            let at = |dx: usize, dy: usize| {
+                let base = ((2 * y + dy) * 2 * w + 2 * x + dx) * 4;
+                [pixels[base], pixels[base + 1], pixels[base + 2], pixels[base + 3]]
+            };
+            let mean = average_rgba8([at(0, 0), at(1, 0), at(0, 1), at(1, 1)], srgb);
+            out[(y * w + x) * 4..(y * w + x) * 4 + 4].copy_from_slice(&mean);
         }
     }
     out
@@ -3157,13 +3155,31 @@ mod tests {
             .iter()
             .flat_map(|&r| [r, 255, 0, 255])
             .collect();
-        assert_eq!(box_downscale_2x(&scaled, 1, 1), vec![112, 255, 0, 255]);
+        assert_eq!(box_downscale_2x(&scaled, 1, 1, false), vec![112, 255, 0, 255]);
         // A solid guest texel upscales to its exact block
-        // and resolves back to itself.
+        // and resolves back to itself, either spelling.
         let guest = vec![10u8, 20, 30, 40, 200, 210, 220, 230];
         let up = upscale_nearest_2x(&guest, 2, 1);
         assert_eq!(up.len(), guest.len() * 4);
-        assert_eq!(box_downscale_2x(&up, 2, 1), guest);
+        assert_eq!(box_downscale_2x(&up, 2, 1, false), guest);
+        assert_eq!(box_downscale_2x(&up, 2, 1, true), guest);
+        // sRGB bytes average in linear space: one, two and
+        // three white texels of four resolve to 137, 188
+        // and 225, not the byte means 64, 128 and 191.
+        // Alpha averages plain under either spelling.
+        for (white, want) in [(1usize, 137u8), (2, 188), (3, 225)] {
+            let scaled: Vec<u8> = (0..4)
+                .flat_map(|i| {
+                    let v = if i < white { 255 } else { 0 };
+                    [v, v, v, [0u8, 64, 128, 255][i]]
+                })
+                .collect();
+            assert_eq!(
+                box_downscale_2x(&scaled, 1, 1, true),
+                vec![want, want, want, 112],
+                "{white} white of four"
+            );
+        }
     }
 
     #[test]

@@ -1596,6 +1596,7 @@ impl GxmSceneRenderer {
                 &pixels,
                 planned.width / planned.scale,
                 planned.height / planned.scale,
+                planned.colour == ColourKind::Srgb8,
             );
         }
         let mut retained = staged_colour
