@@ -332,11 +332,7 @@ impl GxmSceneRenderer {
                 (cs, cd, co, asrc, adst, ao)
             };
             let mask = if key.alpha_single {
-                if gxp.fragment_program_enabled && gxp.blend_state[0] & 8 != 0 {
-                    vk::ColorComponentFlags::R
-                } else {
-                    vk::ColorComponentFlags::empty()
-                }
+                alpha_single_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
             } else {
                 colour_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
             };

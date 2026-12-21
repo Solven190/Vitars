@@ -914,6 +914,25 @@ fn guest_state_tables_map_exactly() {
         colour_write_mask(0xf, false),
         vk::ColorComponentFlags::empty()
     );
+    // An alpha-single target stores alpha in red, written
+    // only under the guest alpha bit: RGB without alpha
+    // writes nothing, alpha alone writes the channel.
+    assert_eq!(
+        alpha_single_write_mask(0x1, true),
+        vk::ColorComponentFlags::R
+    );
+    assert_eq!(
+        alpha_single_write_mask(0xe, true),
+        vk::ColorComponentFlags::empty()
+    );
+    assert_eq!(
+        alpha_single_write_mask(0xf, true),
+        vk::ColorComponentFlags::R
+    );
+    assert_eq!(
+        alpha_single_write_mask(0xf, false),
+        vk::ColorComponentFlags::empty()
+    );
     assert_eq!(cull_flags(1), Some(vk::CullModeFlags::BACK));
     assert_eq!(cull_flags(2), Some(vk::CullModeFlags::FRONT));
     assert_eq!(cull_flags(3), None);

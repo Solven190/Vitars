@@ -148,6 +148,21 @@ pub(super) fn colour_write_mask(mask: u8, fragment_enabled: bool) -> vk::ColorCo
     out
 }
 
+/// The write mask for a single-channel ALPHA target: the
+/// stored alpha lives in the host's red channel, and the
+/// guest writes it only where its alpha write bit (bit 0,
+/// as `colour_write_mask` spells it) is set.
+pub(super) fn alpha_single_write_mask(
+    mask: u8,
+    fragment_enabled: bool,
+) -> vk::ColorComponentFlags {
+    if colour_write_mask(mask, fragment_enabled).contains(vk::ColorComponentFlags::A) {
+        vk::ColorComponentFlags::R
+    } else {
+        vk::ColorComponentFlags::empty()
+    }
+}
+
 /// The guest cull mode as Vulkan cull flags, against
 /// `FrontFace::CLOCKWISE` (see the pipeline creation for why that
 /// front-face choice keeps this mapping, the stencil faces and the
