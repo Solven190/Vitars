@@ -30,6 +30,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::census::{self, CensusRow, CensusWindow};
 use crate::fault::{FaultKind, FaultLog, TrapSlot};
 use crate::host_calls::{ImportDispatch, Reentry};
 
@@ -303,6 +304,12 @@ struct Slot<T> {
     /// this says how much it did, and a thread busy-polling a flag is exactly the one whose
     /// two answers disagree.
     retired_total: u64,
+    /// The census window's share of the above: retired, picks and stop
+    /// split since the last `census_take`, reset by it. Lifetime
+    /// counters say who ever ran; these say who ran lately.
+    retired_window: u64,
+    picks_window: u64,
+    stops_window: [u64; 4],
 }
 
 impl<T> Slot<T> {
@@ -316,6 +323,9 @@ impl<T> Slot<T> {
             fuel_seen: 0,
             arm_seen: 0,
             retired_total: 0,
+            retired_window: 0,
+            picks_window: 0,
+            stops_window: [0; 4],
         }
     }
 }
@@ -429,6 +439,12 @@ pub struct SchedCore<E: GuestEngine, H: ImportDispatch> {
     /// thing a scheduler round can do.
     fuel_unreported: u64,
     fuel_idle: u64,
+    /// Census window counters since the last `census_take`: charged
+    /// suspensions by runnable count (1/2/3/4/5+), resume ends by stop
+    /// bucket, parks by block-reason bucket. See `crate::census`.
+    census_runnable: [u64; 5],
+    census_stops: [u64; 4],
+    census_blocks: [u64; census::BLOCK_REASONS.len()],
     /// Trap/host faults recorded at thread end (see [`on_finished`](Self::on_finished)).
     /// Host-side faults (a guest abort) live on the host state instead - the scheduler
     /// cannot reach it, so the run-end summary merges both logs.
@@ -454,6 +470,9 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             arm_total: 0,
             fuel_unreported: 0,
             fuel_idle: 0,
+            census_runnable: [0; 5],
+            census_stops: [0; 4],
+            census_blocks: [0; census::BLOCK_REASONS.len()],
             faults: FaultLog::new(),
         };
         // If this build inlined any host-mirror read, the host must actually be filling
@@ -686,6 +705,43 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// which is exactly how a per-thread engine allocation went unattributed.
     pub fn thread_census(&self) -> (usize, usize) {
         (self.live.len(), self.threads.len() - self.live.len())
+    }
+
+    /// Take the retired census window since the last take and reset
+    /// it: per-thread retired/picks/stop split for every slot that
+    /// ran (finished ones included - a worker that lived and died
+    /// inside the window still retired its share), the runnable
+    /// distribution at charged suspensions, the stop split, and the
+    /// block reasons. Lifetime counters are untouched.
+    pub fn census_take(&mut self) -> CensusWindow {
+        let mut rows = Vec::new();
+        {
+            let host = self.host.lock().unwrap();
+            for slot in self.threads.iter_mut() {
+                if slot.retired_window > 0 || slot.picks_window > 0 {
+                    let (name, affinity) = host.thread_identity(slot.thread.thid());
+                    rows.push(CensusRow {
+                        thid: slot.thread.thid(),
+                        name,
+                        priority: slot.thread.priority(),
+                        affinity,
+                        retired: slot.retired_window,
+                        picks: slot.picks_window,
+                        stops: slot.stops_window,
+                    });
+                }
+                slot.retired_window = 0;
+                slot.picks_window = 0;
+                slot.stops_window = [0; 4];
+            }
+        }
+        CensusWindow {
+            retired: rows.iter().map(|r| r.retired).sum(),
+            rows,
+            runnable: std::mem::take(&mut self.census_runnable),
+            stops: std::mem::take(&mut self.census_stops),
+            block_reasons: std::mem::take(&mut self.census_blocks),
+        }
     }
 
     /// Read shared guest memory at guest address `addr`; false if it is not mapped.
@@ -926,6 +982,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         })?;
         self.cursor = idx + 1;
         self.threads[idx].picks += 1;
+        self.threads[idx].picks_window += 1;
         if self.sched_trace_on() {
             let runnable_now: Vec<i32> = self
                 .live
@@ -991,9 +1048,16 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // and 4.34x on another, same build, same day. No flat per-quantum constant can fit
         // both, because a quantum is not a unit of work. Fuel is.
         self.charge_guest_work(idx);
+        let bucket = match stop {
+            Stop::Quantum => census::STOP_QUANTUM,
+            Stop::Blocked => census::STOP_BLOCKED,
+            Stop::Flip => census::STOP_FLIP,
+        };
+        self.threads[idx].stops_window[bucket] += 1;
+        self.census_stops[bucket] += 1;
         match stop {
             Stop::Blocked => {
-                self.block_or_consume_token(idx);
+                self.park_for_census(idx);
                 None
             }
             Stop::Flip => {
@@ -1006,7 +1070,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 // The park may be zero (the guest is already late), in which case the
                 // sleep waiter fires on the next scheduler pass and this costs one
                 // reschedule - which is also what hardware does at a frame boundary.
-                self.block_or_consume_token(idx);
+                self.park_for_census(idx);
                 // Count the frame and advance any frame-keyed input (a scripted input
                 // timeline) in lockstep with the render loop.
                 self.frames += 1;
@@ -1018,10 +1082,16 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                         t.picks = 0;
                         t.quanta = 0;
                         t.retired_total = 0;
+                        t.retired_window = 0;
+                        t.picks_window = 0;
+                        t.stops_window = [0; 4];
                     }
                     for h in self.runnable_hist.iter_mut() {
                         *h = 0;
                     }
+                    self.census_runnable = [0; 5];
+                    self.census_stops = [0; 4];
+                    self.census_blocks = [0; census::BLOCK_REASONS.len()];
                 }
                 // Stamp the ENGINE-AGNOSTIC frame counter beside the scheduler's own, so a
                 // diagnostic that lives outside this crate can put a frame number on its
@@ -1079,15 +1149,25 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// thread could run on hardware, so it is not consulted; the thread that just stopped is
     /// still counted, since it was running.
     fn charge_guest_work(&mut self, idx: usize) {
-        let Some(total) = self.threads[idx].thread.fuel_used() else {
+        // Fuel and retired are differenced independently: an engine
+        // reporting only one still gets that one billed. Returning on
+        // absent fuel used to discard a reported retired count whole.
+        let fuel = self.threads[idx].thread.fuel_used();
+        if fuel.is_none() && self.threads[idx].thread.arm_retired().is_none() {
             self.fuel_unreported += 1;
             return;
-        };
+        }
         // Saturating, not wrapping: an engine that reports a cumulative counter which ever
         // goes backwards is one whose accounting is wrong, and a huge bogus charge would
         // jump the game clock by hours rather than showing up as a small drift.
-        let burned = total.saturating_sub(self.threads[idx].fuel_seen);
-        self.threads[idx].fuel_seen = total;
+        let burned = match fuel {
+            Some(total) => {
+                let burned = total.saturating_sub(self.threads[idx].fuel_seen);
+                self.threads[idx].fuel_seen = total;
+                burned
+            }
+            None => 0,
+        };
         // The GUEST INSTRUCTIONS this resume retired, which is what the emulated CPU clock
         // is billed in. Differenced exactly as fuel is. An engine with no such counter
         // falls back to fuel below, which is the pre-2026-08-16 behaviour.
@@ -1096,6 +1176,8 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 let d = t.saturating_sub(self.threads[idx].arm_seen);
                 self.threads[idx].arm_seen = t;
                 self.threads[idx].retired_total = self.threads[idx].retired_total.saturating_add(d);
+                self.threads[idx].retired_window =
+                    self.threads[idx].retired_window.saturating_add(d);
                 Some(d)
             }
             None => None,
@@ -1115,14 +1197,19 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             self.runnable_hist.resize(runnable + 1, 0);
         }
         self.runnable_hist[runnable] += 1;
+        // The census window's runnable bucket, sampled at this same
+        // charged suspension so its cap-3 mean is the clock divisor.
+        self.census_runnable[runnable.clamp(1, 5) - 1] += 1;
         // The fuel accounting's own totals, which are what say whether a clock built on them
         // is measuring guest work or measuring a bug. A per-suspend burn above the preemption
         // interval is impossible (the engine preempts AT it), so seeing one means the reading
         // is wrong rather than the title being busy - and that distinction cannot be made
         // from the clock alone, because a wrong clock looks exactly like a slow title.
-        self.fuel_total = self.fuel_total.saturating_add(burned);
-        self.fuel_samples += 1;
-        self.fuel_max = self.fuel_max.max(burned);
+        if fuel.is_some() {
+            self.fuel_total = self.fuel_total.saturating_add(burned);
+            self.fuel_samples += 1;
+            self.fuel_max = self.fuel_max.max(burned);
+        }
         self.arm_total = self.arm_total.saturating_add(retired.unwrap_or(0));
         self.host
             .lock()
@@ -1200,6 +1287,13 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// A resumed thread (thread `idx`) finished with `end`; returns `Some(report)` if
     /// the whole run must stop (a process halt or a trap).
     pub fn on_finished(&mut self, idx: usize, end: FiberEnd) -> Option<RunReport> {
+        // Charge the finishing resume exactly as a suspending one,
+        // BEFORE release pools the backend and its counters read as
+        // absent. Uncharged, every thread's last resume vanished from
+        // the clock, the retired total and the census alike.
+        self.charge_guest_work(idx);
+        self.threads[idx].stops_window[census::STOP_FINISHED] += 1;
+        self.census_stops[census::STOP_FINISHED] += 1;
         let thid = self.threads[idx].thread.thid();
         // A thread ending is reported UNCONDITIONALLY, on both engines, in one place.
         // It used to be silent, and that is how "the browser's threads all finish, one
@@ -1511,7 +1605,23 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// Blocking on a wait that has already been satisfied is the lost wakeup this whole
     /// mechanism exists to prevent; see [`SchedCore::wake_tokens`] for the ordering that
     /// produces it and the run it stopped dead.
-    fn block_or_consume_token(&mut self, idx: usize) {
+    /// Park thread `idx` for a Blocked/Flip stop and count why in the
+    /// census window: the host's wait phrase classified at the park
+    /// (the one moment it is certainly current), or the token bucket
+    /// when a banked wake consumed the block before it parked.
+    fn park_for_census(&mut self, idx: usize) {
+        if self.block_or_consume_token(idx) {
+            let thid = self.threads[idx].thread.thid();
+            let why = self.host.lock().unwrap().thread_wait_reason(thid);
+            self.census_blocks[census::classify_block(&why)] += 1;
+        } else {
+            self.census_blocks[census::BLOCK_TOKEN] += 1;
+        }
+    }
+
+    /// True when the thread actually parked, false when a banked wake
+    /// token consumed the block.
+    fn block_or_consume_token(&mut self, idx: usize) -> bool {
         let thid = self.threads[idx].thread.thid();
         if self.wake_tokens.remove(&thid) {
             self.threads[idx].state = ThreadState::Runnable;
@@ -1519,13 +1629,14 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             self.sched_trace(&format!(
                 "BLOCK t{thid:#x} SKIPPED (wake token already owed)"
             ));
-            return;
+            return false;
         }
         self.threads[idx].state = ThreadState::Blocked;
         if self.sched_trace_on() {
             let why = self.host.lock().unwrap().thread_wait_reason(thid);
             self.sched_trace(&format!("BLOCK t{thid:#x} on {why}"));
         }
+        true
     }
 
     /// The process exit code: the main thread's finished code if it has one, else 0.
@@ -1615,6 +1726,11 @@ where
     /// `(live, finished)` guest threads - see [`SchedCore::thread_census`].
     pub fn thread_census(&self) -> (usize, usize) {
         self.core.thread_census()
+    }
+
+    /// Take the retired census window - see [`SchedCore::census_take`].
+    pub fn census_take(&mut self) -> CensusWindow {
+        self.core.census_take()
     }
 
     /// Who actually got the CPU - see [`SchedCore::cpu_share_report`].
@@ -2104,5 +2220,201 @@ mod termination_tests {
         host.lock().unwrap().terminations.push(FIBER);
         core.drain();
         assert_eq!(core.thread_census(), (1, 1));
+    }
+}
+
+#[cfg(test)]
+mod census_tests {
+    use super::*;
+    use crate::host_calls::{GuestMemory, VFP_ARG_COUNT};
+    use crate::{REG_COUNT, SvcOutcome};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct MockThread {
+        thid: i32,
+        priority: i32,
+        ticks: Rc<Cell<u64>>,
+        released: Rc<Cell<bool>>,
+    }
+
+    impl ThreadHandle for MockThread {
+        fn thid(&self) -> i32 {
+            self.thid
+        }
+        fn priority(&self) -> i32 {
+            self.priority
+        }
+        fn release(&mut self) {
+            // The pooled backend leaves with release: after it the
+            // counters read as absent, exactly as DynarmicThread.
+            self.released.set(true);
+        }
+        fn fuel_used(&mut self) -> Option<u64> {
+            (!self.released.get()).then(|| self.ticks.get())
+        }
+        fn arm_retired(&mut self) -> Option<u64> {
+            (!self.released.get()).then(|| self.ticks.get())
+        }
+    }
+
+    struct MockEngine;
+
+    impl GuestEngine for MockEngine {
+        type Thread = MockThread;
+        fn spawn(&mut self, _r: &Reentry) -> Result<MockThread, ()> {
+            Err(())
+        }
+        fn write_mem(&mut self, _addr: u32, _bytes: &[u8]) {}
+        fn read_mem(&self, _addr: u32, _out: &mut [u8]) -> bool {
+            false
+        }
+    }
+
+    #[derive(Default)]
+    struct MockHost {
+        charges: Arc<Mutex<Vec<(usize, u64, Option<u64>)>>>,
+        waits: std::collections::HashMap<i32, String>,
+        identities: std::collections::HashMap<i32, (String, i32)>,
+    }
+
+    impl ImportDispatch for MockHost {
+        fn dispatch(
+            &mut self,
+            _index: u32,
+            _regs: &mut [u32; REG_COUNT],
+            _vfp: &mut [u32; VFP_ARG_COUNT],
+            _mem: &mut dyn GuestMemory,
+            _base: u32,
+        ) -> SvcOutcome {
+            SvcOutcome::Continue
+        }
+        fn on_guest_work(&mut self, runnable: usize, fuel: u64, retired: Option<u64>) {
+            self.charges.lock().unwrap().push((runnable, fuel, retired));
+        }
+        fn thread_wait_reason(&self, thid: i32) -> String {
+            self.waits.get(&thid).cloned().unwrap_or_default()
+        }
+        fn thread_identity(&self, thid: i32) -> (String, i32) {
+            self.identities
+                .get(&thid)
+                .cloned()
+                .unwrap_or_else(|| ("-".to_string(), 0))
+        }
+    }
+
+    fn thread(thid: i32, priority: i32) -> (MockThread, Rc<Cell<u64>>) {
+        let ticks = Rc::new(Cell::new(0));
+        (
+            MockThread {
+                thid,
+                priority,
+                ticks: ticks.clone(),
+                released: Rc::new(Cell::new(false)),
+            },
+            ticks,
+        )
+    }
+
+    fn core_with(
+        main: MockThread,
+        host: &Arc<Mutex<MockHost>>,
+        extra: Vec<MockThread>,
+    ) -> SchedCore<MockEngine, MockHost> {
+        let mut core = SchedCore::new(MockEngine, host.clone(), main);
+        for t in extra {
+            core.live.push(core.threads.len());
+            core.threads.push(Slot::new(t, ThreadState::Runnable));
+        }
+        core
+    }
+
+    #[test]
+    fn a_finishing_resume_is_charged_before_release() {
+        let host = Arc::new(Mutex::new(MockHost::default()));
+        let charges = host.lock().unwrap().charges.clone();
+        let (main, ticks) = thread(0x40, 0x40);
+        let mut core = core_with(main, &host, Vec::new());
+        ticks.set(300);
+        assert_eq!(core.on_suspended(0, Stop::Quantum, u64::MAX), None);
+        // The final resume retires 700 more, then the thread ends.
+        ticks.set(1_000);
+        assert_eq!(core.on_finished(0, FiberEnd::Returned(0)), None);
+        assert_eq!(core.arm_report(), 1_000, "the finishing resume is billed");
+        assert_eq!(
+            *charges.lock().unwrap(),
+            vec![(1, 300, Some(300)), (1, 700, Some(700))],
+            "the game clock is charged for the last resume too"
+        );
+        assert!(
+            core.cpu_share_report().contains("1000 guest instructions"),
+            "{}",
+            core.cpu_share_report()
+        );
+    }
+
+    #[test]
+    fn census_window_counts_rows_runnable_stops_and_blocks_then_resets() {
+        let host = Arc::new(Mutex::new(MockHost::default()));
+        {
+            let mut h = host.lock().unwrap();
+            h.waits
+                .insert(0x41, "blocked on sema uid=0x1 need=1".into());
+            h.waits.insert(0x42, "sleeping until_us=9 (now 1)".into());
+            h.identities.insert(0x40, ("main".into(), 0x7));
+            h.identities.insert(0x41, ("loader".into(), 0x4));
+        }
+        let (main, main_ticks) = thread(0x40, 0x40);
+        let (loader, loader_ticks) = thread(0x41, 0x80);
+        let (render, render_ticks) = thread(0x42, 0x60);
+        let mut core = core_with(main, &host, vec![loader, render]);
+
+        assert_eq!(core.pick_next(), Some(0));
+        main_ticks.set(600);
+        assert_eq!(core.on_suspended(0, Stop::Quantum, u64::MAX), None);
+        loader_ticks.set(300);
+        assert_eq!(core.on_suspended(1, Stop::Blocked, u64::MAX), None);
+        render_ticks.set(100);
+        assert_eq!(core.on_suspended(2, Stop::Flip, u64::MAX), None);
+
+        let window = core.census_take();
+        assert_eq!(window.retired, 1_000);
+        assert_eq!(window.rows.len(), 3);
+        let main_row = &window.rows[0];
+        assert_eq!(
+            (main_row.thid, main_row.name.as_str(), main_row.affinity),
+            (0x40, "main", 0x7)
+        );
+        assert_eq!((main_row.retired, main_row.picks), (600, 1));
+        assert_eq!(main_row.stops, [1, 0, 0, 0]);
+        assert_eq!(window.rows[1].name, "loader");
+        assert_eq!(window.rows[1].stops, [0, 1, 0, 0]);
+        assert_eq!(window.rows[2].stops, [0, 0, 1, 0]);
+        // Charged at 3, 3, then 2 runnable (the loader had parked).
+        assert_eq!(window.runnable, [0, 1, 2, 0, 0]);
+        assert!((window.cap3_mean() - 8.0 / 3.0).abs() < 1e-9);
+        assert_eq!(window.stops, [1, 1, 1, 0]);
+        assert_eq!(window.block_reasons[census::classify_block("sema")], 1);
+        assert_eq!(window.block_reasons[census::classify_block("sleeping")], 1);
+        assert_eq!(window.coverage_top(2), 90.0);
+
+        // The take reset the window; lifetime totals stand.
+        let empty = core.census_take();
+        assert_eq!(empty.retired, 0);
+        assert!(empty.rows.is_empty());
+        assert_eq!(core.arm_report(), 1_000);
+
+        // A thread finishing inside the next window keeps its row,
+        // with the finishing resume's retired in it.
+        render_ticks.set(250);
+        assert_eq!(core.on_finished(2, FiberEnd::Returned(0)), None);
+        main_ticks.set(1_600);
+        assert_eq!(core.on_suspended(0, Stop::Quantum, u64::MAX), None);
+        let window = core.census_take();
+        assert_eq!(window.retired, 1_150);
+        assert_eq!(window.stops, [1, 0, 0, 1]);
+        let render_row = window.rows.iter().find(|r| r.thid == 0x42).unwrap();
+        assert_eq!(render_row.retired, 150);
+        assert_eq!(render_row.stops, [0, 0, 0, 1]);
     }
 }

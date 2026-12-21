@@ -49,6 +49,8 @@ pub mod fault;
 pub use vitars_platform::fasthash;
 #[path = "hle/call_table.rs"]
 pub mod call_table;
+#[path = "kernel/census.rs"]
+pub mod census;
 pub mod font;
 #[path = "hle/io/gamedata.rs"]
 pub mod gamedata;
@@ -73,12 +75,12 @@ pub mod perf;
 pub mod psarc;
 #[path = "gpu/pvrtc.rs"]
 pub mod pvrtc;
-#[path = "gpu/software_rasterizer/mod.rs"]
-pub mod software_rasterizer;
 #[path = "gpu/rtt_writeback.rs"]
 pub mod rtt_writeback;
 #[path = "kernel/sched.rs"]
 pub mod sched;
+#[path = "gpu/software_rasterizer/mod.rs"]
+pub mod software_rasterizer;
 #[path = "capture/timeline.rs"]
 pub mod timeline;
 #[path = "hle/system/trophy.rs"]
@@ -89,6 +91,7 @@ pub mod vita;
 pub mod world;
 
 pub use audio::{AudioFormat, AudioSink, NullSink};
+pub use census::{CensusRow, CensusWindow};
 pub use host_calls::{
     GuestCall, GuestCallResult, GuestCtx, GuestMemory, ImportDispatch, Ptr, Reentry, SliceMemory,
     SvcDispatch, VFP_ARG_COUNT, VitaEnv, VitaState,

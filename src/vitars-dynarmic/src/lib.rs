@@ -221,8 +221,7 @@ pub enum SvcAction {
 /// (a Continue import writes its result and moves pc to lr) and
 /// answers [`SvcAction`]. A panic is caught and reported as
 /// `Exit::HostError`, like every other callback panic.
-pub type SvcHandler<'a> =
-    dyn FnMut(u32, &mut CpuState, &mut dyn GuestMemory) -> SvcAction + 'a;
+pub type SvcHandler<'a> = dyn FnMut(u32, &mut CpuState, &mut dyn GuestMemory) -> SvcAction + 'a;
 
 /// One guest thread's CPU backend.
 pub trait CpuBackend {
@@ -951,6 +950,14 @@ pub mod backend {
             let ok = unsafe { ffi::vitars_dynarmic_reset(self.jit, &shim, clear_cache) };
             if ok {
                 self.state = state;
+                // Fresh thread, fresh cumulative counter: a pooled
+                // backend otherwise carries the previous thread's
+                // whole tick life into the next thread's first
+                // suspend, where the scheduler differences it as
+                // that thread's own work.
+                self.ticks_used_total = 0;
+                self.context.ticks_used = 0;
+                self.context.ticks_remaining = 0;
             }
             ok
         }
@@ -1302,6 +1309,29 @@ mod tests {
 
     #[cfg(feature = "dynarmic-link")]
     #[test]
+    fn backend_reset_zeroes_the_tick_total_for_the_next_thread() {
+        use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
+        let monitor = Monitor::new(2).unwrap();
+        let mut backend = DynarmicBackend::new(&monitor, DEFAULT_CODE_CACHE, None).unwrap();
+        let mut mem = Mem(vec![0u8; 0x2000]);
+        mem.write32(0x00, 0xE3A0_0028).unwrap(); // mov r0, #40
+        mem.write32(0x04, 0xEF00_0007).unwrap(); // svc #7
+        assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 7 });
+        let first = backend.ticks_used_total();
+        assert!(first > 0);
+        // Pooled reuse: the next guest thread's cumulative counter
+        // starts at zero, or the scheduler differences the previous
+        // thread's whole life into its first suspend.
+        assert!(backend.reset_keep_cache(CpuState::default()));
+        assert_eq!(backend.ticks_used_total(), 0);
+        assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 7 });
+        assert_eq!(backend.ticks_used_total(), first);
+        assert!(backend.reset(CpuState::default()));
+        assert_eq!(backend.ticks_used_total(), 0);
+    }
+
+    #[cfg(feature = "dynarmic-link")]
+    #[test]
     fn backend_inline_svc_continue_and_halt() {
         use super::backend::{DEFAULT_CODE_CACHE, DynarmicBackend, Monitor};
         let monitor = Monitor::new(2).unwrap();
@@ -1372,9 +1402,8 @@ mod tests {
         // A panicking handler is a host error, never an unwind
         // through the shim.
         assert!(backend.reset(CpuState::default()));
-        let mut handler = |_imm: u32, _state: &mut CpuState, _mem: &mut dyn GuestMemory| {
-            panic!("handler boom")
-        };
+        let mut handler =
+            |_imm: u32, _state: &mut CpuState, _mem: &mut dyn GuestMemory| panic!("handler boom");
         assert_eq!(
             backend.run_with_svc_handler(&mut mem, 1_000_000, &mut handler),
             Exit::HostError

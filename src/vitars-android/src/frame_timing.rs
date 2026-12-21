@@ -9,7 +9,9 @@
 //! split a slow frame cannot be told apart from a slow guest.
 
 use std::sync::Mutex;
+
 use std::time::Duration;
+use vitars_core::CensusWindow;
 
 /// Presents per summary line.
 const WINDOW: u32 = 30;
@@ -101,6 +103,30 @@ pub(crate) fn record_guest_counters(
     ));
 }
 
+/// Retired-census windows since the last summary line, merged: one
+/// window is taken per guest run and the line spans [`WINDOW`]
+/// presents, so the census segment describes the same interval as
+/// the timing averages beside it.
+static CENSUS: Mutex<CensusWindow> = Mutex::new(CensusWindow {
+    rows: Vec::new(),
+    runnable: [0; 5],
+    stops: [0; 4],
+    block_reasons: [0; vitars_core::census::BLOCK_REASONS.len()],
+    retired: 0,
+});
+
+/// Merge one taken census window into the next summary line.
+pub(crate) fn record_census(window: CensusWindow) {
+    CENSUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .merge(window);
+}
+
+fn take_census() -> CensusWindow {
+    std::mem::take(&mut *CENSUS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
 fn take_guest_work() -> GuestWork {
     std::mem::take(&mut *GUEST_WORK.lock().unwrap_or_else(|e| e.into_inner()))
 }
@@ -119,6 +145,7 @@ pub(crate) fn record_guest(elapsed: Duration) {
 pub(crate) fn drain_guest() {
     let _ = take_guest();
     let _ = take_guest_work();
+    let _ = take_census();
 }
 
 fn take_guest() -> Duration {
@@ -346,6 +373,7 @@ impl FrameTiming {
             },
             self.owed_deferred,
         );
+        let line = format!("{line}; {}", take_census().format_line(6));
         *self = Self::default();
         Some(line)
     }
@@ -384,6 +412,23 @@ mod tests {
         timing.note_head();
         timing.note_head();
         timing.note_owed(3);
+        // Census windows taken per guest run merge into the line.
+        let mut census = CensusWindow {
+            runnable: [1, 2, 3, 4, 5],
+            stops: [6, 7, 8, 9],
+            retired: 2_000,
+            ..Default::default()
+        };
+        census.rows.push(vitars_core::CensusRow {
+            thid: 0x40,
+            name: "main".to_string(),
+            priority: 0x40,
+            affinity: 0x7,
+            retired: 2_000,
+            picks: 10,
+            stops: [6, 0, 8, 0],
+        });
+        record_census(census);
         let line = timing.record(parts).expect("window fills");
         assert!(line.contains("guest 0.3ms"), "{line}");
         assert!(line.contains("build 1.0ms"), "{line}");
@@ -401,6 +446,13 @@ mod tests {
             ),
             "{line}"
         );
+        assert!(
+            line.contains(
+                "census retired 2k rows 1 top6cov 100.0% [0x40 \"main\" prio=0x40 aff=0x7 100.0%"
+            ),
+            "{line}"
+        );
+        assert!(line.contains("cap3mean=2.73"), "{line}");
         assert!(timing.record(parts).is_none());
 
         // Retained skips are counted, not fresh.

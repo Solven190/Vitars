@@ -34,9 +34,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use vitars_dynarmic::engine::DynarmicEngine;
 use vitars_core::ImportDispatch;
 use vitars_core::sched::Scheduler;
+use vitars_dynarmic::engine::DynarmicEngine;
 use vitars_loader::Extern;
 
 use crate::RunError;
@@ -523,6 +523,11 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     /// `(live, finished)` guest threads.
     pub fn thread_census(&self) -> (usize, usize) {
         self.inner.thread_census()
+    }
+
+    /// Take the retired census window since the last take.
+    pub fn census_take(&mut self) -> vitars_core::CensusWindow {
+        self.inner.census_take()
     }
 
     /// Who actually got the CPU.

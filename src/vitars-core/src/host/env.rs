@@ -564,6 +564,14 @@ pub trait ImportDispatch {
         String::new()
     }
 
+    /// `(name, cpu affinity mask)` for `thid`, for the retired census:
+    /// the guest's own name for the thread (`-` when it has none) and
+    /// the affinity it asked for (0 when unnamed). The scheduler knows
+    /// thid and priority; only the host knows these.
+    fn thread_identity(&self, _thid: i32) -> (String, i32) {
+        ("-".to_string(), 0)
+    }
+
     /// The earliest pending timed-wait deadline (virtual microseconds), if a thread
     /// is parked on a timed wait. When no thread is runnable, the scheduler jumps the
     /// clock to this instead of declaring a deadlock (a busy loop's timed wait).
@@ -894,6 +902,18 @@ impl ImportDispatch for VitaEnv {
 
     fn thread_wait_reason(&self, thid: i32) -> String {
         self.state.thread_wait_state(thid)
+    }
+
+    fn thread_identity(&self, thid: i32) -> (String, i32) {
+        let affinity = self.state.thread_cpu_affinity(thid).max(0);
+        if thid == crate::host_calls::MAIN_THID {
+            return ("main".to_string(), affinity);
+        }
+        let name = match self.state.thread_info(thid) {
+            Some(info) if !info.name.is_empty() => info.name.to_string(),
+            _ => "-".to_string(),
+        };
+        (name, affinity)
     }
 
     fn earliest_deadline(&self) -> Option<u64> {

@@ -1004,7 +1004,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
     };
     // Absolute frame target, like the desktop front end.
     let target = {
-        let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         // Guest-work counters for the frame timing split:
         // the delta since the last run is that run's work.
         let (import_classes, import_class_us, gxm_subs, gxm_sub_us) =
@@ -1020,6 +1020,9 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             gxm_subs,
             gxm_sub_us,
         );
+        // The retired census window for the same previous run the
+        // counters above just differenced.
+        frame_timing::record_census(sched.census_take());
         sched.frames() + 1
     };
     let (paused, stop_requested) = {
