@@ -32,8 +32,8 @@ use vitars_core::capture::{DisplayFrame, Scene};
 use vitars_core::software_rasterizer::RenderSceneBuilder;
 use vitars_gpu::present_scale::Scaler;
 use vitars_gpu::vulkan::{
-    ChainSubmission, GxmChainTarget, GxmFinalImage, GxmSceneRenderer, IneligibleReason, PendingChain,
-    PresentOutcome, PresentTransform, Presentation, SceneVertex,
+    ChainSubmission, GxmChainTarget, GxmDepthWriteback, GxmFinalImage, GxmSceneRenderer,
+    IneligibleReason, PendingChain, PresentOutcome, PresentTransform, Presentation, SceneVertex,
 };
 use vitars_gpu::{depth_format, device_limits, note_device_error, wanted_features};
 use vitars_native::{GeneralRenderer, apply_rtt_writebacks};
@@ -735,8 +735,11 @@ impl Gfx {
                 Ok(Gfx::Vulkan(Box::new(VulkanGfx {
                     pending: None,
                     pending_since: None,
-                    pending_writebacks: Vec::new(),
+                    pending_writebacks: HeldWritebacks::default(),
                     owed_writebacks: Vec::new(),
+                    owed_depth_writebacks: Vec::new(),
+                    wait_owed: false,
+                    owed_logged: false,
                     scene_renderer: Some(scene_renderer),
                     presentation: Some(presentation),
                     window,
@@ -763,6 +766,8 @@ impl Gfx {
                     last_draw: std::time::Duration::ZERO,
                     last_finish: std::time::Duration::ZERO,
                     last_wait: std::time::Duration::ZERO,
+                    pending_head: std::time::Duration::ZERO,
+                    pending_join_wait: std::time::Duration::ZERO,
                 })))
             }
             BackendChoice::WgpuFallback => {
@@ -851,13 +856,155 @@ impl Gfx {
         read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
         write_guest: &mut impl FnMut(u32, &[u8]),
     ) {
-        if let Gfx::Vulkan(gfx) = self
-            && let Err(why) = gfx.finish_pending(read_guest, write_guest)
-        {
+        if let Err(why) = self.finish_held_result(read_guest, write_guest) {
             tracing::warn!(
                 target: "vitars::gxm",
                 "held Vulkan chain finish failed before window change ({why})"
             );
+        }
+    }
+
+    /// Whether the direct Vulkan backend owns the window: only it
+    /// may present pipelined, one frame behind the guest.
+    pub fn is_vulkan(&self) -> bool {
+        matches!(self, Gfx::Vulkan(_))
+    }
+
+    /// A Vulkan failure already waiting (a resize that could not
+    /// recreate the swapchain): the pipeline head falls back
+    /// synchronously instead of enqueueing a job to fail.
+    pub fn pipe_broken(&self) -> Option<String> {
+        match self {
+            Gfx::Vulkan(gfx) => gfx.broken.clone(),
+            Gfx::Wgpu(_) => None,
+        }
+    }
+
+    /// The pipeline head's guest-touching work, first half: finish
+    /// the held chain and land every owed writeback, at the same
+    /// guest time the synchronous present lands them. The present
+    /// wait the finish owes the next submit is remembered for the
+    /// job, which waits after building.
+    pub fn finish_held_result(
+        &mut self,
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+        write_guest: &mut impl FnMut(u32, &[u8]),
+    ) -> Result<(), String> {
+        if let Gfx::Vulkan(gfx) = self {
+            let finished = gfx.finish_pending(read_guest, write_guest)?;
+            gfx.wait_owed |= finished;
+        }
+        Ok(())
+    }
+
+    /// The pipeline head's guest-touching work, second half: plan
+    /// this frame's colour and depth writebacks and fingerprint
+    /// their guest regions before the guest resumes, so a
+    /// writeback the job stashes drops instead of overwriting a
+    /// fresher guest write. Depth is guarded exactly as colour:
+    /// the deferral gate refuses to hold a chain owing depth
+    /// precisely so it lands before the guest resumes, and the
+    /// pipeline must not defeat that by landing it a frame late
+    /// over whatever the guest did meanwhile.
+    pub fn plan_held_writebacks(
+        &self,
+        scenes: &[Scene],
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+    ) -> HeldWritebacks {
+        match self {
+            Gfx::Vulkan(_) => HeldWritebacks {
+                colour: plan_writebacks(scenes, read_guest),
+                depth: plan_depth_writebacks(scenes, read_guest),
+            },
+            Gfx::Wgpu(_) => HeldWritebacks::default(),
+        }
+    }
+
+    /// Present one eligible-scene frame on the present worker: the
+    /// head already finished the held chain and planned the
+    /// writebacks, so this builds, waits the previous present,
+    /// submits, presents the quad and holds or stashes what it
+    /// owes. No guest access: a non-deferrable chain's writebacks
+    /// stash owed and land at the next head, one frame late.
+    /// `Err` surfaces at that head, which falls back to wgpu for
+    /// its own frame; this frame's picture may skip.
+    pub fn present_pipelined(
+        &mut self,
+        scenes: &[Scene],
+        display: (u32, u32),
+        plans: HeldWritebacks,
+    ) -> Result<bool, String> {
+        match self {
+            Gfx::Vulkan(gfx) => gfx.present_pipelined(scenes, display, plans),
+            Gfx::Wgpu(_) => Err("pipelined present on the wgpu backend".to_string()),
+        }
+    }
+
+    /// Present this frame through wgpu after the Vulkan path
+    /// already failed - in a pipelined job, or at its head - with
+    /// the same contract as [`Gfx::present`]'s fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fall_back_present(
+        &mut self,
+        why: String,
+        scenes: &[Scene],
+        presents: &[u32],
+        display: (u32, u32),
+        fresh: bool,
+        cpu_frame: Option<DisplayFrame>,
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+        write_guest: &mut impl FnMut(u32, &[u8]),
+    ) -> bool {
+        match self {
+            Gfx::Vulkan(_) => self.fall_back(
+                why,
+                scenes,
+                presents,
+                display,
+                fresh,
+                cpu_frame,
+                read_guest,
+                write_guest,
+            ),
+            Gfx::Wgpu(gfx) => gfx.present(
+                scenes,
+                presents,
+                display,
+                fresh,
+                cpu_frame,
+                read_guest,
+                write_guest,
+            ),
+        }
+    }
+
+    /// Pipeline counters for the frame timing line, noted at the
+    /// head while the backend is in hand.
+    pub fn note_pipeline_enqueue(&mut self) {
+        if let Gfx::Vulkan(gfx) = self {
+            gfx.timing.note_enqueue();
+        }
+    }
+
+    pub fn note_pipeline_join(
+        &mut self,
+        overlapped: std::time::Duration,
+        wait: std::time::Duration,
+    ) {
+        if let Gfx::Vulkan(gfx) = self {
+            gfx.timing.note_join(overlapped);
+            gfx.pending_join_wait += wait;
+        }
+    }
+
+    /// One pipeline head's serial preparation, noted while the
+    /// backend is in hand; the duration folds into the next
+    /// present this backend records, the job's own or the
+    /// synchronous present an aborted head fell into.
+    pub fn note_pipeline_head(&mut self, head: std::time::Duration) {
+        if let Gfx::Vulkan(gfx) = self {
+            gfx.timing.note_head();
+            gfx.pending_head += head;
         }
     }
 
@@ -1033,11 +1180,23 @@ pub(crate) struct VulkanGfx {
     /// memory, planned from its frame's scenes at
     /// submission and landed at its deferred finish, one
     /// frame late.
-    pending_writebacks: Vec<HeldWriteback>,
+    pending_writebacks: HeldWritebacks,
     /// Writebacks harvested where no guest access was at
-    /// hand - a resize finishing the held chain - owed to
-    /// the next present that has it, oldest first.
+    /// hand - a resize finishing the held chain, a
+    /// pipelined job finishing a non-deferrable one -
+    /// owed to the next present that has it, oldest first.
     owed_writebacks: Vec<OwedWriteback>,
+    /// Depth planes owed the same way, each with the head's
+    /// baseline fingerprints of its planes: they stash whole
+    /// and land at the next head, one frame late, only where
+    /// the guest left the planes exactly as the head found them.
+    owed_depth_writebacks: Vec<OwedDepthWriteback>,
+    /// The head finished a held chain, so the next chain
+    /// submit owes the previous present's fence wait even
+    /// though the finish itself already happened.
+    wait_owed: bool,
+    /// The owed-writeback deferral was already logged.
+    owed_logged: bool,
     /// The eligible-scene renderer, retained across frames and
     /// swapchain recreations so its pipeline and sampler caches
     /// persist; its caches name the presentation's device, so it is
@@ -1094,10 +1253,18 @@ pub(crate) struct VulkanGfx {
     /// draw, for the frame timing split.
     last_finish: std::time::Duration,
     last_wait: std::time::Duration,
+    /// Serial head work and join wait not yet charged to a
+    /// recorded present: noted at the head, folded into the next
+    /// present's parts so no serial time is counted nowhere.
+    pending_head: std::time::Duration,
+    pending_join_wait: std::time::Duration,
 }
 
 // SAFETY: same as WgpuGfx - the window pointer and the presentation are
-// only touched through `&mut self` behind the bridge lock.
+// only touched through `&mut self`, and ownership moves whole between
+// the render thread and the present worker through the depth-1 pipe,
+// so no two threads ever hold it at once. The Vulkan queue and
+// swapchain are only ever used from whichever thread holds it.
 unsafe impl Send for VulkanGfx {}
 
 impl VulkanGfx {
@@ -1135,17 +1302,19 @@ impl VulkanGfx {
                 "held Vulkan chain finish failed at release ({why})"
             );
         }
-        if !self.owed_writebacks.is_empty() {
+        if !self.owed_writebacks.is_empty() || !self.owed_depth_writebacks.is_empty() {
             // No guest access ever came back for these:
             // name the loss instead of dropping silently.
             // The next drawn frame writes its targets back
             // again, so the guest reads one frame stale.
             tracing::warn!(
                 target: "vitars::gxm",
-                "dropping {} colour writeback(s) owed at Vulkan release",
-                self.owed_writebacks.len()
+                "dropping {} colour and {} depth writeback(s) owed at Vulkan release",
+                self.owed_writebacks.len(),
+                self.owed_depth_writebacks.len()
             );
             self.owed_writebacks.clear();
+            self.owed_depth_writebacks.clear();
         }
         // The scene renderer's caches go before the device they were
         // created on, and the presentation and its swapchain before
@@ -1179,14 +1348,8 @@ impl VulkanGfx {
         // Mirror the wgpu path's picture choice: a CPU frame that
         // arrived is the latest picture, a fresh GXM frame supersedes
         // a retained one, and a retained CPU frame survives rebuilds.
-        if cpu_frame.is_none() && fresh && !scenes.is_empty() && !self.scenes_logged {
-            self.scenes_logged = true;
-            tracing::warn!(
-                target: "vitars::gxm",
-                "direct Vulkan presentation draws eligible GXM frames \
-                 on Vulkan pipelines, writes their small targets back to \
-                 guest memory, and software-renders other GXM frames whole"
-            );
+        if cpu_frame.is_none() && fresh && !scenes.is_empty() {
+            self.note_scenes_logged();
         }
         // The builder's frame boundary is every new picture, not only
         // an eligible scene, so its texture caches age while CPU and
@@ -1197,208 +1360,7 @@ impl VulkanGfx {
         }
         let path = frame_path(scenes, fresh, cpu_frame.is_some());
         if fresh {
-            // One line per distinct present shape: which
-            // path presents, at what display extent, and
-            // every scene target it draws - the readings
-            // that separate a black intermediate presented
-            // whole from a correct target drawn black.
-            // The final scene in full: its zls control,
-            // the blend states its draws carry and the
-            // texture bindings they sample, distinct and
-            // capped - the readings that separate a
-            // composite blended to black, a depth store
-            // aliasing it and a binding naming the wrong
-            // surface, which the target list alone cannot.
-            // Cheap signature first: formatting the shape
-            // every fresh present cost unaccounted present
-            // time; only a changed signature formats it.
-            let mut sig = 0xcbf29ce484222325u64;
-            let mut mix = |v: u64| {
-                sig ^= v;
-                sig = sig.wrapping_mul(0x100000001b3);
-            };
-            mix(display.0 as u64);
-            mix(display.1 as u64);
-            mix(cpu_frame.is_some() as u64);
-            mix(path as u64);
-            for scene in scenes.iter().take(16) {
-                mix(scene.draws.len() as u64);
-                mix(scene.multisample as u64);
-                mix(scene.completed_early as u64);
-                if let Some(color) = &scene.color {
-                    mix(color.data_addr as u64);
-                    mix(color.width as u64);
-                    mix(color.height as u64);
-                    mix(color.stride_pixels as u64);
-                    mix(color.format as u64);
-                    mix(color.gamma as u64);
-                    mix(color.scale_mode as u64);
-                }
-                if let Some(depth) = &scene.depth {
-                    mix(depth.depth_addr as u64);
-                    mix(depth.zls_control as u64);
-                }
-            }
-            if let Some(scene) = scenes.last() {
-                if let Some(depth) = &scene.depth {
-                    mix(depth.stencil_addr as u64);
-                    mix(depth.load_addr as u64);
-                    mix(depth.background_depth as u64);
-                    mix(depth.background_control as u64);
-                }
-                for draw in scene.draws.iter().take(24) {
-                    mix(draw.blend.color_mask as u64);
-                    mix(draw.blend.color_func as u64);
-                    mix(draw.blend.alpha_func as u64);
-                    mix(draw.blend.color_src as u64);
-                    mix(draw.blend.alpha_src as u64);
-                    mix(draw.blend.color_dst as u64);
-                    mix(draw.blend.alpha_dst as u64);
-                    let state = &draw.render_state;
-                    mix(state.front_depth_func as u64);
-                    mix(state.front_depth_write as u64);
-                    mix(state.front_stencil_func as u64);
-                    mix(state.front_stencil_ref as u64);
-                    mix(state.cull_mode as u64);
-                    mix(state.viewport[4].to_bits() as u64);
-                    mix(state.viewport[5].to_bits() as u64);
-                    for tex in draw.textures.iter().chain(draw.vertex_textures.iter()) {
-                        mix(tex.unit as u64);
-                        mix(tex.data_addr as u64);
-                        mix(tex.width as u64);
-                        mix(tex.height as u64);
-                        mix(tex.base_format as u64);
-                        mix(tex.swizzle as u64);
-                        mix(tex.gamma as u64);
-                        mix(tex.stride as u64);
-                        mix(tex.faces as u64);
-                        mix(tex.levels as u64);
-                    }
-                }
-            }
-            if self.present_shape_logged != Some(sig) {
-            let final_detail = scenes.last().map(|scene| {
-                let mut blends: Vec<String> = Vec::new();
-                let mut bindings: Vec<String> = Vec::new();
-                for draw in &scene.draws {
-                    let blend = format!(
-                        "mask {:#x} func {}/{} src {}/{} dst {}/{}",
-                        draw.blend.color_mask,
-                        draw.blend.color_func,
-                        draw.blend.alpha_func,
-                        draw.blend.color_src,
-                        draw.blend.alpha_src,
-                        draw.blend.color_dst,
-                        draw.blend.alpha_dst
-                    );
-                    if !blends.contains(&blend) && blends.len() < 8 {
-                        blends.push(blend);
-                    }
-                    for tex in draw.textures.iter().chain(draw.vertex_textures.iter()) {
-                        let binding = format!(
-                            "unit {} {:#x} {}x{} base {:#x} swizzle {:#x} gamma {} stride {} faces {} levels {}",
-                            tex.unit,
-                            tex.data_addr,
-                            tex.width,
-                            tex.height,
-                            tex.base_format,
-                            tex.swizzle,
-                            tex.gamma,
-                            tex.stride,
-                            tex.faces,
-                            tex.levels
-                        );
-                        if !bindings.contains(&binding) && bindings.len() < 16 {
-                            bindings.push(binding);
-                        }
-                    }
-                }
-                // Per-draw order: which blend and state the
-                // world composite itself carries, which the
-                // distinct lists cannot separate.
-                let draws: Vec<String> = scene
-                    .draws
-                    .iter()
-                    .take(24)
-                    .enumerate()
-                    .map(|(index, draw)| {
-                        let state = &draw.render_state;
-                        let unit0 = draw
-                            .textures
-                            .iter()
-                            .find(|tex| tex.unit == 0)
-                            .map_or_else(
-                                || "none".to_string(),
-                                |tex| format!("{:#x}/{:#x}", tex.data_addr, tex.base_format),
-                            );
-                        format!(
-                            "{index}: blend {}/{} {}/{} depth {:#x}/{} stencil {:#x}/{:#x} cull {:#x} vz {}/{} unit0 {unit0}",
-                            draw.blend.color_func,
-                            draw.blend.alpha_func,
-                            draw.blend.color_src,
-                            draw.blend.color_dst,
-                            state.front_depth_func,
-                            state.front_depth_write,
-                            state.front_stencil_func,
-                            state.front_stencil_ref,
-                            state.cull_mode,
-                            state.viewport[4],
-                            state.viewport[5]
-                        )
-                    })
-                    .collect();
-                format!(
-                    " final zls {:#x} stencil {:#x} load {:#x} bg {:#x}/{:#x} blends [{}] bindings [{}] draws [{}]",
-                    scene.depth.map_or(0, |depth| depth.zls_control),
-                    scene.depth.map_or(0, |depth| depth.stencil_addr),
-                    scene.depth.map_or(0, |depth| depth.load_addr),
-                    scene.depth.map_or(0, |depth| depth.background_depth),
-                    scene.depth.map_or(0, |depth| depth.background_control),
-                    blends.join("; "),
-                    bindings.join("; "),
-                    draws.join("; ")
-                )
-            });
-            let shape = format!(
-                "present shape path {path:?} display {}x{} cpu {} scenes [{}]{}",
-                display.0,
-                display.1,
-                cpu_frame.is_some(),
-                scenes
-                    .iter()
-                    .take(16)
-                    .map(|scene| match &scene.color {
-                        Some(color) => format!(
-                            "{} draws {:#x} {}x{} stride {} format {:#x} gamma {} scale {} msaa {} depth {:#x} zls {:#x} early {}",
-                            scene.draws.len(),
-                            color.data_addr,
-                            color.width,
-                            color.height,
-                            color.stride_pixels,
-                            color.format,
-                            color.gamma,
-                            color.scale_mode,
-                            scene.multisample,
-                            scene.depth.map_or(0, |depth| depth.depth_addr),
-                            scene.depth.map_or(0, |depth| depth.zls_control),
-                            scene.completed_early
-                        ),
-                        None => format!(
-                            "{} draws no-colour msaa {} depth {:#x} zls {:#x} early {}",
-                            scene.draws.len(),
-                            scene.multisample,
-                            scene.depth.map_or(0, |depth| depth.depth_addr),
-                            scene.depth.map_or(0, |depth| depth.zls_control),
-                            scene.completed_early
-                        ),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("; "),
-                final_detail.unwrap_or_default()
-            );
-            tracing::info!(target: "vitars::gxm", "{shape}");
-            self.present_shape_logged = Some(sig);
-            }
+            self.log_present_shape(scenes, display, path, cpu_frame.is_some());
         }
         // The retained picture is already on screen at this size: the
         // shell presents on every loop iteration while the guest runs,
@@ -1407,15 +1369,18 @@ impl VulkanGfx {
         if path == FramePath::Retained
             && retained_skip_allowed(
                 self.pending_since.map(|since| since.elapsed()),
-                !self.owed_writebacks.is_empty(),
+                !self.owed_writebacks.is_empty() || !self.owed_depth_writebacks.is_empty(),
             )
             && self.presented
                 == Some((self.picture_seq, self.width, self.height, self.scaling))
         {
-            self.note_timing(PresentParts {
+            let parts = PresentParts {
+                head: std::mem::take(&mut self.pending_head),
+                join_wait: std::mem::take(&mut self.pending_join_wait),
                 retained_skipped: true,
                 ..Default::default()
-            });
+            };
+            self.note_timing(parts);
             return Ok(true);
         }
         self.last_build = std::time::Duration::ZERO;
@@ -1438,7 +1403,12 @@ impl VulkanGfx {
         match path {
             FramePath::EligibleScenes => {
                 self.last_picture = match self
-                    .draw_eligible_scenes(scenes, display, read_guest, write_guest)
+                    .draw_eligible_scenes(
+                        scenes,
+                        display,
+                        Some((read_guest, write_guest)),
+                        None,
+                    )
                 {
                     Ok(picture) => picture,
                     Err(why) => {
@@ -1471,10 +1441,244 @@ impl VulkanGfx {
         if path != FramePath::Retained {
             self.picture_seq = self.picture_seq.wrapping_add(1);
         }
-        // Out of date presented nothing: recreate at the reported size
-        // and retry once, like the wgpu acquire recovery. A second
-        // out-of-date skips the frame; the next present retries.
         let present_started = Instant::now();
+        self.present_quad()?;
+        let parts = PresentParts {
+            head: std::mem::take(&mut self.pending_head),
+            join_wait: std::mem::take(&mut self.pending_join_wait),
+            build: self.last_build,
+            draw: self.last_draw,
+            finish: self.last_finish,
+            wait: self.last_wait,
+            present: present_started.elapsed(),
+            scenes: scenes.len() as u32,
+            retained_skipped: false,
+        };
+        self.note_timing(parts);
+        Ok(true)
+    }
+
+    /// One line per distinct present shape, shared by the
+    /// synchronous and pipelined presents.
+    fn log_present_shape(
+        &mut self,
+        scenes: &[Scene],
+        display: (u32, u32),
+        path: FramePath,
+        cpu_arrived: bool,
+    ) {
+        // One line per distinct present shape: which
+        // path presents, at what display extent, and
+        // every scene target it draws - the readings
+        // that separate a black intermediate presented
+        // whole from a correct target drawn black.
+        // The final scene in full: its zls control,
+        // the blend states its draws carry and the
+        // texture bindings they sample, distinct and
+        // capped - the readings that separate a
+        // composite blended to black, a depth store
+        // aliasing it and a binding naming the wrong
+        // surface, which the target list alone cannot.
+        // Cheap signature first: formatting the shape
+        // every fresh present cost unaccounted present
+        // time; only a changed signature formats it.
+        let mut sig = 0xcbf29ce484222325u64;
+        let mut mix = |v: u64| {
+            sig ^= v;
+            sig = sig.wrapping_mul(0x100000001b3);
+        };
+        mix(display.0 as u64);
+        mix(display.1 as u64);
+        mix(cpu_arrived as u64);
+        mix(path as u64);
+        for scene in scenes.iter().take(16) {
+            mix(scene.draws.len() as u64);
+            mix(scene.multisample as u64);
+            mix(scene.completed_early as u64);
+            if let Some(color) = &scene.color {
+                mix(color.data_addr as u64);
+                mix(color.width as u64);
+                mix(color.height as u64);
+                mix(color.stride_pixels as u64);
+                mix(color.format as u64);
+                mix(color.gamma as u64);
+                mix(color.scale_mode as u64);
+            }
+            if let Some(depth) = &scene.depth {
+                mix(depth.depth_addr as u64);
+                mix(depth.zls_control as u64);
+            }
+        }
+        if let Some(scene) = scenes.last() {
+            if let Some(depth) = &scene.depth {
+                mix(depth.stencil_addr as u64);
+                mix(depth.load_addr as u64);
+                mix(depth.background_depth as u64);
+                mix(depth.background_control as u64);
+            }
+            for draw in scene.draws.iter().take(24) {
+                mix(draw.blend.color_mask as u64);
+                mix(draw.blend.color_func as u64);
+                mix(draw.blend.alpha_func as u64);
+                mix(draw.blend.color_src as u64);
+                mix(draw.blend.alpha_src as u64);
+                mix(draw.blend.color_dst as u64);
+                mix(draw.blend.alpha_dst as u64);
+                let state = &draw.render_state;
+                mix(state.front_depth_func as u64);
+                mix(state.front_depth_write as u64);
+                mix(state.front_stencil_func as u64);
+                mix(state.front_stencil_ref as u64);
+                mix(state.cull_mode as u64);
+                mix(state.viewport[4].to_bits() as u64);
+                mix(state.viewport[5].to_bits() as u64);
+                for tex in draw.textures.iter().chain(draw.vertex_textures.iter()) {
+                    mix(tex.unit as u64);
+                    mix(tex.data_addr as u64);
+                    mix(tex.width as u64);
+                    mix(tex.height as u64);
+                    mix(tex.base_format as u64);
+                    mix(tex.swizzle as u64);
+                    mix(tex.gamma as u64);
+                    mix(tex.stride as u64);
+                    mix(tex.faces as u64);
+                    mix(tex.levels as u64);
+                }
+            }
+        }
+        if self.present_shape_logged != Some(sig) {
+        let final_detail = scenes.last().map(|scene| {
+            let mut blends: Vec<String> = Vec::new();
+            let mut bindings: Vec<String> = Vec::new();
+            for draw in &scene.draws {
+                let blend = format!(
+                    "mask {:#x} func {}/{} src {}/{} dst {}/{}",
+                    draw.blend.color_mask,
+                    draw.blend.color_func,
+                    draw.blend.alpha_func,
+                    draw.blend.color_src,
+                    draw.blend.alpha_src,
+                    draw.blend.color_dst,
+                    draw.blend.alpha_dst
+                );
+                if !blends.contains(&blend) && blends.len() < 8 {
+                    blends.push(blend);
+                }
+                for tex in draw.textures.iter().chain(draw.vertex_textures.iter()) {
+                    let binding = format!(
+                        "unit {} {:#x} {}x{} base {:#x} swizzle {:#x} gamma {} stride {} faces {} levels {}",
+                        tex.unit,
+                        tex.data_addr,
+                        tex.width,
+                        tex.height,
+                        tex.base_format,
+                        tex.swizzle,
+                        tex.gamma,
+                        tex.stride,
+                        tex.faces,
+                        tex.levels
+                    );
+                    if !bindings.contains(&binding) && bindings.len() < 16 {
+                        bindings.push(binding);
+                    }
+                }
+            }
+            // Per-draw order: which blend and state the
+            // world composite itself carries, which the
+            // distinct lists cannot separate.
+            let draws: Vec<String> = scene
+                .draws
+                .iter()
+                .take(24)
+                .enumerate()
+                .map(|(index, draw)| {
+                    let state = &draw.render_state;
+                    let unit0 = draw
+                        .textures
+                        .iter()
+                        .find(|tex| tex.unit == 0)
+                        .map_or_else(
+                            || "none".to_string(),
+                            |tex| format!("{:#x}/{:#x}", tex.data_addr, tex.base_format),
+                        );
+                    format!(
+                        "{index}: blend {}/{} {}/{} depth {:#x}/{} stencil {:#x}/{:#x} cull {:#x} vz {}/{} unit0 {unit0}",
+                        draw.blend.color_func,
+                        draw.blend.alpha_func,
+                        draw.blend.color_src,
+                        draw.blend.color_dst,
+                        state.front_depth_func,
+                        state.front_depth_write,
+                        state.front_stencil_func,
+                        state.front_stencil_ref,
+                        state.cull_mode,
+                        state.viewport[4],
+                        state.viewport[5]
+                    )
+                })
+                .collect();
+            format!(
+                " final zls {:#x} stencil {:#x} load {:#x} bg {:#x}/{:#x} blends [{}] bindings [{}] draws [{}]",
+                scene.depth.map_or(0, |depth| depth.zls_control),
+                scene.depth.map_or(0, |depth| depth.stencil_addr),
+                scene.depth.map_or(0, |depth| depth.load_addr),
+                scene.depth.map_or(0, |depth| depth.background_depth),
+                scene.depth.map_or(0, |depth| depth.background_control),
+                blends.join("; "),
+                bindings.join("; "),
+                draws.join("; ")
+            )
+        });
+        let shape = format!(
+            "present shape path {path:?} display {}x{} cpu {} scenes [{}]{}",
+            display.0,
+            display.1,
+            cpu_arrived,
+            scenes
+                .iter()
+                .take(16)
+                .map(|scene| match &scene.color {
+                    Some(color) => format!(
+                        "{} draws {:#x} {}x{} stride {} format {:#x} gamma {} scale {} msaa {} depth {:#x} zls {:#x} early {}",
+                        scene.draws.len(),
+                        color.data_addr,
+                        color.width,
+                        color.height,
+                        color.stride_pixels,
+                        color.format,
+                        color.gamma,
+                        color.scale_mode,
+                        scene.multisample,
+                        scene.depth.map_or(0, |depth| depth.depth_addr),
+                        scene.depth.map_or(0, |depth| depth.zls_control),
+                        scene.completed_early
+                    ),
+                    None => format!(
+                        "{} draws no-colour msaa {} depth {:#x} zls {:#x} early {}",
+                        scene.draws.len(),
+                        scene.multisample,
+                        scene.depth.map_or(0, |depth| depth.depth_addr),
+                        scene.depth.map_or(0, |depth| depth.zls_control),
+                        scene.completed_early
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("; "),
+            final_detail.unwrap_or_default()
+        );
+        tracing::info!(target: "vitars::gxm", "{shape}");
+        self.present_shape_logged = Some(sig);
+        }
+    }
+
+    /// Present the retained picture as a quad, recreating an
+    /// out-of-date swapchain once. True when a picture reached
+    /// the panel.
+    fn present_quad(&mut self) -> Result<bool, String> {
+        // Out of date presented nothing: recreate at the reported
+        // size and retry once, like the wgpu acquire recovery. A
+        // second out-of-date skips the frame; the next present
+        // retries.
         let mut presented = false;
         for attempt in 0..2 {
             let outcome = match self.present_once() {
@@ -1505,7 +1709,69 @@ impl VulkanGfx {
         } else {
             self.presented = None;
         }
+        Ok(presented)
+    }
+
+    fn note_scenes_logged(&mut self) {
+        if !self.scenes_logged {
+            self.scenes_logged = true;
+            tracing::warn!(
+                target: "vitars::gxm",
+                "direct Vulkan presentation draws eligible GXM frames \
+                 on Vulkan pipelines, writes their small targets back to \
+                 guest memory, and software-renders other GXM frames whole"
+            );
+        }
+    }
+
+    /// One eligible-scene frame on the present worker. The head
+    /// finished the held chain and planned the writebacks with the
+    /// guest stopped; this builds, waits the previous present,
+    /// submits, presents the quad and holds or stashes what it
+    /// owes, touching no guest memory. A chain the renderer
+    /// refuses software-renders whole here, from the snapshot, as
+    /// the synchronous eligible path does.
+    fn present_pipelined(
+        &mut self,
+        scenes: &[Scene],
+        display: (u32, u32),
+        plans: HeldWritebacks,
+    ) -> Result<bool, String> {
+        if let Some(why) = self.broken.take() {
+            self.presented = None;
+            return Err(why);
+        }
+        self.note_scenes_logged();
+        self.scene_builder.begin_frame();
+        self.log_present_shape(scenes, display, FramePath::EligibleScenes, false);
+        self.last_build = std::time::Duration::ZERO;
+        self.last_draw = std::time::Duration::ZERO;
+        // The finish ran at the head, guest stopped; it is charged
+        // in `head` below, so the job's own finish split is zero
+        // and says so, instead of the head's work counted nowhere.
+        self.last_finish = std::time::Duration::ZERO;
+        self.last_wait = std::time::Duration::ZERO;
+        let picture_started = Instant::now();
+        self.last_picture =
+            match self.draw_eligible_scenes(scenes, display, None, Some(plans)) {
+                Ok(picture) => picture,
+                Err(why) => {
+                    self.presented = None;
+                    return Err(why);
+                }
+            };
+        if self.last_picture.is_some() {
+            self.last_image = None;
+        }
+        self.last_draw += picture_started
+            .elapsed()
+            .saturating_sub(self.last_build + self.last_draw);
+        self.picture_seq = self.picture_seq.wrapping_add(1);
+        let present_started = Instant::now();
+        self.present_quad()?;
         let parts = PresentParts {
+            head: std::mem::take(&mut self.pending_head),
+            join_wait: std::mem::take(&mut self.pending_join_wait),
             build: self.last_build,
             draw: self.last_draw,
             finish: self.last_finish,
@@ -1572,52 +1838,75 @@ impl VulkanGfx {
     /// landed one frame late through the shared apply,
     /// and any depth planes the gate let through (none
     /// today - depth still refuses the hold). Writebacks
-    /// an earlier quiet finish harvested land first, so
-    /// guest memory sees them in frame order.
+    /// stashed owed - a quiet finish, a pipelined job's
+    /// non-deferrable chain - land first, so guest memory
+    /// sees them in frame order.
     fn finish_pending(
         &mut self,
         read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
         write_guest: &mut impl FnMut(u32, &[u8]),
     ) -> Result<bool, String> {
         let owed = std::mem::take(&mut self.owed_writebacks);
-        if !owed.is_empty() {
-            apply_owed_writebacks(owed, read_guest, write_guest);
-        }
+        let owed_depth = std::mem::take(&mut self.owed_depth_writebacks);
+        land_owed_writebacks(owed, owed_depth, read_guest, write_guest);
         let plans = std::mem::take(&mut self.pending_writebacks);
         let Some(targets) = self.take_finished_pending()? else {
             return Ok(false);
         };
-        apply_owed_writebacks(held_writebacks(&targets, &plans), read_guest, write_guest);
-        if !vitars_core::rtt_writeback::writeback_skips_write() {
-            apply_depth_writebacks(&targets, write_guest);
-        }
+        // Held depth lands through the same baseline guard as
+        // stashed depth: the gate keeps it out of a held chain
+        // today, but if it ever rides one, the guest ran a frame
+        // since the plan and unguarded landing is not an option.
+        land_owed_writebacks(
+            held_writebacks(&targets, &plans.colour),
+            held_depth_writebacks(&targets, &plans.depth),
+            read_guest,
+            write_guest,
+        );
         Ok(true)
     }
 
     /// Finish the held chain where no guest access is at
-    /// hand - resize, release. Its colour writebacks are
-    /// harvested and owed to the next present with guest
-    /// access instead of dropped; a depth writeback would
-    /// name a gate failure in the log, as depth still
-    /// refuses the hold and cannot be stashed the same
-    /// way without its planes' guest layout.
+    /// hand - resize, release. Its colour and depth
+    /// writebacks are harvested and owed to the next
+    /// present with guest access instead of dropped.
     fn finish_pending_quiet(&mut self) -> Result<bool, String> {
         let plans = std::mem::take(&mut self.pending_writebacks);
         let Some(targets) = self.take_finished_pending()? else {
             return Ok(false);
         };
         self.owed_writebacks
-            .extend(held_writebacks(&targets, &plans));
-        if targets
-            .iter()
-            .any(|target| target.depth_writeback.is_some())
-        {
-            tracing::warn!(
+            .extend(held_writebacks(&targets, &plans.colour));
+        self.owed_depth_writebacks
+            .extend(held_depth_writebacks(&targets, &plans.depth));
+        Ok(true)
+    }
+
+    /// Stash a finished chain's writebacks owed to the next
+    /// head: the pipelined job has no guest access, so a
+    /// non-deferrable chain's colour and depth writebacks
+    /// harvest through the head's plans, baseline-guarded both,
+    /// and land one frame late. Counted, and logged once.
+    fn stash_owed_writebacks(&mut self, targets: &[GxmChainTarget], plans: &HeldWritebacks) {
+        let count = stash_owed_writebacks(
+            targets,
+            plans,
+            &mut self.owed_writebacks,
+            &mut self.owed_depth_writebacks,
+        );
+        if count == 0 {
+            return;
+        }
+        if !self.owed_logged {
+            self.owed_logged = true;
+            tracing::info!(
                 target: "vitars::gxm",
-                "held Vulkan chain owed a depth writeback the deferral gate should have refused"
+                "pipelined present: a non-deferrable chain's writebacks \
+                 land at the next present head, one frame late, \
+                 dropped where the guest rewrote the region meanwhile"
             );
         }
-        Ok(true)
+        self.timing.note_owed(count as u32);
     }
 
     /// Draw every scene of an eligible frame on Vulkan pipelines, or
@@ -1627,21 +1916,34 @@ impl VulkanGfx {
     /// guest memory under the same cap and region rule the wgpu path
     /// uses, so a title reading a probe target on the CPU finds the
     /// rendered pixels whichever backend drew them. `Err` is a
-    /// Vulkan failure: the caller falls back to wgpu and presents
-    /// this same frame there.
+    /// Vulkan failure: the caller falls back to wgpu.
+    ///
+    /// Two modes, one chain: synchronous (`guest` at hand, no
+    /// `plans`) finishes the held chain after building and lands a
+    /// finished chain's writebacks at once, as before. Pipelined
+    /// (no `guest`, the head's `plans` in hand) already finished
+    /// the held chain at the head; a deferrable chain holds with
+    /// those plans, and a non-deferrable one stashes its writebacks
+    /// owed to the next head instead of touching guest memory.
     fn draw_eligible_scenes(
         &mut self,
         scenes: &[Scene],
         display: (u32, u32),
-        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
-        write_guest: &mut impl FnMut(u32, &[u8]),
+        mut guest: Option<(
+            &mut dyn FnMut(u32, usize) -> Vec<u8>,
+            &mut dyn FnMut(u32, &[u8]),
+        )>,
+        plans: Option<HeldWritebacks>,
     ) -> Result<Option<DisplayFrame>, String> {
         if scenes.is_empty() {
             // The decision above only routes a fresh frame with scenes
             // here; anything else keeps the whole-frame software
             // picture rather than drawing a part of the frame on
-            // Vulkan. A held chain still finishes first.
-            self.finish_pending(read_guest, write_guest)?;
+            // Vulkan. A held chain still finishes first, where guest
+            // access is at hand; the pipeline head already did.
+            if let Some((read_guest, write_guest)) = guest.as_mut() {
+                self.finish_pending(read_guest, write_guest)?;
+            }
             return Ok(Some(render_gxm_frame(scenes, display)));
         }
         if self.presentation.is_none() {
@@ -1656,23 +1958,29 @@ impl VulkanGfx {
             .map(|scene| self.scene_builder.build(scene))
             .collect();
         self.last_build = build_started.elapsed();
-        // The held chain finishes now: the builder work
-        // above and the guest frame behind it overlapped
-        // its GPU work, so its fence should already signal.
-        // Its writebacks land before this frame's scenes
-        // submit, and a finish error falls back whole for
-        // this frame - the held frame already presented and
-        // is never presented again.
+        // The held chain finishes now, where guest access is at
+        // hand: the builder work above and the guest frame behind
+        // it overlapped its GPU work, so its fence should already
+        // signal. Its writebacks land before this frame's scenes
+        // submit, and a finish error falls back whole for this
+        // frame - the held frame already presented and is never
+        // presented again. Pipelined, the head finished it before
+        // enqueueing and `wait_owed` carries the wait.
         let draw_started = Instant::now();
         let finish_started = Instant::now();
-        let finished_pending = self.finish_pending(read_guest, write_guest)?;
+        let finished_pending = match guest.as_mut() {
+            Some((read_guest, write_guest)) => {
+                self.finish_pending(read_guest, write_guest)?
+            }
+            None => false,
+        };
         self.last_finish = finish_started.elapsed();
         // The previous direct present sampled a retained
         // image this chain may evict, overwrite or recycle
         // from the pool the held commit just filled: wait
         // its fence before submitting, after the builder
         // and finish work overlapped the present quad.
-        if finished_pending || self.last_image.is_some() {
+        if finished_pending || self.wait_owed || self.last_image.is_some() {
             let wait_started = Instant::now();
             let waited = self
                 .presentation
@@ -1683,6 +1991,7 @@ impl VulkanGfx {
             self.last_wait = wait_started.elapsed();
             waited?;
         }
+        self.wait_owed = false;
         let presentation = self
             .presentation
             .as_ref()
@@ -1723,7 +2032,14 @@ impl VulkanGfx {
                     );
                 }
                 self.last_image = Some(image);
-                self.pending_writebacks = plan_writebacks(scenes, read_guest);
+                self.pending_writebacks = match (plans, guest.as_mut()) {
+                    (Some(plans), _) => plans,
+                    (None, Some((read_guest, _))) => HeldWritebacks {
+                        colour: plan_writebacks(scenes, read_guest),
+                        depth: plan_depth_writebacks(scenes, read_guest),
+                    },
+                    (None, None) => HeldWritebacks::default(),
+                };
                 self.pending = Some(pending);
                 self.pending_since = Some(Instant::now());
                 self.last_draw = draw_started.elapsed();
@@ -1756,71 +2072,66 @@ impl VulkanGfx {
                 } else {
                     drawn_picture(Some((last.width, last.height)), last.rgba.to_vec())
                 };
-                match (direct, picture) {
-                    (Some(image), _) => {
-                        if !self.drawn_logged {
-                            self.drawn_logged = true;
-                            tracing::info!(
-                                target: "vitars::gxm",
-                                "direct Vulkan presentation drew an eligible {}-scene \
-                                 GXM frame on Vulkan pipelines ({}x{}); presenting \
-                                 its retained image directly",
-                                scenes.len(),
-                                image.width,
-                                image.height
-                            );
+                if direct.is_none() && picture.is_none() {
+                    if !self.malformed_logged {
+                        self.malformed_logged = true;
+                        tracing::warn!(
+                            target: "vitars::gxm",
+                            "direct Vulkan presentation: drawn GXM chain readback \
+                             does not match its target extent; software-rendering \
+                             the whole frame"
+                        );
+                    }
+                    return Ok(Some(render_gxm_frame(scenes, display)));
+                }
+                if !self.drawn_logged {
+                    self.drawn_logged = true;
+                    let (width, height) = match (direct, &picture) {
+                        (Some(image), _) => (image.width, image.height),
+                        (None, Some(frame)) => (frame.width, frame.height),
+                        (None, None) => unreachable!("malformed returned above"),
+                    };
+                    tracing::info!(
+                        target: "vitars::gxm",
+                        "direct Vulkan presentation drew an eligible {}-scene \
+                         GXM frame on Vulkan pipelines ({}x{}); presenting \
+                         {}",
+                        scenes.len(),
+                        width,
+                        height,
+                        if direct.is_some() {
+                            "its retained image directly"
+                        } else {
+                            "it as the frame picture"
                         }
+                    );
+                }
+                match guest.as_mut() {
+                    Some((read_guest, write_guest)) => {
                         let writebacks = select_writebacks(&targets, scenes);
                         if !writebacks.is_empty() {
                             apply_rtt_writebacks(
                                 &writebacks,
                                 scenes,
                                 read_guest,
-                                &mut *write_guest,
+                                &mut **write_guest,
                             );
                         }
                         if !vitars_core::rtt_writeback::writeback_skips_write() {
                             apply_depth_writebacks(&targets, write_guest);
                         }
+                    }
+                    None => {
+                        let plans = plans.unwrap_or_default();
+                        self.stash_owed_writebacks(&targets, &plans);
+                    }
+                }
+                match direct {
+                    Some(image) => {
                         self.last_image = Some(image);
                         Ok(None)
                     }
-                    (None, Some(frame)) => {
-                        if !self.drawn_logged {
-                            self.drawn_logged = true;
-                            tracing::info!(
-                                target: "vitars::gxm",
-                                "direct Vulkan presentation drew an eligible {}-scene \
-                                 GXM frame on Vulkan pipelines ({}x{}); presenting \
-                                 it as the frame picture",
-                                scenes.len(),
-                                frame.width,
-                                frame.height
-                            );
-                        }
-                        let writebacks = select_writebacks(&targets, scenes);
-                        if !writebacks.is_empty() {
-                            apply_rtt_writebacks(
-                                &writebacks, scenes, read_guest, &mut *write_guest,
-                            );
-                        }
-                        if !vitars_core::rtt_writeback::writeback_skips_write() {
-                            apply_depth_writebacks(&targets, write_guest);
-                        }
-                        Ok(Some(frame))
-                    }
-                    (None, None) => {
-                        if !self.malformed_logged {
-                            self.malformed_logged = true;
-                            tracing::warn!(
-                                target: "vitars::gxm",
-                                "direct Vulkan presentation: drawn GXM chain readback \
-                                 does not match its target extent; software-rendering \
-                                 the whole frame"
-                            );
-                        }
-                        Ok(Some(render_gxm_frame(scenes, display)))
-                    }
+                    None => Ok(picture),
                 }
             }
             // Ineligible chains returned above; a missing
@@ -2093,7 +2404,7 @@ fn select_writebacks(
 /// not held - their geometry would copy whole every
 /// frame - so everything the selection and the apply
 /// need from them is settled here, while they are at hand.
-struct HeldWriteback {
+pub(crate) struct HeldWriteback {
     addr: u32,
     width: u32,
     height: u32,
@@ -2119,6 +2430,46 @@ type OwedWriteback = (
     vitars_core::capture::ColorSurface,
     Option<(u64, usize)>,
 );
+
+/// One depth writeback a chain may owe guest memory, planned
+/// at the head from the frame's scenes alone: the planes it
+/// would land, by address, extent, stride and sample width,
+/// and the baseline fingerprint of each plane's exact guest
+/// rows at plan time. The job pairs the writeback it actually
+/// harvested with a plan by that identity; a writeback no plan
+/// names, or whose plane the guest rewrote meanwhile, drops
+/// instead of landing unguarded a frame late.
+pub(crate) struct HeldDepthWriteback {
+    depth_addr: u32,
+    stencil_addr: u32,
+    width: u32,
+    height: u32,
+    stride_samples: u32,
+    depth_sample_bytes: u32,
+    depth_baseline: Option<(u64, usize)>,
+    stencil_baseline: Option<(u64, usize)>,
+}
+
+/// A depth writeback harvested and ready to land, with the
+/// head's baseline for each plane: `(writeback, depth
+/// baseline, stencil baseline)`. A plane with bytes and no
+/// baseline - unreadable at the head, or never planned -
+/// drops the whole writeback, so half a surface never lands
+/// fresh beside a stale other half.
+type OwedDepthWriteback = (
+    GxmDepthWriteback,
+    Option<(u64, usize)>,
+    Option<(u64, usize)>,
+);
+
+/// Every writeback one frame may owe, planned together at the
+/// head (or at a synchronous submission) while the guest is
+/// stopped: colour and depth, each baseline-guarded.
+#[derive(Default)]
+pub(crate) struct HeldWritebacks {
+    colour: Vec<HeldWriteback>,
+    depth: Vec<HeldDepthWriteback>,
+}
 
 /// Plan the writebacks a held chain will owe, mirroring
 /// `select_writebacks` scene-side: the texel cap, the
@@ -2214,6 +2565,198 @@ fn held_writebacks(targets: &[GxmChainTarget], plans: &[HeldWriteback]) -> Vec<O
     out
 }
 
+/// Plan the depth writebacks a chain may owe, mirroring the
+/// renderer's own depth plan scene-side: a FORCE_STOREd,
+/// linear, known-format depth surface at a stride covering
+/// the colour extent, within the same texel cap. It is a
+/// superset - draws, multisampling and the ZLS knob can only
+/// refuse a plan the head made, costing its fingerprint - so
+/// every writeback the job harvests finds its baseline here,
+/// and one that does not is dropped, never landed unguarded.
+/// Baselines fingerprint the exact rows each plane would
+/// overwrite, padding excluded, with the guest stopped.
+fn plan_depth_writebacks(
+    scenes: &[Scene],
+    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+) -> Vec<HeldDepthWriteback> {
+    use vitars_core::rtt_writeback::{plane_fingerprint, rtt_writeback_texels};
+    let cap = rtt_writeback_texels();
+    if cap == 0 || vitars_core::rtt_writeback::writeback_skips_write() {
+        return Vec::new();
+    }
+    let mut planned: Vec<HeldDepthWriteback> = Vec::new();
+    for scene in scenes {
+        let (Some(colour), Some(depth)) = (scene.color.as_ref(), scene.depth.as_ref()) else {
+            continue;
+        };
+        let (width, height) = (colour.width, colour.height);
+        let zls = depth.zls_control;
+        // FORCE_STORE, linear type, a depth address, an extent
+        // the cap admits and a stride covering it: the renderer's
+        // conditions, read off the captured surface.
+        if width == 0
+            || height == 0
+            || u64::from(width) * u64::from(height) > u64::from(cap)
+            || zls & 0x4 == 0
+            || zls & 0x0001_1000 != 0
+            || depth.depth_addr == 0
+        {
+            continue;
+        }
+        let stride_samples = (((zls >> 3) & 0xff) + 1) * 32;
+        if stride_samples < width {
+            continue;
+        }
+        // The builder names no separate stencil plane where the
+        // guest named the depth address itself.
+        let stencil_addr = if depth.stencil_addr == depth.depth_addr {
+            0
+        } else {
+            depth.stencil_addr
+        };
+        // (write depth, write separate stencil, depth sample
+        // bytes) by `zlsControl` format, as the renderer spells
+        // the guest planes: DF32/DF32M and D16 depth alone,
+        // the _S8 pair beside a stencil plane, S8D24 packed
+        // into the depth word, S8 stencil alone.
+        let (write_depth, write_stencil, depth_sample_bytes) = match zls & 0x07EE_E000 {
+            0x0004_4000 | 0x000C_C000 => (true, false, 4),
+            0x0244_4000 => (true, false, 2),
+            0x0006_6000 | 0x000E_E000 => (true, stencil_addr != 0, 4),
+            0x0126_6000 => (true, false, 4),
+            0x0002_2000 if stencil_addr != 0 => (false, true, 4),
+            _ => continue,
+        };
+        if planned.iter().any(|held| {
+            held.depth_addr == depth.depth_addr
+                && held.stencil_addr == stencil_addr
+                && held.width == width
+                && held.height == height
+                && held.stride_samples == stride_samples
+                && held.depth_sample_bytes == depth_sample_bytes
+        }) {
+            continue;
+        }
+        let depth_baseline = write_depth
+            .then(|| {
+                plane_fingerprint(
+                    depth.depth_addr,
+                    height as usize,
+                    stride_samples as usize * depth_sample_bytes as usize,
+                    width as usize * depth_sample_bytes as usize,
+                    read_guest,
+                )
+            })
+            .flatten();
+        let stencil_baseline = write_stencil
+            .then(|| {
+                plane_fingerprint(
+                    stencil_addr,
+                    height as usize,
+                    stride_samples as usize,
+                    width as usize,
+                    read_guest,
+                )
+            })
+            .flatten();
+        planned.push(HeldDepthWriteback {
+            depth_addr: depth.depth_addr,
+            stencil_addr,
+            width,
+            height,
+            stride_samples,
+            depth_sample_bytes,
+            depth_baseline,
+            stencil_baseline,
+        });
+    }
+    planned
+}
+
+/// Harvest a finished chain's depth writebacks from its
+/// targets, pairing each with the head plan that names it.
+/// A writeback no unused plan names drops here, logged once
+/// per address: the head is the only place a baseline could
+/// have been taken with the guest stopped, so an unpaired
+/// plane has no proof the guest left it alone.
+fn held_depth_writebacks(
+    targets: &[GxmChainTarget],
+    plans: &[HeldDepthWriteback],
+) -> Vec<OwedDepthWriteback> {
+    let mut used = vec![false; plans.len()];
+    let mut out = Vec::new();
+    for writeback in targets.iter().filter_map(|t| t.depth_writeback.as_ref()) {
+        let paired = plans.iter().enumerate().find(|(index, plan)| {
+            !used[*index]
+                && plan.depth_addr == writeback.depth_addr
+                && plan.stencil_addr == writeback.stencil_addr
+                && plan.width == writeback.width
+                && plan.height == writeback.height
+                && plan.stride_samples == writeback.stride_samples
+                && plan.depth_sample_bytes == writeback.depth_sample_bytes
+        });
+        match paired {
+            Some((index, plan)) => {
+                used[index] = true;
+                out.push((
+                    writeback.clone(),
+                    plan.depth_baseline,
+                    plan.stencil_baseline,
+                ));
+            }
+            None => {
+                if vitars_core::rtt_writeback::report_once(
+                    0x7300_0000_0000_0000 ^ u64::from(writeback.depth_addr),
+                ) {
+                    tracing::warn!(
+                        target: "vitars::gxm",
+                        "dropping owed depth writeback at {:#x}: no head plan                          fingerprinted its planes, so it cannot land a frame late",
+                        writeback.depth_addr
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Stash a finished chain's writebacks owed to the next head,
+/// through the head's plans: the harvest the pipelined job
+/// runs where no guest access is at hand. Returns how many
+/// writebacks stashed, colour and depth together.
+fn stash_owed_writebacks(
+    targets: &[GxmChainTarget],
+    plans: &HeldWritebacks,
+    owed: &mut Vec<OwedWriteback>,
+    owed_depth: &mut Vec<OwedDepthWriteback>,
+) -> usize {
+    let colour = held_writebacks(targets, &plans.colour);
+    let depth = if vitars_core::rtt_writeback::writeback_skips_write() {
+        Vec::new()
+    } else {
+        held_depth_writebacks(targets, &plans.depth)
+    };
+    let count = colour.len() + depth.len();
+    owed.extend(colour);
+    owed_depth.extend(depth);
+    count
+}
+
+/// Land owed writebacks, colour then depth, in frame order:
+/// the finish every head, drain and synchronous present runs
+/// with guest access at hand.
+fn land_owed_writebacks(
+    owed: Vec<OwedWriteback>,
+    owed_depth: Vec<OwedDepthWriteback>,
+    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+    write_guest: &mut impl FnMut(u32, &[u8]),
+) {
+    apply_owed_writebacks(owed, read_guest, write_guest);
+    if !vitars_core::rtt_writeback::writeback_skips_write() {
+        apply_owed_depth_writebacks(owed_depth, read_guest, write_guest);
+    }
+}
+
 /// Land harvested writebacks in guest memory through the
 /// shared apply, whose ownership guards drop a write the
 /// guest has recycled the memory under meanwhile.
@@ -2259,12 +2802,77 @@ fn apply_owed_writebacks(
 /// shear the guest surface.
 fn apply_depth_writebacks(
     targets: &[GxmChainTarget],
-    write_guest: &mut impl FnMut(u32, &[u8])
+    write_guest: &mut impl FnMut(u32, &[u8]),
 ) {
-    for target in targets {
-        let Some(writeback) = &target.depth_writeback else {
+    let writebacks: Vec<&GxmDepthWriteback> = targets
+        .iter()
+        .filter_map(|target| target.depth_writeback.as_ref())
+        .collect();
+    apply_depth_writeback_refs(&writebacks, write_guest);
+}
+
+/// Land depth planes stashed owed by a pipelined job or a quiet
+/// finish, one frame late, through the same whole-plane rule -
+/// but only where each plane still matches the baseline the
+/// head fingerprinted before the guest resumed. The guest ran
+/// a whole frame since: a plane it CPU-wrote, recycled or
+/// handed to another surface is its own, and the owed depth
+/// drops whole rather than overwriting fresher bytes. A plane
+/// with bytes and no baseline drops too: unproven is unlanded.
+fn apply_owed_depth_writebacks(
+    owed: Vec<OwedDepthWriteback>,
+    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+    write_guest: &mut impl FnMut(u32, &[u8]),
+) {
+    for (writeback, depth_baseline, stencil_baseline) in &owed {
+        let planes = [
+            (
+                writeback.depth_addr,
+                writeback.depth.is_empty(),
+                writeback.depth_sample_bytes,
+                *depth_baseline,
+            ),
+            (
+                writeback.stencil_addr,
+                writeback.stencil.is_empty(),
+                1,
+                *stencil_baseline,
+            ),
+        ];
+        let untouched = planes.iter().all(|&(addr, empty, sample_bytes, baseline)| {
+            empty
+                || baseline.is_some_and(|baseline| {
+                    vitars_core::rtt_writeback::plane_matches(
+                        addr,
+                        writeback.height as usize,
+                        writeback.stride_samples as usize * sample_bytes as usize,
+                        writeback.width as usize * sample_bytes as usize,
+                        baseline,
+                        read_guest,
+                    )
+                })
+        });
+        if !untouched {
+            if vitars_core::rtt_writeback::report_once(
+                0x7400_0000_0000_0000 ^ u64::from(writeback.depth_addr),
+            ) {
+                tracing::warn!(
+                    target: "vitars::gxm",
+                    "dropping owed depth writeback at {:#x}: guest wrote into                      the plane while the present was pipelined",
+                    writeback.depth_addr
+                );
+            }
             continue;
-        };
+        }
+        apply_depth_writeback_refs(&[writeback], write_guest);
+    }
+}
+
+fn apply_depth_writeback_refs(
+    writebacks: &[&GxmDepthWriteback],
+    write_guest: &mut impl FnMut(u32, &[u8]),
+) {
+    for writeback in writebacks {
         let (width, height) = (writeback.width as usize, writeback.height as usize);
         if width == 0 || height == 0 || writeback.stride_samples < writeback.width {
             continue;
@@ -2908,6 +3516,120 @@ mod tests {
         });
         assert_eq!(writes.len(), 4, "one write a row");
         assert!(writes.iter().all(|(_, bytes)| bytes == &vec![7; 16]));
+    }
+
+    #[test]
+    fn pipelined_stash_guards_depth_like_colour() {
+        use vitars_core::capture::{ColorSurface, DepthSurface};
+        use vitars_gpu::vulkan::GxmDepthWriteback;
+        // One head, one job, one landing through the real stash
+        // and land functions: the head plans and fingerprints
+        // colour and depth with the guest stopped, `mutate` is
+        // what the guest does while the job runs, and the next
+        // head lands what still matches its baseline. Each case
+        // takes a fresh colour address: the shared apply's
+        // ownership latch is process-global per address.
+        fn run_case(
+            colour_addr: u32,
+            mutate: fn(&mut [u8]),
+            depth_addr: u32,
+        ) -> (usize, Vec<(u32, Vec<u8>)>) {
+            let mut scene = Scene::default();
+            scene.color = Some(ColorSurface {
+                format: 0,
+                surface_type: 0,
+                width: 2,
+                height: 2,
+                stride_pixels: 2,
+                data_addr: colour_addr,
+                scale_mode: 0,
+                gamma: 0,
+            });
+            // DF32_S8, FORCE_STORE, stride 32 samples.
+            scene.depth = Some(DepthSurface {
+                zls_control: 0x0006_6004,
+                depth_addr: 0x24000,
+                stencil_addr: 0x25000,
+                ..DepthSurface::default()
+            });
+            let scenes = [scene];
+            let guest = std::rc::Rc::new(std::cell::RefCell::new(vec![0u8; 0x26000]));
+            let mut read = {
+                let guest = guest.clone();
+                move |addr: u32, len: usize| {
+                    let guest = guest.borrow();
+                    let at = addr as usize;
+                    guest[at..(at + len).min(guest.len())].to_vec()
+                }
+            };
+            let plans = HeldWritebacks {
+                colour: plan_writebacks(&scenes, &mut read),
+                depth: plan_depth_writebacks(&scenes, &mut read),
+            };
+            assert_eq!(plans.depth.len(), 1, "head planned the depth planes");
+            mutate(&mut guest.borrow_mut());
+            let targets = [GxmChainTarget {
+                data_addr: colour_addr,
+                width: 2,
+                height: 2,
+                stride_px: 0,
+                format: 0,
+                gamma: false,
+                raw_msaa: false,
+                rgba: vec![7; 16].into(),
+                depth_writeback: Some(GxmDepthWriteback {
+                    depth_addr,
+                    stencil_addr: 0x25000,
+                    width: 2,
+                    height: 2,
+                    stride_samples: 32,
+                    depth_sample_bytes: 4,
+                    depth: (0..16).collect(),
+                    stencil: vec![9, 8, 7, 6],
+                }),
+                final_image: None,
+            }];
+            let (mut owed, mut owed_depth) = (Vec::new(), Vec::new());
+            let stashed = stash_owed_writebacks(&targets, &plans, &mut owed, &mut owed_depth);
+            let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
+            land_owed_writebacks(owed, owed_depth, &mut read, &mut |addr, bytes| {
+                writes.push((addr, bytes.to_vec()))
+            });
+            (stashed, writes)
+        }
+        let colour = |addr: u32| vec![(addr, vec![7; 8]), (addr + 8, vec![7; 8])];
+        let depth = vec![
+            (0x24000, (0..8).collect::<Vec<u8>>()),
+            (0x24080, (8..16).collect::<Vec<u8>>()),
+            (0x25000, vec![9, 8]),
+            (0x25020, vec![7, 6]),
+        ];
+        // Untouched while the job ran: both land exact.
+        let (stashed, writes) = run_case(0x21000, |_| {}, 0x24000);
+        assert_eq!(stashed, 2);
+        assert_eq!(writes, [colour(0x21000), depth.clone()].concat());
+        // A guest write into the depth plane's second row drops
+        // the whole depth writeback, stencil included; colour
+        // still lands.
+        let (_, writes) = run_case(0x21100, |guest| guest[0x24080] = 9, 0x24000);
+        assert_eq!(writes, colour(0x21100));
+        // A guest write into the stencil plane alone drops it too:
+        // half a surface never lands fresh beside a stale half.
+        let (_, writes) = run_case(0x21200, |guest| guest[0x25020] = 9, 0x24000);
+        assert_eq!(writes, colour(0x21200));
+        // A guest write into the colour region drops colour and
+        // leaves depth to land.
+        let (_, writes) = run_case(0x21300, |guest| guest[0x21300] = 9, 0x24000);
+        assert_eq!(writes, depth);
+        // Stride padding is not the plane's bytes: writing there
+        // does not drop the writeback.
+        let (_, writes) = run_case(0x21400, |guest| guest[0x24010] = 9, 0x24000);
+        assert_eq!(writes, [colour(0x21400), depth].concat());
+        // A depth writeback no head plan names never stashes:
+        // there is no baseline to land it under.
+        let (stashed, writes) = run_case(0x21500, |_| {}, 0x24400);
+        assert_eq!(stashed, 1, "only the colour writeback stashed");
+        assert_eq!(writes, colour(0x21500));
     }
 
     #[test]

@@ -672,6 +672,9 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_PRESENT_FILTER",
     // Per-present note for the first N frames: flipped buffers vs scene targets (lib.rs).
     "VITARS_PRESENT_LOG",
+    // `0`: present synchronously on the render thread instead of
+    // pipelining one frame behind the guest (vitars-android lib.rs).
+    "VITARS_PRESENT_PIPELINE",
     "VITARS_PRESENT_PROBE",
     // With VITARS_PRESENT_PROBE: each sampled surface, half size, as a base64 console line (lib.rs).
     "VITARS_PRESENT_SHOT",

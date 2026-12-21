@@ -868,6 +868,38 @@ mod whole_region_tests {
         padded[128] = 0x36;
         assert!(!region_matches(addr, &strided, baseline, &mut read(&padded)));
     }
+
+    /// A depth plane's baseline: the exact rows at the surface's
+    /// stride, read in bounded blocks however wide that stride
+    /// is, so a guest-named pitch cannot make the head copy tens
+    /// of megabytes of padding with the guest stopped.
+    #[test]
+    fn a_plane_baseline_reads_bounded_blocks_at_any_stride() {
+        let addr = 0x9f50_0000u32;
+        let (rows, stride, row_bytes) = (4usize, 1usize << 20, 8usize);
+        let changed = std::rc::Rc::new(std::cell::Cell::new(u32::MAX));
+        let widest = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let mut read = {
+            let changed = changed.clone();
+            let widest = widest.clone();
+            move |a: u32, n: usize| {
+                widest.set(widest.get().max(n));
+                (0..n)
+                    .map(|i| if a + i as u32 == changed.get() { 0x36 } else { 0x35 })
+                    .collect()
+            }
+        };
+        let baseline = plane_fingerprint(addr, rows, stride, row_bytes, &mut read)
+            .expect("readable plane");
+        assert!(widest.get() <= 256 * 1024, "read {} bytes at once", widest.get());
+        assert!(plane_matches(addr, rows, stride, row_bytes, baseline, &mut read));
+        // Padding between rows is not the plane's to guard.
+        changed.set(addr + 64);
+        assert!(plane_matches(addr, rows, stride, row_bytes, baseline, &mut read));
+        // A write into a later row breaks it.
+        changed.set(addr + 2 * stride as u32);
+        assert!(!plane_matches(addr, rows, stride, row_bytes, baseline, &mut read));
+    }
 }
 
 /// How many bytes from a target's address a caller must read for [`apply_one`]'s probe: the
@@ -996,13 +1028,70 @@ pub fn region_fingerprint(
     read: &mut impl FnMut(u32, usize) -> Vec<u8>,
 ) -> Option<(u64, usize)> {
     let (rows, stride, row_bytes) = writeback_geometry(c)?;
-    let span = if rows == 0 { 0 } else { (rows - 1) * stride + row_bytes };
-    let cur = read(addr, span);
-    if cur.len() < span {
+    plane_fingerprint(addr, rows, stride, row_bytes, read)
+}
+
+/// Fingerprint exactly the bytes a strided plane writeback would
+/// overwrite - `rows` rows of `row_bytes` at `stride_bytes` pitch,
+/// padding between rows excluded - as `(hash, span)`, or `None`
+/// where the geometry is degenerate or the region cannot be read
+/// whole. The depth and stencil planes a pipelined present stashes
+/// owed carry this baseline from the head, taken with the guest
+/// stopped, exactly as a held colour writeback carries
+/// [`region_fingerprint`]: a guest write into the plane while the
+/// job ran breaks it, and the owed plane drops instead of
+/// overwriting fresher bytes or a recycled block.
+pub fn plane_fingerprint(
+    addr: u32,
+    rows: usize,
+    stride_bytes: usize,
+    row_bytes: usize,
+    read: &mut impl FnMut(u32, usize) -> Vec<u8>,
+) -> Option<(u64, usize)> {
+    if rows == 0 || row_bytes == 0 || stride_bytes < row_bytes {
         return None;
     }
-    let (hash, _) = region_hash(&cur, rows, stride, row_bytes);
+    let span = (rows - 1)
+        .checked_mul(stride_bytes)?
+        .checked_add(row_bytes)?;
+    // Read in bounded blocks of rows: a guest stride can name a
+    // span tens of megabytes past the plane's own bytes, and
+    // copying the padding at the head - guest stopped - would
+    // cost more than the present it guards. The hash folds the
+    // same rows in the same order either way.
+    const BLOCK_BYTES: usize = 256 * 1024;
+    let rows_per_block = (BLOCK_BYTES / stride_bytes).max(1);
+    let mut hash = FNV_BASIS;
+    let mut first_row = 0;
+    while first_row < rows {
+        let block_rows = rows_per_block.min(rows - first_row);
+        let block_span = (block_rows - 1) * stride_bytes + row_bytes;
+        let block_addr = addr.checked_add(u32::try_from(first_row * stride_bytes).ok()?)?;
+        let cur = read(block_addr, block_span);
+        if cur.len() < block_span {
+            return None;
+        }
+        for row in 0..block_rows {
+            let at = row * stride_bytes;
+            hash = fnv_extend(hash, &cur[at..at + row_bytes]);
+        }
+        first_row += block_rows;
+    }
     Some((hash, span))
+}
+
+/// Whether the strided plane at `addr` still holds exactly the
+/// bytes its `baseline` fingerprint recorded. A short read is a
+/// mismatch, as in [`region_matches`].
+pub fn plane_matches(
+    addr: u32,
+    rows: usize,
+    stride_bytes: usize,
+    row_bytes: usize,
+    baseline: (u64, usize),
+    read: &mut impl FnMut(u32, usize) -> Vec<u8>,
+) -> bool {
+    plane_fingerprint(addr, rows, stride_bytes, row_bytes, read) == Some(baseline)
 }
 
 /// Whether the region a held writeback would overwrite still holds

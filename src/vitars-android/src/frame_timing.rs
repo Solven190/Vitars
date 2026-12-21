@@ -128,6 +128,15 @@ fn take_guest() -> Duration {
 /// One present's measured parts.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct PresentParts {
+    /// Serial pipeline-head work charged to this present: the
+    /// held finish, the take and the writeback baselines, guest
+    /// stopped on the render thread. Zero on a present that never
+    /// went through a head; an aborted head's work folds into the
+    /// synchronous present that followed it.
+    pub head: Duration,
+    /// How long the head (or drain) waited for the previous job:
+    /// serial time the present did not hide behind the guest.
+    pub join_wait: Duration,
     pub build: Duration,
     pub draw: Duration,
     /// The held finish and present wait inside `draw`.
@@ -153,9 +162,52 @@ pub(crate) struct FrameTiming {
     wait: Duration,
     present: Duration,
     worst_total: Duration,
+    /// Present-pipeline counters, noted at the head (enqueue, join,
+    /// head) and in the job (owed writebacks) between records, so
+    /// they land in the next window the job records: steady-state
+    /// averages, one window of lag at the edges. `join_wait` near
+    /// zero with `overlapped` near a guest frame is the proof the
+    /// present hid behind the guest instead of serialising with it;
+    /// `head` is the serial work that never overlaps, charged per
+    /// present through [`PresentParts`] and averaged per head.
+    enqueued: u32,
+    joins: u32,
+    heads: u32,
+    head: Duration,
+    join_wait: Duration,
+    overlapped: Duration,
+    owed_deferred: u32,
 }
 
 impl FrameTiming {
+    /// One job enqueued at a pipeline head.
+    pub(crate) fn note_enqueue(&mut self) {
+        self.enqueued += 1;
+    }
+
+    /// One job joined at a pipeline head or drain: how long it
+    /// ran before it completed, capped at completion so idle time
+    /// after it is not claimed as overlap. The wait itself rides
+    /// in [`PresentParts::join_wait`], so it is charged to a
+    /// present's total exactly once.
+    pub(crate) fn note_join(&mut self, overlapped: Duration) {
+        self.joins += 1;
+        self.overlapped += overlapped;
+    }
+
+    /// One pipeline head ran its serial preparation. The duration
+    /// rides in [`PresentParts::head`]; this counts the heads it
+    /// averages over, aborted heads included.
+    pub(crate) fn note_head(&mut self) {
+        self.heads += 1;
+    }
+
+    /// Writebacks a non-deferrable chain stashed in the job to land
+    /// at the next head, one frame late.
+    pub(crate) fn note_owed(&mut self, count: u32) {
+        self.owed_deferred += count;
+    }
+
     /// Fold one present in; returns the summary line when the window
     /// fills, and resets for the next window.
     pub(crate) fn record(&mut self, parts: PresentParts) -> Option<String> {
@@ -187,12 +239,14 @@ impl FrameTiming {
         for (held, delta) in self.guest_work.7.iter_mut().zip(&guest_work.7) {
             *held += delta;
         }
+        self.head += parts.head;
+        self.join_wait += parts.join_wait;
         self.build += parts.build;
         self.draw += parts.draw;
         self.finish += parts.finish;
         self.wait += parts.wait;
         self.present += parts.present;
-        let total = guest + parts.build + parts.draw + parts.present;
+        let total = guest + parts.head + parts.join_wait + parts.build + parts.draw + parts.present;
         self.worst_total = self.worst_total.max(total);
         if self.presents < WINDOW {
             return None;
@@ -216,7 +270,8 @@ impl FrameTiming {
              other {:.0}/{:.1}ms; jit fetch {:.0}k uniq {:.0}k cb {:.0}k inval {:.0} ranges \
              {:.0}KB (guest {:.0} host {:.0} maint {:.0}) clears {:.1} maint {:.0} \
              isb {:.0} runs {:.0} spawns {:.1}/present), draw split \
-             finish {:.1}ms wait {:.1}ms",
+             finish {:.1}ms wait {:.1}ms, pipeline enqueued {} joins {} \
+             join-wait {:.2}ms head {:.2}ms overlapped {:.1}ms owed-deferred {}",
             self.presents,
             self.fresh,
             self.skipped,
@@ -268,6 +323,28 @@ impl FrameTiming {
             self.guest_work.5[12] as f64 / n,
             avg(self.finish),
             avg(self.wait),
+            self.enqueued,
+            self.joins,
+            // Per join, not per present: the head's wait for the
+            // job it joined. No joins reads as no wait.
+            if self.joins > 0 {
+                self.join_wait.as_secs_f64() * 1000.0 / f64::from(self.joins)
+            } else {
+                0.0
+            },
+            // Per head, not per present: the serial finish, take
+            // and baselines one head pays before enqueueing.
+            if self.heads > 0 {
+                self.head.as_secs_f64() * 1000.0 / f64::from(self.heads)
+            } else {
+                0.0
+            },
+            if self.joins > 0 {
+                self.overlapped.as_secs_f64() * 1000.0 / f64::from(self.joins)
+            } else {
+                0.0
+            },
+            self.owed_deferred,
         );
         *self = Self::default();
         Some(line)
@@ -283,6 +360,8 @@ mod tests {
         let mut timing = FrameTiming::default();
         record_guest(Duration::from_millis(10));
         let parts = PresentParts {
+            head: Duration::from_millis(2),
+            join_wait: Duration::from_millis(1),
             build: Duration::from_millis(1),
             draw: Duration::from_millis(2),
             finish: Duration::from_millis(1),
@@ -294,14 +373,34 @@ mod tests {
         for _ in 0..WINDOW - 1 {
             assert!(timing.record(parts).is_none());
         }
+        // Pipeline counters noted between records land in the line:
+        // join-wait averages per join, head per head, overlapped
+        // per join; head and join-wait ride in every part above,
+        // so their sums divide by the two joins and heads noted.
+        timing.note_enqueue();
+        timing.note_enqueue();
+        timing.note_join(Duration::from_millis(48));
+        timing.note_join(Duration::from_millis(50));
+        timing.note_head();
+        timing.note_head();
+        timing.note_owed(3);
         let line = timing.record(parts).expect("window fills");
         assert!(line.contains("guest 0.3ms"), "{line}");
         assert!(line.contains("build 1.0ms"), "{line}");
         assert!(line.contains("draw 2.0ms"), "{line}");
         assert!(line.contains("present 3.0ms"), "{line}");
         assert!(line.contains("finish 1.0ms"), "{line}");
+        // Worst total charges the serial head and join-wait too:
+        // 10 guest + 2 head + 1 join-wait + 1 build + 2 draw + 3 present.
+        assert!(line.contains("worst total 19.0ms"), "{line}");
         assert!(line.contains("wait 0.0ms"), "{line}");
         assert!(line.contains("7.0 scenes/present"), "{line}");
+        assert!(
+            line.contains(
+                "pipeline enqueued 2 joins 2 join-wait 15.00ms head 30.00ms overlapped 49.0ms owed-deferred 3"
+            ),
+            "{line}"
+        );
         assert!(timing.record(parts).is_none());
 
         // Retained skips are counted, not fresh.

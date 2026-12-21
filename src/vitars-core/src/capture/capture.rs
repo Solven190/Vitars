@@ -1707,6 +1707,31 @@ impl Capture {
         self.dropped_pending.remove(&id)
     }
 
+    /// Completed flips not yet taken, oldest first. A presenter that
+    /// pipelines one frame behind the guest reads this before taking:
+    /// no flip is a mid-frame slice it must not join its job for, one
+    /// flip is the steady state, and more is a backlog to catch up
+    /// synchronously instead of presenting stale frames in order.
+    pub fn untaken_flips(&self) -> usize {
+        self.flip_ends.len()
+    }
+
+    /// Scenes in the OLDEST untaken flip, `None` when no flip is
+    /// waiting. A flip with no scenes is a retained present, not a
+    /// frame to draw.
+    pub fn oldest_flip_scenes(&self) -> Option<usize> {
+        let end = *self.flip_ends.front()?;
+        let first = self.scenes_pushed - self.scenes.len() as u64;
+        Some(end.saturating_sub(first).min(self.scenes.len() as u64) as usize)
+    }
+
+    /// Whether a CPU display frame is waiting and still the latest
+    /// picture, without taking it: the peek [`Capture::take_display_frame`]
+    /// decides on, for a presenter choosing its path before the take.
+    pub fn display_frame_ready(&self) -> bool {
+        self.display_frame.is_some() && self.display_frame_at_scene >= self.scenes_pushed
+    }
+
     /// Take every scene through the LAST completed flip, leaving the frame
     /// still being built in place. `None` when no flip has completed since
     /// the last take: the caller must not present a partial frame, because
@@ -2072,6 +2097,37 @@ mod flip_take_tests {
         // With no flip recorded it is the ordinary take.
         c.push_scene(Scene::default());
         assert_eq!(c.take_scenes_through_flip().len(), 1);
+    }
+
+    #[test]
+    fn peeks_name_the_oldest_flip_without_taking_it() {
+        let mut c = Capture::new();
+        c.set_signature_wanted(false);
+        assert_eq!(c.untaken_flips(), 0);
+        assert_eq!(c.oldest_flip_scenes(), None);
+        assert!(!c.display_frame_ready());
+        for _ in 0..3 {
+            c.push_scene(Scene::default());
+        }
+        c.end_frame();
+        for _ in 0..2 {
+            c.push_scene(Scene::default());
+        }
+        c.end_frame();
+        // Two flips waiting: the peeks name the oldest, and the
+        // take through the flip takes only that one.
+        assert_eq!(c.untaken_flips(), 2);
+        assert_eq!(c.oldest_flip_scenes(), Some(3));
+        assert_eq!(c.take_scenes_through_flip().len(), 3);
+        assert_eq!(c.untaken_flips(), 1);
+        assert_eq!(c.oldest_flip_scenes(), Some(2));
+        assert_eq!(c.take_scenes_through_flip().len(), 2);
+        assert_eq!(c.untaken_flips(), 0);
+        // A CPU frame is ready only while no scene supersedes it.
+        c.set_display_frame(DisplayFrame::blackout(2, 2));
+        assert!(c.display_frame_ready());
+        c.push_scene(Scene::default());
+        assert!(!c.display_frame_ready());
     }
 
     #[test]
