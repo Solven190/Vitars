@@ -38,11 +38,20 @@ impl TextureDedup {
     /// keys: keeping cleared buckets would grow the map
     /// by every hash any scene ever named.
     pub(super) fn clear(&mut self) {
-        self.identity.clear();
-        self.direct.clear();
-        self.convert.clear();
-        self.self_window.clear();
-        self.depth.clear();
+        // Destructured whole: a sixth index must fail to
+        // compile here until it clears too, never stale.
+        let Self {
+            identity,
+            direct,
+            convert,
+            self_window,
+            depth,
+        } = self;
+        identity.clear();
+        direct.clear();
+        convert.clear();
+        self_window.clear();
+        depth.clear();
     }
 }
 

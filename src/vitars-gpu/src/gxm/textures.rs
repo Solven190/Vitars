@@ -199,7 +199,9 @@ pub(super) fn make_gxp_sampler(device: &wgpu::Device, filters: u8, u: u32, v: u3
     let raw = u & RAW_SAMPLER_FLAG != 0;
     let mip_nearest = raw || u & MIP_NEAREST_SAMPLER_FLAG != 0;
     let (min_filter, mag_filter) = sampler_filters(filters, raw);
-    // Anisotropy only where every filter is linear, as on Vulkan;
+    // Anisotropy only where every filter is linear: WebGPU
+    // validation requires all three linear above 1, stricter
+    // than Vulkan, so this gate stays whole here;
     // wgpu validation caps the level at 16.
     let level = (u & ANISOTROPY_SAMPLER_MASK) >> ANISOTROPY_SAMPLER_SHIFT;
     let anisotropy = if !raw

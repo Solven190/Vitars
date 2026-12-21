@@ -639,7 +639,7 @@ pub(super) struct PlanSpares {
     /// byte lists, the draw and texture lists and the
     /// geometry dedup map, returned after submission so
     /// the next scene refills the same allocations
-    /// instead of allocating its own a scene.
+    /// instead of allocating its own each scene.
     pub(super) arena: Vec<u8>,
     pub(super) staging: Vec<u8>,
     pub(super) draws: Vec<PlannedDraw>,
@@ -1023,8 +1023,8 @@ pub(super) struct SamplerKey {
     pub(super) addr_v: u32,
     pub(super) lod_min: u32,
     pub(super) max_lod_bits: u32,
-    /// Anisotropy level, 1 unless Settings raised it and every
-    /// filter is linear.
+    /// Anisotropy level, 1 unless Settings raised it and
+    /// minification filters linearly through the mips.
     pub(super) anisotropy: u32,
 }
 
@@ -1033,9 +1033,12 @@ pub(super) struct SamplerKey {
 /// device. Linear where the guest asked and the format filters
 /// linearly; nearest otherwise, never a refusal, so a wide-float
 /// surface samples on a device with no linear float filtering.
-/// Anisotropy takes the Settings cap only where every filter
-/// survived linear: Vulkan anisotropy over a nearest filter is
-/// meaningless, and the guest's own ask is the ceiling.
+/// Anisotropy takes the Settings cap only where
+/// minification survived linear through the mips: it is a
+/// minification footprint technique, so a nearest
+/// magnification leg never participates and does not
+/// withhold it, while nearest minification or a disabled
+/// mip filter is the guest's own ask and stays exact.
 /// `lod_min` arrives already clamped to the chain (see
 /// `effective_lod_min`); `levels` names the chain's last level.
 #[allow(clippy::too_many_arguments)]
@@ -1051,7 +1054,7 @@ pub(super) fn sampler_key(
     levels: u32,
 ) -> SamplerKey {
     let nearest = !linear_supported;
-    let all_linear = min_filter_linear && mag_filter_linear && mip_filter != 0 && !nearest;
+    let anisotropy_eligible = min_filter_linear && mip_filter != 0 && !nearest;
     SamplerKey {
         min_linear: min_filter_linear && !nearest,
         mag_linear: mag_filter_linear && !nearest,
@@ -1060,7 +1063,7 @@ pub(super) fn sampler_key(
         addr_v,
         lod_min,
         max_lod_bits: (levels.saturating_sub(1) as f32).to_bits(),
-        anisotropy: if all_linear { anisotropy_cap } else { 1 },
+        anisotropy: if anisotropy_eligible { anisotropy_cap } else { 1 },
     }
 }
 
@@ -3333,9 +3336,14 @@ mod tests {
             // All-linear ask, supported: linear whole, cap taken.
             ((true, true, 1, true, 16), (true, true, true, 16)),
             ((true, true, 2, true, 4), (true, true, true, 4)),
-            // Any nearest leg keeps anisotropy at 1.
+            // Nearest minification keeps anisotropy at 1:
+            // the guest may be sampling data exactly.
             ((false, true, 1, true, 16), (false, true, true, 1)),
-            ((true, false, 1, true, 16), (true, false, true, 1)),
+            // Nearest magnification does not withhold it:
+            // anisotropy is a minification footprint, and
+            // min-linear with mag-nearest is the common
+            // guest pairing.
+            ((true, false, 1, true, 16), (true, false, true, 16)),
             // Mip filter zero: no mip linear, no anisotropy.
             ((true, true, 0, true, 16), (true, true, false, 1)),
             // Nearest ask stays nearest even where linear works.
@@ -3442,6 +3450,41 @@ mod tests {
         dedup.identity.insert((1, 2, 3, 4, 5, 6), 0);
         dedup.direct.insert((1, 2, 3), 1);
         dedup.convert.insert(9, vec![2, 3]);
+        dedup.self_window.insert(
+            (
+                4,
+                4,
+                0,
+                ColourConvertSpec {
+                    surface_base: 0,
+                    colour_selector: 0,
+                    descriptor_base: 0,
+                    descriptor_selector: 0,
+                    float_source: false,
+                    src_offset: (0, 0),
+                    byte_map: [0; 4],
+                },
+                false,
+                SelfWindowSource::Start,
+            ),
+            3,
+        );
+        dedup.depth.insert(
+            (
+                0,
+                4,
+                4,
+                DepthSampleSpec {
+                    plane: DepthPlane::Depth,
+                    base_format: 0x12,
+                    selector: 0,
+                },
+                7,
+                1,
+                false,
+            ),
+            4,
+        );
         let identity_cap = dedup.identity.capacity();
         dedup.clear();
         assert!(dedup.identity.is_empty() && dedup.direct.is_empty());
