@@ -122,6 +122,7 @@ impl GxmSceneRenderer {
                 readback: true,
                 retain_colour: false,
                 adopt_colour: false,
+                scale: 1,
             },
         ) {
             Ok(outcome @ GxmSceneOutcome::Drawn(_)) => {
@@ -1144,10 +1145,21 @@ impl GxmSceneRenderer {
             {
                 f11_seeds.set(f11_seeds.get() + 1);
             }
+            // Internal resolution asks only of the final
+            // pass, the one presented; planning keeps it
+            // native where the shape is not provable, and
+            // only a pass that actually scales readbacks
+            // for its box resolve and drops GPU retention.
+            let scale = if index + 1 == scenes.len() && !surface_stats {
+                vitars_platform::knobs::internal_resolution()
+            } else {
+                1
+            };
             let intent = PassIntent {
                 retain_depth_sample: retain_depth[index],
                 readback: readbacks[index],
                 retain_colour: retains[index],
+                scale,
                 // A GPU load renders in place where planning
                 // allows it, instead of seeding a fresh
                 // attachment with a whole-surface copy.

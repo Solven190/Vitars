@@ -529,6 +529,11 @@ pub const OVERRIDABLE: &[&str] = &[
     // `0` skips the in-place compare of a dirty snapshot range (its exactness control).
     "VITARS_INPLACE_COMPARE",
     "VITARS_INSTANCED_MEMO",
+    // Internal resolution from Settings: `1` is the device behaviour,
+    // `2` renders the chain's final pass at twice the guest extent in
+    // each axis and box-resolves it back, where the pass shape allows
+    // it. Read through `internal_resolution` below.
+    "VITARS_INTERNAL_RESOLUTION",
     // The storage model (vitars-core `hle/io/iofilemgr.rs`): bandwidth (`0` = model off),
     // per-request cost, park threshold. Their readers already go through `knobs::var`, but
     // they were missing here, so setting one in the browser ASSERTED in `set_override` and
@@ -1099,6 +1104,24 @@ pub fn flag_or(name: &str, default: bool) -> bool {
         Err(_) => default,
         Ok(v) => !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
     }
+}
+
+/// The internal resolution scale: 2 where Settings named it, else 1,
+/// the device behaviour. Read per chain, so a changed setting needs
+/// no renderer rebuild; the Settings screen still applies it at game
+/// restart, as it does the other graphics rows.
+pub fn internal_resolution() -> u32 {
+    let parse = |v: &str| if v.trim() == "2" { 2 } else { 1 };
+    if let Some(v) = overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get("VITARS_INTERNAL_RESOLUTION")
+    {
+        return parse(v);
+    }
+    std::env::var("VITARS_INTERNAL_RESOLUTION")
+        .map(|v| parse(&v))
+        .unwrap_or(1)
 }
 
 /// The texture anisotropy cap: 1 unless Settings named 4, 8 or 16.

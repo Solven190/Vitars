@@ -725,11 +725,12 @@ fn native_boot_inner(
     apply_run_knobs(&settings);
     tracing::info!(
         target: "vitars::android",
-        "graphics settings scaling {:?} anti-aliasing {:?} anisotropy {} vsync {}",
+        "graphics settings scaling {:?} anti-aliasing {:?} anisotropy {} vsync {} internal-resolution {:?}",
         settings.scaling,
         settings.anti_aliasing,
         settings.texture_anisotropy,
-        settings.vsync
+        settings.vsync,
+        settings.internal_resolution
     );
     // The port's own choice wins over the shared base set.
     apply_knob("VITARS_SMP", "0");

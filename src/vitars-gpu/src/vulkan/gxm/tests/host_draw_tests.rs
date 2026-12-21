@@ -1456,6 +1456,7 @@ fn planned_texture_dedup_keeps_per_binding_refusals() {
         readback: true,
         retain_colour: false,
         adopt_colour: false,
+        scale: 1,
     };
     let bound = textured_draw(2, 0.25, 0.75);
     // The same texture bound by two draws plans once: the
@@ -1564,4 +1565,174 @@ fn linear_float_ask_and_anisotropy_draw_instead_of_refusing() {
     let right = texel(&pixels, 7, 0);
     assert!(left[0] > left[1] && left[2] == 0 && left[3] == 255, "{left:?}");
     assert!(right[1] > right[0] && right[2] == 0 && right[3] == 255, "{right:?}");
+}
+
+/// Internal resolution 2x: the chain's final pass renders
+/// at twice the guest extent and box-resolves back, so a
+/// diagonal edge gains intermediate texels the native pass
+/// cannot spell, at the guest readback size. A second
+/// chain over the same target seeds from the retained CPU
+/// surface upscaled and resolves the same. Hosts without
+/// Vulkan skip.
+#[test]
+fn internal_resolution_double_resolves_the_final_pass() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(_)) | Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("no usable Vulkan on this host - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // A red right triangle: the diagonal crosses texels.
+    let mut tri = draw([1.0, 0.0, 0.0, 1.0]);
+    tri.gxp.as_mut().expect("gxp").vertices = vertices_at(
+        [
+            [-1.0, -1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ],
+        [1.0, 0.0, 0.0, 1.0],
+    )
+    .into();
+    let intermediate = |pixels: &[u8]| {
+        pixels
+            .chunks_exact(4)
+            .any(|t| t[0] > 0 && t[0] < 255 && t[1] == 0 && t[3] == 255)
+    };
+    // Native: every texel is pure red or pure black.
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[scene(vec![tri.clone()])], clear, 1024)
+            .expect("native chain"),
+    );
+    assert_eq!(targets[0].rgba.len(), 8 * 4 * 4);
+    assert!(!intermediate(&targets[0].rgba), "native edge is aliased");
+
+    vitars_platform::knobs::set_override("VITARS_INTERNAL_RESOLUTION", "2");
+    let first = renderer.draw_chain(&device, &[scene(vec![tri.clone()])], clear, 1024);
+    // Second chain: composition seed from the retained
+    // surface, upscaled, then the same resolve.
+    let second = renderer.draw_chain(&device, &[scene(vec![tri])], clear, 1024);
+    // A GPU-seeded scaled pass: the first pass leaves a
+    // hard red/black texel edge in the retained image, the
+    // scaled final pass composes onto it and paints one
+    // green texel. The seed is the surface the guest left,
+    // exact: no texel the draw did not touch may gain an
+    // intermediate value from the upscale.
+    let mut half = draw([1.0, 0.0, 0.0, 1.0]);
+    half.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 3, 3],
+    };
+    let mut corner = draw([0.0, 1.0, 0.0, 1.0]);
+    corner.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [7, 0, 7, 0],
+    };
+    let seeded_scene = |draws| {
+        let mut seeded = scene(draws);
+        seeded.target.as_mut().expect("target").data_addr = 0x2000;
+        seeded
+    };
+    let gpu_seeded = renderer.draw_chain(
+        &device,
+        &[seeded_scene(vec![half]), seeded_scene(vec![corner])],
+        clear,
+        1024,
+    );
+    vitars_platform::knobs::set_override("VITARS_INTERNAL_RESOLUTION", "1");
+    for (label, outcome) in [("first", first), ("second", second)] {
+        let targets = chain_drawn(outcome.expect("scaled chain"));
+        assert_eq!(targets[0].rgba.len(), 8 * 4 * 4, "{label} guest extent");
+        assert_eq!((targets[0].width, targets[0].height), (8, 4));
+        assert!(
+            intermediate(&targets[0].rgba),
+            "{label} scaled edge resolves to intermediate texels"
+        );
+        assert!(targets[0].final_image.is_none(), "{label} presents from bytes");
+    }
+    let targets = chain_drawn(gpu_seeded.expect("gpu-seeded scaled chain"));
+    let pixels = &targets[1].rgba;
+    assert_eq!(pixels.len(), 8 * 4 * 4, "gpu-seeded guest extent");
+    for y in 0..4 {
+        assert_eq!(texel(pixels, 3, y), [255, 0, 0, 255], "seed edge row {y}");
+        assert_eq!(texel(pixels, 4, y), [0, 0, 0, 255], "seed edge row {y}");
+    }
+    assert!(
+        pixels
+            .chunks_exact(4)
+            .all(|t| t.iter().all(|&c| c == 0 || c == 255)),
+        "gpu seed upscaled without intermediate texels: {pixels:?}"
+    );
+}
+
+/// A scaled CPU composition seed stages its upscaled
+/// bytes, four times the guest surface: the staging
+/// buffer the pool sizes for the pass must hold the
+/// upscaled seed whole, beside the texture staging,
+/// because the submit copies it into the mapping
+/// unchecked. Hosts without Vulkan skip.
+#[test]
+fn scaled_cpu_seed_staging_buffer_holds_the_upscale() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(_)) | Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("no usable Vulkan on this host - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut solid = draw([1.0, 0.0, 0.0, 1.0]);
+    solid.viewport = [64.0, 64.0, 64.0, -64.0, 0.5, 0.5];
+    solid.gxp.as_mut().expect("gxp").viewport = solid.viewport;
+    let mut big = scene(vec![solid]);
+    {
+        let target = big.target.as_mut().expect("target");
+        target.width = 128;
+        target.height = 128;
+        target.stride_px = 128;
+    }
+    let planned = renderer
+        .plan_scene(
+            &device,
+            &big,
+            ColourStart::LoadCpu(vec![0u8; 128 * 128 * 4].into()),
+            PassIntent {
+                retain_depth_sample: false,
+                readback: true,
+                retain_colour: false,
+                adopt_colour: false,
+                scale: 2,
+            },
+            &Vec::new(),
+        )
+        .expect("scaled cpu-seeded scene plans");
+    assert_eq!(planned.scale, 2, "the shape scales");
+    let needs = scene_needs(
+        &planned,
+        vk::RenderPass::null(),
+        false,
+        &SceneSetPlan {
+            groups: Vec::new(),
+            draw_group: Vec::new(),
+            texture_sets: Vec::new(),
+            draw_texture_set: Vec::new(),
+            offsets: Vec::new(),
+            descriptors: [0; 7],
+            sets: 1,
+            writes: 0,
+            arena_pad: 0,
+        },
+    );
+    assert!(
+        needs.buffers[1] >= planned.staging.len() as u64 + 128 * 128 * 16,
+        "staging buffer {} holds texture staging {} plus the upscaled seed {}",
+        needs.buffers[1],
+        planned.staging.len(),
+        128 * 128 * 16
+    );
 }

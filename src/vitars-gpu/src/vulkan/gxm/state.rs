@@ -874,6 +874,20 @@ pub(super) fn note_dummy_bind() -> u64 {
     DUMMY_BINDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+/// Say once that a final pass kept the native extent under
+/// a raised internal resolution, so a run that looks
+/// unscaled names why instead of reading as a dead setting.
+pub(super) fn note_internal_resolution_native() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            target: "vitars::gxm",
+            "gxm vulkan: internal resolution 2x asked, final pass shape keeps native extent"
+        );
+    });
+}
+
 pub(super) fn dummy_binds_total() -> u64 {
     DUMMY_BINDS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -2722,6 +2736,51 @@ impl DepthImage {
     }
 }
 
+/// Box-resolve a 2x RGBA8 readback to the guest extent:
+/// each guest texel is the rounded mean of its four scaled
+/// texels. The scaled final pass's writeback and present
+/// bytes, exactly the supersample resolve the wgpu chain
+/// spells in a shader.
+pub(super) fn box_downscale_2x(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..4 {
+                let mut sum = 2u32; // rounding
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        sum += u32::from(pixels[((2 * y + dy) * 2 * w + 2 * x + dx) * 4 + c]);
+                    }
+                }
+                out[(y * w + x) * 4 + c] = (sum / 4) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Nearest-upscale guest RGBA8 seed bytes to the 2x extent
+/// a scaled final pass renders into: each guest texel
+/// becomes its exact 2x2 block, so the composition load
+/// starts from the surface the guest left, undistorted.
+pub(super) fn upscale_nearest_2x(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut out = vec![0u8; w * h * 16];
+    for y in 0..h {
+        for x in 0..w {
+            let texel = &pixels[(y * w + x) * 4..(y * w + x) * 4 + 4];
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let at = ((2 * y + dy) * 2 * w + 2 * x + dx) * 4;
+                    out[at..at + 4].copy_from_slice(texel);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// What one chain pass asks of colour retention and CPU
 /// readback, judged from the whole chain before it draws.
 #[derive(Clone, Copy)]
@@ -2735,11 +2794,25 @@ pub(super) struct PassIntent {
     /// where ownership can transfer when the pass registers
     /// at submission.
     pub(super) adopt_colour: bool,
+    /// Internal resolution scale asked for this pass: 2 on
+    /// the chain's final pass where Settings named it, else
+    /// 1. Planning judges the shape and may keep the pass
+    /// native; see `PlannedScene::scale`.
+    pub(super) scale: u32,
 }
 
 pub(super) struct PlannedScene {
+    /// The raster extent: the guest extent times `scale`.
     pub(super) width: u32,
     pub(super) height: u32,
+    /// Internal resolution scale this pass actually renders
+    /// at: 2 only where the shape is provable (single
+    /// sample, byte colour, no destination or self-window
+    /// reads, no depth hand-off), else 1. A scaled pass
+    /// seeds upscaled, box-resolves its readback to the
+    /// guest extent, and retains CPU bytes alone, so no
+    /// retained image ever names the scaled extent.
+    pub(super) scale: u32,
     pub(super) colour: ColourKind,
     pub(super) guest_format: u32,
     pub(super) depth_format: vk::Format,
@@ -3074,6 +3147,25 @@ mod tests {
     /// anisotropy 1; all-linear on a supported format takes the
     /// cap; any nearest leg or a zero mip filter keeps
     /// anisotropy at 1 while the linear legs stay linear.
+    /// The scaled final pass's resolve and seed, exact:
+    /// box means round, nearest blocks replicate.
+    #[test]
+    fn scaled_resolve_and_seed_are_exact() {
+        // One guest texel from four scaled: (0 + 64 + 128
+        // + 255) / 4 rounds to 112.
+        let scaled: Vec<u8> = [0u8, 64, 128, 255]
+            .iter()
+            .flat_map(|&r| [r, 255, 0, 255])
+            .collect();
+        assert_eq!(box_downscale_2x(&scaled, 1, 1), vec![112, 255, 0, 255]);
+        // A solid guest texel upscales to its exact block
+        // and resolves back to itself.
+        let guest = vec![10u8, 20, 30, 40, 200, 210, 220, 230];
+        let up = upscale_nearest_2x(&guest, 2, 1);
+        assert_eq!(up.len(), guest.len() * 4);
+        assert_eq!(box_downscale_2x(&up, 2, 1), guest);
+    }
+
     #[test]
     fn sampler_key_downgrades_only_what_the_device_cannot_filter() {
         // (min, mag, mip, supported, cap) -> (min, mag, mip, aniso)

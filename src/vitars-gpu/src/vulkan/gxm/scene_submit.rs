@@ -779,7 +779,19 @@ impl GxmSceneRenderer {
         // record step copies it from this offset into the colour
         // target before the load pass begins.
         let seed_offset = planned.staging.len() as u64;
+        // A scaled pass seeds from the guest surface
+        // upscaled whole: nearest blocks, so the load is
+        // the surface the guest left at the scaled extent.
+        let seed_upscaled;
         let seed_bytes: &[u8] = match &planned.start {
+            ColourStart::LoadCpu(pixels) if planned.scale > 1 => {
+                seed_upscaled = upscale_nearest_2x(
+                    pixels,
+                    planned.stored_width,
+                    planned.stored_height,
+                );
+                &seed_upscaled
+            }
             ColourStart::LoadCpu(pixels) => pixels,
             ColourStart::Clear(_) | ColourStart::LoadGpu(_) => &[],
         };
@@ -1576,6 +1588,16 @@ impl GxmSceneRenderer {
             Vec::new()
         };
         fix_alpha_not_stored(planned.guest_format, &mut pixels);
+        if planned.scale > 1 && !pixels.is_empty() {
+            // The scaled attachment box-resolves to the
+            // guest extent: writeback, present and the
+            // retained CPU surface all name that extent.
+            pixels = box_downscale_2x(
+                &pixels,
+                planned.width / planned.scale,
+                planned.height / planned.scale,
+            );
+        }
         let mut retained = staged_colour
             .image
             .take()
@@ -2292,6 +2314,53 @@ impl GxmSceneRenderer {
                     image,
                 );
                 match &planned.start {
+                    ColourStart::LoadGpu(colour) if planned.scale > 1 => {
+                        // The retained guest surface blits
+                        // upscaled into the scaled attachment
+                        // in exact nearest blocks, as the CPU
+                        // seed upscales: the load is the
+                        // surface the guest left, and a linear
+                        // blit would blur its texel edges into
+                        // values no pass wrote, which the box
+                        // resolve then keeps.
+                        d.cmd_blit_image(
+                            command,
+                            colour.image,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            image,
+                            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            &[vk::ImageBlit::default()
+                                .src_subresource(vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                })
+                                .src_offsets([
+                                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                                    vk::Offset3D {
+                                        x: planned.stored_width as i32,
+                                        y: planned.stored_height as i32,
+                                        z: 1,
+                                    },
+                                ])
+                                .dst_subresource(vk::ImageSubresourceLayers {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    mip_level: 0,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                })
+                                .dst_offsets([
+                                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                                    vk::Offset3D {
+                                        x: planned.width as i32,
+                                        y: planned.height as i32,
+                                        z: 1,
+                                    },
+                                ])],
+                            vk::Filter::NEAREST,
+                        );
+                    }
                     ColourStart::LoadGpu(colour) => {
                         // The retained image rests in
                         // transfer-source layout, its store
@@ -2338,8 +2407,19 @@ impl GxmSceneRenderer {
                                     layer_count: 1,
                                 })
                                 .image_extent(vk::Extent3D {
-                                    width: planned.stored_width,
-                                    height: planned.stored_height,
+                                    // A scaled pass seeds at its
+                                    // raster extent; a raw pass
+                                    // seeds its stored sample grid.
+                                    width: if planned.scale > 1 {
+                                        planned.width
+                                    } else {
+                                        planned.stored_width
+                                    },
+                                    height: if planned.scale > 1 {
+                                        planned.height
+                                    } else {
+                                        planned.stored_height
+                                    },
                                     depth: 1,
                                 })],
                         );

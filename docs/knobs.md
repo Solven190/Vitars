@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-489 knobs.
+490 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -56,7 +56,7 @@ during boot.
 | `VITARS_CODE_CACHE_MB` | src/vitars-native/src/threaded.rs | The Dynarmic code cache a backend gets: `VITARS_CODE_CACHE_MB` clamped to the backend's own bounds, else its 32 MiB default. |
 | `VITARS_CODE_RANGE` | src/vitars-core/src/hle/dispatch.rs | The guest code range scanned for the game-level caller in [`dispatch`] (env `VITARS_CODE_RANGE=lo-hi`, hex). |
 | `VITARS_COMPACT_SPARSE` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_COMPACT_SPARSE=0` is the NEGATIVE CONTROL for the compaction: the `min..=max` window for every draw, which is what this path did before. |
-| `VITARS_CONSOLE` | src/vitars-frontend/src/settings.rs | The `VITARS_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
+| `VITARS_CONSOLE` | src/vitars-frontend/src/settings.rs | - |
 | `VITARS_CPU_SHARE` | src/vitars-desktop/src/retail.rs | - |
 | `VITARS_CPU_SHARE_FROM` | src/vitars-core/src/kernel/sched.rs | `VITARS_CPU_SHARE_FROM=<frame>` - see the reset in `SchedCore::on_suspended`. |
 | `VITARS_CTRL_READ_NEW` | src/vitars-core/src/hle/input/ctrl.rs | A blocking read returns `count` samples (the default) unless `VITARS_CTRL_READ_NEW=1`. |
@@ -325,6 +325,7 @@ during boot.
 | `VITARS_INGEST_DEBUG` | src/vitars-package/src/filesdb.rs | Resolve every non-directory node to its full '/'-separated path (no leading slash), e.g. `"sce_module/libc.suprx"`. |
 | `VITARS_INPLACE_COMPARE` | src/vitars-core/src/host/resolve.rs | `VITARS_INPLACE_COMPARE=0`: skip the in-place compare of a dirty snapshot range (see `get_or_read_vertices`) - the negative control for its exactness. |
 | `VITARS_INSTANCED_MEMO` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_INSTANCED_MEMO=0` - the negative control for the instanced expansion memo, which re-reads and re-expands every frame the way it did before. |
+| `VITARS_INTERNAL_RESOLUTION` | src/vitars-frontend/src/settings.rs | The `VITARS_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
 | `VITARS_IO_BANDWIDTH_KIBPS` | src/vitars-core/src/hle/io/iofilemgr.rs | Modelled sequential read bandwidth, in KiB per second (`VITARS_IO_BANDWIDTH_KIBPS`; `0` disables the model entirely). |
 | `VITARS_IO_JOURNAL_FULL` | src/vitars-core/src/hle/io/files.rs | `VITARS_IO_JOURNAL_FULL=1`: every read also carries a hash of ALL its bytes. |
 | `VITARS_IO_PARK_THRESHOLD_US` | src/vitars-core/src/hle/io/iofilemgr.rs | Every knob below (`VITARS_IO_BANDWIDTH_KIBPS`, `VITARS_IO_REQUEST_US`, `VITARS_IO_PARK_THRESHOLD_US`) used to read `std::env::var` directly, which a host embedder supplying knobs through its own table cannot set - so the whole storage model was UNCONFIGURABLE there, and an A/B against it silently ran a single arm [[vitars-a-verdict-over-a-broken-key-is-void]]. |

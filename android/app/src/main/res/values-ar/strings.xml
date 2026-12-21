@@ -32,6 +32,9 @@
     <string name="texture_filtering_aniso_16">متباينة الخواص 16x</string>
     <string name="vsync">المزامنة العمودية (VSync)</string>
     <string name="vsync_desc">يطابق عرض الإطارات مع معدل تحديث الشاشة. يطبق عند إعادة تشغيل اللعبة.</string>
+    <string name="internal_resolution">الدقة الداخلية</string>
+    <string name="internal_resolution_desc">يرسم الوضع الأصلي بالدقة التي تطلبها كل لعبة. يرسم وضع 2x المرحلة الأخيرة بضعف الدقة لحواف أوضح، مقابل تكلفة في الأداء. يطبق عند إعادة تشغيل اللعبة.</string>
+    <string name="internal_resolution_double">2x</string>
     <string name="stick_deadzone">المنطقة الميتة للعصا</string>
     <string name="rear_touch">لوحة اللمس الخلفية</string>
     <string name="motion_sensors">حساسات الحركة</string>

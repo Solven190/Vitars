@@ -108,6 +108,10 @@ fun SettingsScreen(
         "8" to stringResource(R.string.texture_filtering_aniso_8),
         "16" to stringResource(R.string.texture_filtering_aniso_16)
     )
+    val internalResolutionOptions = listOf(
+        "native" to stringResource(R.string.graphics_native),
+        "double" to stringResource(R.string.internal_resolution_double)
+    )
     val scalingOptions = listOf(
         "fit" to stringResource(R.string.scaling_fit),
         "integer" to stringResource(R.string.scaling_integer),
@@ -186,6 +190,16 @@ fun SettingsScreen(
                     options = scalingOptions,
                     selected = current.scaling,
                     onSelect = { update(current.copy(scaling = it)) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.internal_resolution)) {
+                SelectionRow(
+                    label = stringResource(R.string.internal_resolution),
+                    description = stringResource(R.string.internal_resolution_desc),
+                    valueLabel = internalResolutionOptions.firstOrNull { it.first == current.internalResolution }?.second ?: current.internalResolution,
+                    options = internalResolutionOptions,
+                    selected = current.internalResolution,
+                    onSelect = { update(current.copy(internalResolution = it)) }
                 )
             },
             SettingRowDef(stringResource(R.string.anti_aliasing)) {

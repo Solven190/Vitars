@@ -80,6 +80,19 @@ pub enum AntiAliasing {
     Off,
 }
 
+/// Internal resolution: the guest's own extent, or twice it.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum InternalResolution {
+    /// Render at the extent each title asks for, as the device
+    /// does. The default.
+    Native,
+    /// Render the final pass at twice the guest extent in each
+    /// axis and box-resolve it back, where the pass shape allows
+    /// it. Sharper edges, more fill cost.
+    Double,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -103,6 +116,8 @@ pub struct Settings {
     pub texture_anisotropy: u32,
     /// Match presentation to the screen refresh. On, as the device does.
     pub vsync: bool,
+    /// Internal resolution, native by default like the device.
+    pub internal_resolution: InternalResolution,
     /// Whether pressing Play takes over the screen.
     pub fullscreen_on_start: FullscreenStart,
     /// Touch devices: hold the screen in landscape while fullscreen. Off, a
@@ -142,6 +157,7 @@ impl Default for Settings {
             anti_aliasing: AntiAliasing::Native,
             texture_anisotropy: 1,
             vsync: true,
+            internal_resolution: InternalResolution::Native,
             fullscreen_on_start: FullscreenStart::Auto,
             lock_landscape: true,
             pad: PadSettings::default(),
@@ -243,6 +259,14 @@ impl Settings {
         k.insert(
             "VITARS_VSYNC".into(),
             if self.vsync { "1" } else { "0" }.into(),
+        );
+        k.insert(
+            "VITARS_INTERNAL_RESOLUTION".into(),
+            match self.internal_resolution {
+                InternalResolution::Native => "1",
+                InternalResolution::Double => "2",
+            }
+            .into(),
         );
         if self.debug_capture {
             k.insert("VITARS_DEBUG_CAPTURE".into(), "1".into());
@@ -362,21 +386,26 @@ mod tests {
         assert_eq!(d.anti_aliasing, AntiAliasing::Native);
         assert_eq!(d.texture_anisotropy, 1);
         assert!(d.vsync);
+        assert_eq!(d.internal_resolution, InternalResolution::Native);
         let k = d.run_knobs();
         assert_eq!(k["VITARS_GXM_NO_MULTISAMPLE"], "0");
         assert_eq!(k["VITARS_TEXTURE_ANISOTROPY"], "1");
         assert_eq!(k["VITARS_VSYNC"], "1");
+        assert_eq!(k["VITARS_INTERNAL_RESOLUTION"], "1");
         // A record stored before these settings existed gets the defaults.
         let old = Settings::from_value(&json!({ "showFps": true }));
         assert_eq!(old.anti_aliasing, AntiAliasing::Native);
         assert!(old.vsync);
+        assert_eq!(old.internal_resolution, InternalResolution::Native);
         let off = Settings::from_value(&json!({
-            "antiAliasing": "off", "textureAnisotropy": 8, "vsync": false
+            "antiAliasing": "off", "textureAnisotropy": 8, "vsync": false,
+            "internalResolution": "double"
         }));
         let k = off.run_knobs();
         assert_eq!(k["VITARS_GXM_NO_MULTISAMPLE"], "1");
         assert_eq!(k["VITARS_TEXTURE_ANISOTROPY"], "8");
         assert_eq!(k["VITARS_VSYNC"], "0");
+        assert_eq!(k["VITARS_INTERNAL_RESOLUTION"], "2");
         // An unlisted anisotropy level clamps to the device behaviour.
         let odd = Settings::from_value(&json!({ "textureAnisotropy": 3 }));
         assert_eq!(odd.run_knobs()["VITARS_TEXTURE_ANISOTROPY"], "1");

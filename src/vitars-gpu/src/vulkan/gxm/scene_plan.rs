@@ -351,6 +351,53 @@ impl GxmSceneRenderer {
         if dest_input {
             note_dest_input();
         }
+        // Internal resolution: the final pass at twice the
+        // guest extent, only where every extent the pass
+        // touches is either scaled with it or provably
+        // extent-free. Single sample (the scale replaces
+        // the guest's multisampling question, it does not
+        // compound it), byte colour (the readback
+        // box-resolves exactly), no destination or
+        // self-window reads (texel-space reads of the
+        // attachment), and no depth hand-off (a retained
+        // depth surface names the guest extent). A GPU
+        // composition seed blits upscaled in exact nearest
+        // blocks, so the format must blit. Any other shape
+        // keeps the pass native rather than refusing the
+        // chain: the
+        // setting sharpens the frames it can prove and
+        // leaves the rest exactly as the device drew them.
+        let scale = if pass_intent.scale > 1
+            && draws_anything
+            && samples == 1
+            && !raw
+            && matches!(colour, ColourKind::Unorm8 | ColourKind::Srgb8)
+            && !self_window_possible
+            && intent.load.is_none()
+            && intent.store.is_none()
+            && depth_sample_store.is_none()
+            && !scene.draws.iter().any(|draw| {
+                !skipped(draw)
+                    && draw
+                        .gxp
+                        .as_ref()
+                        .is_some_and(|gxp| fragment_reads_dest(&gxp.fprog))
+            })
+            && target.width * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
+            && target.height * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
+            && check_target_extent(device, target.width * 2, target.height * 2).is_ok()
+            && (!matches!(start, ColourStart::LoadGpu(_))
+                || colour_features.contains(
+                    vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST,
+                ))
+        {
+            2
+        } else {
+            if pass_intent.scale > 1 {
+                note_internal_resolution_native();
+            }
+            1
+        };
         // Pipelines plan against the clear pass; the other
         // variants are compatible with it and created at
         // execution.
@@ -373,6 +420,7 @@ impl GxmSceneRenderer {
         // which an adopted image may not sample from: the
         // seed copy into the pooled attachment serves it.
         let adopt_colour = pass_intent.adopt_colour
+            && scale == 1
             && !self_window_possible
             && samples == 1
             && pass_intent.retain_colour
@@ -410,8 +458,9 @@ impl GxmSceneRenderer {
             })
             .min(64 << 10);
         let mut planned = PlannedScene {
-            width: target.width,
-            height: target.height,
+            width: target.width * scale,
+            height: target.height * scale,
+            scale,
             colour,
             guest_format: target.format,
             depth_format,
@@ -425,8 +474,8 @@ impl GxmSceneRenderer {
             start,
             adopt_colour,
             adopt_depth,
-            readback: pass_intent.readback,
-            retain_colour: pass_intent.retain_colour,
+            readback: pass_intent.readback || scale > 1,
+            retain_colour: pass_intent.retain_colour && scale == 1,
             depth_load,
             depth_store: intent.store,
             depth_sample_store,
@@ -1259,8 +1308,15 @@ impl GxmSceneRenderer {
         // Viewport and scissor from the shared guest conventions. The
         // shared helper returns None both for the whole target and for
         // a degenerate rectangle; only the former may become fullscreen.
-        let (vx, vy, vw, vh) = match planned_viewport(gxp, planned.width, planned.height) {
-            Some(rect) => rect,
+        // Both are guest-extent rectangles, judged against the guest
+        // extent and scaled whole onto a scaled pass.
+        let guest_width = planned.width / planned.scale;
+        let guest_height = planned.height / planned.scale;
+        let (vx, vy, vw, vh) = match planned_viewport(gxp, guest_width, guest_height) {
+            Some((x, y, w, h)) => {
+                let scale = planned.scale as f32;
+                (x * scale, y * scale, w * scale, h * scale)
+            }
             None => return refuse(IneligibleReason::Viewport),
         };
         let viewport = vk::Viewport {
@@ -1271,15 +1327,15 @@ impl GxmSceneRenderer {
             min_depth: 0.0,
             max_depth: 1.0,
         };
-        let scissor = match draw.region_clip.rect_in(planned.width, planned.height) {
+        let scissor = match draw.region_clip.rect_in(guest_width, guest_height) {
             Some((x, y, w, h)) => vk::Rect2D {
                 offset: vk::Offset2D {
-                    x: x as i32,
-                    y: y as i32,
+                    x: (x * planned.scale) as i32,
+                    y: (y * planned.scale) as i32,
                 },
                 extent: vk::Extent2D {
-                    width: w,
-                    height: h,
+                    width: w * planned.scale,
+                    height: h * planned.scale,
                 },
             },
             None => vk::Rect2D {
