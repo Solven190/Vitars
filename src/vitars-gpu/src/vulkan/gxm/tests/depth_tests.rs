@@ -954,3 +954,75 @@ fn guest_state_tables_map_exactly() {
         Some(vk::Format::D24_UNORM_S8_UINT)
     );
 }
+
+/// Depth clamps per fragment, not per vertex: a red
+/// triangle whose centroid window depth is -0.27 (vertex
+/// depths -2, 0.6, 0.6 through the 0.5/0.5 viewport fit,
+/// so clip z -5, 0.2, 0.2 at w 1) stores clamped 0 at
+/// the centre, and a flat green triangle at depth 0.3
+/// behind it fails LESS there. Clamping each vertex in
+/// the shader instead bends the plane: the centre
+/// interpolates (0 + 0.6 + 0.6) / 3 = 0.4 and green
+/// passes. Hosts without Vulkan, or without the
+/// depth-clamp feature the fix enables, skip.
+#[test]
+fn depth_clamp_is_per_fragment_not_per_vertex() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(_)) | Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("no usable Vulkan on this host - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    if !device.depth_clamp() {
+        eprintln!("device has no depth-clamp feature - skipping");
+        return;
+    }
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let shape = |colour: [f32; 4], positions: [[f32; 4]; 3]| {
+        let mut draw = draw(colour);
+        draw.viewport = [32.0, 32.0, 32.0, -32.0, 0.5, 0.5];
+        let gxp = draw.gxp.as_mut().expect("gxp");
+        gxp.viewport = draw.viewport;
+        gxp.depth_func = 1 << 22;
+        gxp.depth_write = true;
+        gxp.vertices = vertices_at(positions, colour).into();
+        draw
+    };
+    let red = shape(
+        [1.0, 0.0, 0.0, 1.0],
+        [
+            [0.0, 1.0, -5.0, 1.0],
+            [-0.866, -0.5, 0.2, 1.0],
+            [0.866, -0.5, 0.2, 1.0],
+        ],
+    );
+    let green = shape(
+        [0.0, 1.0, 0.0, 1.0],
+        [
+            [-1.0, -1.0, -0.4, 1.0],
+            [3.0, -1.0, -0.4, 1.0],
+            [-1.0, 3.0, -0.4, 1.0],
+        ],
+    );
+    let mut scene = scene(vec![red, green]);
+    {
+        let target = scene.target.as_mut().expect("target");
+        target.width = 64;
+        target.height = 64;
+        target.stride_px = 64;
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene, clear)
+            .expect("depth clamp scene"),
+    );
+    let centre = (32 * 64 + 32) * 4;
+    assert_eq!(
+        &pixels[centre..centre + 4],
+        [255, 0, 0, 255],
+        "centre keeps the clamped red plane, green at 0.3 fails LESS"
+    );
+}

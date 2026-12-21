@@ -770,6 +770,12 @@ pub(super) struct PipelineKey {
     /// The attachments' sample count: the pipeline's multisample
     /// state and its render pass must agree on it exactly.
     pub(super) samples: u32,
+    /// The device clamps window depth in the rasteriser, so
+    /// the pipeline enables depth clamping and the shader
+    /// carries no per-vertex clamp. In the key because a
+    /// renderer reused across devices must never serve a
+    /// pipeline built for the other capability.
+    pub(super) depth_clamp: bool,
 }
 
 impl PartialEq for PipelineKey {
@@ -806,6 +812,7 @@ impl PartialEq for PipelineKey {
             && self.dest_blend == other.dest_blend
             && self.primitive == other.primitive
             && self.samples == other.samples
+            && self.depth_clamp == other.depth_clamp
             && blob(&self.vprog, &other.vprog)
             && blob(&self.fprog, &other.fprog)
             && blob(&self.patched, &other.patched)
@@ -902,6 +909,7 @@ impl PipelineKey {
         }
         mix(u64::from(self.primitive));
         mix(u64::from(self.samples));
+        mix(u64::from(self.depth_clamp));
         hash
     }
 }
@@ -3355,6 +3363,7 @@ mod tests {
             dest_blend: None,
             primitive: 0,
             samples: 1,
+            depth_clamp: false,
         }
     }
 

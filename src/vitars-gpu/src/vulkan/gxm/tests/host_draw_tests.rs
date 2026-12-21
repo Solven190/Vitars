@@ -1944,3 +1944,107 @@ fn scaled_cpu_seed_staging_buffer_holds_the_upscale() {
         128 * 128 * 16
     );
 }
+
+/// Internal resolution 2x stays native where a draw's
+/// fragment reads its window POSITION (x/y would double)
+/// or takes an explicit derivative (dsx/dsy would halve):
+/// the scaled pass cannot spell either at the guest
+/// extent. A plain colour fragment still scales. Hosts
+/// without Vulkan skip.
+#[test]
+fn internal_resolution_stays_native_for_position_and_derivatives() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(_)) | Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("no usable Vulkan on this host - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let fragment = |code: Vec<u64>, interpolants: Vec<InterpolantSpec>| {
+        gxpwrite::write(
+            &ProgramSpec::fragment(code)
+                .with_interpolants(interpolants)
+                .with_default_uniform_regs(16)
+                .with_containers(vec![
+                    ContainerSpec {
+                        index: 14,
+                        base_sa: 0,
+                        size_regs: 16,
+                    },
+                    ContainerSpec {
+                        index: 16,
+                        base_sa: 16,
+                        size_regs: 4,
+                    },
+                ])
+                .with_registers(4, 20, 8),
+        )
+    };
+    let pack_from = |bank: Bank, base: u8| {
+        asm::pack(
+            Dest::new(Bank::Output, 0),
+            asm::PackFmt::U8,
+            bank,
+            base,
+            asm::PackFmt::F32,
+            [0, 1, 2, 3],
+            [true; 4],
+            true,
+        )
+        .expect("pack")
+    };
+    // POSITION is usage nibble 0xd: window x/y/z/1-w in
+    // pa0..pa3, packed straight to colour.
+    let position = fragment(
+        vec![pack_from(Bank::PrimaryAttr, 0)],
+        vec![InterpolantSpec {
+            usage: 0xd,
+            registers: 4,
+            half: false,
+        }],
+    );
+    let derivative = fragment(
+        vec![
+            asm::alu(
+                vitars_shader::ir::Op::Dsx,
+                false,
+                Dest::new(Bank::Temp, 0),
+                [true; 4],
+                Src::reg(Bank::PrimaryAttr, 0),
+                Src::reg(Bank::PrimaryAttr, 0),
+            )
+            .expect("dsx"),
+            pack_from(Bank::Temp, 0),
+        ],
+        vec![InterpolantSpec::texcoord(0, 4)],
+    );
+    let planned_scale = |renderer: &mut GxmSceneRenderer, fprog: Vec<u8>| {
+        let mut draw = draw([1.0, 0.0, 0.0, 1.0]);
+        draw.gxp.as_mut().expect("gxp").fprog = fprog.into();
+        renderer
+            .plan_scene(
+                &device,
+                &scene(vec![draw]),
+                ColourStart::Clear([0.0, 0.0, 0.0, 1.0]),
+                PassIntent {
+                    retain_depth_sample: false,
+                    readback: true,
+                    retain_colour: false,
+                    adopt_colour: false,
+                    scale: 2,
+                },
+                &Vec::new(),
+            )
+            .expect("scene plans")
+            .scale
+    };
+    assert_eq!(planned_scale(&mut renderer, colour_fragment()), 2, "plain scales");
+    assert_eq!(planned_scale(&mut renderer, position), 1, "POSITION stays native");
+    assert_eq!(
+        planned_scale(&mut renderer, derivative),
+        1,
+        "explicit derivative stays native"
+    );
+}

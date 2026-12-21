@@ -626,7 +626,7 @@ pub(super) fn build_gxp_pipeline<P>(
     let ret_spec = gxp_return_keys();
     let ret_restricted = !matches!(ret_spec, KeySpec::Off);
     let ret = !ret_restricted || ret_spec.wants(key);
-    let wgsl = match inject_clip_fixup(&linked.wgsl, zfix, yflip, solid, keycolor, ret, false) {
+    let wgsl = match inject_clip_fixup(&linked.wgsl, zfix, yflip, solid, keycolor, ret, None) {
         Some(w) => w,
         None => {
             crate::gpu_state::add_build_ms(&crate::gpu_state::PIPE_LINK_US, t_link.ms());

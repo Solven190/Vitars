@@ -541,8 +541,10 @@ impl GxmSceneRenderer {
         // compound it), byte colour (the readback
         // box-resolves exactly), no destination or
         // self-window reads (texel-space reads of the
-        // attachment), and no depth hand-off (a retained
-        // depth surface names the guest extent). A GPU
+        // attachment), no window-POSITION or explicit-
+        // derivative reads (pixel coordinates would double,
+        // per-pixel differences halve), and no depth hand-off
+        // (a retained depth surface names the guest extent). A GPU
         // composition seed blits upscaled in exact nearest
         // blocks, so the format must blit. Any other shape
         // keeps the pass native rather than refusing the
@@ -564,6 +566,13 @@ impl GxmSceneRenderer {
                         .gxp
                         .as_ref()
                         .is_some_and(|gxp| fragment_reads_dest(&gxp.fprog))
+            })
+            && !scene.draws.iter().any(|draw| {
+                !skipped(draw)
+                    && draw
+                        .gxp
+                        .as_ref()
+                        .is_some_and(|gxp| fragment_window_dependent(&gxp.fprog))
             })
             && target.width * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
             && target.height * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
@@ -1063,6 +1072,7 @@ impl GxmSceneRenderer {
             dual_source: linked.dual_source,
             dest_blend: linked.dest_blend,
             primitive: gxp.primitive,
+            depth_clamp: device.depth_clamp(),
         };
         let pipeline_started = std::time::Instant::now();
         let pipeline = self.pipeline(device, key, &linked, gxp, render_pass);

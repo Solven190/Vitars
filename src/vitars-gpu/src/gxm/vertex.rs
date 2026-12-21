@@ -1036,6 +1036,21 @@ pub(crate) fn fragment_reads_dest(fprog: &std::sync::Arc<[u8]>) -> bool {
     reads
 }
 
+/// Whether a fragment blob reads its window POSITION x/y or takes an explicit
+/// derivative - see `vitars_shader::fragment_reads_window_position_or_derivative`.
+/// Memoised on the shared allocation for the reason [`fragment_reads_dest`] gives:
+/// the internal-resolution gate asks it per draw of a scaled candidate pass, and
+/// the answer needs decoding the whole program.
+pub(crate) fn fragment_window_dependent(fprog: &std::sync::Arc<[u8]>) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static MEMO: OnceLock<Mutex<HashMap<(usize, usize), bool>>> = OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::default()));
+    let key = (std::sync::Arc::as_ptr(fprog) as *const u8 as usize, fprog.len());
+    let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
+    *g.entry(key)
+        .or_insert_with(|| vitars_shader::fragment_reads_window_position_or_derivative(fprog))
+}
+
 /// Whether a fragment blob blends against the destination at REGISTER (half/float)
 /// precision - see `vitars_shader::fragment_blends_at_register_precision` and
 /// `GxmRenderer::tile_shadow`. Memoised on the shared allocation for the reason

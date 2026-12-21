@@ -342,6 +342,12 @@ pub struct Device {
     /// Sampler anisotropy ceiling on this device, 1 where the
     /// feature is not offered. The Settings cap clamps to it.
     max_sampler_anisotropy: f32,
+    /// Depth clamping enabled on this device: the rasteriser
+    /// clamps window depth per fragment (the guest hardware's
+    /// behaviour) instead of the shader clamping each vertex,
+    /// which bends the depth plane. Absent, the shader clamp
+    /// stays as the fallback.
+    depth_clamp: bool,
 }
 
 /// Front slots for the format-features cache.
@@ -476,6 +482,7 @@ impl Device {
         let mut float16_features =
             vk::PhysicalDeviceShaderFloat16Int8Features::default()
                 .shader_float16(shader_float16);
+        let depth_clamp = features.depth_clamp == vk::TRUE;
         let sample_rate_shading = features.sample_rate_shading == vk::TRUE;
         let sampler_anisotropy = features.sampler_anisotropy == vk::TRUE;
         let max_sampler_anisotropy = if sampler_anisotropy {
@@ -485,6 +492,7 @@ impl Device {
         };
         let enabled = vk::PhysicalDeviceFeatures::default()
             .dual_src_blend(dual_src_blend)
+            .depth_clamp(depth_clamp)
             .sample_rate_shading(sample_rate_shading)
             .sampler_anisotropy(sampler_anisotropy);
         let priorities = [1.0f32];
@@ -560,6 +568,7 @@ impl Device {
             shader_float16,
             sample_rate_shading,
             max_sampler_anisotropy,
+            depth_clamp,
         })
     }
 
@@ -579,6 +588,12 @@ impl Device {
     /// Whether this device narrows f16 stores natively.
     pub(crate) fn shader_float16(&self) -> bool {
         self.shader_float16
+    }
+
+    /// Whether this device clamps window depth per fragment
+    /// in the rasteriser.
+    pub(crate) fn depth_clamp(&self) -> bool {
+        self.depth_clamp
     }
 
     /// Whether this device shades per sample on request.

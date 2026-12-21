@@ -333,7 +333,7 @@ impl GxmRenderer {
                     let mkey = GxpLive::module_key(&p.vprog, &p.fprog)
                         ^ if patched { GxpLive::module_key(&p.vprog, b"patched").rotate_left(17) } else { 0 }
                         ^ gxp_attr_interface_fold(&linked.vertex_bindings.attributes);
-                    let Some(wgsl) = inject_clip_fixup(&linked.wgsl, zfix, yflip, solid, None, true, false) else { continue };
+                    let Some(wgsl) = inject_clip_fixup(&linked.wgsl, zfix, yflip, solid, None, true, None) else { continue };
                     let wgsl = vitars_shader::wgsl::hoist_diagnostics(&wgsl);
                     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                         label: Some(&format!("gxp-linked:{mkey:016x}")),

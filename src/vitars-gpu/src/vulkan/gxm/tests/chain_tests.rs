@@ -829,6 +829,7 @@ fn pipeline_key_equality_is_exact() {
         dest_blend: None,
         primitive: 0,
         samples,
+        depth_clamp: false,
     };
     let shared: Arc<[u8]> = Arc::from([1u8; 64]);
     // Same shared blob, same state: equal. Equal content in
@@ -838,6 +839,12 @@ fn pipeline_key_equality_is_exact() {
     assert!(key(Arc::from([1u8; 64]), 1) == key(Arc::from([1u8; 64]), 1));
     assert!(key(Arc::from([1u8; 64]), 1) != key(Arc::from([1u8; 64]), 2));
     assert!(key(Arc::from([1u8; 64]), 1) != key(Arc::from([9u8; 64]), 1));
+    // The depth-clamp capability is pipeline state and
+    // shader text both: keys differing only there never
+    // share a cached pipeline across devices.
+    let mut clamped = key(Arc::from([1u8; 64]), 1);
+    clamped.depth_clamp = true;
+    assert!(clamped != key(Arc::from([1u8; 64]), 1));
 }
 
 /// Independent passes queue back to back and a composing
@@ -1290,7 +1297,7 @@ fn authored_window_and_sampler_pairs_link_to_their_bindings() {
     assert_eq!(linked.fragment_bindings.mem_windows.len(), 1);
     assert!(linked.wgsl.contains("@group(0) @binding(1)"));
     assert!(linked.wgsl.contains("@group(1) @binding(1)"));
-    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, Some(true))
         .expect("clip fixup");
     wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl)).expect("window module compiles");
     let linked = vitars_shader::link_programs_memo(
@@ -1319,7 +1326,7 @@ fn authored_window_and_sampler_pairs_link_to_their_bindings() {
             "group 2 binding {binding} declared"
         );
     }
-    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, Some(true))
         .expect("clip fixup");
     wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl)).expect("sampler module compiles");
 }
@@ -1348,7 +1355,7 @@ fn authored_destination_pair_links_to_its_binding() {
     assert!(!linked.dual_source);
     assert!(linked.dest_blend.is_none());
     assert!(linked.wgsl.contains("@group(3) @binding(1)"));
-    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, Some(true))
         .expect("clip fixup");
     let words = wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl))
         .expect("destination module compiles");
@@ -1424,7 +1431,7 @@ fn authored_destination_pair_links_dual_source() {
     assert!(!linked.reads_dest_color);
     assert!(linked.wgsl.contains("@blend_src(1)"));
     assert!(!linked.wgsl.contains("@group(3) @binding(1)"));
-    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+    let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, Some(true))
         .expect("clip fixup");
     wgsl_to_spirv(&vitars_shader::wgsl::hoist_diagnostics(&wgsl))
         .expect("dual-source module compiles");

@@ -1040,7 +1040,12 @@ pub(crate) fn inject_clip_fixup(
     solid: bool,
     keycolor: Option<u64>,
     ret: bool,
-    force_depth_clamp: bool,
+    // The per-vertex shader clamp below: `None` leaves it to the wgpu device's
+    // `depth-clip-control` answer, `Some(true)` forces it (a Vulkan device without
+    // depth clamping), `Some(false)` forbids it (a Vulkan device whose rasteriser
+    // clamps per fragment - the wgpu answer must not re-add the vertex clamp there,
+    // or the depth plane bends exactly as before).
+    shader_depth_clamp: Option<bool>,
 ) -> Option<String> {
     // Replace the guest's clip z with the SAME depth the fixed-function path writes, so
     // recompiled and fixed-function draws share one comparable depth buffer: the projected
@@ -1086,7 +1091,8 @@ pub(crate) fn inject_clip_fixup(
     // Projective, `w > 0` only: `clamp(z, 0, w)` is the per-vertex window-depth clamp, and a
     // vertex behind the eye is left alone for the reason `ZFix::Viewport` records.
     let z_clamp = if matches!(zfix, ZFix::Viewport)
-        && (force_depth_clamp || !crate::gpu_state::unclipped_depth_available())
+        && shader_depth_clamp
+            .unwrap_or_else(|| !crate::gpu_state::unclipped_depth_available())
     {
         "  if (c.w > 0.0) { r.z = clamp(r.z, 0.0, c.w); }\n"
     } else {

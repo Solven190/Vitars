@@ -59,9 +59,21 @@ impl GxmSceneRenderer {
         // viewport (the wgpu path passes `yflip = false` because its
         // viewport already puts ndc +1 at the top; Vulkan's puts it at
         // the bottom, so the negation the guest's yScale sense needs
-        // flips sign here). Depth clamping stays in the shader: the
-        // depth-clamp feature is not enabled on this device.
-        let wgsl = inject_clip_fixup(&linked.wgsl, ZFix::Viewport, true, false, None, true, true)
+        // flips sign here). Where the device clamps depth in
+        // the rasteriser the shader clamp drops: clamping each
+        // vertex bends the depth plane, clamping each fragment
+        // is the guest hardware's own behaviour. Without the
+        // feature the shader clamp stays, forced here so the
+        // wgpu path's unclipped-depth answer cannot leak in.
+        let wgsl = inject_clip_fixup(
+            &linked.wgsl,
+            ZFix::Viewport,
+            true,
+            false,
+            None,
+            true,
+            Some(!key.depth_clamp),
+        )
             .ok_or_else(|| refuse_err(IneligibleReason::ClipFixup))?;
         let wgsl = vitars_shader::wgsl::hoist_diagnostics(&wgsl);
         let words = wgsl_to_spirv(&wgsl).map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
@@ -224,6 +236,7 @@ impl GxmSceneRenderer {
                 vk::CullModeFlags::NONE
             };
             let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
+                .depth_clamp_enable(key.depth_clamp)
                 .polygon_mode(vk::PolygonMode::FILL)
                 .cull_mode(cull)
                 // Counter-clockwise front, as under wgpu: the clip

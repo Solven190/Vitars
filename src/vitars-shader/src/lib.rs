@@ -613,6 +613,81 @@ pub fn fragment_replaces_depth(bytes: &[u8]) -> bool {
     usse::decode_shader(&program).instrs.iter().any(|i| matches!(i.op, Op::DepthF))
 }
 
+/// Whether a FRAGMENT blob's result depends on the raster extent itself: it reads the
+/// window POSITION interpolant's x or y (pixel coordinates of the target it rasterises
+/// into), or takes an explicit screen-space derivative (`dsx`/`dsy`, per-pixel differences).
+/// A pass rendered at a scaled extent doubles the first and halves the second, so a
+/// renderer offering internal resolution must keep such a draw's pass at the guest extent
+/// rather than spell either value wrong.
+///
+/// POSITION z (the depth-buffer value) and w (`1/w`) do not move with the extent, so a
+/// program reading only those lanes answers `false`: the scan names the x/y PA registers
+/// (`pa_base`, `pa_base + 1` of the declared prefix), not the whole interpolant. Three
+/// shapes cannot be narrowed that way and answer `true` whole: a register-indirect read
+/// beside a declared POSITION (which PA register it lands on is per-draw data), the
+/// passthrough shape (no colour write and no PA read, so the whole PA allocation - POSITION
+/// included - is its result, as the linker reads it), and a varyings block that failed to
+/// decode (whether a POSITION is declared is then unknown). A blob that does not parse, is
+/// not a fragment program, or does not recompile answers `true` for the same reason: the
+/// caller keeps the native extent and the link refuses the draw on its own grounds.
+pub fn fragment_reads_window_position_or_derivative(bytes: &[u8]) -> bool {
+    let Ok(rc) = recompile_fragment(bytes) else { return true };
+    if rc.program.varyings_error.is_some() {
+        return true;
+    }
+    let shader = module::with_secondary(&rc.program, &rc.shader);
+    if shader.instrs.iter().any(|i| matches!(i.op, Op::Dsx | Op::Dsy)) {
+        return true;
+    }
+    let Some(position) = rc
+        .program
+        .interpolants
+        .iter()
+        .find(|it| it.usage == container::VaryingUsage::Position && it.register_count > 0)
+    else {
+        return false;
+    };
+    // The x/y lanes of the declared prefix: one F32 register each, or both packed in the
+    // first register of a half declaration (which the linker refuses when read, but the
+    // extent question is asked before the link).
+    let xy_lanes = if position.half {
+        1
+    } else {
+        u32::from(position.register_count).min(2)
+    };
+    let xy = u32::from(position.pa_base)..u32::from(position.pa_base) + xy_lanes;
+    let mut reads_pa = false;
+    for instr in &shader.instrs {
+        // Each channel resolves its own register through the swizzle: a read based
+        // below POSITION can still land on its x/y, and a z-only swizzle off the
+        // POSITION base never touches them. The operand base alone answers neither.
+        let read = instr.read_channels();
+        for src in &instr.srcs {
+            match src.bank {
+                ir::Bank::PrimaryAttr => {
+                    for c in 0..4 {
+                        if !read[c] {
+                            continue;
+                        }
+                        let Some((reg, _halves)) = instr.source_register(src, c) else {
+                            continue; // a swizzle constant reads no register
+                        };
+                        reads_pa = true;
+                        if xy.contains(&reg) {
+                            return true;
+                        }
+                    }
+                }
+                ir::Bank::Indexed if read.iter().any(|&r| r) => return true,
+                _ => {}
+            }
+        }
+    }
+    // The passthrough shape: nothing reads PA and nothing writes colour, so the
+    // interpolants the PDS loaded ARE the result, POSITION's x/y among them.
+    !reads_pa && module::writes_no_color_register(&shader)
+}
+
 /// The swapped-orientation SOP2 epilogue read through the spec's field table - see
 /// `rop_blend`. `None`: not this shape. `Some(None)`: this shape with a selector the spec does
 /// not establish (refuse). The guard matches `decode_grp_sop2`'s `swapped_spec`; the caller
@@ -869,6 +944,79 @@ mod register_precision_blend_tests {
         let mov = asm::mov(false, Dest::new(Bank::Output, 0), [true; 4], Src::reg(Bank::PrimaryAttr, 0)).unwrap();
         assert!(!fragment_blends_at_register_precision(&write(&ProgramSpec::vertex(vec![mov]))));
         assert!(!fragment_blends_at_register_precision(&[0u8; 16]));
+    }
+}
+
+#[cfg(test)]
+mod window_dependent_tests {
+    use super::*;
+    use crate::gxpwrite::{write, ContainerSpec, InterpolantSpec, ProgramSpec};
+    use crate::ir::Bank;
+    use crate::usse::asm::{self, Dest};
+
+    fn blob(code: Vec<u64>, interpolants: Vec<InterpolantSpec>) -> Vec<u8> {
+        write(
+            &ProgramSpec::fragment(code)
+                .with_interpolants(interpolants)
+                .with_default_uniform_regs(16)
+                .with_containers(vec![
+                    ContainerSpec { index: 14, base_sa: 0, size_regs: 16 },
+                    ContainerSpec { index: 16, base_sa: 16, size_regs: 4 },
+                ])
+                .with_registers(4, 20, 8),
+        )
+    }
+
+    fn pack_pa(base: u8, swizzle: [u8; 4]) -> u64 {
+        asm::pack(
+            Dest::new(Bank::Output, 0),
+            asm::PackFmt::U8,
+            Bank::PrimaryAttr,
+            base,
+            asm::PackFmt::F32,
+            swizzle,
+            [true; 4],
+            true,
+        )
+        .unwrap()
+    }
+
+    fn position() -> InterpolantSpec {
+        InterpolantSpec { usage: 0xd, registers: 4, half: false }
+    }
+
+    /// POSITION x/y are pixel coordinates: reading them is extent-dependent, reading
+    /// only z (the depth value, swizzle 2222 off the same base) is not. The scan must
+    /// resolve each channel's register, not just the operand base.
+    #[test]
+    fn position_xy_reads_are_window_dependent_but_z_alone_is_not() {
+        assert!(fragment_reads_window_position_or_derivative(&blob(
+            vec![pack_pa(0, [0, 1, 2, 3])],
+            vec![position()],
+        )));
+        assert!(!fragment_reads_window_position_or_derivative(&blob(
+            vec![pack_pa(0, [2, 2, 2, 2])],
+            vec![position()],
+        )));
+    }
+
+    /// A swizzled read whose BASE sits below POSITION still lands on its x/y
+    /// registers: texcoord0 takes pa0..pa3, POSITION pa4..pa7, and a pack off pa2
+    /// with swizzle 2301 reads pa4/pa5 first.
+    #[test]
+    fn a_swizzled_read_reaching_position_xy_is_window_dependent() {
+        let bytes = blob(
+            vec![pack_pa(2, [2, 3, 0, 1])],
+            vec![InterpolantSpec::texcoord(0, 4), position()],
+        );
+        let program = Program::parse(&bytes).expect("authored fragment parses");
+        let position = program
+            .interpolants
+            .iter()
+            .find(|it| it.usage == container::VaryingUsage::Position)
+            .expect("POSITION declared");
+        assert_eq!(position.pa_base, 4, "fixture layout: POSITION after texcoord0");
+        assert!(fragment_reads_window_position_or_derivative(&bytes));
     }
 }
 
