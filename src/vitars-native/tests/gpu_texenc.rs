@@ -384,10 +384,11 @@ fn gpu_mip_filter_matches_the_cpu() {
         return;
     };
     let enc = Transcoder::new(&device);
-    // 24x24 rather than a power of two: an odd level (3x3 -> 1x1) is where the box filter's
-    // edge-clamp rule bites, and it is the rule the two implementations could most easily
-    // disagree about.
-    let (w, h) = (24u32, 24u32);
+    // Neither a power of two: odd levels are where the box filter's area weights bite,
+    // and they are what the two implementations could most easily disagree about.
+    // 24x24 reaches 3x3 -> 1x1 (uniform weights); 28x20 reaches 7x5 -> 3x2, where the
+    // weights are fractional.
+    for (w, h) in [(24u32, 24u32), (28, 20)] {
     let base_format = 0x81u32;
     let tex_type = 3u32;
     let ll = vitars_core::software_rasterizer::level_layout(base_format, tex_type, w, h, 0).unwrap();
@@ -415,8 +416,9 @@ fn gpu_mip_filter_matches_the_cpu() {
     }
     assert_eq!(got.len(), want.len());
     for (i, ((gw, gh, g), (ww, wh, wv))) in got.iter().zip(&want).enumerate() {
-        assert_eq!((gw, gh), (ww, wh), "level {i} dimensions");
-        assert_eq!(g, wv, "level {i} ({ww}x{wh}) differs");
+        assert_eq!((gw, gh), (ww, wh), "{w}x{h} level {i} dimensions");
+        assert_eq!(g, wv, "{w}x{h} level {i} ({ww}x{wh}) differs");
+    }
     }
 }
 

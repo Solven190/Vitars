@@ -1456,19 +1456,65 @@ pub(super) fn report_passthrough_refused(base_format: u32, reason: &'static str)
 
 /// Box-filter one RGBA8 image down by two, for the mip levels a transcode has to invent when
 /// the guest supplied none.
+///
+/// Area-weighted: destination texel `i` on an axis halved
+/// from `src` to `dst` covers `[i*src/dst, (i+1)*src/dst)`,
+/// so on an odd dimension the last row and column count at
+/// their true weight instead of being dropped. The GPU
+/// `halve` shader and `build_mip_chain` are this same
+/// filter, arithmetic for arithmetic.
 pub fn halve_rgba8(w: u32, h: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
     let (dw, dh) = ((w / 2).max(1), (h / 2).max(1));
+    // Source texels one destination texel covers on an axis,
+    // with overlap weights in units of `1/dst` summing to
+    // `src`; at most three, since `src` is `2*dst` or
+    // `2*dst + 1` (or both 1).
+    let gcd = |mut a: u64, mut b: u64| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let spans = |src: u32, dst: u32, i: u32| -> [(u32, u32); 3] {
+        let (src, dst, i) = (u64::from(src), u64::from(dst), u64::from(i));
+        let (lo, hi) = (i * src, (i + 1) * src);
+        let first = lo / dst;
+        // Reduced by the axis gcd, as in `build_mip_chain`:
+        // an even axis weights 1 and 1.
+        let g = gcd(src, dst);
+        std::array::from_fn(|k| {
+            let j = first + k as u64;
+            if j >= src {
+                return (0, 0);
+            }
+            let weight = hi.min((j + 1) * dst).saturating_sub(lo.max(j * dst));
+            (j as u32, (weight / g) as u32)
+        })
+    };
+    let total = (u64::from(w) / gcd(u64::from(w), u64::from(dw)))
+        * (u64::from(h) / gcd(u64::from(h), u64::from(dh)));
+    let all_cols: Vec<_> = (0..dw).map(|x| spans(w, dw, x)).collect();
     let mut dst = vec![0u8; (dw * dh * 4) as usize];
-    for y in 0..dh as usize {
-        for x in 0..dw as usize {
+    for y in 0..dh {
+        let rows = spans(h, dh, y);
+        for x in 0..dw {
+            let cols = all_cols[x as usize];
             for c in 0..4usize {
-                let x0 = (2 * x).min(w as usize - 1);
-                let x1 = (2 * x + 1).min(w as usize - 1);
-                let y0 = (2 * y).min(h as usize - 1);
-                let y1 = (2 * y + 1).min(h as usize - 1);
-                let at = |xx: usize, yy: usize| src[(yy * w as usize + xx) * 4 + c] as u32;
-                dst[(y * dw as usize + x) * 4 + c] =
-                    ((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4) as u8;
+                let mut sum = 0u64;
+                for (yy, wy) in rows {
+                    if wy == 0 {
+                        continue;
+                    }
+                    for (xx, wx) in cols {
+                        if wx == 0 {
+                            continue;
+                        }
+                        let at = src[(yy as usize * w as usize + xx as usize) * 4 + c];
+                        sum += u64::from(at) * u64::from(wx) * u64::from(wy);
+                    }
+                }
+                dst[(y as usize * dw as usize + x as usize) * 4 + c] =
+                    ((sum + total / 2) / total) as u8;
             }
         }
     }

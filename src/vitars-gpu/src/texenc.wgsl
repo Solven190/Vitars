@@ -347,24 +347,60 @@ fn decode_pvrtc(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // Box filter, one destination texel per invocation. `software_rasterizer::halve_rgba8`'s arithmetic exactly:
-// the four covered source texels, clamped on an odd dimension, `(sum + 2) / 4`.
+// area-weighted, destination `i` on an axis halved from `src` to `dst` covers
+// `[i*src/dst, (i+1)*src/dst)`, so the last row and column of an odd level count at
+// their true weight. Weights are overlaps in units of `1/dst`, summing to `src` an
+// axis, reduced by the axis gcd so an even axis weights 1 and 1; at most three
+// source texels an axis. The weighted sum stays in u32 because the transcode
+// scratch caps (96 MiB staged, 24 MiB raw) bound a dispatched level at 2^24
+// texels; raising those caps past that breaks this filter first.
+
+// (first source texel, its weight, next weights) for one destination texel.
+fn halve_gcd(a_in: u32, b_in: u32) -> u32 {
+    var a = a_in;
+    var b = b_in;
+    while (b != 0u) {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    return a;
+}
+
+fn halve_spans(src: u32, dst: u32, i: u32) -> vec4<u32> {
+    let lo = i * src;
+    let hi = (i + 1u) * src;
+    let first = lo / dst;
+    let g = halve_gcd(src, dst);
+    var out = vec4<u32>(first, 0u, 0u, 0u);
+    for (var k = 0u; k < 3u; k++) {
+        let j = first + k;
+        if (j < src) {
+            out[k + 1u] = (min(hi, (j + 1u) * dst) - max(lo, j * dst)) / g;
+        }
+    }
+    return out;
+}
 
 @compute @workgroup_size(8, 8, 1)
 fn halve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
     let y = gid.y;
     if (x >= P.width || y >= P.height) { return; }
-    let x0 = min(2u * x, P.src_width - 1u);
-    let x1 = min(2u * x + 1u, P.src_width - 1u);
-    let y0 = min(2u * y, P.src_height - 1u);
-    let y1 = min(2u * y + 1u, P.src_height - 1u);
-    let s = P.src_word;
-    let a = unpack_rgba(rgba[s + y0 * P.src_width + x0]);
-    let b = unpack_rgba(rgba[s + y0 * P.src_width + x1]);
-    let c = unpack_rgba(rgba[s + y1 * P.src_width + x0]);
-    let d = unpack_rgba(rgba[s + y1 * P.src_width + x1]);
-    let sum = a + b + c + d + vec4<u32>(2u);
-    rgba[P.rgba_word + y * P.width + x] = pack_rgba(sum / vec4<u32>(4u));
+    let cols = halve_spans(P.src_width, P.width, x);
+    let rows = halve_spans(P.src_height, P.height, y);
+    var sum = vec4<u32>(0u);
+    for (var r = 0u; r < 3u; r++) {
+        if (rows[r + 1u] == 0u) { continue; }
+        for (var c = 0u; c < 3u; c++) {
+            if (cols[c + 1u] == 0u) { continue; }
+            let at = P.src_word + (rows.x + r) * P.src_width + cols.x + c;
+            sum += unpack_rgba(rgba[at]) * (cols[c + 1u] * rows[r + 1u]);
+        }
+    }
+    let total = (P.src_width / halve_gcd(P.src_width, P.width))
+        * (P.src_height / halve_gcd(P.src_height, P.height));
+    rgba[P.rgba_word + y * P.width + x] = pack_rgba((sum + vec4<u32>(total / 2u)) / vec4<u32>(total));
 }
 
 // ETC2 encode. A port of `vitars_core::etcenc`, block for block.

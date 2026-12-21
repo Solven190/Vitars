@@ -235,11 +235,62 @@ pub(super) fn make_gxp_sampler(device: &wgpu::Device, filters: u8, u: u32, v: u3
 /// are tabled once: a 2x resolve averages a whole frame, so
 /// a `powf` a channel a texel is not affordable there.
 pub(crate) fn average_rgba8(texels: [[u8; 4]; 4], srgb: bool) -> [u8; 4] {
-    if texels.iter().all(|texel| *texel == texels[0]) {
-        return texels[0];
+    weighted_average_rgba8(&texels.map(|texel| (texel, 1)), 4, srgb)
+}
+
+/// The source texels one destination texel covers on an
+/// axis halved from `src` to `dst`, with exact rational
+/// weights: destination `i` covers `[i*src/dst,
+/// (i+1)*src/dst)`, so a source texel's weight is its
+/// overlap in units of `1/dst` and the weights sum to
+/// `src`. An even axis gives two texels of equal weight;
+/// an odd one spreads the last row or column over the
+/// texels it actually falls in instead of dropping it.
+/// At most three texels, since `src` is `2*dst` or
+/// `2*dst + 1` (or both 1).
+fn axis_spans(src: u32, dst: u32, i: u32) -> [(u32, u32); 3] {
+    let (src, dst, i) = (u64::from(src), u64::from(dst), u64::from(i));
+    let (lo, hi) = (i * src, (i + 1) * src);
+    let first = lo / dst;
+    // Reduced by the axis gcd: an even axis weights 1 and 1,
+    // so its mean is the old four-texel arithmetic exactly,
+    // gamma rounding included.
+    let gcd = axis_gcd(src, dst);
+    std::array::from_fn(|k| {
+        let j = first + k as u64;
+        if j >= src {
+            return (0, 0);
+        }
+        let weight = hi.min((j + 1) * dst).saturating_sub(lo.max(j * dst));
+        (j as u32, (weight / gcd) as u32)
+    })
+}
+
+fn axis_gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// What one axis's reduced span weights sum to.
+fn axis_total(src: u32, dst: u32) -> u32 {
+    (u64::from(src) / axis_gcd(u64::from(src), u64::from(dst))) as u32
+}
+
+/// The rounded weighted mean of RGBA8 texels, weights
+/// summing to `total`; sRGB colour channels average in
+/// linear space as in [`average_rgba8`].
+fn weighted_average_rgba8(texels: &[([u8; 4], u32)], total: u32, srgb: bool) -> [u8; 4] {
+    if texels.iter().all(|(texel, _)| *texel == texels[0].0) {
+        return texels[0].0;
     }
     let plain = |c: usize| {
-        ((texels.iter().map(|texel| u32::from(texel[c])).sum::<u32>() + 2) / 4) as u8
+        let sum: u64 = texels
+            .iter()
+            .map(|(texel, weight)| u64::from(texel[c]) * u64::from(*weight))
+            .sum();
+        ((sum + u64::from(total) / 2) / u64::from(total)) as u8
     };
     if !srgb {
         return [plain(0), plain(1), plain(2), plain(3)];
@@ -267,9 +318,9 @@ pub(crate) fn average_rgba8(texels: [[u8; 4]; 4], srgb: bool) -> [u8; 4] {
     let linear = |c: usize| {
         let mean = texels
             .iter()
-            .map(|texel| tables.decode[texel[c] as usize])
+            .map(|(texel, weight)| tables.decode[texel[c] as usize] * *weight as f32)
             .sum::<f32>()
-            / 4.0;
+            / total as f32;
         tables.encode_from.partition_point(|&from| mean >= from) as u8
     };
     [linear(0), linear(1), linear(2), plain(3)]
@@ -318,22 +369,34 @@ pub(crate) fn build_mip_chain(
             out.resize(dst_start + dw as usize * dh as usize * 4, 0);
             let (head, dst) = out.split_at_mut(dst_start);
             let src = &head[src_start..];
-            for y in 0..dh as usize {
-                for x in 0..dw as usize {
-                    // Average the up-to-four source texels this one covers. On an odd
-                    // dimension the second sample repeats the first, which is the
-                    // ordinary way a box filter handles a non-power-of-two level.
-                    let x0 = (2 * x).min(sw as usize - 1);
-                    let x1 = (2 * x + 1).min(sw as usize - 1);
-                    let y0 = (2 * y).min(sh as usize - 1);
-                    let y1 = (2 * y + 1).min(sh as usize - 1);
-                    let at = |xx: usize, yy: usize| {
-                        let base = (yy * sw as usize + xx) * 4;
-                        [src[base], src[base + 1], src[base + 2], src[base + 3]]
-                    };
-                    let mean = average_rgba8([at(x0, y0), at(x1, y0), at(x0, y1), at(x1, y1)], srgb);
-                    dst[(y * dw as usize + x) * 4..(y * dw as usize + x) * 4 + 4]
-                        .copy_from_slice(&mean);
+            let cols: Vec<_> = (0..dw).map(|x| axis_spans(sw, dw, x)).collect();
+            for y in 0..dh {
+                let rows = axis_spans(sh, dh, y);
+                for x in 0..dw {
+                    // Area-weighted average of the source texels
+                    // this one covers, last row and column of an
+                    // odd level included at their true weight.
+                    let mut texels = [([0u8; 4], 0u32); 9];
+                    let mut n = 0;
+                    for (yy, wy) in rows {
+                        if wy == 0 {
+                            continue;
+                        }
+                        for (xx, wx) in cols[x as usize] {
+                            if wx == 0 {
+                                continue;
+                            }
+                            let base = (yy as usize * sw as usize + xx as usize) * 4;
+                            texels[n] = (
+                                [src[base], src[base + 1], src[base + 2], src[base + 3]],
+                                wx * wy,
+                            );
+                            n += 1;
+                        }
+                    }
+                    let mean = weighted_average_rgba8(&texels[..n], axis_total(sw, dw) * axis_total(sh, dh), srgb);
+                    let at = (y as usize * dw as usize + x as usize) * 4;
+                    dst[at..at + 4].copy_from_slice(&mean);
                 }
             }
             src_start = dst_start;

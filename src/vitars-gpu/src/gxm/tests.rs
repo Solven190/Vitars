@@ -811,6 +811,33 @@ mod mip_gamma_tests {
     }
 
     #[test]
+    fn an_odd_level_averages_its_last_row_and_column() {
+        // 5x1, only the last texel white: level 1 is 2x1 and
+        // its second texel covers [2.5, 5), so the white texel
+        // carries 2/5 of it. Dropping the last column gave 0.
+        let mut level0 = vec![0u8; 5 * 4];
+        level0[16..20].copy_from_slice(&[255, 255, 255, 255]);
+        let (chain, levels) = build_mip_chain(5, 1, 1, &level0, false);
+        assert_eq!(levels, 3);
+        assert_eq!(&chain[20..28], [0, 0, 0, 0, 102, 102, 102, 102]);
+
+        // 3x3, only the corner white: level 1 is the whole
+        // image averaged, 255/9 rounded. Dropping the last
+        // row and column gave 0.
+        let mut level0 = vec![0u8; 3 * 3 * 4];
+        level0[32..36].copy_from_slice(&[255, 255, 255, 255]);
+        let (chain, _) = build_mip_chain(3, 3, 1, &level0, false);
+        assert_eq!(&chain[36..40], [28, 28, 28, 28]);
+
+        // 3x1 gamma, one white of three: a third in linear
+        // space re-encodes to 156, not the byte mean 85.
+        let mut level0 = vec![0u8; 3 * 4];
+        level0[8..12].copy_from_slice(&[255, 255, 255, 255]);
+        let (chain, _) = build_mip_chain(3, 1, 1, &level0, true);
+        assert_eq!(&chain[12..16], [156, 156, 156, 85]);
+    }
+
+    #[test]
     fn an_odd_multi_layer_chain_keeps_its_levels() {
         // 3x5, two layers: levels 3x5, 1x2, 1x1 a layer,
         // each layer filtered from its own level 0.
