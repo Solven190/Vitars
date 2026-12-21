@@ -9,7 +9,10 @@
 //! is chosen rather than guessed.
 //!
 //! Gated on `VITARS_PERF`, cached in a `OnceLock`, so an ordinary run pays one
-//! relaxed atomic load per phase and no clock read at all.
+//! relaxed atomic load per phase and no clock read at all - except the six
+//! draw-cost phases in [`Phase::always_timed`], which are timed on every run:
+//! a device log carries no knob, and those six are the split that decides
+//! whether texture proving can leave `sceGxmDraw` at all.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -305,6 +308,38 @@ pub enum Phase {
 
 impl Phase {
     const COUNT: usize = 63;
+
+    /// The draw-cost phases timed whether or not `VITARS_PERF` is set, in
+    /// report order: the texture miss path, the every-draw binding gate, the
+    /// snapshot compare inside it, the GXP capture, the uniform banks, and
+    /// the snapshot-cache lock wait. Together they split what `sceGxmDraw`
+    /// pays for textures from what it pays for everything else, on a device
+    /// run that sets no knob - the reading that decides whether moving
+    /// texture proving off the guest thread is worth its lock-order cost
+    /// (see `defer_textures`). A handful of clock reads per draw is the
+    /// price; every other phase stays gated.
+    pub fn always_timed() -> [Phase; 6] {
+        [
+            Phase::DrawTextures,
+            Phase::DrawTextureBind,
+            Phase::DrawTextureCompare,
+            Phase::DrawGxpCapture,
+            Phase::DrawUniforms,
+            Phase::SnapsLockWait,
+        ]
+    }
+
+    fn is_always_timed(self) -> bool {
+        matches!(
+            self,
+            Phase::DrawTextures
+                | Phase::DrawTextureBind
+                | Phase::DrawTextureCompare
+                | Phase::DrawGxpCapture
+                | Phase::DrawUniforms
+                | Phase::SnapsLockWait
+        )
+    }
 
     pub(crate) fn index(self) -> usize {
         match self {
@@ -710,7 +745,7 @@ pub fn word_reads(phase: Phase) -> u64 {
 /// clock read would cost more than the thing being counted and would time a branch rather
 /// than any work. A reporter must therefore not filter these out on `ns == 0`.
 pub fn note_hit(phase: Phase) {
-    if enabled() {
+    if enabled() || phase.is_always_timed() {
         HITS[phase.index()].fetch_add(1, Relaxed);
     }
 }
@@ -762,9 +797,10 @@ pub fn time<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
 ///
 /// The counterpart of [`time`] for a region that spans several statements and mutates
 /// its surroundings, where wrapping it in a closure would mean restructuring the code
-/// to measure it. `None` (and no clock read) when timing is off.
+/// to measure it. `None` (and no clock read) when timing is off, unless the
+/// phase is one of [`Phase::always_timed`].
 pub fn scope(phase: Phase) -> Option<Scope> {
-    if !enabled() {
+    if !enabled() && !phase.is_always_timed() {
         return None;
     }
     Some(Scope {
@@ -852,6 +888,17 @@ pub fn read(phase: Phase) -> (u64, u64, u64) {
     )
 }
 
+/// The always-timed phases' cumulative `(phase, ns, entries, bytes)`, in
+/// [`Phase::always_timed`] order. Cumulative, not taken: a frame reporter
+/// differences two snapshots for its window, and the phase table keeps
+/// reading the same counters.
+pub fn always_counters() -> [(Phase, u64, u64, u64); 6] {
+    Phase::always_timed().map(|p| {
+        let (ns, hits, bytes) = read(p);
+        (p, ns, hits, bytes)
+    })
+}
+
 /// The phase table as TEXT, one entry per timed phase, empty when nothing was timed.
 ///
 /// The counters are engine-agnostic, so every host renders the same table from here
@@ -890,7 +937,9 @@ pub fn table() -> Vec<String> {
 /// suspect (the resolver's flip read) was chunked with no effect on the wait (phone 022/023:
 /// 2.02 -> 2.05 ms/f over ~2 contended takes a frame). Every acquisition stores its source
 /// site here; a contended take bills its wait to the site that held the lock when it started
-/// waiting. One relaxed store per take when `VITARS_PERF` is on, nothing when it is off.
+/// waiting. One relaxed store per take, always: `SnapsLockWait` is an
+/// always-timed phase, and a wait that cannot name its holder on a
+/// knob-less device run is only half a counter.
 ///
 /// A site is `file:line`, not a bare line: the takers are spread over several files of
 /// `host/`, and a line number alone names none of them.
@@ -929,9 +978,7 @@ fn site_of(word: usize) -> &'static str {
 
 /// Record that the snapshot lock was just taken at `site` (see [`SNAPS_HOLDER`]).
 pub fn snaps_taken(site: Site) {
-    if enabled() {
-        SNAPS_HOLDER.store(site_word(site), Relaxed);
-    }
+    SNAPS_HOLDER.store(site_word(site), Relaxed);
 }
 
 /// The site holding the snapshot lock right now, read by a take that found it held. Opaque:
@@ -1020,6 +1067,33 @@ mod tests {
         note_bytes(Phase::SceneFold, 1234);
         reset();
         assert_eq!(read(Phase::SceneFold), (0, 0, 0));
+    }
+
+    /// The draw-cost phases a device log must split are timed whether or not
+    /// `VITARS_PERF` is set: a phone run carries no knob, and a phase table
+    /// that only exists under one reads as zero cost where it is paid.
+    /// Every other phase stays gated, so an ordinary run pays clock reads
+    /// only for the named six.
+    #[test]
+    fn draw_phases_are_timed_without_the_perf_knob() {
+        reset();
+        for phase in Phase::always_timed() {
+            drop(scope(phase));
+            assert_eq!(read(phase).1, 1, "{phase:?} not timed unconditionally");
+        }
+        drop(scope(Phase::DrawRecord));
+        if !enabled() {
+            assert_eq!(read(Phase::DrawRecord).1, 0);
+        }
+        // The cumulative snapshot the frame line differences carries the
+        // same six, in the same order.
+        let counters = always_counters();
+        assert_eq!(counters.len(), Phase::always_timed().len());
+        for ((phase, _, hits, _), want) in counters.iter().zip(Phase::always_timed()) {
+            assert_eq!(*phase, want);
+            assert_eq!(*hits, 1);
+        }
+        reset();
     }
 
     /// Every phase has a distinct slot; a duplicated index would silently merge two

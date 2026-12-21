@@ -412,11 +412,9 @@ macro_rules! snaps {
             Err(std::sync::TryLockError::WouldBlock) => {
                 let _w = crate::perf::scope(crate::perf::Phase::SnapsLockWait);
                 // Billed to the line HOLDING it - see `perf::snaps_waited`.
-                let (holder, t0) = if crate::perf::enabled() {
-                    (crate::perf::snaps_holder(), crate::perf::now_ms())
-                } else {
-                    (0, None)
-                };
+                // Unconditional, like the phase: this branch is only reached
+                // on contention, so the clock reads cost nothing uncontended.
+                let (holder, t0) = (crate::perf::snaps_holder(), crate::perf::now_ms());
                 let g = $s
                     .texture_snapshots
                     .lock()

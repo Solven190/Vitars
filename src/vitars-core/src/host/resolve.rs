@@ -121,6 +121,23 @@ pub(super) static RESOLVER_ATTACHED: std::sync::atomic::AtomicBool = std::sync::
 /// `async_flip_resolve` QUEUES its geometry for that worker instead of leaving a boundary for
 /// the presenting worker. Set only once the worker is up - a queued job with nobody to take it
 /// would hold every sync point for ever.
+///
+/// # The lock order an attach must satisfy
+/// Computing a job holds the snapshot-cache lock (in chunks) while reading
+/// guest memory, so the worker's order is snaps -> guest memory. That is
+/// only safe on an engine where no other thread holds guest memory while
+/// reaching for the snapshot cache. The Android engine is NOT such an
+/// engine: a guest resume holds the guest-memory lock for its whole
+/// quantum and dispatches host calls inside it, and a draw's host call
+/// takes the host lock and then the snapshot cache - guest memory -> host
+/// -> snaps. Attaching a resolver there closes the cycle (worker holds
+/// snaps, waits for guest memory; guest holds guest memory, waits for
+/// snaps) and deadlocks on the first contended draw. The present-pipeline
+/// worker is under the same bar, which is why its job must not touch guest
+/// memory at all. Until guest memory is lendable without that lock (or the
+/// resume stops holding it across host calls), texture proving stays in
+/// `sceGxmDraw` on Android and only its counters move - see
+/// `Phase::always_timed`.
 pub fn set_resolver_attached(on: bool) {
     RESOLVER_ATTACHED.store(on, std::sync::atomic::Ordering::SeqCst);
 }

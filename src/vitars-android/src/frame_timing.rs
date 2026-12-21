@@ -146,6 +146,61 @@ pub(crate) fn drain_guest() {
     let _ = take_guest();
     let _ = take_guest_work();
     let _ = take_census();
+    // Re-baseline the draw phases too, so the drained interval is
+    // not charged to the next Vulkan window.
+    *DRAW_PHASE_TOTALS.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(vitars_core::perf::always_counters());
+}
+
+/// Last cumulative draw-phase totals seen, differenced by
+/// [`take_draw_phases`]. The six always-timed phases (texture
+/// miss path, binding gate, snapshot compare, GXP capture,
+/// uniform banks, snapshot-lock wait) are what `sceGxmDraw`
+/// pays inside the guest bucket; without them the guest line
+/// cannot say whether texture proving is worth moving off the
+/// guest thread, and a device run sets no perf knob to ask.
+static DRAW_PHASE_TOTALS: Mutex<Option<[(vitars_core::perf::Phase, u64, u64, u64); 6]>> =
+    Mutex::new(None);
+
+/// The draw phases' `(ns, entries, bytes)` since the last call,
+/// per phase in `always_timed` order.
+fn take_draw_phases() -> [(u64, u64, u64); 6] {
+    let now = vitars_core::perf::always_counters();
+    let mut totals = DRAW_PHASE_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    let deltas = match *totals {
+        Some(last) => std::array::from_fn(|i| {
+            (
+                now[i].1.saturating_sub(last[i].1),
+                now[i].2.saturating_sub(last[i].2),
+                now[i].3.saturating_sub(last[i].3),
+            )
+        }),
+        None => [(0, 0, 0); 6],
+    };
+    *totals = Some(now);
+    deltas
+}
+
+/// Short names for the draw phases, in `always_timed` order.
+const DRAW_PHASE_NAMES: [&str; 6] = ["tex", "bind", "cmp", "gxp", "unif", "snapwait"];
+
+/// The draw-phase segment of the summary line: per present, each
+/// phase's milliseconds and entries, so a phase is read as
+/// ms over entries and never as a bare total. Bytes ride only
+/// where a phase moves them (the compare and the miss path).
+fn draw_phase_segment(phases: &[(u64, u64, u64); 6], presents: f64) -> String {
+    let mut out = String::from("draw phases");
+    for (name, (ns, entries, bytes)) in DRAW_PHASE_NAMES.iter().zip(phases) {
+        out.push_str(&format!(
+            " {name} {:.2}ms/{:.0}",
+            *ns as f64 / 1.0e6 / presents,
+            *entries as f64 / presents,
+        ));
+        if *bytes > 0 {
+            out.push_str(&format!("/{:.0}KB", *bytes as f64 / 1024.0 / presents));
+        }
+    }
+    out
 }
 
 fn take_guest() -> Duration {
@@ -204,6 +259,9 @@ pub(crate) struct FrameTiming {
     join_wait: Duration,
     overlapped: Duration,
     owed_deferred: u32,
+    /// The always-timed draw phases over the window, differenced
+    /// per present by [`take_draw_phases`]: `(ns, entries, bytes)`.
+    draw_phases: [(u64, u64, u64); 6],
 }
 
 impl FrameTiming {
@@ -240,6 +298,11 @@ impl FrameTiming {
     pub(crate) fn record(&mut self, parts: PresentParts) -> Option<String> {
         let guest = take_guest();
         let guest_work = take_guest_work();
+        for (held, delta) in self.draw_phases.iter_mut().zip(take_draw_phases()) {
+            held.0 += delta.0;
+            held.1 += delta.1;
+            held.2 += delta.2;
+        }
         self.presents += 1;
         if parts.retained_skipped {
             self.skipped += 1;
@@ -373,7 +436,11 @@ impl FrameTiming {
             },
             self.owed_deferred,
         );
-        let line = format!("{line}; {}", take_census().format_line(6));
+        let line = format!(
+            "{line}; {}; {}",
+            draw_phase_segment(&self.draw_phases, n),
+            take_census().format_line(6)
+        );
         *self = Self::default();
         Some(line)
     }
@@ -453,6 +520,26 @@ mod tests {
             "{line}"
         );
         assert!(line.contains("cap3mean=2.73"), "{line}");
+        // The draw phases ride every summary line, knob or none:
+        // ms and entries per present, bytes where a phase moves them.
+        assert!(line.contains("draw phases tex "), "{line}");
+        assert!(line.contains(" snapwait "), "{line}");
+        let segment = draw_phase_segment(
+            &[
+                (30_000_000, 300, 3_072_000),
+                (15_000_000, 600, 0),
+                (6_000_000, 900, 30_720_000),
+                (9_000_000, 1_200, 0),
+                (3_000_000, 600, 0),
+                (0, 0, 0),
+            ],
+            30.0,
+        );
+        assert_eq!(
+            segment,
+            "draw phases tex 1.00ms/10/100KB bind 0.50ms/20 cmp 0.20ms/30/1000KB \
+             gxp 0.30ms/40 unif 0.10ms/20 snapwait 0.00ms/0"
+        );
         assert!(timing.record(parts).is_none());
 
         // Retained skips are counted, not fresh.
