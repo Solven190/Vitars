@@ -13,11 +13,14 @@
 //! # What this does
 //! The frame renders into a 960x544 STAGE texture exactly as it rendered into the canvas before
 //! (so every probe, shot and destination-colour read sees the same image), and one full-screen
-//! pass samples it into the device-sized surface: inside a source pixel the output is that
-//! pixel's exact colour, and across the seam between two source pixels it blends over exactly
-//! ONE output pixel - the area-correct answer for a pixel boundary that falls part-way through a
-//! screen pixel. At any scale that is as sharp as the screen can show the console's pixels, and
-//! no column is dropped or doubled.
+//! pass samples it into the device-sized surface. The present filter Settings named decides
+//! the sample: sharp bilinear (the default) keeps a source pixel's exact colour inside it and
+//! blends across the seam between two source pixels over exactly ONE output pixel - the
+//! area-correct answer for a pixel boundary that falls part-way through a screen pixel, as
+//! sharp as the screen can show the console's pixels with no column dropped or doubled.
+//! Bilinear is the plain linear resample, and nearest takes the nearest source texel whole.
+//! The mode rides the uniform beside the extents, the same selection the direct Vulkan
+//! present quad pushes, so both present paths answer the setting alike.
 
 pub struct Scaler {
     pipeline: wgpu::RenderPipeline,
@@ -34,7 +37,7 @@ pub struct Stage {
 }
 
 const SHADER: &str = r#"
-struct U { src: vec2<f32>, dst: vec2<f32>, org: vec2<f32>, pad: vec2<f32> };
+struct U { src: vec2<f32>, dst: vec2<f32>, org: vec2<f32>, mode: vec2<f32> };
 @group(0) @binding(0) var img: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
 @group(0) @binding(2) var<uniform> u: U;
@@ -55,7 +58,16 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   // the seam linearly (one output pixel of blend), elsewhere it sits on a texel centre.
   let seam = floor(t + 0.5);
   let off = clamp((t - seam) / max(d, vec2<f32>(1e-6)), vec2<f32>(-0.5), vec2<f32>(0.5));
-  let uv = (seam + off) / u.src;
+  // Mode 1 is plain bilinear at this pixel's own centre, mode 2
+  // snaps to the centre of the texel the centre falls in (the
+  // linear sampler then returns that texel whole), and mode 0 is
+  // the sharp-bilinear seam sample above.
+  var uv = (seam + off) / u.src;
+  if (u.mode.x > 1.5) {
+    uv = (floor(t) + vec2<f32>(0.5)) / u.src;
+  } else if (u.mode.x > 0.5) {
+    uv = t / u.src;
+  }
   return textureSampleLevel(img, smp, uv, 0.0);
 }
 "#;
@@ -237,14 +249,31 @@ impl Scaler {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         dst: &wgpu::TextureView,
+        rect: (u32, u32, u32, u32),
+    ) {
+        self.encode_rect_filtered(
+            queue,
+            encoder,
+            dst,
+            rect,
+            vitars_platform::knobs::present_filter(),
+        );
+    }
+
+    /// [`Self::encode_rect`] at a named present filter, so the pixel
+    /// tests can prove each mode without touching the process-wide
+    /// knob other tests read.
+    fn encode_rect_filtered(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        dst: &wgpu::TextureView,
         (x, y, dw, dh): (u32, u32, u32, u32),
+        filter: vitars_platform::knobs::PresentFilter,
     ) {
         let Some(stage) = self.stage.as_ref() else { return };
         let (sw, sh) = (stage.texture.width() as f32, stage.texture.height() as f32);
-        let mut u = [0u8; 32];
-        for (i, v) in [sw, sh, dw as f32, dh as f32, x as f32, y as f32, 0.0, 0.0].into_iter().enumerate() {
-            u[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
+        let u = uniform_bytes((sw, sh), (dw, dh), (x, y), filter);
         queue.write_buffer(&self.uniform, 0, &u);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("present-scale"),
@@ -264,6 +293,32 @@ impl Scaler {
         pass.set_bind_group(0, &stage.bind, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+/// The scaler uniform: source extent, destination extent, viewport
+/// origin, and the present filter's mode in the last pair's first
+/// slot, matching the shader's `U`.
+fn uniform_bytes(
+    src: (f32, f32),
+    dst: (u32, u32),
+    org: (u32, u32),
+    filter: vitars_platform::knobs::PresentFilter,
+) -> [u8; 32] {
+    let mut u = [0u8; 32];
+    let values = [
+        src.0,
+        src.1,
+        dst.0 as f32,
+        dst.1 as f32,
+        org.0 as f32,
+        org.1 as f32,
+        filter.mode(),
+        0.0,
+    ];
+    for (i, v) in values.into_iter().enumerate() {
+        u[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    u
 }
 
 /// RGBA8 bytes in `format`'s layout, or `None` for a format with no
@@ -298,8 +353,143 @@ fn stage_bytes(format: wgpu::TextureFormat, rgba: &[u8]) -> Option<std::borrow::
 
 #[cfg(test)]
 mod tests {
-    use super::stage_bytes;
+    use super::{stage_bytes, uniform_bytes, Scaler};
+    use vitars_platform::knobs::PresentFilter;
     use wgpu::TextureFormat as F;
+
+    #[test]
+    fn the_uniform_carries_the_present_filter_mode() {
+        for (filter, mode) in [
+            (PresentFilter::SharpBilinear, 0.0f32),
+            (PresentFilter::Bilinear, 1.0),
+            (PresentFilter::Nearest, 2.0),
+        ] {
+            let u = uniform_bytes((960.0, 544.0), (1920, 1088), (0, 0), filter);
+            let slot = |i: usize| f32::from_le_bytes(u[i * 4..i * 4 + 4].try_into().unwrap());
+            assert_eq!([slot(0), slot(1)], [960.0, 544.0], "{filter:?} source");
+            assert_eq!(slot(6), mode, "{filter:?} mode slot");
+            assert_eq!(slot(7), 0.0, "{filter:?} spare slot stays clear");
+        }
+    }
+
+    /// Each present filter on a real device (lavapipe on the work
+    /// host): a 2x1 black/white stage scaled to 7 output pixels.
+    /// Nearest is pure texels with the step at the seam pixel,
+    /// sharp bilinear blends only that one seam pixel, and plain
+    /// bilinear spreads the blend over several. Hosts with no wgpu
+    /// adapter skip.
+    #[test]
+    fn each_present_filter_scales_the_stage_its_own_way() {
+        let instance = wgpu::Instance::default();
+        let Some(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .ok()
+        else {
+            eprintln!("no GPU adapter - skipping the present filter scale test");
+            return;
+        };
+        let Ok((device, queue)) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("present-filter-test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::default(),
+                trace: wgpu::Trace::Off,
+            },
+        )) else {
+            eprintln!("no GPU device - skipping the present filter scale test");
+            return;
+        };
+        let mut scaler = Scaler::new(&device, F::Rgba8Unorm);
+        scaler.stage(&device, F::Rgba8Unorm, 2, 1);
+        assert!(scaler.upload_rgba(&queue, 2, 1, &[0, 0, 0, 255, 255, 255, 255, 255]));
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("present-filter-target"),
+            size: wgpu::Extent3d { width: 7, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: F::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        // Texture-to-buffer rows are 256-byte aligned.
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("present-filter-readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let scale = |filter: PresentFilter| -> Vec<u8> {
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            scaler.encode_rect_filtered(&queue, &mut encoder, &view, (0, 0, 7, 1), filter);
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d { width: 7, height: 1, depth_or_array_layers: 1 },
+            );
+            queue.submit([encoder.finish()]);
+            readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            let values: Vec<u8> = readback
+                .slice(..)
+                .get_mapped_range()
+                .expect("mapped readback")
+                .chunks_exact(4)
+                .take(7)
+                .map(|texel| {
+                    assert_eq!(
+                        [texel[1], texel[2], texel[3]],
+                        [texel[0], texel[0], 255],
+                        "grey opaque texel"
+                    );
+                    texel[0]
+                })
+                .collect();
+            readback.unmap();
+            values
+        };
+        assert_eq!(
+            scale(PresentFilter::Nearest),
+            [0, 0, 0, 255, 255, 255, 255],
+            "nearest: pure texels, the step at the seam pixel"
+        );
+        let sharp = scale(PresentFilter::SharpBilinear);
+        assert_eq!(&sharp[..3], [0, 0, 0], "sharp interior black: {sharp:?}");
+        assert_eq!(&sharp[4..], [255, 255, 255], "sharp interior white: {sharp:?}");
+        assert!(
+            (120..=136).contains(&sharp[3]),
+            "sharp blends only the seam pixel, near half: {sharp:?}"
+        );
+        let bilinear = scale(PresentFilter::Bilinear);
+        let blended = bilinear
+            .iter()
+            .filter(|value| **value != 0 && **value != 255)
+            .count();
+        assert!(
+            blended >= 3,
+            "bilinear spreads the blend over several pixels: {bilinear:?}"
+        );
+        assert!(
+            bilinear.windows(2).all(|pair| pair[0] <= pair[1]),
+            "one black-to-white transition: {bilinear:?}"
+        );
+    }
 
     #[test]
     fn stage_bytes_converts_rgba_to_the_stage_format() {

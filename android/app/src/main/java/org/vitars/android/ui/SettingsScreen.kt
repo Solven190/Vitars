@@ -104,6 +104,7 @@ fun SettingsScreen(
     )
     val anisotropyOptions = listOf(
         "1" to stringResource(R.string.graphics_native),
+        "2" to stringResource(R.string.texture_filtering_aniso_2),
         "4" to stringResource(R.string.texture_filtering_aniso_4),
         "8" to stringResource(R.string.texture_filtering_aniso_8),
         "16" to stringResource(R.string.texture_filtering_aniso_16)
@@ -111,6 +112,11 @@ fun SettingsScreen(
     val internalResolutionOptions = listOf(
         "native" to stringResource(R.string.graphics_native),
         "double" to stringResource(R.string.internal_resolution_double)
+    )
+    val presentFilterOptions = listOf(
+        "sharp-bilinear" to stringResource(R.string.present_filter_sharp_bilinear),
+        "bilinear" to stringResource(R.string.present_filter_bilinear),
+        "nearest" to stringResource(R.string.present_filter_nearest)
     )
     val scalingOptions = listOf(
         "fit" to stringResource(R.string.scaling_fit),
@@ -190,6 +196,16 @@ fun SettingsScreen(
                     options = scalingOptions,
                     selected = current.scaling,
                     onSelect = { update(current.copy(scaling = it)) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.present_filter)) {
+                SelectionRow(
+                    label = stringResource(R.string.present_filter),
+                    description = stringResource(R.string.present_filter_desc),
+                    valueLabel = presentFilterOptions.firstOrNull { it.first == current.presentFilter }?.second ?: current.presentFilter,
+                    options = presentFilterOptions,
+                    selected = current.presentFilter,
+                    onSelect = { update(current.copy(presentFilter = it)) }
                 )
             },
             SettingRowDef(stringResource(R.string.internal_resolution)) {

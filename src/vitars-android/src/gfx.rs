@@ -85,10 +85,12 @@ pub(crate) fn release_window(window: *mut c_void) {
 /// `Settings.scaling` value the app passes at boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Scaling {
-    /// Largest size that fits, smooth resample.
+    /// Largest size that fits. The present filter decides how the
+    /// picture is resampled into it.
     #[default]
     Fit,
-    /// Largest integer multiple that fits, nearest-neighbour.
+    /// Largest integer multiple that fits, with the present filter
+    /// still deciding the resample.
     Integer,
     /// Fill the screen, ignoring the aspect ratio.
     Stretch,

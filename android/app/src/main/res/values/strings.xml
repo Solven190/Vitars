@@ -14,7 +14,7 @@
     <string name="pause_on_blur">Pause when the app loses focus</string>
     <string name="show_fps">Show FPS</string>
     <string name="vulkan_present">Direct Vulkan presentation</string>
-    <string name="vulkan_present_desc">Draws through Vulkan directly, with automatic fallback if it is unavailable</string>
+    <string name="vulkan_present_desc">Draws through Vulkan directly, with automatic fallback if it is unavailable. Applies when the game restarts.</string>
     <string name="scaling">Scaling</string>
     <string name="scaling_fit">Fit</string>
     <string name="scaling_integer">Integer</string>
@@ -27,6 +27,7 @@
     <string name="anti_aliasing_off">Off</string>
     <string name="texture_filtering">Texture filtering</string>
     <string name="texture_filtering_desc">Native keeps the filtering each game requests. Anisotropic filtering sharpens textures seen at an angle. Applies when the game restarts.</string>
+    <string name="texture_filtering_aniso_2">Anisotropic 2x</string>
     <string name="texture_filtering_aniso_4">Anisotropic 4x</string>
     <string name="texture_filtering_aniso_8">Anisotropic 8x</string>
     <string name="texture_filtering_aniso_16">Anisotropic 16x</string>
@@ -35,6 +36,11 @@
     <string name="internal_resolution">Internal resolution</string>
     <string name="internal_resolution_desc">Native renders at the resolution each game requests. 2x renders the final pass at twice the resolution for sharper edges, at a performance cost. Applies when the game restarts.</string>
     <string name="internal_resolution_double">2x</string>
+    <string name="present_filter">Present filter</string>
+    <string name="present_filter_desc">Sharp bilinear keeps pixels crisp with a soft seam. Bilinear smooths the whole picture. Nearest keeps hard pixel edges. Applies when the game restarts.</string>
+    <string name="present_filter_sharp_bilinear">Sharp bilinear</string>
+    <string name="present_filter_bilinear">Bilinear</string>
+    <string name="present_filter_nearest">Nearest</string>
     <string name="stick_deadzone">Stick dead zone</string>
     <string name="rear_touch">Rear touch panel</string>
     <string name="motion_sensors">Motion sensors</string>

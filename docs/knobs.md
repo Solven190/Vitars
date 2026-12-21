@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-491 knobs.
+492 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -391,6 +391,7 @@ during boot.
 | `VITARS_POOL_SMALL_BUFFERS` | src/vitars-gpu/src/gxm/buffers.rs | A buffer of exactly this size and usage, if one is waiting. |
 | `VITARS_PREPARE_SPLIT` | src/vitars-gpu/src/gxm/prepare.rs | `VITARS_PREPARE_SPLIT=1` asks for them. |
 | `VITARS_PREPOKE` | src/vitars-native/tests/retail_boot_probe.rs | - |
+| `VITARS_PRESENT_FILTER` | src/vitars-frontend/src/settings.rs | - |
 | `VITARS_PSARC` | src/vitars-core/src/hle/io/psarc.rs | Read a REAL archive: `VITARS_PSARC=<path to a .psarc>`, optionally `VITARS_PSARC_FILE=<a path inside it>` to dump the head of one entry. |
 | `VITARS_PSARC_FILE` | src/vitars-core/src/hle/io/psarc.rs | Read a REAL archive: `VITARS_PSARC=<path to a .psarc>`, optionally `VITARS_PSARC_FILE=<a path inside it>` to dump the head of one entry. |
 | `VITARS_PVRTC_DECODE` | src/vitars-core/src/gpu/software_rasterizer/builder.rs | # Why the slow path is kept reachable `VITARS_PVRTC_DECODE=per-texel` forces every PVRTC texture through [`crate::pvrtc::texel`], the oracle the whole-image pass was written against. |

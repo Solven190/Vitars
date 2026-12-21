@@ -155,7 +155,7 @@ pub(super) const RAW_SAMPLER_FLAG: u32 = 0x8000_0000;
 /// dots on a black guard, batter and catcher alike).
 pub(super) const MIP_NEAREST_SAMPLER_FLAG: u32 = 0x4000_0000;
 
-/// Anisotropy level (1/4/8/16) folded into bits 24..29 of a sampler-mode
+/// Anisotropy level (1/2/4/8/16) folded into bits 24..29 of a sampler-mode
 /// key's `u`, so the sampler and bind-group caches cannot reuse a level
 /// Settings has since changed. Zero reads as 1, the device behaviour.
 pub(super) const ANISOTROPY_SAMPLER_SHIFT: u32 = 24;

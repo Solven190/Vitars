@@ -600,6 +600,7 @@ impl Presentation {
                 clear_colour,
                 upload,
                 (texture_width, texture_height),
+                vitars_platform::knobs::present_filter(),
             );
             Ok(())
         });
@@ -711,6 +712,7 @@ impl Presentation {
                 clear_colour,
                 image.image,
                 (image.width, image.height),
+                vitars_platform::knobs::present_filter(),
             );
             Ok(())
         });

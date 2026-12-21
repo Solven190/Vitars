@@ -48,13 +48,16 @@ fn fs_main() -> @location(0) vec4<f32> {
 /// The textured scene's shaders, in the same WGSL form: clip position and
 /// texture coordinate arrive per vertex, and the fragment stage samples
 /// the bound texture, the pieces a GXM textured draw needs beyond the
-/// solid one. Sampling is sharp-bilinear, as the wgpu present scaler
-/// spells it: inside a source texel the output is that texel's exact
-/// colour, and across the seam between two texels it blends over
-/// exactly one output pixel, so the panel picture scaled to the
-/// screen stays crisp without nearest dropping or doubling columns.
-/// The source extent arrives as a push constant (WGSL `immediate`),
-/// and the texels-per-output-pixel footprint comes from the uv
+/// solid one. Sampling follows the present filter Settings named,
+/// as the wgpu present scaler spells it: sharp bilinear (the
+/// default) keeps a source texel's exact colour inside it and
+/// blends across the seam between two texels over exactly one
+/// output pixel, so the panel picture scaled to the screen stays
+/// crisp without nearest dropping or doubling columns; bilinear is
+/// the plain linear resample, and nearest takes the nearest texel
+/// whole. The source extent and the filter mode arrive as a push
+/// constant (WGSL `immediate`), and the texels-per-output-pixel
+/// footprint comes from the uv
 /// derivatives: each source axis takes the length of its texel
 /// coordinate's screen gradient, so a quarter turn or mirror of the
 /// present quad - which exchanges or negates the derivative
@@ -62,7 +65,7 @@ fn fs_main() -> @location(0) vec4<f32> {
 const TEXTURED_WGSL: &str = "
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
-var<immediate> source_size: vec2<f32>;
+var<immediate> params: vec4<f32>;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -79,7 +82,7 @@ fn vs_main(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> Vert
 
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-    let src = max(source_size, vec2<f32>(1.0));
+    let src = max(params.xy, vec2<f32>(1.0));
     // This output pixel's centre in source texel units, and how many
     // texels one output pixel spans along each source axis.
     let texel = uv * src;
@@ -100,8 +103,17 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     // pixel of blend), elsewhere it sits on a texel centre.
     let seam = floor(texel + vec2<f32>(0.5));
     let offset = clamp((texel - seam) / scale, vec2<f32>(-0.5), vec2<f32>(0.5));
-    let sharp_uv = (seam + offset) / src;
-    let c = textureSampleLevel(tex, samp, sharp_uv, 0.0);
+    // Mode 1 is plain bilinear at the quad's own uv, mode 2 snaps
+    // to the centre of the texel this pixel falls in (the linear
+    // sampler then returns that texel whole), and mode 0 is the
+    // sharp-bilinear seam sample above.
+    var sample_uv = (seam + offset) / src;
+    if (params.z > 1.5) {
+        sample_uv = (floor(texel) + vec2<f32>(0.5)) / src;
+    } else if (params.z > 0.5) {
+        sample_uv = uv;
+    }
+    let c = textureSampleLevel(tex, samp, sample_uv, 0.0);
     return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 ";
@@ -1258,9 +1270,11 @@ fn create_descriptor_layout(d: &ash::Device) -> Result<vk::DescriptorSetLayout, 
 }
 
 /// The present quad's sampler: linear both ways, clamped, matching the
-/// wgpu present scaler. The sharp-bilinear fragment stage sits on
-/// texel centres inside a texel and crosses a seam over one output
-/// pixel; the linear sampler is what blends that one pixel.
+/// wgpu present scaler. Every present filter rides it: sharp
+/// bilinear sits on texel centres inside a texel and crosses a seam
+/// over one output pixel, which the linear sampler blends; nearest
+/// snaps to a texel centre, which it returns whole; bilinear samples
+/// the quad's uv as it stands.
 fn create_sampler(d: &ash::Device) -> Result<vk::Sampler, VulkanError> {
     let sampler_info = vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::LINEAR)
@@ -1321,12 +1335,13 @@ fn create_textured_pipeline(
     // SAFETY: module_info and the words it borrows outlive the call.
     res.shader_module = unsafe { d.create_shader_module(&module_info, None) }?;
     let set_layouts = [descriptor_layout];
-    // The fragment stage's source extent, eight bytes every device
-    // carries (the push-constant floor is 128).
+    // The fragment stage's source extent and present filter mode,
+    // sixteen bytes every device carries (the push-constant floor
+    // is 128).
     let push_ranges = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
-        .size(8)];
+        .size(16)];
     let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(&set_layouts)
         .push_constant_ranges(&push_ranges);
@@ -1651,7 +1666,8 @@ impl SceneDraw {
     /// `source` is the extent of the image the descriptor names -
     /// the scene's own texture, or an external final image whose
     /// extent the retained scene's dummy texture does not carry -
-    /// pushed for the sharp-bilinear scaler. The caller ends the
+    /// pushed with `filter`, the present filter Settings named, for
+    /// the present scaler. The caller ends the
     /// command buffer and owns submission; an offscreen caller
     /// records its copy-out after this, a presenting caller leaves
     /// the image ready to present through the pass's final layout.
@@ -1666,6 +1682,7 @@ impl SceneDraw {
         clear_colour: [f32; 4],
         upload: bool,
         source: (u32, u32),
+        filter: vitars_platform::knobs::PresentFilter,
     ) {
         let d = device.handle();
         let texture_range = vk::ImageSubresourceRange {
@@ -1770,15 +1787,12 @@ impl SceneDraw {
                 &[],
             );
             d.cmd_bind_vertex_buffers(command, 0, &[self.res.vertex_buffer], &[0]);
-            let mut source_size = [0u8; 8];
-            source_size[..4].copy_from_slice(&(source.0 as f32).to_ne_bytes());
-            source_size[4..].copy_from_slice(&(source.1 as f32).to_ne_bytes());
             d.cmd_push_constants(
                 command,
                 self.pipeline_layout,
                 vk::ShaderStageFlags::FRAGMENT,
                 0,
-                &source_size,
+                &present_push(source, filter),
             );
             d.cmd_draw(command, self.vertex_count, 1, 0, 0);
             d.cmd_end_render_pass(command);
@@ -1801,6 +1815,7 @@ impl SceneDraw {
         clear_colour: [f32; 4],
         image: vk::Image,
         source: (u32, u32),
+        filter: vitars_platform::knobs::PresentFilter,
     ) {
         let d = device.handle();
         let range = vk::ImageSubresourceRange {
@@ -1849,6 +1864,7 @@ impl SceneDraw {
             clear_colour,
             false,
             source,
+            filter,
         );
         // SAFETY: as above.
         unsafe {
@@ -1870,10 +1886,28 @@ impl SceneDraw {
     }
 }
 
+/// The present quad's push constant: source extent, the present
+/// filter's mode, and a cleared spare slot, matching the fragment
+/// stage's `params`.
+fn present_push(
+    source: (u32, u32),
+    filter: vitars_platform::knobs::PresentFilter,
+) -> [u8; 16] {
+    let mut push = [0u8; 16];
+    for (i, v) in [source.0 as f32, source.1 as f32, filter.mode(), 0.0]
+        .into_iter()
+        .enumerate()
+    {
+        push[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+    }
+    push
+}
+
 /// Draw a textured scene over a `width`×`height` offscreen target and
 /// read the pixels back, row-major, four bytes per texel. Vertices are
 /// drawn in order as triangles from a vertex buffer, sampling the RGBA8
-/// texture (sharp-bilinear, clamped) through the fragment stage, against a
+/// texture (sharp-bilinear, the default present filter, clamped)
+/// through the fragment stage, against a
 /// depth attachment cleared to far and tested less-than with writes on:
 /// a nearer triangle drawn first keeps its texels against a farther one
 /// drawn over it, which is the order a GXM scene's opaque draws rely on.
@@ -1895,6 +1929,35 @@ pub fn draw_textured_scene(
         texture_width,
         texture_height,
         texture_rgba,
+        vitars_platform::knobs::PresentFilter::SharpBilinear,
+    )
+}
+
+/// [`draw_textured_scene`] at a named present filter, so the pixel
+/// tests can prove each mode without touching the process-wide knob
+/// other tests read.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn draw_textured_scene_filtered(
+    device: &Device,
+    width: u32,
+    height: u32,
+    vertices: &[SceneVertex],
+    texture_width: u32,
+    texture_height: u32,
+    texture_rgba: &[u8],
+    filter: vitars_platform::knobs::PresentFilter,
+) -> Result<Vec<u8>, VulkanError> {
+    draw_textured_scene_format(
+        device,
+        width,
+        height,
+        vk::Format::R8G8B8A8_UNORM,
+        vertices,
+        texture_width,
+        texture_height,
+        texture_rgba,
+        filter,
     )
 }
 
@@ -1911,6 +1974,7 @@ fn draw_textured_scene_format(
     texture_width: u32,
     texture_height: u32,
     texture_rgba: &[u8],
+    filter: vitars_platform::knobs::PresentFilter,
 ) -> Result<Vec<u8>, VulkanError> {
     check_scene(
         device,
@@ -2070,6 +2134,7 @@ fn draw_textured_scene_format(
         [0.0, 0.0, 0.0, 0.0],
         true,
         (texture_width, texture_height),
+        filter,
     );
     // SAFETY: recording continues on the live command buffer; the target
     // outlives the submission through the scene and its target.
@@ -2493,6 +2558,114 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_present_push_carries_the_filter_mode() {
+        use vitars_platform::knobs::PresentFilter;
+        for (filter, mode) in [
+            (PresentFilter::SharpBilinear, 0.0f32),
+            (PresentFilter::Bilinear, 1.0),
+            (PresentFilter::Nearest, 2.0),
+        ] {
+            let push = present_push((960, 544), filter);
+            let slot = |i: usize| f32::from_ne_bytes(push[i * 4..i * 4 + 4].try_into().unwrap());
+            assert_eq!([slot(0), slot(1)], [960.0, 544.0], "{filter:?} source");
+            assert_eq!(slot(2), mode, "{filter:?} mode slot");
+            assert_eq!(slot(3), 0.0, "{filter:?} spare slot stays clear");
+        }
+        // The shader the pipeline builds branches on that slot.
+        assert!(TEXTURED_WGSL.contains("params.z > 1.5"), "nearest branch");
+        assert!(TEXTURED_WGSL.contains("params.z > 0.5"), "bilinear branch");
+    }
+
+    /// Each present filter on the host device (lavapipe on the work
+    /// host): a 2x1 black/white picture scaled to 7 output pixels,
+    /// flat and quarter-turned. Nearest is pure texels with the step
+    /// at the seam pixel, sharp bilinear blends only that one seam
+    /// pixel, and plain bilinear spreads the blend over several.
+    /// Hosts without Vulkan skip.
+    #[test]
+    fn each_present_filter_scales_the_present_quad_its_own_way() {
+        use vitars_platform::knobs::PresentFilter;
+        match Device::open() {
+            Ok(device) => {
+                let quad = |turned: bool| {
+                    let corners = [
+                        (-1.0, -1.0, 0.0, 0.0),
+                        (1.0, -1.0, 1.0, 0.0),
+                        (-1.0, 1.0, 0.0, 1.0),
+                        (1.0, -1.0, 1.0, 0.0),
+                        (1.0, 1.0, 1.0, 1.0),
+                        (-1.0, 1.0, 0.0, 1.0),
+                    ];
+                    corners.map(|(x, y, u, v)| SceneVertex {
+                        position: [x, y, 0.5],
+                        uv: if turned { [v, u] } else { [u, v] },
+                    })
+                };
+                let texture = [0, 0, 0, 255, 255, 255, 255, 255];
+                let scale = |filter: PresentFilter, turned: bool| -> Vec<u8> {
+                    let (width, height) = if turned { (1, 7) } else { (7, 1) };
+                    let pixels = draw_textured_scene_filtered(
+                        &device,
+                        width,
+                        height,
+                        &quad(turned),
+                        2,
+                        1,
+                        &texture,
+                        filter,
+                    )
+                    .expect("present filter scene on the host device");
+                    pixels
+                        .chunks_exact(4)
+                        .map(|texel| {
+                            assert_eq!(
+                                [texel[1], texel[2], texel[3]],
+                                [texel[0], texel[0], 255],
+                                "grey opaque texel"
+                            );
+                            texel[0]
+                        })
+                        .collect()
+                };
+                for turned in [false, true] {
+                    assert_eq!(
+                        scale(PresentFilter::Nearest, turned),
+                        [0, 0, 0, 255, 255, 255, 255],
+                        "nearest: pure texels, the step at the seam pixel, turned {turned}"
+                    );
+                    let sharp = scale(PresentFilter::SharpBilinear, turned);
+                    assert_eq!(&sharp[..3], [0, 0, 0], "sharp interior black: {sharp:?}");
+                    assert_eq!(&sharp[4..], [255, 255, 255], "sharp interior white: {sharp:?}");
+                    assert!(
+                        (120..=136).contains(&sharp[3]),
+                        "sharp blends only the seam pixel, near half, turned {turned}: {sharp:?}"
+                    );
+                    let bilinear = scale(PresentFilter::Bilinear, turned);
+                    let blended = bilinear
+                        .iter()
+                        .filter(|value| **value != 0 && **value != 255)
+                        .count();
+                    assert!(
+                        blended >= 3,
+                        "bilinear spreads the blend over several pixels, turned {turned}: {bilinear:?}"
+                    );
+                    assert!(
+                        bilinear.windows(2).all(|pair| pair[0] <= pair[1]),
+                        "one black-to-white transition, turned {turned}: {bilinear:?}"
+                    );
+                }
+            }
+            Err(VulkanError::LoaderUnavailable(why)) => {
+                eprintln!("no usable Vulkan on this host - skipping: {why}");
+            }
+            Err(VulkanError::NoGraphicsDevice) => {
+                eprintln!("Vulkan present but no graphics device - skipping");
+            }
+            Err(other) => panic!("Vulkan device open failed: {other}"),
+        }
+    }
+
     /// Two scenes through one cached pipeline bind the very same
     /// pipeline and own none of it: dropping a scene must not destroy
     /// what the next present still draws through. Hosts without
@@ -2607,6 +2780,7 @@ mod tests {
                     2,
                     1,
                     &texture,
+                    vitars_platform::knobs::PresentFilter::SharpBilinear,
                 )
                 .expect("textured scene into a BGRA target");
                 for texel in pixels.chunks_exact(4) {

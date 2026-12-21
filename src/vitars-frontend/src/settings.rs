@@ -61,10 +61,12 @@ pub enum FullscreenStart {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Scaling {
-    /// Largest size that fits, smooth resample. The default: a phone lays the panel
-    /// out at a non-integer ratio, where nearest-neighbour is uneven.
+    /// Largest size that fits. The default: a phone lays the panel
+    /// out at a non-integer ratio. The present filter decides how
+    /// the picture is resampled into it.
     Fit,
-    /// Largest INTEGER multiple that fits, nearest-neighbour. Crisp on a desktop.
+    /// Largest INTEGER multiple that fits. Crisp on a desktop,
+    /// with the present filter still deciding the resample.
     Integer,
     /// Fill the screen, ignoring the aspect ratio.
     Stretch,
@@ -78,6 +80,23 @@ pub enum AntiAliasing {
     Native,
     /// Force single-sample passes. Faster, rougher edges.
     Off,
+}
+
+/// How the finished picture is filtered in the final scale to the
+/// screen.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresentFilter {
+    /// Exact texel colour inside a source pixel, one output pixel
+    /// of blend across each seam. The default, and the behaviour
+    /// every present had before the setting existed.
+    #[serde(rename = "sharp-bilinear")]
+    SharpBilinear,
+    /// Plain linear resample across the whole picture.
+    #[serde(rename = "bilinear")]
+    Bilinear,
+    /// The nearest source texel, hard edges.
+    #[serde(rename = "nearest")]
+    Nearest,
 }
 
 /// Internal resolution: the guest's own extent, or twice it.
@@ -111,13 +130,15 @@ pub struct Settings {
     pub vulkan_present: bool,
     /// Anti-aliasing, native by default like the device.
     pub anti_aliasing: AntiAliasing,
-    /// Texture anisotropy cap: 1 is the device behaviour, 4/8/16 sharpen
+    /// Texture anisotropy cap: 1 is the device behaviour, 2/4/8/16 sharpen
     /// grazing-angle textures. Anything else reads as 1.
     pub texture_anisotropy: u32,
     /// Match presentation to the screen refresh. On, as the device does.
     pub vsync: bool,
     /// Internal resolution, native by default like the device.
     pub internal_resolution: InternalResolution,
+    /// Present filter, sharp bilinear by default.
+    pub present_filter: PresentFilter,
     /// Whether pressing Play takes over the screen.
     pub fullscreen_on_start: FullscreenStart,
     /// Touch devices: hold the screen in landscape while fullscreen. Off, a
@@ -158,6 +179,7 @@ impl Default for Settings {
             texture_anisotropy: 1,
             vsync: true,
             internal_resolution: InternalResolution::Native,
+            present_filter: PresentFilter::SharpBilinear,
             fullscreen_on_start: FullscreenStart::Auto,
             lock_landscape: true,
             pad: PadSettings::default(),
@@ -252,7 +274,7 @@ impl Settings {
         k.insert(
             "VITARS_TEXTURE_ANISOTROPY".into(),
             match self.texture_anisotropy {
-                4 | 8 | 16 => self.texture_anisotropy.to_string(),
+                2 | 4 | 8 | 16 => self.texture_anisotropy.to_string(),
                 _ => "1".into(),
             },
         );
@@ -280,6 +302,17 @@ impl Settings {
         if self.console_notes {
             k.insert("VITARS_CONSOLE".into(), "1".into());
         }
+        // Always named, every arm, like the rows above: overrides are
+        // process-wide and sticky across titles.
+        k.insert(
+            "VITARS_PRESENT_FILTER".into(),
+            match self.present_filter {
+                PresentFilter::SharpBilinear => "sharp-bilinear",
+                PresentFilter::Bilinear => "bilinear",
+                PresentFilter::Nearest => "nearest",
+            }
+            .into(),
+        );
         for (name, value) in &self.knobs {
             k.insert(name.clone(), value.clone());
         }
@@ -387,25 +420,35 @@ mod tests {
         assert_eq!(d.texture_anisotropy, 1);
         assert!(d.vsync);
         assert_eq!(d.internal_resolution, InternalResolution::Native);
+        assert_eq!(d.present_filter, PresentFilter::SharpBilinear);
         let k = d.run_knobs();
         assert_eq!(k["VITARS_GXM_NO_MULTISAMPLE"], "0");
         assert_eq!(k["VITARS_TEXTURE_ANISOTROPY"], "1");
         assert_eq!(k["VITARS_VSYNC"], "1");
         assert_eq!(k["VITARS_INTERNAL_RESOLUTION"], "1");
+        assert_eq!(k["VITARS_PRESENT_FILTER"], "sharp-bilinear");
         // A record stored before these settings existed gets the defaults.
         let old = Settings::from_value(&json!({ "showFps": true }));
         assert_eq!(old.anti_aliasing, AntiAliasing::Native);
         assert!(old.vsync);
         assert_eq!(old.internal_resolution, InternalResolution::Native);
+        assert_eq!(old.present_filter, PresentFilter::SharpBilinear);
         let off = Settings::from_value(&json!({
             "antiAliasing": "off", "textureAnisotropy": 8, "vsync": false,
-            "internalResolution": "double"
+            "internalResolution": "double", "presentFilter": "nearest"
         }));
         let k = off.run_knobs();
         assert_eq!(k["VITARS_GXM_NO_MULTISAMPLE"], "1");
         assert_eq!(k["VITARS_TEXTURE_ANISOTROPY"], "8");
         assert_eq!(k["VITARS_VSYNC"], "0");
         assert_eq!(k["VITARS_INTERNAL_RESOLUTION"], "2");
+        assert_eq!(k["VITARS_PRESENT_FILTER"], "nearest");
+        let bilinear = Settings::from_value(&json!({
+            "presentFilter": "bilinear", "textureAnisotropy": 2
+        }));
+        assert_eq!(bilinear.present_filter, PresentFilter::Bilinear);
+        assert_eq!(bilinear.run_knobs()["VITARS_PRESENT_FILTER"], "bilinear");
+        assert_eq!(bilinear.run_knobs()["VITARS_TEXTURE_ANISOTROPY"], "2");
         // An unlisted anisotropy level clamps to the device behaviour.
         let odd = Settings::from_value(&json!({ "textureAnisotropy": 3 }));
         assert_eq!(odd.run_knobs()["VITARS_TEXTURE_ANISOTROPY"], "1");

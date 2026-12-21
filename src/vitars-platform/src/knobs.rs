@@ -666,6 +666,10 @@ pub const OVERRIDABLE: &[&str] = &[
     // one instrument here that reads a CLOCK on a path making no WebGPU call - six reads a
     // draw across several hundred draws a frame would move the number they report.
     "VITARS_PREPARE_SPLIT",
+    // Present filter from Settings: `sharp-bilinear` (the default),
+    // `bilinear` or `nearest`, for the final scale to the screen.
+    // Read through `present_filter` below.
+    "VITARS_PRESENT_FILTER",
     // Per-present note for the first N frames: flipped buffers vs scene targets (lib.rs).
     "VITARS_PRESENT_LOG",
     "VITARS_PRESENT_PROBE",
@@ -847,7 +851,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // texture changes). Reachable from the browser because that is where the check costs
     // the most.
     // Texture anisotropy cap from Settings: `1` is the device behaviour,
-    // `4`/`8`/`16` sharpen grazing-angle textures where every filter is
+    // `2`/`4`/`8`/`16` sharpen grazing-angle textures where every filter is
     // linear. Read through `texture_anisotropy` below.
     "VITARS_TEXTURE_ANISOTROPY",
     "VITARS_TEXTURE_CHECK",
@@ -1128,11 +1132,12 @@ pub fn internal_resolution() -> u32 {
         .unwrap_or(1)
 }
 
-/// The texture anisotropy cap: 1 unless Settings named 4, 8 or 16.
+/// The texture anisotropy cap: 1 unless Settings named 2, 4, 8 or 16.
 pub fn texture_anisotropy() -> u32 {
     // Parsed under the lock without cloning: sampler planning asks
     // per bound texture.
     let parse = |v: &str| match v.trim() {
+        "2" => 2,
         "4" => 4,
         "8" => 8,
         "16" => 16,
@@ -1146,6 +1151,63 @@ pub fn texture_anisotropy() -> u32 {
         return parse(v);
     }
     std::env::var("VITARS_TEXTURE_ANISOTROPY").map(|v| parse(&v)).unwrap_or(1)
+}
+
+/// How the finished picture is filtered in the final scale to the
+/// screen. Sharp bilinear is the default and the behaviour every
+/// present had before the setting existed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PresentFilter {
+    /// Exact texel colour inside a source pixel, one output pixel
+    /// of blend across each seam.
+    #[default]
+    SharpBilinear,
+    /// Plain linear resample across the whole picture.
+    Bilinear,
+    /// The nearest source texel, hard edges.
+    Nearest,
+}
+
+impl PresentFilter {
+    /// The Settings/knob spelling; anything else reads as the default.
+    pub fn parse(value: &str) -> PresentFilter {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("bilinear") {
+            PresentFilter::Bilinear
+        } else if value.eq_ignore_ascii_case("nearest") {
+            PresentFilter::Nearest
+        } else {
+            PresentFilter::SharpBilinear
+        }
+    }
+
+    /// The mode the present shaders branch on, pushed or uniformed
+    /// beside the source extent: 0 sharp, 1 bilinear, 2 nearest.
+    pub fn mode(self) -> f32 {
+        match self {
+            PresentFilter::SharpBilinear => 0.0,
+            PresentFilter::Bilinear => 1.0,
+            PresentFilter::Nearest => 2.0,
+        }
+    }
+}
+
+/// The present filter Settings named, sharp bilinear unless it named
+/// bilinear or nearest. Read per present, so both present paths
+/// (direct Vulkan and wgpu) take the same answer; the Settings
+/// screen still applies it at game restart, as it does the other
+/// graphics rows, because a run's knobs are set at boot.
+pub fn present_filter() -> PresentFilter {
+    if let Some(v) = overrides()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get("VITARS_PRESENT_FILTER")
+    {
+        return PresentFilter::parse(v);
+    }
+    std::env::var("VITARS_PRESENT_FILTER")
+        .map(|v| PresentFilter::parse(&v))
+        .unwrap_or_default()
 }
 
 /// Set a knob for this process, for a platform where the environment cannot be.
@@ -1334,6 +1396,33 @@ mod tests {
         let _guard = override_lock();
         set_override("VITARS_GXP_SOLID", "");
         assert!(flag("VITARS_GXP_SOLID"));
+    }
+
+    #[test]
+    fn present_filter_and_anisotropy_read_the_settings_values() {
+        let _guard = override_lock();
+        for (value, want) in [
+            ("sharp-bilinear", PresentFilter::SharpBilinear),
+            ("bilinear", PresentFilter::Bilinear),
+            ("nearest", PresentFilter::Nearest),
+            // An unlisted value keeps the behaviour presents always had.
+            ("cubic", PresentFilter::SharpBilinear),
+            ("", PresentFilter::SharpBilinear),
+        ] {
+            set_override("VITARS_PRESENT_FILTER", value);
+            assert_eq!(present_filter(), want, "{value:?}");
+        }
+        // The shader modes are distinct, sharp at the zero a cleared
+        // push/uniform slot already carries.
+        assert_eq!(PresentFilter::SharpBilinear.mode(), 0.0);
+        assert_eq!(PresentFilter::Bilinear.mode(), 1.0);
+        assert_eq!(PresentFilter::Nearest.mode(), 2.0);
+        set_override("VITARS_PRESENT_FILTER", "sharp-bilinear");
+        for (value, want) in [("1", 1), ("2", 2), ("4", 4), ("8", 8), ("16", 16), ("3", 1)] {
+            set_override("VITARS_TEXTURE_ANISOTROPY", value);
+            assert_eq!(texture_anisotropy(), want, "{value:?}");
+        }
+        set_override("VITARS_TEXTURE_ANISOTROPY", "1");
     }
 
     #[test]

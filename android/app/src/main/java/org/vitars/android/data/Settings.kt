@@ -92,8 +92,9 @@ private fun PadSettings.normalized(): PadSettings = copy(
 
 private val SCALING_VALUES = setOf("fit", "integer", "stretch")
 private val ANTI_ALIASING_VALUES = setOf("native", "off")
-private val ANISOTROPY_VALUES = setOf(1, 4, 8, 16)
+private val ANISOTROPY_VALUES = setOf(1, 2, 4, 8, 16)
 private val INTERNAL_RESOLUTION_VALUES = setOf("native", "double")
+private val PRESENT_FILTER_VALUES = setOf("sharp-bilinear", "bilinear", "nearest")
 
 data class Settings(
     @SerializedName("pauseOnBlur") val pauseOnBlur: Boolean = true,
@@ -104,6 +105,7 @@ data class Settings(
     @SerializedName("textureAnisotropy") val textureAnisotropy: Int = 1,
     @SerializedName("vsync") val vsync: Boolean = true,
     @SerializedName("internalResolution") val internalResolution: String = "native",
+    @SerializedName("presentFilter") val presentFilter: String = "sharp-bilinear",
     @SerializedName("lockLandscape") val lockLandscape: Boolean = true,
     @SerializedName("pad") val pad: PadSettings = PadSettings(),
     @SerializedName("stickDeadzone") val stickDeadzone: Float = 0.14f,
@@ -121,6 +123,7 @@ private fun Settings.normalized(): Settings = copy(
     antiAliasing = if (antiAliasing in ANTI_ALIASING_VALUES) antiAliasing else "native",
     textureAnisotropy = if (textureAnisotropy in ANISOTROPY_VALUES) textureAnisotropy else 1,
     internalResolution = if (internalResolution in INTERNAL_RESOLUTION_VALUES) internalResolution else "native",
+    presentFilter = if (presentFilter in PRESENT_FILTER_VALUES) presentFilter else "sharp-bilinear",
     pad = (pad ?: PadSettings()).normalized(),
     stickDeadzone = stickDeadzone.coerceIn(0f, 0.5f),
     profile = if (profile.isNullOrEmpty()) "default" else profile
