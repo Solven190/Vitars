@@ -647,6 +647,14 @@ pub fn store(ctx: &mut GuestCtx, context: u32, rs: &crate::capture::RenderState)
         rs.front_depth_bias_units as u32,
     );
     w(off::BACK_DEPTH_FUNC, rs.back_depth_func);
+    w(
+        off::BACK_DEPTH_BIAS_FACTOR,
+        rs.back_depth_bias_factor as u32,
+    );
+    w(
+        off::BACK_DEPTH_BIAS_UNITS,
+        rs.back_depth_bias_units as u32,
+    );
     w(off::FRONT_DEPTH_WRITE, rs.front_depth_write);
     w(off::BACK_DEPTH_WRITE, rs.back_depth_write);
     w(
@@ -898,6 +906,8 @@ impl<'a> Block<'a> {
             front_depth_bias_factor: r(off::FRONT_DEPTH_BIAS_FACTOR) as i32,
             front_depth_bias_units: r(off::FRONT_DEPTH_BIAS_UNITS) as i32,
             back_depth_func: r(off::BACK_DEPTH_FUNC),
+            back_depth_bias_factor: r(off::BACK_DEPTH_BIAS_FACTOR) as i32,
+            back_depth_bias_units: r(off::BACK_DEPTH_BIAS_UNITS) as i32,
             front_depth_write: r(off::FRONT_DEPTH_WRITE),
             back_depth_write: r(off::BACK_DEPTH_WRITE),
             front_fragment_program_enable: r(off::FRONT_FRAGMENT_PROGRAM_ENABLE),
@@ -1355,7 +1365,11 @@ mod tests {
         rs.cull_mode = 0x11;
         rs.two_sided = 0x12;
         rs.front_depth_func = 0x13;
+        rs.front_depth_bias_factor = -0x31;
+        rs.front_depth_bias_units = 0x32;
         rs.back_depth_func = 0x14;
+        rs.back_depth_bias_factor = -0x33;
+        rs.back_depth_bias_units = 0x34;
         rs.front_depth_write = 0x15;
         rs.back_depth_write = 0x16;
         rs.front_fragment_program_enable = 0x17;

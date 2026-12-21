@@ -2065,3 +2065,92 @@ fn internal_resolution_stays_native_for_position_and_derivatives() {
         "explicit derivative stays native"
     );
 }
+
+/// The face passes the builder emits for a two-sided draw
+/// whose back depth and fragment state diverge: each pass
+/// is culled to its own face and carries that face's
+/// state, so a back triangle the front depth function
+/// would reject still paints, and a back triangle whose
+/// fragment program is disabled paints nothing. Hosts
+/// without Vulkan skip.
+#[test]
+fn two_sided_face_passes_apply_each_face_state() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // Both windings of the authored triangle in one draw,
+    // as a double-sided mesh submits them.
+    let both_windings = |d: &mut GxmDraw| {
+        d.space = DrawSpace::Mvp([0.0; 16]);
+        let gxp = d.gxp.as_mut().expect("gxp");
+        gxp.indices = [0u32, 1, 2, 0, 2, 1]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<_>>()
+            .into();
+        gxp.index_count = 6;
+    };
+    // Front depth NEVER, back depth ALWAYS: only the back
+    // pass paints. Under the front state alone the whole
+    // draw would stay black.
+    let mut front = draw([1.0, 0.0, 0.0, 1.0]);
+    both_windings(&mut front);
+    {
+        let gxp = front.gxp.as_mut().expect("gxp");
+        gxp.cull_mode = 1;
+        gxp.depth_func = 0;
+    }
+    let mut back = draw([1.0, 0.0, 0.0, 1.0]);
+    both_windings(&mut back);
+    {
+        let gxp = back.gxp.as_mut().expect("gxp");
+        gxp.cull_mode = 2;
+        gxp.depth_func = 7 << 22;
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![front, back]), clear)
+            .expect("back depth scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+    // Front fragment enabled, back fragment disabled, back
+    // geometry only: nothing paints. Under the front state
+    // alone the back triangle would paint red.
+    let mut front = draw([1.0, 0.0, 0.0, 1.0]);
+    both_windings(&mut front);
+    front.gxp.as_mut().expect("gxp").cull_mode = 1;
+    let mut back = draw([1.0, 0.0, 0.0, 1.0]);
+    both_windings(&mut back);
+    {
+        let gxp = back.gxp.as_mut().expect("gxp");
+        gxp.cull_mode = 2;
+        gxp.fragment_program_enabled = false;
+    }
+    // Keep only the back triangle in both passes.
+    for d in [&mut front, &mut back] {
+        let gxp = d.gxp.as_mut().expect("gxp");
+        gxp.indices = [0u32, 2, 1]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<_>>()
+            .into();
+        gxp.index_count = 3;
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![front, back]), clear)
+            .expect("back fragment scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [0, 0, 0, 255]);
+}

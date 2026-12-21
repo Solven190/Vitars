@@ -56,7 +56,8 @@ use std::sync::Arc;
 /// added each texture's DECLARED mip count (`BoundTexture::declared_levels`) beside the
 /// snapshotted one - a replay that only knew the snapshot would generate no chain for a
 /// texture the guest declared levels for, which is the live bug this field exists to fix.
-const MAGIC: &[u8; 8] = b"VSCAPS\x00\x07";
+/// Version 8 added the back-face depth bias pair to the render state block.
+const MAGIC: &[u8; 8] = b"VSCAPS\x00\x08";
 
 /// What a capsule cannot answer. Printed by the replay tool every time - a limitation nobody
 /// reads is a limitation nobody applies.
@@ -339,8 +340,10 @@ fn w_state(o: &mut impl Write, s: &RenderState) -> io::Result<()> {
     }
     w_i32(o, s.front_depth_bias_factor)?;
     w_i32(o, s.front_depth_bias_units)?;
+    w_u32(o, s.back_depth_func)?;
+    w_i32(o, s.back_depth_bias_factor)?;
+    w_i32(o, s.back_depth_bias_units)?;
     for v in [
-        s.back_depth_func,
         s.front_depth_write,
         s.back_depth_write,
         s.front_fragment_program_enable,
@@ -388,6 +391,8 @@ fn r_state(i: &mut impl Read) -> io::Result<RenderState> {
     s.front_depth_bias_factor = r_i32(i)?;
     s.front_depth_bias_units = r_i32(i)?;
     s.back_depth_func = r_u32(i)?;
+    s.back_depth_bias_factor = r_i32(i)?;
+    s.back_depth_bias_units = r_i32(i)?;
     s.front_depth_write = r_u32(i)?;
     s.back_depth_write = r_u32(i)?;
     s.front_fragment_program_enable = r_u32(i)?;
@@ -659,9 +664,10 @@ impl Capsule {
 /// Version 2: the draw record grew with `VSCAPS` version 4; 4 (slim 5) with version 5.
 /// 6 (slim 7) with version 6. 8 (slim 9): a depth surface carries its split LOAD address.
 /// 10 (slim 11): the draw record grew with `VSCAPS` version 7.
-const FRAME_MAGIC: &[u8; 8] = b"VSFRAM\x00\x0a";
+/// 12 (slim 13): the draw record grew with `VSCAPS` version 8.
+const FRAME_MAGIC: &[u8; 8] = b"VSFRAM\x00\x0c";
 /// The same frame body with every large byte field deduplicated - see [`SLIM_MIN`].
-const FRAME_MAGIC_SLIM: &[u8; 8] = b"VSFRAM\x00\x0b";
+const FRAME_MAGIC_SLIM: &[u8; 8] = b"VSFRAM\x00\x0d";
 /// Versions 6 and 7: the same body without the depth load address, still read (as zero - the
 /// scene loads depth from where it stores it).
 const FRAME_MAGIC_V6: &[u8; 8] = b"VSFRAM\x00\x06";
@@ -986,6 +992,8 @@ mod tests {
         state.front_depth_func = 3;
         state.front_depth_bias_factor = -4;
         state.front_depth_bias_units = 7;
+        state.back_depth_bias_factor = -9;
+        state.back_depth_bias_units = 11;
         state.viewport = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         state.region_clip_mode = 0xC000_0000;
         state.region_clip = [9, 8, 7, 6];

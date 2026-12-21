@@ -2,7 +2,7 @@
 //! measurements, kept as evidence; there is no browser host.
 
 use super::*;
-use crate::capture::{BoundTexture, Draw, Scene};
+use crate::capture::{BoundTexture, Draw, RenderState, Scene};
 
 use std::sync::Arc;
 use vitars_platform::gpu::{
@@ -17,6 +17,50 @@ pub(super) fn to_draw_space(space: &Space) -> DrawSpace {
         Space::Mvp(m) => DrawSpace::Mvp(*m),
         Space::Ndc => DrawSpace::Ndc,
         Space::Pixel => DrawSpace::Pixel,
+    }
+}
+
+/// Rewrite one built draw to a single face's state: the
+/// face's depth function, write, bias and fragment enable,
+/// its stencil words on both faces (the pass is culled to
+/// that face, so the other face's words never apply), and
+/// two-sided off. See `silent_state::back_face_plan`.
+fn apply_face_state(draw: &mut GxmDraw, state: &RenderState, back: bool, cull_mode: u32) {
+    let stencil = if back {
+        let mut words = draw.stencil;
+        words[..7].copy_from_slice(&draw.stencil[7..]);
+        words
+    } else {
+        let mut words = draw.stencil;
+        words[7..].copy_from_slice(&draw.stencil[..7]);
+        words
+    };
+    draw.stencil = stencil;
+    draw.two_sided = false;
+    draw.opaque = matches!(draw.space, DrawSpace::Mvp(_))
+        && (if back {
+            state.back_depth_write
+        } else {
+            state.front_depth_write
+        }) != SCE_GXM_DEPTH_WRITE_DISABLED;
+    if let Some(gxp) = draw.gxp.as_mut() {
+        gxp.cull_mode = cull_mode;
+        gxp.stencil = stencil;
+        gxp.two_sided = false;
+        gxp.blend = !draw.opaque;
+        if back {
+            gxp.depth_write = state.back_depth_write != SCE_GXM_DEPTH_WRITE_DISABLED;
+            gxp.depth_func = state.back_depth_func;
+            gxp.depth_bias = (state.back_depth_bias_factor, state.back_depth_bias_units);
+            gxp.fragment_program_enabled =
+                state.back_fragment_program_enable != SCE_GXM_FRAGMENT_PROGRAM_DISABLED;
+        } else {
+            gxp.depth_write = state.front_depth_write != SCE_GXM_DEPTH_WRITE_DISABLED;
+            gxp.depth_func = state.front_depth_func;
+            gxp.depth_bias = (state.front_depth_bias_factor, state.front_depth_bias_units);
+            gxp.fragment_program_enabled =
+                state.front_fragment_program_enable != SCE_GXM_FRAGMENT_PROGRAM_DISABLED;
+        }
     }
 }
 
@@ -1976,6 +2020,21 @@ impl RenderSceneBuilder {
             } else {
                 SCE_GXM_CULL_NONE
             };
+            // How this draw's back-face state is spelled
+            // under two-sided rendering. See `silent_state`.
+            let face_plan = super::silent_state::back_face_plan(
+                &d.render_state,
+                mvp.is_some(),
+                d.primitive,
+                !d.vprog.is_empty(),
+            );
+            // The depth range reads either face's write
+            // under a split or back-only plan.
+            let range_opaque = super::silent_state::depth_range_opaque(
+                &d.render_state,
+                face_plan,
+                mvp.is_some(),
+            );
 
             // ...and if the fixed-function form will not be used, the ONLY thing the per-vertex walk still produces is
             // the opaque depth RANGE, which the recompiled path maps its clip depth
@@ -1988,9 +2047,9 @@ impl RenderSceneBuilder {
             // at the top of this function. `VITARS_DRAW_STATS` also walks inline, because
             // it reports each draw's OWN span and the second pass does not keep those
             // apart; that only affects a diagnostic run.
-            let need_depth_range = opaque && mvp.is_some() && (zfix_range || stats);
+            let need_depth_range = range_opaque && mvp.is_some() && (zfix_range || stats);
             let walk = fixed_function || need_depth_range;
-            if opaque && mvp.is_some() {
+            if range_opaque && mvp.is_some() {
                 if fixed_function {
                     // This draw's own fixed-function pipeline maps its depth through the
                     // range, so the scene has a reader. (It also walks, just below, so its
@@ -2093,7 +2152,7 @@ impl RenderSceneBuilder {
                 // Accumulate the visible opaque depth range (post-divide c.z/c.w over
                 // on-screen vertices) so the GPU can linearly normalize depth into [0,1]
                 // at full precision - see `RenderScene::depth_min`/`depth_scale`.
-                if opaque && let Some(m) = mvp {
+                if range_opaque && let Some(m) = mvp {
                     let c = transform(&m, v.pos[0], v.pos[1], v.pos[2]);
                     if c[3] > 1e-4 {
                         let (nx, ny, depth) = (c[0] / c[3], c[1] / c[3], -1.0 / c[3]);
@@ -2114,6 +2173,13 @@ impl RenderSceneBuilder {
             // pixel-faithful twin with one cull-free pipeline and no per-draw facing state.
             let mut indices =
                 Vec::with_capacity(if fixed_function { tri_count * 3 * 4 } else { 0 });
+            // A split draw's back-face triangles, for the
+            // fixed-function representation: the recompiled
+            // passes cull on the GPU, but a fallback draw
+            // has no facing state, so its indices are
+            // separated here by the same winding test.
+            let mut back_indices = (face_plan == super::silent_state::BackFacePlan::Split)
+                .then(|| Vec::with_capacity(if fixed_function { tri_count * 3 * 4 } else { 0 }));
             for t in 0..tri_count {
                 if !fixed_function {
                     break;
@@ -2125,9 +2191,23 @@ impl RenderSceneBuilder {
                             [Some(a), Some(b), Some(c)] => [a, b, c],
                             _ => continue, // a vertex is behind the eye - drop the triangle
                         };
-                    if cull_mode != SCE_GXM_CULL_NONE
-                        && cull_backface(edge(&s[0], &s[1], &s[2]), cull_mode)
-                    {
+                    let area = edge(&s[0], &s[1], &s[2]);
+                    if let Some(back) = back_indices.as_mut() {
+                        // Guest CW culls back faces, so a
+                        // triangle it culls is a back face;
+                        // a degenerate triangle covers
+                        // nothing and rides the front pass.
+                        let target = if cull_backface(area, SCE_GXM_CULL_CW) {
+                            back
+                        } else {
+                            &mut indices
+                        };
+                        for k in vs {
+                            target.extend_from_slice(&(k as u32).to_le_bytes());
+                        }
+                        continue;
+                    }
+                    if cull_mode != SCE_GXM_CULL_NONE && cull_backface(area, cull_mode) {
                         continue;
                     }
                 }
@@ -2136,7 +2216,7 @@ impl RenderSceneBuilder {
                 }
             }
             let index_count = (indices.len() / 4) as u32;
-            if stats && opaque && draw_dmax >= draw_dmin {
+            if stats && range_opaque && draw_dmax >= draw_dmin {
                 println!(
                     "draw {di:>3}: tris={tri_count:<5} depth [{draw_dmin:.9}, {draw_dmax:.9}] func={:#x} write={:#x} cull={:#x}",
                     d.render_state.front_depth_func,
@@ -2374,12 +2454,13 @@ impl RenderSceneBuilder {
             // nothing. See `silent_state`.
             self.silent_state.count_draw(
                 &d.render_state,
+                face_plan != super::silent_state::BackFacePlan::Unapplied,
                 d.textures
                     .iter()
                     .chain(d.vertex_textures.iter())
                     .map(|t| (t.u_addr_mode, t.v_addr_mode)),
             );
-            draws.push(GxmDraw {
+            let mut built_draw = GxmDraw {
                 space: to_draw_space(&interp.space),
                 vertices,
                 indices,
@@ -2421,7 +2502,31 @@ impl RenderSceneBuilder {
                     ]
                 },
                 two_sided: d.render_state.two_sided != 0,
-            });
+            };
+            // Spell the back-face state the plan decided:
+            // one front draw, one back draw, or a pass per
+            // face in submission order. Splitting reorders
+            // front triangles ahead of back ones within the
+            // draw; depth, stencil and blend between the
+            // two faces of one draw are the residual that
+            // ordering can move.
+            match face_plan {
+                super::silent_state::BackFacePlan::Front
+                | super::silent_state::BackFacePlan::Unapplied => draws.push(built_draw),
+                super::silent_state::BackFacePlan::Back => {
+                    apply_face_state(&mut built_draw, &d.render_state, true, SCE_GXM_CULL_CCW);
+                    draws.push(built_draw);
+                }
+                super::silent_state::BackFacePlan::Split => {
+                    let mut back_draw = built_draw.clone();
+                    apply_face_state(&mut built_draw, &d.render_state, false, SCE_GXM_CULL_CW);
+                    apply_face_state(&mut back_draw, &d.render_state, true, SCE_GXM_CULL_CCW);
+                    back_draw.indices = back_indices.take().unwrap_or_default();
+                    back_draw.index_count = (back_draw.indices.len() / 4) as u32;
+                    draws.push(built_draw);
+                    draws.push(back_draw);
+                }
+            }
         }
         // PASS TWO: a reader turned up, so the opaque MVP draws the main loop stepped over
         // still have to contribute. On a fully-recompiled scene `range_has_reader` is false

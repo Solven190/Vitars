@@ -66,6 +66,10 @@ pub struct RenderState {
     pub front_depth_bias_factor: i32,
     pub front_depth_bias_units: i32,
     pub back_depth_func: u32,
+    /// `sceGxmSetBackDepthBias(context, factor, units)`: the back-face
+    /// counterpart of the front bias pair above.
+    pub back_depth_bias_factor: i32,
+    pub back_depth_bias_units: i32,
     pub front_depth_write: u32,
     pub back_depth_write: u32,
     pub front_fragment_program_enable: u32,
@@ -116,6 +120,8 @@ impl Default for RenderState {
             front_depth_bias_factor: 0,    // no polygon offset
             front_depth_bias_units: 0,
             back_depth_func: 0x00C0_0000, // SCE_GXM_DEPTH_FUNC_LESS_EQUAL
+            back_depth_bias_factor: 0,    // no polygon offset
+            back_depth_bias_units: 0,
             front_depth_write: 0x0000_0000, // SCE_GXM_DEPTH_WRITE_ENABLED
             back_depth_write: 0x0000_0000, // SCE_GXM_DEPTH_WRITE_ENABLED
             front_fragment_program_enable: 0x0, // SCE_GXM_FRAGMENT_PROGRAM_ENABLED

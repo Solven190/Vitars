@@ -296,6 +296,78 @@ mod geometry_tests {
     }
 
     #[test]
+    fn two_sided_back_state_splits_into_face_passes() {
+        // Front faces never pass depth and write no colour; back
+        // faces always pass and shade. One draw carrying only the
+        // front state renders the back triangles wrong.
+        let mesh = [
+            [-2.0, -2.0, 0.0],
+            [2.0, -2.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [-2.0, 2.0, 0.0],
+        ];
+        let mut mvp = [0f32; 16];
+        mvp[0] = 1.0;
+        mvp[5] = 1.0;
+        mvp[10] = 1.0;
+        mvp[15] = 1.0;
+        let mut d = located_draw([0.0; 3], &mesh, mvp);
+        d.indices = [0u16, 1, 2, 0, 2, 1]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<u8>>()
+            .into();
+        d.index_count = 6;
+        d.vprog = Arc::from(&[1u8][..]);
+        d.fprog = Arc::from(&[1u8][..]);
+        {
+            let rs = std::sync::Arc::make_mut(&mut d.render_state);
+            rs.two_sided = 1;
+            rs.cull_mode = 0;
+            rs.front_depth_func = 0; // NEVER
+            rs.back_depth_func = 7 << 22; // ALWAYS
+            rs.front_depth_write = SCE_GXM_DEPTH_WRITE_DISABLED;
+            rs.back_depth_write = 0;
+            rs.front_fragment_program_enable = SCE_GXM_FRAGMENT_PROGRAM_DISABLED;
+            rs.back_fragment_program_enable = 0;
+            rs.front_stencil_ref = 3;
+            rs.back_stencil_ref = 5;
+        }
+        let scene = Scene {
+            completed_early: false,
+            notifications: [None; 2],
+            deferred_id: 0,
+            precompile: Default::default(),
+            color: None,
+            depth: None,
+            multisample: 0,
+            target_extent: None,
+            draws: vec![d],
+        };
+        let built = RenderSceneBuilder::new().build(&scene);
+        assert_eq!(built.draws.len(), 2, "one pass per face");
+        let (front, back) = (&built.draws[0], &built.draws[1]);
+        let fg = front.gxp.as_ref().expect("front gxp");
+        let bg = back.gxp.as_ref().expect("back gxp");
+        assert_eq!(
+            (fg.cull_mode, fg.depth_func, fg.depth_write, fg.fragment_program_enabled),
+            (1, 0, false, false),
+            "front pass keeps front faces under front state"
+        );
+        assert_eq!(
+            (bg.cull_mode, bg.depth_func, bg.depth_write, bg.fragment_program_enabled),
+            (2, 7 << 22, true, true),
+            "back pass keeps back faces under back state"
+        );
+        assert!(!front.two_sided && !back.two_sided);
+        assert_eq!(front.stencil[6], 3);
+        assert_eq!(front.stencil[13], 3, "front stencil on both faces");
+        assert_eq!(back.stencil[6], 5, "back stencil on both faces");
+        assert_eq!(back.stencil[13], 5);
+        assert!(!front.opaque && back.opaque, "opaque follows face depth write");
+    }
+
+    #[test]
     fn locate_groups_draws_by_placement_and_projects_them() {
         // An MVP that just translates z into w, so a vertex at z=1 lands at the centre
         // of the raster: the projection is exercised without inventing a camera.

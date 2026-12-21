@@ -44,8 +44,7 @@ pub(in crate::vita) fn set_front_depth_func(
 /// void sceGxmSetBackDepthBias(SceGxmContext *context, int factor, int units)
 ///
 /// The two-sided counterpart of [`set_front_depth_bias`], recorded like the rest of the
-/// back-face state. The renderer draws every face with the FRONT depth state today (see
-/// `software_rasterizer.rs`'s `depth_bias`), two-sided or not.
+/// back-face state and applied to back faces under two-sided rendering.
 #[hostcall]
 pub(in crate::vita) fn set_back_depth_bias(ctx: &mut GuestCtx, _st: &mut VitaState, context: u32, factor: i32, units: i32) -> i32 {
     gxmctx::set(ctx, context, gxmctx::off::BACK_DEPTH_BIAS_FACTOR, factor as u32);
