@@ -75,6 +75,12 @@ pub(super) fn tex_key(t: &BoundTexture) -> u64 {
     mix((t.mag_filter as u64) << 32 | t.min_filter as u64);
     mix((t.u_addr_mode as u64) << 32 | t.v_addr_mode as u64);
     mix(t.lod_min as u64);
+    // The DECLARED mip count and the mip filter, for the same reason: the cached
+    // `GxmTexture` carries both to the renderer, where the declaration decides whether a
+    // chain is generated and how far it runs. Two bindings of one image differing only in
+    // declared levels - a level-0 snapshot either way, on a backend with no compressed
+    // consumer - must not share the first binding's chain decision.
+    mix((t.declared_levels as u64) << 32 | t.mip_filter as u64);
     // GAMMA belongs here for the same reason: it does not change the decoded bytes, but it
     // changes the FORMAT they are uploaded through (sRGB decodes on fetch), so two bindings of
     // one image differing only in gamma must not share a cache entry.
@@ -162,6 +168,7 @@ pub(super) fn tex_slot_key(t: &BoundTexture) -> u64 {
         (t.mag_filter as u64) << 32 | t.min_filter as u64,
         (t.u_addr_mode as u64) << 32 | t.v_addr_mode as u64,
         t.gamma as u64,
+        (t.declared_levels as u64) << 32 | t.mip_filter as u64,
     ] {
         h ^= v;
         h = h.wrapping_mul(0x0000_0100_0000_01B3);
@@ -1635,9 +1642,12 @@ impl RenderSceneBuilder {
                     data: t.pixels.clone(),
                 }
             }),
-            // The guest's own mip declaration, so the uploader can read it rather than assume a
-            // chain - see `GxmTexture::levels`.
-            levels: t.levels,
+            // The guest's own mip DECLARATION, so the uploader can read it rather than assume
+            // a chain - see `GxmTexture::levels`. Not `t.levels`: that is how much of the
+            // chain the snapshot holds, which is level 0 alone whenever no compressed
+            // consumer could ship the guest's blocks, and feeding it here is what made
+            // every generated chain on that backend dead.
+            levels: t.declared_levels,
             mip_filter: t.mip_filter,
             base_format: t.base_format,
             swizzle: t.swizzle,

@@ -452,10 +452,18 @@ pub(super) struct TextureTemplate {
     pub(super) height: u32,
     pub(super) stride: u32,
     pub(super) faces: u32,
-    /// Bytes one face occupies including `levels` mip levels, and the whole snapshot's length.
+    /// Bytes from one face to the next in the snapshot. For a cube that is the guest's own
+    /// face stride, chain space included, whether or not the chain is snapshotted.
     pub(super) face_bytes: u32,
     pub(super) read_len: u32,
-    pub(super) levels: u32,
+    /// Mip levels the GUEST declares, counting level 0, clamped to the size - parsed
+    /// unconditionally. This is sampler state: it tells the renderer whether to generate
+    /// a chain and where that chain stops, so it must survive a level-0 snapshot.
+    pub(super) declared_levels: u32,
+    /// Mip levels the snapshot actually reads, counting level 0. The whole declared chain
+    /// only when a compressed consumer can ship the guest's own blocks; otherwise level 0
+    /// alone, because the chain bytes would be re-compared every scene for no reader.
+    pub(super) snapshot_levels: u32,
     /// The same two if the chain read comes up short and the texture falls back to level 0 -
     /// precomputed here so the fallback costs no arithmetic either.
     pub(super) level0_bytes: u32,

@@ -290,6 +290,9 @@ pub fn level_view(t: &BoundTexture, face: u32, level: u32) -> Option<BoundTextur
         faces: 1,
         face_bytes: l.bytes,
         levels: 1,
+        // One level presented as its own texture declares one level, whatever the
+        // chain it was cut from declared.
+        declared_levels: 1,
         pixels: Arc::from(&t.pixels[off..end]),
         ..t.clone()
     })
@@ -599,6 +602,9 @@ pub(super) fn passthrough_source(t: &BoundTexture) -> Option<CompressedUpload> {
     // hardware IS interpolating between levels, so dropping to level 0 is the "distant road
     // reads as white speckle" failure ([[vitars-textures-need-mips]]).
     let full_chain = max_mip_levels(t.width, t.height);
+    // Judged on the SNAPSHOTTED levels (`t.levels`), not the declared ones: what a
+    // passthrough ships is the snapshot, so a declared chain the snapshot does not hold
+    // (its read came up short) is still level 0 alone on the wire.
     if t.levels < 2 && full_chain > 1 && t.mip_filter != 0 {
         return why(
             "the guest declares no mip chain for it yet asks the hardware to FILTER between \
@@ -680,11 +686,19 @@ pub(super) fn passthrough_source(t: &BoundTexture) -> Option<CompressedUpload> {
 /// say. The same rule the CPU upload applies (`mips_for_texture` in the platform's GXM caches,
 /// whose comment carries the measurement); `VITARS_GXP_MIPS_GUEST_LEVELS=0` is the arm back
 /// for both.
+///
+/// Judged on the DECLARED levels: the snapshot holds level 0 alone whenever no compressed
+/// consumer could ship the guest's chain, and reading the snapshot here made the expansion
+/// single-level for exactly the textures whose declaration asked for a chain.
 pub(super) fn expanded_levels(t: &BoundTexture, w: u32, h: u32) -> u32 {
     static GUEST_LEVELS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let rule = *GUEST_LEVELS
         .get_or_init(|| crate::knobs::var("VITARS_GXP_MIPS_GUEST_LEVELS").ok().as_deref() != Some("0"));
-    if rule && t.levels <= 1 { 1 } else { max_mip_levels(w, h) }
+    if rule && t.declared_levels <= 1 {
+        1
+    } else {
+        max_mip_levels(w, h)
+    }
 }
 
 pub fn raw_source(t: &BoundTexture) -> Option<vitars_platform::gpu::GpuRawExpand> {
@@ -714,8 +728,9 @@ pub fn raw_source(t: &BoundTexture) -> Option<vitars_platform::gpu::GpuRawExpand
     // picture - probably a more faithful one, since the hardware samples exactly those - but
     // this change is a cost change and has to be bit-identical to be judged as one. The guest's
     // own mips are a separate question with its own evidence to gather.
-    // (Written as `0..1u32.min(t.levels.max(1))`, which is a constant `0..1` however many
-    // levels the guest has - the clamp never chose anything. Said plainly instead.)
+    // (Written as a clamp on the snapshotted level count, which was a constant `0..1`
+    // however many levels the guest has - the clamp never chose anything. Said plainly
+    // instead.)
     for level in 0..1u32 {
         let l = level_layout(t.base_format, t.tex_type, w, h, level)?;
         let off = level_offset(t.base_format, t.tex_type, w, h, level)?;

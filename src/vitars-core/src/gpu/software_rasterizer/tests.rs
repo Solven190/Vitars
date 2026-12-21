@@ -69,6 +69,7 @@ mod yuv_tests {
             faces: 1,
             face_bytes: pixels.len() as u32,
             levels: 1,
+            declared_levels: 1,
             data_addr: 0x1000,
             pixels: pixels.into(),
             u_addr_mode: 0,
@@ -1124,6 +1125,7 @@ mod geometry_tests {
             faces: 1,
             face_bytes: 64,
             levels: 1,
+            declared_levels: 1,
             data_addr: 0x1000,
             pixels: vec![tex_byte; 64].into(),
             u_addr_mode: 0,
@@ -1595,6 +1597,7 @@ mod supersample_tests {
             faces: 1,
             face_bytes: 4,
             levels: 1,
+            declared_levels: 1,
             pixels: vec![200, 100, 50, 255].into(),
             data_addr: 0,
             u_addr_mode: 0,
@@ -1706,6 +1709,7 @@ mod supersample_tests {
             faces: 1,
             face_bytes: tw * th * 4,
             levels: 1,
+            declared_levels: 1,
             pixels: pixels.into(),
             data_addr: 0,
             u_addr_mode: 0,
@@ -1965,6 +1969,7 @@ mod texture_tests {
             faces: 1,
             face_bytes: pixels.len() as u32,
             levels: 1,
+            declared_levels: 1,
             data_addr: 0,
             pixels: pixels.into(),
             u_addr_mode: 0,
@@ -2337,6 +2342,7 @@ mod texture_tests {
                 let mut t = tex(fmt, 0, w, h, w.div_ceil(4) * bb, pixels);
                 t.tex_type = tex_type;
                 t.levels = levels;
+                t.declared_levels = levels;
                 t.face_bytes = total as u32;
                 let c = compressed_source(&t, None)
                     .expect("a mipped, identity-swizzled, block-aligned texture");
@@ -2386,6 +2392,7 @@ mod texture_tests {
             let mut t = tex(fmt, 0, w, h, w.div_ceil(4) * 16, vec![7u8; total]);
             t.tex_type = tex_type;
             t.levels = levels;
+            t.declared_levels = levels;
             t.face_bytes = total as u32;
             t
         };
@@ -2461,6 +2468,7 @@ mod texture_tests {
         t.tex_type = 2;
         t.faces = 6;
         t.levels = levels;
+        t.declared_levels = levels;
         t.face_bytes = stride;
         let c = passthrough_source(&t).expect("a cube with its chains passes through");
         let vitars_platform::gpu::CompressedData::Cpu(data) = &c.data else {
@@ -2622,6 +2630,7 @@ mod texture_tests {
             let mut t = tex(0x83, 0, w, h, w.div_ceil(4), pixels);
             t.tex_type = 0;
             t.levels = levels;
+            t.declared_levels = levels;
             t.face_bytes = total as u32;
 
             // A refusal is allowed. A SMALLER texture is not.
@@ -2668,6 +2677,7 @@ mod texture_tests {
         let mut t = tex(0x85, 0, w, h, w.div_ceil(4) * bb, pixels);
         t.tex_type = 0;
         t.levels = levels;
+        t.declared_levels = levels;
         t.face_bytes = total as u32;
         if let Some(c) = passthrough_source(&t) {
             assert_eq!((c.width, c.height), (w, h));
@@ -2937,6 +2947,7 @@ mod texture_tests {
             faces: 1,
             face_bytes,
             levels: 1,
+            declared_levels: 1,
             data_addr: 0,
             pixels: pixels.into(),
             u_addr_mode: 0,
@@ -3182,5 +3193,57 @@ mod png_tests {
             err.contains("color=0"),
             "error should name the field: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod declared_levels_tests {
+    use super::*;
+
+    /// **THE RENDERER READS THE DECLARATION, NOT THE SNAPSHOT.** A texture whose snapshot
+    /// holds level 0 alone - every texture on a backend with no compressed consumer -
+    /// still declares the guest's mip count to the builder, and two bindings of one image
+    /// differing only in that declaration do not share a decode-cache entry: the second
+    /// would inherit the first binding's chain decision.
+    #[test]
+    fn the_builder_carries_declared_levels_not_snapshotted_ones() {
+        let mut t = BoundTexture {
+            pixels_id: crate::capture::next_pixels_id(),
+            unit: 0,
+            base_format: 0x0c,
+            swizzle: 0,
+            tex_type: 3,
+            width: 16,
+            height: 16,
+            stride: 64,
+            faces: 1,
+            face_bytes: 16 * 16 * 4,
+            levels: 1,
+            declared_levels: 5,
+            data_addr: 0x1000,
+            pixels: Arc::from(vec![7u8; 16 * 16 * 4]),
+            u_addr_mode: 0,
+            v_addr_mode: 0,
+            lod_bias: 0,
+            lod_min: 0,
+            min_filter: 1,
+            mag_filter: 1,
+            mip_filter: 1,
+            gamma: 0,
+            yuv_profile: 0,
+        };
+        let mut builder = RenderSceneBuilder::new();
+        let mut work = BuildWork::default();
+        let g = builder.texture(&t, &mut work);
+        assert_eq!(g.levels, 5, "the guest's declaration reaches the renderer");
+        assert_eq!(
+            g.raw.as_ref().map(|r| r.levels),
+            Some(5),
+            "and the GPU expansion builds the chain it declares"
+        );
+        t.declared_levels = 1;
+        let g = builder.texture(&t, &mut work);
+        assert_eq!(g.levels, 1, "a one-level binding of the same image stays one level");
+        assert_eq!(g.raw.as_ref().map(|r| r.levels), Some(1));
     }
 }

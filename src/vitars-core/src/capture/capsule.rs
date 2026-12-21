@@ -52,8 +52,11 @@ use std::sync::Arc;
 /// guest-memory windows beside the vertex stage's. Version 4 added the vertex program the
 /// fragment was PATCHED against (`Draw::fprog_patched_vprog`). Version 5 added each texture's
 /// LOD min (`BoundTexture::lod_min`).
-/// Version 6 added each texture's YUV profile (`BoundTexture::yuv_profile`).
-const MAGIC: &[u8; 8] = b"VSCAPS\x00\x06";
+/// Version 6 added each texture's YUV profile (`BoundTexture::yuv_profile`). Version 7
+/// added each texture's DECLARED mip count (`BoundTexture::declared_levels`) beside the
+/// snapshotted one - a replay that only knew the snapshot would generate no chain for a
+/// texture the guest declared levels for, which is the live bug this field exists to fix.
+const MAGIC: &[u8; 8] = b"VSCAPS\x00\x07";
 
 /// What a capsule cannot answer. Printed by the replay tool every time - a limitation nobody
 /// reads is a limitation nobody applies.
@@ -266,6 +269,7 @@ fn w_tex(o: &mut impl Write, t: &BoundTexture) -> io::Result<()> {
         t.faces,
         t.face_bytes,
         t.levels,
+        t.declared_levels,
         t.data_addr,
     ] {
         w_u32(o, v)?;
@@ -289,7 +293,8 @@ fn w_tex(o: &mut impl Write, t: &BoundTexture) -> io::Result<()> {
 fn r_tex(i: &mut impl Read) -> io::Result<BoundTexture> {
     let (unit, base_format, swizzle, tex_type) = (r_u32(i)?, r_u32(i)?, r_u32(i)?, r_u32(i)?);
     let (width, height, stride, faces) = (r_u32(i)?, r_u32(i)?, r_u32(i)?, r_u32(i)?);
-    let (face_bytes, levels, data_addr) = (r_u32(i)?, r_u32(i)?, r_u32(i)?);
+    let (face_bytes, levels, declared_levels, data_addr) =
+        (r_u32(i)?, r_u32(i)?, r_u32(i)?, r_u32(i)?);
     let pixels: Arc<[u8]> = r_bytes_shared(i)?;
     Ok(BoundTexture {
         unit,
@@ -313,6 +318,7 @@ fn r_tex(i: &mut impl Read) -> io::Result<BoundTexture> {
         faces,
         face_bytes,
         levels,
+        declared_levels,
         data_addr,
         pixels,
         u_addr_mode: r_u32(i)?,
@@ -652,9 +658,10 @@ impl Capsule {
 /// Frame-capsule magic + version. Bump on any field-order change.
 /// Version 2: the draw record grew with `VSCAPS` version 4; 4 (slim 5) with version 5.
 /// 6 (slim 7) with version 6. 8 (slim 9): a depth surface carries its split LOAD address.
-const FRAME_MAGIC: &[u8; 8] = b"VSFRAM\x00\x08";
+/// 10 (slim 11): the draw record grew with `VSCAPS` version 7.
+const FRAME_MAGIC: &[u8; 8] = b"VSFRAM\x00\x0a";
 /// The same frame body with every large byte field deduplicated - see [`SLIM_MIN`].
-const FRAME_MAGIC_SLIM: &[u8; 8] = b"VSFRAM\x00\x09";
+const FRAME_MAGIC_SLIM: &[u8; 8] = b"VSFRAM\x00\x0b";
 /// Versions 6 and 7: the same body without the depth load address, still read (as zero - the
 /// scene loads depth from where it stores it).
 const FRAME_MAGIC_V6: &[u8; 8] = b"VSFRAM\x00\x06";
@@ -961,6 +968,7 @@ mod tests {
             faces: 1,
             face_bytes: 32,
             levels: 2,
+            declared_levels: 5,
             data_addr: 0x8bb1_ac10,
             pixels: Arc::from(vec![1u8, 2, 3, 4, 5, 6, 7, 8]),
             u_addr_mode: 1,

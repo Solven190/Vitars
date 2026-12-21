@@ -587,6 +587,7 @@ pub(super) fn decode_texture(
             faces: 1,
             face_bytes: 4,
             levels: 1,
+            declared_levels: 1,
             data_addr: 0,
             // ONE buffer for every null handle of the run, not one per draw. Consumers key
             // their caches on this buffer's IDENTITY (see `crate::software_rasterizer::tex_key`), so a
@@ -693,7 +694,13 @@ pub(super) fn decode_texture_pixels(
             *t
         }
         None => {
-            let t = build_texture_template(unit, binding.words, exact_format, byte_stride);
+            let t = build_texture_template(
+                unit,
+                binding.words,
+                exact_format,
+                byte_stride,
+                vitars_platform::gpu::block_compression_available(),
+            );
             if cache.templates.len() >= TEXTURE_TEMPLATE_CAP {
                 // ONLY THE TEMPLATES, and only the coldest quarter of them.
                 //
@@ -725,7 +732,7 @@ pub(super) fn decode_texture_pixels(
     let Some(t) = template else {
         return entry(Err(1), None, false);
     };
-    let mut levels = t.levels;
+    let mut levels = t.snapshot_levels;
     let mut face_bytes = t.face_bytes;
     let mut snap_len = t.read_len as usize;
     let mut degraded = false;
@@ -883,6 +890,10 @@ pub(super) fn decode_texture_pixels(
             faces: t.faces,
             face_bytes,
             levels,
+            // The declaration travels even when `levels` degraded to the level 0 the
+            // snapshot holds: the renderer generates its chain from that level 0, and
+            // the declaration is what says how far the device's chain ran.
+            declared_levels: t.declared_levels,
             data_addr: t.data_addr,
             pixels,
             pixels_id,
@@ -1080,11 +1091,17 @@ pub(super) fn report_unexpandable_palette(
 /// `None` is a binding the decode DROPS - a format that cannot be sized. It is memoised too,
 /// because a dropped binding is re-bound every frame like any other and re-deriving the drop is
 /// the same work as re-deriving the answer.
+///
+/// `compressed_consumer` is whether anything downstream can ship the guest's own compressed
+/// blocks (`vitars_platform::gpu::block_compression_available`, read by the caller so this
+/// stays a pure function of its inputs). It decides how much of the chain is SNAPSHOTTED,
+/// never what the guest declared - see the mip count below.
 pub(super) fn build_texture_template(
     unit: u32,
     words: [u32; 4],
     exact_format: Option<u32>,
     byte_stride: u32,
+    compressed_consumer: bool,
 ) -> Option<TextureTemplate> {
     let [w0, w1, w2, w3] = words;
     let tex_type = (w1 >> 29) & 0x7;
@@ -1157,40 +1174,51 @@ pub(super) fn build_texture_template(
     } else {
         1
     };
-    // HOW MANY MIP LEVELS TO READ, and why the count is CLAMPED rather than trusted.
+    // THE DECLARED MIP COUNT AND THE SNAPSHOTTED ONE ARE DIFFERENT FACTS.
     //
     // `mip_count` is control word 0 bits 17-20 (`vita::gxm::texword0::MIP_COUNT`), stored as
-    // the count MINUS ONE (`vita::gxm::mip_count_of_field`). It is clamped to the levels the
-    // size can have, because a title that builds its own words can put anything there.
-    // AND NOT READ AT ALL IF NOTHING CAN USE IT.
+    // the count MINUS ONE (`vita::gxm::mip_count_of_field`). It is parsed UNCONDITIONALLY and
+    // clamped to the levels the size can have, because a title that builds its own words can
+    // put anything there. The declaration is sampler state: it is what tells a renderer that
+    // generates its chain from level 0 whether the device had levels to sample and where they
+    // stopped.
     //
-    // The chain is ~33% more guest bytes per texture, and those bytes are re-COMPARED against
-    // guest memory once per scene to decide whether the snapshot is stale - a compare this
-    // project has measured at 40% of a frame. The only consumer today is the compressed upload
-    // path, so on a GPU that cannot take compressed textures this would be a third more of the
-    // most expensive loop in the capture, bought for nothing. Level 0 is unchanged either way,
-    // so this changes no picture on any engine.
-    let mip_field = if vitars_platform::gpu::block_compression_available() {
-        crate::vita::gxm::mip_count_of_field((w0 >> 17) & 0xf)
+    // How much of that chain is READ is a separate question, and the answer is still "only
+    // what a consumer can use". The chain is ~33% more guest bytes per texture, and those
+    // bytes are re-COMPARED against guest memory once per scene to decide whether the snapshot
+    // is stale - a compare this project has measured at 40% of a frame. The only consumer of
+    // the guest's own levels is the compressed upload path, which cannot box-filter blocks;
+    // the decoded path generates its chain from level 0 and never looks at the rest. So with
+    // no compressed consumer the snapshot is level 0 alone - but the DECLARATION stands.
+    // This used to force the one count to 1 in that case, and since the direct-Vulkan backend
+    // never has a compressed consumer, every texture it sampled declared one level and its
+    // generated mip chain was dead code.
+    //
+    // A strided texture has ONE level either way (its mip-count bits are stride bits) laid
+    // out at its own pitch, which the mip-chain arithmetic knows nothing about.
+    let max_levels = crate::software_rasterizer::max_mip_levels(width, height);
+    let declared_levels = if strided {
+        1
+    } else {
+        crate::vita::gxm::mip_count_of_field((w0 >> 17) & 0xf).clamp(1, max_levels)
+    };
+    let snapshot_levels = if compressed_consumer {
+        declared_levels
     } else {
         1
     };
-    let max_levels = crate::software_rasterizer::max_mip_levels(width, height);
-    // A cube's six chains are one per face, `software_rasterizer::cube_face_stride` apart - read exactly like
-    // a flat texture's, six times.
-    let want_levels = mip_field.clamp(1, max_levels);
-    // The chain's byte extent, and the level-0 fallback the caller drops to when the guest's
-    // allocation turns out not to reach that far. `level_offset` walks every level, which is
-    // exactly the sort of per-draw arithmetic this memo exists to stop repeating.
-    // A strided texture has ONE level (its mip-count bits are stride bits) laid out at its own
-    // pitch, which the mip-chain arithmetic knows nothing about.
-    let want_levels = if strided { 1 } else { want_levels };
-    let chain = if strided {
-        level0
-    } else {
-        crate::software_rasterizer::level_offset(base_format, tex_type, width, height, want_levels)
-            .unwrap_or(level0)
+    // The snapshot chain's byte extent, and the level-0 fallback the caller drops to when the
+    // guest's allocation turns out not to reach that far. `level_offset` walks every level,
+    // which is exactly the sort of per-draw arithmetic this memo exists to stop repeating.
+    let chain_of = |levels: u32| {
+        if strided {
+            level0
+        } else {
+            crate::software_rasterizer::level_offset(base_format, tex_type, width, height, levels)
+                .unwrap_or(level0)
+        }
     };
+    let chain = chain_of(snapshot_levels);
     // A CUBE'S FACES ARE A WHOLE MIP CHAIN APART, however many levels it declares. See
     // `software_rasterizer::cube_face_stride` for the measurement.
     let face_bytes = if faces > 1 && !strided {
@@ -1199,12 +1227,16 @@ pub(super) fn build_texture_template(
         chain
     };
     // A cube packed at its level-0 size has no room for a chain between its faces, whatever it
-    // declares - so it is read, and sampled, as the level 0 it stores.
-    let (want_levels, chain) = if face_bytes < chain {
-        (1, level0)
-    } else {
-        (want_levels, chain)
-    };
+    // declares - so it is read, and sampled, as the level 0 it stores. Judged against the
+    // DECLARED chain, not the snapshot's: with no compressed consumer the snapshot is level 0
+    // and fits by construction, which would let an impossible declaration through to the
+    // renderer as a chain to generate for faces that store none.
+    let (declared_levels, snapshot_levels, chain) =
+        if faces > 1 && face_bytes < chain_of(declared_levels) {
+            (1, 1, level0)
+        } else {
+            (declared_levels, snapshot_levels, chain)
+        };
     Some(TextureTemplate {
         base_format,
         // THE PALETTE POINTER IS IN THE CONTROL WORDS, and reading it there is what makes a
@@ -1225,10 +1257,11 @@ pub(super) fn build_texture_template(
         stride,
         faces,
         face_bytes,
-        // A cube's last face ends at its own declared chain: the levels and padding after it are
-        // never read, and reading them could run off the end of the guest's allocation.
+        // A cube's last face ends at its own snapshotted chain: the levels and padding after
+        // it are never read, and reading them could run off the end of the guest's allocation.
         read_len: face_bytes * (faces - 1) + chain,
-        levels: want_levels,
+        declared_levels,
+        snapshot_levels,
         level0_bytes: level0,
         level0_read_len: face_bytes * (faces - 1) + level0,
         data_addr,

@@ -1543,6 +1543,7 @@ impl VulkanGfx {
                     mix(tex.stride as u64);
                     mix(tex.faces as u64);
                     mix(tex.levels as u64);
+                    mix(tex.declared_levels as u64);
                 }
             }
         }
@@ -1566,7 +1567,7 @@ impl VulkanGfx {
                 }
                 for tex in draw.textures.iter().chain(draw.vertex_textures.iter()) {
                     let binding = format!(
-                        "unit {} {:#x} {}x{} base {:#x} swizzle {:#x} gamma {} stride {} faces {} levels {}",
+                        "unit {} {:#x} {}x{} base {:#x} swizzle {:#x} gamma {} stride {} faces {} levels {} declared {}",
                         tex.unit,
                         tex.data_addr,
                         tex.width,
@@ -1576,7 +1577,8 @@ impl VulkanGfx {
                         tex.gamma,
                         tex.stride,
                         tex.faces,
-                        tex.levels
+                        tex.levels,
+                        tex.declared_levels
                     );
                     if !bindings.contains(&binding) && bindings.len() < 16 {
                         bindings.push(binding);

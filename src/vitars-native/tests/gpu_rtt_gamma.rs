@@ -137,6 +137,7 @@ fn texture_naming_target() -> BoundTexture {
         faces: 1,
         face_bytes: size * size * 4,
         levels: 1,
+        declared_levels: 1,
         data_addr: RTT_ADDR,
         pixels: pixels.into(),
         u_addr_mode: 0,

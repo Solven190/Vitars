@@ -1837,8 +1837,11 @@ pub(super) fn rtt_substitute(image: &Framebuffer, proto: &BoundTexture) -> Bound
         stride: image.width * 4,
         faces: 1,
         face_bytes: image.width * image.height * 4,
-        // A rendered image is exactly one level: nothing generated a chain for it.
+        // A rendered image is exactly one level: nothing generated a chain for it. The
+        // guest's declaration still stands - it is how the binding samples, and only the
+        // pixels changed.
         levels: 1,
+        declared_levels: proto.declared_levels,
         data_addr: proto.data_addr,
         pixels: Arc::from(image.rgba.as_slice()),
         u_addr_mode: proto.u_addr_mode,

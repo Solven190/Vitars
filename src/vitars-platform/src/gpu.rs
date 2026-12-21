@@ -750,6 +750,13 @@ pub struct GxmTexture {
     /// Mip levels the GUEST'S texture declares, counting level 0, and whether it asked the
     /// hardware to FILTER between them (`sceGxmTextureSetMipFilter`, 0 = disabled).
     ///
+    /// The DECLARATION, never how much of the chain was snapshotted: the snapshot holds
+    /// level 0 alone whenever no compressed consumer could ship the guest's blocks (the
+    /// direct-Vulkan backend, always), and the two were once one count - which forced
+    /// this to 1 there and made every generated chain dead. `rgba` is level 0 and
+    /// `compressed` carries its own level count; nothing here reads guest levels out of
+    /// either by this number.
+    ///
     /// # These are carried so `mips_for_texture` can READ the guest instead of guessing
     /// The decoded path builds a chain for every RGBA8 texture, and that is right whenever the
     /// guest HAS a chain the hardware samples: we decode level 0 only, so without one a minified

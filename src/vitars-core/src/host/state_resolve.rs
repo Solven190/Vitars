@@ -840,7 +840,7 @@ impl VitaState {
             // the guest genuinely left empty is WHICH address it is, and that is the join to
             // `VITARS_PEEK`, the `refs` tool and the scene-target list.
             eprintln!(
-                "  tex unit={} {}x{} base_fmt={:#x} swizzle={:#x} type={} addr={:#010x} stride={} levels={} mip_filter={} lod_bias={} nonzero={nonzero:.3} sampler={:?}",
+                "  tex unit={} {}x{} base_fmt={:#x} swizzle={:#x} type={} addr={:#010x} stride={} levels={} declared={} mip_filter={} lod_bias={} nonzero={nonzero:.3} sampler={:?}",
                 t.unit,
                 t.width,
                 t.height,
@@ -850,6 +850,7 @@ impl VitaState {
                 t.data_addr,
                 t.stride,
                 t.levels,
+                t.declared_levels,
                 t.mip_filter,
                 t.lod_bias,
                 sampler_name(t.unit)
