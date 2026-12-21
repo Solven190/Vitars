@@ -1099,6 +1099,78 @@ fn rg32_upload_format_spells_half_only_for_unfilterable_linear() {
     assert_eq!(halves, [0x3c00, 0x0000, 0x0000, 0x3c00, 0x3800, 0xb400]);
 }
 
+/// The geometry writers the arena and the cache share:
+/// exact bytes for a bound lane, a fill lane, an unbound
+/// attribute and no attributes, and the index clamp at
+/// both widths.
+#[test]
+fn geometry_writers_spell_exact_bytes() {
+    let vertices: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+        .iter()
+        .flat_map(|lane| lane.to_le_bytes())
+        .collect();
+    let guest = GxpAttr {
+        reg_index: 0,
+        offset: 0,
+        gxm_format: 9,
+        components: 2,
+    };
+    // Two vertices at stride 8, one bound attribute of
+    // two lanes and one unbound: fill above the guest
+    // lanes, the fill whole where nothing is bound.
+    let attrs = [
+        (Some(guest), [0.0, 0.0, 0.5, 1.0]),
+        (None, [0.25, 0.5, 0.75, 1.0]),
+    ];
+    let mut dst = vec![0xffu8; 2 * 32];
+    repack_vertices_into(&mut dst, &vertices, 8, &attrs);
+    let lanes: Vec<f32> = dst
+        .chunks_exact(4)
+        .map(|lane| f32::from_le_bytes(lane.try_into().expect("four bytes")))
+        .collect();
+    assert_eq!(
+        lanes,
+        [
+            1.0, 2.0, 0.5, 1.0, 0.25, 0.5, 0.75, 1.0, //
+            3.0, 4.0, 0.5, 1.0, 0.25, 0.5, 0.75, 1.0,
+        ]
+    );
+    // No linked attribute: a zero vec4 a vertex, over
+    // whatever the reservation held.
+    let mut dst = vec![0xffu8; 32];
+    repack_vertices_into(&mut dst, &vertices, 8, &[]);
+    assert!(dst.iter().all(|byte| *byte == 0));
+
+    // The clamp at both widths: in-range indices copy
+    // whole, past-the-stream indices name the appended
+    // zero vertex, and the flag says which happened.
+    let indices: Vec<u8> = [0u32, 2, 3, 99]
+        .iter()
+        .flat_map(|index| index.to_le_bytes())
+        .collect();
+    let mut dst = vec![0u8; indices.len()];
+    assert!(clamp_indices_into(&mut dst, &indices, true, 3));
+    let clamped: Vec<u32> = dst
+        .chunks_exact(4)
+        .map(|index| u32::from_le_bytes(index.try_into().expect("four bytes")))
+        .collect();
+    assert_eq!(clamped, [0, 2, 3, 3]);
+    let indices: Vec<u8> = [0u16, 1, 7]
+        .iter()
+        .flat_map(|index| index.to_le_bytes())
+        .collect();
+    let mut dst = vec![0u8; indices.len()];
+    assert!(clamp_indices_into(&mut dst, &indices, false, 2));
+    let clamped: Vec<u16> = dst
+        .chunks_exact(2)
+        .map(|index| u16::from_le_bytes(index.try_into().expect("two bytes")))
+        .collect();
+    assert_eq!(clamped, [0, 1, 2]);
+    let mut dst = vec![0u8; indices.len()];
+    assert!(!clamp_indices_into(&mut dst, &indices, false, 8));
+    assert_eq!(dst, indices);
+}
+
 /// The real loader, where the host has one: a cube map
 /// samples the face its direction names, and the float
 /// seams sample their exact texels. Hosts without Vulkan

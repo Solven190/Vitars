@@ -458,13 +458,15 @@ use pipeline_cache::*;
 use resource_pool::*;
 use retained_colour::*;
 use scene_plan::TextureDedup;
+#[cfg(test)]
+use scene_plan::{clamp_indices_into, repack_vertices_into};
 use scene_submit::*;
 use self_window::*;
 use state::*;
 use surface_stats::*;
 use target_sample::*;
 use texture_cache::*;
-use vertex_cache::VertexCache;
+use vertex_cache::*;
 
 /// Plan time outside the three timed per-draw families:
 /// scene setup, uniforms, arena appends and the draw

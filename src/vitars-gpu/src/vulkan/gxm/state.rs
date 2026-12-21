@@ -645,6 +645,10 @@ pub(super) struct PlanSpares {
     pub(super) draws: Vec<PlannedDraw>,
     pub(super) textures: Vec<PlannedTexture>,
     pub(super) geometry: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
+    /// The scene dynamic-geometry dedup maps, returned
+    /// cleared with the geometry map.
+    pub(super) dynamic_packed: HashMap<RepackKey, (Arc<[u8]>, u64)>,
+    pub(super) dynamic_clamped: HashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
     /// The scene texture dedup indexes, returned cleared
     /// after planning so their maps refill instead of
     /// reallocating a scene.
@@ -705,6 +709,16 @@ impl PlanSpares {
         geometry.clear();
         if geometry.capacity() >= self.geometry.capacity() {
             self.geometry = geometry;
+        }
+        let mut dynamic_packed = std::mem::take(&mut planned.dynamic_packed);
+        dynamic_packed.clear();
+        if dynamic_packed.capacity() >= self.dynamic_packed.capacity() {
+            self.dynamic_packed = dynamic_packed;
+        }
+        let mut dynamic_clamped = std::mem::take(&mut planned.dynamic_clamped);
+        dynamic_clamped.clear();
+        if dynamic_clamped.capacity() >= self.dynamic_clamped.capacity() {
+            self.dynamic_clamped = dynamic_clamped;
         }
     }
 }
@@ -3078,6 +3092,16 @@ pub(super) struct PlannedScene {
     /// scene copies once. The held allocation keeps the
     /// identity from recycling while the scene plans.
     pub(super) geometry: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
+    /// Arena offsets of first-sighting geometry written
+    /// straight into the arena this scene, by source
+    /// identity: a dynamic blob redrawn in the scene
+    /// repacks once, and the repeat never counts as the
+    /// second sighting that would insert it. The held
+    /// source keeps the identity from recycling while
+    /// the scene plans; the clamp map also holds whether
+    /// any index clamped, for the repeat's own refusal.
+    pub(super) dynamic_packed: HashMap<RepackKey, (Arc<[u8]>, u64)>,
+    pub(super) dynamic_clamped: HashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
     /// Texture staging bytes.
     pub(super) staging: Vec<u8>,
 }
@@ -3473,6 +3497,8 @@ mod tests {
             textures: Vec::with_capacity(2),
             arena: Vec::with_capacity(64),
             geometry: HashMap::new(),
+            dynamic_packed: HashMap::new(),
+            dynamic_clamped: HashMap::new(),
             staging: Vec::with_capacity(32),
         };
         planned.arena.extend_from_slice(&[1, 2, 3]);
@@ -3491,6 +3517,7 @@ mod tests {
         assert_eq!(spares.staging.as_ptr(), staging_ptr);
         assert!(spares.draws.is_empty() && spares.textures.is_empty());
         assert!(spares.geometry.is_empty());
+        assert!(spares.dynamic_packed.is_empty() && spares.dynamic_clamped.is_empty());
     }
 
     #[test]

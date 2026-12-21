@@ -114,6 +114,77 @@ fn convert_dedup_hash(
     hasher.finish()
 }
 
+/// Repack guest vertices into `dst`, one vec4 a linked
+/// attribute: the guest lane where bound, the linker's
+/// surplus fill above its component count, and a zero
+/// vec4 where no attribute is linked. Every byte of
+/// `dst` is written, so an arena reservation and a
+/// built blob spell the same vertices.
+pub(super) fn repack_vertices_into(
+    dst: &mut [u8],
+    vertices: &[u8],
+    guest_stride: usize,
+    guest_attrs: &[(Option<GxpAttr>, [f32; 4])],
+) {
+    let packed_stride = (guest_attrs.len() * 16).max(16);
+    debug_assert_eq!(dst.len() % packed_stride, 0);
+    for (vertex, out) in dst.chunks_exact_mut(packed_stride).enumerate() {
+        let base = vertex * guest_stride;
+        if guest_attrs.is_empty() {
+            out.fill(0);
+            continue;
+        }
+        for (attr, (guest, fill)) in guest_attrs.iter().enumerate() {
+            for component in 0..4 {
+                let value = match guest {
+                    Some(guest) if component < guest.components.min(4) as usize => {
+                        read_attr_component(
+                            vertices,
+                            base + guest.offset as usize,
+                            guest.gxm_format,
+                            component,
+                        )
+                    }
+                    _ => fill[component],
+                };
+                let at = attr * 16 + component * 4;
+                out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Copy guest indices into `dst`, clamping every index
+/// past the captured stream to the appended zero vertex
+/// a robust fetch would have read, and whether any
+/// index clamped.
+pub(super) fn clamp_indices_into(
+    dst: &mut [u8],
+    indices: &[u8],
+    index_u32: bool,
+    vertex_count: usize,
+) -> bool {
+    dst.copy_from_slice(indices);
+    let index_bytes = if index_u32 { 4 } else { 2 };
+    let mut clamped = false;
+    for chunk in dst.chunks_exact_mut(index_bytes) {
+        let index = if index_u32 {
+            u32::from_le_bytes(chunk.try_into().expect("four bytes"))
+        } else {
+            u16::from_le_bytes(chunk.try_into().expect("two bytes")) as u32
+        };
+        if index as usize >= vertex_count {
+            clamped = true;
+            if index_u32 {
+                chunk.copy_from_slice(&(vertex_count as u32).to_le_bytes());
+            } else {
+                chunk.copy_from_slice(&(vertex_count as u16).to_le_bytes());
+            }
+        }
+    }
+    clamped
+}
+
 impl GxmSceneRenderer {
     /// Plan a whole scene, or refuse it whole. No scene resource is
     /// created here; pipelines and samplers may enter their caches,
@@ -609,6 +680,8 @@ impl GxmSceneRenderer {
             textures: std::mem::take(&mut self.state.spares.textures),
             arena,
             geometry: std::mem::take(&mut self.state.spares.geometry),
+            dynamic_packed: std::mem::take(&mut self.state.spares.dynamic_packed),
+            dynamic_clamped: std::mem::take(&mut self.state.spares.dynamic_clamped),
             staging: std::mem::take(&mut self.state.spares.staging),
         };
         // Texture images deduplicated by content identity plus every
@@ -1022,42 +1095,115 @@ impl GxmSceneRenderer {
                 fill.map(f32::to_bits),
             )
         }));
+        // Identity first: a cache hit binds resident or
+        // copies once into the arena, a second sighting
+        // builds and inserts, and a first sighting - the
+        // dynamic geometry a title streams - repacks
+        // straight into its arena reservation, with the
+        // zero vertex a clamped index fetches reserved
+        // after it. No temporary, owned blob or cache
+        // insert stands between a dynamic mesh and the
+        // arena, and it evicts no static entry.
         let geometry_started = std::time::Instant::now();
-        let (packed, vertex_buffer, layout_key) = self.state.vertices.packed_gpu(
+        let probe = self.state.vertices.probe_packed(
             device,
             &gxp.vertices,
             gxp.vertex_stride,
-            layout_key,
             packed_stride as usize,
-            || {
-                    let mut packed = Vec::with_capacity(packed_len);
-                    for vertex in 0..vertex_count {
-                        let base = vertex * guest_stride;
-                        if guest_attrs.is_empty() {
-                            packed.extend_from_slice(&[0u8; 16]);
-                        }
-                        for (guest, fill) in &guest_attrs {
-                            for component in 0..4 {
-                                let value = match guest {
-                                Some(guest)
-                                    if component < guest.components.min(4) as usize =>
-                                {
-                                        read_attr_component(
-                                            &gxp.vertices,
-                                            base + guest.offset as usize,
-                                            guest.gxm_format,
-                                            component,
-                                        )
-                                    }
-                                    _ => fill[component],
-                                };
-                                packed.extend_from_slice(&value.to_le_bytes());
-                            }
-                        }
-                    }
-                    packed
-            },
+            layout_key,
         );
+        let (vertex_buffer, vertex_offset, layout_key) = match probe {
+            PackedProbe::Hit {
+                packed,
+                buffer,
+                layout,
+            } => {
+                // Resident geometry binds its own buffer
+                // at zero; the rest lands in the arena
+                // once per scene however many draws name
+                // the same blob.
+                let offset = if buffer.is_some() {
+                    0
+                } else if let Some((_, offset)) =
+                    planned.geometry.get(&(packed.as_ptr() as usize, packed.len()))
+                {
+                    *offset
+                } else {
+                    let offset = arena_push(&mut planned.arena, &packed, 16)?;
+                    let tail = planned.arena.len() + packed_stride as usize;
+                    planned.arena.resize(tail, 0);
+                    planned.geometry.insert(
+                        (packed.as_ptr() as usize, packed.len()),
+                        (packed.clone(), offset),
+                    );
+                    offset
+                };
+                (buffer, offset, layout)
+            }
+            PackedProbe::Miss { layout } => {
+                let dynamic_key =
+                    RepackKey::new(&gxp.vertices, gxp.vertex_stride, layout.clone());
+                if let Some((_, offset)) = planned.dynamic_packed.get(&dynamic_key) {
+                    // Redrawn in this scene: the arena
+                    // copy already stands, and the repeat
+                    // is not the second sighting.
+                    let offset = *offset;
+                    let mut layout = layout;
+                    layout.clear();
+                    (None, offset, layout)
+                } else if packed_len <= VERTEX_CACHE_CAP
+                    && self.state.vertices.note_packed_sighting(
+                        &gxp.vertices,
+                        gxp.vertex_stride,
+                        &layout,
+                    )
+                {
+                    // The second sighting proves the blob
+                    // static enough to hold: build it once
+                    // and insert, for the next hit to
+                    // promote resident.
+                    let mut built = vec![0u8; packed_len];
+                    repack_vertices_into(
+                        &mut built,
+                        &gxp.vertices,
+                        guest_stride,
+                        &guest_attrs,
+                    );
+                    let (packed, layout) = self.state.vertices.insert_packed(
+                        &gxp.vertices,
+                        gxp.vertex_stride,
+                        layout,
+                        built,
+                    );
+                    let offset = arena_push(&mut planned.arena, &packed, 16)?;
+                    let tail = planned.arena.len() + packed_stride as usize;
+                    planned.arena.resize(tail, 0);
+                    planned.geometry.insert(
+                        (packed.as_ptr() as usize, packed.len()),
+                        (packed.clone(), offset),
+                    );
+                    (None, offset, layout)
+                } else {
+                    let offset = arena_reserve(
+                        &mut planned.arena,
+                        packed_len + packed_stride as usize,
+                        16,
+                    )?;
+                    repack_vertices_into(
+                        &mut planned.arena[offset as usize..offset as usize + packed_len],
+                        &gxp.vertices,
+                        guest_stride,
+                        &guest_attrs,
+                    );
+                    planned
+                        .dynamic_packed
+                        .insert(dynamic_key, (gxp.vertices.clone(), offset));
+                    let mut layout = layout;
+                    layout.clear();
+                    (None, offset, layout)
+                }
+            }
+        };
         self.state.plan_split.geometry += geometry_started.elapsed();
         // The layout list comes back cleared where the
         // cache did not keep it; the guest list is spent.
@@ -1068,25 +1214,6 @@ impl GxmSceneRenderer {
         if guest_attrs.capacity() >= self.state.spares.guest_attrs.capacity() {
             self.state.spares.guest_attrs = guest_attrs;
         }
-        // Resident geometry binds its own buffer at zero;
-        // the rest lands in the arena once per scene however
-        // many draws name the same blob, always followed by
-        // the zero vertex a clamped index fetches.
-        let vertex_offset = if vertex_buffer.is_some() {
-            0
-        } else if let Some((_, offset)) =
-            planned.geometry.get(&(packed.as_ptr() as usize, packed.len()))
-        {
-            *offset
-        } else {
-            let offset = arena_push(&mut planned.arena, &packed, 16)?;
-            let tail = planned.arena.len() + packed_stride as usize;
-            planned.arena.resize(tail, 0);
-            planned
-                .geometry
-                .insert((packed.as_ptr() as usize, packed.len()), (packed.clone(), offset));
-            offset
-        };
 
         // Indices: whole triangles, exact bytes, every index in range
         // (robust buffer access is not enabled on this device).
@@ -1109,53 +1236,99 @@ impl GxmSceneRenderer {
         // attributes under robust access on the wgpu chain;
         // clamp it to an appended zero vertex for the same
         // fetch instead of refusing the scene whole.
+        // Identity first, as the vertices: a hit binds
+        // resident or copies once, a second sighting
+        // builds and inserts, and a first sighting
+        // clamps straight into its arena reservation.
         let geometry_started = std::time::Instant::now();
-        let (indices, clamped, index_buffer) = self.state.vertices.clamped_gpu(
+        let probe = self.state.vertices.probe_clamped(
             device,
             &gxp.indices,
             gxp.index_u32,
             vertex_count,
-            || {
-                    let mut indices = gxp.indices.to_vec();
-                    let mut clamped = false;
-                    for chunk in indices.chunks_exact_mut(index_bytes) {
-                        let index = if gxp.index_u32 {
-                            u32::from_le_bytes(chunk.try_into().expect("four bytes"))
-                        } else {
-                            u16::from_le_bytes(chunk.try_into().expect("two bytes")) as u32
-                        };
-                        if index as usize >= vertex_count {
-                            clamped = true;
-                            if gxp.index_u32 {
-                                chunk.copy_from_slice(&(vertex_count as u32).to_le_bytes());
-                            } else {
-                                chunk.copy_from_slice(&(vertex_count as u16).to_le_bytes());
-                            }
-                        }
-                    }
-                    (indices, clamped)
-            },
         );
+        let (index_buffer, index_offset, clamped) = match probe {
+            ClampedProbe::Hit {
+                clamped: indices,
+                any_clamped,
+                buffer,
+            } => {
+                // The zero vertex a clamped index fetches
+                // already follows the packed vertices, in
+                // the resident upload's tail or the arena
+                // append alike.
+                let offset = if buffer.is_some() {
+                    0
+                } else if let Some((_, offset)) =
+                    planned.geometry.get(&(indices.as_ptr() as usize, indices.len()))
+                {
+                    *offset
+                } else {
+                    let offset = arena_push(&mut planned.arena, &indices, 4)?;
+                    planned.geometry.insert(
+                        (indices.as_ptr() as usize, indices.len()),
+                        (indices.clone(), offset),
+                    );
+                    offset
+                };
+                (buffer, offset, any_clamped)
+            }
+            ClampedProbe::Miss => {
+                let dynamic_key =
+                    ClampKey::new(&gxp.indices, gxp.index_u32, vertex_count);
+                if let Some((_, offset, any_clamped)) =
+                    planned.dynamic_clamped.get(&dynamic_key)
+                {
+                    (None, *offset, *any_clamped)
+                } else if gxp.indices.len() <= VERTEX_CACHE_CAP
+                    && self.state.vertices.note_clamped_sighting(
+                        &gxp.indices,
+                        gxp.index_u32,
+                        vertex_count,
+                    )
+                {
+                    let mut built = vec![0u8; gxp.indices.len()];
+                    let any_clamped = clamp_indices_into(
+                        &mut built,
+                        &gxp.indices,
+                        gxp.index_u32,
+                        vertex_count,
+                    );
+                    let indices = self.state.vertices.insert_clamped(
+                        &gxp.indices,
+                        gxp.index_u32,
+                        vertex_count,
+                        built,
+                        any_clamped,
+                    );
+                    let offset = arena_push(&mut planned.arena, &indices, 4)?;
+                    planned.geometry.insert(
+                        (indices.as_ptr() as usize, indices.len()),
+                        (indices.clone(), offset),
+                    );
+                    (None, offset, any_clamped)
+                } else {
+                    let offset =
+                        arena_reserve(&mut planned.arena, gxp.indices.len(), 4)?;
+                    let any_clamped = clamp_indices_into(
+                        &mut planned.arena
+                            [offset as usize..offset as usize + gxp.indices.len()],
+                        &gxp.indices,
+                        gxp.index_u32,
+                        vertex_count,
+                    );
+                    planned.dynamic_clamped.insert(
+                        dynamic_key,
+                        (gxp.indices.clone(), offset, any_clamped),
+                    );
+                    (None, offset, any_clamped)
+                }
+            }
+        };
         self.state.plan_split.geometry += geometry_started.elapsed();
         if clamped && !gxp.index_u32 && vertex_count > u16::MAX as usize {
             return refuse(IneligibleReason::Index);
         }
-        // The zero vertex a clamped index fetches already
-        // follows the packed vertices, in the resident
-        // upload's tail or the arena append alike.
-        let index_offset = if index_buffer.is_some() {
-            0
-        } else if let Some((_, offset)) =
-            planned.geometry.get(&(indices.as_ptr() as usize, indices.len()))
-        {
-            *offset
-        } else {
-            let offset = arena_push(&mut planned.arena, &indices, 4)?;
-            planned
-                .geometry
-                .insert((indices.as_ptr() as usize, indices.len()), (indices.clone(), offset));
-            offset
-        };
 
         // Uniforms: vertex SA, fragment SA, each stage's
         // memory window at binding 1, then the depth block.

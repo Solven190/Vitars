@@ -1586,6 +1586,68 @@ fn linear_float_ask_and_anisotropy_draw_instead_of_refusing() {
     assert!(right[1] > right[0] && right[2] == 0 && right[3] == 255, "{right:?}");
 }
 
+/// Geometry sightings paint one picture however they
+/// arrive: a static blob direct into the arena, then
+/// inserted, then resident; a dynamic blob as a fresh
+/// allocation every scene, never inserted; and a dynamic
+/// blob redrawn inside one scene, repacked once.
+#[test]
+fn geometry_sightings_paint_the_same_pixels() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(_)) | Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("no usable Vulkan on this host - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let green = draw([0.0, 1.0, 0.0, 1.0]);
+    let want = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![green.clone()]), clear)
+            .expect("first sighting scene"),
+    );
+    assert!(want.chunks_exact(4).all(|t| t == [0, 255, 0, 255]));
+    // The same allocation again: second sighting inserts,
+    // the next hit promotes resident, the next binds it.
+    for round in 0..3 {
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![green.clone()]), clear)
+                .expect("static scene"),
+        );
+        assert_eq!(pixels, want, "static round {round}");
+    }
+    // A fresh allocation of the same bytes every scene:
+    // dynamic geometry, direct into the arena each time.
+    for round in 0..3 {
+        let mut dynamic = green.clone();
+        let gxp = dynamic.gxp.as_mut().expect("gxp");
+        gxp.vertices = Arc::from(&*gxp.vertices);
+        gxp.indices = Arc::from(&*gxp.indices);
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![dynamic]), clear)
+                .expect("dynamic scene"),
+        );
+        assert_eq!(pixels, want, "dynamic round {round}");
+    }
+    // One dynamic blob drawn twice in a scene: the
+    // second draw reuses the arena copy.
+    let mut dynamic = green.clone();
+    let gxp = dynamic.gxp.as_mut().expect("gxp");
+    gxp.vertices = Arc::from(&*gxp.vertices);
+    gxp.indices = Arc::from(&*gxp.indices);
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![dynamic.clone(), dynamic]), clear)
+            .expect("redrawn dynamic scene"),
+    );
+    assert_eq!(pixels, want, "redrawn dynamic blob");
+}
+
 /// An RG32F texture sampled at the exact midpoint of
 /// (1, 0) and (0, 1) blends to half in both lanes where
 /// the device filters either spelling - the exact lanes
