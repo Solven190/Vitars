@@ -43,6 +43,7 @@ impl GxmSceneRenderer {
                 expands: Vec::new(),
                 textures: TextureCache::new(TEXTURE_CACHE_CAP_BYTES),
                 vertices: VertexCache::new(),
+                spares: PlanSpares::default(),
                 pipeline_cache,
             },
             pooled: Vec::new(),

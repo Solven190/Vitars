@@ -319,6 +319,12 @@ pub struct Device {
     features_cache: std::sync::Mutex<
         std::collections::HashMap<vk::Format, vk::FormatFeatureFlags>,
     >,
+    /// Lock-free front slots for `features_cache`, one
+    /// packed (format, features) pair each: planning asks
+    /// per texture binding, and a slot hit skips the mutex
+    /// and hash. A collision only falls through to the
+    /// cache behind it; the answer cannot change.
+    features_slots: [std::sync::atomic::AtomicU64; FEATURE_SLOTS],
     /// Dual-source blending enabled on this device and allowed
     /// by the knob: a destination-reading draw then blends in
     /// the ROP instead of splitting the pass for a copy.
@@ -336,6 +342,26 @@ pub struct Device {
     /// Sampler anisotropy ceiling on this device, 1 where the
     /// feature is not offered. The Settings cap clamps to it.
     max_sampler_anisotropy: f32,
+}
+
+/// Front slots for the format-features cache.
+const FEATURE_SLOTS: usize = 16;
+/// An unfilled slot; a real pair packing to this value
+/// simply never hits and answers through the cache.
+const FEATURE_SLOT_EMPTY: u64 = u64::MAX;
+
+fn feature_slot(format: vk::Format) -> usize {
+    let raw = format.as_raw() as u32;
+    (raw.wrapping_mul(0x9e37_79b1) >> 28) as usize & (FEATURE_SLOTS - 1)
+}
+
+fn pack_features(format: vk::Format, features: vk::FormatFeatureFlags) -> u64 {
+    ((format.as_raw() as u32 as u64) << 32) | u64::from(features.as_raw())
+}
+
+fn unpack_features(packed: u64, format: vk::Format) -> Option<vk::FormatFeatureFlags> {
+    (packed != FEATURE_SLOT_EMPTY && packed >> 32 == format.as_raw() as u32 as u64)
+        .then(|| vk::FormatFeatureFlags::from_raw(packed as u32))
 }
 
 impl Device {
@@ -527,6 +553,9 @@ impl Device {
             limits,
             format_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             features_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            features_slots: std::array::from_fn(|_| {
+                std::sync::atomic::AtomicU64::new(FEATURE_SLOT_EMPTY)
+            }),
             dual_src_blend,
             shader_float16,
             sample_rate_shading,
@@ -580,25 +609,33 @@ impl Device {
 
     /// Optimal-tiling features of one format on this device.
     pub(crate) fn format_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
-        if let Some(features) = self
+        use std::sync::atomic::Ordering::Relaxed;
+        let slot = &self.features_slots[feature_slot(format)];
+        if let Some(features) = unpack_features(slot.load(Relaxed), format) {
+            return features;
+        }
+        let features = if let Some(features) = self
             .features_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&format)
         {
-            return *features;
-        }
-        // SAFETY: the physical device came from this device's instance.
-        let features = unsafe {
-            self.instance
-                .instance
-                .get_physical_device_format_properties(self.physical, format)
-        }
-        .optimal_tiling_features;
-        self.features_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(format, features);
+            *features
+        } else {
+            // SAFETY: the physical device came from this device's instance.
+            let features = unsafe {
+                self.instance
+                    .instance
+                    .get_physical_device_format_properties(self.physical, format)
+            }
+            .optimal_tiling_features;
+            self.features_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(format, features);
+            features
+        };
+        slot.store(pack_features(format, features), Relaxed);
         features
     }
 
@@ -713,6 +750,26 @@ mod tests {
         graphics: Option<u32>,
     ) -> DeviceCandidate {
         DeviceCandidate { name: name.into(), kind, api_version: api, graphics_family: graphics }
+    }
+
+    #[test]
+    fn feature_slots_round_trip_and_never_cross_formats() {
+        for (format, features) in [
+            (vk::Format::UNDEFINED, vk::FormatFeatureFlags::empty()),
+            (
+                vk::Format::R8G8B8A8_UNORM,
+                vk::FormatFeatureFlags::SAMPLED_IMAGE
+                    | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+            ),
+            (vk::Format::D32_SFLOAT, vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT),
+        ] {
+            let packed = pack_features(format, features);
+            assert_eq!(unpack_features(packed, format), Some(features));
+            // Another format never reads this slot's answer.
+            assert_eq!(unpack_features(packed, vk::Format::R16_SFLOAT), None);
+            assert!(feature_slot(format) < FEATURE_SLOTS);
+        }
+        assert_eq!(unpack_features(FEATURE_SLOT_EMPTY, vk::Format::UNDEFINED), None);
     }
 
     #[test]

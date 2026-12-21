@@ -755,11 +755,28 @@ pub(super) fn fnv64(seed: u64, bytes: &[u8]) -> u64 {
 /// memoised the same way as [`fragment_reads_dest`] and for the same reason.
 pub(super) fn fragment_dual_plan(fprog: &std::sync::Arc<[u8]>) -> Option<std::sync::Arc<Vec<(u32, u32, u8)>>> {
     use std::sync::{Arc, Mutex, OnceLock};
+    // Last blob asked on this thread, held weakly so a
+    // freed allocation can never answer for its reuse:
+    // consecutive draws of one program skip the memo lock.
+    thread_local! {
+        static LAST: std::cell::RefCell<
+            Option<(std::sync::Weak<[u8]>, Option<Arc<Vec<(u32, u32, u8)>>>)>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+    if let Some(plan) = LAST.with(|last| {
+        last.borrow().as_ref().and_then(|(weak, plan)| {
+            weak.upgrade()
+                .filter(|held| Arc::ptr_eq(held, fprog))
+                .map(|_| plan.clone())
+        })
+    }) {
+        return plan;
+    }
     static MEMO: OnceLock<Mutex<HashMap<(usize, usize), Option<Arc<Vec<(u32, u32, u8)>>>>>> = OnceLock::new();
     let memo = MEMO.get_or_init(|| Mutex::new(HashMap::default()));
     let key = (Arc::as_ptr(fprog) as *const u8 as usize, fprog.len());
     let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
-    g.entry(key)
+    let plan = g.entry(key)
         .or_insert_with(|| match vitars_shader::fragment_dual_source_plan(fprog) {
             Ok(p) => Some(Arc::new(p)),
             Err(why) => {
@@ -774,7 +791,12 @@ pub(super) fn fragment_dual_plan(fprog: &std::sync::Arc<[u8]>) -> Option<std::sy
                 None
             }
         })
-        .clone()
+        .clone();
+    drop(g);
+    LAST.with(|last| {
+        *last.borrow_mut() = Some((Arc::downgrade(fprog), plan.clone()));
+    });
+    plan
 }
 
 /// Whether THIS draw takes the DUAL-SOURCE pipeline for its destination read: the blob has
@@ -785,11 +807,15 @@ pub(crate) fn draw_dual_source(gxp: &GxpRecompile) -> bool {
     // Once per blob: the plan and this draw's gate bytes, so a lowering that never
     // fires can be told from one whose gates are never zero.
     {
-        use std::sync::{Mutex, OnceLock};
-        static SEEN: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
-        let seen = SEEN.get_or_init(|| Mutex::new(HashSet::default()));
+        // Diagnostic only, once per blob on this thread:
+        // a thread-local set keeps the per-draw path off
+        // the shared lock the global set took.
+        thread_local! {
+            static SEEN: std::cell::RefCell<HashSet<usize>> =
+                std::cell::RefCell::new(HashSet::default());
+        }
         let id = std::sync::Arc::as_ptr(&gxp.fprog) as *const u8 as usize;
-        if seen.lock().unwrap_or_else(|e| e.into_inner()).insert(id) {
+        if SEEN.with(|seen| seen.borrow_mut().insert(id)) {
             let bytes: Vec<String> = plan
                 .iter()
                 .map(|&(w, byte, len)| format!("{w}+{byte}:{:02x?}", dual_gate_bytes(gxp, w, byte, len)))
@@ -971,7 +997,24 @@ pub(super) fn dual_gate_bytes(gxp: &GxpRecompile, source: u32, byte: u32, len: u
 }
 
 pub(crate) fn fragment_reads_dest(fprog: &std::sync::Arc<[u8]>) -> bool {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
+    // Last blob asked on this thread, held weakly as in
+    // `fragment_dual_plan`: the pre-scan and planning ask
+    // the same program back to back, and a hit skips the
+    // memo lock and hash.
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(std::sync::Weak<[u8]>, bool)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    if let Some(reads) = LAST.with(|last| {
+        last.borrow().as_ref().and_then(|(weak, reads)| {
+            weak.upgrade()
+                .filter(|held| Arc::ptr_eq(held, fprog))
+                .map(|_| *reads)
+        })
+    }) {
+        return reads;
+    }
     static MEMO: OnceLock<Mutex<HashMap<(usize, usize), bool>>> = OnceLock::new();
     let memo = MEMO.get_or_init(|| Mutex::new(HashMap::default()));
     // Keyed on the SHARED ALLOCATION, not on a content hash. The capture reads each
@@ -982,9 +1025,15 @@ pub(crate) fn fragment_reads_dest(fprog: &std::sync::Arc<[u8]>) -> bool {
     // own clock. Hashing here moved two unrelated titles' TIMELINES far enough that an A/B
     // of the arm this scan gates came back "9 of 10 frames differ" on a change that touches
     // neither title. The length joins the key because a freed allocation can be reused.
-    let key = (std::sync::Arc::as_ptr(fprog) as *const u8 as usize, fprog.len());
-    let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
-    *g.entry(key).or_insert_with(|| vitars_shader::fragment_reads_dest_color(fprog))
+    let key = (Arc::as_ptr(fprog) as *const u8 as usize, fprog.len());
+    let reads = {
+        let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
+        *g.entry(key).or_insert_with(|| vitars_shader::fragment_reads_dest_color(fprog))
+    };
+    LAST.with(|last| {
+        *last.borrow_mut() = Some((Arc::downgrade(fprog), reads));
+    });
+    reads
 }
 
 /// Whether a fragment blob blends against the destination at REGISTER (half/float)
@@ -998,4 +1047,51 @@ pub(super) fn fragment_blends_wide(fprog: &std::sync::Arc<[u8]>) -> bool {
     let key = (std::sync::Arc::as_ptr(fprog) as *const u8 as usize, fprog.len());
     let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
     *g.entry(key).or_insert_with(|| vitars_shader::fragment_blends_at_register_precision(fprog))
+}
+
+#[cfg(test)]
+mod last_hit_tests {
+    use super::*;
+
+    #[test]
+    fn reads_dest_last_hit_agrees_when_blobs_alternate_and_expire() {
+        // Alternating blobs: the single-entry front cache
+        // must never answer one blob's verdict for another,
+        // and each answer is the direct scan's.
+        let blobs: Vec<std::sync::Arc<[u8]>> = vec![
+            std::sync::Arc::from(&[][..]),
+            std::sync::Arc::from(&[0u8; 64][..]),
+            std::sync::Arc::from(&[0xffu8; 64][..]),
+        ];
+        for round in 0..3 {
+            for blob in blobs.iter().cycle().skip(round).take(3) {
+                assert_eq!(
+                    fragment_reads_dest(blob),
+                    vitars_shader::fragment_reads_dest_color(blob)
+                );
+            }
+        }
+        // A dropped blob leaves only a weak entry: a fresh
+        // allocation, reused address or not, answers from
+        // its own bytes.
+        let gone: std::sync::Arc<[u8]> = std::sync::Arc::from(&[0u8; 32][..]);
+        let _ = fragment_reads_dest(&gone);
+        drop(gone);
+        let fresh: std::sync::Arc<[u8]> = std::sync::Arc::from(&[0xffu8; 32][..]);
+        assert_eq!(
+            fragment_reads_dest(&fresh),
+            vitars_shader::fragment_reads_dest_color(&fresh)
+        );
+        // The dual-source plan front cache agrees too.
+        for blob in &blobs {
+            assert_eq!(
+                fragment_dual_plan(blob).map(|plan| (*plan).clone()),
+                vitars_shader::fragment_dual_source_plan(blob).ok()
+            );
+            assert_eq!(
+                fragment_dual_plan(blob).map(|plan| (*plan).clone()),
+                vitars_shader::fragment_dual_source_plan(blob).ok()
+            );
+        }
+    }
 }

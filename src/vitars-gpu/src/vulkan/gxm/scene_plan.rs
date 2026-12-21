@@ -826,8 +826,12 @@ impl GxmSceneRenderer {
         // Vertex layout: every linked attribute fed by the guest
         // attribute at its base lane, repacked to vec4<f32> with the
         // linker's surplus fill above the guest's component count.
-        let mut vertex_layout = Vec::with_capacity(linked.vertex_bindings.attributes.len());
-        let mut guest_attrs = Vec::with_capacity(linked.vertex_bindings.attributes.len());
+        // Recycled buffers: a cache hit returns these
+        // allocations, so a steady frame allocates none.
+        let mut vertex_layout = std::mem::take(&mut self.state.spares.vertex_layout);
+        vertex_layout.reserve(linked.vertex_bindings.attributes.len());
+        let mut guest_attrs = std::mem::take(&mut self.state.spares.guest_attrs);
+        guest_attrs.reserve(linked.vertex_bindings.attributes.len());
         for attr in &linked.vertex_bindings.attributes {
             // An integer-fetched attribute repacks through the
             // float seam exactly (plain integer formats top out
@@ -874,7 +878,8 @@ impl GxmSceneRenderer {
         // texture loop below reads unit and cube-ness from
         // the linked bindings again rather than a second
         // pair of per-draw vectors naming the same slots.
-        let mut sampler_units = Vec::with_capacity(linked.fragment_bindings.samplers.len());
+        let mut sampler_units = std::mem::take(&mut self.state.spares.sampler_units);
+        sampler_units.reserve(linked.fragment_bindings.samplers.len());
         for binding in &linked.fragment_bindings.samplers {
             // Two bindings may name one unit; each slot binds
             // that unit's texture, as on the wgpu chain.
@@ -887,7 +892,9 @@ impl GxmSceneRenderer {
             }
             sampler_units.push(binding.unit);
         }
-        let mut vertex_sampler_units = Vec::with_capacity(linked.vertex_bindings.samplers.len());
+        let mut vertex_sampler_units =
+            std::mem::take(&mut self.state.spares.vertex_sampler_units);
+        vertex_sampler_units.reserve(linked.vertex_bindings.samplers.len());
         for binding in &linked.vertex_bindings.samplers {
             if binding.raw || (binding.coords >= 3 && !binding.cube) {
                 return refuse_detail(
@@ -973,18 +980,17 @@ impl GxmSceneRenderer {
             .checked_mul(packed_stride as usize)
             .filter(|len| *len <= u32::MAX as usize)
             .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
-        let layout_key: Vec<(u32, u8, u8, [u32; 4])> = guest_attrs
-            .iter()
-            .map(|(guest, fill)| {
-                (
-                    guest.map_or(0, |guest| guest.offset as u32),
-                    guest.map_or(9, |guest| guest.gxm_format),
-                    guest.map_or(0, |guest| guest.components),
-                    fill.map(f32::to_bits),
-                )
-            })
-            .collect();
-        let (packed, vertex_buffer) = self.state.vertices.packed_gpu(
+        let mut layout_key = std::mem::take(&mut self.state.spares.layout_key);
+        layout_key.reserve(guest_attrs.len());
+        layout_key.extend(guest_attrs.iter().map(|(guest, fill)| {
+            (
+                guest.map_or(0, |guest| guest.offset as u32),
+                guest.map_or(9, |guest| guest.gxm_format),
+                guest.map_or(0, |guest| guest.components),
+                fill.map(f32::to_bits),
+            )
+        }));
+        let (packed, vertex_buffer, layout_key) = self.state.vertices.packed_gpu(
             device,
             &gxp.vertices,
             gxp.vertex_stride,
@@ -1019,6 +1025,15 @@ impl GxmSceneRenderer {
                     packed
             },
         );
+        // The layout list comes back cleared where the
+        // cache did not keep it; the guest list is spent.
+        if layout_key.capacity() >= self.state.spares.layout_key.capacity() {
+            self.state.spares.layout_key = layout_key;
+        }
+        guest_attrs.clear();
+        if guest_attrs.capacity() >= self.state.spares.guest_attrs.capacity() {
+            self.state.spares.guest_attrs = guest_attrs;
+        }
         // Resident geometry binds its own buffer at zero;
         // the rest lands in the arena once per scene however
         // many draws name the same blob, always followed by

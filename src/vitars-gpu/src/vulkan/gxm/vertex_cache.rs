@@ -240,16 +240,27 @@ impl VertexCache {
     }
 
     /// The repacked vertices for `source` under `layout`,
-    /// built by `build` only on a miss, with whether the
-    /// lookup hit and the key it settled under.
+    /// built by `build` only on a miss, whether the
+    /// lookup hit, the entry's resident state where an
+    /// entry stands, a lookup-valid key where promotion
+    /// may still need one, and the layout list cleared
+    /// for reuse where it does not. One hash serves a
+    /// hit: the resident state rides the same lookup
+    /// instead of a second one.
     fn lookup_packed(
         &mut self,
         source: &Arc<[u8]>,
         stride: u32,
         layout: Vec<(u32, u8, u8, [u32; 4])>,
         build: impl FnOnce() -> Vec<u8>,
-    ) -> (Arc<[u8]>, RepackKey, bool) {
-        let key = RepackKey {
+    ) -> (
+        Arc<[u8]>,
+        Option<RepackKey>,
+        bool,
+        Option<(Option<vk::Buffer>, bool)>,
+        Vec<(u32, u8, u8, [u32; 4])>,
+    ) {
+        let mut key = RepackKey {
             source: source.as_ptr() as usize,
             len: source.len(),
             stride,
@@ -258,20 +269,30 @@ impl VertexCache {
         if let Some(entry) = self.repacked.get(&key) {
             debug_assert!(Arc::ptr_eq(&entry.source, source));
             self.hits += 1;
-            return (entry.packed.clone(), key, true);
+            let packed = entry.packed.clone();
+            let resident = (entry.gpu.map(|blob| blob.buffer), entry.gpu_failed);
+            if resident.0.is_some() || resident.1 {
+                // Settled resident state: no promotion
+                // lookup follows, so the layout recycles.
+                let mut layout = std::mem::take(&mut key.layout);
+                layout.clear();
+                return (packed, None, true, Some(resident), layout);
+            }
+            // Promotable: the key stays whole for the
+            // promotion store, and the layout list is
+            // spent with it, once a blob.
+            return (packed, Some(key), true, Some(resident), Vec::new());
         }
         self.misses += 1;
         let packed: Arc<[u8]> = build().into();
         self.room(packed.len());
         if packed.len() <= VERTEX_CACHE_CAP {
             self.bytes += packed.len();
+            // The cache keeps the layout; a clone rides
+            // back as the caller's spare, on a miss only.
+            let spare = key.layout.clone();
             self.repacked.insert(
-                RepackKey {
-                    source: key.source,
-                    len: key.len,
-                    stride: key.stride,
-                    layout: key.layout.clone(),
-                },
+                key,
                 RepackEntry {
                     source: source.clone(),
                     packed: packed.clone(),
@@ -279,8 +300,14 @@ impl VertexCache {
                     gpu_failed: false,
                 },
             );
+            let mut spare = spare;
+            spare.clear();
+            (packed, None, false, Some((None, false)), spare)
+        } else {
+            let mut layout = std::mem::take(&mut key.layout);
+            layout.clear();
+            (packed, None, false, None, layout)
         }
-        (packed, key, false)
     }
 
     /// The repacked vertices and, once the same blob is
@@ -288,7 +315,9 @@ impl VertexCache {
     /// bytes follow the vertices in the upload for the zero
     /// vertex a clamped index fetches. `None` keeps the
     /// arena path - a first sighting, a failed upload, or a
-    /// resident cap reached.
+    /// resident cap reached. The layout list returns
+    /// cleared for the caller's next draw where the
+    /// cache did not keep or spend it.
     pub(super) fn packed_gpu(
         &mut self,
         device: &Device,
@@ -297,25 +326,27 @@ impl VertexCache {
         layout: Vec<(u32, u8, u8, [u32; 4])>,
         tail_zero: usize,
         build: impl FnOnce() -> Vec<u8>,
-    ) -> (Arc<[u8]>, Option<vk::Buffer>) {
-        let (packed, key, was_hit) = self.lookup_packed(source, stride, layout, build);
-        let held = self
-            .repacked
-            .get(&key)
-            .map(|entry| (entry.gpu.map(|blob| blob.buffer), entry.gpu_failed));
-        let Some((held_buffer, gpu_failed)) = held else {
-            return (packed, None);
+    ) -> (Arc<[u8]>, Option<vk::Buffer>, Vec<(u32, u8, u8, [u32; 4])>) {
+        let (packed, key, was_hit, resident, layout) =
+            self.lookup_packed(source, stride, layout, build);
+        let Some((held_buffer, gpu_failed)) = resident else {
+            return (packed, None, layout);
         };
         if held_buffer.is_some() || gpu_failed {
-            return (packed, held_buffer);
+            return (packed, held_buffer, layout);
         }
         if !self.may_promote(was_hit, packed.len() + tail_zero) {
             // A cap refusal is not a failure: room may
             // free when the cache clears, so the blob
             // stays promotable instead of arena-bound
-            // for the cache's whole life.
-            return (packed, None);
+            // for the cache's whole life. Its layout list
+            // was spent keeping the promotion key whole;
+            // the next sighting allocates its own.
+            return (packed, None, layout);
         }
+        let key = key.expect("a promotable hit keeps its key");
+        // Promotion happens once a blob; only it pays a
+        // second lookup, to store the buffer it made.
         let blob = upload_blob(
             device,
             &packed,
@@ -334,27 +365,28 @@ impl VertexCache {
                     // lose it.
                     self.retired.push(blob);
                 }
-                (packed, Some(blob.buffer))
+                (packed, Some(blob.buffer), layout)
             }
             None => {
                 if let Some(entry) = self.repacked.get_mut(&key) {
                     entry.gpu_failed = true;
                 }
-                (packed, None)
+                (packed, None, layout)
             }
         }
     }
 
     /// The clamped indices for `source`, built by `build`
     /// only on a miss, with whether any index clamped,
-    /// whether the lookup hit and the key it settled under.
+    /// the key it settled under, whether the lookup hit
+    /// and the entry's resident state, as `lookup_packed`.
     fn lookup_clamped(
         &mut self,
         source: &Arc<[u8]>,
         index_u32: bool,
         vertex_count: usize,
         build: impl FnOnce() -> (Vec<u8>, bool),
-    ) -> (Arc<[u8]>, bool, ClampKey, bool) {
+    ) -> (Arc<[u8]>, bool, ClampKey, bool, Option<(Option<vk::Buffer>, bool)>) {
         let key = ClampKey {
             source: source.as_ptr() as usize,
             len: source.len(),
@@ -364,7 +396,8 @@ impl VertexCache {
         if let Some(entry) = self.clamped.get(&key) {
             debug_assert!(Arc::ptr_eq(&entry.source, source));
             self.hits += 1;
-            return (entry.clamped.clone(), entry.any_clamped, key, true);
+            let resident = (entry.gpu.map(|blob| blob.buffer), entry.gpu_failed);
+            return (entry.clamped.clone(), entry.any_clamped, key, true, Some(resident));
         }
         self.misses += 1;
         let (clamped, any_clamped) = build();
@@ -382,8 +415,10 @@ impl VertexCache {
                     gpu_failed: false,
                 },
             );
+            (clamped, any_clamped, key, false, Some((None, false)))
+        } else {
+            (clamped, any_clamped, key, false, None)
         }
-        (clamped, any_clamped, key, false)
     }
 
     /// The clamped indices and, once the same blob is
@@ -397,13 +432,9 @@ impl VertexCache {
         vertex_count: usize,
         build: impl FnOnce() -> (Vec<u8>, bool),
     ) -> (Arc<[u8]>, bool, Option<vk::Buffer>) {
-        let (clamped, any_clamped, key, was_hit) =
+        let (clamped, any_clamped, key, was_hit, resident) =
             self.lookup_clamped(source, index_u32, vertex_count, build);
-        let held = self
-            .clamped
-            .get(&key)
-            .map(|entry| (entry.gpu.map(|blob| blob.buffer), entry.gpu_failed));
-        let Some((held_buffer, gpu_failed)) = held else {
+        let Some((held_buffer, gpu_failed)) = resident else {
             return (clamped, any_clamped, None);
         };
         if held_buffer.is_some() || gpu_failed {
@@ -446,23 +477,47 @@ mod tests {
         let source: Arc<[u8]> = Arc::from([1u8; 32]);
         let layout = vec![(0, 1, 4, [0; 4])];
         let mut builds = 0;
-        let (packed, _, _) = cache.lookup_packed(&source, 32, layout.clone(), || {
+        let (packed, _, _, _, _) = cache.lookup_packed(&source, 32, layout.clone(), || {
             builds += 1;
             vec![9; 16]
         });
         assert_eq!(&*packed, &[9; 16]);
-        // Same allocation and layout: no rebuild.
-        let (again, _, hit) = cache.lookup_packed(&source, 32, layout.clone(), || {
+        // Same allocation and layout: no rebuild, the
+        // resident state rides the one lookup, and the
+        // layout list returns cleared in its own
+        // allocation for the next draw to refill.
+        let probe = layout.clone();
+        let (again, _, hit, resident, returned) = cache.lookup_packed(&source, 32, probe, || {
             builds += 1;
             vec![3; 16]
         });
         assert_eq!(&*again, &[9; 16]);
         assert!(hit);
         assert_eq!(builds, 1);
+        assert_eq!(resident, Some((None, false)));
+        // A promotable hit spends its layout keeping the
+        // promotion key whole.
+        assert!(returned.is_empty());
+        // Once the entry settles, a hit returns the
+        // layout list cleared in its own allocation.
+        cache
+            .repacked
+            .values_mut()
+            .next()
+            .expect("entry held")
+            .gpu_failed = true;
+        let probe = layout.clone();
+        let probe_ptr = probe.as_ptr();
+        let (_, _, hit, resident, returned) =
+            cache.lookup_packed(&source, 32, probe, || vec![3; 16]);
+        assert!(hit);
+        assert_eq!(resident, Some((None, true)));
+        assert!(returned.is_empty());
+        assert_eq!(returned.as_ptr(), probe_ptr);
         // Another allocation with the same bytes is another
         // mesh until proven otherwise: it rebuilds.
         let other: Arc<[u8]> = Arc::from([1u8; 32]);
-        let (rebuilt, _, hit) = cache.lookup_packed(&other, 32, layout, || {
+        let (rebuilt, _, hit, _, _) = cache.lookup_packed(&other, 32, layout, || {
             builds += 1;
             vec![3; 16]
         });
@@ -471,11 +526,11 @@ mod tests {
         assert_eq!(builds, 2);
 
         let indices: Arc<[u8]> = Arc::from([0u8, 0, 5, 0]);
-        let (clamped, any, _, _) = cache.lookup_clamped(&indices, false, 4, || (vec![0, 0, 4, 0], true));
+        let (clamped, any, _, _, _) = cache.lookup_clamped(&indices, false, 4, || (vec![0, 0, 4, 0], true));
         assert_eq!(&*clamped, &[0, 0, 4, 0]);
         assert!(any);
         // A different vertex count is a different clamp.
-        let (_, any, _, _) = cache.lookup_clamped(&indices, false, 8, || (vec![0, 0, 5, 0], false));
+        let (_, any, _, _, _) = cache.lookup_clamped(&indices, false, 8, || (vec![0, 0, 5, 0], false));
         assert!(!any);
     }
 
@@ -484,7 +539,13 @@ mod tests {
         let mut cache = VertexCache::new();
         let source: Arc<[u8]> = Arc::from([1u8; 32]);
         let layout = vec![(0, 1, 4, [0; 4])];
-        let (_, key, _) = cache.lookup_packed(&source, 32, layout, || vec![9; 16]);
+        let _ = cache.lookup_packed(&source, 32, layout.clone(), || vec![9; 16]);
+        let key = RepackKey {
+            source: source.as_ptr() as usize,
+            len: source.len(),
+            stride: 32,
+            layout,
+        };
         // A resident buffer under a fabricated handle: the
         // clear must retire it, never destroy or lose it,
         // because a submitted scene may still name it.

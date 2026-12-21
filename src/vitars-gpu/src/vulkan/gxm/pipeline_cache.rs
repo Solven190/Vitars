@@ -44,12 +44,14 @@ impl GxmSceneRenderer {
         }) {
             self.state.cache_tick += 1;
             self.state.pipelines[index].last_used = self.state.cache_tick;
+            self.state.spares.absorb_key(key);
             return Ok(index);
         }
         // Past the soft cap the cache grows until the next
         // chain begin evicts its coldest; only the hard
         // cap refuses.
         if self.state.pipelines.len() >= PIPELINE_CACHE_HARD_CAP {
+            self.state.spares.absorb_key(key);
             return refuse(IneligibleReason::ResourceLimit);
         }
         // The clip fixup, spelled for Vulkan: the guest viewport depth
@@ -410,6 +412,7 @@ impl GxmSceneRenderer {
                         }
                     }
                 }
+                self.state.spares.absorb_key(key);
                 Err(error)
             }
         }

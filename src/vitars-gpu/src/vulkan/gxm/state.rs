@@ -608,6 +608,46 @@ impl ColourKind {
     }
 }
 
+/// Per-draw plan buffers kept for reuse: a pipeline-cache
+/// hit frees the key's three lists and the draw's guest and
+/// layout lists, so the next draw refills the same
+/// allocations instead of allocating its own. Contents are
+/// cleared on return; capacity alone carries over.
+#[derive(Default)]
+pub(super) struct PlanSpares {
+    pub(super) vertex_layout: Vec<(u32, u32, u8, u8, [u32; 4])>,
+    pub(super) sampler_units: Vec<u8>,
+    pub(super) vertex_sampler_units: Vec<u8>,
+    pub(super) guest_attrs: Vec<(Option<GxpAttr>, [f32; 4])>,
+    pub(super) layout_key: Vec<(u32, u8, u8, [u32; 4])>,
+}
+
+impl PlanSpares {
+    /// Take back a key the pipeline cache did not keep,
+    /// cleared for the next draw.
+    pub(super) fn absorb_key(&mut self, key: PipelineKey) {
+        let PipelineKey {
+            mut vertex_layout,
+            mut sampler_units,
+            mut vertex_sampler_units,
+            ..
+        } = key;
+        vertex_layout.clear();
+        sampler_units.clear();
+        vertex_sampler_units.clear();
+        // Keep the larger allocation where a spare stands.
+        if vertex_layout.capacity() >= self.vertex_layout.capacity() {
+            self.vertex_layout = vertex_layout;
+        }
+        if sampler_units.capacity() >= self.sampler_units.capacity() {
+            self.sampler_units = sampler_units;
+        }
+        if vertex_sampler_units.capacity() >= self.vertex_sampler_units.capacity() {
+            self.vertex_sampler_units = vertex_sampler_units;
+        }
+    }
+}
+
 pub(super) struct PipelineKey {
     pub(super) vprog: Arc<[u8]>,
     pub(super) fprog: Arc<[u8]>,
@@ -3007,6 +3047,8 @@ pub(super) struct GxmState {
     /// Repacked vertices and clamped indices retained
     /// across scenes by source identity.
     pub(super) vertices: VertexCache,
+    /// Recycled per-draw plan buffers, see [`PlanSpares`].
+    pub(super) spares: PlanSpares,
     /// Pipeline compilation cache shared by every pipeline
     /// this state creates; null when its creation failed.
     pub(super) pipeline_cache: vk::PipelineCache,
@@ -3230,6 +3272,23 @@ mod tests {
         let key = sampler_key(true, true, 1, true, 8, 0, 0, 0, 1);
         assert_eq!(key.max_lod_bits, 0.0f32.to_bits());
         assert_eq!(key.anisotropy, 8);
+    }
+
+    #[test]
+    fn absorb_key_recycles_the_key_lists_cleared() {
+        // A pipeline-cache hit must hand the key's lists
+        // back as spares in their own allocations, cleared,
+        // so the next draw refills instead of allocating.
+        let key = pipeline_key();
+        let layout_ptr = key.vertex_layout.as_ptr();
+        let sampler_ptr = key.sampler_units.as_ptr();
+        let mut spares = PlanSpares::default();
+        spares.absorb_key(key);
+        assert!(spares.vertex_layout.is_empty());
+        assert_eq!(spares.vertex_layout.as_ptr(), layout_ptr);
+        assert!(spares.sampler_units.is_empty());
+        assert_eq!(spares.sampler_units.as_ptr(), sampler_ptr);
+        assert!(spares.vertex_sampler_units.is_empty());
     }
 
     #[test]

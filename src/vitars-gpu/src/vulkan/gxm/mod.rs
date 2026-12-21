@@ -68,7 +68,7 @@ use std::sync::Arc;
 
 use ash::vk;
 use vitars_platform::gpu::{
-    DrawSpace, GxmDraw, GxmTexture, GxpRecompile, GxpTex, RenderScene, RttTarget,
+    DrawSpace, GxmDraw, GxmTexture, GxpAttr, GxpRecompile, GxpTex, RenderScene, RttTarget,
     SCE_GXM_VIEWPORT_DISABLED, TexelSeam, Texels,
 };
 
