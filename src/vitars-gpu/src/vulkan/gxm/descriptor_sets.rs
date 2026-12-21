@@ -17,7 +17,6 @@
 //! split, in either mode.
 
 use super::*;
-use ash::vk::Handle as _;
 
 /// Largest arena tail pad a shared range may ask for.
 const PAD_CAP: u64 = 1 << 20;
@@ -103,6 +102,21 @@ fn ordered(draw: &DrawBinding) -> ([Binding; 5], usize) {
     (bindings, count)
 }
 
+/// A hash of exactly what texture-set deduplication
+/// compares: the sampler split and each texture binding's
+/// binding number, texture index and sampler handle.
+fn texture_set_hash(draw: &DrawBinding) -> u64 {
+    use ash::vk::Handle as _;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    draw.samplers.hash(&mut hasher);
+    draw.textures.len().hash(&mut hasher);
+    for &(binding, texture, sampler) in draw.textures {
+        (binding, texture, sampler.as_raw()).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 pub(super) fn plan_scene_sets(
     draws: &[DrawBinding],
     dest_input: bool,
@@ -110,39 +124,28 @@ pub(super) fn plan_scene_sets(
 ) -> SceneSetPlan {
     // Texture sets deduplicate by sampler split and exact
     // contents: an identically defined layout is what makes
-    // one set bindable under another pipeline.
+    // one set bindable under another pipeline. Bucketed by
+    // a hash of exactly those fields, representatives in
+    // insertion order, so the first exact match is the one
+    // the linear scan found and a collision only compares.
     let mut texture_sets: Vec<usize> = Vec::new();
+    let mut texture_buckets: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut draw_texture_set: Vec<usize> = Vec::with_capacity(draws.len());
-    // Hash first, exact compare on the bucket: the linear
-    // scan over every set a draw was quadratic in draws.
-    let mut buckets: std::collections::HashMap<u64, Vec<usize>> =
-        std::collections::HashMap::new();
     for (index, draw) in draws.iter().enumerate() {
-        let mut hash = 0xcbf29ce484222325u64;
-        let mut mix = |value: u64| {
-            hash ^= value;
-            hash = hash.wrapping_mul(0x100000001b3);
-        };
-        mix(draw.samplers.0 as u64);
-        mix(draw.samplers.1 as u64);
-        for &(binding, texture, sampler) in draw.textures {
-            mix(u64::from(binding));
-            mix(texture as u64);
-            mix(sampler.as_raw());
-        }
-        let found = buckets.get(&hash).and_then(|slots| {
-            slots.iter().copied().find(|&slot| {
-                let rep = texture_sets[slot];
-                draws[rep].samplers == draw.samplers
-                    && draws[rep].textures == draw.textures
+        let hash = texture_set_hash(draw);
+        let found = texture_buckets.get(&hash).and_then(|bucket| {
+            bucket.iter().copied().find(|&slot| {
+                let rep = &draws[texture_sets[slot]];
+                rep.samplers == draw.samplers && rep.textures == draw.textures
             })
         });
         draw_texture_set.push(match found {
             Some(slot) => slot,
             None => {
                 texture_sets.push(index);
-                buckets.entry(hash).or_default().push(texture_sets.len() - 1);
-                texture_sets.len() - 1
+                let slot = texture_sets.len() - 1;
+                texture_buckets.entry(hash).or_default().push(slot);
+                slot
             }
         });
     }
@@ -163,10 +166,14 @@ pub(super) fn plan_scene_sets(
     let mut draw_group: Vec<usize> = Vec::with_capacity(draws.len());
     let mut arena_pad = 0u64;
     if shared {
+        // One group a pipeline, indexed instead of rescanned
+        // for every draw; group order is first-appearance,
+        // as the scan left it.
+        let mut group_index: HashMap<usize, usize> = HashMap::new();
         for (draw, (bindings, count)) in draws.iter().zip(&ordered_draws) {
             let bindings = &bindings[..*count];
-            let slot = match groups.iter().position(|g| g.pipeline == draw.pipeline) {
-                Some(slot) => slot,
+            let slot = match group_index.get(&draw.pipeline) {
+                Some(&slot) => slot,
                 None => {
                     groups.push(SetGroup {
                         pipeline: draw.pipeline,
@@ -176,7 +183,9 @@ pub(super) fn plan_scene_sets(
                             .map(|&(set, binding, _, range, ty)| (set, binding, 0, range, ty))
                             .collect(),
                     });
-                    groups.len() - 1
+                    let slot = groups.len() - 1;
+                    group_index.insert(draw.pipeline, slot);
+                    slot
                 }
             };
             let group = &mut groups[slot];
@@ -385,5 +394,35 @@ mod tests {
         assert_eq!(plan.texture_sets.len(), 2);
         assert_eq!(plan.descriptors[4], 2);
         assert_eq!(plan.sets, 2 * 3 + 2);
+    }
+
+    #[test]
+    fn interleaved_draws_keep_first_match_order() {
+        // Pipelines and texture sets interleaved: groups
+        // and representatives stay in first-appearance
+        // order, and every repeat lands on its first match,
+        // as the linear scans left them.
+        let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+        let uniforms = [(3, 0, 0, 112, uniform)];
+        let sampler = vk::Sampler::null();
+        let a = [(0, 1, sampler)];
+        let b = [(0, 2, sampler)];
+        let c = [(0, 3, sampler)];
+        let draws = [
+            draw(10, true, &uniforms, &a),
+            draw(20, true, &uniforms, &b),
+            draw(10, true, &uniforms, &c),
+            draw(30, true, &uniforms, &a),
+            draw(20, true, &uniforms, &b),
+            draw(10, true, &uniforms, &a),
+        ];
+        let plan = plan_scene_sets(&draws, false, 4096);
+        assert_eq!(
+            plan.groups.iter().map(|g| g.pipeline).collect::<Vec<_>>(),
+            [10, 20, 30]
+        );
+        assert_eq!(plan.draw_group, [0, 1, 0, 2, 1, 0]);
+        assert_eq!(plan.texture_sets, [0, 1, 2]);
+        assert_eq!(plan.draw_texture_set, [0, 1, 2, 0, 1, 0]);
     }
 }

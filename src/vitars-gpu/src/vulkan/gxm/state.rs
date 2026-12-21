@@ -1314,12 +1314,6 @@ pub(super) struct DepthSamplePlan {
     pub(super) source: vk::Image,
     pub(super) source_format: vk::Format,
     pub(super) convert: usize,
-    /// The retained surface's sample count: above one,
-    /// the conversion loads per sample - the stored grid
-    /// where `expand`, sample zero at the raster extent
-    /// otherwise.
-    pub(super) source_samples: u32,
-    pub(super) expand: bool,
 }
 
 /// One colour conversion planned whole: a surface through

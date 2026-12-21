@@ -3,6 +3,8 @@
 
 use super::*;
 
+use ash::vk::Handle as _;
+
 /// Whether a retained depth surface may carry sampled
 /// usage at `samples`: the format samples, and sampled
 /// usage itself carries the count. A format sampling
@@ -102,6 +104,7 @@ impl GxmSceneRenderer {
         spec: DepthSampleSpec,
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
+        dedup: &mut TextureDedup,
     ) -> PlanResult<Option<usize>> {
         let Some((source, key, image)) = depth_sample_lookup(
             &self.state.sampled_depth,
@@ -191,17 +194,16 @@ impl GxmSceneRenderer {
         let source_samples = key.4;
         let expand = source_samples > 1
             && (texture.width != key.1 || texture.height != key.2);
-        if let Some(index) = planned.textures.iter().position(|planned| {
-            planned.format == format
-                && planned.width == texture.width
-                && planned.height == texture.height
-                && planned.depth_sample.as_ref().is_some_and(|sample| {
-                    sample.spec == spec
-                        && sample.source == image
-                        && sample.source_samples == source_samples
-                        && sample.expand == expand
-                })
-        }) {
+        let dedup_key = (
+            format.as_raw(),
+            texture.width,
+            texture.height,
+            spec,
+            image.as_raw(),
+            source_samples,
+            expand,
+        );
+        if let Some(&index) = dedup.depth.get(&dedup_key) {
             return Ok(Some(index));
         }
         let convert = self.depth_convert(device, spec, format, source_samples, expand)?;
@@ -227,8 +229,6 @@ impl GxmSceneRenderer {
                 source: image,
                 source_format,
                 convert,
-                source_samples,
-                expand,
             }),
             colour_sample: None,
             cache_key: None,
@@ -237,6 +237,7 @@ impl GxmSceneRenderer {
             linear_proven: false,
             upload_bytes: 0,
         });
+        dedup.depth.entry(dedup_key).or_insert(index);
         Ok(Some(index))
     }
 

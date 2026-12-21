@@ -456,6 +456,7 @@ use msaa_raw::*;
 use pipeline_cache::*;
 use resource_pool::*;
 use retained_colour::*;
+use scene_plan::TextureDedup;
 use scene_submit::*;
 use self_window::*;
 use state::*;

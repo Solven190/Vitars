@@ -3,6 +3,94 @@
 
 use super::*;
 
+use ash::vk::Handle as _;
+
+/// First-match hash indexes over one scene's planned
+/// textures, one a dedup class. Each replaces a linear
+/// `position` scan over every texture planned so far -
+/// quadratic in a scene's distinct textures - and answers
+/// the same first planned index the scan did: a class
+/// inserts only on a miss, so the held index is the first
+/// spelling planned, and a hit clones nothing.
+#[derive(Default)]
+pub(super) struct TextureDedup {
+    /// Uploaded and retained-cache textures, by content
+    /// identity plus every property that changes the image.
+    pub(super) identity: HashMap<(u64, u32, u32, i32, u32, u32), usize>,
+    /// Direct retained binds, by sample format, image, view.
+    pub(super) direct: HashMap<(i32, u64, u64), usize>,
+    /// Retained conversions, bucketed by a hash of exactly
+    /// the fields the dedup compares; the bucket keeps
+    /// insertion order and the exact compare still decides,
+    /// so a hash collision costs a compare, never a wrong
+    /// texture.
+    pub(super) convert: HashMap<u64, Vec<usize>>,
+    /// Self windows, by extent, format, spec, gamma, source.
+    pub(super) self_window: HashMap<(u32, u32, i32, ColourConvertSpec, bool, SelfWindowSource), usize>,
+    /// Depth plane conversions, by format, extent, spec,
+    /// source image, source samples and expansion.
+    pub(super) depth: HashMap<(i32, u32, u32, DepthSampleSpec, u64, u32, bool), usize>,
+}
+
+/// The direct binds of one scene indexed by the draw,
+/// stage and unit they answer, first bind winning - the
+/// same answer the per-sampler linear find gave, without
+/// rescanning every bind for every sampler of every draw,
+/// and without cloning the bind for a dedup hit.
+fn direct_bind_index(direct: &DirectBinds) -> HashMap<(usize, bool, u32), &SampleBind> {
+    let mut index = HashMap::with_capacity(direct.len());
+    for (draw, vertex, unit, bind) in direct {
+        index.entry((*draw, *vertex, *unit)).or_insert(bind);
+    }
+    index
+}
+
+/// A hash of exactly the fields the conversion dedup
+/// compares: extent and sample format, then the shader
+/// spelling's spec, source image and gamma, or the byte
+/// spelling's row shape and copies.
+fn convert_dedup_hash(
+    width: u32,
+    height: u32,
+    gamma: bool,
+    sample_format: vk::Format,
+    convert: &ConvertBind,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (width, height, sample_format.as_raw()).hash(&mut hasher);
+    match convert {
+        ConvertBind::Shader { spec, source } => {
+            0u8.hash(&mut hasher);
+            spec.hash(&mut hasher);
+            source.image.as_raw().hash(&mut hasher);
+            gamma.hash(&mut hasher);
+        }
+        ConvertBind::Byte {
+            copies,
+            row_bytes,
+            selector,
+            offset,
+            texel_bytes,
+            ..
+        } => {
+            1u8.hash(&mut hasher);
+            (row_bytes, selector, offset, texel_bytes, copies.len()).hash(&mut hasher);
+            for copy in copies {
+                (
+                    copy.source.image.as_raw(),
+                    copy.guest_bpp,
+                    copy.pitch_px,
+                    copy.rows,
+                    copy.shift,
+                )
+                    .hash(&mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
 impl GxmSceneRenderer {
     /// Plan a whole scene, or refuse it whole. No scene resource is
     /// created here; pipelines and samplers may enter their caches,
@@ -498,7 +586,13 @@ impl GxmSceneRenderer {
         };
         // Texture images deduplicated by content identity plus every
         // property that changes the image; sampler state is separate.
-        let mut texture_index: HashMap<(u64, u32, u32, i32, u32, u32), usize> = HashMap::new();
+        let mut dedup = TextureDedup::default();
+        let direct_index = direct_bind_index(direct);
+        // The Settings anisotropy cap, read once a scene
+        // instead of once a sampler: the knob cannot move
+        // under a scene being planned, and reading it takes
+        // the knob lock every time.
+        let anisotropy = device.sampler_anisotropy();
 
         let mut drawn = DrawnRects::default();
         for (draw_index, draw) in scene.draws.iter().enumerate() {
@@ -510,13 +604,14 @@ impl GxmSceneRenderer {
                 scene,
                 draw,
                 draw_index,
-                direct,
+                &direct_index,
+                anisotropy,
                 depth_format,
                 render_pass,
                 uniform_align,
                 &limits,
                 &mut planned,
-                &mut texture_index,
+                &mut dedup,
                 &drawn,
             )?;
             planned.draws.push(planned_draw);
@@ -553,13 +648,14 @@ impl GxmSceneRenderer {
         scene: &RenderScene,
         draw: &GxmDraw,
         draw_index: usize,
-        direct: &DirectBinds,
+        direct: &HashMap<(usize, bool, u32), &SampleBind>,
+        anisotropy: u32,
         depth_format: vk::Format,
         render_pass: vk::RenderPass,
         uniform_align: usize,
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
-        texture_index: &mut HashMap<(u64, u32, u32, i32, u32, u32), usize>,
+        dedup: &mut TextureDedup,
         drawn: &DrawnRects,
     ) -> PlanResult<PlannedDraw> {
         let Some(gxp) = draw.gxp.as_ref() else {
@@ -1210,13 +1306,8 @@ impl GxmSceneRenderer {
                 let (texture, key) = match bound {
                     Some(bound) => {
                         let direct_colour = direct
-                            .iter()
-                            .find(|(draw_at, vertex_at, unit_at, _)| {
-                                *draw_at == draw_index
-                                    && *vertex_at == (stage == 1)
-                                    && *unit_at == *unit as u32
-                            })
-                            .map(|(_, _, _, colour)| colour.clone());
+                            .get(&(draw_index, stage == 1, *unit as u32))
+                            .copied();
                         let texture = self.plan_texture(
                             device,
                             scene,
@@ -1224,7 +1315,7 @@ impl GxmSceneRenderer {
                             *cube_sampler,
                             limits,
                             planned,
-                            texture_index,
+                            dedup,
                             direct_colour,
                             drawn,
                             draw,
@@ -1247,7 +1338,7 @@ impl GxmSceneRenderer {
                                 device,
                                 planned.textures[texture].format,
                             ),
-                            device.sampler_anisotropy(),
+                            anisotropy,
                             bound.tex.addr_mode_u,
                             bound.tex.addr_mode_v,
                             effective_lod_min(
@@ -1387,8 +1478,8 @@ impl GxmSceneRenderer {
         cube_sampler: bool,
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
-        texture_index: &mut HashMap<(u64, u32, u32, i32, u32, u32), usize>,
-        direct: Option<SampleBind>,
+        dedup: &mut TextureDedup,
+        direct: Option<&SampleBind>,
         drawn: &DrawnRects,
         reader: &GxmDraw,
     ) -> PlanResult<usize> {
@@ -1439,7 +1530,7 @@ impl GxmSceneRenderer {
                         return Err(IneligibleReason::Texture.into());
                     }
                     return self.plan_self_window(
-                        device, texture, spec, source, limits, planned,
+                        device, texture, spec, source, limits, planned, dedup,
                     );
                 }
                 Some((_, SelfDecision::KeepEarlier)) => keep_earlier = true,
@@ -1475,7 +1566,7 @@ impl GxmSceneRenderer {
                     // attachment does not win and answered
                     // on the CPU, destroying the window
                     // geometry: its answer stands.
-                    keep_earlier = matches!(direct, Some(SampleBind::Earlier));
+                    keep_earlier = matches!(direct, Some(&SampleBind::Earlier));
                 }
             }
         }
@@ -1535,13 +1626,12 @@ impl GxmSceneRenderer {
             {
                 return Err(refused().into());
             }
-            if let Some(index) = planned.textures.iter().position(|planned| {
-                planned.direct
-                    && planned.format == sample_format
-                    && planned
-                        .cached
-                        .is_some_and(|cached| cached == (colour.image, sample_view))
-            }) {
+            let dedup_key = (
+                sample_format.as_raw(),
+                colour.image.as_raw(),
+                sample_view.as_raw(),
+            );
+            if let Some(&index) = dedup.direct.get(&dedup_key) {
                 if !linear_proof_holds(
                     device,
                     &mut planned.textures[index],
@@ -1590,6 +1680,7 @@ impl GxmSceneRenderer {
                 linear_proven: linear,
                 upload_bytes: 0,
             });
+            dedup.direct.entry(dedup_key).or_insert(index);
             return Ok(index);
         }
         // A spelling no view binds directly converts from
@@ -1710,7 +1801,18 @@ impl GxmSceneRenderer {
                         _ => false,
                     }
             };
-            if let Some(index) = planned.textures.iter().position(same) {
+            let dedup_hash = convert_dedup_hash(
+                texture.width,
+                texture.height,
+                texture.gamma,
+                sample_format,
+                convert,
+            );
+            let held = dedup
+                .convert
+                .get(&dedup_hash)
+                .and_then(|bucket| bucket.iter().copied().find(|&i| same(&planned.textures[i])));
+            if let Some(index) = held {
                 if !linear_proof_holds(
                     device,
                     &mut planned.textures[index],
@@ -1738,12 +1840,14 @@ impl GxmSceneRenderer {
             {
                 return Err(refused().into());
             }
+            // The bind is cloned only here, on a miss: a
+            // repeat binding borrowed it whole.
             let colour_sample = match convert {
                 ConvertBind::Shader { spec, source } => ColourSamplePlan::Shader {
-                    spec,
-                    source,
+                    spec: *spec,
+                    source: *source,
                     gamma: texture.gamma,
-                    convert: self.colour_convert(device, spec)?,
+                    convert: self.colour_convert(device, *spec)?,
                 },
                 ConvertBind::Byte {
                     copies,
@@ -1753,11 +1857,11 @@ impl GxmSceneRenderer {
                     texel_bytes,
                     ..
                 } => ColourSamplePlan::Byte {
-                    copies,
-                    row_bytes,
-                    selector,
-                    offset,
-                    texel_bytes,
+                    copies: copies.clone(),
+                    row_bytes: *row_bytes,
+                    selector: *selector,
+                    offset: *offset,
+                    texel_bytes: *texel_bytes,
                 },
             };
             let index = planned.textures.len();
@@ -1780,6 +1884,7 @@ impl GxmSceneRenderer {
                 linear_proven: linear,
                 upload_bytes: 0,
             });
+            dedup.convert.entry(dedup_hash).or_default().push(index);
             return Ok(index);
         }
         // A depth or stencil plane descriptor a retained surface
@@ -1792,7 +1897,7 @@ impl GxmSceneRenderer {
         if !cube_sampler
             && let Some(spec) = depth_sample_shape(texture, false)
             && let Some(index) =
-                self.plan_depth_texture(device, scene, texture, spec, limits, planned)?
+                self.plan_depth_texture(device, scene, texture, spec, limits, planned, dedup)?
         {
             return Ok(index);
         }
@@ -1877,7 +1982,7 @@ impl GxmSceneRenderer {
         // format, layers and levels they judge. The
         // per-binding checks above still ran, and the decoded
         // length still answers for this spelling's faces.
-        if let Some(&index) = texture_index.get(&identity) {
+        if let Some(&index) = dedup.identity.get(&identity) {
             // Identity first, without reading the texels:
             // a lazy decode the planned image or the
             // retained cache already answers by identity
@@ -2005,7 +2110,7 @@ impl GxmSceneRenderer {
                 linear_proven: linear,
                 upload_bytes: 0,
             });
-            texture_index.entry(identity).or_insert(index);
+            dedup.identity.entry(identity).or_insert(index);
             self.state.texture_hits += 1;
             return Ok(index);
         }
@@ -2114,7 +2219,7 @@ impl GxmSceneRenderer {
         });
         self.state.texture_upload_bytes +=
             (planned.staging.len() - staging_start) as u64;
-        texture_index.entry(identity).or_insert(index);
+        dedup.identity.entry(identity).or_insert(index);
         Ok(index)
     }
 
@@ -2133,6 +2238,7 @@ impl GxmSceneRenderer {
         source: SelfWindowSource,
         limits: &vk::PhysicalDeviceLimits,
         planned: &mut PlannedScene,
+        dedup: &mut TextureDedup,
     ) -> PlanResult<usize> {
         let float = descriptor_is_wide(spec.descriptor_base);
         let sample_format = if float {
@@ -2163,20 +2269,15 @@ impl GxmSceneRenderer {
             ))
             .into());
         }
-        if let Some(index) = planned.textures.iter().position(|planned| {
-            planned.width == texture.width
-                && planned.height == texture.height
-                && planned.format == sample_format
-                && matches!(
-                    &planned.colour_sample,
-                    Some(ColourSamplePlan::SelfWindow {
-                        spec: held,
-                        gamma,
-                        source: held_source,
-                        ..
-                    }) if *held == spec && *gamma == texture.gamma && *held_source == source
-                )
-        }) {
+        let dedup_key = (
+            texture.width,
+            texture.height,
+            sample_format.as_raw(),
+            spec,
+            texture.gamma,
+            source,
+        );
+        if let Some(&index) = dedup.self_window.get(&dedup_key) {
             if !linear_proof_holds(device, &mut planned.textures[index], sample_format, linear) {
                 return Err(refused(format!(
                     "self-window linear addr {:#x} {}x{}",
@@ -2243,6 +2344,7 @@ impl GxmSceneRenderer {
             linear_proven: linear,
             upload_bytes: 0,
         });
+        dedup.self_window.entry(dedup_key).or_insert(index);
         if source == SelfWindowSource::Start {
             planned.self_start.push(index);
         }
@@ -2285,4 +2387,63 @@ fn linear_proof_holds(
     }
     planned.linear_proven = true;
     true
+}
+
+#[cfg(test)]
+mod dedup_index_tests {
+    use super::*;
+
+    fn byte_bind(row_bytes: u32) -> SampleBind {
+        SampleBind::Convert(ConvertBind::Byte {
+            copies: Vec::new(),
+            row_bytes,
+            selector: 0,
+            offset: 0,
+            texel_bytes: 4,
+            format: vk::Format::R8G8B8A8_UNORM,
+        })
+    }
+
+    /// The direct-bind index answers the first bind for a
+    /// draw, stage and unit, as the linear find did, and
+    /// nothing for a unit no bind names.
+    #[test]
+    fn direct_bind_index_keeps_the_first_bind() {
+        let direct: DirectBinds = vec![
+            (3, false, 1, byte_bind(16)),
+            (3, false, 1, byte_bind(32)),
+            (3, true, 1, byte_bind(64)),
+        ];
+        let index = direct_bind_index(&direct);
+        let row = |key| match index.get(&key) {
+            Some(SampleBind::Convert(ConvertBind::Byte { row_bytes, .. })) => Some(*row_bytes),
+            _ => None,
+        };
+        assert_eq!(row((3, false, 1)), Some(16), "first bind wins");
+        assert_eq!(row((3, true, 1)), Some(64), "stage is part of the key");
+        assert_eq!(row((3, false, 2)), None, "unbound unit");
+        assert_eq!(row((4, false, 1)), None, "unbound draw");
+    }
+
+    /// The conversion bucket hash names exactly the dedup
+    /// fields: an identical spelling hashes alike, and
+    /// extent or the byte row shape move it. Gamma is a
+    /// shader-spelling field; the byte spelling's sample
+    /// format already names it.
+    #[test]
+    fn convert_dedup_hash_names_the_compared_fields() {
+        let bind = match byte_bind(16) {
+            SampleBind::Convert(convert) => convert,
+            _ => unreachable!(),
+        };
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let hash = convert_dedup_hash(64, 32, false, format, &bind);
+        assert_eq!(hash, convert_dedup_hash(64, 32, false, format, &bind));
+        assert_ne!(hash, convert_dedup_hash(128, 32, false, format, &bind));
+        let other = match byte_bind(32) {
+            SampleBind::Convert(convert) => convert,
+            _ => unreachable!(),
+        };
+        assert_ne!(hash, convert_dedup_hash(64, 32, false, format, &other));
+    }
 }
