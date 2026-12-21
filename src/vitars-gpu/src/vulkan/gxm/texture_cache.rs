@@ -83,6 +83,12 @@ pub(super) struct TextureCache<T> {
     /// Uploads retained here, cumulative: the promotions
     /// a chain paid an upload for, differenced per chain.
     promotions: u64,
+    /// Entries the byte cap evicted, cumulative. A chain
+    /// whose misses match its evictions is thrashing a
+    /// working set past the cap; a chain whose misses
+    /// evict nothing is meeting genuinely new contents.
+    /// The two read identically in the miss count alone.
+    evictions: u64,
 }
 
 impl<T> TextureCache<T> {
@@ -94,6 +100,7 @@ impl<T> TextureCache<T> {
             cap,
             clock: 0,
             promotions: 0,
+            evictions: 0,
         }
     }
 
@@ -169,6 +176,17 @@ impl<T> TextureCache<T> {
     /// Uploads retained so far; see `promotions`.
     pub(super) fn promotions(&self) -> u64 {
         self.promotions
+    }
+
+    /// Cap evictions so far; see `evictions`.
+    pub(super) fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    /// Bytes retained against the cap, image and
+    /// verification copy together.
+    pub(super) fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     /// Retain one uploaded texture, returning the payloads
@@ -247,6 +265,7 @@ impl<T> TextureCache<T> {
                 .expect("bytes over the cap means an entry exists");
             let old = self.remove_entry(index);
             self.bytes -= old.bytes;
+            self.evictions += 1;
             evicted.push(old.payload);
         }
         evicted
@@ -358,6 +377,8 @@ mod tests {
         // Touching the first makes the second the eviction.
         assert_eq!(cache.lookup(key(1), &Texels::ready(vec![1; 16])), Some((&1, 16)));
         assert_eq!(cache.insert(key(3), 16, Some(Texels::ready(vec![3; 16])), 16, 3), vec![2]);
+        assert_eq!(cache.evictions(), 1, "the cap eviction is counted");
+        assert_eq!(cache.bytes(), 64, "held bytes sit at the cap");
         assert_eq!(cache.lookup(key(2), &Texels::ready(vec![2; 16])), None);
         assert_eq!(cache.lookup(key(1), &Texels::ready(vec![1; 16])), Some((&1, 16)));
         assert_eq!(cache.lookup(key(3), &Texels::ready(vec![3; 16])), Some((&3, 16)));

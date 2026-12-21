@@ -153,7 +153,13 @@ pub(super) struct PendingTiming {
     pub(super) texture_hits: u64,
     pub(super) texture_misses: u64,
     pub(super) texture_upload_bytes: u64,
-    pub(super) texture_promotions: u64,
+    /// Promotion and eviction totals when recording
+    /// began. Uploads enter the retained cache at the
+    /// drain, after recording, so a delta taken at record
+    /// time reads zero however many misses the chain
+    /// paid; the finish differences these baselines.
+    pub(super) promotions_before: u64,
+    pub(super) evictions_before: u64,
 }
 
 /// One chain submitted whole and not yet finished: its
@@ -449,7 +455,10 @@ impl GxmSceneRenderer {
         timing.texture_hits += pending.timing.texture_hits;
         timing.texture_misses += pending.timing.texture_misses;
         timing.texture_upload_bytes += pending.timing.texture_upload_bytes;
-        timing.texture_promotions += pending.timing.texture_promotions;
+        timing.texture_promotions +=
+            self.state.textures.promotions() - pending.timing.promotions_before;
+        timing.texture_evictions +=
+            self.state.textures.evictions() - pending.timing.evictions_before;
         if deferred {
             timing.deferred += 1;
             if pending.readback_owed {
@@ -466,7 +475,7 @@ impl GxmSceneRenderer {
             let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {:.0} forced-decodes {:.0} tex-hits {:.0} tex-misses {:.0} tex-uploadKB {:.0} tex-promotions/chain, {} pipelines {} samplers held, {} resident geometry KB, substitute {:.1}ms plan {:.1}ms (pipe {:.1} geom {:.1} tex {:.1} rest {:.1}) retained {:.0} held {:.0} scans/chain submit {:.1}ms, pipe-new {:.1} sampler-new {:.1} pass-new {:.1} res-new {:.1}/chain mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms (shape {:.1}ms, {:.0} claimed bindings {:.0} distinct) post {:.1}ms commit {:.1}ms",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {:.0} forced-decodes {:.0} tex-hits {:.0} tex-misses {:.0} tex-uploadKB {:.0} tex-promotions/chain, {} pipelines {} samplers held, {} resident geometry KB, substitute {:.1}ms plan {:.1}ms (pipe {:.1} geom {:.1} tex {:.1} rest {:.1}) retained {:.0} held {:.0} scans/chain submit {:.1}ms, pipe-new {:.1} sampler-new {:.1} pass-new {:.1} res-new {:.1}/chain mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms (shape {:.1}ms, {:.0} claimed bindings {:.0} distinct) post {:.1}ms commit {:.1}ms, {:.0} tex-evictions/chain tex-cacheKB {}",
                 timing.count,
                 timing.record.as_secs_f64() * 1000.0 / count,
                 timing.drain.as_secs_f64() * 1000.0 / count,
@@ -527,6 +536,8 @@ impl GxmSceneRenderer {
                 timing.distinct_claimed as f64 / count,
                 timing.post.as_secs_f64() * 1000.0 / count,
                 timing.commit.as_secs_f64() * 1000.0 / count,
+                timing.texture_evictions as f64 / count,
+                self.state.textures.bytes() / 1024,
             );
         }
     }

@@ -902,6 +902,7 @@ impl GxmSceneRenderer {
             self.state.texture_misses,
             self.state.texture_upload_bytes,
             self.state.textures.promotions(),
+            self.state.textures.evictions(),
         );
         let created_before = (
             self.state.pipelines_created,
@@ -1384,7 +1385,8 @@ impl GxmSceneRenderer {
                 texture_hits: self.state.texture_hits - texture_before.1,
                 texture_misses: self.state.texture_misses - texture_before.2,
                 texture_upload_bytes: self.state.texture_upload_bytes - texture_before.3,
-                texture_promotions: self.state.textures.promotions() - texture_before.4,
+                promotions_before: texture_before.4,
+                evictions_before: texture_before.5,
             },
         }))
     }

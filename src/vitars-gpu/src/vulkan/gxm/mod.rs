@@ -552,6 +552,7 @@ struct ChainTiming {
     texture_misses: u64,
     texture_upload_bytes: u64,
     texture_promotions: u64,
+    texture_evictions: u64,
 }
 
 /// Draws eligible GXM scenes on direct Vulkan pipelines, keeping the

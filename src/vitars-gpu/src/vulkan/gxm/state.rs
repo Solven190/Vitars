@@ -1204,9 +1204,15 @@ pub(super) struct PlannedTexture {
     /// before the device proofs, and only a linear binding
     /// against an unproven entry re-runs that one check.
     pub(super) linear_proven: bool,
-    /// Staging bytes the upload copies, for the cache's
-    /// byte accounting once the image is retained.
+    /// Image bytes the retained cache accounts, the whole
+    /// mip chain included however it was produced.
     pub(super) upload_bytes: u64,
+    /// The mip chain is generated on the GPU by blitting
+    /// each level down from the one above, so staging
+    /// carries level 0 alone. False where the device
+    /// cannot blit the format linearly: the chain is then
+    /// built on the CPU into staging whole, as before.
+    pub(super) generate_mips: bool,
 }
 
 /// The upload shape of one bound texture: the Vulkan format
@@ -1568,6 +1574,7 @@ pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> Plan
         direct: false,
         linear_proven: false,
         upload_bytes: 0,
+        generate_mips: false,
     });
     Ok(index)
 }

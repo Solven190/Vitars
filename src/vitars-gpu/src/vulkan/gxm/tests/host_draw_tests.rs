@@ -240,12 +240,29 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         tex.mip_filter = 1;
     }
     mip.viewport = mip.gxp.as_ref().expect("gxp").viewport;
+    let staged_before = renderer.state.texture_upload_bytes;
     let pixels = drawn(
         renderer
             .draw_scene(&device, &scene(vec![mip]), clear)
             .expect("mip scene"),
     );
     assert_eq!(texel(&pixels, 0, 0), [64, 64, 0, 255]);
+    // Where the device blits linearly, staging carried
+    // level 0 alone (16 bytes) and the GPU generated the
+    // chain the sample just read; building it on the CPU
+    // staged every level (28 bytes) and paid the box
+    // filter in planning. A device that cannot blit the
+    // format keeps the CPU chain, staged whole.
+    let blits = device.format_features(vk::Format::R8G8B8A8_UNORM).contains(
+        vk::FormatFeatureFlags::BLIT_SRC
+            | vk::FormatFeatureFlags::BLIT_DST
+            | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+    );
+    assert_eq!(
+        renderer.state.texture_upload_bytes - staged_before,
+        if blits { 16 } else { 28 },
+        "mip staging bytes"
+    );
 
     // Orientation: a guest triangle in the top-left NDC quadrant
     // lands top-left under the ordinary negative yScale and

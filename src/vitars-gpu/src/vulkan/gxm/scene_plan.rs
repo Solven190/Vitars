@@ -1913,6 +1913,7 @@ impl GxmSceneRenderer {
                 direct: true,
                 linear_proven: linear,
                 upload_bytes: 0,
+                generate_mips: false,
             });
             dedup.direct.entry(dedup_key).or_insert(index);
             return Ok(index);
@@ -2116,6 +2117,7 @@ impl GxmSceneRenderer {
                 direct: false,
                 linear_proven: linear,
                 upload_bytes: 0,
+                generate_mips: false,
             });
             dedup.convert.entry(dedup_hash).or_default().push(index);
             return Ok(index);
@@ -2305,6 +2307,24 @@ impl GxmSceneRenderer {
             ));
             return Err(IneligibleReason::Texture.into());
         }
+        // A mip chain the device can blit is generated on
+        // the GPU from level 0 at upload: building it on
+        // the CPU in planning was the chain's whole plan
+        // cost on a title whose declared levels had just
+        // started reaching this backend (22 misses a chain,
+        // 158ms of texture plan, 32MB staged, against 6
+        // misses and 8MB before the declaration arrived).
+        // The blit filters linearly in the format's own
+        // space - sRGB levels average in linear light, as
+        // the CPU chain's gamma table did - and a format
+        // the device cannot blit linearly keeps the CPU
+        // chain whole.
+        let generate_mips = shape.levels > 1
+            && device.format_features(shape.format).contains(
+                vk::FormatFeatureFlags::BLIT_SRC
+                    | vk::FormatFeatureFlags::BLIT_DST
+                    | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR,
+            );
         // The format's own image answer: a cube or float shape the
         // device cannot create refuses here, not at upload.
         let flags = if shape.cube {
@@ -2315,7 +2335,13 @@ impl GxmSceneRenderer {
         let fits = device
             .image_format_properties(
                 shape.format,
-                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_DST
+                    | if generate_mips {
+                        vk::ImageUsageFlags::TRANSFER_SRC
+                    } else {
+                        vk::ImageUsageFlags::empty()
+                    },
                 flags,
             )
             .is_some_and(|properties| texture_format_fits(&properties, texture, &shape));
@@ -2363,6 +2389,7 @@ impl GxmSceneRenderer {
                 direct: false,
                 linear_proven: linear,
                 upload_bytes: 0,
+                generate_mips: false,
             });
             dedup.identity.entry(identity).or_insert(index);
             self.state.texture_hits += 1;
@@ -2419,7 +2446,7 @@ impl GxmSceneRenderer {
         } else {
             shape.bytes_per_texel
         };
-        let want = if shape.levels > 1 {
+        let want = if shape.levels > 1 && !generate_mips {
             shape.expected_bytes * 2
         } else {
             shape.expected_bytes / shape.bytes_per_texel * staging_bpt * shape.layers as usize
@@ -2434,7 +2461,18 @@ impl GxmSceneRenderer {
         // every other shape uploads its decoded source as
         // stacked layers, one copy per face.
         let mut copies = Vec::with_capacity((shape.levels * shape.layers) as usize);
-        if shape.levels > 1 {
+        // The image bytes the cache accounts, chain whole
+        // however it is produced; staging below may carry
+        // level 0 alone where the GPU generates the rest.
+        let chain_bytes: usize = (0..shape.levels)
+            .map(|level| {
+                (texture.width >> level).max(1) as usize
+                    * (texture.height >> level).max(1) as usize
+                    * shape.bytes_per_texel
+            })
+            .sum::<usize>()
+            * shape.layers as usize;
+        if shape.levels > 1 && !generate_mips {
             // The chain builds straight into staging at
             // the alignment each level's copy would have
             // taken through `arena_push`: every level is
@@ -2445,13 +2483,6 @@ impl GxmSceneRenderer {
                 .staging
                 .len()
                 .next_multiple_of(shape.bytes_per_texel.max(1));
-            let chain_bytes: usize = (0..shape.levels)
-                .map(|level| {
-                    (texture.width >> level).max(1) as usize
-                        * (texture.height >> level).max(1) as usize
-                        * shape.bytes_per_texel
-                })
-                .sum();
             if base + chain_bytes > 512 * 1024 * 1024 {
                 return Err(refuse_err(IneligibleReason::ResourceLimit).into());
             }
@@ -2530,7 +2561,12 @@ impl GxmSceneRenderer {
             cached: None,
             direct: false,
             linear_proven: linear,
-            upload_bytes: (planned.staging.len() - staging_start) as u64,
+            upload_bytes: if shape.levels > 1 {
+                chain_bytes as u64
+            } else {
+                (planned.staging.len() - staging_start) as u64
+            },
+            generate_mips,
         });
         self.state.texture_upload_bytes +=
             (planned.staging.len() - staging_start) as u64;
@@ -2657,6 +2693,7 @@ impl GxmSceneRenderer {
             direct: false,
             linear_proven: linear,
             upload_bytes: 0,
+            generate_mips: false,
         });
         dedup.self_window.entry(dedup_key).or_insert(index);
         if source == SelfWindowSource::Start {

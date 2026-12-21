@@ -235,6 +235,7 @@ impl GxmSceneRenderer {
             direct: false,
             linear_proven: false,
             upload_bytes: 0,
+            generate_mips: false,
         });
         dedup.depth.entry(dedup_key).or_insert(index);
         Ok(Some(index))
