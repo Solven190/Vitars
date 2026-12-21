@@ -392,6 +392,16 @@ pub trait ImportDispatch {
         0
     }
 
+    /// The GXM context the host has adopted, or 0 for none. The
+    /// engine caches it after every host-path dispatch for the
+    /// phase-B fast imports (texture binds, uniform reserves),
+    /// whose handlers write the adopted context rather than the
+    /// pointer in r0; a host with no GXM state answers 0 and those
+    /// forms fall back whole.
+    fn gxm_context(&self) -> u32 {
+        0
+    }
+
     // preemptive scheduler hooks (default no-ops)
     //
     // The single-worker `Vm`/`Scheduler` never call these; only the preemptive
@@ -788,6 +798,10 @@ impl ImportDispatch for VitaEnv {
 
     fn running_thread(&self) -> i32 {
         self.state.current_thread()
+    }
+
+    fn gxm_context(&self) -> u32 {
+        self.state.gxm_context()
     }
 
     fn set_thread_exit(&mut self, thid: i32, code: u32) {
@@ -1232,6 +1246,10 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn running_thread(&self) -> i32 {
         self.borrow().running_thread()
+    }
+
+    fn gxm_context(&self) -> u32 {
+        self.borrow().gxm_context()
     }
 
     fn set_current_thread(&mut self, thid: i32) {

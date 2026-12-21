@@ -511,6 +511,13 @@ impl VitaState {
         !self.deferred_contexts.is_empty() && self.deferred_contexts.contains_key(&context)
     }
 
+    /// The adopted GXM context, or 0 before `sceGxmCreateContext`.
+    /// The engine caches this for the phase-B fast imports, whose
+    /// handlers write here whatever context pointer the guest named.
+    pub fn gxm_context(&self) -> u32 {
+        self.gxm_context
+    }
+
     /// Make `context` "the" GXM context, answering the one it replaces.
     pub fn swap_gxm_context(&mut self, context: u32) -> u32 {
         std::mem::replace(&mut self.gxm_context, context)

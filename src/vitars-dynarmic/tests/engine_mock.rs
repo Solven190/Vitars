@@ -1923,3 +1923,134 @@ fn fast_import_on_a_code_page_falls_back() {
     );
     assert_eq!(engine.guest_stats()[13], 1, "only the cached GetThreadId was fast");
 }
+
+/// Phase-B fast imports: a texture bind and a uniform reserve
+/// are answered in the engine once a host dispatch has reported
+/// the adopted context; before that the bind crosses whole.
+#[derive(Default)]
+struct PhaseBMock {
+    calls: Vec<u32>,
+}
+
+const PHASE_B_CTX: u32 = BASE + 0x8000;
+const PHASE_B_TEX: u32 = BASE + 0x9000;
+const PHASE_B_OUT: u32 = BASE + 0x9100;
+const PHASE_B_HANDLE: u32 = BASE + 0x9200;
+const PHASE_B_RING: u32 = BASE + 0xA000;
+
+impl ImportDispatch for PhaseBMock {
+    fn dispatch(
+        &mut self,
+        index: u32,
+        regs: &mut [u32; 16],
+        _vfp: &mut [u32; 16],
+        mem: &mut dyn RuntimeMemory,
+        base: u32,
+    ) -> SvcOutcome {
+        self.calls.push(index);
+        // The fixtures a real host would have laid down: texture
+        // control words, a stamped program handle bound in the
+        // context, and the uniform ring.
+        use vitars_core::vita::gxmctx::off;
+        let mut put = |addr: u32, value: u32| {
+            mem.write((addr - base) as usize, &value.to_le_bytes());
+        };
+        for (i, w) in [0xaaaa_0001u32, 0xbbbb_0002, 0xcccc_0003, 0xdddd_0004]
+            .iter()
+            .enumerate()
+        {
+            put(PHASE_B_TEX + i as u32 * 4, *w);
+        }
+        put(PHASE_B_HANDLE, 0x5658_5047); // gxmprog MAGIC
+        put(PHASE_B_HANDLE + 4, 64); // uniform size
+        put(PHASE_B_HANDLE + 8, 256); // uniform alloc floor
+        put(PHASE_B_HANDLE + 12, BASE + 0x9300); // header
+        put(PHASE_B_CTX + off::VERTEX_PROGRAM, PHASE_B_HANDLE);
+        put(PHASE_B_CTX + off::UNIFORM_RING_BASE, PHASE_B_RING);
+        put(PHASE_B_CTX + off::UNIFORM_RING_END, PHASE_B_RING + 0x2000);
+        put(PHASE_B_CTX + off::UNIFORM_RING_CURSOR, PHASE_B_RING);
+        regs[0] = 0;
+        SvcOutcome::Continue
+    }
+
+    fn gxm_context(&self) -> u32 {
+        PHASE_B_CTX
+    }
+}
+
+#[test]
+fn phase_b_fast_imports_skip_the_host_once_cached() {
+    let mut code = vec![0u8; 0x100];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE92D_4000); // push {lr}
+    put(0x04, 0xE59F_0074); // ldr r0, ctx
+    put(0x08, 0xE3A0_1003); // mov r1, #3 (unit)
+    put(0x0C, 0xE59F_2070); // ldr r2, texture
+    put(0x10, bl(BASE + 0x10, STUB + 4)); // SetFragmentTexture: crosses, cache fills
+    put(0x14, 0xE59F_0064); // ldr r0, ctx
+    put(0x18, 0xE3A0_1003); // mov r1, #3
+    put(0x1C, 0xE59F_2060); // ldr r2, texture
+    put(0x20, bl(BASE + 0x20, STUB + 4)); // SetFragmentTexture: fast
+    put(0x24, 0xE59F_0054); // ldr r0, ctx
+    put(0x28, 0xE59F_1058); // ldr r1, out
+    put(0x2C, bl(BASE + 0x2C, STUB + 8)); // ReserveVertexDefaultUniformBuffer: fast
+    put(0x30, 0xE8BD_8000); // pop {pc}
+    put(0x80, PHASE_B_CTX);
+    put(0x84, PHASE_B_TEX);
+    put(0x88, PHASE_B_OUT);
+    let host = Arc::new(Mutex::new(PhaseBMock::default()));
+    let externs: Vec<(u32, u32)> = (0..3).map(|i| (STUB + i * 4, i)).collect();
+    let import_nids = [
+        (0, 0xDEAD_BEEF),
+        (0, vitars_core::nid::gxm::SET_FRAGMENT_TEXTURE),
+        (
+            0,
+            vitars_core::nid::gxm::RESERVE_VERTEX_DEFAULT_UNIFORM_BUFFER,
+        ),
+    ];
+    let engine = DynarmicEngine::new(
+        &code,
+        BASE,
+        0x4_0000,
+        &externs,
+        &[],
+        &import_nids,
+        false,
+        host.clone(),
+        1_000_000,
+        DEFAULT_CODE_CACHE,
+        16,
+    )
+    .expect("engine");
+    let main = engine
+        .spawn_main(BASE, BASE + 0x3_0000, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
+    assert_eq!(scheduler.run_frames(u64::MAX, 10_000), RunReport::Finished(0));
+    assert_eq!(
+        host.lock().unwrap().calls,
+        vec![1],
+        "only the first bind crosses; the cached bind and reserve are fast"
+    );
+    assert_eq!(engine.guest_stats()[13], 2, "two phase-B fast imports");
+    let word = |addr: u32| {
+        u32::from_le_bytes(engine.read_guest(addr, 4).try_into().unwrap())
+    };
+    use vitars_core::vita::gxmctx::off;
+    let slot = PHASE_B_CTX + off::TEXTURES + 3 * 24;
+    assert_eq!(word(slot), PHASE_B_TEX);
+    assert_eq!(word(slot + 4), 0xaaaa_0001);
+    assert_eq!(word(slot + 16), 0xdddd_0004);
+    assert_eq!(word(slot + 20), 0, "not from a precomputed state");
+    assert_eq!(word(PHASE_B_OUT), PHASE_B_RING, "reserve hands back the ring cursor");
+    assert_eq!(
+        word(PHASE_B_CTX + off::UNIFORM_RING_CURSOR),
+        PHASE_B_RING + 256,
+        "cursor bumped by the alloc floor"
+    );
+    assert_eq!(word(PHASE_B_CTX + off::VERTEX_UNIFORM), PHASE_B_RING);
+    assert_eq!(word(PHASE_B_CTX + off::VERTEX_UNIFORM + 4), 64);
+    assert_eq!(word(PHASE_B_CTX + off::VERTEX_UNIFORM + 8), BASE + 0x9300);
+}

@@ -18,15 +18,37 @@
 //! registers, outcome - is identical; the frame line's fast-import counter
 //! is where the skipped crossings are accounted.
 //!
+//! # Phase B: the adopted-context families
+//! `sceGxmSetFragmentTexture` / `SetVertexTexture`, the
+//! default-uniform reserves and the default-uniform setters do not
+//! write through the context pointer in r0: their handlers write the
+//! context the host adopted at `sceGxmCreateContext` - unless r0
+//! names a DEFERRED context, which dispatch swaps in as the adopted
+//! context for the call, so the call writes that block instead.
+//! Their fast forms therefore need the adopted context AND r0
+//! naming it exactly: any other r0 (a deferred context above all)
+//! falls back whole. The engine caches the adopted context from
+//! the host after every host-path dispatch and drops the cache at
+//! every resume boundary - the only points
+//! where adoption can change under the cooperative scheduler, the
+//! same argument `FastImport::ThreadId` rests on. Uncached or zero,
+//! they fall back whole, so the handlers' no-context reports still
+//! fire. Within that gate each is guest memory alone: a texture bind
+//! copies the four control words into the sampler slot, a reserve
+//! bumps the ring cursor already in the block and records the
+//! binding, a default-uniform setter records the guest's buffer.
+//! The doubtful shapes fall back: an out-of-range unit (its dropped-
+//! bind warning), a reserve whose bound program carries no stamped
+//! handle (the handler reflects it), a ring with no base or one the
+//! reserve would wrap (the handler allocates and warns), and a
+//! vertex reserve while the uniform-poison diagnostic is armed.
+//! Diagnostic loss beyond phase A's: the texture-bind counters and
+//! the reserve trace line are host bookkeeping the fast forms skip.
+//!
 //! # Deliberately absent
-//! - `sceGxmSetFragmentTexture` / `SetVertexTexture`: the binding is a
-//!   by-value copy of the texture's control words plus host bookkeeping,
-//!   not a store of the argument.
 //! - `sceGxmSetUniformDataF`: a guest-sized copy plus the SA-bank record.
 //! - `sceGxmSetVisibilityBuffer` and the back-visibility-test setters:
 //!   their state lives on the host, not in the context block.
-//! - The default-uniform-buffer setters and reserves: host state and
-//!   ring allocation.
 //! - Anything that can block, wake, flip or call back into the guest.
 //!
 //! The W-clamp/W-buffer ENABLE setters are present only in their
@@ -36,6 +58,7 @@
 //! of the float's bit pattern - so it is ungated.
 
 use super::gxmctx::{self, off};
+use super::gxmprog;
 use crate::nid::{gxm as g, libkernel as lk};
 use crate::{REG_COUNT, SP, VFP_ARG_COUNT};
 
@@ -67,6 +90,20 @@ pub enum FastImport {
     /// the only points where the mapping can observably change (the
     /// argument is `mirror::SLOT_THREAD_ID`'s). Uncached, it falls back.
     ThreadId,
+    /// `sceGxmSetFragmentTexture` / `SetVertexTexture`: copy the
+    /// texture's four control words (zeros for a null texture) into
+    /// sampler `r1`'s slot of the adopted context, return 0. An
+    /// out-of-range unit falls back for its dropped-bind warning.
+    Texture { vertex: bool },
+    /// `sceGxmReserve{Vertex,Fragment}DefaultUniformBuffer`: bump
+    /// the adopted context's uniform ring by the bound program's
+    /// stamped size, record the binding, store the buffer at `r1`,
+    /// return 0. See the module docs for the fallback shapes.
+    ReserveUniform { vertex: bool },
+    /// `sceGxmSet{Vertex,Fragment}DefaultUniformBuffer`: record
+    /// `r1` as the stage's default uniform buffer in the adopted
+    /// context, sized by the drawing program, return 0.
+    SetDefaultUniform { vertex: bool },
 }
 
 /// Every fast import, by function NID. Function NIDs are globally
@@ -279,6 +316,32 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
         },
     ),
     (lk::GET_THREAD_ID, FastImport::ThreadId),
+    // Phase B: the adopted-context families (see the module docs).
+    (
+        g::SET_FRAGMENT_TEXTURE,
+        FastImport::Texture { vertex: false },
+    ),
+    (g::SET_VERTEX_TEXTURE, FastImport::Texture { vertex: true }),
+    (
+        g::SET_VERTEX_TEXTURE_PUBLIC,
+        FastImport::Texture { vertex: true },
+    ),
+    (
+        g::RESERVE_VERTEX_DEFAULT_UNIFORM_BUFFER,
+        FastImport::ReserveUniform { vertex: true },
+    ),
+    (
+        g::RESERVE_FRAGMENT_DEFAULT_UNIFORM_BUFFER,
+        FastImport::ReserveUniform { vertex: false },
+    ),
+    (
+        g::SET_VERTEX_DEFAULT_UNIFORM_BUFFER,
+        FastImport::SetDefaultUniform { vertex: true },
+    ),
+    (
+        g::SET_FRAGMENT_DEFAULT_UNIFORM_BUFFER,
+        FastImport::SetDefaultUniform { vertex: false },
+    ),
 ];
 
 /// The fast form of `func_nid`, if it has one.
@@ -303,7 +366,11 @@ pub struct FastPlan {
 /// Plan `spec` against the register files and guest memory (the stack
 /// arguments of a core run are read from `mem`, rebased by `base`, with
 /// the handler's out-of-range-reads-zero rule). `None` is the fallback:
-/// a gated value, an out-of-range index, or an uncached thread id.
+/// a gated value, an out-of-range index, an uncached thread id, or a
+/// phase-B form without the adopted context cached. All reads happen
+/// before any planned store lands, as the handlers read before they
+/// write, so a source overlapping its destination slot snapshots the
+/// old words either way.
 pub fn plan(
     spec: FastImport,
     regs: &[u32; REG_COUNT],
@@ -311,6 +378,7 @@ pub fn plan(
     mem: &[u8],
     base: u32,
     thread_id: Option<u32>,
+    gxm_context: Option<u32>,
 ) -> Option<FastPlan> {
     let context = regs[0];
     let mut out = FastPlan {
@@ -352,8 +420,107 @@ pub fn plan(
             push(context.wrapping_add(offset + regs[1] * 4), regs[2]);
         }
         FastImport::ThreadId => out.ret = thread_id?,
+        FastImport::Texture { vertex } => {
+            let adopted = adopted_context(gxm_context, context)?;
+            let unit = regs[1];
+            if unit as usize >= gxmctx::MAX_TEXTURE_UNITS {
+                return None;
+            }
+            let texture = regs[2];
+            let words = if texture == 0 {
+                [0; 4]
+            } else {
+                [0, 4, 8, 12].map(|at| word_at(mem, base, texture.wrapping_add(at)))
+            };
+            let array = if vertex {
+                off::VERTEX_TEXTURES
+            } else {
+                off::TEXTURES
+            };
+            let slot = adopted.wrapping_add(array + unit * gxmctx::TEXTURE_STRIDE);
+            push(slot, texture);
+            for (k, word) in words.into_iter().enumerate() {
+                push(slot.wrapping_add(4 + k as u32 * 4), word);
+            }
+            push(slot.wrapping_add(4 + gxmctx::TEXTURE_CONTROL_WORDS * 4), 0);
+        }
+        FastImport::ReserveUniform { vertex } => {
+            let adopted = adopted_context(gxm_context, context)?;
+            // The poison diagnostic fills the buffer with a pattern
+            // the plan does not spell; armed, the handler runs.
+            if vertex && crate::knobs::var_os("VITARS_GXM_UNIFORM_POISON").is_some() {
+                return None;
+            }
+            let program_off = if vertex {
+                off::VERTEX_PROGRAM
+            } else {
+                off::FRAGMENT_PROGRAM
+            };
+            let handle = word_at(mem, base, adopted.wrapping_add(program_off));
+            // Only a stamped handle sizes the buffer from guest
+            // memory; anything else the handler reflects, so it
+            // keeps the call.
+            if handle == 0
+                || word_at(mem, base, handle.wrapping_add(gxmprog::off::MAGIC))
+                    != gxmprog::MAGIC
+            {
+                return None;
+            }
+            let size = word_at(mem, base, handle.wrapping_add(gxmprog::off::UNIFORM_SIZE));
+            let header = word_at(mem, base, handle.wrapping_add(gxmprog::off::HEADER));
+            let alloc = size.max(gxmctx::UNIFORM_MIN_ALLOC);
+            let ring_base = word_at(mem, base, adopted.wrapping_add(off::UNIFORM_RING_BASE));
+            let ring_end = word_at(mem, base, adopted.wrapping_add(off::UNIFORM_RING_END));
+            let cursor = word_at(mem, base, adopted.wrapping_add(off::UNIFORM_RING_CURSOR));
+            if ring_base == 0 {
+                return None;
+            }
+            let align = gxmctx::UNIFORM_ALIGN;
+            let at = (cursor.max(ring_base).wrapping_add(align - 1)) & !(align - 1);
+            // A wrap aliases live buffers and warns once on the
+            // host; that shape keeps the handler.
+            if at < ring_base || at > ring_end || alloc > ring_end - at {
+                return None;
+            }
+            push(
+                adopted.wrapping_add(off::UNIFORM_RING_CURSOR),
+                at.wrapping_add(alloc),
+            );
+            let record = adopted.wrapping_add(if vertex {
+                off::VERTEX_UNIFORM
+            } else {
+                off::FRAGMENT_UNIFORM
+            });
+            push(record, at);
+            push(record.wrapping_add(4), size);
+            push(record.wrapping_add(8), header);
+            push(regs[1], at);
+        }
+        FastImport::SetDefaultUniform { vertex } => {
+            let adopted = adopted_context(gxm_context, context)?;
+            let record = adopted.wrapping_add(if vertex {
+                off::VERTEX_UNIFORM
+            } else {
+                off::FRAGMENT_UNIFORM
+            });
+            push(record, regs[1]);
+            push(record.wrapping_add(4), 0);
+            // USER_UNIFORM_BUFFER: sized by the drawing program.
+            push(record.wrapping_add(8), u32::MAX);
+        }
     }
     Some(out)
+}
+
+/// The adopted context a phase-B form may write, or the fallback:
+/// uncached, cached as none adopted, or r0 naming any other
+/// context keeps the handler - its no-context report in the first
+/// shapes, and dispatch's deferred-context swap in the last,
+/// where the handler writes the named deferred block, not this
+/// one. A conforming title names the adopted context, so the
+/// hot path is the equality.
+fn adopted_context(gxm_context: Option<u32>, named: u32) -> Option<u32> {
+    gxm_context.filter(|&context| context != 0 && context == named)
 }
 
 /// Positional core argument `n`, as `GuestCtx::arg` reads it: r0..r3,
@@ -396,6 +563,14 @@ mod tests {
     const MEM_LEN: usize = 0x1_0000;
     const CTX: u32 = BASE + 0x100;
     const STACK: u32 = BASE + 0x8000;
+    /// Phase-B fixtures: a stamped program handle bound in both
+    /// stages, a texture struct, the uniform ring, and the reserve
+    /// out-pointer.
+    const HANDLE: u32 = BASE + 0x400;
+    const HEADER: u32 = BASE + 0x500;
+    const TEXTURE: u32 = BASE + 0x600;
+    const OUT: u32 = BASE + 0x700;
+    const RING: u32 = BASE + 0x2000;
 
     /// Distinctive register/VFP/stack contents: every argument slot a
     /// different value, the VFP file carrying bit patterns a float
@@ -425,7 +600,43 @@ mod tests {
             let at = (STACK - BASE) as usize + i * 4;
             mem[at..at + 4].copy_from_slice(&w.to_le_bytes());
         }
+        let mut put = |addr: u32, value: u32| {
+            let at = (addr - BASE) as usize;
+            mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        // The stamped handle: 64 uniform bytes for HEADER.
+        put(HANDLE + gxmprog::off::MAGIC, gxmprog::MAGIC);
+        put(HANDLE + gxmprog::off::UNIFORM_SIZE, 64);
+        put(HANDLE + gxmprog::off::UNIFORM_ALLOC, gxmctx::UNIFORM_MIN_ALLOC);
+        put(HANDLE + gxmprog::off::HEADER, HEADER);
+        put(CTX + off::VERTEX_PROGRAM, HANDLE);
+        put(CTX + off::FRAGMENT_PROGRAM, HANDLE);
+        // The ring, cursor deliberately unaligned so the bump's
+        // alignment is part of what the equivalence proves.
+        put(CTX + off::UNIFORM_RING_BASE, RING);
+        put(CTX + off::UNIFORM_RING_END, RING + 0x2000);
+        put(CTX + off::UNIFORM_RING_CURSOR, RING + 8);
+        for (i, w) in [0xaaaa_0001u32, 0xbbbb_0002, 0xcccc_0003, 0xdddd_0004]
+            .iter()
+            .enumerate()
+        {
+            put(TEXTURE + i as u32 * 4, *w);
+        }
         (regs, vfp, mem)
+    }
+
+    /// The argument shape each phase-B form claims, over the
+    /// seeded fixtures.
+    fn seed_phase_b(regs: &mut [u32; REG_COUNT], spec: FastImport) {
+        match spec {
+            FastImport::Texture { .. } => {
+                regs[1] = 3;
+                regs[2] = TEXTURE;
+            }
+            FastImport::ReserveUniform { .. } => regs[1] = OUT,
+            FastImport::SetDefaultUniform { .. } => regs[1] = BASE + 0x900,
+            _ => {}
+        }
     }
 
     /// The real handler over the seeded state.
@@ -444,6 +655,9 @@ mod tests {
         // holds after a host-path answer on this thread.
         st.set_preemptive(true);
         st.set_current(0x1234);
+        // The adopted context the engine's cache holds: the
+        // one r0 names, the only shape phase B claims.
+        st.adopt_gxm_context(regs[0]);
         let mut slice = SliceMemory(mem);
         let mut ctx = crate::host_calls::GuestCtx::new(regs, vfp, &mut slice, BASE);
         crate::vita::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
@@ -456,7 +670,7 @@ mod tests {
         vfp: &mut [u32; VFP_ARG_COUNT],
         mem: &mut [u8],
     ) {
-        let plan = plan(spec, regs, vfp, mem, BASE, Some(0x1234))
+        let plan = plan(spec, regs, vfp, mem, BASE, Some(0x1234), Some(regs[0]))
             .expect("seeded arguments take the fast path");
         for &(addr, value) in &plan.writes[..plan.write_count] {
             if let Some(off) = store_offset(addr, BASE, mem.len()) {
@@ -480,6 +694,8 @@ mod tests {
                 regs_a[1] = 0;
                 regs_b[1] = 0;
             }
+            seed_phase_b(&mut regs_a, spec);
+            seed_phase_b(&mut regs_b, spec);
             host_path(nid, &mut regs_a, &mut vfp_a, &mut mem_a);
             fast_path(spec, &mut regs_b, &mut vfp_b, &mut mem_b);
             assert_eq!(mem_a, mem_b, "memory differs for NID {nid:#010x}");
@@ -496,7 +712,7 @@ mod tests {
         let (mut regs, vfp, mem) = seeded();
         for nid in [g::SET_W_CLAMP_ENABLE, g::SET_W_BUFFER_ENABLE] {
             assert_eq!(
-                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None),
+                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX)),
                 None
             );
         }
@@ -508,14 +724,15 @@ mod tests {
                 &vfp,
                 &mem,
                 BASE,
-                None
+                None,
+                Some(CTX)
             ),
             None
         );
         regs[1] = gxmctx::MAX_UNIFORM_BUFFERS as u32;
         for nid in [g::SET_VERTEX_UNIFORM_BUFFER, g::SET_FRAGMENT_UNIFORM_BUFFER] {
             assert_eq!(
-                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None),
+                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX)),
                 None
             );
         }
@@ -526,10 +743,82 @@ mod tests {
                 &vfp,
                 &mem,
                 BASE,
-                None
+                None,
+                Some(CTX)
             ),
             None
         );
+        // Phase B without the adopted context cached, or with
+        // none adopted, keeps the handler and its report.
+        for nid in [
+            g::SET_FRAGMENT_TEXTURE,
+            g::SET_VERTEX_TEXTURE,
+            g::RESERVE_VERTEX_DEFAULT_UNIFORM_BUFFER,
+            g::RESERVE_FRAGMENT_DEFAULT_UNIFORM_BUFFER,
+            g::SET_VERTEX_DEFAULT_UNIFORM_BUFFER,
+            g::SET_FRAGMENT_DEFAULT_UNIFORM_BUFFER,
+        ] {
+            let spec = fast_import(nid).unwrap();
+            seed_phase_b(&mut regs, spec);
+            for cached in [None, Some(0)] {
+                assert_eq!(
+                    plan(spec, &regs, &vfp, &mem, BASE, None, cached),
+                    None,
+                    "NID {nid:#010x} cached {cached:?}"
+                );
+            }
+        }
+        // Phase B naming a context other than the adopted one
+        // keeps the handler: dispatch points the adopted
+        // context at a named DEFERRED context for the call, so
+        // a fast form writing the adopted block would bind
+        // into the wrong context and leave the deferred
+        // block stale for its recorded draws.
+        regs[0] = CTX + 0x1000;
+        for nid in [
+            g::SET_FRAGMENT_TEXTURE,
+            g::SET_VERTEX_TEXTURE,
+            g::RESERVE_VERTEX_DEFAULT_UNIFORM_BUFFER,
+            g::RESERVE_FRAGMENT_DEFAULT_UNIFORM_BUFFER,
+            g::SET_VERTEX_DEFAULT_UNIFORM_BUFFER,
+            g::SET_FRAGMENT_DEFAULT_UNIFORM_BUFFER,
+        ] {
+            let spec = fast_import(nid).unwrap();
+            seed_phase_b(&mut regs, spec);
+            assert_eq!(
+                plan(spec, &regs, &vfp, &mem, BASE, None, Some(CTX)),
+                None,
+                "NID {nid:#010x} naming a non-adopted context"
+            );
+        }
+        regs[0] = CTX;
+        // An out-of-range texture unit keeps its warning.
+        regs[1] = gxmctx::MAX_TEXTURE_UNITS as u32;
+        regs[2] = TEXTURE;
+        for nid in [g::SET_FRAGMENT_TEXTURE, g::SET_VERTEX_TEXTURE] {
+            assert_eq!(
+                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX)),
+                None
+            );
+        }
+        // A reserve over an unstamped handle, a ring with no
+        // base, and a ring the bump would wrap all keep the
+        // handler: reflection, allocation and the wrap warning
+        // are host work.
+        let reserve = fast_import(g::RESERVE_VERTEX_DEFAULT_UNIFORM_BUFFER).unwrap();
+        seed_phase_b(&mut regs, reserve);
+        let mut unstamped = mem.clone();
+        let at = (HANDLE - BASE) as usize;
+        unstamped[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(plan(reserve, &regs, &vfp, &unstamped, BASE, None, Some(CTX)), None);
+        let mut no_ring = mem.clone();
+        let at = (CTX + off::UNIFORM_RING_BASE - BASE) as usize;
+        no_ring[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(plan(reserve, &regs, &vfp, &no_ring, BASE, None, Some(CTX)), None);
+        let mut wrapping = mem.clone();
+        let at = (CTX + off::UNIFORM_RING_CURSOR - BASE) as usize;
+        wrapping[at..at + 4].copy_from_slice(&(RING + 0x1f80).to_le_bytes());
+        assert_eq!(plan(reserve, &regs, &vfp, &wrapping, BASE, None, Some(CTX)), None);
     }
 
     /// A context at the very edge of guest memory: the handler drops
@@ -540,7 +829,13 @@ mod tests {
     fn edge_of_memory_contexts_match() {
         for context in [BASE + MEM_LEN as u32 - 8, BASE - 0x100, u32::MAX - 3] {
             for &(nid, spec) in FAST_IMPORTS {
-                if matches!(spec, FastImport::ThreadId) {
+                // A reserve at the edge reads its bound program
+                // and ring outside memory and falls back whole;
+                // that gate is `gated_forms_fall_back`'s.
+                if matches!(
+                    spec,
+                    FastImport::ThreadId | FastImport::ReserveUniform { .. }
+                ) {
                     continue;
                 }
                 let (mut regs_a, mut vfp_a, mut mem_a) = seeded();
@@ -551,6 +846,8 @@ mod tests {
                     regs_a[1] = 0;
                     regs_b[1] = 0;
                 }
+                seed_phase_b(&mut regs_a, spec);
+                seed_phase_b(&mut regs_b, spec);
                 host_path(nid, &mut regs_a, &mut vfp_a, &mut mem_a);
                 fast_path(spec, &mut regs_b, &mut vfp_b, &mut mem_b);
                 assert_eq!(

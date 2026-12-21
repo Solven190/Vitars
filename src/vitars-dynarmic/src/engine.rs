@@ -1396,6 +1396,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             tp_change_logged: false,
             last_import: None,
             thread_id_cache: None,
+            gxm_context_cache: None,
         })
     }
 }
@@ -1460,6 +1461,13 @@ pub struct DynarmicThread<H> {
     /// can only observably change at those points (see
     /// `FastImport::ThreadId`).
     thread_id_cache: Option<u32>,
+    /// The adopted GXM context the host last reported, for the
+    /// phase-B fast imports. Refreshed after every host-path
+    /// dispatch and dropped at every resume boundary: adoption
+    /// changes only inside a host dispatch, and under the
+    /// cooperative scheduler no other guest thread runs while this
+    /// one does, so the cache cannot go stale between those points.
+    gxm_context_cache: Option<u32>,
 }
 
 struct CallFrame {
@@ -1575,6 +1583,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                 mem_bytes,
                 self.shared.base,
                 self.thread_id_cache,
+                self.gxm_context_cache,
             )
             && !plan.writes[..plan.write_count].iter().any(|&(addr, _)| {
                 fast_imports::store_offset(addr, self.shared.base, mem_bytes.len()).is_some()
@@ -1609,6 +1618,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                 &protect,
             );
             let outcome = host.dispatch(index, &mut regs, &mut vfp, &mut slice, self.shared.base);
+            self.gxm_context_cache = Some(host.gxm_context());
             // Before the guest runs again: blocks covering anything
             // the service wrote into a code page are stale.
             self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
@@ -1697,6 +1707,9 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
         // another thread may have moved this thread's fiber mapping
         // while it was not running.
         self.thread_id_cache = None;
+        // Another thread may have adopted a GXM context while this
+        // one was not running; the phase-B cache goes with it.
+        self.gxm_context_cache = None;
         // Context switch: drop any load-exclusive record, exactly
         // as the old engine's per-resume monitor clear. Exits inside
         // the resume (imports, guest calls, hints that continue) do
