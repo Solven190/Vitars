@@ -545,6 +545,10 @@ impl GxmSceneRenderer {
                     .saturating_add(windows)
             })
             ;
+        let mut arena = std::mem::take(&mut self.state.spares.arena);
+        arena.reserve(arena_reserve);
+        let mut draws = std::mem::take(&mut self.state.spares.draws);
+        draws.reserve(scene.draws.len());
         let mut planned = PlannedScene {
             width: target.width * scale,
             height: target.height * scale,
@@ -578,11 +582,11 @@ impl GxmSceneRenderer {
                 scene.depth_clear.clamp(0.0, 1.0)
             },
             stencil_clear: scene.stencil_clear,
-            draws: Vec::with_capacity(scene.draws.len()),
-            textures: Vec::new(),
-            arena: Vec::with_capacity(arena_reserve),
-            geometry: HashMap::new(),
-            staging: Vec::new(),
+            draws,
+            textures: std::mem::take(&mut self.state.spares.textures),
+            arena,
+            geometry: std::mem::take(&mut self.state.spares.geometry),
+            staging: std::mem::take(&mut self.state.spares.staging),
         };
         // Texture images deduplicated by content identity plus every
         // property that changes the image; sampler state is separate.
@@ -1051,8 +1055,8 @@ impl GxmSceneRenderer {
             *offset
         } else {
             let offset = arena_push(&mut planned.arena, &packed, 16)?;
-            let zero = vec![0u8; packed_stride as usize];
-            planned.arena.extend_from_slice(&zero);
+            let tail = planned.arena.len() + packed_stride as usize;
+            planned.arena.resize(tail, 0);
             planned
                 .geometry
                 .insert((packed.as_ptr() as usize, packed.len()), (packed.clone(), offset));

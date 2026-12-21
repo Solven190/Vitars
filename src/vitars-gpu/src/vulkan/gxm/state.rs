@@ -635,6 +635,16 @@ pub(super) struct PlanSpares {
     pub(super) vertex_sampler_units: Vec<u8>,
     pub(super) guest_attrs: Vec<(Option<GxpAttr>, [f32; 4])>,
     pub(super) layout_key: Vec<(u32, u8, u8, [u32; 4])>,
+    /// Scene-level plan buffers: the arena and staging
+    /// byte lists, the draw and texture lists and the
+    /// geometry dedup map, returned after submission so
+    /// the next scene refills the same allocations
+    /// instead of allocating its own a scene.
+    pub(super) arena: Vec<u8>,
+    pub(super) staging: Vec<u8>,
+    pub(super) draws: Vec<PlannedDraw>,
+    pub(super) textures: Vec<PlannedTexture>,
+    pub(super) geometry: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
 }
 
 impl PlanSpares {
@@ -659,6 +669,38 @@ impl PlanSpares {
         }
         if vertex_sampler_units.capacity() >= self.vertex_sampler_units.capacity() {
             self.vertex_sampler_units = vertex_sampler_units;
+        }
+    }
+
+    /// Take back a submitted scene's plan buffers,
+    /// cleared for the next scene. The larger allocation
+    /// stands where a spare already holds one, so a
+    /// small scene never shrinks the next large one.
+    pub(super) fn absorb_scene(&mut self, planned: &mut PlannedScene) {
+        let mut arena = std::mem::take(&mut planned.arena);
+        arena.clear();
+        if arena.capacity() >= self.arena.capacity() {
+            self.arena = arena;
+        }
+        let mut staging = std::mem::take(&mut planned.staging);
+        staging.clear();
+        if staging.capacity() >= self.staging.capacity() {
+            self.staging = staging;
+        }
+        let mut draws = std::mem::take(&mut planned.draws);
+        draws.clear();
+        if draws.capacity() >= self.draws.capacity() {
+            self.draws = draws;
+        }
+        let mut textures = std::mem::take(&mut planned.textures);
+        textures.clear();
+        if textures.capacity() >= self.textures.capacity() {
+            self.textures = textures;
+        }
+        let mut geometry = std::mem::take(&mut planned.geometry);
+        geometry.clear();
+        if geometry.capacity() >= self.geometry.capacity() {
+            self.geometry = geometry;
         }
     }
 }
@@ -3329,6 +3371,65 @@ mod tests {
         assert!(spares.sampler_units.is_empty());
         assert_eq!(spares.sampler_units.as_ptr(), sampler_ptr);
         assert!(spares.vertex_sampler_units.is_empty());
+    }
+
+    #[test]
+    fn absorb_scene_recycles_the_scene_buffers_cleared() {
+        // A submitted scene must hand its arena, staging,
+        // draw, texture and geometry buffers back as
+        // spares in their own allocations, cleared, so
+        // the next scene refills instead of allocating.
+        let mut planned = PlannedScene {
+            width: 1,
+            height: 1,
+            scale: 1,
+            colour: ColourKind::Unorm8,
+            guest_format: 0,
+            depth_format: vk::Format::D24_UNORM_S8_UINT,
+            samples: 1,
+            stored_width: 1,
+            stored_height: 1,
+            raw_msaa: false,
+            expand: None,
+            self_start: Vec::new(),
+            dest_input: false,
+            start: ColourStart::Clear([0.0; 4]),
+            adopt_colour: false,
+            adopt_depth: false,
+            readback: false,
+            retain_colour: false,
+            depth_load: None,
+            depth_store: None,
+            depth_sample_store: None,
+            stencil_addr: 0,
+            depth_store_sampleable: false,
+            colour_addr: 0,
+            colour_range: 0,
+            writes_colour: false,
+            depth_clear: 1.0,
+            stencil_clear: 0,
+            draws: Vec::with_capacity(4),
+            textures: Vec::with_capacity(2),
+            arena: Vec::with_capacity(64),
+            geometry: HashMap::new(),
+            staging: Vec::with_capacity(32),
+        };
+        planned.arena.extend_from_slice(&[1, 2, 3]);
+        planned.staging.extend_from_slice(&[4, 5]);
+        planned
+            .geometry
+            .insert((7, 3), (Arc::from(&[1u8, 2, 3][..]), 16));
+        let arena_ptr = planned.arena.as_ptr();
+        let staging_ptr = planned.staging.as_ptr();
+        let mut spares = PlanSpares::default();
+        spares.absorb_scene(&mut planned);
+        assert!(planned.arena.is_empty() && planned.staging.is_empty());
+        assert!(spares.arena.is_empty());
+        assert_eq!(spares.arena.as_ptr(), arena_ptr);
+        assert!(spares.staging.is_empty());
+        assert_eq!(spares.staging.as_ptr(), staging_ptr);
+        assert!(spares.draws.is_empty() && spares.textures.is_empty());
+        assert!(spares.geometry.is_empty());
     }
 
     #[test]

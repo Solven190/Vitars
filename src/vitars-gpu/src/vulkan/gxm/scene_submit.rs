@@ -1606,6 +1606,7 @@ impl GxmSceneRenderer {
             image.initialized = true;
         }
         recycle_scene_resources(&d, &mut self.pooled, &mut self.convert_pool, res);
+        self.state.spares.absorb_scene(&mut planned);
         if !waited {
             // A single scene waited its own fence, so the
             // graveyard empties here; a chain's drain does
