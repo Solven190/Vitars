@@ -518,6 +518,25 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             .expect("all clipped scene"),
     );
     assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 255, 255]));
+    // A gamma target's clear stores the wanted bytes, not
+    // their sRGB encoding: the backdrop (16, 16, 24) must
+    // read back as itself, alpha unencoded, exactly as a
+    // plain target stores it.
+    let backdrop = [16.0 / 255.0, 16.0 / 255.0, 24.0 / 255.0, 128.0 / 255.0];
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &gamma_clipped, backdrop)
+            .expect("gamma backdrop scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [16, 16, 24, 128]));
+    let mut plain_clipped = gamma_clipped.clone();
+    plain_clipped.target.as_mut().expect("target").gamma = false;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &plain_clipped, backdrop)
+            .expect("plain backdrop scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [16, 16, 24, 128]));
 
     // A chain: the first pass paints its target red, the second
     // samples that target by address - its guest bytes are stale

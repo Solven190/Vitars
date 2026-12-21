@@ -2727,7 +2727,9 @@ impl GxmSceneRenderer {
                         command,
                         colour_attachment,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &vk::ClearColorValue { float32: clear },
+                        &vk::ClearColorValue {
+                            float32: planned.colour.clear_value(clear),
+                        },
                         &[range],
                     );
                     colour_barrier(
@@ -2773,7 +2775,7 @@ impl GxmSceneRenderer {
                         vk::ClearColorValue {
                         // Ignored under LOAD; named only for CLEAR.
                         float32: match planned.start {
-                            ColourStart::Clear(clear) => clear,
+                            ColourStart::Clear(clear) => planned.colour.clear_value(clear),
                             ColourStart::LoadGpu(_) | ColourStart::LoadCpu(_) => [0.0; 4],
                         },
                         }

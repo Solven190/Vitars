@@ -583,6 +583,26 @@ impl ColourKind {
             .saturating_mul(height as u64)
             .saturating_mul(self.bytes_per_texel() as u64)
     }
+    /// The clear value as this kind's attachment must be
+    /// told it, from the colour the caller wants stored. A
+    /// clear into an sRGB attachment is encoded on store,
+    /// so a gamma target is handed the linear value whose
+    /// encoding is the wanted colour; alpha is never
+    /// gamma-coded. Other kinds store the value as given.
+    pub(super) fn clear_value(self, clear: [f32; 4]) -> [f32; 4] {
+        if self != Self::Srgb8 {
+            return clear;
+        }
+        let decode = |v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        [decode(clear[0]), decode(clear[1]), decode(clear[2]), clear[3]]
+    }
     pub(super) fn alpha_single(self, target: &RttTarget) -> bool {
         self == Self::Unorm8 && crate::gpu_state::alpha_single_color_format(target.format)
     }
