@@ -809,4 +809,23 @@ mod mip_gamma_tests {
         let (plain, _) = build_mip_chain(2, 2, 1, &level0, false);
         assert_eq!(&plain[16..], [128, 128, 128, 112]);
     }
+
+    #[test]
+    fn an_odd_multi_layer_chain_keeps_its_levels() {
+        // 3x5, two layers: levels 3x5, 1x2, 1x1 a layer,
+        // each layer filtered from its own level 0.
+        let mut level0 = vec![0u8; 3 * 5 * 4 * 2];
+        for texel in level0[..3 * 5 * 4].chunks_exact_mut(4) {
+            texel.copy_from_slice(&[255, 0, 0, 255]);
+        }
+        for texel in level0[3 * 5 * 4..].chunks_exact_mut(4) {
+            texel.copy_from_slice(&[0, 0, 255, 255]);
+        }
+        let (chain, levels) = build_mip_chain(3, 5, 2, &level0, false);
+        assert_eq!(levels, 3);
+        assert_eq!(chain.len(), (15 + 2 + 1) * 4 * 2);
+        assert_eq!(&chain[60..72], [255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]);
+        let second = (15 + 2 + 1) * 4;
+        assert_eq!(&chain[second + 60..second + 72], [0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255]);
+    }
 }

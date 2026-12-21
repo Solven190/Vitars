@@ -544,7 +544,7 @@ impl GxmSceneRenderer {
                     .saturating_add(4 * uniform_align)
                     .saturating_add(windows)
             })
-            .min(64 << 10);
+            ;
         let mut planned = PlannedScene {
             width: target.width * scale,
             height: target.height * scale,
@@ -2152,6 +2152,14 @@ impl GxmSceneRenderer {
             },
         );
         let staging_start = planned.staging.len();
+        // Reserve the miss's whole upload up front: staging
+        // otherwise doubles through megabytes of copies a
+        // chain. A mip chain is under twice level 0.
+        planned.staging.reserve(if shape.levels > 1 {
+            shape.expected_bytes * 2
+        } else {
+            shape.expected_bytes * shape.layers as usize / shape.faces.max(1) as usize
+        });
         // A mip chain is built only for a single RGBA8 face;
         // every other shape uploads its decoded source as
         // stacked layers, one copy per face.

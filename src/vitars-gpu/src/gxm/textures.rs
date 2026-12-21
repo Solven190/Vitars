@@ -292,15 +292,32 @@ pub(crate) fn build_mip_chain(
 ) -> (Vec<u8>, u32) {
     let levels = 32 - w.max(h).max(1).leading_zeros();
     let layer_texels = (w as usize) * (h as usize);
-    let mut out = Vec::with_capacity(level0.len() * 2);
+    // Exact chain size, so the output never regrows: level
+    // extents halve with the same floor the filter uses.
+    let chain_bytes = |mut sw: u32, mut sh: u32| {
+        let mut total = 0usize;
+        for _ in 0..levels {
+            total += sw as usize * sh as usize * 4;
+            sw = (sw / 2).max(1);
+            sh = (sh / 2).max(1);
+        }
+        total
+    };
+    let mut out = Vec::with_capacity(chain_bytes(w, h) * layers as usize);
     for layer in 0..layers as usize {
         let base = layer * layer_texels * 4;
-        let mut src: Vec<u8> = level0[base..base + layer_texels * 4].to_vec();
+        out.extend_from_slice(&level0[base..base + layer_texels * 4]);
+        // Each level is filtered straight from the level
+        // before it in the output, appended in place: no
+        // per-level source or destination copy.
+        let mut src_start = out.len() - layer_texels * 4;
         let (mut sw, mut sh) = (w, h);
-        out.extend_from_slice(&src);
         for _ in 1..levels {
             let (dw, dh) = ((sw / 2).max(1), (sh / 2).max(1));
-            let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
+            let dst_start = out.len();
+            out.resize(dst_start + dw as usize * dh as usize * 4, 0);
+            let (head, dst) = out.split_at_mut(dst_start);
+            let src = &head[src_start..];
             for y in 0..dh as usize {
                 for x in 0..dw as usize {
                     // Average the up-to-four source texels this one covers. On an odd
@@ -319,8 +336,7 @@ pub(crate) fn build_mip_chain(
                         .copy_from_slice(&mean);
                 }
             }
-            out.extend_from_slice(&dst);
-            src = dst;
+            src_start = dst_start;
             sw = dw;
             sh = dh;
         }
