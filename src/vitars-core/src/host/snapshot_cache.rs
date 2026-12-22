@@ -30,6 +30,32 @@ pub(super) struct PixelIdentity {
     pub(super) hash: Option<[u64; 2]>,
 }
 
+/// One epoch rebase, recorded so a stamp copied into a memo
+/// entry before it can be translated into the renumbered
+/// epoch instead of declined. The cache's own stamp maps are
+/// shifted eagerly at the rebase; the copies in
+/// [`DecodedEntry`], [`SetDep`], [`PaletteDep`] and
+/// [`IdentityHistoryEntry`] are not reachable from there, and
+/// declining every one of them cost the guest ladder a
+/// recapture of the whole working set after each rebase.
+///
+/// Translation preserves the proof predicate exactly: a page
+/// at or above `floor` and the stamp both drop by `shift`,
+/// so `page >= stamp` answers as it did; a page below
+/// `floor` became 0, below every translated stamp (which is
+/// at least 1), as it was below every live stamp before. A
+/// stamp below `floor` has no translation and declines.
+#[derive(Clone, Copy)]
+pub(super) struct RebaseTranslation {
+    /// The stamp generation before this rebase.
+    pub(super) old_generation: u64,
+    /// The lowest stamp the rebase retained.
+    pub(super) floor: u8,
+    /// What the map, the epoch and every retained stamp
+    /// dropped by: `floor - 1`.
+    pub(super) shift: u8,
+}
+
 /// One remembered contents of a range: its hash and identity,
 /// plus - when it departed by eviction - the stamp its bytes
 /// were proven at, so a re-read the stamp map still proves
@@ -132,11 +158,19 @@ pub(super) struct TextureSnapshots {
     /// compare, which is why a wrapped epoch can simply drop the whole map.
     pub(super) stamps: FxHashMap<(u32, usize), u8>,
     /// Renumberings of the stamp epoch (wrap or rebase). A stamp copied
-    /// into a memo entry ([`DecodedEntry::stamp`], [`SetDep::stamp`]) is
-    /// only comparable while this matches the generation it was taken
-    /// in; a renumber disowns every copy at once, where the maps above
-    /// are shifted or cleared entry by entry.
+    /// into a memo entry ([`DecodedEntry::stamp`], [`SetDep::stamp`])
+    /// carries the generation it was taken in; a wrap disowns every
+    /// copy at once, where the maps above are cleared entry by entry,
+    /// and a rebase translates a copy lazily through
+    /// [`Self::rebase_translations`] instead of disowning it.
     pub(super) stamp_generation: u64,
+    /// The last few rebases, oldest first, for translating a
+    /// copied stamp across them - see [`RebaseTranslation`].
+    /// Bounded: a stamp unproven through more rebases than
+    /// this has aged past a retain floor anyway, and declines
+    /// to the ladder that recaptures it. A wrap clears it:
+    /// no translation crosses a zeroed map.
+    pub(super) rebase_translations: std::collections::VecDeque<RebaseTranslation>,
     /// Total bytes held, so the cache cannot grow without bound across a long run.
     pub(super) bytes: usize,
     /// FRAMES SINCE THE RUN STARTED, and the recency every eviction here orders by.

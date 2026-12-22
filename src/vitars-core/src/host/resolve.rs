@@ -1,4 +1,4 @@
-use super::snapshots::StampSetOutcome;
+use super::snapshots::{StampDecline, StampSetOutcome};
 use super::*;
 
 /// [`dump_stream_bytes`] only: the (address, length, checksum) of every vertex-stream
@@ -176,7 +176,12 @@ impl SettleStatsSnapshot {
 /// thread, misses are sets the guest ladder still decided at
 /// settle, and backpressure is scenes the bounded queue
 /// declined - a run where misses plus backpressure dominate
-/// is a run the worker is not paying for.
+/// is a run the worker is not paying for. The decline
+/// counters split the misses by cause, so a dominant reason
+/// is read off the log rather than inferred from the total;
+/// they sum to the misses less any activity declines that
+/// exhausted their retries, which `activity_declines`
+/// already names.
 #[derive(Default)]
 pub struct StampStats {
     pub(super) hits: std::sync::atomic::AtomicU64,
@@ -187,6 +192,15 @@ pub struct StampStats {
     pub(super) backpressure: std::sync::atomic::AtomicU64,
     pub(super) failed: std::sync::atomic::AtomicU64,
     pub(super) applied: std::sync::atomic::AtomicU64,
+    pub(super) decline_no_entry: std::sync::atomic::AtomicU64,
+    pub(super) decline_collision: std::sync::atomic::AtomicU64,
+    pub(super) decline_deps_none: std::sync::atomic::AtomicU64,
+    pub(super) decline_no_stamp: std::sync::atomic::AtomicU64,
+    pub(super) decline_generation: std::sync::atomic::AtomicU64,
+    pub(super) decline_resident_differs: std::sync::atomic::AtomicU64,
+    pub(super) decline_dirty: std::sync::atomic::AtomicU64,
+    pub(super) decline_check_mode: std::sync::atomic::AtomicU64,
+    pub(super) decline_range: std::sync::atomic::AtomicU64,
 }
 
 /// One read of [`StampStats`].
@@ -200,6 +214,15 @@ pub struct StampStatsSnapshot {
     pub backpressure: u64,
     pub failed: u64,
     pub applied: u64,
+    pub decline_no_entry: u64,
+    pub decline_collision: u64,
+    pub decline_deps_none: u64,
+    pub decline_no_stamp: u64,
+    pub decline_generation: u64,
+    pub decline_resident_differs: u64,
+    pub decline_dirty: u64,
+    pub decline_check_mode: u64,
+    pub decline_range: u64,
 }
 
 impl StampStats {
@@ -214,11 +237,35 @@ impl StampStats {
             backpressure: self.backpressure.load(Relaxed),
             failed: self.failed.load(Relaxed),
             applied: self.applied.load(Relaxed),
+            decline_no_entry: self.decline_no_entry.load(Relaxed),
+            decline_collision: self.decline_collision.load(Relaxed),
+            decline_deps_none: self.decline_deps_none.load(Relaxed),
+            decline_no_stamp: self.decline_no_stamp.load(Relaxed),
+            decline_generation: self.decline_generation.load(Relaxed),
+            decline_resident_differs: self.decline_resident_differs.load(Relaxed),
+            decline_dirty: self.decline_dirty.load(Relaxed),
+            decline_check_mode: self.decline_check_mode.load(Relaxed),
+            decline_range: self.decline_range.load(Relaxed),
         }
     }
 
     pub(super) fn note(counter: &std::sync::atomic::AtomicU64) {
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Count one miss under its decline reason.
+    pub(super) fn note_decline(&self, reason: StampDecline) {
+        Self::note(match reason {
+            StampDecline::NoEntry => &self.decline_no_entry,
+            StampDecline::Collision => &self.decline_collision,
+            StampDecline::DepsNone => &self.decline_deps_none,
+            StampDecline::NoStamp => &self.decline_no_stamp,
+            StampDecline::Generation => &self.decline_generation,
+            StampDecline::ResidentDiffers => &self.decline_resident_differs,
+            StampDecline::Dirty => &self.decline_dirty,
+            StampDecline::CheckMode => &self.decline_check_mode,
+            StampDecline::Range => &self.decline_range,
+        });
     }
 }
 
@@ -226,7 +273,7 @@ impl StampStatsSnapshot {
     /// The one-line form the run log carries.
     pub fn report(&self) -> String {
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {}",
+            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {}",
             self.queued,
             self.applied,
             self.hits,
@@ -234,7 +281,16 @@ impl StampStatsSnapshot {
             self.activity_declines,
             self.retries,
             self.backpressure,
-            self.failed
+            self.failed,
+            self.decline_no_entry,
+            self.decline_collision,
+            self.decline_deps_none,
+            self.decline_no_stamp,
+            self.decline_generation,
+            self.decline_resident_differs,
+            self.decline_dirty,
+            self.decline_check_mode,
+            self.decline_range
         )
     }
 }
@@ -914,8 +970,9 @@ fn stamp_validate(
                 StampStats::note(&stats.hits);
                 return Some(list);
             }
-            StampSetOutcome::Miss => {
+            StampSetOutcome::Miss(reason) => {
                 StampStats::note(&stats.misses);
+                stats.note_decline(reason);
                 return None;
             }
             StampSetOutcome::Activity => {

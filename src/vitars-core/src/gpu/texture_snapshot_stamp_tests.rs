@@ -1859,15 +1859,16 @@ fn a_clean_stamp_reproves_a_kept_set_without_rearming() {
     assert!(snaps.scene_stamp > first_stamp + 128);
     assert_eq!(c.protects.get(), 0, "still no re-arming");
     assert_eq!(c.borrows.get(), 0, "still no byte compare");
-    // Epoch renumber: the recorded stamp is disowned, the full proof
-    // answers, and the next scene is clean-stamp cheap again.
+    // Epoch renumber: the recorded stamp translates across
+    // the rebase, so the stamp proof answers and the next
+    // scene is clean-stamp cheap again.
     mem.epoch.store(254, Ordering::SeqCst);
     {
         let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
         snaps.begin_scene();
         let got = snaps
             .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
-            .expect("full proof after an epoch renumber");
+            .expect("stamp proof after an epoch renumber");
         assert!(Arc::ptr_eq(&got, &list));
         assert_eq!(got[0].pixels[0], 3);
     }
@@ -1882,7 +1883,7 @@ fn a_clean_stamp_reproves_a_kept_set_without_rearming() {
                 .is_some()
         );
     }
-    assert_eq!(c.protects.get(), 0, "stamp recaptured after renumber");
+    assert_eq!(c.protects.get(), 0, "no re-arming after renumber");
     assert_eq!(c.borrows.get(), 0);
     // A guest store kills the set: the stamp proof declines and the
     // full proof sees different bytes.
@@ -2222,12 +2223,13 @@ fn a_lent_stamp_map_proves_at_a_nonzero_base() {
     );
 }
 
-/// Wrap and rebase through the lent map: the arm renumbers, the
-/// generation check declines the proof with the entry kept, the
-/// guest ladder re-establishes the stamp, and the lent proof
-/// answers again at the renumbered epoch.
+/// Wrap and rebase through the lent map: a rebase renumbers
+/// the epoch and the dep's copied stamp translates across it,
+/// so the same list proves with no ladder recapture; a guest
+/// store after the rebase still declines; a wrap disowns the
+/// stamp outright and only the ladder recovers it.
 #[test]
-fn wrap_and_rebase_through_the_lent_map_decline_then_recover() {
+fn wrap_and_rebase_through_the_lent_map_rebase_proves_wrap_declines() {
     let c = Counters::default();
     let mut mem = StampedMemory::new(64 * PAGE, c);
     let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
@@ -2235,25 +2237,36 @@ fn wrap_and_rebase_through_the_lent_map_decline_then_recover() {
     let addr = 8 * PAGE as u32;
     let len = 2 * PAGE;
     mem.bytes[addr as usize..addr as usize + len].fill(3);
+    // Stamp inside the rebase retain window: armed at 201,
+    // above the floor a rebase at 253 chooses (125).
+    mem.epoch.store(200, Ordering::SeqCst);
     let (binding, list) = kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, len, 42, 9);
     let lent = mem.lent();
-    // Rebase: epoch near the ceiling, the arm renumbers it down
-    // and the recorded generation no longer matches.
+    // Rebase: epoch near the ceiling, the arm renumbers it
+    // down and the recorded stamp translates by the shift.
     mem.epoch.store(253, Ordering::SeqCst);
+    snaps.begin_scene();
+    let got = snaps
+        .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+        .expect("a rebase proves the lent proof by translation");
+    assert!(Arc::ptr_eq(&got, &list), "the same list across a rebase");
+    assert_eq!(snaps.scene_stamp, 130, "253 rebased by 124, then armed");
+    // A guest store after the rebase stamps at the renumbered
+    // epoch and declines, exactly as it would have before it.
+    mem.guest_store(addr as usize, 3);
     snaps.begin_scene();
     assert!(
         snaps
             .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
             .is_none(),
-        "a rebase declines the lent proof"
+        "a store after a rebase declines the lent proof"
     );
-    assert!(snaps.snapshot_sets.contains_key(&42), "entry kept over a rebase");
-    assert_eq!(snaps.scene_stamp, 130, "253 rebased by 124, then armed");
+    assert!(snaps.snapshot_sets.contains_key(&42), "entry kept over a store");
     {
         let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
         let got = snaps
             .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
-            .expect("the ladder re-establishes the set after a rebase");
+            .expect("the ladder re-establishes the set after a store");
         assert!(Arc::ptr_eq(&got, &list));
     }
     snaps.begin_scene();
@@ -2290,6 +2303,335 @@ fn wrap_and_rebase_through_the_lent_map_decline_then_recover() {
             .is_some(),
         "the lent proof answers after the wrap"
     );
+}
+
+/// A stamp below the rebase floor has no translation: the
+/// pages it named were renumbered to 0, so shifting it would
+/// invent a proof. It declines and the ladder recaptures.
+#[test]
+fn a_below_floor_stamp_declines_across_a_rebase() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[addr as usize..addr as usize + len].fill(3);
+    // Armed at epoch 2, far below the floor (125) a rebase
+    // at 253 chooses.
+    let (binding, list) = kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, len, 42, 9);
+    let lent = mem.lent();
+    mem.epoch.store(253, Ordering::SeqCst);
+    snaps.begin_scene();
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "a below-floor stamp declines across a rebase"
+    );
+    assert!(snaps.snapshot_sets.contains_key(&42), "entry kept");
+    let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+    let got = snaps
+        .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+        .expect("the ladder recaptures a below-floor stamp");
+    assert!(Arc::ptr_eq(&got, &list));
+}
+
+/// A stamp fresh at one rebase and unproven until the next
+/// still translates through both: 253 rebased at floor 125
+/// lands at 129, above the next floor (122 at epoch 250),
+/// and lands at 8. The rebases are armed without proving
+/// the dep between them, or the first proof would refresh
+/// the stamp and the chain would never be exercised.
+#[test]
+fn a_fresh_stamp_survives_two_rebases_without_a_proof_between() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[addr as usize..addr as usize + len].fill(3);
+    mem.epoch.store(200, Ordering::SeqCst);
+    let (binding, list) = kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, len, 42, 9);
+    let lent = mem.lent();
+    // The dep was proven at the last epoch before the first
+    // rebase; the cache's own stamp map says the same.
+    let generation = snaps.stamp_generation;
+    snaps.stamps.insert((addr, len), 253);
+    snaps
+        .snapshot_sets
+        .get_mut(&42)
+        .and_then(|e| e.deps.as_mut())
+        .and_then(|deps| deps.first_mut())
+        .expect("kept dep")
+        .stamp = Some((253, generation));
+    mem.epoch.store(253, Ordering::SeqCst);
+    snaps.begin_scene();
+    snaps.arm_scene_stamp_map(&lent, 0);
+    assert_eq!(snaps.scene_stamp, 130, "first rebase armed");
+    mem.epoch.store(250, Ordering::SeqCst);
+    snaps.begin_scene();
+    snaps.arm_scene_stamp_map(&lent, 0);
+    assert_eq!(snaps.scene_stamp, 130, "second rebase armed");
+    snaps.begin_scene();
+    let got = snaps
+        .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+        .expect("a fresh stamp proves across two rebases");
+    assert!(Arc::ptr_eq(&got, &list), "the same list across two rebases");
+}
+
+/// Palette and identity stamps are copies like a dep's, and
+/// translate across a rebase on the same terms: the paletted
+/// set proves from both ranges, and an evicted identity
+/// restores from its recorded stamp without a hash.
+#[test]
+fn palette_and_identity_stamps_survive_a_rebase() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let (tex, pal) = (12 * PAGE as u32, 13 * PAGE as u32);
+    for i in 0..16usize {
+        mem.bytes[tex as usize + i] = (i % 4) as u8;
+    }
+    for e in 0..4usize {
+        for (b, v) in [(0u8, 10u8), (1, 20), (2, 30), (3, 255)] {
+            mem.bytes[pal as usize + e * 4 + b as usize] = v.wrapping_add(e as u8);
+        }
+    }
+    let words = [0u32, (3 << 29) | (3 << 12) | 3, tex, pal >> 6];
+    let binding = TextureBinding {
+        unit: 0,
+        addr: 0x1000,
+        words,
+        from_precomputed: false,
+    };
+    let fmt = Some(crate::software_rasterizer::P8 << 24);
+    // Armed at 201, inside the retain window of a rebase
+    // at 253, for both the index and palette ranges.
+    mem.epoch.store(200, Ordering::SeqCst);
+    let first = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        decode_texture(&ctx, &mut snaps, &binding, fmt, None, 0).expect("a P8 texture decodes")
+    };
+    let list: Arc<[crate::capture::BoundTexture]> = vec![first.clone()].into();
+    snaps.set_insert(42, 9, std::slice::from_ref(&binding), list.clone());
+    let lent = mem.lent();
+    mem.epoch.store(253, Ordering::SeqCst);
+    snaps.begin_scene();
+    c.borrows.set(0);
+    let got = snaps
+        .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+        .expect("both palette stamps translate across a rebase");
+    assert!(Arc::ptr_eq(&got, &list), "the same expansion across a rebase");
+    assert_eq!(c.borrows.get(), 0, "no byte compare across a rebase");
+    // Identity: an evicted range whose recorded stamp
+    // predates the rebase restores its identity from the
+    // translated stamp, unhashed.
+    let addr = 20 * PAGE as u32;
+    let len = PAGE;
+    mem.bytes[addr as usize..addr as usize + len].fill(7);
+    snaps.identity_history.insert(
+        (addr, len),
+        vec![IdentityHistoryEntry {
+            hash: [11, 22],
+            id: 999,
+            stamp: Some((201, snaps.stamp_generation - 1)),
+        }],
+    );
+    snaps.begin_scene();
+    let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+    let _ = snaps.get_or_read(&ctx, addr, len);
+    assert_eq!(
+        snaps.pixel_ids.get(&(addr, len)).map(|p| p.id),
+        Some(999),
+        "identity restored across a rebase"
+    );
+}
+
+/// The synthetic the phone log prices: three hundred kept
+/// sets, one forced rebase, every set proven in the scene
+/// after it. Before translation every one missed on the
+/// generation check and paid the guest ladder; now none do.
+#[test]
+fn three_hundred_sets_prove_across_a_forced_rebase() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(512 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    mem.epoch.store(200, Ordering::SeqCst);
+    let mut bindings = Vec::new();
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        for i in 0..300u32 {
+            let addr = (i + 2) * PAGE as u32;
+            let len = PAGE;
+            let pixels = snaps.get_or_read(&ctx, addr, len);
+            let words = [0x1111_2222, 0x3333_4444, 0, 0];
+            let tex = crate::capture::BoundTexture {
+                unit: 0,
+                base_format: 0x0c,
+                swizzle: 0,
+                tex_type: 3,
+                width: 64,
+                height: 64,
+                stride: 256,
+                faces: 1,
+                face_bytes: len as u32,
+                levels: 1,
+                declared_levels: 1,
+                data_addr: addr,
+                pixels,
+                pixels_id: 7,
+                u_addr_mode: 0,
+                v_addr_mode: 0,
+                lod_bias: 0,
+                lod_min: 0,
+                min_filter: 0,
+                mag_filter: 0,
+                mip_filter: 0,
+                gamma: 0,
+                yuv_profile: 0,
+            };
+            snaps.decoded.insert(
+                (addr, words),
+                DecodedEntry {
+                    res: Ok(tex.clone()),
+                    snap: Some((addr, len)),
+                    degraded: false,
+                    valid_scene: snaps.scene_seq,
+                    stamp: snaps.proof_stamp((addr, len)),
+                    used_frame: snaps.frame_seq,
+                    palette: None,
+                },
+            );
+            let binding = TextureBinding {
+                unit: 0,
+                addr,
+                words,
+                from_precomputed: false,
+            };
+            let list: Arc<[crate::capture::BoundTexture]> = vec![tex].into();
+            snaps.set_insert(1000 + u64::from(i), 9, std::slice::from_ref(&binding), list);
+            bindings.push(binding);
+        }
+    }
+    let lent = mem.lent();
+    mem.epoch.store(253, Ordering::SeqCst);
+    snaps.begin_scene();
+    let misses = bindings
+        .iter()
+        .enumerate()
+        .filter(|(i, binding)| {
+            snaps
+                .set_validated_stamp_only(&lent, 0, 1000 + *i as u64, 9, std::slice::from_ref(binding))
+                .is_none()
+        })
+        .count();
+    assert_eq!(misses, 0, "300 sets, one rebase, no stamp misses");
+}
+
+/// Every stamp decline names its reason, so a miss count in
+/// the log can be split by cause instead of guessed at.
+#[test]
+fn stamp_declines_name_their_reason() {
+    use super::snapshots::{StampDecline, StampSetOutcome};
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[addr as usize..addr as usize + len].fill(3);
+    let (binding, _list) = kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, len, 42, 9);
+    let lent = mem.lent();
+    let decline = |snaps: &mut TextureSnapshots, key: u64, binding: &TextureBinding| {
+        snaps.begin_scene();
+        match snaps.set_validated_stamp_outcome(&lent, 0, key, 9, std::slice::from_ref(binding)) {
+            StampSetOutcome::Miss(reason) => reason,
+            StampSetOutcome::Hit(_) => panic!("expected a decline"),
+            StampSetOutcome::Activity => panic!("expected a decline, got activity"),
+        }
+    };
+    assert_eq!(decline(&mut snaps, 999, &binding), StampDecline::NoEntry);
+    let other = TextureBinding {
+        words: [9, 9, 9, 9],
+        ..binding
+    };
+    assert_eq!(decline(&mut snaps, 42, &other), StampDecline::Collision);
+    let dep_stamp = snaps
+        .snapshot_sets
+        .get(&42)
+        .and_then(|e| e.deps.as_ref())
+        .and_then(|deps| deps.first())
+        .and_then(|dep| dep.stamp)
+        .expect("kept dep stamp");
+    let set_dep_stamp = |snaps: &mut TextureSnapshots, stamp: Option<(u8, u64)>| {
+        snaps
+            .snapshot_sets
+            .get_mut(&42)
+            .and_then(|e| e.deps.as_mut())
+            .and_then(|deps| deps.first_mut())
+            .expect("kept dep")
+            .stamp = stamp;
+    };
+    set_dep_stamp(&mut snaps, None);
+    assert_eq!(decline(&mut snaps, 42, &binding), StampDecline::NoStamp);
+    set_dep_stamp(&mut snaps, Some((dep_stamp.0, dep_stamp.1 + 99)));
+    assert_eq!(decline(&mut snaps, 42, &binding), StampDecline::Generation);
+    set_dep_stamp(&mut snaps, Some(dep_stamp));
+    let resident = snaps.entries.get(&(addr, len)).expect("resident").clone();
+    snaps.entries.insert((addr, len), vec![9u8; len].into());
+    assert_eq!(
+        decline(&mut snaps, 42, &binding),
+        StampDecline::ResidentDiffers
+    );
+    snaps.entries.insert((addr, len), resident);
+    mem.guest_store(addr as usize, 3);
+    assert_eq!(decline(&mut snaps, 42, &binding), StampDecline::Dirty);
+    snaps.snapshot_sets.get_mut(&42).expect("kept set").deps = None;
+    assert_eq!(decline(&mut snaps, 42, &binding), StampDecline::DepsNone);
+    // The counters carry the same names into the prover line.
+    let stats = StampStats::default();
+    for reason in [
+        StampDecline::NoEntry,
+        StampDecline::Collision,
+        StampDecline::DepsNone,
+        StampDecline::NoStamp,
+        StampDecline::Generation,
+        StampDecline::ResidentDiffers,
+        StampDecline::Dirty,
+    ] {
+        stats.note_decline(reason);
+    }
+    let s = stats.snapshot();
+    assert_eq!(
+        (
+            s.decline_no_entry,
+            s.decline_collision,
+            s.decline_deps_none,
+            s.decline_no_stamp,
+            s.decline_generation,
+            s.decline_resident_differs,
+            s.decline_dirty
+        ),
+        (1, 1, 1, 1, 1, 1, 1)
+    );
+    let report = s.report();
+    for name in [
+        "no-entry 1",
+        "collision 1",
+        "deps-none 1",
+        "no-stamp 1",
+        "generation 1",
+        "resident-differs 1",
+        "dirty 1",
+    ] {
+        assert!(report.contains(name), "report names {name}: {report}");
+    }
 }
 
 /// One deferred draw carrying `tex`, geometry empty - the

@@ -112,20 +112,49 @@ const IDENTITY_STREAM_MISSES: u8 = 8;
 /// a range that stops streaming gets its reclaim back.
 const IDENTITY_STREAM_REPROBE: u8 = 72;
 
+/// Why a stamp proof declined, named so the prover's miss
+/// count splits by cause in the log instead of being guessed
+/// at from a total.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StampDecline {
+    /// No kept set under the key.
+    NoEntry,
+    /// The key's bindings do not match: a fold collision.
+    Collision,
+    /// A per-scene set, with no dependencies to prove from.
+    DepsNone,
+    /// A dependency recorded no stamp.
+    NoStamp,
+    /// The stamp's generation does not translate to the
+    /// current one: a wrap, a below-floor stamp, or a rebase
+    /// older than the recorded translations.
+    Generation,
+    /// A resident snapshot entry holds a different buffer
+    /// than the memo does.
+    ResidentDiffers,
+    /// The map says written, or will not answer.
+    Dirty,
+    /// Stamps are being falsified (bytes check, stamp
+    /// verify), so no stamp proof may answer.
+    CheckMode,
+    /// The snapshot range sits below the map's base.
+    Range,
+}
+
 /// What a stamp-only proof made of a set: proven, declined for
 /// the guest ladder, or declined because a stamp landing
 /// overlapped the scan - the one decline a bounded retry can
 /// turn into a proof, since the landing itself is brief.
 pub(super) enum StampSetOutcome {
     Hit(Arc<[crate::capture::BoundTexture]>),
-    Miss,
+    Miss(StampDecline),
     Activity,
 }
 
 /// One dependency's stamp proof, in the same three forms.
 pub(super) enum StampProof {
     Proven((u8, u64)),
-    Declined,
+    Declined(StampDecline),
     Activity,
 }
 
@@ -521,8 +550,9 @@ impl TextureSnapshots {
     /// safe: the caller runs the full ladder, which re-establishes
     /// every fact this shortcut skipped. It declines when the
     /// stamps are being falsified (`bytes` check, stamp verify),
-    /// when the epoch renumbered since the stamp was copied
-    /// (generation mismatch), when a resident snapshot entry is
+    /// when the copied stamp does not translate to the current
+    /// generation (a wrap, or below a rebase floor), when a
+    /// resident snapshot entry is
     /// not the very buffer the memo holds (for a paletted
     /// expansion that buffer is the INDEX buffer it was built
     /// from, and its palette is proved beside it - see
@@ -563,17 +593,22 @@ impl TextureSnapshots {
         scene_scoped: bool,
     ) -> StampProof {
         if texture_check() == TextureCheck::Bytes || stamp_verify() {
-            return StampProof::Declined;
+            return StampProof::Declined(StampDecline::CheckMode);
         }
-        let Some((recorded, generation)) = stamp else {
-            return StampProof::Declined;
+        let Some(stamp) = stamp else {
+            return StampProof::Declined(StampDecline::NoStamp);
         };
-        // Arming first: a wrap or rebase here renumbers the epoch,
-        // and the generation check below then declines honestly.
+        // Arming first: a wrap or rebase here renumbers the
+        // epoch, and the translation below then answers for
+        // the renumbering it just made - a rebase translates,
+        // a wrap declines.
         self.arm_scene_stamp_map(map, base);
-        if generation != self.stamp_generation || self.scene_stamp == 0 {
-            return StampProof::Declined;
+        if self.scene_stamp == 0 {
+            return StampProof::Declined(StampDecline::Generation);
         }
+        let Some(recorded) = self.translate_stamp(stamp) else {
+            return StampProof::Declined(StampDecline::Generation);
+        };
         // A resident entry holding a different buffer declines:
         // the range was re-established over the memo's bytes. An
         // EVICTED entry does not: the memo holds the buffer and
@@ -583,11 +618,11 @@ impl TextureSnapshots {
         // hashed the texture to rediscover it unchanged.
         let resident = match self.entries.get(&snap) {
             Some(entry) if Arc::ptr_eq(entry, held) => true,
-            Some(_) => return StampProof::Declined,
+            Some(_) => return StampProof::Declined(StampDecline::ResidentDiffers),
             None => false,
         };
         let Some(off) = snap.0.checked_sub(base) else {
-            return StampProof::Declined;
+            return StampProof::Declined(StampDecline::Range);
         };
         // The landing accounting, read either side of the scan:
         // a stamper overlapping it - still in flight, or
@@ -612,7 +647,7 @@ impl TextureSnapshots {
             return StampProof::Activity;
         }
         if !clean {
-            return StampProof::Declined;
+            return StampProof::Declined(StampDecline::Dirty);
         }
         if *used_frame != self.frame_seq {
             if resident {
@@ -635,7 +670,30 @@ impl TextureSnapshots {
                 self.checked_this_scene.insert(snap);
             }
         }
-        StampProof::Proven((self.scene_stamp, generation))
+        StampProof::Proven((self.scene_stamp, self.stamp_generation))
+    }
+
+    /// A copied stamp in the current generation's numbering,
+    /// translated across each recorded rebase since it was
+    /// taken, or `None` where no translation reaches it: a
+    /// wrap cleared the record, the stamp sat below a
+    /// rebase floor, or it predates the oldest translation
+    /// kept. See [`RebaseTranslation`] for why the shifted
+    /// stamp proves exactly what the original did.
+    fn translate_stamp(&self, stamp: (u8, u64)) -> Option<u8> {
+        let (mut epoch, mut generation) = stamp;
+        while generation != self.stamp_generation {
+            let t = self
+                .rebase_translations
+                .iter()
+                .find(|t| t.old_generation == generation)?;
+            if epoch < t.floor {
+                return None;
+            }
+            epoch -= t.shift;
+            generation += 1;
+        }
+        Some(epoch)
     }
 
     /// [`Self::prove_stamp_clean_map`] for a decode's whole input: the
@@ -715,7 +773,7 @@ impl TextureSnapshots {
             true,
         ) {
             StampProof::Proven(stamp) => Some(stamp),
-            StampProof::Declined | StampProof::Activity => None,
+            StampProof::Declined(_) | StampProof::Activity => None,
         }
     }
 
@@ -762,6 +820,7 @@ impl TextureSnapshots {
                 crate::perf::note_epoch_wrap();
                 self.stamps.clear();
                 self.stamp_generation += 1;
+                self.rebase_translations.clear();
                 self.vertex_stamps.clear();
                 self.index_stamps.clear();
                 self.gather_memo.clear();
@@ -2417,6 +2476,7 @@ impl TextureSnapshots {
             crate::perf::note_epoch_wrap();
             self.stamps.clear();
             self.stamp_generation += 1;
+            self.rebase_translations.clear();
             self.vertex_stamps.clear();
             self.gather_memo.clear();
             self.gather_memo_bytes = 0;
@@ -2524,6 +2584,20 @@ impl TextureSnapshots {
         }
         for (_, st) in self.window_entries.values_mut() {
             *st -= shift;
+        }
+        // The copies this shift cannot reach - dep, decoded,
+        // palette and identity stamps - translate lazily
+        // through this record instead of declining every set
+        // until the ladder recaptures it. The last few are
+        // kept: a stamp unproven through more rebases than
+        // that has aged past a retain floor regardless.
+        self.rebase_translations.push_back(RebaseTranslation {
+            old_generation: self.stamp_generation,
+            floor,
+            shift,
+        });
+        while self.rebase_translations.len() > 3 {
+            self.rebase_translations.pop_front();
         }
         self.stamp_generation += 1;
         crate::perf::note_epoch_rebase();
@@ -2828,10 +2902,8 @@ impl TextureSnapshots {
             return None;
         }
         self.identity_history.get(&(addr, len))?.iter().find_map(|held| {
-            let (stamp, generation) = held.stamp?;
-            (generation == self.stamp_generation
-                && ctx.dirty_since(addr, len, stamp) == Some(false))
-            .then_some(PixelIdentity {
+            let stamp = self.translate_stamp(held.stamp?)?;
+            (ctx.dirty_since(addr, len, stamp) == Some(false)).then_some(PixelIdentity {
                 id: held.id,
                 hash: Some(held.hash),
             })
@@ -3395,7 +3467,7 @@ impl TextureSnapshots {
     ) -> Option<Arc<[crate::capture::BoundTexture]>> {
         match self.set_validated_stamp_outcome(map, base, key, tag, bindings) {
             StampSetOutcome::Hit(list) => Some(list),
-            StampSetOutcome::Miss | StampSetOutcome::Activity => None,
+            StampSetOutcome::Miss(_) | StampSetOutcome::Activity => None,
         }
     }
 
@@ -3412,7 +3484,7 @@ impl TextureSnapshots {
         bindings: &[TextureBinding],
     ) -> StampSetOutcome {
         let Some(entry) = self.snapshot_sets.get(&key) else {
-            return StampSetOutcome::Miss;
+            return StampSetOutcome::Miss(StampDecline::NoEntry);
         };
         if entry.tag != tag
             || entry.bindings.len() != bindings.len()
@@ -3423,18 +3495,18 @@ impl TextureSnapshots {
                 .all(|(&(u, a, w), b)| u == b.unit && a == b.addr && w == b.words)
         {
             report_set_key_collision();
-            return StampSetOutcome::Miss;
+            return StampSetOutcome::Miss(StampDecline::Collision);
         }
         let _reproof = crate::perf::scope(crate::perf::Phase::DrawTexBindReproof);
         // Borrowed out and put back on every exit, as in
         // `set_validated` - here including the decline. A
         // `deps: None` entry declines here with the entry kept.
         let Some(mut deps) = self.snapshot_sets.get_mut(&key).and_then(|e| e.deps.take()) else {
-            return StampSetOutcome::Miss;
+            return StampSetOutcome::Miss(StampDecline::DepsNone);
         };
         let (list, null_drops) = {
             let Some(e) = self.snapshot_sets.get(&key) else {
-                return StampSetOutcome::Miss;
+                return StampSetOutcome::Miss(StampDecline::NoEntry);
             };
             (e.list.clone(), e.null_drops)
         };
@@ -3457,8 +3529,8 @@ impl TextureSnapshots {
                     false,
                 ) {
                     StampProof::Proven(stamp) => dep.stamp = Some(stamp),
-                    StampProof::Declined => {
-                        outcome = StampSetOutcome::Miss;
+                    StampProof::Declined(reason) => {
+                        outcome = StampSetOutcome::Miss(reason);
                         break;
                     }
                     StampProof::Activity => {
