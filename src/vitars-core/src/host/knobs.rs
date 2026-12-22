@@ -467,10 +467,7 @@ pub fn render_index(knobs: &[Knob]) -> String {
          Every knob the workspace reads, with the file that reads it and the first\n\
          line of that code's own documentation. A knob read only when a run starts\n\
          (or when its shader or pipeline is built) must be set for the whole run,\n\
-         not just the frame you care about. Trapping diagnostics can be held inert\n\
-         until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what\n\
-         makes a first-hit watchpoint usable deep inside a game instead of firing\n\
-         during boot.\n\n",
+         not just the frame you care about.\n\n",
     );
     s.push_str(&format!("{} knobs.\n\n", knobs.len()));
     s.push_str("| knob | read in | what it does |\n|---|---|---|\n");
@@ -602,6 +599,89 @@ mod tests {
             "these knobs are read through vitars_platform::knobs but are NOT in OVERRIDABLE, so \
              setting one through the override table is warn-skipped on Android:\n  {}",
             missing.join("\n  ")
+        );
+    }
+
+    /// The reverse of the check above: every [`OVERRIDABLE`] entry must still
+    /// have a reader. When a knob's reader is retired its table entry usually
+    /// survives, and a settable knob that nothing reads is worse than a
+    /// missing one - the override is accepted, so the run looks configured
+    /// and is not. A quoted name anywhere in the Rust sources counts (a read,
+    /// a forwarder, a setter), except the bare table entries themselves and
+    /// this file, whose exemption list below names readerless knobs on
+    /// purpose. The platform module's own readers count: several knobs are
+    /// read only by its helpers (`gxp_guest_attrs_in_link` and friends).
+    #[test]
+    fn every_overridable_knob_has_a_reader() {
+        /// Readerless, but deliberately kept: the parallel-guest (SMP) arms
+        /// and their resolve/heap companions are reserved ahead of their
+        /// readers. Named one by one so a new stale entry cannot hide
+        /// behind a prefix; add with a REASON or not at all.
+        const EXEMPT: &[(&str, &str)] = &[
+            ("VITARS_HEAP_OWNERS", "heap owner ledger, reader not landed"),
+            ("VITARS_SMP_ASYNC_RESOLVE", "SMP arm, reader not landed"),
+            ("VITARS_SMP_EARLY_PAUSE_ALL", "SMP arm, reader not landed"),
+            ("VITARS_SMP_FIBER_NEAR", "SMP arm, reader not landed"),
+            ("VITARS_SMP_GUEST_SLOW", "SMP arm, reader not landed"),
+            ("VITARS_SMP_LATE_PRESENT", "SMP arm, reader not landed"),
+            ("VITARS_SMP_LOCKSTEP", "SMP arm, reader not landed"),
+            ("VITARS_SMP_OVERLAP", "SMP arm, reader not landed"),
+            ("VITARS_SMP_PLACE", "SMP arm, reader not landed"),
+            ("VITARS_SMP_RT_THROUGH_GATE", "SMP arm, reader not landed"),
+            ("VITARS_SMP_SPIN_CAP_US", "SMP arm, reader not landed"),
+            ("VITARS_SMP_SPIN_US", "SMP arm, reader not landed"),
+            ("VITARS_SMP_TIMEOUT_YIELDS", "SMP arm, reader not landed"),
+            ("VITARS_SMP_TRACE", "SMP arm, reader not landed"),
+            ("VITARS_SMP_UNPIN_STARVED", "SMP arm, reader not landed"),
+            ("VITARS_SMP_WORKERS", "SMP arm, reader not landed"),
+            (
+                "VITARS_SYNC_RESOLVE_ON_WORKER",
+                "SMP resolve arm, reader not landed",
+            ),
+        ];
+        for (name, _) in EXEMPT {
+            assert!(
+                OVERRIDABLE.contains(name),
+                "exempt knob {name} is not in OVERRIDABLE - drop the exemption"
+            );
+        }
+        let root = workspace_root();
+        let mut quoted: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for path in rust_sources(&root) {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            // This file names the exemptions above; it must not vouch for them.
+            if rel.ends_with("vitars-core/src/host/knobs.rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            for line in text.lines() {
+                for name in knob_names(line) {
+                    // The bare table entry `"NAME",` is the claim, not a reader.
+                    if line.contains(&format!("\"{name}\""))
+                        && line.trim() != format!("\"{name}\",")
+                    {
+                        quoted.insert(name);
+                    }
+                }
+            }
+        }
+        let stale: Vec<&str> = OVERRIDABLE
+            .iter()
+            .copied()
+            .filter(|name| !quoted.contains(*name) && !EXEMPT.iter().any(|(n, _)| n == name))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "these OVERRIDABLE knobs have no quoted reader anywhere in the Rust \
+             sources, so setting one is accepted and does nothing - remove the \
+             entry, or name it in EXEMPT with a reason:\n  {}",
+            stale.join("\n  ")
         );
     }
 

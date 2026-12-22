@@ -36,7 +36,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // `0`: pass arenas are never dropped (grow-only for the run, the old behaviour).
     "VITARS_ARENA_TRIM",
     "VITARS_ARENA_UPLOAD_PROBE",
-    "VITARS_ARM_AT_FRAME",
     // `0`: recompiled pipelines are created synchronously in the frame that first draws them
     // (the old rule), not started with `createRenderPipelineAsync` ahead of it - see
     // `GxmRenderer::warm_pipelines`.
@@ -54,12 +53,8 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_CALL_TABLE",
     // `1`: the CALL TABLE also prints r0..r12 at each row's first occurrence.
     "VITARS_CALL_TABLE_REGS",
-    // `0` drops an unpresented frame's scenes whole instead of carrying its offscreen renders (lib.rs).
-    "VITARS_CARRY_UNPRESENTED",
     // `1` / `all` / `[all:]<from>-<to>`: per-draw sampled-target trace of each pass (gpu.rs).
     "VITARS_CHAIN_DRAWS",
-    // `VITARS_SMP`: `0` lets the game clock fall behind real time (no wall-clock floor).
-    "VITARS_CLOCK_WALL_FLOOR",
     // Per-tick clamp (ms) of that floor; held (gated/paused) time is never counted.
     "VITARS_CLOCK_WALL_STEP_MS",
     // Dynarmic code cache per backend, in MB (default 32, clamped 8..=128): the arm
@@ -114,12 +109,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // `0` is the arm back to a display pass reading guest bytes for its own buffer - see
     // `snapshot_display`. Reachable from the browser, where the instant replay was black.
     "VITARS_DISPLAY_SNAPSHOT",
-    // Every draw of the listed frames (program, blend, vertices, uniforms, textures) to the console (lib.rs).
-    "VITARS_DRAW_NOTE_AT",
-    // With VITARS_DRAW_NOTE_AT: only scenes whose colour target is <w>x<h> (lib.rs).
-    "VITARS_DRAW_NOTE_TARGET",
-    // With VITARS_DRAW_NOTE_AT: also every bound texture's bytes, hex (lib.rs).
-    "VITARS_DRAW_NOTE_TEX",
     // The A/B arm for `emit_flags_add`'s carry and overflow forms. It is here because the
     // BROWSER is the engine that has to answer: `flags-add` was 39% of every operator the
     // transpiler emitted, the closed forms cut the module 5.3% and executed operators 8.7%,
@@ -133,14 +122,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_DUMP_DRAW_GXP",
     // Dynarmic is the only engine; `0` is warned about and ignored, never a fallback.
     "VITARS_DYNARMIC",
-    // Serve parked GPU waits before each present, waiting up to <ms> for one; -1 = after it.
-    "VITARS_EARLY_GRACE_MS",
-    // `1`: an early completion waits for every in-flight readback of its targets (old rule).
-    "VITARS_EARLY_WAIT_ANY",
-    // `1`: guest memory accesses are bounds-checked in code instead of by signal-based
-    // traps. Read in `vitars-native`'s threaded engine; listed so Android, which has
-    // no environment to set, can reach the opt-in through the override table.
-    "VITARS_EXPLICIT_BOUNDS",
     "VITARS_FAST_FORWARD",
     // `0`: every import dispatches through the host again; the default answers
     // trivial context setters in the Dynarmic engine without the host lock.
@@ -148,7 +129,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_FAST_IMPORTS",
     // `1`: a fiber's backing thread runs at its runner's priority and mask (default: priority 0xA0, any core).
     "VITARS_FIBER_RUNNER_PRIORITY",
-    "VITARS_FLAGS_WIDE_C",
     "VITARS_FLIP_SETTLE_OVERLAP",
     // The one frame whose per-SCENE digests are printed, so a cross-engine difference lands on
     // a PASS instead of on a whole frame.
@@ -161,20 +141,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // `drag_slop`): the A/B for a
     // title whose taps stop landing while a drag recognizer is live.
     "VITARS_GESTURE_DRAG_SLOP",
-    // The GPU budget's arm back (`=0`).
-    "VITARS_GPU_BUDGET",
-    // `1`: the run worker counts live WebGPU objects by kind from the JS side and logs a
-    // `[gpu-census]` line every 10 s (web/gpu-census.js). Read by the worker, not by Rust.
-    "VITARS_GPU_CENSUS",
-    // How many GPU submits may be in flight before a present declines to make another.
-    // Default 2, `0` disables the bound. Browser-reachable because the browser is the only
-    // engine where an unbounded queue is a HANG rather than latency: `queue.write_buffer`
-    // blocks the worker thread when the staging ring cannot retire, and a blocked worker turns
-    // no event loop at all. See `LivePlayback::gpu_in_flight`.
-    "VITARS_GPU_QUEUE_DEPTH",
-    // `1` = the GPU budget's stale rule as it was (a second without a new measurement, even
-    // with no readback in flight) - the arm back for the latch fix.
-    "VITARS_GPU_STALE_OLD",
     // `1` lists every pass in the GPU TIME report, in frame order (default: the costliest five).
     "VITARS_GPU_TIME_ALL",
     // The clock's core model, so a browser run can be A/B'd against native without an
@@ -519,8 +485,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // `<KB>`: arm the Rust heap's OWNER ledger for blocks of at least that size and print who
     // holds them in the MEMORY panel (`heap::owners`). Thrown by the web front end's `set_knob`.
     "VITARS_HEAP_OWNERS",
-    // Rig: spin the browser run worker `<ms>` once after frame `<frame>` (`<frame>:<ms>`).
-    "VITARS_HITCH_AT",
     // Report every write a HOST CALL makes to these guest addresses / values (host/memory.rs).
     "VITARS_HOST_WRITE_WATCH",
     // `0`: every import exits the JIT again; the default dispatches a
@@ -547,8 +511,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_IO_REQUEST_US",
     // `0`: the wall-clock floor no longer advances the storage clock (host/state_clock.rs `wall_floor_tick`).
     "VITARS_IO_WALL_FLOOR",
-    // `<start frame>:<duration ms>`: JS Self-Profiling sample of each SMP guest worker (smp-worker.js).
-    "VITARS_JS_PROFILE",
     // `0`: a late present's retire of an old untaken frame drops every resolved scene and keeps
     // every pending one, instead of dropping what a newer frame renders again (capture.rs).
     "VITARS_LATE_RETIRE_SUPERSEDED",
@@ -576,8 +538,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_MEM_CHANGE_WATCH",
     "VITARS_MEM_DUMP",
     "VITARS_MEM_DUMP_AT",
-    // Scan guest memory for byte patterns at a frame (lib.rs `mem_find_at`).
-    "VITARS_MEM_FIND",
     // Find every guest address holding a word, once at a frame (host/state_mem_windows.rs `scan_guest_words`).
     "VITARS_MEM_SCAN",
     // Fill a shader's guest-memory window from the 64-bit target this frame rendered at that
@@ -624,32 +584,16 @@ pub const OVERRIDABLE: &[&str] = &[
     // where the audio path had to be priced - it decodes and mixes up to ~100 voices a grain,
     // which is guest-CPU work on the machine that has the least of it.
     "VITARS_NO_NGS_MIX",
-    // Canvas size in device pixels for a page that sends none (debug/runner); see present_scale.rs.
-    "VITARS_OUTPUT_SIZE",
     // The repacked-geometry cache's bound in MEGABYTES, and `0` is the arm back to the entry
-    // `0`: the live loop charges the wall floor's clock gain as game time (the old pacing).
-    "VITARS_PACE_FLOOR_FREE",
-    // `0`: the live loop charges short frames a whole period with no refund (the old pacing).
-    "VITARS_PACE_REFUND",
     // cap alone. Browser-reachable because the browser is where the bound is load-bearing: an
     // entry cap of 4,096 meshes let this heap grow 40-80 MB per rendered frame on one title,
     // 252 MB to 3,751 MB in a hundred frames, and wasm32's ceiling is 4,096 MB.
     "VITARS_PACKED_CACHE_MB",
     "VITARS_PAUSE_ON_BLUR",
     "VITARS_PERF",
-    // Whether the per-window performance report is ALSO written to the browser console. The
-    // panel and the sink always get it; this is the console copy, off by default because the
-    // page is the product and eight multi-line blocks a window is a firehose. Overridable
-    // because a HARNESS reads the console and nothing else - a browser measurement with this
-    // unset reports a frame rate and no breakdown, which is the sixth instance of this
-    // omission and cost a run to find.
-    "VITARS_PERF_CONSOLE",
     // `0`: the driver pipeline cache stays in memory only instead of
     // persisting in the cache directory (driver_cache.rs).
     "VITARS_PIPELINE_CACHE",
-    "VITARS_PIPELINE_DEFER",
-    // How long declined presents may run before the present waits for its compiles.
-    "VITARS_PIPELINE_DEFER_MAX_MS",
     // One status line per pipeline built, with its baked state - `gpu::log_pipe`.
     "VITARS_PIPE_LOG",
     // `0`: unresolved variable imports stay unbound instead of bound to a poison address
@@ -675,14 +619,9 @@ pub const OVERRIDABLE: &[&str] = &[
     // `bilinear` or `nearest`, for the final scale to the screen.
     // Read through `present_filter` below.
     "VITARS_PRESENT_FILTER",
-    // Per-present note for the first N frames: flipped buffers vs scene targets (lib.rs).
-    "VITARS_PRESENT_LOG",
     // `0`: present synchronously on the render thread instead of
     // pipelining one frame behind the guest (vitars-android lib.rs).
     "VITARS_PRESENT_PIPELINE",
-    "VITARS_PRESENT_PROBE",
-    // With VITARS_PRESENT_PROBE: each sampled surface, half size, as a base64 console line (lib.rs).
-    "VITARS_PRESENT_SHOT",
     // Whether PVRTC decodes a whole face at a time or one texel at a time. Reachable from
     // the browser because that is where PVRTC decode volume costs the most, so that is where
     // the exactness falsifier has to be runnable.
@@ -696,13 +635,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // a rectangle set for one render target stays in the GXM context and scissors the next
     // scene. Browser-reachable because the picture defect it fixes was reported from a phone.
     "VITARS_REGION_CLIP_SCENE",
-    // `1`: the frame replay holds its targets in Bgra8Unorm, as a desktop canvas makes the live
-    // page do (frame_replay.rs).
-    "VITARS_REPLAY_BGRA",
-    // `1`: the frame replay renders early-completed scenes too (frame_replay.rs).
-    "VITARS_REPLAY_EARLY",
-    // frame-replay (web): read back this offscreen target (hex guest address) instead of the display.
-    "VITARS_REPLAY_TARGET",
     // `0`: a resident heap below its budget always DOUBLES when full instead of compacting a
     // mostly-dead heap at its current size.
     "VITARS_RESIDENT_COMPACT_EARLY",
@@ -722,8 +654,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // `0`: the arm back to decoding every sampler over a gamma-correct target, whatever its
     // texture's own gamma mode - see `gpu::rtt_gamma_by_texture`.
     "VITARS_RTT_GAMMA_BY_TEXTURE",
-    // Stamp the early-completion grid lines with the frame, at the first completion at or after each listed frame.
-    "VITARS_RTT_GRID_FRAMES",
     // DIAGNOSTIC, not a shipped behaviour: cap how many runnable threads may hold the baton,
     // by priority, as the console's core count would. Unset (the default) keeps the current
     // discipline, where the spin cooldown eventually admits every runnable thread whatever its
@@ -749,12 +679,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_RTT_SUBRECT",
     "VITARS_RTT_SUBRECT_HELD",
     "VITARS_RTT_SUBRECT_HELD_INTERIOR",
-    "VITARS_RTT_WRITEBACK_DELAY_MS",
     "VITARS_RTT_WRITEBACK_FLOAT",
-    // Decline a present while the oldest RTT writeback copy is older than this - see `LivePlayback::wb_max_age_ms`.
-    "VITARS_RTT_WRITEBACK_MAX_AGE_MS",
-    // Wait up to this long for render-target copies before the next guest frame (browser).
-    "VITARS_RTT_WRITEBACK_SYNC_MS",
     "VITARS_SAMPLER_NARROW",
     "VITARS_SCHED_CORES",
     // Round-robin the scheduler's pick instead of the priority discipline, and TRACE what it
@@ -763,8 +688,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // desktop.
     "VITARS_SCHED_RR",
     "VITARS_SCHED_TRACE",
-    // Guest frames to photograph (comma list): full-size presentshot lines; the runner's params.shots.
-    "VITARS_SHOT_FRAMES",
     // Fold the determinism signature (printed at the end of a browser run). The fold hashes
     // every retired scene's vertices, indices and uniforms - about 3 MB a frame on a race,
     // MEASURED at 7.7% of the guest window - so it is off unless asked for.
@@ -773,10 +696,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // browser-only divergence can be bisected against the desktop's identical line instead of
     // by re-running the pair per halving.
     "VITARS_SIGNATURE_EVERY",
-    // Microseconds of artificial cost added to every guest frame, so a machine with headroom
-    // can exercise the live loop's behind-the-clock pacing. Browser-reachable because the loop
-    // it tests only exists there, and because the device this models has no console.
-    "VITARS_SLOW_FRAME_US",
     // `=1`: run the guest's threads IN PARALLEL on several browser workers (the Vita's three
     // cores) instead of one at a time on the run worker. OFF by default, and off is the
     // DETERMINISTIC engine every scripted A/B, capsule and bisection assumes: a parallel run's
@@ -840,9 +759,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_STAMP_PROVER",
     // `1`: re-read every snapshot the dirty stamps call clean and warn when its bytes changed.
     "VITARS_STAMP_VERIFY",
-    // `0`: the transpiler keeps every function on the `br_table` dispatch loop instead of
-    // emitting structured control flow (`emit::structured`).
-    "VITARS_STRUCTURED_CF",
     // `0`: sub-rectangle copy textures are dropped each frame instead of pooled.
     "VITARS_SUBRECT_POOL",
     // `1`: every thirtieth Vulkan chain reads every pass back for the
@@ -913,21 +829,7 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_THREAD_TRAILS_AT",
     // `<hex nid>`: ...only at calls of that function.
     "VITARS_THREAD_TRAILS_NID",
-    // The per-basic-block execution tracer's address ranges. Browser-reachable because the
-    // trace is emitted at TRANSPILE time and the browser transpiles in a throwaway worker
-    // with no environment: without this the one instrument that says "which path did this
-    // function actually take" could not be pointed at the engine whose behaviour DIVERGES
-    // from the desktop's, which is the only reason anyone asks.
-    "VITARS_TRACE_BLOCKS",
-    // Rig: hold a landed GPU timestamp readback until it has been in flight this many ms (a
-    // phone's late map callbacks, on a desktop) - see the GPU budget in the web runner.
-    "VITARS_TS_DELAY_MS",
     "VITARS_UNIFORM_WATCH",
-    // The A/B arm for the vblank SPIN GUARD (`=0` restores the bare mirror read). Here
-    // because the browser is where the spin costs the most - 26% of all translated guest
-    // code on a retail racer's race - and because a default that cannot be turned off on
-    // the machine that pays for it cannot be measured at all.
-    "VITARS_VBLANK_PARK",
     // The guest-address name section. Browser-reachable so a V8 CPU profile taken in the
     // browser can NAME the guest functions it samples instead of reporting `wasm-function[N]`.
     // The arm for vertex interning: giving a rebuilt-but-identical vertex stream the identity
@@ -960,17 +862,6 @@ pub const OVERRIDABLE: &[&str] = &[
     // `0`: a target with no recorded pass shape is left to synchronous pipeline builds in the
     // encode instead of being guessed and warmed async (gpu/gxm/warm.rs).
     "VITARS_WARM_NEW_TARGETS",
-    "VITARS_WATCH_READ",
-    "VITARS_WATCH_READ_SKIP",
-    // The emit-time diagnostic family: the store and read watchpoints and the frame gate that
-    // arms them. Browser-reachable for the reason the two above are - they are woven into the
-    // guest's code at TRANSPILE time - and because "who wrote this word, and when" is the
-    // question a browser-only divergence from a working desktop always comes down to.
-    "VITARS_WATCH_STORE",
-    "VITARS_WATCH_STORE_ARM",
-    "VITARS_WATCH_STORE_LOG",
-    "VITARS_WATCH_STORE_NZ",
-    "VITARS_WATCH_STORE_SKIP",
     // The uniform-rewrite watch (SA buffers rewritten after their draw was recorded) - the
     // instrument that cleared "stale data" for a phone-only skinning defect; it reads through
     // `var`, so it must be listed or setting it in the browser panics the run on boot.
@@ -991,9 +882,6 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_WINDOW_REREAD",
     // `1`: a draw's window capture waits for a busy snapshot lock instead of reading uncached.
     "VITARS_WINDOW_WAIT",
-    // `0`: render-target write-backs go into guest memory after the present (old rule), not
-    // at the next flip - see `writeback_at_flip` in vitars-web.
-    "VITARS_WRITEBACK_AT_FLIP",
     "VITARS_YIELD_ELIDE",
     // `<hex depth addr>[@<frame>]`: trace the depth hand-off (zls load/store) of passes into it.
     "VITARS_ZLS_PROBE",

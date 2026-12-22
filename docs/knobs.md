@@ -9,10 +9,7 @@ VITARS_BLESS_KNOBS=1 cargo test -p vitars-core --lib knobs
 Every knob the workspace reads, with the file that reads it and the first
 line of that code's own documentation. A knob read only when a run starts
 (or when its shader or pipeline is built) must be set for the whole run,
-not just the frame you care about. Trapping diagnostics can be held inert
-until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
-makes a first-hit watchpoint usable deep inside a game instead of firing
-during boot.
+not just the frame you care about.
 
 497 knobs.
 
