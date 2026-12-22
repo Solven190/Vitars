@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-498 knobs.
+497 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -123,7 +123,6 @@ during boot.
 | `VITARS_GAME_ZIP` | src/vitars-package/src/lib.rs | - |
 | `VITARS_GESTURE_DRAG_SLOP` | src/vitars-core/src/hle/input/gesture.rs | [`DRAG_SLOP`], or `VITARS_GESTURE_DRAG_SLOP=<panel units>` to begin a drag only once the primitive has moved that far - the A/B for a title whose taps stop landing while a drag recognizer shares their area. |
 | `VITARS_GPU` | src/vitars-native/tests/retail_boot_probe.rs | - |
-| `VITARS_GPU_BURN` | src/vitars-gpu/src/gxm/mod.rs | `VITARS_GPU_BURN`'s compute work, built on first use - see [`Self::gpu_burn`]. |
 | `VITARS_GPU_CHAIN_DIR` | src/vitars-native/src/wgpu_render.rs | `VITARS_GPU_CHAIN_DIR=<dir>`: write every offscreen target of the frame just rendered to `<dir>/rtt_<addr>_<w>x<h>.png`. |
 | `VITARS_GPU_TIME_ALL` | src/vitars-gpu/src/gpu_state.rs | `VITARS_GPU_TIME_ALL=1`: the GPU TIME report lists every pass in frame order, not the costliest five. |
 | `VITARS_GUEST_CORES` | src/vitars-core/src/host/env.rs | [`GUEST_CORES`], overridable per-run by `VITARS_GUEST_CORES` for an A/B. |

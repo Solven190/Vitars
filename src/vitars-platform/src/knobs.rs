@@ -161,10 +161,8 @@ pub const OVERRIDABLE: &[&str] = &[
     // `drag_slop`): the A/B for a
     // title whose taps stop landing while a drag recognizer is live.
     "VITARS_GESTURE_DRAG_SLOP",
-    // The GPU budget's arm back (`=0`), and the desktop rig that saturates a GPU so the budget
-    // can be exercised off the phone - see `LivePlayback::gpu_budget` and `GxmRenderer::gpu_burn`.
+    // The GPU budget's arm back (`=0`).
     "VITARS_GPU_BUDGET",
-    "VITARS_GPU_BURN",
     // `1`: the run worker counts live WebGPU objects by kind from the JS side and logs a
     // `[gpu-census]` line every 10 s (web/gpu-census.js). Read by the worker, not by Rust.
     "VITARS_GPU_CENSUS",

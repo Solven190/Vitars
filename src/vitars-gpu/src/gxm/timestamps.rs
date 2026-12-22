@@ -51,10 +51,6 @@ pub struct GpuTimestamps {
     win_sum_ms: f64,
     win_max_ms: f64,
     win_span_ms: f64,
-    /// The mean GPU ms per measured frame of the window `take_report` LAST returned, kept
-    /// after the reset so a caller that knows the display period can state the saturation
-    /// share. Without it the panel's reader has to cross-reference PACING and divide.
-    pub(super) last_mean_ms: f64,
     /// The NEWEST measured frame's summed pass time, and how many frames have been measured
     /// this run. Read by the page's GPU budget (see `GxmRenderer::ts_latest`), which needs
     /// the latest figure as it lands rather than a window's mean, and the sequence number to
@@ -173,7 +169,6 @@ impl GpuTimestamps {
             win_sum_ms: 0.0,
             win_max_ms: 0.0,
             win_span_ms: 0.0,
-            last_mean_ms: 0.0,
             latest_ms: 0.0,
             latest_seq: 0,
             ab_split: (0, 0.0),
@@ -309,11 +304,6 @@ impl GpuTimestamps {
     /// The window's report, resetting it. `None` until a frame has been measured.
     pub(super) fn take_report(&mut self) -> Option<String> {
         if self.win_frames == 0 {
-            // AND ZERO THE MEAN A CALLER MIGHT STATE A SHARE FROM. Leaving the previous
-            // window's figure here would let a "nothing was measured" report carry a
-            // confident saturation percentage about a window that measured nothing - an
-            // instrument lying rather than going quiet, which is worse.
-            self.last_mean_ms = 0.0;
             return None;
         }
         let n = self.win_frames as f64;
@@ -396,7 +386,6 @@ impl GpuTimestamps {
                 worst.join(" || ")
             )
         };
-        self.last_mean_ms = self.win_sum_ms / n;
         self.win_frames = 0;
         self.win_sum_ms = 0.0;
         self.win_max_ms = 0.0;

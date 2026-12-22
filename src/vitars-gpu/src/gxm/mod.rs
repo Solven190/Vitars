@@ -987,8 +987,6 @@ pub struct GxmRenderer {
     /// GPU timestamps at both ends of every pass, where the adapter offers them - see
     /// [`GpuTimestamps`]. `None` on an adapter without `timestamp-query`.
     ts: Option<GpuTimestamps>,
-    /// `VITARS_GPU_BURN`'s compute work, built on first use - see [`Self::gpu_burn`].
-    burn: Option<(u32, wgpu::ComputePipeline, wgpu::BindGroup)>,
     /// Per-draw occlusion counts, under `VITARS_GXM_DRAW_COVERAGE` - see [`DrawCoverage`].
     /// `None` unless the knob is set, and then it is set for the life of the renderer, so a
     /// run either measures every frame or none: a query set that comes and goes would make

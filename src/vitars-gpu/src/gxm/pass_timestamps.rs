@@ -62,82 +62,6 @@ impl GxmRenderer {
         self.ts.as_ref().map(|ts| (ts.latest_ms, ts.latest_seq))
     }
 
-    /// Whether a timestamp readback is IN FLIGHT - encoded into a submitted frame and not yet
-    /// collected. A measurement can only go stale while one is: with none in flight there is
-    /// nothing to wait for, and the next present asks again.
-    pub fn ts_pending(&self) -> bool {
-        self.ts.as_ref().is_some_and(|ts| ts.in_flight.is_some())
-    }
-
-    /// A TEST RIG: `iterations` of arithmetic per invocation over 64K invocations, in a
-    /// compute pass that takes a timestamp pair like any render pass.
-    ///
-    /// The phone's frames cost it 27-32 ms of GPU against a 33-38 ms period, and whether the
-    /// page keeps its queue bounded when the GPU cannot keep up is a question the desktop
-    /// cannot ask while its GPU sits 8% busy. `VITARS_GPU_BURN=<n>` makes it ask: the
-    /// work is real GPU time on the device's own clock, timed and summed with the frame's
-    /// passes exactly as the phone's fragment cost is. Encoded after the chain, so it adds
-    /// load without changing anything a pass draws.
-    pub fn gpu_burn(&mut self, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder, iterations: u32) {
-        if iterations == 0 {
-            return;
-        }
-        if self.burn.as_ref().is_none_or(|b| b.0 != iterations) {
-            let src = format!(
-                "@group(0) @binding(0) var<storage, read_write> sink: array<f32>;
-                     @compute @workgroup_size(64) fn main(@builtin(global_invocation_id) id: vec3<u32>) {{
-                       var x = f32(id.x) * 0.001;
-                       for (var i = 0u; i < {iterations}u; i = i + 1u) {{ x = fract(sin(x) * 43758.5453 + 0.1); }}
-                       sink[id.x & 1023u] = x;
-                     }}
-"
-            );
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("gpu-burn"),
-                source: wgpu::ShaderSource::Wgsl(src.into()),
-            });
-            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("gpu-burn"),
-                layout: None,
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            let sink = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("gpu-burn-sink"),
-                size: 4096,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("gpu-burn"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: sink.as_entire_binding() }],
-            });
-            self.burn = Some((iterations, pipeline, bg));
-        }
-        let pair = self.ts_pair(|| format!("gpu-burn x{iterations}"));
-        let Some((_, pipeline, bg)) = self.burn.as_ref() else { return };
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("gpu-burn"),
-            timestamp_writes: pair.as_ref().map(|(set, i)| wgpu::ComputePassTimestampWrites {
-                query_set: set,
-                beginning_of_pass_write_index: Some(i * 2),
-                end_of_pass_write_index: Some(i * 2 + 1),
-            }),
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bg, &[]);
-        pass.dispatch_workgroups(1024, 1, 1);
-    }
-
-    /// The mean GPU ms per frame of the window the last [`Self::take_gpu_time_report`]
-    /// described, or 0 where nothing was measured. Read it AFTER that call.
-    pub fn last_gpu_ms_per_frame(&self) -> f64 {
-        self.ts.as_ref().map_or(0.0, |ts| ts.last_mean_ms)
-    }
-
     /// The window's GPU-time report, or why there is none. See [`GpuTimestamps`].
     pub fn take_gpu_time_report(&mut self) -> String {
         match self.ts.as_mut() {
@@ -603,7 +527,6 @@ impl GxmRenderer {
             gxp_arena_phase: 0,
             gxp_arena_slot: 0,
             ts: GpuTimestamps::new(device, queue),
-            burn: None,
             coverage: vitars_platform::knobs::var("VITARS_GXM_DRAW_COVERAGE")
                 .map(|v| v.trim() != "0")
                 .unwrap_or(false)
