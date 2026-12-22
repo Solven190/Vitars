@@ -1258,12 +1258,15 @@ fn depth_sampling_shape_and_conversion_are_exact() {
     let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     writer.depth_addr = 0x4000;
     writer.stencil_addr = 0x5000;
-    // F32 and F32M depth, X8U24 depth-stencil and a U8
-    // stencil plane each sample exactly.
+    // F32 and F32M depth, X8U24 depth-stencil, a U16
+    // depth plane (the D16 surface's own spelling) and
+    // a U8 stencil plane each sample exactly.
     for (addr, base, selector, row) in [
         (0x4000, 0x12, 0, 32),
         (0x4000, 0x13, 5, 32),
         (0x4000, 0x15, 1, 32),
+        (0x4000, 0x09, 0, 16),
+        (0x4000, 0x09, 5, 16),
         (0x5000, 0x00, 5, 8),
     ] {
         assert_eq!(
@@ -1293,6 +1296,19 @@ fn depth_sampling_shape_and_conversion_are_exact() {
             Ok(())
         );
     }
+    // The U16 spelling alike: written guest bytes and a
+    // padded pitch both keep the exact sample.
+    for mutate in [
+        (|tex: &mut GxmTexture| tex.guest_bytes_unwritten = false) as fn(&mut GxmTexture),
+        |tex: &mut GxmTexture| tex.row_bytes = 32,
+    ] {
+        let mut bound = plane_draw(0x4000, 0x09, 0, 16);
+        mutate(&mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex);
+        assert_eq!(
+            chain_shape(&[writer.clone(), reader(bound)]),
+            Ok(())
+        );
+    }
     // Every inexact spelling refuses whole: gamma decode, a
     // mip chain, a cube, a pitch narrower than the extent,
     // an unestablished X8U24 selector, another extent, and
@@ -1314,6 +1330,11 @@ fn depth_sampling_shape_and_conversion_are_exact() {
     }
     assert_eq!(
         chain_shape(&[writer.clone(), reader(plane_draw(0x4000, 0x15, 2, 32))]),
+        Err(IneligibleReason::Texture)
+    );
+    // A U16 pitch under its tight row is no plane sample.
+    assert_eq!(
+        chain_shape(&[writer.clone(), reader(plane_draw(0x4000, 0x09, 0, 8))]),
         Err(IneligibleReason::Texture)
     );
     // The plane address inside the writer's colour range
@@ -1346,10 +1367,13 @@ fn depth_sampling_shape_and_conversion_are_exact() {
     );
     // Every conversion shader translates, and the routing
     // spells the guest texel: SWIZZLE1 for the single lanes,
-    // SD/DS over a 24-bit depth for X8U24.
+    // SD/DS over a 24-bit depth for X8U24, and SWIZZLE1
+    // over a 16-bit depth for U16.
     for (plane, base, selector, routing) in [
         (DepthPlane::Depth, 0x12, 0, "vec4<f32>(d, 0.0, 0.0, 1.0)"),
         (DepthPlane::Depth, 0x13, 5, "vec4<f32>(d, d, d, 1.0)"),
+        (DepthPlane::Depth, 0x09, 0, "vec4<f32>(d16, 0.0, 0.0, 1.0)"),
+        (DepthPlane::Depth, 0x09, 5, "vec4<f32>(d16, d16, d16, 1.0)"),
         (DepthPlane::Depth, 0x15, 0, "vec4<f32>(s, d24, 0.0, 1.0)"),
         (DepthPlane::Depth, 0x15, 1, "vec4<f32>(d24, s, 0.0, 1.0)"),
         (DepthPlane::Stencil, 0x00, 6, "vec4<f32>(0.0, 0.0, 0.0, s)"),

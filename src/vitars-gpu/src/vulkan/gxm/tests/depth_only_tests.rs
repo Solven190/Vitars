@@ -166,6 +166,64 @@ fn depth_only_pass_writes_depth_later_pass_tests_and_samples() {
     }
 }
 
+/// A D16 depth-only pass sampled through its U16
+/// descriptor: the half-depth strip quantises to the
+/// 16-bit unorm the guest texel holds, the clear to
+/// full, whether or not guest bytes were ever written.
+#[test]
+fn d16_depth_samples_through_unorm16_descriptor() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    for unwritten in [true, false] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut strip = near_strip();
+        strip.gxp.as_mut().expect("gxp").vertices = vertices_at(
+            [
+                [-1.0, -1.0, 0.0, 1.0],
+                [3.0, -1.0, 0.0, 1.0],
+                [-1.0, 3.0, 0.0, 1.0],
+            ],
+            [1.0, 0.0, 0.0, 1.0],
+        )
+        .into();
+        // D16 alone, no store: retained for the sample.
+        let mut writer = depth_only(vec![strip], 0x0244_4000);
+        writer.stencil_addr = 0;
+        let mut reader = plane_reader(0x4000, 0x09, 0, 16);
+        Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+            .tex
+            .guest_bytes_unwritten = unwritten;
+        match renderer
+            .draw_chain(&device, &[writer, reader], blue, 32)
+            .expect("d16 writer sampled as u16")
+        {
+            GxmChainOutcome::Drawn(targets) => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(
+                    texel(&targets[0].rgba, 0, 0),
+                    [128, 0, 0, 255],
+                    "half depth unwritten {unwritten}"
+                );
+                assert_eq!(
+                    texel(&targets[0].rgba, 7, 0),
+                    [255, 0, 0, 255],
+                    "clear depth unwritten {unwritten}"
+                );
+            }
+            GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+                eprintln!("depth format cannot be sampled on this host - skipping");
+                return;
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("d16 u16 sample chain refused: {}", reason.as_str())
+            }
+        }
+    }
+}
+
 /// A depth-only pass FORCE_LOADs and FORCE_STOREs: the
 /// half it does not draw keeps the depth an earlier pass
 /// stored, the half it draws takes its own near depth,

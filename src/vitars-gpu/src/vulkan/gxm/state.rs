@@ -2792,10 +2792,12 @@ pub(super) enum DepthPlane {
 /// plane exactly: the base format and swizzle selector the
 /// conversion must reproduce. The formats are the ones a depth
 /// surface is sampled through, as the CPU decode spells them:
-/// `F32`/`F32M` (0x12/0x13, one float lane routed by SWIZZLE1)
-/// and `X8U24` (0x15, a stencil byte over a 24-bit depth,
-/// routed by SWIZZLE2) for the depth plane, and `U8` (0x00,
-/// SWIZZLE1) for a separate stencil plane.
+/// `F32`/`F32M` (0x12/0x13, one float lane routed by SWIZZLE1),
+/// `X8U24` (0x15, a stencil byte over a 24-bit depth,
+/// routed by SWIZZLE2) and `U16` (0x09, a 16-bit unorm lane
+/// routed by SWIZZLE1, the D16 surface's own spelling) for
+/// the depth plane, and `U8` (0x00, SWIZZLE1) for a separate
+/// stencil plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct DepthSampleSpec {
     pub(super) plane: DepthPlane,
@@ -2861,6 +2863,7 @@ pub(super) fn depth_sample_shape(
         // X8U24 names its two lanes SD or DS; no other selector
         // is established for it.
         0x15 if selector <= 1 => (DepthPlane::Depth, texture.width.checked_mul(4)?),
+        0x09 => (DepthPlane::Depth, texture.width.checked_mul(2)?),
         0x00 => (DepthPlane::Stencil, texture.width),
         _ => return None,
     };
@@ -3040,7 +3043,7 @@ pub(super) fn depth_sample_lookup<'a, T>(
 /// lane, normalised). The single-lane table is SWIZZLE1 as
 /// the CPU decode spells it; X8U24 routes its two lanes SD
 /// or DS over a depth quantised to the 24 bits the guest
-/// texel holds.
+/// texel holds, and U16 its one lane over the 16 bits.
 pub(super) fn depth_convert_routing(spec: DepthSampleSpec) -> String {
     let swizzle1 = |lane: &str| match spec.selector {
         0 => format!("vec4<f32>({lane}, 0.0, 0.0, 1.0)"),
@@ -3057,6 +3060,7 @@ pub(super) fn depth_convert_routing(spec: DepthSampleSpec) -> String {
         // F32M's sign bit is a flag over the magnitude; a stored
         // depth is never negative, so the lane is the value.
         (DepthPlane::Depth, 0x12 | 0x13) => swizzle1("d"),
+        (DepthPlane::Depth, 0x09) => swizzle1("d16"),
         (DepthPlane::Depth, _) if spec.selector == 1 => "vec4<f32>(d24, s, 0.0, 1.0)".to_string(),
         (DepthPlane::Depth, _) => "vec4<f32>(s, d24, 0.0, 1.0)".to_string(),
     }
@@ -3123,6 +3127,12 @@ pub(super) fn depth_convert_wgsl(spec: DepthSampleSpec, samples: u32, expand: bo
         if spec.base_format == 0x15 {
             wgsl.push_str(
                 "    let d24 = round(clamp(d, 0.0, 1.0) * 16777215.0) / 16777215.0;
+",
+            );
+        }
+        if spec.base_format == 0x09 {
+            wgsl.push_str(
+                "    let d16 = round(clamp(d, 0.0, 1.0) * 65535.0) / 65535.0;
 ",
             );
         }
