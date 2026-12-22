@@ -149,9 +149,11 @@ pub trait GuestMemory {
     ///
     /// The default is a read and a conditional write, which is exact for a backing only one
     /// guest thread touches at a time. A backing that guest code on OTHER workers writes
-    /// concurrently (the browser's parallel run) must make it one atomic operation - the
-    /// lightweight mutex's inline SMP form races the host on exactly this word (see
-    /// `vita::lwwork`). An overriding implementation owes `write`'s side effects on a store.
+    /// concurrently must make it one atomic operation - the lightweight mutex's inline SMP
+    /// form races the host on exactly this word (see `vita::lwwork`). The in-process
+    /// backings do ([`cas_u32_bytes`]); a backing across a boundary, where no other worker
+    /// can write, keeps the default. An overriding implementation owes `write`'s side
+    /// effects on a store.
     fn cas_u32(&mut self, off: usize, expect: u32, new: u32) -> u32 {
         let cur = self.read_u32(off);
         if cur == expect {
@@ -543,6 +545,62 @@ pub fn dirty_runs_from_pages(
     }
 }
 
+macro_rules! cas_bytes {
+    ($name:ident, $t:ty, $atomic:ty) => {
+        /// Compare-and-swap the little-endian value in `bytes` (exactly
+        /// the value's width): store `new` if it reads `expect`, and
+        /// return what it read either way.
+        ///
+        /// A naturally aligned value on a little-endian host swaps as
+        /// ONE atomic operation, so a guest thread on another core
+        /// storing to the same word cannot slip between the compare
+        /// and the store - the SMP prerequisite for both the guest's
+        /// exclusive stores and the host's lightweight-mutex CAS,
+        /// which race on the same words. Anything else (an unaligned
+        /// word, which hardware exclusives fault on but the baton
+        /// engine has always completed, or a big-endian host) keeps
+        /// the exact read-then-write the baton engine does today.
+        /// `SeqCst` because these paths run at host-call and
+        /// exclusive-store frequency, never per plain store, so the
+        /// strongest ordering costs nothing measurable and no caller
+        /// has to reason about which weaker order its word needs.
+        pub fn $name(bytes: &mut [u8], expect: $t, new: $t) -> $t {
+            debug_assert_eq!(bytes.len(), size_of::<$t>());
+            #[cfg(target_endian = "little")]
+            if (bytes.as_ptr() as usize).is_multiple_of(align_of::<$t>()) {
+                // SAFETY: the slice is exactly the value's width and
+                // naturally aligned, the atomic has the value's
+                // layout, and on a little-endian host its bits are
+                // the guest's little-endian bytes. Guest memory is
+                // shared raw memory - compiled guest code stores to
+                // it through the page table with no Rust reference
+                // at all - so this word may be written concurrently
+                // through other views; the atomic is what makes
+                // that access defined rather than a lost update.
+                let atomic = unsafe { &*bytes.as_ptr().cast::<$atomic>() };
+                return match atomic.compare_exchange(
+                    expect,
+                    new,
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                ) {
+                    Ok(cur) | Err(cur) => cur,
+                };
+            }
+            let cur = <$t>::from_le_bytes(bytes.try_into().unwrap());
+            if cur == expect {
+                bytes.copy_from_slice(&new.to_le_bytes());
+            }
+            cur
+        }
+    };
+}
+
+cas_bytes!(cas_u8_bytes, u8, std::sync::atomic::AtomicU8);
+cas_bytes!(cas_u16_bytes, u16, std::sync::atomic::AtomicU16);
+cas_bytes!(cas_u32_bytes, u32, std::sync::atomic::AtomicU32);
+cas_bytes!(cas_u64_bytes, u64, std::sync::atomic::AtomicU64);
+
 /// The native/zero-copy backing: guest memory the runtime can borrow directly
 /// (the guest's in-process memory, or any in-process buffer). A `Sized` newtype so it
 /// can coerce to `&mut dyn GuestMemory` (an unsized `[u8]` cannot back a trait
@@ -565,8 +623,83 @@ impl GuestMemory for SliceMemory<'_> {
     fn write(&mut self, off: usize, bytes: &[u8]) {
         self.0[off..off + bytes.len()].copy_from_slice(bytes);
     }
+    /// One atomic swap where the word is naturally aligned: the
+    /// in-process bytes are the guest's own, so under SMP another
+    /// core's store to this word is a real concurrent writer.
+    fn cas_u32(&mut self, off: usize, expect: u32, new: u32) -> u32 {
+        cas_u32_bytes(&mut self.0[off..off + 4], expect, new)
+    }
     fn borrow(&self, off: usize, len: usize) -> Option<&[u8]> {
         self.0.get(off..off.checked_add(len)?)
+    }
+}
+
+#[cfg(test)]
+mod cas_tests {
+    use super::*;
+
+    #[test]
+    fn cas_u32_reports_what_it_read_and_stores_only_on_a_match() {
+        let mut bytes = [0xAAu8; 16];
+        bytes[4..8].copy_from_slice(&7u32.to_le_bytes());
+        let mut mem = SliceMemory(&mut bytes);
+        // A mismatch stores nothing and reports the word found.
+        assert_eq!(mem.cas_u32(4, 9, 10), 7);
+        assert_eq!(mem.read_u32(4), 7);
+        // A match stores and reports the word replaced.
+        assert_eq!(mem.cas_u32(4, 7, 10), 7);
+        assert_eq!(mem.read_u32(4), 10);
+        // Neighbouring bytes are untouched, and an unaligned word
+        // swaps exactly as the baton engine has always allowed.
+        assert_eq!(&bytes[..4], &[0xAA; 4]);
+        assert_eq!(&bytes[8..], &[0xAA; 8]);
+        let mut mem = SliceMemory(&mut bytes);
+        assert_eq!(mem.cas_u32(5, 0xAA00_0000, 0x1122_3344), 0xAA00_0000);
+        assert_eq!(mem.read_u32(5), 0x1122_3344);
+    }
+
+    /// The SMP prerequisite `cas_u32` documents: guest code on another
+    /// worker writes this word concurrently (the lightweight mutex's
+    /// inline form races the host on it), so the swap must be one
+    /// atomic operation. Eight threads increment one word through
+    /// the CAS loop; a read-then-write swap loses increments whose
+    /// read raced another thread's store, and the total falls short.
+    #[test]
+    fn cas_u32_increments_exactly_under_contention() {
+        const THREADS: u32 = 8;
+        const EACH: u32 = 20_000;
+        let mut bytes = vec![0u8; 64];
+        // The word sits at a naturally aligned address, as a guest
+        // mutex work area does.
+        let off = (4 - bytes.as_ptr() as usize % 4) % 4;
+        struct Shared(*mut u8);
+        // SAFETY: every thread reaches the bytes only through
+        // `cas_u32`/`read_u32` on the one word, which is the
+        // concurrent access under test; the buffer outlives the
+        // scoped threads.
+        unsafe impl Send for Shared {}
+        unsafe impl Sync for Shared {}
+        let shared = Shared(bytes.as_mut_ptr());
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let shared = &shared;
+                scope.spawn(move || {
+                    for _ in 0..EACH {
+                        loop {
+                            // SAFETY: see `Shared`.
+                            let slice = unsafe { std::slice::from_raw_parts_mut(shared.0, 64) };
+                            let mut mem = SliceMemory(slice);
+                            let cur = mem.read_u32(off);
+                            if mem.cas_u32(off, cur, cur + 1) == cur {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let mem = SliceMemory(&mut bytes);
+        assert_eq!(mem.read_u32(off), THREADS * EACH);
     }
 }
 

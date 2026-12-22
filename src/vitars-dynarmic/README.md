@@ -111,7 +111,10 @@ model in places; every divergence must be listed, none silent.
   callbacks, so code-page write tracking is unchanged. Data
   faults halt at the access; earlier transfers of a
   multi-access instruction may have committed. Exclusive writes are
-  compare-by-value under Dynarmic's monitor, cleared at every
+  compare-by-value under Dynarmic's monitor, each one a single
+  atomic compare-and-swap where the address is naturally aligned
+  (the SMP prerequisite; the host's lightweight-mutex CAS is the
+  same operation), cleared at every
   resume as in the old engine, so a record never survives a
   context switch; within one resume an ABA write-away/write-back
   can still pass where hardware would fail STREX (the old engine's

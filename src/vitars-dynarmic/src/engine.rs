@@ -59,8 +59,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vitars_core::host_calls::{
-    GuestMemory as RuntimeMemory, SliceMemory, StampActivity, StampHandle, StampMap,
-    dirty_runs_from_pages,
+    GuestMemory as RuntimeMemory, SliceMemory, StampActivity, StampHandle, StampMap, cas_u8_bytes,
+    cas_u16_bytes, cas_u32_bytes, cas_u64_bytes, dirty_runs_from_pages,
 };
 use vitars_core::sched::{FiberEnd, GuestEngine, GuestThread, Stop, ThreadHandle, ThreadStep};
 use vitars_core::vita::fast_imports::{self, FastImport};
@@ -825,6 +825,39 @@ impl MemView<'_> {
         }
         Ok(slice)
     }
+    /// One exclusive store, as a single atomic compare-and-swap
+    /// where the address is naturally aligned: under SMP another
+    /// core's store must not slip between the compare and the
+    /// store and let two exclusive stores both succeed. The
+    /// callback count and code-page record match the
+    /// read-then-write this replaces - one callback, a second
+    /// when it stores, a dirty range only for a store that landed
+    /// on fetched code, applied at the resume boundary as before.
+    fn write_exclusive<T: Copy + PartialEq>(
+        &mut self,
+        addr: u32,
+        value: T,
+        expected: T,
+        cas: fn(&mut [u8], T, T) -> T,
+    ) -> Result<bool, MemFault> {
+        let len = size_of::<T>();
+        self.stats.data_callbacks.fetch_add(1, Ordering::Relaxed);
+        let off = addr.checked_sub(self.base).ok_or(MemFault)? as usize;
+        if self.bytes.get(off..off + len).is_none() {
+            return Err(MemFault);
+        }
+        self.note_access(off, len);
+        if cas(&mut self.bytes[off..off + len], expected, value) != expected {
+            return Ok(false);
+        }
+        self.stats.data_callbacks.fetch_add(1, Ordering::Relaxed);
+        if touches_code_page(self.code_pages, self.base, addr, len)
+            && self.fetched.overlaps(addr, len)
+        {
+            self.code_dirty.record(addr, len);
+        }
+        Ok(true)
+    }
 }
 
 /// Host dispatch memory: `SliceMemory` plus the same code-page
@@ -892,6 +925,27 @@ impl RuntimeMemory for HostMem<'_> {
         {
             self.dirty.record(addr, bytes.len());
         }
+    }
+    fn cas_u32(&mut self, off: usize, expect: u32, new: u32) -> u32 {
+        // The stamp lands before the swap whether or not it
+        // stores: peeking first to stamp only on a likely store
+        // would race a guest core writing `expect` in between,
+        // and that store would land unstamped. A stamp over a
+        // swap that did not store only costs a re-read.
+        let guard = self.tracker.begin_stamp();
+        self.tracker.stamp_range_held(&guard, off, 4);
+        let cur = self.inner.cas_u32(off, expect, new);
+        drop(guard);
+        if cur == expect
+            && let Some(addr) = (off as u64)
+                .checked_add(self.base as u64)
+                .and_then(|a| u32::try_from(a).ok())
+            && touches_code_page(self.code_pages, self.base, addr, 4)
+            && self.fetched.overlaps(addr, 4)
+        {
+            self.dirty.record(addr, 4);
+        }
+        cur
     }
     fn borrow(&self, off: usize, len: usize) -> Option<&[u8]> {
         self.inner.borrow(off, len)
@@ -1031,36 +1085,16 @@ macro_rules! mem_impl {
             self.read32(a).ok()
         }
         fn write_exclusive8(&mut self, a: u32, v: u8, e: u8) -> Result<bool, MemFault> {
-            if self.read8(a)? == e {
-                self.write8(a, v)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            self.write_exclusive(a, v, e, cas_u8_bytes)
         }
         fn write_exclusive16(&mut self, a: u32, v: u16, e: u16) -> Result<bool, MemFault> {
-            if self.read16(a)? == e {
-                self.write16(a, v)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            self.write_exclusive(a, v, e, cas_u16_bytes)
         }
         fn write_exclusive32(&mut self, a: u32, v: u32, e: u32) -> Result<bool, MemFault> {
-            if self.read32(a)? == e {
-                self.write32(a, v)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            self.write_exclusive(a, v, e, cas_u32_bytes)
         }
         fn write_exclusive64(&mut self, a: u32, v: u64, e: u64) -> Result<bool, MemFault> {
-            if self.read64(a)? == e {
-                self.write64(a, v)?;
-                Ok(true)
-            } else {
-                Ok(false)
-            }
+            self.write_exclusive(a, v, e, cas_u64_bytes)
         }
     };
 }
@@ -2734,5 +2768,122 @@ mod coherence_tests {
         drop(guard);
         assert_eq!(tracker.dirty_since(0x8000, 0x1000, 76), Some(true));
         assert_eq!(tracker.dirty_since(0x8000, 0x1000, rebased), Some(true));
+    }
+
+    /// The shared pieces one `MemView` borrows, for the exclusive
+    /// tests: no traps, no code pages, no page table.
+    struct ViewParts {
+        externs: TrapMap<u32>,
+        redirects: TrapMap<(u32, bool)>,
+        code_pages: Vec<AtomicU64>,
+        fetched: FetchedCode,
+        dirty: DirtyTracker,
+        stats: GuestStats,
+    }
+
+    impl ViewParts {
+        fn new(mem_len: usize) -> Self {
+            Self {
+                externs: TrapMap::default(),
+                redirects: TrapMap::default(),
+                code_pages: (0..mem_len / CODE_PAGE_BYTES / 64 + 1)
+                    .map(|_| AtomicU64::new(0))
+                    .collect(),
+                fetched: FetchedCode::default(),
+                dirty: DirtyTracker::new(mem_len),
+                stats: GuestStats::default(),
+            }
+        }
+
+        fn view<'a>(&'a self, bytes: &'a mut [u8], base: u32) -> MemView<'a> {
+            MemView {
+                bytes,
+                base,
+                externs: &self.externs,
+                redirects: &self.redirects,
+                code_pages: &self.code_pages,
+                fetched: &self.fetched,
+                fetched_page: None,
+                page_table: None,
+                dirty: &self.dirty,
+                stats: &self.stats,
+                code_dirty: DirtyRanges::default(),
+            }
+        }
+    }
+
+    #[test]
+    fn exclusive_stores_keep_the_baton_semantics() {
+        let parts = ViewParts::new(0x1_0000);
+        // Word-backed so the guest region is naturally aligned,
+        // as the engine's own region is.
+        let mut words = vec![0u64; 0x2000];
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 0x1_0000) };
+        let mut view = parts.view(bytes, 0x1000);
+        // A match stores, a mismatch does not, at every width.
+        assert_eq!(view.write_exclusive32(0x2000, 7, 0), Ok(true));
+        assert_eq!(view.write_exclusive32(0x2000, 9, 0), Ok(false));
+        assert_eq!(view.read32(0x2000), Ok(7));
+        assert_eq!(view.write_exclusive64(0x2008, 1 << 40, 0), Ok(true));
+        assert_eq!(view.write_exclusive16(0x2010, 0xBEEF, 0), Ok(true));
+        assert_eq!(view.write_exclusive8(0x2012, 0x5A, 0), Ok(true));
+        // An unaligned exclusive completes as it always has on the
+        // baton engine, and addresses outside the region fault.
+        assert_eq!(view.write_exclusive32(0x2001, 3, 0), Ok(true));
+        assert_eq!(view.read32(0x2001), Ok(3));
+        assert_eq!(view.write_exclusive32(0x0FFC, 1, 0), Err(MemFault));
+        assert_eq!(view.write_exclusive32(0x1_1000, 1, 0), Err(MemFault));
+        // One callback per exclusive, a second for the store that
+        // landed, plus the reads above: 5 stored, 1 refused,
+        // 2 faulted, 2 reads.
+        assert_eq!(parts.stats.data_callbacks.load(Ordering::Relaxed), 15);
+    }
+
+    /// The SMP prerequisite for guest exclusives: cores racing one
+    /// word through LDREX/STREX-shaped increments lose none. A
+    /// read-then-write exclusive lets two stores both succeed on
+    /// the same expected value and the total falls short.
+    #[test]
+    fn exclusive_stores_increment_exactly_under_contention() {
+        const THREADS: u32 = 8;
+        const EACH: u32 = 20_000;
+        const BASE: u32 = 0x1000;
+        const ADDR: u32 = BASE + 0x2000;
+        let parts = ViewParts::new(0x1_0000);
+        let mut words = vec![0u64; 0x2000];
+        struct Shared(*mut u8);
+        // SAFETY: every thread reaches the bytes only through its
+        // own view's exclusive store on the one word, which is the
+        // concurrent access under test; the buffer outlives the
+        // scoped threads.
+        unsafe impl Send for Shared {}
+        unsafe impl Sync for Shared {}
+        let shared = Shared(words.as_mut_ptr().cast::<u8>());
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let (parts, shared) = (&parts, &shared);
+                scope.spawn(move || {
+                    // SAFETY: see `Shared`.
+                    let slice = unsafe { std::slice::from_raw_parts_mut(shared.0, 0x1_0000) };
+                    let mut view = parts.view(slice, BASE);
+                    for _ in 0..EACH {
+                        loop {
+                            let cur = view.read32(ADDR).expect("in region");
+                            if view
+                                .write_exclusive32(ADDR, cur + 1, cur)
+                                .expect("in region")
+                            {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 0x1_0000) };
+        let mut view = parts.view(bytes, BASE);
+        assert_eq!(view.read32(ADDR), Ok(THREADS * EACH));
     }
 }
