@@ -19,16 +19,28 @@ pub struct VitaEnv {
     import_gxm_subs: Vec<u8>,
     /// Dispatches per timing class, cumulative.
     import_class_counts: [u64; 5],
-    /// Host wall microseconds per timing class,
+    /// Host wall nanoseconds per timing class,
     /// cumulative: counts alone cannot split a guest
     /// bucket between capture work inside handlers and
     /// time the guest never spent in a handler at all.
-    import_class_us: [u64; 5],
-    /// Dispatches and host wall microseconds per GXM
+    /// Nanoseconds, not microseconds: a sub-microsecond
+    /// handler truncated to zero microseconds per call, so
+    /// a class of thousands of trivial calls read as free.
+    import_class_ns: [u64; 5],
+    /// Dispatches and host wall nanoseconds per GXM
     /// sub-class, cumulative. Their sums are the
     /// non-setter GXM class totals above.
     import_gxm_sub_counts: [u64; 6],
-    import_gxm_sub_us: [u64; 6],
+    import_gxm_sub_ns: [u64; 6],
+    /// Per import index, cumulative `(dispatches, host
+    /// wall nanoseconds)`: the census behind the class
+    /// totals. The classes name the family a crossing
+    /// belongs to but not the service, so which calls the
+    /// GXM-setter and other buckets actually are - and
+    /// which of them could take a fast form - was blind.
+    /// One array increment pair per dispatch, beside the
+    /// class increments already paid.
+    import_census: Vec<(u64, u64)>,
     pub state: VitaState,
     /// The cross-engine host-call digest for the frame in progress - see [`NidDigest`].
     /// Inert (and untouched) unless `VITARS_NID_DIGEST` asked for it.
@@ -106,14 +118,16 @@ impl VitaEnv {
             .iter()
             .map(|&(_, func_nid)| gxm_subclass(crate::nid::name(func_nid)))
             .collect();
+        let import_census = vec![(0, 0); imports.len()];
         VitaEnv {
             imports,
             import_classes,
             import_gxm_subs,
             import_class_counts: [0; 5],
-            import_class_us: [0; 5],
+            import_class_ns: [0; 5],
             import_gxm_sub_counts: [0; 6],
-            import_gxm_sub_us: [0; 6],
+            import_gxm_sub_ns: [0; 6],
+            import_census,
             state: VitaState::new(base, mem_bytes, world),
             nid_digest: NidDigest::default(),
         }
@@ -141,10 +155,29 @@ impl VitaEnv {
     pub fn import_class_stats(&self) -> ([u64; 5], [u64; 5], [u64; 6], [u64; 6]) {
         (
             self.import_class_counts,
-            self.import_class_us,
+            self.import_class_ns.map(|ns| ns / 1000),
             self.import_gxm_sub_counts,
-            self.import_gxm_sub_us,
+            self.import_gxm_sub_ns.map(|ns| ns / 1000),
         )
+    }
+
+    /// The per-NID census of the two classes whose
+    /// composition the class totals cannot name - GXM
+    /// setters (0) and everything else (4) - as cumulative
+    /// `(func_nid, dispatches, host wall nanoseconds)`,
+    /// dispatched entries only. The frame timing line
+    /// differences and names the heaviest; a fast import
+    /// never dispatches, so its absence here is the
+    /// accounting for the crossings it removed. Read under
+    /// the same host guard as [`Self::import_class_stats`].
+    pub fn import_census(&self) -> Vec<(u32, u64, u64)> {
+        self.imports
+            .iter()
+            .zip(&self.import_classes)
+            .zip(&self.import_census)
+            .filter(|&((_, &class), &(count, _))| count > 0 && (class == 0 || class == 4))
+            .map(|((&(_, func_nid), _), &(count, ns))| (func_nid, count, ns))
+            .collect()
     }
 
     /// The `(library_nid, func_nid)` pair a dense import index dispatches to, or
@@ -795,12 +828,16 @@ impl ImportDispatch for VitaEnv {
             let mut ctx = GuestCtx::new(regs, vfp, mem, base);
             vita::dispatch(library_nid, func_nid, &mut ctx, &mut self.state)
         };
-        let handler_us = handler_started.elapsed().as_micros() as u64;
-        self.import_class_us[class as usize] =
-            self.import_class_us[class as usize].saturating_add(handler_us);
+        let handler_ns = handler_started.elapsed().as_nanos() as u64;
+        self.import_class_ns[class as usize] =
+            self.import_class_ns[class as usize].saturating_add(handler_ns);
         if gxm_sub != u8::MAX {
-            self.import_gxm_sub_us[gxm_sub as usize] =
-                self.import_gxm_sub_us[gxm_sub as usize].saturating_add(handler_us);
+            self.import_gxm_sub_ns[gxm_sub as usize] =
+                self.import_gxm_sub_ns[gxm_sub as usize].saturating_add(handler_ns);
+        }
+        if let Some(entry) = self.import_census.get_mut(index as usize) {
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(handler_ns);
         }
         if self.state.guest_call_end() {
             (*regs, *vfp) = saved;
@@ -1475,6 +1512,44 @@ mod import_class_tests {
         assert_eq!(micros, [0; 5]);
         assert_eq!(sub_counts, [0; 6]);
         assert_eq!(sub_micros, [0; 6]);
+    }
+
+    // The census names the setter and other classes per
+    // NID with counts and nanoseconds, and leaves the
+    // classes the frame line already splits out.
+    #[test]
+    fn census_names_setter_and_other_dispatches() {
+        use crate::host_calls::ImportDispatch;
+        use crate::nid::{gxm, libkernel};
+        let mut env = VitaEnv::with_default_world(
+            vec![
+                (0, gxm::SET_USER_MARKER),
+                (0, libkernel::GET_TLS_ADDR),
+                (0, libkernel::GET_PROCESS_TIME_WIDE),
+            ],
+            0x1000_0000,
+            0x1_0000,
+        );
+        let mut mem = vec![0u8; 0x1_0000];
+        for index in [0, 0, 1, 2] {
+            let mut regs = [0u32; crate::REG_COUNT];
+            regs[0] = 3;
+            let mut vfp = [0u32; crate::VFP_ARG_COUNT];
+            let mut slice = crate::SliceMemory(&mut mem);
+            env.dispatch(index, &mut regs, &mut vfp, &mut slice, 0x1000_0000);
+        }
+        let census = env.import_census();
+        assert_eq!(census.len(), 2, "{census:?}");
+        assert_eq!(census[0].0, gxm::SET_USER_MARKER);
+        assert_eq!(census[0].1, 2);
+        assert_eq!(census[1].0, libkernel::GET_TLS_ADDR);
+        assert_eq!(census[1].1, 1);
+        // Nanoseconds accumulate; the class microseconds are
+        // their quotient, not a per-call truncation.
+        let (counts, micros, _, _) = env.import_class_stats();
+        assert_eq!(counts, [2, 0, 0, 1, 1]);
+        assert_eq!(micros[0], census[0].2 / 1000);
+        assert_eq!(micros[4], census[1].2 / 1000);
     }
 
     #[test]

@@ -1111,8 +1111,13 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         // Guest-work counters for the frame timing split:
         // the delta since the last run is that run's work.
-        let (import_classes, import_class_us, gxm_subs, gxm_sub_us) =
-            sched.host().import_class_stats();
+        // One host guard for both reads: a second guard
+        // temporary would deadlock on the same mutex.
+        let (import_classes, import_class_us, gxm_subs, gxm_sub_us, import_census) = {
+            let host = sched.host();
+            let (classes, class_us, subs, sub_us) = host.import_class_stats();
+            (classes, class_us, subs, sub_us, host.import_census())
+        };
         let jit = sched.guest_stats();
         frame_timing::record_guest_counters(
             sched.rounds_total(),
@@ -1126,6 +1131,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         );
         // The retired census window for the same previous run the
         // counters above just differenced.
+        frame_timing::record_import_census(import_census);
         frame_timing::record_census(sched.census_take());
         sched.frames() + 1
     };

@@ -8,6 +8,7 @@
 //! the picture on screen was already the retained one. Without this
 //! split a slow frame cannot be told apart from a slow guest.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use std::time::Duration;
@@ -51,6 +52,66 @@ static GUEST_WORK: Mutex<GuestWork> =
 /// Last cumulative counter totals seen, differenced by
 /// [`record_guest_counters`].
 static GUEST_TOTALS: Mutex<Option<GuestWork>> = Mutex::new(None);
+
+/// Cumulative per-NID census totals last seen, and the
+/// window's differenced `(dispatches, host nanoseconds)`
+/// by NID, merged into the next summary line. Only the
+/// GXM-setter and other classes are censused (see the
+/// core's `import_census`): those are the buckets whose
+/// composition the class totals cannot name.
+static CENSUS_TOTALS: Mutex<Option<HashMap<u32, (u64, u64)>>> = Mutex::new(None);
+static IMPORT_CENSUS: Mutex<Option<HashMap<u32, (u64, u64)>>> = Mutex::new(None);
+
+/// Charge the census delta since the last call to the
+/// next present, from cumulative totals read at a run's
+/// start, as [`record_guest_counters`] does its counters.
+pub(crate) fn record_import_census(census: Vec<(u32, u64, u64)>) {
+    let now: HashMap<u32, (u64, u64)> =
+        census.into_iter().map(|(nid, count, ns)| (nid, (count, ns))).collect();
+    let mut totals = CENSUS_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = totals.as_ref() {
+        let mut window = IMPORT_CENSUS.lock().unwrap_or_else(|e| e.into_inner());
+        let window = window.get_or_insert_with(HashMap::new);
+        for (&nid, &(count, ns)) in &now {
+            let (last_count, last_ns) = last.get(&nid).copied().unwrap_or((0, 0));
+            let entry = window.entry(nid).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(count.saturating_sub(last_count));
+            entry.1 = entry.1.saturating_add(ns.saturating_sub(last_ns));
+        }
+    }
+    *totals = Some(now);
+}
+
+/// The census segment of the summary line: the heaviest
+/// censused services by host nanoseconds, named, as
+/// dispatches and host milliseconds per present. This is
+/// what tells a setter bucket of precomputed binds from
+/// one of uniform writes, and an other bucket of TLS
+/// reads from one of audio calls - the split the class
+/// totals cannot make.
+fn import_census_segment(presents: f64) -> String {
+    let window = IMPORT_CENSUS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
+    let mut rows: Vec<(u32, u64, u64)> = window
+        .into_iter()
+        .filter(|&(_, (count, _))| count > 0)
+        .map(|(nid, (count, ns))| (nid, count, ns))
+        .collect();
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)));
+    let mut out = String::from("import census gxm-set+other top");
+    for (nid, count, ns) in rows.into_iter().take(8) {
+        out.push_str(&format!(
+            " {} {:.0}/{:.2}ms",
+            vitars_core::nid::name(nid),
+            count as f64 / presents,
+            ns as f64 / 1.0e6 / presents,
+        ));
+    }
+    out
+}
 
 /// Charge the guest work since the last call to the
 /// next present, from cumulative scheduler totals read
@@ -146,6 +207,7 @@ pub(crate) fn drain_guest() {
     let _ = take_guest();
     let _ = take_guest_work();
     let _ = take_census();
+    let _ = IMPORT_CENSUS.lock().unwrap_or_else(|e| e.into_inner()).take();
     // Re-baseline the draw phases too, so the drained interval is
     // not charged to the next Vulkan window.
     *DRAW_PHASE_TOTALS.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -440,8 +502,9 @@ impl FrameTiming {
             self.owed_deferred,
         );
         let line = format!(
-            "{line}; {}; {}",
+            "{line}; {}; {}; {}",
             draw_phase_segment(&self.draw_phases, n),
+            import_census_segment(n),
             take_census().format_line(6)
         );
         *self = Self::default();

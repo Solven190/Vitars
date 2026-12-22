@@ -81,6 +81,25 @@
 //! `sceRtcGetTickResolution` is the constant both hosts answer,
 //! so it needs no cache.
 //!
+//! # TLS slot addresses
+//! `sceKernelGetTLSAddr(key)` answers `base + 4 * key` over the
+//! logical thread's one slot array, allocated on its first query
+//! and stable until that thread is forgotten. The base is host
+//! state, so it is cached from a host-path answer - only a valid
+//! key's nonzero answer fills it, so the first query still
+//! allocates on the host, an invalid key still gets its loud-once
+//! report there, and an allocation failure (a null answer) is
+//! never cached and retries. Retained and dropped exactly as the
+//! thread id is: both answers are keyed by the logical thread, so
+//! the fiber mapping behind them can only observably change at a
+//! resume boundary or a non-Continue outcome. Uncached, or a key
+//! past `TLS_KEY_MAX`, it falls back whole.
+//!
+//! # Return-zero annotations
+//! The user markers and the validation toggle change nothing and
+//! write nothing; their handlers are a bare `ret(0)`, so the fast
+//! form is that return alone.
+//!
 //! # Deliberately absent
 //! - `sceGxmSetUniformDataF`: a guest-sized copy plus the SA-bank record.
 //! - `sceGxmSetVisibilityBuffer` and the back-visibility-test setters:
@@ -132,6 +151,12 @@ pub enum FastImport {
     /// it can observably change (the argument is
     /// `mirror::SLOT_THREAD_ID`'s). Uncached, it falls back.
     ThreadId,
+    /// `sceKernelGetTLSAddr`: the cached slot-array base plus
+    /// `4 * key` (r0), for a key within `TLS_KEY_MAX`. See the
+    /// module docs for what fills and drops the cache.
+    TlsAddr,
+    /// A handler that is a bare `ret(0)`: no writes, no state.
+    ReturnZero,
     /// `sceGxmSetFragmentTexture` / `SetVertexTexture`: copy the
     /// texture's four control words (zeros for a null texture) into
     /// sampler `r1`'s slot of the adopted context, return 0. An
@@ -380,6 +405,12 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
         },
     ),
     (lk::GET_THREAD_ID, FastImport::ThreadId),
+    (lk::GET_TLS_ADDR, FastImport::TlsAddr),
+    // Return-zero annotations (see the module docs).
+    (g::PUSH_USER_MARKER, FastImport::ReturnZero),
+    (g::POP_USER_MARKER, FastImport::ReturnZero),
+    (g::SET_USER_MARKER, FastImport::ReturnZero),
+    (g::SET_VALIDATION_ENABLE, FastImport::ReturnZero),
     // Phase B: the adopted-context families (see the module docs).
     (
         g::SET_FRAGMENT_TEXTURE,
@@ -483,6 +514,7 @@ pub fn plan(
     mem: &[u8],
     base: u32,
     thread_id: Option<u32>,
+    tls_base: Option<u32>,
     gxm_context: Option<u32>,
     clock_us: Option<u64>,
     thid: i32,
@@ -528,6 +560,13 @@ pub fn plan(
             push(context.wrapping_add(offset + regs[1] * 4), regs[2]);
         }
         FastImport::ThreadId => out.ret = thread_id?,
+        FastImport::TlsAddr => {
+            if context > crate::host_calls::TLS_KEY_MAX {
+                return None;
+            }
+            out.ret = tls_base?.wrapping_add(context * 4);
+        }
+        FastImport::ReturnZero => {}
         FastImport::Texture { vertex } => {
             let adopted = adopted_context(gxm_context, context)?;
             let unit = regs[1];
@@ -828,6 +867,7 @@ mod tests {
             }
             FastImport::ReserveUniform { .. } => regs[1] = OUT,
             FastImport::SetDefaultUniform { .. } => regs[1] = BASE + 0x900,
+            FastImport::TlsAddr => regs[0] = 3,
             FastImport::LwMutex { lock } => {
                 regs[0] = if lock { LW_FREE } else { LW_HELD };
                 regs[1] = 1;
@@ -881,6 +921,7 @@ mod tests {
             mem,
             BASE,
             Some(0x1234),
+            Some(BASE + 0x10_0000),
             Some(regs[0]),
             Some(CLOCK_US),
             0x1234,
@@ -898,6 +939,45 @@ mod tests {
         let _ = vfp;
     }
 
+    /// The TLS plan over the base a host answer implied, for
+    /// the first, a middle and the last key: the handler's own
+    /// answers on one retained state, so the array the first
+    /// query allocated is the one every later key indexes.
+    #[test]
+    fn tls_addr_plan_matches_handler_answers() {
+        let (mut regs, vfp, mut mem) = seeded();
+        // Room past the arena base, so the first query's
+        // array allocation succeeds as it does on a title.
+        let mut st = VitaState::new(
+            BASE,
+            0x80_0000,
+            Box::new(DeterministicWorld::default()),
+        );
+        st.set_preemptive(true);
+        st.set_current(0x1234);
+        let mut host_answer = |key: u32, regs: &mut [u32; REG_COUNT], mem: &mut [u8]| {
+            regs[0] = key;
+            let mut vfp = vfp;
+            let mut slice = SliceMemory(mem);
+            let mut ctx = crate::host_calls::GuestCtx::new(regs, &mut vfp, &mut slice, BASE);
+            crate::vita::dispatch(crate::nid::lib::SCE_GXM, lk::GET_TLS_ADDR, &mut ctx, &mut st);
+            regs[0]
+        };
+        let first = host_answer(3, &mut regs, &mut mem);
+        assert_ne!(first, 0, "the first query allocates the array");
+        let base = first - 3 * 4;
+        let spec = fast_import(lk::GET_TLS_ADDR).expect("TLS form is fast");
+        for key in [0, 3, crate::host_calls::TLS_KEY_MAX] {
+            let want = host_answer(key, &mut regs, &mut mem);
+            regs[0] = key;
+            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, Some(base), None, None, 0x1234)
+                .expect("cached base plans");
+            assert_eq!(planned.ret, want, "key {key}");
+            assert_eq!(planned.write_count, 0, "key {key}");
+            assert_eq!(planned.ret_hi, None, "key {key}");
+        }
+    }
+
     /// Every table entry, both paths, identical memory and registers.
     /// The gated W enables are seeded with r1 = 3, which is their
     /// fallback form, so they are re-seeded with the zero form the
@@ -905,6 +985,12 @@ mod tests {
     #[test]
     fn every_fast_import_matches_its_handler() {
         for &(nid, spec) in FAST_IMPORTS {
+            // The TLS array allocates in the arena past this
+            // fixture's memory; its equivalence is
+            // `tls_addr_plan_matches_handler_answers`'s.
+            if matches!(spec, FastImport::TlsAddr) {
+                continue;
+            }
             let (mut regs_a, mut vfp_a, mut mem_a) = seeded();
             let (mut regs_b, mut vfp_b, mut mem_b) = seeded();
             if matches!(spec, FastImport::ScalarZeroOnly { .. }) {
@@ -936,6 +1022,7 @@ mod tests {
                     &mem,
                     BASE,
                     None,
+                    None,
                     Some(CTX),
                     None,
                     0x1234
@@ -951,6 +1038,7 @@ mod tests {
                 &vfp,
                 &mem,
                 BASE,
+                None,
                 None,
                 Some(CTX),
                 None,
@@ -968,6 +1056,7 @@ mod tests {
                     &mem,
                     BASE,
                     None,
+                    None,
                     Some(CTX),
                     None,
                     0x1234
@@ -983,12 +1072,49 @@ mod tests {
                 &mem,
                 BASE,
                 None,
+                None,
                 Some(CTX),
                 None,
                 0x1234
             ),
             None
         );
+        // TLS slots: uncached, and a key past the array, keep
+        // the handler - the first query allocates there, the
+        // bad key gets its loud-once report there.
+        regs[0] = 3;
+        assert_eq!(
+            plan(
+                fast_import(lk::GET_TLS_ADDR).unwrap(),
+                &regs,
+                &vfp,
+                &mem,
+                BASE,
+                None,
+                None,
+                Some(CTX),
+                None,
+                0x1234
+            ),
+            None
+        );
+        regs[0] = crate::host_calls::TLS_KEY_MAX + 1;
+        assert_eq!(
+            plan(
+                fast_import(lk::GET_TLS_ADDR).unwrap(),
+                &regs,
+                &vfp,
+                &mem,
+                BASE,
+                None,
+                Some(BASE + 0x10_0000),
+                Some(CTX),
+                None,
+                0x1234
+            ),
+            None
+        );
+        regs[0] = CTX;
         // Phase B without the adopted context cached, or with
         // none adopted, keeps the handler and its report.
         for nid in [
@@ -1003,7 +1129,7 @@ mod tests {
             seed_phase_b(&mut regs, spec);
             for cached in [None, Some(0)] {
                 assert_eq!(
-                    plan(spec, &regs, &vfp, &mem, BASE, None, cached, None, 0x1234),
+                    plan(spec, &regs, &vfp, &mem, BASE, None, None, cached, None, 0x1234),
                     None,
                     "NID {nid:#010x} cached {cached:?}"
                 );
@@ -1027,7 +1153,7 @@ mod tests {
             let spec = fast_import(nid).unwrap();
             seed_phase_b(&mut regs, spec);
             assert_eq!(
-                plan(spec, &regs, &vfp, &mem, BASE, None, Some(CTX), None, 0x1234),
+                plan(spec, &regs, &vfp, &mem, BASE, None, None, Some(CTX), None, 0x1234),
                 None,
                 "NID {nid:#010x} naming a non-adopted context"
             );
@@ -1044,6 +1170,7 @@ mod tests {
                     &vfp,
                     &mem,
                     BASE,
+                    None,
                     None,
                     Some(CTX),
                     None,
@@ -1062,18 +1189,18 @@ mod tests {
         let at = (HANDLE - BASE) as usize;
         unstamped[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(
-            plan(reserve, &regs, &vfp, &unstamped, BASE, None, Some(CTX), None, 0x1234),
+            plan(reserve, &regs, &vfp, &unstamped, BASE, None, None, Some(CTX), None, 0x1234),
             None
         );
         let mut no_ring = mem.clone();
         let at = (CTX + off::UNIFORM_RING_BASE - BASE) as usize;
         no_ring[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(plan(reserve, &regs, &vfp, &no_ring, BASE, None, Some(CTX), None, 0x1234), None);
+        assert_eq!(plan(reserve, &regs, &vfp, &no_ring, BASE, None, None, Some(CTX), None, 0x1234), None);
         let mut wrapping = mem.clone();
         let at = (CTX + off::UNIFORM_RING_CURSOR - BASE) as usize;
         wrapping[at..at + 4].copy_from_slice(&(RING + 0x1f80).to_le_bytes());
         assert_eq!(
-            plan(reserve, &regs, &vfp, &wrapping, BASE, None, Some(CTX), None, 0x1234),
+            plan(reserve, &regs, &vfp, &wrapping, BASE, None, None, Some(CTX), None, 0x1234),
             None
         );
         // Lightweight mutexes: only the free take and the owner
@@ -1092,7 +1219,7 @@ mod tests {
             regs[0] = work;
             regs[1] = count;
             assert_eq!(
-                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, 0x1234),
+                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, None, 0x1234),
                 None,
                 "work {work:#x} count {count}"
             );
@@ -1105,7 +1232,7 @@ mod tests {
         copied.copy_within(at..at + 16, at + 0x40);
         regs[0] = LW_FREE + 0x40;
         regs[1] = 1;
-        assert_eq!(plan(lock, &regs, &vfp, &copied, BASE, None, None, None, 0x1234), None);
+        assert_eq!(plan(lock, &regs, &vfp, &copied, BASE, None, None, None, None, 0x1234), None);
         for (spec, work, word, value) in [
             (lock, LW_FREE, lwwork::off::WAITERS, 1),
             (unlock, LW_HELD, lwwork::off::WAITERS, 1),
@@ -1118,7 +1245,7 @@ mod tests {
             regs[0] = work;
             regs[1] = 1;
             assert_eq!(
-                plan(spec, &regs, &vfp, &parked, BASE, None, None, None, 0x1234),
+                plan(spec, &regs, &vfp, &parked, BASE, None, None, None, None, 0x1234),
                 None,
                 "work {work:#x} word {word:#x}"
             );
@@ -1148,7 +1275,7 @@ mod tests {
             (pm::LIBC_CLOCK, [(0, 0), (0, 0)], lo, None),
         ] {
             let spec = fast_import(nid).expect("clock spelling is fast");
-            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, None, Some(CLOCK_US), 0x1234)
+            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, None, None, Some(CLOCK_US), 0x1234)
                 .expect("cached clock plans");
             let want_writes = if writes[0].0 == 0 { 0 } else { 2 };
             assert_eq!(planned.write_count, want_writes, "NID {nid:#010x}");
@@ -1160,7 +1287,7 @@ mod tests {
             assert_eq!(planned.ret, ret, "NID {nid:#010x}");
             assert_eq!(planned.ret_hi, ret_hi, "NID {nid:#010x}");
             assert_eq!(
-                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, 0x1234),
+                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, None, 0x1234),
                 None,
                 "uncached clock falls back, NID {nid:#010x}"
             );
@@ -1235,7 +1362,7 @@ mod tests {
             ),
         ] {
             let spec = fast_import(nid).expect("clock-family spelling is fast");
-            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, None, Some(CLOCK_US), 0x1234)
+            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, None, None, Some(CLOCK_US), 0x1234)
                 .expect("cached clock plans");
             let want_writes = if writes[0].0 == 0 { 0 } else { 2 };
             assert_eq!(planned.write_count, want_writes, "NID {nid:#010x}");
@@ -1247,7 +1374,7 @@ mod tests {
             assert_eq!(planned.ret, ret, "NID {nid:#010x}");
             assert_eq!(planned.ret_hi, ret_hi, "NID {nid:#010x}");
             assert_eq!(
-                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, 0x1234).is_some(),
+                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, None, 0x1234).is_some(),
                 !cached,
                 "uncached gate, NID {nid:#010x}"
             );
@@ -1265,6 +1392,7 @@ mod tests {
                 &vfp,
                 &mem,
                 BASE,
+                None,
                 None,
                 None,
                 Some(CLOCK_US),
@@ -1291,6 +1419,7 @@ mod tests {
                 if matches!(
                     spec,
                     FastImport::ThreadId
+                        | FastImport::TlsAddr
                         | FastImport::ReserveUniform { .. }
                         | FastImport::LwMutex { .. }
                 ) {

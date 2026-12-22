@@ -1687,6 +1687,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             tp_change_logged: false,
             last_import: None,
             thread_id_cache: None,
+            tls_base_cache: None,
             gxm_context_cache: None,
             clock_cache: None,
         })
@@ -1755,6 +1756,13 @@ pub struct DynarmicThread<H> {
     /// mapping can only observably change at those points (see
     /// `FastImport::ThreadId`).
     thread_id_cache: Option<u32>,
+    /// The TLS slot-array base a host `sceKernelGetTLSAddr`
+    /// answer implied on this thread, for its fast form.
+    /// Retained and dropped exactly as the thread id is: both
+    /// answers are keyed by the logical thread, so they can
+    /// only observably change at the same points (see
+    /// `FastImport::TlsAddr`).
+    tls_base_cache: Option<u32>,
     /// The adopted GXM context the host last reported, for the
     /// phase-B fast imports. Refreshed after every host-path
     /// dispatch and dropped at every resume boundary: adoption
@@ -1858,6 +1866,7 @@ struct ImportDispatcher<'a, H> {
     tp_change_logged: &'a mut bool,
     last_import: &'a mut Option<(u32, u32)>,
     thread_id_cache: &'a mut Option<u32>,
+    tls_base_cache: &'a mut Option<u32>,
     gxm_context_cache: &'a mut Option<u32>,
     clock_cache: &'a mut Option<u64>,
 }
@@ -1879,6 +1888,33 @@ fn thread_id_cache_after(
     }
 }
 
+/// The TLS slot-array base cache after one host-path dispatch:
+/// a valid key's nonzero `sceKernelGetTLSAddr` answer that
+/// continues fills it (the answer minus the key's offset), any
+/// other Continue retains it, and every non-Continue outcome
+/// drops it. A null answer - an invalid key, or the allocation
+/// failing - never fills it, so that call retries on the host.
+fn tls_base_cache_after(
+    cache: Option<u32>,
+    spec: Option<FastImport>,
+    outcome: &SvcOutcome,
+    key: u32,
+    ret: u32,
+) -> Option<u32> {
+    match outcome {
+        SvcOutcome::Continue if spec == Some(FastImport::TlsAddr) => {
+            match ret.checked_sub(key.wrapping_mul(4)) {
+                Some(base) if base != 0 && key <= vitars_core::host_calls::TLS_KEY_MAX => {
+                    Some(base)
+                }
+                _ => cache,
+            }
+        }
+        SvcOutcome::Continue => cache,
+        _ => None,
+    }
+}
+
 impl<H: ImportDispatch> ImportDispatcher<'_, H> {
     fn dispatch(
         &mut self,
@@ -1887,6 +1923,8 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
         mem_bytes: &mut [u8],
     ) -> Result<SvcOutcome, FiberEnd> {
         let mut regs = state.regs;
+        // The TLS key, before a host answer overwrites r0.
+        let key = regs[0];
         *self.last_import = Some((index, regs[14]));
         let tp = state.tpidruro;
         if tp != self.seeded_tp && !*self.tp_change_logged {
@@ -1937,6 +1975,7 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                 mem_bytes,
                 self.shared.base,
                 *self.thread_id_cache,
+                *self.tls_base_cache,
                 *self.gxm_context_cache,
                 *self.clock_cache,
                 self.thid,
@@ -2007,6 +2046,13 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             &outcome,
             regs[0],
         );
+        *self.tls_base_cache = tls_base_cache_after(
+            *self.tls_base_cache,
+            spec,
+            &outcome,
+            key,
+            regs[0],
+        );
         state.regs = regs;
         state.ext_regs[..16].copy_from_slice(&vfp);
         Ok(outcome)
@@ -2029,6 +2075,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             tp_change_logged: &mut self.tp_change_logged,
             last_import: &mut self.last_import,
             thread_id_cache: &mut self.thread_id_cache,
+            tls_base_cache: &mut self.tls_base_cache,
             gxm_context_cache: &mut self.gxm_context_cache,
             clock_cache: &mut self.clock_cache,
         }
@@ -2113,6 +2160,8 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
         // another thread may have moved this thread's fiber mapping
         // while it was not running.
         self.thread_id_cache = None;
+        // The TLS base is keyed by the same logical thread.
+        self.tls_base_cache = None;
         // Another thread may have adopted a GXM context while this
         // one was not running; the phase-B cache goes with it.
         self.gxm_context_cache = None;
@@ -2217,6 +2266,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         tp_change_logged: &mut self.tp_change_logged,
                         last_import: &mut self.last_import,
                         thread_id_cache: &mut self.thread_id_cache,
+                        tls_base_cache: &mut self.tls_base_cache,
                         gxm_context_cache: &mut self.gxm_context_cache,
                         clock_cache: &mut self.clock_cache,
                     };
@@ -3104,6 +3154,11 @@ mod coherence_tests {
                     regs[0] = self.thread_id;
                     return SvcOutcome::Continue;
                 }
+                if index == 3 {
+                    // The TLS slot array at 0x8000, key in r0.
+                    regs[0] = 0x8000 + regs[0] * 4;
+                    return SvcOutcome::Continue;
+                }
                 regs[0] = 0;
                 match self.script {
                     Script::Continue => SvcOutcome::Continue,
@@ -3132,11 +3187,13 @@ mod coherence_tests {
             dirty,
             externs: TrapMap::default(),
             redirects: TrapMap::default(),
-            // 0: thread id, 1: a host-only call, 2: a fast scalar.
+            // 0: thread id, 1: a host-only call, 2: a fast
+            // scalar, 3: a TLS slot address.
             fast_imports: vec![
                 Some(FastImport::ThreadId),
                 None,
                 Some(FastImport::Scalar { offset: 0 }),
+                Some(FastImport::TlsAddr),
             ],
             inline_imports: AtomicBool::new(true),
             thumb_entries: false,
@@ -3152,12 +3209,13 @@ mod coherence_tests {
             first_exit_logged: AtomicBool::new(false),
         };
         let mut cache = None;
+        let mut tls_cache = None;
         let mut gxm_cache = None;
         let mut clock_cache = None;
         let mut logged = false;
         let mut last_import = None;
         let mut mem = vec![0u8; 0x1_0000];
-        let mut run = |cache: &mut Option<u32>, index: u32| {
+        let mut run = |cache: &mut Option<u32>, tls_cache: &mut Option<u32>, index: u32| {
             let mut dispatcher = ImportDispatcher {
                 shared: &shared,
                 thid: 7,
@@ -3165,11 +3223,12 @@ mod coherence_tests {
                 tp_change_logged: &mut logged,
                 last_import: &mut last_import,
                 thread_id_cache: cache,
+                tls_base_cache: tls_cache,
                 gxm_context_cache: &mut gxm_cache,
                 clock_cache: &mut clock_cache,
             };
             let mut state = CpuState::default();
-            state.regs[0] = BASE + 0x100;
+            state.regs[0] = if index == 3 { 3 } else { BASE + 0x100 };
             state.regs[1] = 0x55;
             let outcome = match dispatcher.dispatch(index, &mut state, &mut mem) {
                 Ok(outcome) => outcome,
@@ -3181,36 +3240,46 @@ mod coherence_tests {
             host.lock().unwrap_or_else(|e| e.into_inner()).dispatches
         };
         // Uncached, the thread-id read crosses and fills the cache.
-        let (outcome, ret) = run(&mut cache, 0);
+        let (outcome, ret) = run(&mut cache, &mut tls_cache, 0);
         assert!(matches!(outcome, SvcOutcome::Continue));
         assert_eq!(ret, 0x1111);
         assert_eq!(cache, Some(0x1111));
         assert_eq!(dispatches(&host), 1);
         // A Continue host call retains it, and a fast Continue
         // leaves it: the next thread-id read is fast, no crossing.
-        run(&mut cache, 1);
+        run(&mut cache, &mut tls_cache, 1);
         assert_eq!(cache, Some(0x1111), "Continue host call retains");
-        run(&mut cache, 2);
+        run(&mut cache, &mut tls_cache, 2);
         assert_eq!(cache, Some(0x1111), "fast Continue retains");
-        let (_, ret) = run(&mut cache, 0);
+        let (_, ret) = run(&mut cache, &mut tls_cache, 0);
         assert_eq!(ret, 0x1111);
         assert_eq!(dispatches(&host), 2, "thread-id read took the fast form");
+        // The TLS base rides the same cache discipline: the
+        // first query crosses and fills it, the next is fast.
+        let (_, ret) = run(&mut cache, &mut tls_cache, 3);
+        assert_eq!(ret, 0x800c);
+        assert_eq!(tls_cache, Some(0x8000));
+        assert_eq!(dispatches(&host), 3);
+        let (_, ret) = run(&mut cache, &mut tls_cache, 3);
+        assert_eq!(ret, 0x800c);
+        assert_eq!(dispatches(&host), 3, "TLS read took the fast form");
         // Block drops it: the fiber mapping may have moved while
         // parked, so the next read crosses and answers the new id.
         host.lock().unwrap_or_else(|e| e.into_inner()).script = Script::Block;
         host.lock().unwrap_or_else(|e| e.into_inner()).thread_id = 0x2222;
-        let (outcome, _) = run(&mut cache, 1);
+        let (outcome, _) = run(&mut cache, &mut tls_cache, 1);
         assert!(matches!(outcome, SvcOutcome::Block));
         assert_eq!(cache, None, "Block drops");
-        let (_, ret) = run(&mut cache, 0);
+        assert_eq!(tls_cache, None, "Block drops the TLS base too");
+        let (_, ret) = run(&mut cache, &mut tls_cache, 0);
         assert_eq!(ret, 0x2222, "fiber switch answered with the new id");
         assert_eq!(cache, Some(0x2222));
         // Flip and Reschedule drop it the same way.
         for script in [Script::Flip, Script::Reschedule] {
             host.lock().unwrap_or_else(|e| e.into_inner()).script = script;
-            run(&mut cache, 1);
+            run(&mut cache, &mut tls_cache, 1);
             assert_eq!(cache, None, "{script:?} drops");
-            run(&mut cache, 0);
+            run(&mut cache, &mut tls_cache, 0);
             assert_eq!(cache, Some(0x2222), "refilled after {script:?}");
         }
         // The resume boundary clears it in `resume` itself; the
@@ -3218,7 +3287,7 @@ mod coherence_tests {
         // after it crosses again.
         cache = None;
         let before = dispatches(&host);
-        let (_, ret) = run(&mut cache, 0);
+        let (_, ret) = run(&mut cache, &mut tls_cache, 0);
         assert_eq!(ret, 0x2222);
         assert_eq!(dispatches(&host), before + 1, "resume drop crossed again");
     }
