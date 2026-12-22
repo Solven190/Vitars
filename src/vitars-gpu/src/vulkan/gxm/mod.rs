@@ -150,10 +150,11 @@ pub enum IneligibleReason {
     DiagnosticKnob,
     /// The scene exceeds a device limit or a cache bound.
     ResourceLimit,
-    /// A multi-scene chain names no target address, carries an
-    /// empty pass, or overlaps an earlier target in a shape
-    /// the standing overlay cannot seed exactly: composition
-    /// state this renderer does not preserve.
+    /// A multi-scene chain carries a pass no exact skip
+    /// serves, presents a surface no drawn pass wrote, or
+    /// overlaps an earlier target in a shape the standing
+    /// overlay cannot seed exactly: composition state this
+    /// renderer does not preserve.
     ChainShape,
 }
 

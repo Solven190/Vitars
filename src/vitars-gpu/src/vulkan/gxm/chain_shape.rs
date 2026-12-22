@@ -25,6 +25,92 @@ pub(super) fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32)
     })
 }
 
+/// What one pass contributes to a chain. A pass with no
+/// draws produces no pass at all, as on the wgpu chain:
+/// neither colour nor depth is loaded, cleared or stored,
+/// so skipping it is exact whatever surface it names. A
+/// pass whose draws all skip (no indices, or a region clip
+/// with no area) likewise paints and samples nothing, and
+/// skipping it is exact while no depth store or later
+/// depth sample would have read the attachment it cleared
+/// or loaded. A pass that draws into no named surface -
+/// no target, or address zero - paints a surface nothing
+/// can sample, compose onto or write back, so skipping it
+/// is exact while it stores no depth, writes no guest
+/// memory through a store window, and no later pass
+/// samples its depth. Every other shape refuses by class
+/// rather than skipping a side effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChainPass {
+    Draw,
+    Skip,
+    Refuse(&'static str),
+}
+
+/// Whether `scene`'s depth-stencil FORCE_STORE would act:
+/// the store a skipped pass must not lose. A load alone
+/// writes nothing and does not block a skip; a later
+/// sample of the attachment is the caller's chain-level
+/// judgement (`retain_depth` in [`chain_pass`]).
+fn depth_store_acts(scene: &RenderScene) -> bool {
+    !scene.draws.is_empty()
+        && scene.depth_addr != 0
+        && scene.zls_control & 0x4 != 0
+        && crate::gpu_state::zls_on()
+}
+
+/// Whether any draw in `scene` would rasterise: indices
+/// to assemble and a region clip with area in the target
+/// it names, or any clip but clip-all where it names none.
+pub(super) fn scene_has_effective_draw(scene: &RenderScene) -> bool {
+    match scene.target.as_ref() {
+        Some(target) => scene_draws_anything(scene, target.width, target.height),
+        None => scene.draws.iter().any(|draw| {
+            effective_index_count(draw) != 0
+                && draw.region_clip.mode & 0xC000_0000
+                    != vitars_platform::gpu::RegionClip::ALL
+        }),
+    }
+}
+
+/// [`ChainPass`] for one scene, given whether a later pass
+/// samples its depth or stencil plane exactly.
+pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool) -> ChainPass {
+    if scene.draws.is_empty() {
+        return ChainPass::Skip;
+    }
+    let draws_anything = scene_has_effective_draw(scene);
+    if !draws_anything {
+        if depth_store_acts(scene) {
+            return ChainPass::Refuse("no-effective-draw-depth-store");
+        }
+        if retain_depth {
+            return ChainPass::Refuse("no-effective-draw-depth-sampled");
+        }
+        return ChainPass::Skip;
+    }
+    match scene.target.as_ref() {
+        Some(target) if target.data_addr != 0 => ChainPass::Draw,
+        _ => {
+            if depth_store_acts(scene) {
+                ChainPass::Refuse("unnamed-effective-draw-depth-store")
+            } else if retain_depth {
+                ChainPass::Refuse("unnamed-effective-draw-depth-sampled")
+            } else if scene.draws.iter().any(|draw| {
+                effective_index_count(draw) != 0
+                    && draw
+                        .gxp
+                        .as_ref()
+                        .is_some_and(|gxp| !gxp.frag_store_windows.is_empty())
+            }) {
+                ChainPass::Refuse("unnamed-effective-draw-store-window")
+            } else {
+                ChainPass::Skip
+            }
+        }
+    }
+}
+
 /// The extent a scene's depth and stencil planes cover:
 /// the depth extent it rasterised at, else its colour
 /// target's.
@@ -271,37 +357,57 @@ fn note_overlap_refusal(
     );
 }
 
-/// The unnamed or empty target refusal in detail, once
-/// per distinct shape.
-fn note_empty_refusal(scenes: &[RenderScene], index: usize, live: &[bool]) {
+/// A pass the chain cannot skip exactly, in detail, once
+/// per distinct shape: its class, draw and effective-draw
+/// counts, the depth hand-off it names, and its target
+/// whole, so one log says which side effect skipping
+/// would have lost.
+pub(super) fn note_pass_refusal(
+    scenes: &[RenderScene],
+    index: usize,
+    live: &[bool],
+    class: &str,
+) {
     let scene = &scenes[index];
-    let Some(target) = scene.target.as_ref() else {
-        return;
-    };
-    let class = if target.data_addr == 0 {
-        "addr0"
-    } else {
-        "no-effective-draw"
-    };
-    let draws_anything = scene_draws_anything(scene, target.width, target.height);
+    let effective = scene
+        .draws
+        .iter()
+        .filter(|draw| effective_index_count(draw) != 0)
+        .count();
+    let target_key = scene
+        .target
+        .as_ref()
+        .map_or_else(|| "none".to_string(), target_shape_key);
     note_refusal_keyed(
         IneligibleReason::ChainShape,
         format!(
-            "chain target class {} draws_anything {} target [{}] overlay {}",
+            "chain pass class {} draws {} effective {} depth_named {} stencil_named {} zls {:#x} target [{}] overlay {}",
             class,
-            draws_anything,
-            target_shape_key(target),
+            scene.draws.len(),
+            effective,
+            scene.depth_addr != 0,
+            scene.stencil_addr != 0,
+            scene.zls_control,
+            target_key,
             overlay_key(&scenes[..index], live)
         ),
         || {
+            let target = scene
+                .target
+                .as_ref()
+                .map_or_else(|| "none".to_string(), target_shape);
             format!(
-                "chain target scene {}/{} class {} draws {} draws_anything {} target [{}] overlay {}",
+                "chain pass scene {}/{} class {} draws {} effective {} depth {:#x} load {:#x} stencil {:#x} zls {:#x} target [{}] overlay {}",
                 index,
                 scenes.len(),
                 class,
                 scene.draws.len(),
-                draws_anything,
-                target_shape(target),
+                effective,
+                scene.depth_addr,
+                scene.depth_load_addr,
+                scene.stencil_addr,
+                scene.zls_control,
+                target,
                 overlay_summary(&scenes[..index], live)
             )
         },
@@ -336,7 +442,10 @@ const DRY_RUN_SHAPE_WORK: usize = 65_536;
 /// Whether a chain's shape is one `draw_chain` carries exactly.
 /// Per-scene eligibility stays with `plan_scene`; this is only what
 /// sequencing the scenes adds: target identity, composition and
-/// sampling an earlier pass. Counts its claimed bindings.
+/// sampling an earlier pass. Counts its claimed bindings. A pass
+/// [`chain_pass`] skips exactly contributes nothing here: no
+/// surface stands, no binding is judged, no window is read.
+/// Which drawn pass the caller presents is `submit_chain`'s gate.
 ///
 /// A later target whose tight rows an earlier surface
 /// wrote composes onto the surface contents the tiler
@@ -382,50 +491,38 @@ pub(super) fn chain_shape_counted(
             capped = true;
             break;
         }
+        // An exact skip contributes nothing: its surface
+        // stands as it was, its bindings sample nothing,
+        // and no depth store supersedes an earlier surface.
+        // A pass that cannot skip exactly refuses by class
+        // with its values, and its bindings are still
+        // judged below so the dry-run names what else the
+        // chain would refuse.
+        let pass = chain_pass(scene, false);
+        if pass == ChainPass::Skip {
+            live.push(false);
+            drew.push(false);
+            ranges.push((0, 0));
+            continue;
+        }
         let Some(target) = scene.target.as_ref() else {
-            note_refusal_keyed(
-                IneligibleReason::NoTarget,
-                "chain target class no-target".to_string(),
-                || {
-                    format!(
-                        "chain target scene {}/{} class no-target draws {}",
-                        index,
-                        scenes.len(),
-                        scene.draws.len()
-                    )
-                },
-            );
-            record_refusal(&mut first, &mut families, index, IneligibleReason::NoTarget);
+            // `chain_pass` skips every unnamed pass it can;
+            // one reaching here refused by class above.
+            let class = match pass {
+                ChainPass::Refuse(class) => class,
+                _ => "no-target",
+            };
+            note_pass_refusal(scenes, index, &live, class);
+            record_refusal(&mut first, &mut families, index, IneligibleReason::ChainShape);
             live.push(false);
             drew.push(false);
             ranges.push((0, 0));
             continue;
         };
-        // An unnamed target cannot be matched to its sampler or
-        // written back. A pass with no effective draw leaves its
-        // surface untouched on hardware, so clearing it here would
-        // invent pixels - and writing that clear back would corrupt
-        // guest memory. Its bindings are still judged below, so
-        // the dry-run names what else the chain would refuse.
-        let draws_anything = scene_draws_anything(scene, target.width, target.height);
-        if target.data_addr == 0 || !draws_anything {
-            note_empty_refusal(scenes, index, &live);
+        if let ChainPass::Refuse(class) = pass {
+            note_pass_refusal(scenes, index, &live, class);
             record_refusal(&mut first, &mut families, index, IneligibleReason::ChainShape);
         } else {
-            // Naming that exact surface again composes onto
-            // its image. Same address, extent and pitch
-            // under another format is a new surface over the
-            // same bytes: it clears (or loads its own
-            // retained image), never composes onto the
-            // earlier kind's bytes. A surface whose tight
-            // rows wrote into this target's tight rows -
-            // a sub-rectangle, another extent or pitch, a
-            // shifted tile, a writer over the exact image -
-            // seeds from the standing overlay where that
-            // spells the target exactly, and refuses where
-            // it does not. Padding alone demands nothing:
-            // the exact or retained start already holds
-            // every byte the target reads.
             let earlier: Vec<(TargetSurface, bool)> = scenes[..index]
                 .iter()
                 .zip(&live)
@@ -550,6 +647,7 @@ pub(super) fn chain_shape_counted(
                                 &bound.tex,
                                 &scenes[..index],
                                 &live,
+                                &drew,
                             ) {
                                 Ok(claimed) => claimed,
                                 Err(reason) => {
@@ -582,7 +680,10 @@ pub(super) fn chain_shape_counted(
             .filter_map(|draw| draw.gxp.as_ref())
             .flat_map(|gxp| gxp.mem_windows.iter().chain(gxp.frag_mem_windows.iter()))
         {
-            for earlier in &scenes[..index] {
+            for (earlier, earlier_drew) in scenes[..index].iter().zip(&drew) {
+                if !earlier_drew {
+                    continue;
+                }
                 if first.is_some() {
                     work += 1;
                     if work > DRY_RUN_SHAPE_WORK {
@@ -632,8 +733,8 @@ pub(super) fn chain_shape_counted(
         // A pass that drew stands, refused or not: the
         // dry-run judges later scenes under the standing
         // the guest chain would have left.
-        live.push(target.data_addr != 0 && draws_anything);
-        drew.push(target.data_addr != 0 && draws_anything);
+        live.push(pass == ChainPass::Draw);
+        drew.push(pass == ChainPass::Draw);
         ranges.push((target.data_addr, target_bytes(target)));
         let keep = (index + 1 == scenes.len()).then(|| live.len() - 1);
         mark_depth_store_superseded(&ranges, &mut live, scene, crate::gpu_state::zls_on(), keep);
@@ -911,7 +1012,8 @@ const DRY_RUN_MAX_BINDINGS: usize = 32_768;
 
 /// The refusal families a chain's scenes spell under the
 /// pure early planning gates, one line a family shape
-/// with its count: target presence and extent, the MSAA
+/// with its count: a pass no exact skip serves, target
+/// extent, the MSAA
 /// sample count and its depth hand-off, and per draw the
 /// program, primitive, store window, cull, blend,
 /// viewport and sampler gates. The key drops scene and
@@ -931,7 +1033,7 @@ const DRY_RUN_MAX_BINDINGS: usize = 32_768;
 /// state's, as planning spells it.
 pub(super) fn dry_run_refusals(
     scenes: &[RenderScene],
-    _retain_depth: &[bool],
+    retain_depth: &[bool],
     scene_offset: usize,
 ) -> Vec<(IneligibleReason, String, String)> {
     // (reason, key, first detail, count), indexed by
@@ -952,12 +1054,52 @@ pub(super) fn dry_run_refusals(
     let mut bindings_seen = 0usize;
     'scenes: for (at, scene) in scenes.iter().take(DRY_RUN_MAX_SCENES).enumerate() {
         let index = scene_offset + at;
+        // An exact skip refuses nothing and judges no
+        // binding; a pass no exact skip serves names its
+        // class and values, and its draws are still judged
+        // below where a target lets them be.
+        match chain_pass(scene, retain_depth.get(at).copied().unwrap_or(false)) {
+            ChainPass::Skip => continue,
+            ChainPass::Refuse(class) => {
+                let effective = scene
+                    .draws
+                    .iter()
+                    .filter(|draw| effective_index_count(draw) != 0)
+                    .count();
+                let target_key = scene
+                    .target
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), target_shape_key);
+                let target = scene
+                    .target
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), target_shape);
+                push(
+                    IneligibleReason::ChainShape,
+                    format!(
+                        "pass class {} draws {} effective {} depth_named {} zls {:#x} target [{}]",
+                        class,
+                        scene.draws.len(),
+                        effective,
+                        scene.depth_addr != 0,
+                        scene.zls_control,
+                        target_key
+                    ),
+                    format!(
+                        "scene {index} pass class {} draws {} effective {} depth {:#x} stencil {:#x} zls {:#x} target [{}]",
+                        class,
+                        scene.draws.len(),
+                        effective,
+                        scene.depth_addr,
+                        scene.stencil_addr,
+                        scene.zls_control,
+                        target
+                    ),
+                );
+            }
+            ChainPass::Draw => {}
+        }
         let Some(target) = scene.target.as_ref() else {
-            push(
-                IneligibleReason::NoTarget,
-                "class no-target".to_string(),
-                format!("scene {index} class no-target draws {}", scene.draws.len()),
-            );
             continue;
         };
         let (stored_width, stored_height) = stored_extent(target);
@@ -1150,6 +1292,7 @@ fn judge_claimed_texture(
     texture: &GxmTexture,
     earlier: &[RenderScene],
     live: &[bool],
+    drew: &[bool],
 ) -> Result<bool, IneligibleReason> {
     // An earlier surface claims this texture when its
     // priced range overlaps the texture's: the bytes
@@ -1188,22 +1331,32 @@ fn judge_claimed_texture(
     // claim it for the colour image.
     let depth_exact = earlier
         .iter()
-        .rposition(|scene| exact_depth_sample(texture, scene).is_some())
+        .zip(drew)
+        .rposition(|(scene, drew)| *drew && exact_depth_sample(texture, scene).is_some())
         .is_some_and(|at| {
-            earlier[at + 1..].iter().all(|later| {
-                !plane_claim(later)
-                    && !later.target.as_ref().is_some_and(|target| {
-                        surface_tight_intersects_descriptor(
-                            texture,
-                            &TargetSurface::from(target),
-                        )
-                    })
-            })
+            earlier[at + 1..]
+                .iter()
+                .zip(&drew[at + 1..])
+                .all(|(later, drew)| {
+                    !drew
+                        || (!plane_claim(later)
+                            && !later.target.as_ref().is_some_and(|target| {
+                                surface_tight_intersects_descriptor(
+                                    texture,
+                                    &TargetSurface::from(target),
+                                )
+                            }))
+                })
         });
     if depth_exact {
         return Ok(true);
     }
-    let colour_claim = earlier.iter().rev().find_map(|scene| {
+    let colour_claim = earlier
+        .iter()
+        .zip(drew)
+        .rev()
+        .filter(|(_, drew)| **drew)
+        .find_map(|(scene, _)| {
         scene.target.as_ref().filter(|target| {
             ranges_overlap(
                 texture.data_addr,
@@ -1213,7 +1366,12 @@ fn judge_claimed_texture(
             )
         })
     });
-    let depth_claim = earlier.iter().rev().find(|scene| plane_claim(scene));
+    let depth_claim = earlier
+        .iter()
+        .zip(drew)
+        .rev()
+        .find(|(scene, drew)| **drew && plane_claim(scene))
+        .map(|(scene, _)| scene);
     if colour_claim.is_none() && depth_claim.is_none() {
         return Ok(false);
     }
@@ -1228,6 +1386,9 @@ fn judge_claimed_texture(
     // overwrote, is not the colour overlay's to
     // answer, however exactly it covers the rest.
     let plane_unoverwritten = earlier.iter().enumerate().any(|(at, scene)| {
+        if !drew[at] {
+            return false;
+        }
         let (plane_width, plane_height) = plane_extent(scene);
         let texels = (plane_width as u64).saturating_mul(plane_height as u64);
         [

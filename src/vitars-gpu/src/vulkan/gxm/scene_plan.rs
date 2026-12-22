@@ -424,9 +424,11 @@ impl GxmSceneRenderer {
         // carries the wgpu gates: an empty scene produces no
         // pass and neither loads nor stores, while a scene whose
         // draws all skip still loads and stores as named even
-        // though its colour is exactly its clear - `chain_shape`
-        // refuses both shapes in a chain, so only `draw_scene`
-        // reaches either. A store, or a load a retained surface
+        // though its colour is exactly its clear - a chain
+        // skips the empty shape and refuses the all-skip
+        // shape where its store would act, so only
+        // `draw_scene` reaches either whole. A store, or a
+        // load a retained surface
         // can serve, copies through the depth format, so a
         // device that cannot transfer that format refuses whole
         // rather than dropping the surface; a load with nothing
@@ -471,8 +473,8 @@ impl GxmSceneRenderer {
         // chain whether or not the guest stores it, unless the
         // store already retains it. An empty scene produces no
         // pass and retains nothing, as it neither loads nor
-        // stores; a chain refuses empty passes whole, so only
-        // a drawn writer reaches this.
+        // stores; a chain skips empty passes, so only a
+        // drawn writer reaches this.
         let depth_sample_store = (pass_intent.retain_depth_sample
             && intent.store.is_none()
             && scene.depth_addr != 0

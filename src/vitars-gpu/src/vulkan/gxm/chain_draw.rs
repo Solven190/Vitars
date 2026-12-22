@@ -709,11 +709,19 @@ impl GxmSceneRenderer {
     /// retains its depth-stencil for the chain when a later
     /// pass names it, stored or not, and a surface an earlier
     /// frame stored answers a sample in this one. The chain is
-    /// strict: named targets, no empty pass, no inexact plane
-    /// sample, and every scene eligible whole, or nothing is
-    /// handed back. One entry per scene is returned, so a
-    /// composed target appears once per pass into it; only its
-    /// latest entry is its final image.
+    /// strict: no inexact plane sample, and every drawn scene
+    /// eligible whole, or nothing is handed back. A pass
+    /// [`chain_pass`] skips exactly - empty, no effective draw
+    /// with no depth side effect, or drawing into no named
+    /// surface with none either - contributes nothing and
+    /// returns no entry; a trailing skipped pass presents
+    /// the last drawn pass only where it paints nothing and
+    /// names that same surface or no surface, and a pass
+    /// no exact skip
+    /// serves refuses whole by class. One entry per drawn
+    /// scene is returned, so a composed target appears once
+    /// per pass into it; only its latest entry is its final
+    /// image.
     pub fn draw_chain(
         &mut self,
         device: &Device,
@@ -775,39 +783,129 @@ impl GxmSceneRenderer {
             self.state.vertices.destroy_retired(&device_handle);
         }
         self.begin_depth_frame();
-        // A pass with no target, an unnamed target or no
-        // effective draw leaves its surface untouched on
-        // hardware; skipping it is exact, as on the wgpu
-        // chain, where a measured title's every frame opens
-        // with such a pass. The presented pass must draw.
-        let draws = |scene: &RenderScene| {
-            scene.target.as_ref().is_some_and(|target| {
-                target.data_addr != 0
-                    && scene_draws_anything(scene, target.width, target.height)
-            })
-        };
-        // Borrow the chain as captured when every pass draws;
-        // cloning every scene's draw list per frame was pure
-        // CPU. Only a chain with a skipped pass pays the copy.
+        // Skip the passes no side effect makes load-bearing
+        // (see `chain_pass`), as on the wgpu chain, where a
+        // measured title's every frame opens with such a
+        // pass. A pass no exact skip serves refuses whole
+        // by class with its values, wherever it sits.
         let named = scenes;
-        let filtered: Vec<RenderScene>;
-        let scenes: &[RenderScene] = if scenes.iter().all(&draws) {
-            scenes
-        } else {
-            filtered = scenes
-                .iter()
-                .filter(|scene| draws(scene))
-                .cloned()
-                .collect();
-            &filtered
-        };
-        if scenes.is_empty() || !named.last().is_some_and(&draws) {
+        // The depth-sample judgement scans every binding,
+        // so it runs only where a skipped pass with draws
+        // could flip to a refusal under it; the steady
+        // all-drawn chain pays the disposition scan alone.
+        let mut passes: Vec<ChainPass> = named
+            .iter()
+            .map(|scene| chain_pass(scene, false))
+            .collect();
+        let mut retain_named: Option<Vec<bool>> = None;
+        if passes
+            .iter()
+            .zip(named)
+            .any(|(pass, scene)| *pass == ChainPass::Skip && !scene.draws.is_empty())
+        {
+            let retain = retain_depth_flags(named);
+            for ((scene, pass), retain) in named.iter().zip(&mut passes).zip(&retain) {
+                if *pass == ChainPass::Skip {
+                    *pass = chain_pass(scene, *retain);
+                }
+            }
+            retain_named = Some(retain);
+        }
+        let standing: Vec<bool> = passes
+            .iter()
+            .map(|pass| *pass == ChainPass::Draw)
+            .collect();
+        if let Some((index, ChainPass::Refuse(class))) = passes
+            .iter()
+            .enumerate()
+            .find(|(_, pass)| matches!(pass, ChainPass::Refuse(_)))
+            .map(|(index, pass)| (index, *pass))
+        {
+            note_pass_refusal(named, index, &standing, class);
             // Name what else the chain would refuse, so
             // one log carries every family it masks.
-            note_dry_run_refusals(named, &retain_depth_flags(named), 0);
+            note_dry_run_refusals(
+                named,
+                retain_named.get_or_insert_with(|| retain_depth_flags(named)),
+                0,
+            );
             self.invalidate_chain(named);
             return Ok(ChainSubmission::Ineligible(IneligibleReason::ChainShape));
         }
+        // The presented pass must draw. Trailing skipped
+        // passes present the last drawn pass only where
+        // they paint nothing and name that same surface
+        // whole, or no surface at all: a trailing pass
+        // naming another surface leaves that surface's old
+        // contents on screen, and one drawing into no
+        // named surface is the guest's presented pass with
+        // its surface unresolved - neither is the drawn
+        // picture.
+        let Some(last_drawn) = passes.iter().rposition(|pass| *pass == ChainPass::Draw)
+        else {
+            if let Some(index) = named.len().checked_sub(1) {
+                note_pass_refusal(named, index, &standing, "no-drawn-pass");
+            }
+            note_dry_run_refusals(
+                named,
+                retain_named.get_or_insert_with(|| retain_depth_flags(named)),
+                0,
+            );
+            self.invalidate_chain(named);
+            return Ok(ChainSubmission::Ineligible(IneligibleReason::ChainShape));
+        };
+        let presented = named[last_drawn]
+            .target
+            .as_ref()
+            .expect("a drawn pass names its target");
+        if let Some((index, class)) = (last_drawn + 1..named.len()).find_map(|index| {
+            let scene = &named[index];
+            let unnamed = scene
+                .target
+                .as_ref()
+                .is_none_or(|target| target.data_addr == 0);
+            if unnamed && scene_has_effective_draw(scene) {
+                Some((index, "trailing-unnamed-effective-draw"))
+            } else if scene.target.as_ref().is_some_and(|target| {
+                target.data_addr != 0
+                    && !(target.data_addr == presented.data_addr
+                        && target.width == presented.width
+                        && target.height == presented.height
+                        && target.stride_px == presented.stride_px
+                        && target.format == presented.format
+                        && target.gamma == presented.gamma
+                        && target.multisample == presented.multisample
+                        && target.msaa_downscale == presented.msaa_downscale)
+            }) {
+                Some((index, "trailing-skip-different-target"))
+            } else {
+                None
+            }
+        }) {
+            note_pass_refusal(named, index, &standing, class);
+            note_dry_run_refusals(
+                named,
+                retain_named.get_or_insert_with(|| retain_depth_flags(named)),
+                0,
+            );
+            self.invalidate_chain(named);
+            return Ok(ChainSubmission::Ineligible(IneligibleReason::ChainShape));
+        }
+        // Borrow the chain as captured when every pass draws;
+        // cloning every scene's draw list per frame was pure
+        // CPU. Only a chain with a skipped pass pays the copy.
+        let filtered: Vec<RenderScene>;
+        let scenes: &[RenderScene] = if passes.iter().all(|pass| *pass == ChainPass::Draw) {
+            scenes
+        } else {
+            filtered = named
+                .iter()
+                .zip(&passes)
+                .filter(|(_, pass)| **pass == ChainPass::Draw)
+                .map(|(scene, _)| scene.clone())
+                .collect();
+            &filtered
+        };
         let shape_started = std::time::Instant::now();
         let shape_stats = match chain_shape_counted(scenes) {
             Ok(stats) => stats,

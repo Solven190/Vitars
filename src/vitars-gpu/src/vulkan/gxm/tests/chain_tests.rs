@@ -3067,3 +3067,88 @@ fn dry_run_bounds_work_and_labels_samplers() {
     assert_eq!(families[0].0, IneligibleReason::SamplerState);
     assert!(families[0].2.contains("vertex true"), "{families:?}");
 }
+
+/// An empty or no-effective-draw pass leaves its surface
+/// untouched, so the chain skips it where presenting the
+/// last drawn pass is exact: intermediate passes, and
+/// trailing passes naming that same surface or no surface
+/// at all. A trailing pass naming a different surface, a
+/// depth hand-off a skipped pass would have stored, an
+/// unnamed pass that would have drawn, and a chain with
+/// nothing drawn refuse whole by name instead.
+#[test]
+fn exact_empty_chain_passes_skip_and_inexact_ones_refuse() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let empty_same = scene(vec![]);
+    let mut empty_unnamed = scene(vec![]);
+    empty_unnamed.target.as_mut().expect("target").data_addr = 0;
+    let mut no_effective_same = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    no_effective_same.draws[0]
+        .gxp
+        .as_mut()
+        .expect("gxp")
+        .index_count = 0;
+    for chain in [
+        vec![empty_same.clone(), red.clone()],
+        vec![red.clone(), empty_same.clone()],
+        vec![red.clone(), empty_same.clone(), empty_unnamed.clone()],
+        vec![red.clone(), no_effective_same.clone()],
+    ] {
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &chain, clear, 16)
+                .expect("exact-skip chain"),
+        );
+        assert_eq!(targets.len(), 1, "only the drawn pass returns a target");
+        assert_eq!(targets[0].data_addr, 0x1000);
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|texel| texel == [255, 0, 0, 255]),
+            "the drawn picture stands whole: {:?}",
+            &targets[0].rgba[..16]
+        );
+    }
+    // The shape judgement itself skips the exact passes:
+    // no binding or surface of theirs is judged.
+    assert_eq!(
+        chain_shape(&[empty_same.clone(), red.clone(), no_effective_same.clone()]),
+        Ok(())
+    );
+    let mut empty_other = scene(vec![]);
+    empty_other.target.as_mut().expect("target").data_addr = 0x3000;
+    let mut storing_skip = no_effective_same.clone();
+    storing_skip.depth_addr = 0x9000;
+    storing_skip.zls_control = 0x4;
+    let mut unnamed_drawn = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    unnamed_drawn.target.as_mut().expect("target").data_addr = 0;
+    for chain in [
+        vec![red.clone(), empty_other],
+        vec![red.clone(), storing_skip],
+        vec![red.clone(), unnamed_drawn],
+        vec![empty_same],
+    ] {
+        assert_eq!(
+            renderer
+                .draw_chain(&device, &chain, clear, 16)
+                .expect("refused chain"),
+            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+            "inexact skip refuses whole"
+        );
+    }
+}

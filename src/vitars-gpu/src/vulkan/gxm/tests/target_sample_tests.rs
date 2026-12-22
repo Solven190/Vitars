@@ -96,13 +96,11 @@ fn chain_shape_and_substitution_are_exact() {
         false
     ));
     // An empty intermediate pass leaves its surface untouched on
-    // hardware; clearing it here would invent pixels.
+    // hardware; the chain skips it exactly rather than
+    // clearing it and inventing pixels.
     let mut empty = scene(vec![]);
     empty.target.as_mut().expect("target").data_addr = 0x3000;
-    assert_eq!(
-        chain_shape(&[empty, first.clone()]),
-        Err(IneligibleReason::ChainShape)
-    );
+    assert_eq!(chain_shape(&[empty, first.clone()]), Ok(()));
     // Sampling the earlier target substitutes an exact
     // spelling of it - the whole surface or a window of it.
     // Written guest bytes do not refuse: the earlier pass
@@ -364,14 +362,13 @@ fn chain_shape_and_substitution_are_exact() {
             Err(IneligibleReason::Texture)
         );
     }
-    // A scene whose draws all skip is exactly its clear and is
-    // never drawn or written back as a target.
+    // A scene whose draws all skip paints nothing and, with
+    // no depth store to lose, skips exactly in a chain; it
+    // is never drawn or written back as a target. Presenting
+    // it alone is the submit gate's refusal, not the shape's.
     let mut skipped = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     skipped.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
-    assert_eq!(
-        chain_shape(&[skipped]),
-        Err(IneligibleReason::ChainShape)
-    );
+    assert_eq!(chain_shape(&[skipped]), Ok(()));
     // The live builder leaves the fixed-function count at zero
     // for shader draws; the GXP count is the draw's own.
     assert_eq!(effective_index_count(&first.draws[0]), 3);
