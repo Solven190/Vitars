@@ -36,26 +36,19 @@ pub struct Stage {
     bind: wgpu::BindGroup,
 }
 
-const SHADER: &str = r#"
-struct U { src: vec2<f32>, dst: vec2<f32>, org: vec2<f32>, mode: vec2<f32> };
-@group(0) @binding(0) var img: texture_2d<f32>;
-@group(0) @binding(1) var smp: sampler;
-@group(0) @binding(2) var<uniform> u: U;
-
-@vertex
-fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
-  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-}
-
-
+/// The present-filter helpers (FXAA and FSR over `tex`/`samp`) both present
+/// paths sample with, spelled once: a macro because `concat!` takes only
+/// literals, so each path splices this exact text into its own shader.
+macro_rules! present_filter_wgsl {
+    () => {
+        r#"
 fn present_luma(c: vec3<f32>) -> f32 {
   return dot(c, vec3<f32>(0.299, 0.587, 0.114));
 }
 
 fn present_tap(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
   let q = clamp(p, vec2<f32>(0.5), src - vec2<f32>(0.5));
-  return textureSampleLevel(img, smp, q / src, 0.0);
+  return textureSampleLevel(tex, samp, q / src, 0.0);
 }
 
 // FXAA over the source picture: luma edge search along the
@@ -170,7 +163,27 @@ fn present_fsr(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
   col = clamp(col + (c.rgb - cross.rgb) * amp, lo, hi);
   return vec4<f32>(col, c.a);
 }
+"#
+    };
+}
+pub(crate) use present_filter_wgsl;
 
+const SHADER: &str = concat!(
+    r#"
+struct U { src: vec2<f32>, dst: vec2<f32>, org: vec2<f32>, mode: vec2<f32> };
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var samp: sampler;
+@group(0) @binding(2) var<uniform> u: U;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+  return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+"#,
+    present_filter_wgsl!(),
+    r#"
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   // Source texels per output pixel, per axis.
@@ -199,9 +212,10 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   } else if (u.mode.x > 0.5) {
     uv = t / u.src;
   }
-  return textureSampleLevel(img, smp, uv, 0.0);
+  return textureSampleLevel(tex, samp, uv, 0.0);
 }
-"#;
+"#
+);
 
 impl Scaler {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Scaler {
