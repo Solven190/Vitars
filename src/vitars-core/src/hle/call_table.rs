@@ -131,43 +131,6 @@ pub fn record_ret(frame: u64, func_nid: u32, thid: i32, lr: u32, r0: u32) {
     r.ret = Some(r0);
 }
 
-/// `[trace]` hits (block tracer, store watch log) kept for the diagnostics panel, so they can
-/// be read off a device whose worker consoles are not forwarded. Capped; the first ones kept.
-pub const TRACE_HITS_CAP: usize = 600;
-static TRACE_HITS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-static TRACE_HITS_DROPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub fn note_trace_hit(line: &str) {
-    if let Ok(mut v) = TRACE_HITS.lock()
-        && v.len() < TRACE_HITS_CAP
-    {
-        // Runs of padding in the register dump carry nothing.
-        v.push(line.split_whitespace().collect::<Vec<_>>().join(" "));
-        return;
-    }
-    TRACE_HITS_DROPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// The kept trace hits as panel text, or empty when there are none.
-pub fn trace_hits_report() -> String {
-    let Ok(v) = TRACE_HITS.lock() else {
-        return String::new();
-    };
-    if v.is_empty() {
-        return String::new();
-    }
-    let mut s = format!(
-        "{} trace hit(s) (cap {TRACE_HITS_CAP}; {} more not kept), in order:\n",
-        v.len(),
-        TRACE_HITS_DROPPED.load(std::sync::atomic::Ordering::Relaxed)
-    );
-    for l in v.iter() {
-        s.push_str(l);
-        s.push('\n');
-    }
-    s
-}
-
 /// The table as panel text, first-seen order, or empty when nothing was recorded.
 pub fn report() -> String {
     let Ok(g) = TABLE.lock() else {
