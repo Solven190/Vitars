@@ -470,62 +470,10 @@ pub(super) fn layout_of(d: &Draw) -> Layout {
     }
 }
 
-/// Decode an IEEE-754 half-float (F16) to f32.
-pub fn half_to_f32(h: u16) -> f32 {
-    let sign = (h >> 15) & 1;
-    let exp = ((h >> 10) & 0x1f) as i32;
-    let mant = (h & 0x3ff) as f32;
-    let v = if exp == 0 {
-        mant * 2f32.powi(-24)
-    } else if exp == 0x1f {
-        if h & 0x3ff == 0 {
-            f32::INFINITY
-        } else {
-            f32::NAN
-        }
-    } else {
-        (mant / 1024.0 + 1.0) * 2f32.powi(exp - 15)
-    };
-    if sign == 1 { -v } else { v }
-}
-
-/// Encode an f32 as an IEEE-754 half-float (F16), round-to-nearest-even, with overflow
-/// saturating to infinity and underflow going through the subnormal range.
-///
-/// The inverse of [`half_to_f32`], and needed wherever the GUEST hands over a float that the
-/// hardware stores at half width - `sceGxmSetUniformDataF` writing an F16-declared uniform is
-/// the case that matters: the shader reads that register back as two packed halves.
-pub fn f32_to_half(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-    if exp == 0xff {
-        // Inf/NaN. A NaN must stay a NaN, so keep a non-zero mantissa.
-        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
-    }
-    let e = exp - 127 + 15;
-    if e >= 0x1f {
-        return sign | 0x7c00; // overflows the half range
-    }
-    if e <= 0 {
-        // Subnormal (or zero): shift the implicit leading 1 into the mantissa.
-        if e < -10 {
-            return sign;
-        }
-        let m = mant | 0x0080_0000;
-        let shift = (14 - e) as u32;
-        let half = m >> shift;
-        // Round to nearest, ties to even, on the bit shifted out.
-        let round = u32::from(
-            (m >> (shift - 1)) & 1 == 1 && (m & ((1 << (shift - 1)) - 1) != 0 || half & 1 == 1),
-        );
-        return sign | (half + round) as u16;
-    }
-    let half = ((e as u32) << 10) | (mant >> 13);
-    let round = u32::from(mant & 0x1000 != 0 && (mant & 0x0fff != 0 || half & 1 == 1));
-    sign | (half + round) as u16
-}
+// Half-float conversion is vitars-platform's, shared with the GPU seam;
+// re-exported so this module's callers (vertex decode, texture decode,
+// F16 uniform writes) keep their paths.
+pub use vitars_platform::gpu::{f32_to_half, half_to_f32};
 
 /// Multiply column-major 4x4 `m` by the column vector `(x, y, z, 1)`.
 pub(super) fn transform(m: &[f32; 16], x: f32, y: f32, z: f32) -> [f32; 4] {
