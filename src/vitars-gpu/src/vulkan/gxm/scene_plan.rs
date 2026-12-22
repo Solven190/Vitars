@@ -114,6 +114,96 @@ fn convert_dedup_hash(
     hasher.finish()
 }
 
+/// The viewport and scissor one draw state spells, or
+/// `None` for a degenerate guest viewport: the shared
+/// helper returns `None` both for the whole target and
+/// for a degenerate rectangle, and only the former may
+/// become fullscreen. Both are guest-extent rectangles,
+/// judged against the guest extent and scaled whole
+/// onto a scaled pass. Computed on a draw-state miss
+/// and held in the entry; the refusal a `None` earns
+/// still lands where it always did, at the draw's end.
+fn planned_state_viewport(
+    gxp: &GxpRecompile,
+    draw: &GxmDraw,
+    planned: &PlannedScene,
+) -> Option<(vk::Viewport, vk::Rect2D)> {
+    let guest_width = planned.width / planned.scale;
+    let guest_height = planned.height / planned.scale;
+    let (vx, vy, vw, vh) = match planned_viewport(gxp, guest_width, guest_height) {
+        Some((x, y, w, h)) => {
+            let scale = planned.scale as f32;
+            (x * scale, y * scale, w * scale, h * scale)
+        }
+        None => return None,
+    };
+    let viewport = vk::Viewport {
+        x: vx,
+        y: vy,
+        width: vw,
+        height: vh,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    };
+    let scissor = match draw.region_clip.rect_in(guest_width, guest_height) {
+        Some((x, y, w, h)) => vk::Rect2D {
+            offset: vk::Offset2D {
+                x: (x * planned.scale) as i32,
+                y: (y * planned.scale) as i32,
+            },
+            extent: vk::Extent2D {
+                width: w * planned.scale,
+                height: h * planned.scale,
+            },
+        },
+        None => vk::Rect2D {
+            offset: vk::Offset2D { x: 0, y: 0 },
+            extent: vk::Extent2D {
+                width: planned.width,
+                height: planned.height,
+            },
+        },
+    };
+    Some((viewport, scissor))
+}
+
+/// The first twelve depth-block words one draw state
+/// spells: the scene depth mapping, the sign and depth
+/// fit placeholders `plan_scene` patches the measured
+/// verdict into, the viewport depth mapping, its y
+/// sense and the disabled-viewport window. The texture
+/// biases after them are the draw's bindings and spell
+/// per draw.
+fn depth_block_head(
+    scene: &RenderScene,
+    gxp: &GxpRecompile,
+    planned: &PlannedScene,
+    pair_key: u64,
+) -> [u32; 12] {
+    let (z_scale, z_offset) = gxm_viewport_depth(&gxp.viewport, pair_key);
+    let y_sense = if gxp.viewport[3] > 0.0 { -1.0 } else { 1.0 };
+    let window = if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED {
+        [1.0, 2.0 / planned.width as f32, 2.0 / planned.height as f32]
+    } else {
+        [0.0; 3]
+    };
+    [
+        scene.depth_min,
+        scene.depth_scale,
+        1.0,
+        3.0,
+        DEPTH_FIT_RECIP_W.0,
+        DEPTH_FIT_RECIP_W.1,
+        z_scale,
+        z_offset,
+        y_sense,
+        window[0],
+        window[1],
+        window[2],
+    ]
+    .map(f32::to_bits)
+}
+
 /// Repack guest vertices into `dst`, one vec4 a linked
 /// attribute: the guest lane where bound, the linker's
 /// surplus fill above its component count, and a zero
@@ -753,6 +843,42 @@ impl GxmSceneRenderer {
         // under a scene being planned, and reading it takes
         // the knob lock every time.
         let anisotropy = device.sampler_anisotropy();
+        // The scene-constant half of every draw-state
+        // key, judged once: a repeated draw state in
+        // this scene then skips the link, layout and
+        // pipeline selection its first spelling ran.
+        let state_scene = DrawStateScene {
+            colour: planned.colour,
+            alpha_single: scene
+                .target
+                .as_ref()
+                .is_some_and(|target| planned.colour.alpha_single(target)),
+            samples: planned.samples,
+            depth_only: planned.depth_only,
+            dest_input: planned.dest_input,
+            depth_format,
+            render_pass: render_pass.as_raw(),
+            width: planned.width,
+            height: planned.height,
+            scale: planned.scale,
+            depth_min_bits: scene.depth_min.to_bits(),
+            depth_scale_bits: scene.depth_scale.to_bits(),
+            colour_features: device.format_features(planned.colour.format()).as_raw(),
+            dual_src_blend: device.dual_src_blend(),
+            depth_clamp: device.depth_clamp(),
+            shader_float16: device.shader_float16(),
+            sample_rate_shading: device.sample_rate_shading(),
+            limits: [
+                limits.max_vertex_input_attributes,
+                limits.max_per_stage_descriptor_samplers,
+                limits.max_per_stage_descriptor_sampled_images,
+                limits.max_descriptor_set_samplers,
+                limits.max_descriptor_set_sampled_images,
+                limits.max_per_stage_descriptor_uniform_buffers,
+                limits.max_descriptor_set_uniform_buffers,
+            ],
+        };
+        let mut draw_state = std::mem::take(&mut self.state.spares.draw_state);
 
         let mut drawn = DrawnRects::default();
         for (draw_index, draw) in scene.draws.iter().enumerate() {
@@ -774,6 +900,8 @@ impl GxmSceneRenderer {
                 &mut planned,
                 &mut dedup,
                 &drawn,
+                state_scene,
+                &mut draw_state,
             )?
             else {
                 // No whole primitive: the draw paints
@@ -806,6 +934,8 @@ impl GxmSceneRenderer {
         }
         dedup.clear();
         self.state.spares.dedup = dedup;
+        draw_state.clear();
+        self.state.spares.draw_state = draw_state;
         Ok(planned)
     }
 
@@ -826,6 +956,8 @@ impl GxmSceneRenderer {
         planned: &mut PlannedScene,
         dedup: &mut TextureDedup,
         drawn: &DrawnRects,
+        state_scene: DrawStateScene,
+        draw_state: &mut DrawStateCache,
     ) -> PlanResult<Option<PlannedDraw>> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return refuse(IneligibleReason::DrawWithoutGxp);
@@ -856,308 +988,93 @@ impl GxmSceneRenderer {
             let (key, detail) = store_window_detail(&gxp.frag_store_windows, &linked);
             return refuse_detail_keyed(IneligibleReason::StoreWindow, key, || detail);
         }
-        if !matches!(gxp.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000)
-            && cull_flags(effective_cull_mode(&draw.space, gxp.cull_mode)).is_none()
-        {
-            return refuse_detail(
-                IneligibleReason::BlendState,
-                format!("cull mode {}", gxp.cull_mode),
-            );
-        }
-        if !has_stencil(depth_format) && !stencil_is_default(&gxp.stencil, gxp.two_sided) {
-            return refuse(IneligibleReason::StencilState);
-        }
-
-        let alpha_single = scene
-            .target
-            .as_ref()
-            .is_some_and(|target| planned.colour.alpha_single(target));
-        let colour_masked_off = if gxp.fragment_program_enabled {
-            colour_write_mask(gxp.blend_state[0], true).is_empty()
-        } else {
-            true
-        };
-        // The recovered-blend lowering is pushed into the
-        // shader crate from its knob, as the wgpu pipeline
-        // builder does before linking.
-        let _ = crate::gpu_state::gxp_dest_blend_lowering();
-        // Judged once per draw: the link options and the pair
-        // key both read it, and each judgement takes memo locks.
-        let dual_source = draw_dual_source(gxp);
-        let linked = match vitars_shader::link_programs_memo_arc(
-            &gxp.vprog,
-            &gxp.fprog,
-            vitars_shader::LinkOptions {
-                // As the wgpu chain asks: a linear destination
-                // read blends from the second source in the
-                // ROP, with no pass split or attachment copy.
-                // A raw64 target cannot blend, so it keeps
-                // the copy.
-                dual_source: device.dual_src_blend()
-                    && planned.colour != ColourKind::Raw64
-                    && dual_source,
-                raw_units: 0,
-                raw64_output: planned.colour == ColourKind::Raw64,
-                dest_multisampled: planned.samples > 1 && fragment_reads_dest(&gxp.fprog),
-                guest_attrs: Vec::new(),
-                colour_output_masked_off: colour_masked_off,
-                alpha_to_red: alpha_single,
-                patched_against: (!gxp.fprog_patched_vprog.is_empty())
-                    .then(|| gxp.fprog_patched_vprog.clone()),
-            },
-        ) {
-            Ok(linked) => linked,
-            // The link error names the exact gap (the blocked
-            // instruction, the unfed register); discarding it
-            // left a whole-frame software fallback unexplained.
-            Err(error) => {
-                return refuse_detail(
-                    IneligibleReason::LinkFailed,
-                    format!("link failed: {error}"),
-                );
+        // The draw-state cache: a state this scene has
+        // already planned answers whole - pipeline,
+        // linked module, attribute lists, viewport,
+        // scissor and depth head - and only the per-draw
+        // geometry, uniforms, windows and textures plan
+        // again. The key is every field the miss below
+        // reads through pipeline selection; see
+        // `DrawStateKey`. The dual-source verdict rides
+        // the entry, proved false by a fragment with no
+        // plan and read from the gate bytes otherwise.
+        let mut dual_source = None;
+        let mut hit = None;
+        for &candidate in draw_state.candidates(DrawStateKey::hash_of(draw, gxp)) {
+            let entry = &draw_state.entries[candidate];
+            if !entry.key.matches(draw, gxp, state_scene) {
+                continue;
             }
+            let dual = if entry.dual_possible {
+                *dual_source.get_or_insert_with(|| draw_dual_source(gxp))
+            } else {
+                false
+            };
+            if dual == entry.dual_source {
+                dual_source = Some(dual);
+                hit = Some(candidate);
+                break;
+            }
+        }
+        let PlannedDrawState {
+            linked,
+            mut guest_attrs,
+            layout_key,
+            pipeline,
+            pair_key,
+            viewport,
+            stencil_refs,
+            viewport_enabled,
+            needs_dest,
+            depth_head,
+            packed_stride,
+        } = if let Some(candidate) = hit {
+            self.state.draw_state_hits += 1;
+            let entry = &draw_state.entries[candidate];
+            // The pipeline hit the selection would have
+            // counted, and its eviction tick, exactly as
+            // `pipeline` counts a hit.
+            self.state.cache_tick += 1;
+            self.state.pipelines[entry.state.pipeline].last_used = self.state.cache_tick;
+            self.state.pipe_stats.hits += 1;
+            let mut guest_attrs = std::mem::take(&mut self.state.spares.guest_attrs);
+            guest_attrs.extend_from_slice(&entry.state.guest_attrs);
+            let mut layout_key = std::mem::take(&mut self.state.spares.layout_key);
+            layout_key.extend_from_slice(&entry.state.layout_key);
+            PlannedDrawState {
+                linked: entry.state.linked.clone(),
+                guest_attrs,
+                layout_key,
+                pipeline: entry.state.pipeline,
+                pair_key: entry.state.pair_key,
+                viewport: entry.state.viewport,
+                stencil_refs: entry.state.stencil_refs,
+                viewport_enabled: entry.state.viewport_enabled,
+                needs_dest: entry.state.needs_dest,
+                depth_head: entry.state.depth_head,
+                packed_stride: entry.state.packed_stride,
+            }
+        } else {
+            self.state.draw_state_misses += 1;
+            self.plan_draw_state(
+                device,
+                scene,
+                draw,
+                gxp,
+                depth_format,
+                render_pass,
+                limits,
+                planned,
+                state_scene,
+                DrawStateKey::of(draw, gxp, state_scene),
+                dual_source,
+                draw_state,
+            )?
         };
-        // A module linked for the native f16 arm refuses on
-        // a device without the feature rather than failing
-        // shader creation; the memo keys on the arm, so
-        // this only fires if the arm changed under us.
-        if !device.shader_float16() && linked.wgsl.contains("enable f16") {
-            return refuse_detail(IneligibleReason::LinkFailed, "linked module enables f16".to_string());
-        }
-        // Judged after the link, where a dual-source or
-        // recovered dest blend replacing the guest equations
-        // is known: only an equation the pipeline blends
-        // with can refuse for an unspellable factor.
-        if !guest_blend_state_spellable(
-            gxp.blend_state,
-            gxp.fragment_program_enabled,
-            planned.colour == ColourKind::Raw64,
-            alpha_single,
-            linked.dual_source,
-            linked.dest_blend.is_some(),
-        ) {
-            return refuse_detail(IneligibleReason::BlendState, format!("blend state {:?}", gxp.blend_state));
-        }
-        // A destination read the dual-source lowering did
-        // not take is served by an attachment copy bound at
-        // set 3 binding 1, split from the pass before the
-        // draw, exactly as the wgpu chain serves it; a
-        // recovered ALU blend blends through the pipeline.
-        // A depth-only pass has no colour attachment for
-        // a destination read to name, in place or copied.
-        if planned.depth_only && linked.reads_dest_color {
-            return refuse_detail(
-                IneligibleReason::DestinationBlend,
-                "depth-only draw reads the destination colour".to_string(),
-            );
-        }
-        if linked.dual_source && !device.dual_src_blend() {
-            return refuse_detail(
-                IneligibleReason::DestinationBlend,
-                "linked module lowered to dual-source on a device without it".to_string(),
-            );
-        }
-        // A multisampled destination read names its sample
-        // index, so it shades per sample; without the
-        // feature every sample would read the same texel.
-        if planned.samples > 1
-            && linked.reads_dest_color
-            && !linked.dual_source
-            && !device.sample_rate_shading()
-        {
-            return refuse_detail(
-                IneligibleReason::DestinationBlend,
-                "multisampled destination read needs sample-rate shading".to_string(),
-            );
-        }
-        if linked.reads_dest_color
-            && !planned.dest_input
-            && !device.format_features(planned.colour.format()).contains(
-                vk::FormatFeatureFlags::SAMPLED_IMAGE
-                    | vk::FormatFeatureFlags::TRANSFER_DST
-                    | vk::FormatFeatureFlags::TRANSFER_SRC,
-            )
-        {
-            return refuse_detail(
-                IneligibleReason::DestinationBlend,
-                format!(
-                    "colour format {:?} cannot be sampled and copied for a destination read",
-                    planned.colour.format()
-                ),
-            );
-        }
-        if !gxp.frag_store_windows.is_empty()
-            || !linked.fragment_bindings.store_windows.is_empty()
-        {
-            let (key, detail) = store_window_detail(
-                &gxp.frag_store_windows,
-                &linked.fragment_bindings.store_windows,
-            );
-            return refuse_detail_keyed(IneligibleReason::StoreWindow, key, || detail);
-        }
-        // Memory windows bind below, once the pipeline key
-        // names them; a capture/link count disagreement or a
-        // window over this scene's own surfaces refuses there
-        // with the exact shape. A window the link does not
-        // declare is not read, as on the wgpu chain.
         let mem_specs = [
             &linked.vertex_bindings.mem_windows,
             &linked.fragment_bindings.mem_windows,
         ];
-        let mem_captured = [&gxp.mem_windows, &gxp.frag_mem_windows];
-        for (stage, (spec, captured)) in mem_specs.iter().zip(mem_captured).enumerate() {
-            if !spec.is_empty() && spec.len() != captured.len() {
-            return refuse_detail(IneligibleReason::MemoryWindow, format!(
-                        "stage {stage} link declares {} window(s), capture carried {}",
-                        spec.len(),
-                        captured.len()
-                    ));
-            }
-        }
-
-        // Vertex layout: every linked attribute fed by the guest
-        // attribute at its base lane, repacked to vec4<f32> with the
-        // linker's surplus fill above the guest's component count.
-        // Recycled buffers: a cache hit returns these
-        // allocations, so a steady frame allocates none.
-        let mut vertex_layout = std::mem::take(&mut self.state.spares.vertex_layout);
-        vertex_layout.reserve(linked.vertex_bindings.attributes.len());
-        let mut guest_attrs = std::mem::take(&mut self.state.spares.guest_attrs);
-        guest_attrs.reserve(linked.vertex_bindings.attributes.len());
-        for attr in &linked.vertex_bindings.attributes {
-            // An integer-fetched attribute repacks through the
-            // float seam exactly (plain integer formats top out
-            // at 65535, exact in f32), and two attributes may
-            // read one guest lane; neither refuses the scene.
-            if attr.location >= limits.max_vertex_input_attributes {
-                return refuse(IneligibleReason::Attribute);
-            }
-            // An attribute the guest never bound reads its
-            // fill on every lane; an overhanging or over-wide
-            // binding clamps and zero-fills through the
-            // bounds-safe component read, as on the wgpu chain.
-            let guest = gxp
-                .attributes
-                .iter()
-                .find(|g| g.reg_index as u32 == attr.base_lane)
-                .copied();
-            if let Some(guest) = guest
-                && !matches!(guest.gxm_format, 0..=10)
-            {
-                return refuse(IneligibleReason::Attribute);
-            }
-            let fill: [f32; 4] =
-                std::array::from_fn(|c| attr_fill(c, attr.surplus_fill[c].value()));
-            vertex_layout.push((
-                attr.location,
-                attr.base_lane,
-                guest.map_or(9, |g| g.gxm_format),
-                guest.map_or(0, |g| g.components.min(4)),
-                fill.map(f32::to_bits),
-            ));
-            guest_attrs.push((guest, fill));
-        }
-        if vertex_layout.len() as u32 > limits.max_vertex_input_attributes {
-            return refuse(IneligibleReason::ResourceLimit);
-        }
-
-        // Samplers: 2D and cube, each unit bound exactly once.
-        // A three-coordinate binding the container does not
-        // declare cube is a volume texture, which this slice
-        // does not upload, and a raw binding reads words no
-        // sampled image here spells.
-        // The key's unit lists are built directly; the
-        // texture loop below reads unit and cube-ness from
-        // the linked bindings again rather than a second
-        // pair of per-draw vectors naming the same slots.
-        let mut sampler_units = std::mem::take(&mut self.state.spares.sampler_units);
-        sampler_units.reserve(linked.fragment_bindings.samplers.len());
-        for binding in &linked.fragment_bindings.samplers {
-            // Two bindings may name one unit; each slot binds
-            // that unit's texture, as on the wgpu chain.
-            if binding.raw || (binding.coords >= 3 && !binding.cube) {
-                note_texture_refusal(format!(
-                    "binding unit {} raw {} coords {} cube {}",
-                    binding.unit, binding.raw, binding.coords, binding.cube
-                ));
-                return Err(IneligibleReason::Texture.into());
-            }
-            sampler_units.push(binding.unit);
-        }
-        let mut vertex_sampler_units =
-            std::mem::take(&mut self.state.spares.vertex_sampler_units);
-        vertex_sampler_units.reserve(linked.vertex_bindings.samplers.len());
-        for binding in &linked.vertex_bindings.samplers {
-            if binding.raw || (binding.coords >= 3 && !binding.cube) {
-                return refuse_detail(
-                    IneligibleReason::VertexSampler,
-                    format!(
-                        "binding unit {} raw {} coords {} cube {}",
-                        binding.unit, binding.raw, binding.coords, binding.cube
-                    ),
-                );
-            }
-            vertex_sampler_units.push(binding.unit);
-        }
-        let sampler_total = sampler_units.len() + vertex_sampler_units.len();
-        if sampler_units.len() as u32 > limits.max_per_stage_descriptor_samplers
-            || vertex_sampler_units.len() as u32 > limits.max_per_stage_descriptor_samplers
-            || sampler_units.len() as u32 > limits.max_per_stage_descriptor_sampled_images
-            || vertex_sampler_units.len() as u32 > limits.max_per_stage_descriptor_sampled_images
-            || sampler_total as u32 > limits.max_descriptor_set_samplers
-            || sampler_total as u32 > limits.max_descriptor_set_sampled_images
-            || limits.max_per_stage_descriptor_uniform_buffers < 2
-            || limits.max_descriptor_set_uniform_buffers < 1
-        {
-            return refuse_detail(IneligibleReason::ResourceLimit, format!(
-                    "samplers fragment {} vertex {} per-stage {} set {}",
-                    sampler_units.len(),
-                    vertex_sampler_units.len(),
-                    limits.max_per_stage_descriptor_samplers,
-                    limits.max_descriptor_set_samplers
-                ));
-        }
-
-        let key = PipelineKey {
-            vprog: gxp.vprog.clone(),
-            fprog: gxp.fprog.clone(),
-            patched: gxp.fprog_patched_vprog.clone(),
-            colour_masked_off,
-            vertex_layout,
-            // The programs in the key already state each unit's
-            // dimension; the layout names units alone.
-            sampler_units,
-            vertex_sampler_units,
-            mem_windows: mem_specs.map(|spec| {
-                (!spec.is_empty()).then(|| vitars_shader::module::mem_window_storage(spec))
-            }),
-            vsa_lanes: linked.vertex_bindings.sa_lane_count,
-            fsa_lanes: linked.fragment_bindings.sa_lane_count,
-            blend_state: gxp.blend_state,
-            fragment_program_enabled: gxp.fragment_program_enabled,
-            depth_write: gxp.depth_write,
-            depth_func: gxp.depth_func,
-            depth_bias: gxp.depth_bias,
-            cull_mode: effective_cull_mode(&draw.space, gxp.cull_mode),
-            stencil: gxp.stencil,
-            two_sided: gxp.two_sided,
-            depth_format,
-            colour: planned.colour,
-            alpha_single,
-            samples: planned.samples,
-            needs_dest: linked.reads_dest_color,
-            dest_input: planned.dest_input,
-            dual_source: linked.dual_source,
-            dest_blend: linked.dest_blend,
-            primitive: gxp.primitive,
-            depth_clamp: device.depth_clamp(),
-            depth_only: planned.depth_only,
-        };
-        let pipeline_started = std::time::Instant::now();
-        let pipeline = self.pipeline(device, key, &linked, gxp, render_pass);
-        self.state.plan_split.pipeline += pipeline_started.elapsed();
-        let pipeline = pipeline?;
-
         // Vertices, repacked.
         let guest_stride = gxp.vertex_stride as usize;
         if guest_stride == 0 {
@@ -1168,7 +1085,6 @@ impl GxmSceneRenderer {
         // recording binds the arena base and spells the
         // placement as a whole-row `vertexOffset` instead
         // of rebinding per draw; the pad is under one row.
-        let packed_stride = (guest_attrs.len() as u32 * 16).max(16);
         if packed_stride > limits.max_vertex_input_binding_stride
             || packed_stride - 16 > limits.max_vertex_input_attribute_offset
         {
@@ -1178,16 +1094,6 @@ impl GxmSceneRenderer {
             .checked_mul(packed_stride as usize)
             .filter(|len| *len <= u32::MAX as usize)
             .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
-        let mut layout_key = std::mem::take(&mut self.state.spares.layout_key);
-        layout_key.reserve(guest_attrs.len());
-        layout_key.extend(guest_attrs.iter().map(|(guest, fill)| {
-            (
-                guest.map_or(0, |guest| guest.offset as u32),
-                guest.map_or(9, |guest| guest.gxm_format),
-                guest.map_or(0, |guest| guest.components),
-                fill.map(f32::to_bits),
-            )
-        }));
         // Identity first: a cache hit binds resident or
         // copies once into the arena, a second sighting
         // builds and inserts, and a first sighting - the
@@ -1621,50 +1527,24 @@ impl GxmSceneRenderer {
                 },
             ));
         }
-        let pair_key = self.state.clip.pair_key(gxp, dual_source);
-        // Sign and depth fit are placeholders until `plan_scene`
-        // patches the measured verdict in.
-        let sign = 1.0f32;
-        let depth_fit = DEPTH_FIT_RECIP_W;
-        let (z_scale, z_offset) = gxm_viewport_depth(&gxp.viewport, pair_key);
-        let y_sense = if gxp.viewport[3] > 0.0 { -1.0 } else { 1.0 };
-        let window = if gxp.viewport_enable == SCE_GXM_VIEWPORT_DISABLED {
-            [1.0, 2.0 / planned.width as f32, 2.0 / planned.height as f32]
-        } else {
-            [0.0; 3]
-        };
-        let mut tex_bias = [0f32; 16];
+        // The depth block's head is the draw state's,
+        // cached with it; the texture biases are this
+        // draw's bindings and spell per draw.
+        let mut words = [0u32; 28];
+        words[..12].copy_from_slice(&depth_head);
         for bound in gxp.textures.iter() {
-            if let Some(slot) = tex_bias.get_mut(bound.unit as usize) {
-                *slot = bound.lod_bias;
+            if let Some(slot) = words[12..].get_mut(bound.unit as usize) {
+                *slot = bound.lod_bias.to_bits();
             }
         }
-        let depth_words = [
-            scene.depth_min,
-            scene.depth_scale,
-            sign,
-            3.0,
-            depth_fit.0,
-            depth_fit.1,
-            z_scale,
-            z_offset,
-            y_sense,
-            window[0],
-            window[1],
-            window[2],
-        ];
         // Identical depth blocks bind one placement, as
         // SA banks do; the key carries the pair and
         // viewport verdict the clip patch reads, so a
         // shared block patches to one sign exact.
-        let mut words = [0u32; 28];
-        for (slot, word) in words.iter_mut().zip(depth_words.into_iter().chain(tex_bias)) {
-            *slot = word.to_bits();
-        }
         let depth_key = DepthBlockKey {
             words,
             pair_key,
-            viewport_enabled: gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED,
+            viewport_enabled,
         };
         let depth_block_offset = match planned.depth_blocks.get(&depth_key) {
             Some(offset) => {
@@ -1806,46 +1686,12 @@ impl GxmSceneRenderer {
         }
         }
 
-        // Viewport and scissor from the shared guest conventions. The
-        // shared helper returns None both for the whole target and for
-        // a degenerate rectangle; only the former may become fullscreen.
-        // Both are guest-extent rectangles, judged against the guest
-        // extent and scaled whole onto a scaled pass.
-        let guest_width = planned.width / planned.scale;
-        let guest_height = planned.height / planned.scale;
-        let (vx, vy, vw, vh) = match planned_viewport(gxp, guest_width, guest_height) {
-            Some((x, y, w, h)) => {
-                let scale = planned.scale as f32;
-                (x * scale, y * scale, w * scale, h * scale)
-            }
-            None => return refuse(IneligibleReason::Viewport),
-        };
-        let viewport = vk::Viewport {
-            x: vx,
-            y: vy,
-            width: vw,
-            height: vh,
-            min_depth: 0.0,
-            max_depth: 1.0,
-        };
-        let scissor = match draw.region_clip.rect_in(guest_width, guest_height) {
-            Some((x, y, w, h)) => vk::Rect2D {
-                offset: vk::Offset2D {
-                    x: (x * planned.scale) as i32,
-                    y: (y * planned.scale) as i32,
-                },
-                extent: vk::Extent2D {
-                    width: w * planned.scale,
-                    height: h * planned.scale,
-                },
-            },
-            None => vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: vk::Extent2D {
-                    width: planned.width,
-                    height: planned.height,
-                },
-            },
+        // The viewport and scissor are the draw
+        // state's, cached with it; a degenerate
+        // rectangle refuses here, where a miss refused,
+        // after geometry and textures planned.
+        let Some((viewport, scissor)) = viewport else {
+            return refuse(IneligibleReason::Viewport);
         };
 
         Ok(Some(PlannedDraw {
@@ -1865,20 +1711,386 @@ impl GxmSceneRenderer {
             textures,
             viewport,
             scissor,
-            stencil_refs: (
-                gxp.stencil[6] & 0xff,
-                if gxp.two_sided {
-                    gxp.stencil[13] & 0xff
-                } else {
-                    gxp.stencil[6] & 0xff
-                },
-            ),
+            stencil_refs,
             depth_block_offset,
             pair_key,
-            viewport_enabled: gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED,
-            needs_dest: linked.reads_dest_color,
+            viewport_enabled,
+            needs_dest,
             self_refills,
         }))
+    }
+
+    /// Plan one draw state whole, on a cache miss:
+    /// every gate, the link, the attribute and sampler
+    /// lists and pipeline selection, in the order they
+    /// always ran, then hold the result in the scene's
+    /// draw-state cache for the next draw of the state.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_draw_state(
+        &mut self,
+        device: &Device,
+        scene: &RenderScene,
+        draw: &GxmDraw,
+        gxp: &GxpRecompile,
+        depth_format: vk::Format,
+        render_pass: vk::RenderPass,
+        limits: &vk::PhysicalDeviceLimits,
+        planned: &PlannedScene,
+        state_scene: DrawStateScene,
+        key: DrawStateKey,
+        dual_source: Option<bool>,
+        draw_state: &mut DrawStateCache,
+    ) -> PlanResult<PlannedDrawState> {
+        if !matches!(gxp.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000)
+            && cull_flags(effective_cull_mode(&draw.space, gxp.cull_mode)).is_none()
+        {
+            return refuse_detail(
+                IneligibleReason::BlendState,
+                format!("cull mode {}", gxp.cull_mode),
+            );
+        }
+        if !has_stencil(depth_format) && !stencil_is_default(&gxp.stencil, gxp.two_sided) {
+            return refuse(IneligibleReason::StencilState);
+        }
+
+        let alpha_single = state_scene.alpha_single;
+        let colour_masked_off = key.colour_masked_off;
+        // The recovered-blend lowering is pushed into the
+        // shader crate from its knob, as the wgpu pipeline
+        // builder does before linking.
+        let _ = crate::gpu_state::gxp_dest_blend_lowering();
+        // Judged once per draw: the link options and the pair
+        // key both read it, and each judgement takes memo locks.
+        let dual_source = dual_source.unwrap_or_else(|| draw_dual_source(gxp));
+        let linked = match vitars_shader::link_programs_memo_arc(
+            &gxp.vprog,
+            &gxp.fprog,
+            vitars_shader::LinkOptions {
+                // As the wgpu chain asks: a linear destination
+                // read blends from the second source in the
+                // ROP, with no pass split or attachment copy.
+                // A raw64 target cannot blend, so it keeps
+                // the copy.
+                dual_source: device.dual_src_blend()
+                    && planned.colour != ColourKind::Raw64
+                    && dual_source,
+                raw_units: 0,
+                raw64_output: planned.colour == ColourKind::Raw64,
+                dest_multisampled: planned.samples > 1 && fragment_reads_dest(&gxp.fprog),
+                guest_attrs: Vec::new(),
+                colour_output_masked_off: colour_masked_off,
+                alpha_to_red: alpha_single,
+                patched_against: (!gxp.fprog_patched_vprog.is_empty())
+                    .then(|| gxp.fprog_patched_vprog.clone()),
+            },
+        ) {
+            Ok(linked) => linked,
+            // The link error names the exact gap (the blocked
+            // instruction, the unfed register); discarding it
+            // left a whole-frame software fallback unexplained.
+            Err(error) => {
+                return refuse_detail(
+                    IneligibleReason::LinkFailed,
+                    format!("link failed: {error}"),
+                );
+            }
+        };
+        // A module linked for the native f16 arm refuses on
+        // a device without the feature rather than failing
+        // shader creation; the memo keys on the arm, so
+        // this only fires if the arm changed under us.
+        if !device.shader_float16() && linked.wgsl.contains("enable f16") {
+            return refuse_detail(IneligibleReason::LinkFailed, "linked module enables f16".to_string());
+        }
+        // Judged after the link, where a dual-source or
+        // recovered dest blend replacing the guest equations
+        // is known: only an equation the pipeline blends
+        // with can refuse for an unspellable factor.
+        if !guest_blend_state_spellable(
+            gxp.blend_state,
+            gxp.fragment_program_enabled,
+            planned.colour == ColourKind::Raw64,
+            alpha_single,
+            linked.dual_source,
+            linked.dest_blend.is_some(),
+        ) {
+            return refuse_detail(IneligibleReason::BlendState, format!("blend state {:?}", gxp.blend_state));
+        }
+        // A destination read the dual-source lowering did
+        // not take is served by an attachment copy bound at
+        // set 3 binding 1, split from the pass before the
+        // draw, exactly as the wgpu chain serves it; a
+        // recovered ALU blend blends through the pipeline.
+        // A depth-only pass has no colour attachment for
+        // a destination read to name, in place or copied.
+        if planned.depth_only && linked.reads_dest_color {
+            return refuse_detail(
+                IneligibleReason::DestinationBlend,
+                "depth-only draw reads the destination colour".to_string(),
+            );
+        }
+        if linked.dual_source && !device.dual_src_blend() {
+            return refuse_detail(
+                IneligibleReason::DestinationBlend,
+                "linked module lowered to dual-source on a device without it".to_string(),
+            );
+        }
+        // A multisampled destination read names its sample
+        // index, so it shades per sample; without the
+        // feature every sample would read the same texel.
+        if planned.samples > 1
+            && linked.reads_dest_color
+            && !linked.dual_source
+            && !device.sample_rate_shading()
+        {
+            return refuse_detail(
+                IneligibleReason::DestinationBlend,
+                "multisampled destination read needs sample-rate shading".to_string(),
+            );
+        }
+        if linked.reads_dest_color
+            && !planned.dest_input
+            && !device.format_features(planned.colour.format()).contains(
+                vk::FormatFeatureFlags::SAMPLED_IMAGE
+                    | vk::FormatFeatureFlags::TRANSFER_DST
+                    | vk::FormatFeatureFlags::TRANSFER_SRC,
+            )
+        {
+            return refuse_detail(
+                IneligibleReason::DestinationBlend,
+                format!(
+                    "colour format {:?} cannot be sampled and copied for a destination read",
+                    planned.colour.format()
+                ),
+            );
+        }
+        if !gxp.frag_store_windows.is_empty()
+            || !linked.fragment_bindings.store_windows.is_empty()
+        {
+            let (key, detail) = store_window_detail(
+                &gxp.frag_store_windows,
+                &linked.fragment_bindings.store_windows,
+            );
+            return refuse_detail_keyed(IneligibleReason::StoreWindow, key, || detail);
+        }
+        // Memory windows bind below, once the pipeline key
+        // names them; a capture/link count disagreement or a
+        // window over this scene's own surfaces refuses there
+        // with the exact shape. A window the link does not
+        // declare is not read, as on the wgpu chain.
+        let mem_specs = [
+            &linked.vertex_bindings.mem_windows,
+            &linked.fragment_bindings.mem_windows,
+        ];
+        let mem_captured = [&gxp.mem_windows, &gxp.frag_mem_windows];
+        for (stage, (spec, captured)) in mem_specs.iter().zip(mem_captured).enumerate() {
+            if !spec.is_empty() && spec.len() != captured.len() {
+            return refuse_detail(IneligibleReason::MemoryWindow, format!(
+                        "stage {stage} link declares {} window(s), capture carried {}",
+                        spec.len(),
+                        captured.len()
+                    ));
+            }
+        }
+
+        // Vertex layout: every linked attribute fed by the guest
+        // attribute at its base lane, repacked to vec4<f32> with the
+        // linker's surplus fill above the guest's component count.
+        // Recycled buffers: a cache hit returns these
+        // allocations, so a steady frame allocates none.
+        let mut vertex_layout = std::mem::take(&mut self.state.spares.vertex_layout);
+        vertex_layout.reserve(linked.vertex_bindings.attributes.len());
+        let mut guest_attrs = std::mem::take(&mut self.state.spares.guest_attrs);
+        guest_attrs.reserve(linked.vertex_bindings.attributes.len());
+        for attr in &linked.vertex_bindings.attributes {
+            // An integer-fetched attribute repacks through the
+            // float seam exactly (plain integer formats top out
+            // at 65535, exact in f32), and two attributes may
+            // read one guest lane; neither refuses the scene.
+            if attr.location >= limits.max_vertex_input_attributes {
+                return refuse(IneligibleReason::Attribute);
+            }
+            // An attribute the guest never bound reads its
+            // fill on every lane; an overhanging or over-wide
+            // binding clamps and zero-fills through the
+            // bounds-safe component read, as on the wgpu chain.
+            let guest = gxp
+                .attributes
+                .iter()
+                .find(|g| g.reg_index as u32 == attr.base_lane)
+                .copied();
+            if let Some(guest) = guest
+                && !matches!(guest.gxm_format, 0..=10)
+            {
+                return refuse(IneligibleReason::Attribute);
+            }
+            let fill: [f32; 4] =
+                std::array::from_fn(|c| attr_fill(c, attr.surplus_fill[c].value()));
+            vertex_layout.push((
+                attr.location,
+                attr.base_lane,
+                guest.map_or(9, |g| g.gxm_format),
+                guest.map_or(0, |g| g.components.min(4)),
+                fill.map(f32::to_bits),
+            ));
+            guest_attrs.push((guest, fill));
+        }
+        if vertex_layout.len() as u32 > limits.max_vertex_input_attributes {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+
+        // Samplers: 2D and cube, each unit bound exactly once.
+        // A three-coordinate binding the container does not
+        // declare cube is a volume texture, which this slice
+        // does not upload, and a raw binding reads words no
+        // sampled image here spells.
+        // The key's unit lists are built directly; the
+        // texture loop below reads unit and cube-ness from
+        // the linked bindings again rather than a second
+        // pair of per-draw vectors naming the same slots.
+        let mut sampler_units = std::mem::take(&mut self.state.spares.sampler_units);
+        sampler_units.reserve(linked.fragment_bindings.samplers.len());
+        for binding in &linked.fragment_bindings.samplers {
+            // Two bindings may name one unit; each slot binds
+            // that unit's texture, as on the wgpu chain.
+            if binding.raw || (binding.coords >= 3 && !binding.cube) {
+                note_texture_refusal(format!(
+                    "binding unit {} raw {} coords {} cube {}",
+                    binding.unit, binding.raw, binding.coords, binding.cube
+                ));
+                return Err(IneligibleReason::Texture.into());
+            }
+            sampler_units.push(binding.unit);
+        }
+        let mut vertex_sampler_units =
+            std::mem::take(&mut self.state.spares.vertex_sampler_units);
+        vertex_sampler_units.reserve(linked.vertex_bindings.samplers.len());
+        for binding in &linked.vertex_bindings.samplers {
+            if binding.raw || (binding.coords >= 3 && !binding.cube) {
+                return refuse_detail(
+                    IneligibleReason::VertexSampler,
+                    format!(
+                        "binding unit {} raw {} coords {} cube {}",
+                        binding.unit, binding.raw, binding.coords, binding.cube
+                    ),
+                );
+            }
+            vertex_sampler_units.push(binding.unit);
+        }
+        let sampler_total = sampler_units.len() + vertex_sampler_units.len();
+        if sampler_units.len() as u32 > limits.max_per_stage_descriptor_samplers
+            || vertex_sampler_units.len() as u32 > limits.max_per_stage_descriptor_samplers
+            || sampler_units.len() as u32 > limits.max_per_stage_descriptor_sampled_images
+            || vertex_sampler_units.len() as u32 > limits.max_per_stage_descriptor_sampled_images
+            || sampler_total as u32 > limits.max_descriptor_set_samplers
+            || sampler_total as u32 > limits.max_descriptor_set_sampled_images
+            || limits.max_per_stage_descriptor_uniform_buffers < 2
+            || limits.max_descriptor_set_uniform_buffers < 1
+        {
+            return refuse_detail(IneligibleReason::ResourceLimit, format!(
+                    "samplers fragment {} vertex {} per-stage {} set {}",
+                    sampler_units.len(),
+                    vertex_sampler_units.len(),
+                    limits.max_per_stage_descriptor_samplers,
+                    limits.max_descriptor_set_samplers
+                ));
+        }
+
+        let pipeline_key = PipelineKey {
+            vprog: gxp.vprog.clone(),
+            fprog: gxp.fprog.clone(),
+            patched: gxp.fprog_patched_vprog.clone(),
+            colour_masked_off,
+            vertex_layout,
+            // The programs in the key already state each unit's
+            // dimension; the layout names units alone.
+            sampler_units,
+            vertex_sampler_units,
+            mem_windows: mem_specs.map(|spec| {
+                (!spec.is_empty()).then(|| vitars_shader::module::mem_window_storage(spec))
+            }),
+            vsa_lanes: linked.vertex_bindings.sa_lane_count,
+            fsa_lanes: linked.fragment_bindings.sa_lane_count,
+            blend_state: gxp.blend_state,
+            fragment_program_enabled: gxp.fragment_program_enabled,
+            depth_write: gxp.depth_write,
+            depth_func: gxp.depth_func,
+            depth_bias: gxp.depth_bias,
+            cull_mode: effective_cull_mode(&draw.space, gxp.cull_mode),
+            stencil: gxp.stencil,
+            two_sided: gxp.two_sided,
+            depth_format,
+            colour: planned.colour,
+            alpha_single,
+            samples: planned.samples,
+            needs_dest: linked.reads_dest_color,
+            dest_input: planned.dest_input,
+            dual_source: linked.dual_source,
+            dest_blend: linked.dest_blend,
+            primitive: gxp.primitive,
+            depth_clamp: device.depth_clamp(),
+            depth_only: planned.depth_only,
+        };
+        let pipeline_started = std::time::Instant::now();
+        let pipeline = self.pipeline(device, pipeline_key, &linked, gxp, render_pass);
+        self.state.plan_split.pipeline += pipeline_started.elapsed();
+        let pipeline = pipeline?;
+
+        let mut layout_key = std::mem::take(&mut self.state.spares.layout_key);
+        layout_key.reserve(guest_attrs.len());
+        layout_key.extend(guest_attrs.iter().map(|(guest, fill)| {
+            (
+                guest.map_or(0, |guest| guest.offset as u32),
+                guest.map_or(9, |guest| guest.gxm_format),
+                guest.map_or(0, |guest| guest.components),
+                fill.map(f32::to_bits),
+            )
+        }));
+        let packed_stride = (guest_attrs.len() as u32 * 16).max(16);
+        let pair_key = self.state.clip.pair_key(gxp, dual_source);
+        let viewport = planned_state_viewport(gxp, draw, planned);
+        let stencil_refs = (
+            gxp.stencil[6] & 0xff,
+            if gxp.two_sided {
+                gxp.stencil[13] & 0xff
+            } else {
+                gxp.stencil[6] & 0xff
+            },
+        );
+        let viewport_enabled = gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED;
+        let needs_dest = linked.reads_dest_color;
+        let depth_head = depth_block_head(scene, gxp, planned, pair_key);
+        draw_state.insert(DrawStateEntry {
+            key,
+            dual_source,
+            dual_possible: fragment_has_dual_plan(&gxp.fprog),
+            state: PlannedDrawState {
+                pipeline,
+                linked: linked.clone(),
+                guest_attrs: guest_attrs.clone(),
+                layout_key: layout_key.clone(),
+                packed_stride,
+                pair_key,
+                viewport,
+                stencil_refs,
+                viewport_enabled,
+                needs_dest,
+                depth_head,
+            },
+        });
+        Ok(PlannedDrawState {
+            linked,
+            guest_attrs,
+            layout_key,
+            pipeline,
+            pair_key,
+            viewport,
+            stencil_refs,
+            viewport_enabled,
+            needs_dest,
+            depth_head,
+            packed_stride,
+        })
     }
 
     pub(super) fn plan_texture(

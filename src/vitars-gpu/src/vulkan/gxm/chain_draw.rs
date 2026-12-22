@@ -34,6 +34,8 @@ impl GxmSceneRenderer {
                 texture_misses: 0,
                 texture_upload_bytes: 0,
                 plan_split: PlanSplit::default(),
+                draw_state_hits: 0,
+                draw_state_misses: 0,
                 submit_split: SubmitSplit::default(),
                 set_plan_spares: SetPlanSpares::default(),
                 submit_spares: SubmitSpares::default(),

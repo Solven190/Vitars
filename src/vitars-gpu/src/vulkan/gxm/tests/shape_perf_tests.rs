@@ -509,3 +509,148 @@ fn descriptor_row_judgements_match_collected_rows() {
         256,
     ));
 }
+
+/// Plan-rest cost of the measured chain shape: eight
+/// scenes, 37 draws each (296 whole), eight draw states
+/// rotating a scene (solid/textured programs, blend,
+/// depth, stencil, cull, viewport and region clip), a
+/// distinct SA bank and geometry allocation a draw as
+/// the capture hands them. Ignored: a bench, run
+/// explicitly, median of the plan split a chain; the
+/// rest is plan minus pipeline, geometry and texture,
+/// as the chain timing line spells it.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_measured_chain_plan_rest() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let solid = draw([1.0, 0.0, 0.0, 1.0]);
+    let textured = textured_draw(2, 0.0, 1.0);
+    let mut scenes = Vec::new();
+    for scene_at in 0..8usize {
+        let mut draws = Vec::new();
+        for at in 0..37usize {
+            let variant = at % 8;
+            let mut draw = if variant % 2 == 0 {
+                solid.clone()
+            } else {
+                textured.clone()
+            };
+            {
+                let gxp = draw.gxp.as_mut().expect("gxp");
+                // Distinct allocations a draw, as captured.
+                gxp.vert_sa = vec![at as u8; 128].into();
+                gxp.frag_sa = vec![at as u8; 128].into();
+                gxp.vertices = Arc::from(&gxp.vertices[..]);
+                gxp.indices = Arc::from(&gxp.indices[..]);
+                if variant & 2 != 0 {
+                    gxp.blend_state = [15, 1, 1, 4, 5, 4, 5];
+                }
+                if variant & 4 != 0 {
+                    gxp.depth_write = false;
+                    gxp.depth_func = 7 << 22;
+                    gxp.stencil[6] = 3;
+                    gxp.cull_mode = 1;
+                    draw.space = DrawSpace::Mvp([0.0; 16]);
+                }
+                let viewport = if variant & 1 == 0 {
+                    [16.0, 16.0, 18.0, -18.0, 0.5, 0.5]
+                } else {
+                    [48.0, 16.0, 18.0, -18.0, 0.5, 0.5]
+                };
+                gxp.viewport = viewport;
+                draw.viewport = viewport;
+            }
+            if variant & 2 != 0 {
+                draw.region_clip = RegionClip {
+                    mode: RegionClip::INSIDE,
+                    rect: [0, 0, 31, 35],
+                };
+            }
+            draws.push(draw);
+        }
+        let mut scene = scene(draws);
+        let target = scene.target.as_mut().expect("target");
+        target.data_addr = 0x1_0000 + scene_at as u32 * 0x1_0000;
+        target.width = 64;
+        target.height = 36;
+        target.stride_px = 64;
+        scenes.push(scene);
+    }
+    assert_eq!(
+        scenes.iter().map(|scene| scene.draws.len()).sum::<usize>(),
+        296
+    );
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    for _ in 0..5 {
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, clear, 64 * 36 * 4)
+                .expect("warm chain"),
+        );
+    }
+    let mut plan_ms = Vec::new();
+    let mut pipe_ms = Vec::new();
+    let mut geom_ms = Vec::new();
+    let mut tex_ms = Vec::new();
+    let mut rest_ms = Vec::new();
+    for _ in 0..31 {
+        // Cumulative fields, not the windowed chain
+        // timing: the window resets every 30 chains.
+        let before = (
+            renderer.plan_time,
+            renderer.state.plan_split.pipeline,
+            renderer.state.plan_split.geometry,
+            renderer.state.plan_split.texture,
+            renderer.state.pipe_stats.hits,
+            renderer.state.pipe_stats.misses,
+            renderer.state.draw_state_hits,
+            renderer.state.draw_state_misses,
+        );
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, clear, 64 * 36 * 4)
+                .expect("bench chain"),
+        );
+        assert_eq!(
+            (
+                renderer.state.pipe_stats.hits - before.4,
+                renderer.state.pipe_stats.misses - before.5,
+            ),
+            (296, 0),
+            "every draw hits a warmed pipeline"
+        );
+        assert_eq!(
+            (
+                renderer.state.draw_state_hits - before.6,
+                renderer.state.draw_state_misses - before.7,
+            ),
+            (232, 64),
+            "eight states a scene, the rest repeat"
+        );
+        let (plan, pipe, geom, tex) = (
+            renderer.plan_time - before.0,
+            renderer.state.plan_split.pipeline - before.1,
+            renderer.state.plan_split.geometry - before.2,
+            renderer.state.plan_split.texture - before.3,
+        );
+        plan_ms.push(plan.as_secs_f64() * 1000.0);
+        pipe_ms.push(pipe.as_secs_f64() * 1000.0);
+        geom_ms.push(geom.as_secs_f64() * 1000.0);
+        tex_ms.push(tex.as_secs_f64() * 1000.0);
+        rest_ms.push(plan_rest(plan, pipe, geom, tex).as_secs_f64() * 1000.0);
+    }
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    eprintln!(
+        "bench measured chain plan: plan median {:.3}ms, pipe {:.3}ms, geom {:.3}ms, tex {:.3}ms, rest {:.3}ms",
+        median(&mut plan_ms),
+        median(&mut pipe_ms),
+        median(&mut geom_ms),
+        median(&mut tex_ms),
+        median(&mut rest_ms),
+    );
+}

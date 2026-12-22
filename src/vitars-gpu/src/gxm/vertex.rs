@@ -890,6 +890,13 @@ pub(super) fn fragment_dual_plan(fprog: &std::sync::Arc<[u8]>) -> Option<std::sy
     plan
 }
 
+/// Whether this fragment blob has a dual-source plan
+/// at all: without one, no draw of it takes the
+/// dual-source pipeline whatever its gate bytes say.
+pub(crate) fn fragment_has_dual_plan(fprog: &std::sync::Arc<[u8]>) -> bool {
+    fragment_dual_plan(fprog).is_some()
+}
+
 /// Whether THIS draw takes the DUAL-SOURCE pipeline for its destination read: the blob has
 /// a plan and every gate the plan names is zero in the draw's own memory window. Asked
 /// per draw, because the gates are per-draw data - see `module::dual_source_plan`.
