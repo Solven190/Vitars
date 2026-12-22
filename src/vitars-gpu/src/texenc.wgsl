@@ -1242,14 +1242,14 @@ fn yuv_to_rgb(y: i32, cb: i32, cr: i32) -> vec4<u32> {
     );
 }
 
-// THE SAME CONVERSION, WRITING STRAIGHT INTO THE TEXTURE.
+// THE CONVERSION, WRITING STRAIGHT INTO THE TEXTURE.
 //
-// `convert_yuv420p2` below writes packed words into a storage BUFFER, which the host then
-// copies into a texture - 2 MB of GPU-side copying for a 960x544 picture, every frame, on top
-// of the buffer that has to exist to hold it. A write-only storage texture removes both. The
-// arithmetic is identical and shared (`yuv_to_rgb`), so the two entry points cannot drift into
-// two different pictures; the buffer one is kept because a storage TEXTURE binding is not
-// available for every format this file writes.
+// Writing packed words into a storage BUFFER instead would leave the host copying them into a
+// texture - 2 MB of GPU-side copying for a 960x544 picture, every frame, on top of the buffer
+// that has to exist to hold it. A write-only storage texture removes both.
+//
+// One invocation per CHROMA sample, i.e. per 2x2 group of pixels: the chroma pair is read and
+// converted once and applied to four luma samples, which is the same grouping the CPU path uses.
 @group(0) @binding(4) var out_tex: texture_storage_2d<rgba8unorm, write>;
 
 @compute @workgroup_size(8, 8, 1)
@@ -1283,42 +1283,6 @@ fn convert_yuv420p2_tex(@builtin(global_invocation_id) gid: vec3<u32>) {
             let luma = src_byte_at(y * P.src_word + x);
             let rgb = yuv_to_rgb(i32(luma), i32(cb), i32(cr));
             textureStore(out_tex, vec2<u32>(x, y), vec4<f32>(rgb) / 255.0);
-        }
-    }
-}
-
-// One invocation per CHROMA sample, i.e. per 2x2 group of pixels: the chroma pair is read and
-// converted once and applied to four luma samples, which is the same grouping the CPU path uses.
-@compute @workgroup_size(8, 8, 1)
-fn convert_yuv420p2(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let cx = gid.x;
-    let cy = gid.y;
-    let cw = (P.width + 1u) / 2u;
-    let ch = (P.height + 1u) / 2u;
-    if (cx >= cw || cy >= ch) {
-        return;
-    }
-    let chroma_at = P.out_word + cy * P.rgba_word + cx * 2u;
-    let a = src_byte_at(chroma_at);
-    let b = src_byte_at(chroma_at + 1u);
-    var cb = a;
-    var cr = b;
-    if (flag(FLAG_SWAP_CHROMA)) {
-        cb = b;
-        cr = a;
-    }
-    for (var dy = 0u; dy < 2u; dy = dy + 1u) {
-        let y = cy * 2u + dy;
-        if (y >= P.height) {
-            break;
-        }
-        for (var dx = 0u; dx < 2u; dx = dx + 1u) {
-            let x = cx * 2u + dx;
-            if (x >= P.width) {
-                break;
-            }
-            let luma = src_byte_at(y * P.src_word + x);
-            outb[y * P.out_row_words + x] = pack_rgba(yuv_to_rgb(i32(luma), i32(cb), i32(cr)));
         }
     }
 }

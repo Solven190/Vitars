@@ -117,10 +117,6 @@ pub struct Transcoder {
     deferred: std::cell::RefCell<std::collections::VecDeque<PendingEncode>>,
     /// Deferred encodes finished and not yet collected - see [`Transcoder::take_finished`].
     finished: std::cell::RefCell<Vec<(u64, wgpu::Texture)>>,
-    // BUILT BUT NEVER DISPATCHED - the YUV conversion runs on the CPU today. Kept so the
-    // pipeline that exists is visible rather than silently absent.
-    #[allow(dead_code)]
-    convert_yuv: wgpu::ComputePipeline,
 }
 
 /// A two-plane 4:2:0 surface in the GUEST's own bytes: a full-resolution luma plane, then one
@@ -765,7 +761,6 @@ impl Transcoder {
             },
             deferred: std::cell::RefCell::new(std::collections::VecDeque::new()),
             finished: std::cell::RefCell::new(Vec::new()),
-            convert_yuv: make("convert_yuv420p2"),
             layout,
             module,
             pipe_layout,
