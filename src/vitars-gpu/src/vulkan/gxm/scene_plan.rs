@@ -446,13 +446,13 @@ impl GxmSceneRenderer {
             return refuse(IneligibleReason::ResourceLimit);
         }
         // The depth hand-off this scene asks for. `depth_intent`
-        // carries the wgpu gates: an empty scene produces no
-        // pass and neither loads nor stores, while a scene whose
+        // carries the wgpu gates: an empty scene neither
+        // loads nor stores, while a scene whose
         // draws all skip still loads and stores as named even
         // though its colour is exactly its clear - a chain
-        // skips the empty shape and refuses the all-skip
-        // shape where its store would act, so only
-        // `draw_scene` reaches either whole. A store, or a
+        // draws the empty sampled depth-only shape and the
+        // all-skip depth-only shape where its store or a
+        // later sample stands, each exactly its clear. A store, or a
         // load a retained surface
         // can serve, copies through the depth format, so a
         // device that cannot transfer that format refuses whole
@@ -496,14 +496,13 @@ impl GxmSceneRenderer {
         }
         // A surface a later pass samples is retained for the
         // chain whether or not the guest stores it, unless the
-        // store already retains it. An empty scene produces no
-        // pass and retains nothing, as it neither loads nor
-        // stores; a chain skips empty passes, so only a
-        // drawn writer reaches this.
+        // store already retains it. An empty sampled
+        // depth-only pass retains its clear the same way,
+        // as the wgpu chain registers its converted depth;
+        // it still neither loads nor stores.
         let depth_sample_store = (pass_intent.retain_depth_sample
             && intent.store.is_none()
-            && scene.depth_addr != 0
-            && !scene.draws.is_empty())
+            && scene.depth_addr != 0)
         .then(|| {
             depth_key_samples(scene.depth_addr, target.width, target.height, depth_format, samples)
         });

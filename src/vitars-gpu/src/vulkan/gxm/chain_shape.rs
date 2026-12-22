@@ -95,17 +95,23 @@ pub(super) fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32)
 /// draws produces no pass at all, as on the wgpu chain:
 /// neither colour nor depth is loaded, cleared or stored,
 /// so skipping it is exact whatever surface it names,
-/// unless it names no colour target and a later pass
-/// samples its depth exactly: the wgpu chain encodes
-/// that pass and clears the depth, so the skip would
-/// sample guest bytes and the chain refuses by class. A
+/// unless it names no colour target, states a depth
+/// extent and a later pass samples its depth exactly:
+/// the wgpu chain encodes that pass and clears the
+/// depth, so it draws its clear and retains it here,
+/// its FORCE_LOAD and FORCE_STORE bits acting on
+/// neither chain. Sampled with no extent stated, it
+/// refuses by class rather than guessing one. A
 /// pass whose draws all skip (no whole primitive, or a region clip
 /// with no area) likewise paints and samples nothing, and
 /// skipping it is exact while no depth store or later
 /// depth sample would have read the attachment it cleared
 /// or loaded; where a later pass reads its colour
 /// surface, its clear is the picture that read sees, so
-/// the pass draws its clear instead of skipping. A pass that draws into no named surface -
+/// the pass draws its clear instead of skipping, and a
+/// depth-only pass at a stated extent draws its clear
+/// where its store acts or a later pass samples it,
+/// loading and storing as named. A pass that draws into no named surface -
 /// no target, or address zero - paints a surface nothing
 /// can sample, compose onto or write back, so skipping it
 /// is exact while it stores no depth, writes no guest
@@ -170,13 +176,23 @@ pub(super) fn depth_only_extent(scene: &RenderScene) -> Option<(u32, u32)> {
 /// a later pass reads its colour surface.
 pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool, colour_read: bool) -> ChainPass {
     if scene.draws.is_empty() {
-        if retain_depth && depth_only_extent(scene).is_some() {
-            return ChainPass::Refuse("empty-depth-sampled");
+        if retain_depth
+            && scene.target.is_none()
+            && (scene.depth_addr != 0 || scene.stencil_addr != 0)
+        {
+            return if depth_only_extent(scene).is_some() {
+                ChainPass::Draw
+            } else {
+                ChainPass::Refuse("empty-depth-sampled-extentless")
+            };
         }
         return ChainPass::Skip;
     }
     let draws_anything = scene_has_effective_draw(scene);
     if !draws_anything {
+        if depth_only_extent(scene).is_some() && (depth_store_acts(scene) || retain_depth) {
+            return ChainPass::Draw;
+        }
         if depth_store_acts(scene) {
             return ChainPass::Refuse("no-effective-draw-depth-store");
         }

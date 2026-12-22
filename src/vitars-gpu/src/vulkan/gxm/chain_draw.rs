@@ -793,24 +793,29 @@ impl GxmSceneRenderer {
         // by class with its values, wherever it sits.
         let named = scenes;
         // The depth-sample and colour-read judgements scan
-        // every binding, so they run only where a skipped
-        // pass could flip under them; the steady all-drawn
-        // chain pays the disposition scan alone.
+        // every binding, so they run only where a pass
+        // could flip under them: a skip or a refusal class
+        // either judgement can move, which needs draws to
+        // read a clear or a plane a sample can name. The
+        // steady all-drawn chain pays the disposition scan
+        // alone.
         let mut passes: Vec<ChainPass> = named
             .iter()
             .map(|scene| chain_pass(scene, false, false))
             .collect();
         let mut retain_named: Option<Vec<bool>> = None;
         if passes.iter().zip(named).any(|(pass, scene)| {
-            *pass == ChainPass::Skip
-                && (!scene.draws.is_empty() || depth_only_extent(scene).is_some())
+            *pass != ChainPass::Draw
+                && (!scene.draws.is_empty()
+                    || scene.depth_addr != 0
+                    || scene.stencil_addr != 0)
         }) {
             let retain = retain_depth_flags(named);
             let colour_read = colour_read_flags(named);
             for (((scene, pass), retain), colour_read) in
                 named.iter().zip(&mut passes).zip(&retain).zip(&colour_read)
             {
-                if *pass == ChainPass::Skip {
+                if *pass != ChainPass::Draw {
                     *pass = chain_pass(scene, *retain, *colour_read);
                 }
             }

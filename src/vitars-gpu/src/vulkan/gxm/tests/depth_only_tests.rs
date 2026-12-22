@@ -319,38 +319,114 @@ fn trailing_depth_only_draws_and_extentless_refuses() {
 }
 
 /// An empty depth-only pass whose depth a later pass
-/// samples exactly clears that depth on the wgpu chain,
-/// so skipping it here would sample guest bytes instead:
-/// the chain refuses whole. Unsampled, empty passes store
-/// nothing on either chain and still skip exact.
+/// samples exactly draws its clear and retains it, as
+/// the wgpu chain encodes it: the sampler reads the
+/// clear depth and stencil texel for texel, not guest
+/// bytes. Its FORCE_LOAD and FORCE_STORE bits act on
+/// neither chain, so an earlier committed store stands
+/// whole behind it and no writeback rides its entry.
+/// Unsampled, empty passes still skip exact, an empty
+/// named pass sampled later still skips, and an empty
+/// extentless pass sampled later refuses whole rather
+/// than guessing an extent or sampling guest bytes.
 #[test]
-fn empty_depth_only_sampled_refuses_and_unsampled_skips() {
+fn empty_depth_only_sampled_draws_its_clear() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else {
         return;
     };
     let mut renderer = GxmSceneRenderer::new(&device);
     let blue = [0.0, 0.0, 1.0, 1.0];
-    let empty = depth_only(vec![], 0x0006_6000 | 0x4);
-    assert_eq!(
+    let mut empty = depth_only(vec![], 0x0006_6000 | 0x2 | 0x4);
+    empty.stencil_clear = 0xff;
+    // Depth clear 1 samples red whole; stencil clear
+    // 255 samples white whole.
+    for (addr, base, selector, row, texel_want) in [
+        (0x4000, 0x12, 0, 32, [255, 0, 0, 255]),
+        (0x5000, 0x00, 5, 8, [255, 255, 255, 255]),
+    ] {
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(
+                    &device,
+                    &[empty.clone(), plane_reader(addr, base, selector, row)],
+                    blue,
+                    32,
+                )
+                .expect("empty depth-only sampled chain"),
+        );
+        assert_eq!(targets.len(), 1, "only the colour pass returns a target");
+        assert!(
+            targets[0].rgba.chunks_exact(4).all(|t| t == texel_want),
+            "the sampler reads the clear whole: {:?}",
+            &targets[0].rgba[..16]
+        );
+    }
+    assert!(
+        dry_run_refusals(&[empty.clone(), plane_reader(0x4000, 0x12, 0, 32)], &[true, false], 0)
+            .is_empty(),
+        "the drawn clear pass names no dry-run refusal"
+    );
+    // FORCE_LOAD loads nothing into the sample and
+    // FORCE_STORE stores nothing over the committed
+    // surface: the sample reads the clear, no writeback
+    // rides the presented entry, and the next chain's
+    // load is still occluded by the earlier strip.
+    let mut first = scene(vec![near_strip()]);
+    first.depth_addr = 0x4000;
+    first.stencil_addr = 0x5000;
+    first.zls_control = 0x0006_6000 | 0x4;
+    let targets = chain_drawn(
         renderer
             .draw_chain(
                 &device,
-                &[empty.clone(), plane_reader(0x4000, 0x12, 0, 32)],
+                &[first, empty.clone(), plane_reader(0x4000, 0x12, 0, 32)],
                 blue,
-                32
+                65536,
             )
-            .expect("empty depth-only sampled chain"),
-        GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
-        "an empty depth-only pass sampled later refuses rather than sampling guest bytes"
+            .expect("empty force bits chain"),
+    );
+    assert_eq!(targets.len(), 2);
+    assert!(
+        targets[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [255, 0, 0, 255]),
+        "the empty pass samples its clear, not the loaded strip"
+    );
+    assert!(
+        targets[1].depth_writeback.is_empty(),
+        "the empty pass harvests no writeback"
+    );
+    let mut load = load_reader();
+    load.target.as_mut().expect("target").data_addr = 0x7200;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[load], blue, 32)
+            .expect("load after empty force bits"),
+    );
+    assert_eq!(texel(&targets[0].rgba, 0, 0), [0, 0, 255, 255]);
+    assert_eq!(texel(&targets[0].rgba, 7, 0), [0, 255, 0, 255]);
+    // An empty store supersedes no earlier colour
+    // surface standing at its depth address.
+    let mut red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    red.target.as_mut().expect("target").data_addr = 0x4000;
+    assert_eq!(
+        chain_retains(&[red.clone(), empty.clone(), plane_reader(0x5000, 0x00, 5, 8)]),
+        [true, false, true],
+        "the earlier colour surface still stands"
     );
     // Unsampled, the same empty pass and an empty named
-    // FORCE_STORE pass leave every surface alone.
-    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    // FORCE_STORE pass leave every surface alone; an
+    // empty named pass sampled later still skips, as on
+    // the wgpu chain, and the sampler reads guest bytes.
     let mut empty_named = scene(vec![]);
     empty_named.depth_addr = 0x4000;
     empty_named.zls_control = 0x0006_6000 | 0x4;
-    for chain in [vec![empty, red.clone()], vec![empty_named, red]] {
+    for chain in [
+        vec![empty.clone(), red.clone()],
+        vec![empty_named.clone(), red.clone()],
+    ] {
         let targets = chain_drawn(
             renderer
                 .draw_chain(&device, &chain, blue, 32)
@@ -358,6 +434,218 @@ fn empty_depth_only_sampled_refuses_and_unsampled_skips() {
         );
         assert_eq!(targets.len(), 1, "only the drawn pass returns a target");
         assert_eq!(texel(&targets[0].rgba, 0, 0), [255, 0, 0, 255]);
+    }
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(
+                &device,
+                &[empty_named, plane_reader(0x4000, 0x12, 0, 32)],
+                blue,
+                32,
+            )
+            .expect("empty named sampled chain"),
+    );
+    assert_eq!(targets.len(), 1, "the empty named pass skips");
+    assert_eq!(texel(&targets[0].rgba, 0, 0), [0, 0, 0, 255]);
+    // No stated extent: the clear has no raster extent
+    // to draw at, so the sampled chain refuses whole.
+    let mut extentless = empty;
+    extentless.depth_extent = None;
+    assert_eq!(
+        renderer
+            .draw_chain(
+                &device,
+                &[extentless, plane_reader(0x4000, 0x12, 0, 32)],
+                blue,
+                32
+            )
+            .expect("empty extentless sampled chain"),
+        GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+        "an empty extentless pass sampled later refuses"
+    );
+}
+
+/// A depth-only pass whose draws assemble or clip to
+/// nothing is exactly its clear, and draws that clear
+/// where a depth store acts or a later pass samples its
+/// plane exactly, with the hand-off intent and writeback
+/// harvest an effective pass gets: a FORCE_STORE stores
+/// the clear, a FORCE_LOAD preserves the loaded surface
+/// through the sample and the store, and a trailing
+/// clear-only store presents the picture unchanged and
+/// occludes the next chain. Named-target and extentless
+/// clear-only passes still refuse whole.
+#[test]
+fn clear_only_depth_only_store_load_and_trailing() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let partial = || {
+        let mut d = draw([0.0, 1.0, 0.0, 1.0]);
+        d.gxp.as_mut().expect("gxp").index_count = 2;
+        d
+    };
+    let clipped = || {
+        let mut d = draw([0.0, 1.0, 0.0, 1.0]);
+        d.region_clip = RegionClip {
+            mode: RegionClip::ALL,
+            rect: [0; 4],
+        };
+        d
+    };
+    // Sampled exactly, the clear retains: depth 1 red.
+    for draws in [vec![partial()], vec![clipped()]] {
+        let writer = depth_only(draws, 0x0006_6000);
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(
+                    &device,
+                    &[writer, plane_reader(0x4000, 0x12, 0, 32)],
+                    blue,
+                    32,
+                )
+                .expect("clear-only sampled chain"),
+        );
+        assert_eq!(targets.len(), 1);
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [255, 0, 0, 255]),
+            "the sampler reads the clear whole"
+        );
+    }
+    // FORCE_STORE stores the clear: cleared to depth 0,
+    // it occludes the far load behind it whole.
+    let mut storing = depth_only(vec![partial()], 0x0006_6000 | 0x4);
+    storing.depth_clear = 0.0;
+    assert!(
+        dry_run_refusals(&[storing.clone(), load_reader()], &[false, false], 0)
+            .iter()
+            .all(|(reason, _, _)| *reason != IneligibleReason::ChainShape),
+        "the drawn clear pass names no dry-run refusal"
+    );
+    let mut load = load_reader();
+    load.target.as_mut().expect("target").data_addr = 0x7000;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[storing, load], blue, 32)
+            .expect("clear-only store chain"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 0, 255, 255]),
+        "the stored clear occludes the far pass whole"
+    );
+    // FORCE_LOAD preserves the loaded surface through a
+    // sample and through a store alike.
+    let mut first = scene(vec![near_strip()]);
+    first.depth_addr = 0x4000;
+    first.stencil_addr = 0x5000;
+    first.zls_control = 0x0006_6000 | 0x4;
+    let loading = depth_only(vec![partial()], 0x0006_6000 | 0x2);
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(
+                &device,
+                &[first.clone(), loading, plane_reader(0x4000, 0x12, 0, 32)],
+                blue,
+                32,
+            )
+            .expect("clear-only load sample chain"),
+    );
+    assert_eq!(texel(&targets[1].rgba, 0, 0), [0, 0, 0, 255]);
+    assert_eq!(texel(&targets[1].rgba, 7, 0), [255, 0, 0, 255]);
+    let loading_storing = depth_only(vec![partial()], 0x0006_6000 | 0x2 | 0x4);
+    let mut load = load_reader();
+    load.target.as_mut().expect("target").data_addr = 0x7300;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[first, loading_storing, load], blue, 32)
+            .expect("clear-only load store chain"),
+    );
+    assert_eq!(texel(&targets[1].rgba, 0, 0), [0, 0, 255, 255]);
+    assert_eq!(texel(&targets[1].rgba, 7, 0), [0, 255, 0, 255]);
+    // Trailing: the picture stands, the stored clear
+    // harvests its writeback on the presented entry and
+    // occludes the next chain's load whole.
+    let presented = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut trailing = depth_only(vec![partial()], 0x0006_6000 | 0x4);
+    trailing.depth_clear = 0.0;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[presented, trailing], blue, 65536)
+            .expect("trailing clear-only chain"),
+    );
+    assert_eq!(targets.len(), 1);
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [255, 0, 0, 255]),
+        "presented picture unchanged by the trailing pass"
+    );
+    assert_eq!(targets[0].depth_writeback.len(), 1);
+    assert_eq!(targets[0].depth_writeback[0].depth_addr, 0x4000);
+    assert_eq!(
+        (
+            targets[0].depth_writeback[0].width,
+            targets[0].depth_writeback[0].height
+        ),
+        (8, 4)
+    );
+    assert!(
+        targets[0].depth_writeback[0]
+            .depth
+            .iter()
+            .all(|byte| *byte == 0),
+        "the writeback harvests the stored clear"
+    );
+    let mut load = load_reader();
+    load.target.as_mut().expect("target").data_addr = 0x7100;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[load], blue, 32)
+            .expect("load after trailing clear-only"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 0, 255, 255]),
+        "the trailing stored clear occludes whole"
+    );
+    // Guards: a named target and an extentless pass
+    // still refuse where their store or sample stands.
+    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut named_storing = scene(vec![partial()]);
+    named_storing.depth_addr = 0x4000;
+    named_storing.zls_control = 0x0006_6000 | 0x4;
+    let mut named_sampled = scene(vec![partial()]);
+    named_sampled.depth_addr = 0x4000;
+    named_sampled.zls_control = 0x0006_6000;
+    let mut extentless_storing = depth_only(vec![partial()], 0x0006_6000 | 0x4);
+    extentless_storing.depth_extent = None;
+    let mut extentless_sampled = depth_only(vec![partial()], 0x0006_6000);
+    extentless_sampled.depth_extent = None;
+    for chain in [
+        vec![named_storing, red.clone()],
+        vec![named_sampled, plane_reader(0x4000, 0x12, 0, 32)],
+        vec![extentless_storing, red],
+        vec![extentless_sampled, plane_reader(0x4000, 0x12, 0, 32)],
+    ] {
+        assert_eq!(
+            renderer
+                .draw_chain(&device, &chain, blue, 32)
+                .expect("guard chain"),
+            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+            "named and extentless clear-only passes refuse"
+        );
     }
 }
 
