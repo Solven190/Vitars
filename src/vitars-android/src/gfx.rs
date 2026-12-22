@@ -1275,9 +1275,14 @@ pub(crate) struct VulkanGfx {
     /// retained re-present names its source and age.
     last_source_addr: u32,
     picture_since: Option<Instant>,
-    /// A picture has reached the panel through this
+    /// A picture stands on the panel through this
     /// backend: a retained present with no picture left
-    /// must leave it there, never clear over it.
+    /// must leave it there, never clear over it. Only a
+    /// landed quad sampling an image or a CPU picture
+    /// sets it - a landed clear is the absence it names,
+    /// not a picture - and a resize, a release or a
+    /// present ending with nothing landed clears it,
+    /// because each blanks the panel it describes.
     panel_has_picture: bool,
     retained_no_picture_logged: bool,
 }
@@ -1313,6 +1318,10 @@ impl VulkanGfx {
             return false;
         }
         self.presented = None;
+        // A real resize recreates the swapchain, which
+        // blanks the panel: no picture stands on it until
+        // a quad presents one at the new size.
+        self.panel_has_picture = false;
         if let Err(why) = self.finish_pending_quiet() {
             self.broken = Some(why);
         }
@@ -1331,6 +1340,7 @@ impl VulkanGfx {
 
     fn release(&mut self) {
         self.presented = None;
+        self.panel_has_picture = false;
         if let Err(why) = self.finish_pending_quiet() {
             tracing::warn!(
                 target: "vitars::gxm",
@@ -1751,22 +1761,27 @@ impl VulkanGfx {
 
     /// Present the retained picture as a quad, recreating a
     /// suboptimal or out-of-date swapchain once and
-    /// re-presenting the same picture on it. True when a
-    /// picture reached the panel and stayed there: a
-    /// recreation blanks the panel until something presents
-    /// on the new swapchain, so ending a present on the
-    /// recreation itself leaves black until the next frame,
-    /// however long the guest takes to make one.
+    /// re-presenting the same picture on it. True when the
+    /// quad landed on the live swapchain: a recreation
+    /// blanks the panel until something presents on the new
+    /// swapchain, so ending a present on the recreation
+    /// itself leaves black until the next frame, however
+    /// long the guest takes to make one. Whether a picture
+    /// stands on the panel afterwards is
+    /// [`panel_picture_after`]'s answer, not this flag's:
+    /// a landed clear lands, and leaves no picture.
     fn present_quad(&mut self) -> Result<bool, String> {
         let mut presented = false;
+        let mut source = QuadSource::Clear;
         for attempt in 0..2 {
-            let (outcome, source) = match self.present_once() {
+            let (outcome, attempt_source) = match self.present_once() {
                 Ok(done) => done,
                 Err(why) => {
                     self.presented = None;
                     return Err(why);
                 }
             };
+            source = attempt_source;
             self.outcomes.quads += 1;
             if source == QuadSource::Clear {
                 self.outcomes.clear += 1;
@@ -1790,8 +1805,8 @@ impl VulkanGfx {
                 }
             }
         }
+        self.panel_has_picture = panel_picture_after(presented, source);
         if presented {
-            self.panel_has_picture = true;
             self.presented =
                 Some((self.picture_seq, self.width, self.height, self.scaling));
         } else {
@@ -2366,8 +2381,8 @@ enum QuadSource {
 /// How one quad attempt ends the present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuadStep {
-    /// The present ends; the flag says a picture is on the
-    /// panel on the live swapchain.
+    /// The present ends; the flag says the quad landed on
+    /// the live swapchain, whatever it sampled.
     Done(bool),
     /// Recreate the swapchain and present the same picture
     /// on it, once.
@@ -2381,7 +2396,8 @@ enum QuadStep {
 /// ending black; a second suboptimal leaves the picture
 /// standing and the next present retries the recreation.
 /// Out of date presented nothing: recreate and retry once,
-/// then skip the frame with the old picture still up.
+/// then skip the frame; the recreation already blanked
+/// the panel, so no old picture stands there to protect.
 fn quad_step(outcome: PresentOutcome, attempt: u32) -> QuadStep {
     match outcome {
         PresentOutcome::Presented => QuadStep::Done(true),
@@ -2390,6 +2406,16 @@ fn quad_step(outcome: PresentOutcome, attempt: u32) -> QuadStep {
         PresentOutcome::OutOfDate if attempt == 0 => QuadStep::RecreateRetry,
         PresentOutcome::OutOfDate => QuadStep::Done(false),
     }
+}
+
+/// Whether a picture stands on the panel after a quad
+/// present ends: only a landed quad that sampled an
+/// image or a CPU picture leaves one. A landed clear
+/// leaves the clear, and an ending with nothing landed
+/// followed a recreation that blanked the panel, so
+/// both answer no whatever stood there before.
+fn panel_picture_after(landed: bool, source: QuadSource) -> bool {
+    landed && source != QuadSource::Clear
 }
 
 /// A retained present whose picture is gone - the held
@@ -3331,8 +3357,8 @@ mod tests {
             assert!(presented);
             assert_eq!(recreates, 1);
         }
-        // Out of date retries once, then skips with the old
-        // picture still up; a clean present is done at once.
+        // Out of date retries once, then skips the frame;
+        // a clean present is done at once.
         assert_eq!(
             quad_step(PresentOutcome::OutOfDate, 0),
             QuadStep::RecreateRetry
@@ -3389,6 +3415,42 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn only_a_landed_picture_quad_leaves_a_picture_on_the_panel() {
+        // The whole ending table: a landed image or CPU
+        // picture stands; a landed clear is no picture,
+        // and an ending with nothing landed followed a
+        // recreation that blanked the panel, so it
+        // protects nothing either.
+        for (landed, source, stands) in [
+            (true, QuadSource::Image, true),
+            (true, QuadSource::Picture, true),
+            (true, QuadSource::Clear, false),
+            (false, QuadSource::Image, false),
+            (false, QuadSource::Picture, false),
+            (false, QuadSource::Clear, false),
+        ] {
+            assert_eq!(
+                panel_picture_after(landed, source),
+                stands,
+                "landed {landed} source {source:?}"
+            );
+            // And the retained guard follows it: a
+            // picture-less retained present skips only
+            // while a picture truly stands.
+            assert_eq!(
+                retained_would_clear_black(
+                    FramePath::Retained,
+                    false,
+                    false,
+                    panel_picture_after(landed, source)
+                ),
+                stands,
+                "guard after landed {landed} source {source:?}"
+            );
+        }
     }
 
     #[test]
