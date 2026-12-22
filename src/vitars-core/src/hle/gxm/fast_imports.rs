@@ -125,10 +125,12 @@ pub enum FastImport {
     /// `sceKernelGetThreadId`: return the thread id the host handler
     /// last reported on this thread. The value is host state (the fiber
     /// runner mapping), so it cannot be derived in the engine; it is
-    /// cached from a host-path answer and the cache is dropped at every
-    /// resume boundary and after every host-path dispatch, which are
-    /// the only points where the mapping can observably change (the
-    /// argument is `mirror::SLOT_THREAD_ID`'s). Uncached, it falls back.
+    /// cached from a host-path answer, retained across host dispatches
+    /// that continue the thread, and dropped at every resume boundary
+    /// and after every non-Continue outcome - a call that moves the
+    /// mapping blocks the caller, so those are the only points where
+    /// it can observably change (the argument is
+    /// `mirror::SLOT_THREAD_ID`'s). Uncached, it falls back.
     ThreadId,
     /// `sceGxmSetFragmentTexture` / `SetVertexTexture`: copy the
     /// texture's four control words (zeros for a null texture) into

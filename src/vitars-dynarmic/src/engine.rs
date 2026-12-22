@@ -1682,9 +1682,11 @@ pub struct DynarmicThread<H> {
     /// in a fault report so the death can be tied to a service.
     last_import: Option<(u32, u32)>,
     /// The id `sceKernelGetThreadId` last reported on this thread,
-    /// for its fast form. Dropped at every resume boundary and after
-    /// every host-path dispatch: the fiber mapping behind the answer
-    /// can only observably change at those points (see
+    /// for its fast form. Retained across host dispatches that
+    /// continue this thread, dropped at every resume boundary and
+    /// after every non-Continue outcome: a call that moves the
+    /// fiber mapping behind the answer blocks the caller, so the
+    /// mapping can only observably change at those points (see
     /// `FastImport::ThreadId`).
     thread_id_cache: Option<u32>,
     /// The adopted GXM context the host last reported, for the
@@ -1792,6 +1794,23 @@ struct ImportDispatcher<'a, H> {
     thread_id_cache: &'a mut Option<u32>,
     gxm_context_cache: &'a mut Option<u32>,
     clock_cache: &'a mut Option<u64>,
+}
+
+/// The thread-id cache after one host-path dispatch: a thread-id
+/// answer that continues refreshes it, any other Continue retains
+/// it, and every non-Continue outcome drops it. See the cache
+/// field for the fiber-mapping invariant this rests on.
+fn thread_id_cache_after(
+    cache: Option<u32>,
+    spec: Option<FastImport>,
+    outcome: &SvcOutcome,
+    ret: u32,
+) -> Option<u32> {
+    match outcome {
+        SvcOutcome::Continue if spec == Some(FastImport::ThreadId) => Some(ret),
+        SvcOutcome::Continue => cache,
+        _ => None,
+    }
 }
 
 impl<H: ImportDispatch> ImportDispatcher<'_, H> {
@@ -1907,15 +1926,21 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
             outcome
         };
-        // A host-path answer refreshes the thread-id cache; any other
-        // host dispatch drops it, because a host call is where the
-        // fiber mapping behind the answer can move.
-        *self.thread_id_cache = match spec {
-            Some(FastImport::ThreadId) if matches!(outcome, SvcOutcome::Continue) => {
-                Some(regs[0])
-            }
-            _ => None,
-        };
+        // A host-path thread-id answer refreshes the cache. Any
+        // other dispatch that continues this thread retains it:
+        // the calls that move the fiber mapping behind the answer
+        // - switch, return-to-thread, run - block the caller and
+        // hand the baton on, so they surface as a non-Continue
+        // outcome or a resume boundary, and those drop it. That
+        // is `mirror::SLOT_THREAD_ID`'s invariant, and it is what
+        // lets a thread-id read after any Continue host call take
+        // the fast form instead of crossing again.
+        *self.thread_id_cache = thread_id_cache_after(
+            *self.thread_id_cache,
+            spec,
+            &outcome,
+            regs[0],
+        );
         state.regs = regs;
         state.ext_regs[..16].copy_from_slice(&vfp);
         Ok(outcome)
@@ -2931,5 +2956,157 @@ mod coherence_tests {
             unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), 0x1_0000) };
         let mut view = parts.view(bytes, BASE);
         assert_eq!(view.read32(ADDR), Ok(THREADS * EACH));
+    }
+
+    /// The thread-id cache against a mock host: a host answer
+    /// fills it, Continue dispatches - host and fast alike -
+    /// retain it so the next thread-id read is fast, and Block,
+    /// Flip and the resume boundary drop it, so a fiber switch
+    /// that moved the mapping is answered fresh with the new id.
+    #[test]
+    fn thread_id_cache_survives_continue_and_drops_at_boundaries() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Script {
+            Continue,
+            Block,
+            Flip,
+            Reschedule,
+        }
+        struct MockHost {
+            thread_id: u32,
+            script: Script,
+            dispatches: u32,
+        }
+        impl ImportDispatch for MockHost {
+            fn dispatch(
+                &mut self,
+                index: u32,
+                regs: &mut [u32; 16],
+                _vfp: &mut [u32; 16],
+                _mem: &mut dyn RuntimeMemory,
+                _base: u32,
+            ) -> SvcOutcome {
+                self.dispatches += 1;
+                if index == 0 {
+                    regs[0] = self.thread_id;
+                    return SvcOutcome::Continue;
+                }
+                regs[0] = 0;
+                match self.script {
+                    Script::Continue => SvcOutcome::Continue,
+                    Script::Block => SvcOutcome::Block,
+                    Script::Flip => SvcOutcome::Flip,
+                    Script::Reschedule => SvcOutcome::Reschedule,
+                }
+            }
+        }
+        const BASE: u32 = 0x1000_0000;
+        let host = Arc::new(Mutex::new(MockHost {
+            thread_id: 0x1111,
+            script: Script::Continue,
+            dispatches: 0,
+        }));
+        let dirty = Arc::new(DirtyTracker::new(0x1_0000));
+        let shared = Shared {
+            host: host.clone(),
+            mem: Mutex::new(vec![0; 0x1_0000]),
+            base: BASE,
+            mem_len: 0x1_0000,
+            code_pages: vec![AtomicU64::new(0)],
+            fetched: FetchedCode::default(),
+            page_table: None,
+            stamp_map: Arc::new(EngineStampMap(dirty.clone())),
+            dirty,
+            externs: TrapMap::default(),
+            redirects: TrapMap::default(),
+            // 0: thread id, 1: a host-only call, 2: a fast scalar.
+            fast_imports: vec![
+                Some(FastImport::ThreadId),
+                None,
+                Some(FastImport::Scalar { offset: 0 }),
+            ],
+            inline_imports: AtomicBool::new(true),
+            thumb_entries: false,
+            handles: Mutex::new(Vec::new()),
+            backend_pool: Mutex::new(Vec::new()),
+            monitor: Monitor::new(16).expect("monitor"),
+            quantum_ticks: 0,
+            code_cache_size: 0,
+            spawn_count: AtomicU64::new(0),
+            import_count: AtomicU64::new(0),
+            stats: GuestStats::default(),
+            first_run_logged: AtomicBool::new(false),
+            first_exit_logged: AtomicBool::new(false),
+        };
+        let mut cache = None;
+        let mut gxm_cache = None;
+        let mut clock_cache = None;
+        let mut logged = false;
+        let mut last_import = None;
+        let mut mem = vec![0u8; 0x1_0000];
+        let mut run = |cache: &mut Option<u32>, index: u32| {
+            let mut dispatcher = ImportDispatcher {
+                shared: &shared,
+                thid: 7,
+                seeded_tp: 0,
+                tp_change_logged: &mut logged,
+                last_import: &mut last_import,
+                thread_id_cache: cache,
+                gxm_context_cache: &mut gxm_cache,
+                clock_cache: &mut clock_cache,
+            };
+            let mut state = CpuState::default();
+            state.regs[0] = BASE + 0x100;
+            state.regs[1] = 0x55;
+            let outcome = match dispatcher.dispatch(index, &mut state, &mut mem) {
+                Ok(outcome) => outcome,
+                Err(_) => panic!("dispatch ended the fiber"),
+            };
+            (outcome, state.regs[0])
+        };
+        let dispatches = |host: &Arc<Mutex<MockHost>>| {
+            host.lock().unwrap_or_else(|e| e.into_inner()).dispatches
+        };
+        // Uncached, the thread-id read crosses and fills the cache.
+        let (outcome, ret) = run(&mut cache, 0);
+        assert!(matches!(outcome, SvcOutcome::Continue));
+        assert_eq!(ret, 0x1111);
+        assert_eq!(cache, Some(0x1111));
+        assert_eq!(dispatches(&host), 1);
+        // A Continue host call retains it, and a fast Continue
+        // leaves it: the next thread-id read is fast, no crossing.
+        run(&mut cache, 1);
+        assert_eq!(cache, Some(0x1111), "Continue host call retains");
+        run(&mut cache, 2);
+        assert_eq!(cache, Some(0x1111), "fast Continue retains");
+        let (_, ret) = run(&mut cache, 0);
+        assert_eq!(ret, 0x1111);
+        assert_eq!(dispatches(&host), 2, "thread-id read took the fast form");
+        // Block drops it: the fiber mapping may have moved while
+        // parked, so the next read crosses and answers the new id.
+        host.lock().unwrap_or_else(|e| e.into_inner()).script = Script::Block;
+        host.lock().unwrap_or_else(|e| e.into_inner()).thread_id = 0x2222;
+        let (outcome, _) = run(&mut cache, 1);
+        assert!(matches!(outcome, SvcOutcome::Block));
+        assert_eq!(cache, None, "Block drops");
+        let (_, ret) = run(&mut cache, 0);
+        assert_eq!(ret, 0x2222, "fiber switch answered with the new id");
+        assert_eq!(cache, Some(0x2222));
+        // Flip and Reschedule drop it the same way.
+        for script in [Script::Flip, Script::Reschedule] {
+            host.lock().unwrap_or_else(|e| e.into_inner()).script = script;
+            run(&mut cache, 1);
+            assert_eq!(cache, None, "{script:?} drops");
+            run(&mut cache, 0);
+            assert_eq!(cache, Some(0x2222), "refilled after {script:?}");
+        }
+        // The resume boundary clears it in `resume` itself; the
+        // assignment there is the same drop, and an uncached read
+        // after it crosses again.
+        cache = None;
+        let before = dispatches(&host);
+        let (_, ret) = run(&mut cache, 0);
+        assert_eq!(ret, 0x2222);
+        assert_eq!(dispatches(&host), before + 1, "resume drop crossed again");
     }
 }

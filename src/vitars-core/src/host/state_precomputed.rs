@@ -812,14 +812,27 @@ impl VitaState {
         // The replace-not-merge rule this had is still right for a unit the state DOES carry:
         // that slot is guest data and it wins, exactly as before. What changes is only the
         // meaning of an empty one.
-        for unit in 0..gxmctx::MAX_TEXTURE_UNITS as u32 {
-            let at = unit * gxmctx::TEXTURE_STRIDE;
-            if block == 0 || ctx.read_u32(block.wrapping_add(at)) == 0 {
-                continue;
-            }
-            for w in 0..gxmctx::TEXTURE_STRIDE / 4 {
-                let v = ctx.read_u32(block.wrapping_add(at + w * 4));
-                gxmctx::set(ctx, context, gxmctx::off::TEXTURES + at + w * 4, v);
+        // One bulk read of the whole array, then one write per
+        // carried slot, exactly as the vertex bind copies its
+        // array: word by word this was a boundary crossing per
+        // word of every carried unit on a bind a title makes
+        // per draw. The snapshot is also the aliasing rule the
+        // vertex bind already has - the array as it stood when
+        // the bind began, even where the block overlaps the
+        // context's own array.
+        if block != 0 {
+            let mut slots = [0u8; gxmctx::TEXTURE_ARRAY_BYTES as usize];
+            ctx.read_into(block, &mut slots);
+            for (unit, slot) in slots.chunks_exact(gxmctx::TEXTURE_STRIDE as usize).enumerate() {
+                if slot[..4] == [0; 4] {
+                    continue;
+                }
+                ctx.write_bytes(
+                    context.wrapping_add(
+                        gxmctx::off::TEXTURES + unit as u32 * gxmctx::TEXTURE_STRIDE,
+                    ),
+                    slot,
+                );
             }
         }
         // The non-default uniform-buffer table, replace-not-merge for the same reason the

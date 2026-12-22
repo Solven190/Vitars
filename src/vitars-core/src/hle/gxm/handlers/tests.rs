@@ -695,6 +695,118 @@ mod precomputed_state_binds {
         );
     }
 
+    /// The bulk fragment copy's equivalence: every carried slot's
+    /// six words land byte for byte in unit order, empty slots
+    /// leave direct binds standing, a null block copies no slot
+    /// at all, and an aliased block copies the array as it stood
+    /// when the bind began - the vertex bind's snapshot rule.
+    #[test]
+    fn fragment_bind_bulk_copy_carries_skips_and_snapshots() {
+        let mut r = Rig::new();
+        // Distinct texture structs per unit, so a slot landing in
+        // the wrong unit or a word out of order cannot pass.
+        let texture_at = |unit: u32| TEXTURE + unit * 16;
+        for unit in [0u32, 2, 15] {
+            for k in 0..4u32 {
+                let at = (texture_at(unit) + k * 4) as usize;
+                r.bytes[at..at + 4]
+                    .copy_from_slice(&(0x1000_0000 + unit * 0x100 + k).to_le_bytes());
+            }
+        }
+        r.call(g::PRECOMPUTED_FRAGMENT_STATE_INIT, &[FSTATE, 0x77, 0]);
+        for unit in [0u32, 2, 15] {
+            r.call(
+                g::PRECOMPUTED_FRAGMENT_STATE_SET_TEXTURE,
+                &[FSTATE, unit, texture_at(unit)],
+            );
+        }
+        // Direct binds on an empty unit and on a carried one: the
+        // empty unit's survives, the carried unit's is replaced.
+        for unit in [2u32, 7] {
+            let mut mem = SliceMemory(&mut r.bytes);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut r.regs, &mut r.vfp, &mut mem, 0);
+            gxmctx::set_texture_binding(
+                &mut ctx,
+                CTX,
+                unit,
+                gxmctx::TexBinding {
+                    addr: 0x1234,
+                    words: [1, 2, 3, 4],
+                    from_precomputed: false,
+                },
+            );
+        }
+        r.call(g::SET_PRECOMPUTED_FRAGMENT_STATE, &[CTX, FSTATE]);
+        for unit in [0u32, 2, 15] {
+            let slot = CTX + gxmctx::off::TEXTURES + unit * gxmctx::TEXTURE_STRIDE;
+            assert_eq!(r.word(slot), texture_at(unit), "unit {unit}: address");
+            for k in 0..4u32 {
+                assert_eq!(
+                    r.word(slot + 4 + k * 4),
+                    0x1000_0000 + unit * 0x100 + k,
+                    "unit {unit}: control word {k} by value"
+                );
+            }
+            assert_eq!(r.word(slot + 20), 1, "unit {unit}: from_precomputed");
+        }
+        let direct = CTX + gxmctx::off::TEXTURES + 7 * gxmctx::TEXTURE_STRIDE;
+        assert_eq!(r.word(direct), 0x1234, "empty unit 7: direct bind survives");
+        assert_eq!(r.word(direct + 20), 0, "empty unit 7: still not precomputed");
+
+        // A null block: no slot copies, direct binds stand, and
+        // the rest of the bind - table, program, record - still
+        // lands exactly as it did word by word.
+        let block_word = FSTATE + gxmstate::off::BLOCK;
+        let block = r.word(block_word);
+        assert_ne!(block, 0);
+        r.bytes[block_word as usize..block_word as usize + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
+        r.call(g::SET_PRECOMPUTED_FRAGMENT_STATE, &[CTX, FSTATE]);
+        assert_eq!(r.word(direct), 0x1234, "null block: unit 7 untouched");
+        assert_eq!(
+            r.word(CTX + gxmctx::off::TEXTURES),
+            texture_at(0),
+            "null block: unit 0 keeps the earlier bind"
+        );
+        assert_eq!(
+            r.word(CTX + gxmctx::off::FRAGMENT_PROGRAM),
+            0x77,
+            "null block: program still binds"
+        );
+
+        // Aliasing: the block shifted one slot below the context
+        // array, so source slot 1 is destination slot 0. The
+        // snapshot rule lands source slot 1's bytes in unit 1;
+        // the old word-by-word copy overwrote source slot 1 with
+        // unit 0's write before reading it and landed unit 0's
+        // bytes twice. The vertex bind already snapshots, and a
+        // bind applying the array as it stood is the one rule
+        // both stages now share.
+        let alias = CTX + gxmctx::off::TEXTURES - gxmctx::TEXTURE_STRIDE;
+        r.bytes[block_word as usize..block_word as usize + 4]
+            .copy_from_slice(&alias.to_le_bytes());
+        // Source slots: 0 at the alias base, 1 over unit 0, 2
+        // over unit 1 - all carried, all distinct.
+        for (slot, addr) in [(0u32, 0xAAAA_0000u32), (1, 0xBBBB_0000), (2, 0xCCCC_0000)] {
+            let at = alias + slot * gxmctx::TEXTURE_STRIDE;
+            for k in 0..6u32 {
+                let at = (at + k * 4) as usize;
+                r.bytes[at..at + 4].copy_from_slice(&(addr + k).to_le_bytes());
+            }
+        }
+        r.call(g::SET_PRECOMPUTED_FRAGMENT_STATE, &[CTX, FSTATE]);
+        let unit0 = CTX + gxmctx::off::TEXTURES;
+        let unit1 = unit0 + gxmctx::TEXTURE_STRIDE;
+        for k in 0..6u32 {
+            assert_eq!(r.word(unit0 + k * 4), 0xAAAA_0000 + k, "alias unit 0 word {k}");
+            assert_eq!(
+                r.word(unit1 + k * 4),
+                0xBBBB_0000 + k,
+                "alias unit 1 word {k}: the snapshot, not unit 0 again"
+            );
+        }
+    }
+
     /// A state the guest `memcpy`s keeps working - the fidelity half of moving the state
     /// into guest memory (the copy aliases the same arrays block, as on hardware). The old
     /// address-keyed table failed exactly this.
