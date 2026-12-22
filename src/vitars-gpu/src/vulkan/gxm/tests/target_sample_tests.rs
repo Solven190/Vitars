@@ -139,7 +139,7 @@ fn chain_shape_and_substitution_are_exact() {
         gamma: false,
         raw_msaa: false,
         rgba: [255, 0, 0, 255].repeat(32).into(),
-        depth_writeback: None,
+        depth_writeback: Vec::new(),
         final_image: None,
     }];
     let substituted =
@@ -500,7 +500,7 @@ fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
             gamma: false,
             raw_msaa: false,
             rgba: raw_bytes.clone().into(),
-            depth_writeback: None,
+            depth_writeback: Vec::new(),
             final_image: None,
         },
         GxmChainTarget {
@@ -512,7 +512,7 @@ fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
             gamma: true,
             raw_msaa: false,
             rgba: reformatted_bytes.clone().into(),
-            depth_writeback: None,
+            depth_writeback: Vec::new(),
             final_image: None,
         },
     ];
@@ -828,7 +828,7 @@ fn exact_target_sample_accepts_the_descriptor_the_builder_builds() {
         gamma: false,
         raw_msaa: false,
         rgba: vec![7; 720 * 408 * 8].into(),
-        depth_writeback: None,
+        depth_writeback: Vec::new(),
         final_image: None,
     }];
     let substituted =
@@ -1199,7 +1199,7 @@ fn a_plane_shaped_colour_sample_substitutes_its_target() {
         gamma: false,
         raw_msaa: false,
         rgba: (0..32).flat_map(|v| [v, 9, 9, 9]).collect::<Vec<u8>>().into(),
-        depth_writeback: None,
+        depth_writeback: Vec::new(),
         final_image: None,
     }];
     let substituted =

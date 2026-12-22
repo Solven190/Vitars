@@ -385,8 +385,13 @@ pub(super) fn take_pooled_colour(
 /// readback the caller then declines.
 pub(super) fn chain_readbacks(scenes: &[RenderScene], cap_texels: u32) -> Vec<bool> {
     let mut readbacks = vec![false; scenes.len()];
-    if let Some(last) = readbacks.last_mut() {
-        *last = true;
+    // The presented pass is the last drawn colour pass:
+    // a trailing depth-only pass reads no colour back.
+    let final_colour = scenes
+        .iter()
+        .rposition(|scene| scene.target.as_ref().is_some_and(|t| t.data_addr != 0));
+    if let Some(last) = final_colour {
+        readbacks[last] = true;
     }
     if cap_texels == 0 {
         return readbacks;
@@ -408,7 +413,7 @@ pub(super) fn chain_readbacks(scenes: &[RenderScene], cap_texels: u32) -> Vec<bo
         // A raw multisample surface's resolved readback
         // is a picture, never writeback bytes for its
         // sample grid: only the final pass reads back.
-        if raw_msaa(target) && index + 1 != scenes.len() {
+        if raw_msaa(target) && Some(index) != final_colour {
             continue;
         }
         let texels = (target.width as u64).saturating_mul(target.height as u64);
@@ -481,13 +486,17 @@ pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
     // store overlapping a surface ends its standing.
     let mut standing = vec![true; scenes.len()];
     let mut ranges: Vec<(u32, u64)> = Vec::with_capacity(scenes.len());
+    let final_colour = scenes
+        .iter()
+        .rposition(|scene| scene.target.as_ref().is_some_and(|t| t.data_addr != 0));
     for (index, scene) in scenes.iter().enumerate() {
-        let Some(target) = scene.target.as_ref() else {
-            ranges.push((0, 0));
-            continue;
-        };
-        ranges.push((target.data_addr, target_bytes(target)));
-        let keep = (index + 1 == scenes.len()).then(|| ranges.len() - 1);
+        // A depth-only pass stands no colour surface, but
+        // its depth store still supersedes earlier ones.
+        match scene.target.as_ref() {
+            Some(target) => ranges.push((target.data_addr, target_bytes(target))),
+            None => ranges.push((0, 0)),
+        }
+        let keep = final_colour.filter(|final_at| index >= *final_at);
         let mut live: Vec<bool> = standing[..ranges.len()].to_vec();
         mark_depth_store_superseded(&ranges, &mut live, scene, crate::gpu_state::zls_on(), keep);
         standing[..ranges.len()].copy_from_slice(&live);
@@ -496,12 +505,12 @@ pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
         .iter()
         .enumerate()
         .map(|(index, scene)| {
-            if standing[index] {
-                return true;
-            }
             let Some(target) = scene.target.as_ref() else {
                 return false;
             };
+            if standing[index] {
+                return true;
+            }
             let range = target_bytes(target);
             scenes[index + 1..].iter().any(|later| {
                 later.target.as_ref().is_some_and(|t| {

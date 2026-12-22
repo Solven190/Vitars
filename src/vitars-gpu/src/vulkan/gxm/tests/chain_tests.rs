@@ -830,6 +830,7 @@ fn pipeline_key_equality_is_exact() {
         primitive: 0,
         samples,
         depth_clamp: false,
+        depth_only: false,
     };
     let shared: Arc<[u8]> = Arc::from([1u8; 64]);
     // Same shared blob, same state: equal. Equal content in
@@ -3293,14 +3294,15 @@ fn partial_primitive_draws_skip_instead_of_refusing() {
     );
 }
 
-/// A depth-only pass names no colour target, so its
-/// plane's extent is the depth extent it rasterised at.
-/// A later pass sampling that plane exactly makes
-/// skipping the unnamed pass lose the depth it wrote:
-/// the chain refuses whole instead of sampling stale
-/// guest bytes.
+/// A depth-only pass with no stated depth extent has
+/// no raster extent to draw at. A later pass sampling
+/// its plane exactly makes skipping it lose the depth
+/// it wrote: the chain refuses whole instead of
+/// guessing an extent or sampling stale guest bytes.
+/// (With the extent stated it draws depth-only; see
+/// `depth_only_tests`.)
 #[test]
-fn unnamed_depth_only_pass_sampled_later_refuses() {
+fn extentless_depth_only_pass_sampled_later_refuses() {
     let device = match Device::open() {
         Ok(device) => device,
         Err(VulkanError::LoaderUnavailable(why)) => {
@@ -3318,7 +3320,7 @@ fn unnamed_depth_only_pass_sampled_later_refuses() {
     let mut writer = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     writer.target = None;
     writer.depth_addr = 0x3000;
-    writer.depth_extent = Some((8, 4));
+    writer.depth_extent = None;
     let mut reader = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     reader.draws[0].gxp.as_mut().expect("gxp").textures = Arc::from([GxpTex {
         unit: 0,
@@ -3354,7 +3356,7 @@ fn unnamed_depth_only_pass_sampled_later_refuses() {
             .draw_chain(&device, &[writer, reader], clear, 16)
             .expect("refused depth-only chain"),
         GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
-        "a sampled depth-only pass cannot skip"
+        "an extentless sampled depth-only pass cannot skip"
     );
 }
 

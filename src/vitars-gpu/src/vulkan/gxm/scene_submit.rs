@@ -431,7 +431,7 @@ pub(super) struct SceneStats {
 /// the passes it reads.
 pub(super) fn flush_flights(
     device: &Device,
-    flights: &mut [(usize, InFlight)],
+    flights: &mut [(Option<usize>, InFlight)],
 ) -> Result<(), VulkanError> {
     let pending: Vec<usize> = flights
         .iter()
@@ -508,6 +508,7 @@ impl GxmSceneRenderer {
             planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
             preserve,
             planned.dest_input,
+            planned.depth_only,
         )?;
         // The resumed pass after a cut loads both
         // attachments exactly as the split left them.
@@ -522,6 +523,7 @@ impl GxmSceneRenderer {
                 planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
                 true,
                 planned.dest_input,
+                planned.depth_only,
             )?)
         } else {
             None
@@ -866,18 +868,18 @@ impl GxmSceneRenderer {
         if direct_colour.is_some() || direct_depth.is_some() {
             let colour_view = direct_colour.unwrap_or(res.colour_view);
             let depth_view = direct_depth.unwrap_or(res.depth_view);
-            let views = [
-                if planned.samples > 1 {
-                    res.msaa_view
-                } else {
-                    colour_view
-                },
-                depth_view,
-                colour_view,
-            ];
+            // A depth-only framebuffer names the depth
+            // view alone, as its render pass does.
+            let views = if planned.depth_only {
+                vec![depth_view]
+            } else if planned.samples > 1 {
+                vec![res.msaa_view, depth_view, colour_view]
+            } else {
+                vec![colour_view, depth_view]
+            };
             let framebuffer_info = vk::FramebufferCreateInfo::default()
                 .render_pass(render_pass)
-                .attachments(&views[..if planned.samples > 1 { 3 } else { 2 }])
+                .attachments(&views)
                 .width(planned.width)
                 .height(planned.height)
                 .layers(1);
@@ -1799,7 +1801,7 @@ impl GxmSceneRenderer {
     pub(super) fn drain_flights(
         &mut self,
         device: &Device,
-        flights: &mut Vec<(usize, InFlight)>,
+        flights: &mut Vec<(Option<usize>, InFlight)>,
         targets: &mut [GxmChainTarget],
         live: &mut [LiveColour],
     ) -> Result<(std::time::Duration, std::time::Duration), VulkanError> {
@@ -1817,7 +1819,7 @@ impl GxmSceneRenderer {
     fn drain_flights_waited(
         &mut self,
         device: &Device,
-        flights: &mut Vec<(usize, InFlight)>,
+        flights: &mut Vec<(Option<usize>, InFlight)>,
         targets: &mut [GxmChainTarget],
         live: &mut [LiveColour],
     ) -> Result<(std::time::Duration, std::time::Duration), VulkanError> {
@@ -1846,17 +1848,22 @@ impl GxmSceneRenderer {
         let fence_wait = fence_started.elapsed();
         for (index, flight) in flights.drain(..) {
             let (pixels, retained) = self.finish_scene(device, flight, true)?;
-            if !pixels.is_empty() {
-                targets[index].rgba = pixels.into();
-                // A raw readback is the resolved picture,
-                // not the stored sample grid the live slot
-                // names: only materialised grid bytes may
-                // stand as its CPU image.
-                if !targets[index].raw_msaa {
-                    live[index].cpu = Some(targets[index].rgba.clone());
+            // A depth-only flight names no target entry
+            // and no live slot: its depth registered at
+            // submission and nothing colour-shaped lands.
+            if let Some(index) = index {
+                if !pixels.is_empty() {
+                    targets[index].rgba = pixels.into();
+                    // A raw readback is the resolved picture,
+                    // not the stored sample grid the live slot
+                    // names: only materialised grid bytes may
+                    // stand as its CPU image.
+                    if !targets[index].raw_msaa {
+                        live[index].cpu = Some(targets[index].rgba.clone());
+                    }
                 }
+                live[index].owned = retained;
             }
-            live[index].owned = retained;
         }
         self.flush_graveyard();
         Ok((fence_wait, finish_started.elapsed() - fence_wait))
@@ -3059,6 +3066,13 @@ impl GxmSceneRenderer {
                     },
                 },
             ];
+            // A depth-only pass clears its sole attachment:
+            // the depth-stencil value alone.
+            let clears: &[vk::ClearValue] = if planned.depth_only {
+                &clears[1..]
+            } else {
+                &clears
+            };
             let pass_begin = vk::RenderPassBeginInfo::default()
                 .render_pass(render_pass)
                 .framebuffer(framebuffer)
@@ -3069,7 +3083,7 @@ impl GxmSceneRenderer {
                         height: planned.height,
                     },
                 })
-                .clear_values(&clears);
+                .clear_values(clears);
             d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
             // The multisampled composition seed: every sample
             // starts from the retained texel, so the guest draws
@@ -3181,7 +3195,7 @@ impl GxmSceneRenderer {
                                 height: planned.height,
                             },
                         })
-                        .clear_values(&clears);
+                        .clear_values(clears);
                     d.cmd_begin_render_pass(command, &resume_begin, vk::SubpassContents::INLINE);
                     // The conversion bound its own pipeline,
                     // sets and dynamic viewport and scissor.
@@ -3328,7 +3342,7 @@ impl GxmSceneRenderer {
                                 height: planned.height,
                             },
                         })
-                        .clear_values(&clears);
+                        .clear_values(clears);
                     d.cmd_begin_render_pass(command, &resume_begin, vk::SubpassContents::INLINE);
                     dest_copied = true;
                 }

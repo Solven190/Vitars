@@ -211,12 +211,14 @@ pub struct GxmChainTarget {
     /// writeback could name; empty for every other pass,
     /// whose colour stayed in its retained GPU image.
     pub rgba: Arc<[u8]>,
-    /// This pass's stored depth-stencil read back for guest
-    /// memory, when it FORCE_STOREd a small surface in an
-    /// established linear format and no later pass in the
-    /// chain overwrote it. `None` otherwise: the surface
-    /// stays retained on the GPU alone, as before.
-    pub depth_writeback: Option<GxmDepthWriteback>,
+    /// Stored depth-stencil surfaces read back for guest
+    /// memory: this pass's own, and any depth-only pass's
+    /// in the chain, which returns no entry of its own and
+    /// rides the presented entry here. Each names a small
+    /// FORCE_STOREd surface in an established linear
+    /// format no later pass in the chain overwrote; empty
+    /// otherwise, the surfaces retained on the GPU alone.
+    pub depth_writeback: Vec<GxmDepthWriteback>,
     /// The final pass's retained GPU image, when it can be
     /// presented directly with no CPU roundtrip: set only
     /// on the chain's last target. The image rests in

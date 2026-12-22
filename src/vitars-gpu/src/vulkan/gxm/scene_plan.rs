@@ -204,8 +204,31 @@ impl GxmSceneRenderer {
         // A chain crossing the soft cap grows the caches
         // until the next begin, bounded by the hard caps
         // creation refuses past.
-        let Some(target) = scene.target.as_ref() else {
-            return refuse(IneligibleReason::NoTarget);
+        // A depth-only pass plans at its depth extent
+        // through an extent-only target: the dummy colour
+        // kind spells planning arithmetic alone, and the
+        // render pass created below carries no colour
+        // attachment for it.
+        let depth_only = depth_only_extent(scene);
+        let synth;
+        let target = match scene.target.as_ref() {
+            Some(target) => target,
+            None => match depth_only {
+                Some((width, height)) => {
+                    synth = RttTarget {
+                        data_addr: 0,
+                        width,
+                        height,
+                        format: 0,
+                        gamma: false,
+                        msaa_downscale: false,
+                        multisample: 0,
+                        stride_px: width,
+                    };
+                    &synth
+                }
+                None => return refuse(IneligibleReason::NoTarget),
+            },
         };
         if target.width == 0
             || target.height == 0
@@ -242,7 +265,12 @@ impl GxmSceneRenderer {
             if diagnostic_knob_set() {
                 return refuse_detail(IneligibleReason::DiagnosticKnob, "diagnostic knob set".to_string());
             }
-            samples = if ColourKind::of(target) == ColourKind::Raw64 {
+            samples = if depth_only.is_some() {
+                // No count is captured for a target-less
+                // pass, and a forced count would invent
+                // per-sample depth no guest surface holds.
+                1
+            } else if ColourKind::of(target) == ColourKind::Raw64 {
                 1
             } else {
                 target_sample_count(
@@ -361,7 +389,8 @@ impl GxmSceneRenderer {
         // exact window spelling alone, before planning:
         // a binding the judgement then keeps on an earlier
         // answer costs the requirement, never correctness.
-        let self_window_possible = samples == 1
+        let self_window_possible = depth_only.is_none()
+            && samples == 1
             && scene.draws.iter().filter(|draw| !skipped(draw)).any(|draw| {
                 draw.gxp.as_ref().is_some_and(|gxp| {
                     gxp.textures
@@ -418,7 +447,7 @@ impl GxmSceneRenderer {
                 ),
             );
         }
-        if !colour_features.contains(colour_required) {
+        if depth_only.is_none() && !colour_features.contains(colour_required) {
             return refuse(IneligibleReason::ResourceLimit);
         }
         // The depth hand-off this scene asks for. `depth_intent`
@@ -524,7 +553,8 @@ impl GxmSceneRenderer {
         // attachments at all. Judged before planning, so
         // every pipeline in the scene is built against the
         // pass variant the scene will draw in.
-        let dest_input = dest_input_enabled()
+        let dest_input = depth_only.is_none()
+            && dest_input_enabled()
             && samples == 1
             && colour != ColourKind::Raw64
             && dest_input_format(device, colour)
@@ -558,7 +588,8 @@ impl GxmSceneRenderer {
         // chain: the
         // setting sharpens the frames it can prove and
         // leaves the rest exactly as the device drew them.
-        let scale = if pass_intent.scale > 1
+        let scale = if depth_only.is_none()
+            && pass_intent.scale > 1
             && draws_anything
             && samples == 1
             && !raw
@@ -599,7 +630,7 @@ impl GxmSceneRenderer {
         // Pipelines plan against the clear pass; the other
         // variants are compatible with it and created at
         // execution.
-        let render_pass = self.render_pass(
+        let render_pass = self.render_pass_preserving(
             device,
             depth_format,
             colour,
@@ -607,7 +638,9 @@ impl GxmSceneRenderer {
             false,
             false,
             false,
+            false,
             dest_input,
+            depth_only.is_some(),
         )?;
         let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
         // An in-place load renders into the retained image
@@ -617,7 +650,8 @@ impl GxmSceneRenderer {
         // A self window converts out of the attachment,
         // which an adopted image may not sample from: the
         // seed copy into the pooled attachment serves it.
-        let adopt_colour = pass_intent.adopt_colour
+        let adopt_colour = depth_only.is_none()
+            && pass_intent.adopt_colour
             && scale == 1
             && !self_window_possible
             && samples == 1
@@ -660,6 +694,7 @@ impl GxmSceneRenderer {
         let mut draws = std::mem::take(&mut self.state.spares.draws);
         draws.reserve(scene.draws.len());
         let mut planned = PlannedScene {
+            depth_only: depth_only.is_some(),
             width: target.width * scale,
             height: target.height * scale,
             scale,
@@ -676,16 +711,20 @@ impl GxmSceneRenderer {
             start,
             adopt_colour,
             adopt_depth,
-            readback: pass_intent.readback || scale > 1,
-            retain_colour: pass_intent.retain_colour && scale == 1,
+            readback: depth_only.is_none() && (pass_intent.readback || scale > 1),
+            retain_colour: depth_only.is_none() && pass_intent.retain_colour && scale == 1,
             depth_load,
             depth_store: intent.store,
             depth_sample_store,
             stencil_addr: scene.stencil_addr,
             depth_store_sampleable: depth_sampleable(device, depth_format, samples),
             colour_addr: target.data_addr,
-            colour_range: target_bytes(target),
-            writes_colour: !scene.draws.is_empty(),
+            colour_range: if depth_only.is_some() {
+                0
+            } else {
+                target_bytes(target)
+            },
+            writes_colour: depth_only.is_none() && !scene.draws.is_empty(),
             depth_clear: if scene.depth_clear.is_nan() {
                 1.0
             } else {
@@ -729,6 +768,7 @@ impl GxmSceneRenderer {
             let Some(planned_draw) = self.plan_draw(
                 device,
                 scene,
+                target,
                 draw,
                 draw_index,
                 &direct_index,
@@ -780,6 +820,7 @@ impl GxmSceneRenderer {
         &mut self,
         device: &Device,
         scene: &RenderScene,
+        target: &RttTarget,
         draw: &GxmDraw,
         draw_index: usize,
         direct: &HashMap<(usize, bool, u32), &SampleBind>,
@@ -908,6 +949,14 @@ impl GxmSceneRenderer {
         // set 3 binding 1, split from the pass before the
         // draw, exactly as the wgpu chain serves it; a
         // recovered ALU blend blends through the pipeline.
+        // A depth-only pass has no colour attachment for
+        // a destination read to name, in place or copied.
+        if planned.depth_only && linked.reads_dest_color {
+            return refuse_detail(
+                IneligibleReason::DestinationBlend,
+                "depth-only draw reads the destination colour".to_string(),
+            );
+        }
         if linked.dual_source && !device.dual_src_blend() {
             return refuse_detail(
                 IneligibleReason::DestinationBlend,
@@ -1108,6 +1157,7 @@ impl GxmSceneRenderer {
             dest_blend: linked.dest_blend,
             primitive: gxp.primitive,
             depth_clamp: device.depth_clamp(),
+            depth_only: planned.depth_only,
         };
         let pipeline_started = std::time::Instant::now();
         let pipeline = self.pipeline(device, key, &linked, gxp, render_pass);
@@ -1441,7 +1491,6 @@ impl GxmSceneRenderer {
             // surface reads pixels the GPU holds, not the
             // captured guest bytes; no fill can supply a pass
             // still in flight, so it refuses whole.
-            let target = scene.target.as_ref().expect("target checked");
             for window in captured {
                 let overlaps = window_overlaps(
                     window,
@@ -1675,6 +1724,7 @@ impl GxmSceneRenderer {
                         let texture = self.plan_texture(
                             device,
                             scene,
+                            target,
                             &bound.tex,
                             *cube_sampler,
                             limits,
@@ -1841,6 +1891,7 @@ impl GxmSceneRenderer {
         &mut self,
         device: &Device,
         scene: &RenderScene,
+        target: &RttTarget,
         texture: &GxmTexture,
         cube_sampler: bool,
         limits: &vk::PhysicalDeviceLimits,
@@ -1850,7 +1901,6 @@ impl GxmSceneRenderer {
         drawn: &DrawnRects,
         reader: &GxmDraw,
     ) -> PlanResult<usize> {
-        let target = scene.target.as_ref().expect("target checked");
         // A window of this pass's own target: converting
         // the attachment wins where the pass wrote the
         // window or reads it under its own pixels, an

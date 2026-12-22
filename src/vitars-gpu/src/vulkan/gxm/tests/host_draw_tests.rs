@@ -1481,6 +1481,7 @@ fn pooled_scene_resources_fit_only_their_exact_shape() {
         seed_width: 720,
         seed_height: 408,
         dest: false,
+        depth_only: false,
         render_pass: vk::RenderPass::null(),
     };
     let meta = ScenePoolMeta {

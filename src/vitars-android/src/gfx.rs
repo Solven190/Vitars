@@ -2955,7 +2955,7 @@ fn held_depth_writebacks(
 ) -> Vec<OwedDepthWriteback> {
     let mut used = vec![false; plans.len()];
     let mut out = Vec::new();
-    for writeback in targets.iter().filter_map(|t| t.depth_writeback.as_ref()) {
+    for writeback in targets.iter().flat_map(|t| t.depth_writeback.iter()) {
         let paired = plans.iter().enumerate().find(|(index, plan)| {
             !used[*index]
                 && plan.depth_addr == writeback.depth_addr
@@ -3076,7 +3076,7 @@ fn apply_depth_writebacks(
 ) {
     let writebacks: Vec<&GxmDepthWriteback> = targets
         .iter()
-        .filter_map(|target| target.depth_writeback.as_ref())
+        .flat_map(|target| target.depth_writeback.iter())
         .collect();
     apply_depth_writeback_refs(&writebacks, write_guest);
 }
@@ -3751,7 +3751,7 @@ mod tests {
                 gamma: false,
                 raw_msaa: false,
                 rgba: vec![1, 2, 3, 4, 5, 6, 7, 8].into(),
-                depth_writeback: None,
+                depth_writeback: Vec::new(),
                 final_image: None,
             },
             GxmChainTarget {
@@ -3763,7 +3763,7 @@ mod tests {
                 gamma: false,
                 raw_msaa: false,
                 rgba: vec![0; 960 * 544 * 4].into(),
-                depth_writeback: None,
+                depth_writeback: Vec::new(),
                 final_image: None,
             },
         ];
@@ -3783,7 +3783,7 @@ mod tests {
                 gamma: false,
                 raw_msaa: false,
                 rgba: vec![9, 9, 9, 9, 9, 9, 9, 9].into(),
-                depth_writeback: None,
+                depth_writeback: Vec::new(),
                 final_image: None,
             },
             targets[0].clone(),
@@ -3803,7 +3803,7 @@ mod tests {
             gamma: false,
             raw_msaa: false,
             rgba: vec![9, 9, 9, 9].into(),
-            depth_writeback: None,
+            depth_writeback: Vec::new(),
             final_image: None,
         }];
         assert!(select_writebacks(&wrong, &scenes).is_empty());
@@ -3835,7 +3835,7 @@ mod tests {
             gamma: false,
             raw_msaa: false,
             rgba: rgba.into(),
-            depth_writeback: None,
+            depth_writeback: Vec::new(),
             final_image: None,
         };
         // A small probe beside a display-size target: the
@@ -3912,7 +3912,7 @@ mod tests {
             gamma: false,
             raw_msaa: false,
             rgba: vec![7; 64].into(),
-            depth_writeback: None,
+            depth_writeback: Vec::new(),
             final_image: None,
         };
         let guest = std::cell::RefCell::new(vec![0u8; 64]);
@@ -4003,7 +4003,7 @@ mod tests {
                 gamma: false,
                 raw_msaa: false,
                 rgba: vec![7; 16].into(),
-                depth_writeback: Some(GxmDepthWriteback {
+                depth_writeback: vec![GxmDepthWriteback {
                     depth_addr,
                     stencil_addr: 0x25000,
                     width: 2,
@@ -4012,7 +4012,7 @@ mod tests {
                     depth_sample_bytes: 4,
                     depth: (0..16).collect(),
                     stencil: vec![9, 8, 7, 6],
-                }),
+                }],
                 final_image: None,
             }];
             let (mut owed, mut owed_depth) = (Vec::new(), Vec::new());
@@ -4115,7 +4115,7 @@ mod tests {
                 gamma: false,
                 raw_msaa: false,
                 rgba: Vec::new().into(),
-                depth_writeback: Some(GxmDepthWriteback {
+                depth_writeback: vec![GxmDepthWriteback {
                     depth_addr: 0x24000,
                     stencil_addr: 0x25000,
                     width: 4,
@@ -4124,7 +4124,7 @@ mod tests {
                     depth_sample_bytes: 4,
                     depth: (0..64).collect(),
                     stencil: (0..16).collect(),
-                }),
+                }],
                 final_image: None,
             }];
             let owed = held_depth_writebacks(&targets, &plans);
@@ -4146,8 +4146,8 @@ mod tests {
         let writes = run_case(|guest| guest[0x24180] = 9);
         assert!(writes.is_empty(), "guest grid write dropped the writeback");
         // A depth-only scene plans from its render target
-        // extent alone, superset-only: no renderer harvest
-        // pairs with it today.
+        // extent alone; the renderer's harvest for it
+        // rides the presented target entry and pairs here.
         let mut scene = Scene::default();
         scene.target_extent = Some((2, 2));
         scene.multisample = 1;
@@ -4180,7 +4180,7 @@ mod tests {
             gamma: false,
             raw_msaa: false,
             rgba: vec![0; 16].into(),
-            depth_writeback: Some(GxmDepthWriteback {
+            depth_writeback: vec![GxmDepthWriteback {
                 depth_addr: 0x4000,
                 stencil_addr: 0x5000,
                 width: 2,
@@ -4189,7 +4189,7 @@ mod tests {
                 depth_sample_bytes: 4,
                 depth: (0..16).collect(),
                 stencil: vec![9, 8, 7, 6],
-            }),
+            }],
             final_image: None,
         }];
         let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();

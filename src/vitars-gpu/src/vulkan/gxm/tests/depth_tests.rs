@@ -284,7 +284,7 @@ fn stored_depth_stencil_reads_back_for_guest_memory() {
     );
     let writeback = targets[0]
         .depth_writeback
-        .as_ref()
+        .first()
         .expect("stored surface reads back");
     assert_eq!(
         (
@@ -311,7 +311,7 @@ fn stored_depth_stencil_reads_back_for_guest_memory() {
             .draw_chain(&device, &[writer], clear, 31)
             .expect("capped depth chain"),
     );
-    assert_eq!(targets[0].depth_writeback, None);
+    assert!(targets[0].depth_writeback.is_empty());
 }
 
 /// A multisampled FORCE_STORE depth-stencil surface reads
@@ -377,7 +377,7 @@ fn msaa_stored_depth_stencil_reads_back_at_the_sample_grid() {
         };
         let writeback = targets[0]
             .depth_writeback
-            .as_ref()
+            .first()
             .expect("msaa stored surface reads back");
         assert_eq!(
             (writeback.width, writeback.height, writeback.stride_samples),
@@ -406,13 +406,13 @@ fn msaa_stored_depth_stencil_reads_back_at_the_sample_grid() {
             .draw_chain(&device, std::slice::from_ref(&writer), clear, 127)
             .expect("capped msaa depth chain"),
     );
-    assert_eq!(targets[0].depth_writeback, None);
+    assert!(targets[0].depth_writeback.is_empty());
     let targets = chain_drawn(
         renderer
             .draw_chain(&device, &[writer], clear, 128)
             .expect("admitted msaa depth chain"),
     );
-    assert!(targets[0].depth_writeback.is_some());
+    assert_eq!(targets[0].depth_writeback.len(), 1);
 
     // A diagonal edge covers some samples of a texel and
     // not others: the grid carries that mix per sample,
@@ -445,7 +445,7 @@ fn msaa_stored_depth_stencil_reads_back_at_the_sample_grid() {
     );
     let writeback = targets[0]
         .depth_writeback
-        .as_ref()
+        .first()
         .expect("diagonal stored surface reads back");
     let depths: Vec<f32> = writeback
         .depth

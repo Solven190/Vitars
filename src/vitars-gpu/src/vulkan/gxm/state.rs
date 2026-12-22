@@ -853,6 +853,10 @@ pub(super) struct PipelineKey {
     /// renderer reused across devices must never serve a
     /// pipeline built for the other capability.
     pub(super) depth_clamp: bool,
+    /// The pass has no colour attachment: the pipeline
+    /// carries no blend attachment and its fragment
+    /// colour output is discarded by the render pass.
+    pub(super) depth_only: bool,
 }
 
 impl PartialEq for PipelineKey {
@@ -890,6 +894,7 @@ impl PartialEq for PipelineKey {
             && self.primitive == other.primitive
             && self.samples == other.samples
             && self.depth_clamp == other.depth_clamp
+            && self.depth_only == other.depth_only
             && blob(&self.vprog, &other.vprog)
             && blob(&self.fprog, &other.fprog)
             && blob(&self.patched, &other.patched)
@@ -987,6 +992,7 @@ impl PipelineKey {
         mix(u64::from(self.primitive));
         mix(u64::from(self.samples));
         mix(u64::from(self.depth_clamp));
+        mix(u64::from(self.depth_only));
         hash
     }
 }
@@ -2378,12 +2384,15 @@ pub(super) fn depth_store_range(scene: &RenderScene, zls_on: bool) -> Option<(u3
     if !zls_on || scene.depth_addr == 0 || scene.draws.is_empty() || scene.zls_control & 0x4 == 0 {
         return None;
     }
-    let target = scene.target.as_ref()?;
+    let (extent, samples) = match scene.target.as_ref() {
+        Some(target) => ((target.width, target.height), scene_samples(target)),
+        None => (depth_only_extent(scene)?, 1),
+    };
     Some((
         scene.depth_addr,
-        (target.width as u64)
-            .saturating_mul(target.height as u64)
-            .saturating_mul(u64::from(scene_samples(target)))
+        (extent.0 as u64)
+            .saturating_mul(extent.1 as u64)
+            .saturating_mul(u64::from(samples))
             .saturating_mul(4),
     ))
 }
@@ -2421,10 +2430,9 @@ pub(super) struct DepthWritebackPlan {
 /// `sceGxmDepthStencilSurfaceInit` packs: format at
 /// `0x07EEE000`, type at `0x00011000` (0 is linear), stride
 /// in samples at bits 10:3 as `stride / 32 - 1`. A
-/// colour-less pass plans none: the chain filters it out
-/// before planning and retains no depth for it, so the
-/// Android head's plan for one is superset-only and
-/// never pairs with a harvest.
+/// depth-only pass plans at its depth extent, one
+/// sample: the Android head plans the same surface from
+/// the captured extent, so the harvest pairs.
 pub(super) fn depth_writeback_plan(
     scene: &RenderScene,
     zls_on: bool,
@@ -2455,17 +2463,26 @@ pub(super) fn depth_writeback_plan_mode(
     if cap_texels == 0 || depth_store_range(scene, zls_on).is_none() {
         return None;
     }
-    let target = scene.target.as_ref()?;
-    let guest_samples = match target.multisample {
-        0 => 1,
-        1 => 2,
-        2 => 4,
-        _ => return None,
-    };
-    let samples = if vitars_platform::gpu::raw64_color_format(target.format) {
-        1
-    } else {
-        target_sample_count(target.multisample, target.msaa_downscale, mode).unwrap_or(1)
+    // A depth-only pass names its extent through the
+    // depth surface alone and rasterises at one sample:
+    // the capture carries no count for it.
+    let (extent, guest_samples, samples) = match scene.target.as_ref() {
+        Some(target) => {
+            let guest_samples = match target.multisample {
+                0 => 1,
+                1 => 2,
+                2 => 4,
+                _ => return None,
+            };
+            let samples = if vitars_platform::gpu::raw64_color_format(target.format) {
+                1
+            } else {
+                target_sample_count(target.multisample, target.msaa_downscale, mode)
+                    .unwrap_or(1)
+            };
+            ((target.width, target.height), guest_samples, samples)
+        }
+        None => (depth_only_extent(scene)?, 1, 1),
     };
     if samples > 1 && samples != guest_samples {
         note_once(format!(
@@ -2477,8 +2494,8 @@ pub(super) fn depth_writeback_plan_mode(
     }
     let (scale_x, scale_y) = sample_scale_for_count(samples);
     let (width, height) = (
-        target.width.saturating_mul(scale_x),
-        target.height.saturating_mul(scale_y),
+        extent.0.saturating_mul(scale_x),
+        extent.1.saturating_mul(scale_y),
     );
     if width == 0
         || height == 0
@@ -2525,18 +2542,23 @@ pub(super) fn depth_writeback_plan_mode(
 /// no depth plane.
 pub(super) fn depth_store_ranges(scene: &RenderScene, zls_on: bool) -> Option<[(u32, u64); 2]> {
     depth_store_range(scene, zls_on)?;
-    let target = scene.target.as_ref()?;
+    // A depth-only store lands at its depth extent, one
+    // sample, as it rasterised.
+    let (extent, samples) = match scene.target.as_ref() {
+        Some(target) => ((target.width, target.height), scene_samples(target)),
+        None => (depth_only_extent(scene)?, 1),
+    };
     // Rows land at the stored height: a multisampled
     // plane's rows are sample rows. A stride spelling
     // under the stored width never shrinks the range
     // below the tight extent the store wrote.
-    let (scale_x, scale_y) = sample_scale_for_count(scene_samples(target));
+    let (scale_x, scale_y) = sample_scale_for_count(samples);
     let stride =
-        ((((scene.zls_control >> 3) & 0xff) + 1) * 32).max(target.width.saturating_mul(scale_x));
+        ((((scene.zls_control >> 3) & 0xff) + 1) * 32).max(extent.0.saturating_mul(scale_x));
     let rows = |sample: u64| {
         (stride as u64)
             .saturating_mul(sample)
-            .saturating_mul(u64::from(target.height) * u64::from(scale_y))
+            .saturating_mul(u64::from(extent.1) * u64::from(scale_y))
     };
     let (depth_sample, stencil) = match scene.zls_control & 0x07EE_E000 {
         0x0002_2000 => (0, true),
@@ -3251,6 +3273,12 @@ pub(super) struct DepthBlockKey {
 }
 
 pub(super) struct PlannedScene {
+    /// No colour attachment: the render pass carries the
+    /// depth-stencil surface alone, at its stated extent,
+    /// and nothing colour-shaped is seeded, retained or
+    /// read back. `colour` and `guest_format` are then
+    /// dummy spellings planning arithmetic alone reads.
+    pub(super) depth_only: bool,
     /// The raster extent: the guest extent times `scale`.
     pub(super) width: u32,
     pub(super) height: u32,
@@ -3442,6 +3470,10 @@ pub(super) struct RenderPasses {
     pub(super) depth_format: vk::Format,
     pub(super) colour: ColourKind,
     pub(super) samples: u32,
+    /// The set's passes carry the depth-stencil
+    /// attachment alone; `colour` is then a dummy
+    /// spelling no attachment names.
+    pub(super) depth_only: bool,
     pub(super) passes: [[[[[Option<vk::RenderPass>; 2]; 2]; 2]; 2]; 2],
 }
 
@@ -3724,6 +3756,7 @@ mod tests {
             primitive: 0,
             samples: 1,
             depth_clamp: false,
+            depth_only: false,
         }
     }
 
@@ -3834,6 +3867,7 @@ mod tests {
         // spares in their own allocations, cleared, so
         // the next scene refills instead of allocating.
         let mut planned = PlannedScene {
+            depth_only: false,
             width: 1,
             height: 1,
             scale: 1,

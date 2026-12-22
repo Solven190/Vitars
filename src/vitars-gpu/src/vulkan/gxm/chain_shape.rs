@@ -67,8 +67,13 @@ pub(super) fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32)
 /// can sample, compose onto or write back, so skipping it
 /// is exact while it stores no depth, writes no guest
 /// memory through a store window, and no later pass
-/// samples its depth. Every other shape refuses by class
-/// rather than skipping a side effect.
+/// samples its depth. An effective pass with no target
+/// but a named depth surface at a stated extent draws
+/// depth-only instead: a render pass whose sole
+/// attachment is the depth-stencil surface, loading and
+/// storing it as named, so a later load or exact sample
+/// reads what it wrote. Every other shape refuses by
+/// class rather than skipping a side effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChainPass {
     Draw,
@@ -102,6 +107,24 @@ pub(super) fn scene_has_effective_draw(scene: &RenderScene) -> bool {
     }
 }
 
+/// The depth extent a depth-only pass rasterises at,
+/// where the shape spells one exactly: no colour target,
+/// a named depth surface, and a stated extent inside the
+/// surface cap. The capture carries no multisample count
+/// for a target-less pass, so it rasterises at one
+/// sample, as the wgpu depth-only encoding does.
+pub(super) fn depth_only_extent(scene: &RenderScene) -> Option<(u32, u32)> {
+    if scene.target.is_some() || scene.depth_addr == 0 {
+        return None;
+    }
+    let (width, height) = scene.depth_extent?;
+    (width != 0
+        && height != 0
+        && width <= vitars_platform::gpu::MAX_SURFACE_EXTENT
+        && height <= vitars_platform::gpu::MAX_SURFACE_EXTENT)
+        .then_some((width, height))
+}
+
 /// [`ChainPass`] for one scene, given whether a later pass
 /// samples its depth or stencil plane exactly.
 pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool) -> ChainPass {
@@ -121,11 +144,7 @@ pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool) -> ChainPass {
     match scene.target.as_ref() {
         Some(target) if target.data_addr != 0 => ChainPass::Draw,
         _ => {
-            if depth_store_acts(scene) {
-                ChainPass::Refuse("unnamed-effective-draw-depth-store")
-            } else if retain_depth {
-                ChainPass::Refuse("unnamed-effective-draw-depth-sampled")
-            } else if scene.draws.iter().any(|draw| {
+            let store_window = scene.draws.iter().any(|draw| {
                 // The linked spec beside the captured
                 // windows: a capture that missed the
                 // window does not make the guest write
@@ -136,8 +155,18 @@ pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool) -> ChainPass {
                             || !vitars_shader::store_windows_for_fragment_blob(&gxp.fprog)
                                 .is_empty()
                     })
-            }) {
+            });
+            if store_window {
                 ChainPass::Refuse("unnamed-effective-draw-store-window")
+            } else if depth_only_extent(scene).is_some() {
+                // Depth-only: the store and the later
+                // sample are served by drawing it, at
+                // the extent its depth surface states.
+                ChainPass::Draw
+            } else if depth_store_acts(scene) {
+                ChainPass::Refuse("unnamed-effective-draw-depth-store")
+            } else if retain_depth {
+                ChainPass::Refuse("unnamed-effective-draw-depth-sampled")
             } else {
                 ChainPass::Skip
             }
@@ -518,6 +547,9 @@ pub(super) fn chain_shape_counted(
     let mut families: Vec<IneligibleReason> = Vec::new();
     let mut capped = false;
     let mut work = 0usize;
+    let final_colour = scenes
+        .iter()
+        .rposition(|scene| scene.target.as_ref().is_some_and(|t| t.data_addr != 0));
     'chain: for (index, scene) in scenes.iter().enumerate() {
         if let Some((first_index, _)) = first
             && (index > first_index + DRY_RUN_SHAPE_SCENES || work > DRY_RUN_SHAPE_WORK)
@@ -539,19 +571,49 @@ pub(super) fn chain_shape_counted(
             ranges.push((0, 0));
             continue;
         }
-        let Some(target) = scene.target.as_ref() else {
-            // `chain_pass` skips every unnamed pass it can;
-            // one reaching here refused by class above.
-            let class = match pass {
-                ChainPass::Refuse(class) => class,
-                _ => "no-target",
-            };
-            note_pass_refusal(scenes, index, &live, class);
-            record_refusal(&mut first, &mut families, index, IneligibleReason::ChainShape);
-            live.push(false);
-            drew.push(false);
-            ranges.push((0, 0));
-            continue;
+        // A depth-only pass judges its bindings against
+        // the earlier surfaces at its depth extent; the
+        // extent-only target names no colour surface, so
+        // no seed is owed and nothing stands for it below.
+        let depth_only = depth_only_extent(scene);
+        let synth;
+        let target = match scene.target.as_ref() {
+            Some(target) => target,
+            None => match depth_only {
+                Some((width, height)) => {
+                    synth = RttTarget {
+                        data_addr: 0,
+                        width,
+                        height,
+                        format: 0,
+                        gamma: false,
+                        msaa_downscale: false,
+                        multisample: 0,
+                        stride_px: width,
+                    };
+                    &synth
+                }
+                None => {
+                    // `chain_pass` skips every unnamed pass
+                    // it can; one reaching here refused by
+                    // class above.
+                    let class = match pass {
+                        ChainPass::Refuse(class) => class,
+                        _ => "no-target",
+                    };
+                    note_pass_refusal(scenes, index, &live, class);
+                    record_refusal(
+                        &mut first,
+                        &mut families,
+                        index,
+                        IneligibleReason::ChainShape,
+                    );
+                    live.push(false);
+                    drew.push(false);
+                    ranges.push((0, 0));
+                    continue;
+                }
+            },
         };
         if let ChainPass::Refuse(class) = pass {
             note_pass_refusal(scenes, index, &live, class);
@@ -580,7 +642,7 @@ pub(super) fn chain_shape_counted(
                     break 'chain;
                 }
             }
-            if seed_need(target, &earlier) == SeedNeed::Required {
+            if depth_only.is_none() && seed_need(target, &earlier) == SeedNeed::Required {
                 let standing: Vec<TargetSurface> = earlier
                     .iter()
                     .filter(|(_, standing)| *standing)
@@ -766,11 +828,20 @@ pub(super) fn chain_shape_counted(
         }
         // A pass that drew stands, refused or not: the
         // dry-run judges later scenes under the standing
-        // the guest chain would have left.
-        live.push(pass == ChainPass::Draw);
+        // the guest chain would have left. A depth-only
+        // pass drew - a later exact sample claims it -
+        // but no colour surface stands for it.
+        live.push(pass == ChainPass::Draw && depth_only.is_none());
         drew.push(pass == ChainPass::Draw);
-        ranges.push((target.data_addr, target_bytes(target)));
-        let keep = (index + 1 == scenes.len()).then(|| live.len() - 1);
+        ranges.push(if depth_only.is_some() {
+            (0, 0)
+        } else {
+            (target.data_addr, target_bytes(target))
+        });
+        // The presented colour pass keeps standing over
+        // its own store and over a trailing depth-only
+        // store alike.
+        let keep = final_colour.filter(|final_at| index >= *final_at);
         mark_depth_store_superseded(&ranges, &mut live, scene, crate::gpu_state::zls_on(), keep);
     }
     if let Some((_, reason)) = first {

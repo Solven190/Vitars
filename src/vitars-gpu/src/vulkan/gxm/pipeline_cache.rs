@@ -473,6 +473,10 @@ impl GxmSceneRenderer {
             } else {
                 colour_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
             };
+            // A depth-only pipeline blends into no
+            // attachment: the blend state list is empty
+            // and the fragment colour output is discarded
+            // by the pass.
             let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
                 .blend_enable(key.colour != ColourKind::Raw64)
                 .src_color_blend_factor(cs)
@@ -482,8 +486,13 @@ impl GxmSceneRenderer {
                 .dst_alpha_blend_factor(adst)
                 .alpha_blend_op(ao)
                 .color_write_mask(mask)];
-            let blend =
-                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachments);
+            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(
+                if key.depth_only {
+                    &[]
+                } else {
+                    &blend_attachments
+                },
+            );
             let dynamic_states = [
                 vk::DynamicState::VIEWPORT,
                 vk::DynamicState::SCISSOR,

@@ -36,6 +36,9 @@ pub(super) struct SceneShape {
     pub(super) seed_width: u32,
     pub(super) seed_height: u32,
     pub(super) dest: bool,
+    /// The framebuffer carries the depth view alone and
+    /// the set holds no colour image at all.
+    pub(super) depth_only: bool,
     pub(super) render_pass: vk::RenderPass,
 }
 
@@ -481,6 +484,7 @@ pub(super) fn scene_needs(
             seed_width: planned.stored_width,
             seed_height: planned.stored_height,
             dest: needs_dest,
+            depth_only: planned.depth_only,
             render_pass,
         },
         buffers: [
@@ -522,14 +526,16 @@ pub(super) fn create_scene_resources(
         descriptors: needs.descriptors,
         sets: needs.sets,
     });
-    (res.colour_image, res.colour_memory, res.colour_view) = create_image(
-        device,
-        planned.width,
-        planned.height,
-        planned.colour.format(),
-        needs.shape.colour_usage,
-        vk::ImageAspectFlags::COLOR,
-    )?;
+    if !planned.depth_only {
+        (res.colour_image, res.colour_memory, res.colour_view) = create_image(
+            device,
+            planned.width,
+            planned.height,
+            planned.colour.format(),
+            needs.shape.colour_usage,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+    }
     if planned.samples > 1 {
         (res.msaa_image, res.msaa_memory, res.msaa_view) = create_image_samples(
             device,
@@ -571,7 +577,9 @@ pub(super) fn create_scene_resources(
             sample_flags(planned.samples),
         )?;
     }
-    let views: Vec<vk::ImageView> = if planned.samples > 1 {
+    let views: Vec<vk::ImageView> = if planned.depth_only {
+        vec![res.depth_view]
+    } else if planned.samples > 1 {
         vec![res.msaa_view, res.depth_view, res.colour_view]
     } else {
         vec![res.colour_view, res.depth_view]

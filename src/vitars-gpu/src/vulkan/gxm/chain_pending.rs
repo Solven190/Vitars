@@ -191,11 +191,14 @@ pub(super) struct PendingTiming {
 /// leaves the renderer refusing further chains, so the
 /// finish is owed on every path.
 pub struct PendingChain {
-    pub(super) flights: Vec<(usize, InFlight)>,
+    pub(super) flights: Vec<(Option<usize>, InFlight)>,
     pub(super) targets: Vec<GxmChainTarget>,
     pub(super) live: Vec<LiveColour>,
     pub(super) metas: Vec<ChainSceneMeta>,
-    pub(super) depth_plans: Vec<Option<DepthWritebackPlan>>,
+    /// Depth writebacks owed, by the target entry each
+    /// rides: a colour pass's own entry, a depth-only
+    /// pass's the presented entry.
+    pub(super) depth_plans: Vec<(usize, DepthWritebackPlan)>,
     pub(super) presentable: bool,
     /// A small target's colour readback crosses at the
     /// finish: counted where the chain was held, so the
@@ -283,12 +286,11 @@ impl GxmSceneRenderer {
         // is read back for guest memory before anything
         // commits, so the retained cap can never evict the
         // surface under the readback.
-        for (index, plan) in pending.depth_plans.iter().enumerate() {
-            let Some(plan) = plan else {
-                continue;
-            };
+        for (index, plan) in pending.depth_plans.iter() {
             match self.read_depth_writeback(device, *plan) {
-                Ok(writeback) => pending.targets[index].depth_writeback = writeback,
+                Ok(writeback) => pending.targets[*index]
+                    .depth_writeback
+                    .extend(writeback),
                 Err(error) => {
                     self.record_chain_timing(
                         &pending,

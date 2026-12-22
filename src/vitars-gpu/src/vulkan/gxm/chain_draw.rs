@@ -835,17 +835,24 @@ impl GxmSceneRenderer {
             self.invalidate_chain(named);
             return Ok(ChainSubmission::Ineligible(IneligibleReason::ChainShape));
         }
-        // The presented pass must draw. Trailing skipped
-        // passes present the last drawn pass only where
-        // they paint nothing and name that same surface
-        // whole, or no surface at all: a trailing pass
-        // naming another surface leaves that surface's old
+        // The presented pass must draw colour. Trailing
+        // passes present the last drawn colour pass only
+        // where they paint no colour and name that same
+        // surface whole, no surface at all, or a depth
+        // surface alone, which draws depth-only behind
+        // the picture: a trailing pass naming another
+        // colour surface leaves that surface's old
         // contents on screen, and one drawing into no
         // named surface is the guest's presented pass with
         // its surface unresolved - neither is the drawn
         // picture.
-        let Some(last_drawn) = passes.iter().rposition(|pass| *pass == ChainPass::Draw)
-        else {
+        let Some(last_drawn) = passes.iter().zip(named).rposition(|(pass, scene)| {
+            *pass == ChainPass::Draw
+                && scene
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.data_addr != 0)
+        }) else {
             if let Some(index) = named.len().checked_sub(1) {
                 note_pass_refusal(named, index, &standing, "no-drawn-pass");
             }
@@ -867,7 +874,10 @@ impl GxmSceneRenderer {
                 .target
                 .as_ref()
                 .is_none_or(|target| target.data_addr == 0);
-            if unnamed && scene_has_effective_draw(scene) {
+            if unnamed
+                && passes[index] != ChainPass::Draw
+                && scene_has_effective_draw(scene)
+            {
                 Some((index, "trailing-unnamed-effective-draw"))
             } else if scene.target.as_ref().is_some_and(|target| {
                 target.data_addr != 0
@@ -919,9 +929,21 @@ impl GxmSceneRenderer {
             }
         };
         let shape_time = shape_started.elapsed();
-        let final_addr = scenes
-            .last()
-            .and_then(|scene| scene.target.as_ref())
+        // The presented pass in the drawn chain: the last
+        // colour pass, with any trailing depth-only pass
+        // behind it.
+        let final_index = scenes
+            .iter()
+            .rposition(|scene| {
+                scene
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.data_addr != 0)
+            })
+            .expect("a drawn colour pass stands");
+        let final_addr = scenes[final_index]
+            .target
+            .as_ref()
             .map(|target| target.data_addr);
         let mut targets: Vec<GxmChainTarget> = Vec::with_capacity(scenes.len());
         // The chain's live surfaces, GPU-resident: a depth
@@ -940,13 +962,13 @@ impl GxmSceneRenderer {
         // small writeback could name the final target.
         let mut readbacks = chain_readbacks(scenes, depth_writeback_texels);
         let retains = chain_retains(scenes);
-        let final_kind = scenes
-            .last()
-            .and_then(|scene| scene.target.as_ref())
+        let final_kind = scenes[final_index]
+            .target
+            .as_ref()
             .map(ColourKind::of);
         // A final a depth store superseded does not stand
         // at commit, so its picture must cross by readback.
-        let presentable = retains.last().copied().unwrap_or(false)
+        let presentable = retains[final_index]
             && final_kind.is_some_and(|kind| {
                 kind != ColourKind::Raw64
                     && device
@@ -955,8 +977,7 @@ impl GxmSceneRenderer {
                     // An image over the retained cap is destroyed
                     // at commit, so its picture must cross by
                     // readback instead of vanishing.
-                    && scenes.last().is_some_and(|scene| {
-                        scene.target.as_ref().is_some_and(|target| {
+                    && scenes[final_index].target.as_ref().is_some_and(|target| {
                             // A raw final's retained image is
                             // its sample grid, not the picture:
                             // the resolved readback presents.
@@ -964,22 +985,20 @@ impl GxmSceneRenderer {
                                 && kind.readback_size(target.width, target.height)
                                     <= RETAINED_CAP as u64
                         })
-                    })
             });
         if presentable {
-            let small_writeback = scenes.last().is_some_and(|scene| {
-                scene.target.as_ref().is_some_and(|target| {
+            let small_writeback = scenes[final_index]
+                .target
+                .as_ref()
+                .is_some_and(|target| {
                     !raw_msaa(target)
                         && depth_writeback_texels != 0
                         && ((target.width as u64).saturating_mul(target.height as u64)
                             <= depth_writeback_texels as u64
                             || painted_region_small(scenes, target, depth_writeback_texels))
-                })
-            });
-            if !small_writeback
-                && let Some(readback) = readbacks.last_mut()
-            {
-                *readback = false;
+                });
+            if !small_writeback {
+                readbacks[final_index] = false;
             }
         }
         // With `VITARS_SURFACE_STATS=1`, every thirtieth chain carries
@@ -1001,7 +1020,9 @@ impl GxmSceneRenderer {
                 verdict_lines: Vec::new(),
                 dummy_start: dummy_binds_total(),
             };
-            readbacks.iter_mut().for_each(|readback| *readback = true);
+            for (scene, readback) in scenes.iter().zip(readbacks.iter_mut()) {
+                *readback = scene.target.is_some();
+            }
             diag
         });
         // Passes submitted but not yet waited, by target
@@ -1016,7 +1037,7 @@ impl GxmSceneRenderer {
         // writer on the GPU: each pass registers its depth
         // store and retirements at submission, so planning
         // the next pass never waits a fence for bookkeeping.
-        let flights: std::cell::RefCell<Vec<(usize, InFlight)>> = std::cell::RefCell::new(Vec::new());
+        let flights: std::cell::RefCell<Vec<(Option<usize>, InFlight)>> = std::cell::RefCell::new(Vec::new());
         // Counted for the timing line: a record figure with
         // no draw or materialisation count cannot be split.
         let convert_support = self.convert_support;
@@ -1237,7 +1258,7 @@ impl GxmSceneRenderer {
                     }
                 }
             }
-            let target = scene.target.as_ref().expect("chain shape checked");
+            let target = scene.target.as_ref();
             // Composition loads the target's latest image; a
             // first pass loads the image earlier frames left
             // in this exact target, clearing only when it is
@@ -1246,15 +1267,21 @@ impl GxmSceneRenderer {
             // one. The clear-every-frame knob gates
             // intermediates only: the presented image loads
             // across frames regardless.
-            let is_final = Some(target.data_addr) == final_addr;
-            let (start, live_source, seeded) = match self.chain_start(
-                device,
-                target,
-                &mut live,
-                if is_final { clear } else { [0.0, 0.0, 0.0, 0.0] },
-                !is_final && crate::gpu_state::rtt_clear_every_frame(),
-                &materialize,
-            ) {
+            let is_final = target.is_some_and(|target| Some(target.data_addr) == final_addr);
+            // A depth-only pass starts no colour surface:
+            // the dummy clear names nothing it loads.
+            let chain_start = match target {
+                Some(target) => self.chain_start(
+                    device,
+                    target,
+                    &mut live,
+                    if is_final { clear } else { [0.0, 0.0, 0.0, 0.0] },
+                    !is_final && crate::gpu_state::rtt_clear_every_frame(),
+                    &materialize,
+                ),
+                None => Ok((ColourStart::Clear([0.0; 4]), None, false)),
+            };
+            let (start, live_source, seeded) = match chain_start {
                 Ok(start) => start,
                 Err(PlanError::Ineligible(reason)) => {
                     note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
@@ -1280,8 +1307,9 @@ impl GxmSceneRenderer {
             if seeded {
                 overlay_seeds.set(overlay_seeds.get() + 1);
             }
-            if alpha_fix_needed(target.format, ColourKind::of(target))
-                && matches!(start, ColourStart::LoadGpu(_))
+            if target.is_some_and(|target| {
+                alpha_fix_needed(target.format, ColourKind::of(target))
+            }) && matches!(start, ColourStart::LoadGpu(_))
             {
                 f11_seeds.set(f11_seeds.get() + 1);
             }
@@ -1290,7 +1318,7 @@ impl GxmSceneRenderer {
             // native where the shape is not provable, and
             // only a pass that actually scales readbacks
             // for its box resolve and drops GPU retention.
-            let scale = if index + 1 == scenes.len() && !surface_stats {
+            let scale = if index == final_index && !surface_stats {
                 vitars_platform::knobs::internal_resolution()
             } else {
                 1
@@ -1308,8 +1336,13 @@ impl GxmSceneRenderer {
             };
             match self.submit_scene_from(device, &substituted, start, intent, &direct) {
                 Ok(Ok(flight)) => {
-                    let target = scene.target.as_ref().expect("chain shape checked");
-                    targets.push(GxmChainTarget {
+                    // A depth-only pass returns no entry and
+                    // stands no live colour slot; its flight
+                    // names neither.
+                    let mut flight_index = None;
+                    if let Some(target) = scene.target.as_ref() {
+                        flight_index = Some(targets.len());
+                        targets.push(GxmChainTarget {
                         data_addr: target.data_addr,
                         width: target.width,
                         height: target.height,
@@ -1320,10 +1353,11 @@ impl GxmSceneRenderer {
                         // Filled by `drain_flights` where this
                         // pass reads back; empty where its
                         // colour stayed on the GPU.
-                        rgba: Arc::from(&[][..]),
-                        depth_writeback: None,
-                        final_image: None,
-                    });
+                            rgba: Arc::from(&[][..]),
+                            depth_writeback: Vec::new(),
+                            final_image: None,
+                        });
+                    }
                     let mut stats = scene_stats.get();
                     stats.sets += flight.stats.sets;
                     stats.writes += flight.stats.writes;
@@ -1336,14 +1370,16 @@ impl GxmSceneRenderer {
                     stats.depth_dedup_bytes += flight.stats.depth_dedup_bytes;
                     stats.binds.add(flight.stats.binds);
                     scene_stats.set(stats);
-                    let mut slot = LiveColour::new(TargetSurface::from(target));
-                    slot.gpu = flight.colour_ref;
-                    if flight.planned.adopt_colour {
-                        slot.adopted_from = live_source;
+                    if let Some(target) = scene.target.as_ref() {
+                        let mut slot = LiveColour::new(TargetSurface::from(target));
+                        slot.gpu = flight.colour_ref;
+                        if flight.planned.adopt_colour {
+                            slot.adopted_from = live_source;
+                        }
+                        live.push(slot);
+                        ranges.push((target.data_addr, target_bytes(target)));
                     }
-                    live.push(slot);
-                    flights.borrow_mut().push((index, flight));
-                    ranges.push((target.data_addr, target_bytes(target)));
+                    flights.borrow_mut().push((flight_index, flight));
                     // This pass's depth store is the later
                     // write over any colour image it overlaps,
                     // its own included: none of them is the
@@ -1352,7 +1388,8 @@ impl GxmSceneRenderer {
                     {
                         let mut standing: Vec<bool> =
                             live.iter().map(|slot| slot.standing).collect();
-                        let keep = (index + 1 == scenes.len()).then(|| live.len() - 1);
+                        let keep =
+                            (index >= final_index).then(|| live.len() - 1);
                         mark_depth_store_superseded(
                             &ranges,
                             &mut standing,
@@ -1415,7 +1452,9 @@ impl GxmSceneRenderer {
         // synchronous finish produces.
         let predicted = if presentable {
             flights
-                .last()
+                .iter()
+                .rev()
+                .find(|(index, _)| *index == Some(targets.len() - 1))
                 .and_then(|(_, flight)| flight.colour_ref)
                 .filter(|colour| colour.present_view != vk::ImageView::null())
                 .map(|colour| GxmFinalImage {
@@ -1437,13 +1476,30 @@ impl GxmSceneRenderer {
             .iter()
             .map(|scene| depth_writeback_plan(scene, zls_on, depth_writeback_texels))
             .collect();
-        let depth_plans: Vec<Option<DepthWritebackPlan>> = raw_depth_plans
+        // Each plan rides a target entry: a colour pass's
+        // own, a depth-only pass's the presented entry,
+        // in scene order either way.
+        let mut colour_at = 0usize;
+        let entry_of: Vec<usize> = scenes
+            .iter()
+            .map(|scene| {
+                if scene.target.is_some() {
+                    let at = colour_at;
+                    colour_at += 1;
+                    at
+                } else {
+                    targets.len() - 1
+                }
+            })
+            .collect();
+        let depth_plans: Vec<(usize, DepthWritebackPlan)> = raw_depth_plans
             .iter()
             .enumerate()
-            .map(|(index, plan)| {
+            .filter_map(|(index, plan)| {
                 plan.filter(|plan| {
                     !depth_writeback_superseded(&scenes[index + 1..], zls_on, plan)
                 })
+                .map(|plan| (entry_of[index], plan))
             })
             .collect();
         // What the commit will record, in bytes: standing
@@ -1455,20 +1511,30 @@ impl GxmSceneRenderer {
                 standing[source] = false;
             }
         }
-        let record_bytes: usize = scenes
+        let record_bytes: usize = live
             .iter()
             .zip(&standing)
             .filter(|(_, standing)| **standing)
-            .map(|(scene, _)| {
-                let target = scene.target.as_ref().expect("chain shape checked");
-                let (stored_width, stored_height) = stored_extent(target);
-                ColourKind::of(target).readback_size(stored_width, stored_height) as usize
+            .map(|(slot, _)| {
+                let surface = slot.surface;
+                let target = RttTarget {
+                    data_addr: surface.addr,
+                    width: surface.width,
+                    height: surface.height,
+                    format: surface.format,
+                    gamma: surface.gamma,
+                    msaa_downscale: false,
+                    multisample: 0,
+                    stride_px: surface.stride_px,
+                };
+                ColourKind::of(&target).readback_size(surface.width, surface.height)
+                    as usize
             })
             .sum();
         let refusal = defer_refusal(
             presentable,
             predicted.is_some(),
-            depth_plans.iter().any(Option::is_some),
+            !depth_plans.is_empty(),
             self.state.retained.bytes,
             record_bytes,
         );
@@ -1738,41 +1804,16 @@ impl GxmSceneRenderer {
     /// samples inside the pass, so its load variant is the
     /// clear one. Depth-stencil clears or loads the retained
     /// surface the load copy seeded, and stores only when the
-    /// store copy follows. Every attachment is left in
-    /// attachment layout for the caller's barriers (the
-    /// readback and the depth store copy in `execute`), and a
-    /// loaded attachment arrives in that layout from its
-    /// seeding copy's barrier.
-    pub(super) fn render_pass(
-        &mut self,
-        device: &Device,
-        depth_format: vk::Format,
-        colour: ColourKind,
-        samples: u32,
-        load_colour: bool,
-        load_depth: bool,
-        store_depth: bool,
-        dest_input: bool,
-    ) -> Result<vk::RenderPass, VulkanError> {
-        self.render_pass_preserving(
-            device,
-            depth_format,
-            colour,
-            samples,
-            load_colour,
-            load_depth,
-            store_depth,
-            false,
-            dest_input,
-        )
-    }
-
-    /// [`Self::render_pass`], optionally storing every
-    /// attachment at the pass end: a destination-read split
-    /// ends and resumes the pass, so the multisampled colour
-    /// samples and the depth-stencil surface must survive the
-    /// boundary exactly, where an ordinary pass discards what
-    /// nothing later reads.
+    /// store copy follows. A depth-only pass carries the
+    /// depth-stencil attachment alone. `preserve` stores
+    /// every attachment at the pass end: a destination-read
+    /// split ends and resumes the pass, so the multisampled
+    /// colour samples and the depth-stencil surface must
+    /// survive the boundary exactly, where an ordinary pass
+    /// discards what nothing later reads. Every attachment
+    /// is left in attachment layout for the caller's
+    /// barriers, and a loaded attachment arrives in that
+    /// layout from its seeding copy's barrier.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_pass_preserving(
         &mut self,
@@ -1785,6 +1826,7 @@ impl GxmSceneRenderer {
         store_depth: bool,
         preserve: bool,
         dest_input: bool,
+        depth_only: bool,
     ) -> Result<vk::RenderPass, VulkanError> {
         let variant = [
             load_colour as usize,
@@ -1801,9 +1843,21 @@ impl GxmSceneRenderer {
                 passes.depth_format == depth_format
                     && passes.colour == colour
                     && passes.samples == samples
+                    && passes.depth_only == depth_only
             })
         {
-            self.render_pass(device, depth_format, colour, samples, false, false, false, dest_input)?;
+            self.render_pass_preserving(
+                device,
+                depth_format,
+                colour,
+                samples,
+                false,
+                false,
+                false,
+                false,
+                dest_input,
+                depth_only,
+            )?;
         }
         if let Some(pass) = self
             .state
@@ -1813,6 +1867,7 @@ impl GxmSceneRenderer {
                 passes.depth_format == depth_format
                     && passes.colour == colour
                     && passes.samples == samples
+                    && passes.depth_only == depth_only
             })
             .and_then(|passes| passes.passes[variant[0]][variant[1]][variant[2]][variant[3]][variant[4]])
         {
@@ -1827,24 +1882,32 @@ impl GxmSceneRenderer {
             }
         };
         let multisampled = samples > 1;
-        let mut attachments = vec![
-            vk::AttachmentDescription::default()
-                .format(colour.format())
-                .samples(sample_flags(samples))
-                .load_op(load_or_clear(load_colour))
-                .store_op(if multisampled && !preserve {
-                    vk::AttachmentStoreOp::DONT_CARE
-                } else {
-                    vk::AttachmentStoreOp::STORE
-                })
-                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(if load_colour {
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
-                } else {
-                    vk::ImageLayout::UNDEFINED
-                })
-                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+        // A depth-only pass carries the depth-stencil
+        // attachment alone: no colour attachment is
+        // created, bound or discarded into.
+        let mut attachments = Vec::new();
+        if !depth_only {
+            attachments.push(
+                vk::AttachmentDescription::default()
+                    .format(colour.format())
+                    .samples(sample_flags(samples))
+                    .load_op(load_or_clear(load_colour))
+                    .store_op(if multisampled && !preserve {
+                        vk::AttachmentStoreOp::DONT_CARE
+                    } else {
+                        vk::AttachmentStoreOp::STORE
+                    })
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(if load_colour {
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+                    } else {
+                        vk::ImageLayout::UNDEFINED
+                    })
+                    .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            );
+        }
+        attachments.push(
             vk::AttachmentDescription::default()
                 .format(depth_format)
                 .samples(sample_flags(samples))
@@ -1866,8 +1929,8 @@ impl GxmSceneRenderer {
                     vk::ImageLayout::UNDEFINED
                 })
                 .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
-        ];
-        if multisampled {
+        );
+        if multisampled && !depth_only {
             // The resolve target: the retained single-sample
             // image. The resolve overwrites every texel, so
             // nothing loads into it; it is stored and left in
@@ -1906,13 +1969,15 @@ impl GxmSceneRenderer {
             .attachment(2)
             .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
         let depth_ref = vk::AttachmentReference::default()
-            .attachment(1)
+            .attachment(u32::from(!depth_only))
             .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         let mut subpass = vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-            .color_attachments(&colour_refs)
             .depth_stencil_attachment(&depth_ref);
-        if multisampled {
+        if !depth_only {
+            subpass = subpass.color_attachments(&colour_refs);
+        }
+        if multisampled && !depth_only {
             subpass = subpass.resolve_attachments(&resolve_refs);
         }
         if dest_input {
@@ -2003,6 +2068,7 @@ impl GxmSceneRenderer {
             passes.depth_format == depth_format
                 && passes.colour == colour
                 && passes.samples == samples
+                && passes.depth_only == depth_only
         }) {
             Some(index) => index,
             None => {
@@ -2010,6 +2076,7 @@ impl GxmSceneRenderer {
                     depth_format,
                     colour,
                     samples,
+                    depth_only,
                     passes: [[[[[None; 2]; 2]; 2]; 2]; 2],
                 });
                 self.state.render_passes.len() - 1
