@@ -153,18 +153,19 @@ pub(crate) fn drain_guest() {
 }
 
 /// Last cumulative draw-phase totals seen, differenced by
-/// [`take_draw_phases`]. The six always-timed phases (texture
+/// [`take_draw_phases`]. The nine always-timed phases (texture
 /// miss path, binding gate, snapshot compare, GXP capture,
-/// uniform banks, snapshot-lock wait) are what `sceGxmDraw`
+/// uniform banks, snapshot-lock wait, SA-bank stamp/compare/
+/// miss) are what `sceGxmDraw`
 /// pays inside the guest bucket; without them the guest line
 /// cannot say whether texture proving is worth moving off the
 /// guest thread, and a device run sets no perf knob to ask.
-static DRAW_PHASE_TOTALS: Mutex<Option<[(vitars_core::perf::Phase, u64, u64, u64); 6]>> =
+static DRAW_PHASE_TOTALS: Mutex<Option<[(vitars_core::perf::Phase, u64, u64, u64); 9]>> =
     Mutex::new(None);
 
 /// The draw phases' `(ns, entries, bytes)` since the last call,
 /// per phase in `always_timed` order.
-fn take_draw_phases() -> [(u64, u64, u64); 6] {
+fn take_draw_phases() -> [(u64, u64, u64); 9] {
     let now = vitars_core::perf::always_counters();
     let mut totals = DRAW_PHASE_TOTALS.lock().unwrap_or_else(|e| e.into_inner());
     let deltas = match *totals {
@@ -175,20 +176,22 @@ fn take_draw_phases() -> [(u64, u64, u64); 6] {
                 now[i].3.saturating_sub(last[i].3),
             )
         }),
-        None => [(0, 0, 0); 6],
+        None => [(0, 0, 0); 9],
     };
     *totals = Some(now);
     deltas
 }
 
 /// Short names for the draw phases, in `always_timed` order.
-const DRAW_PHASE_NAMES: [&str; 6] = ["tex", "bind", "cmp", "gxp", "unif", "snapwait"];
+const DRAW_PHASE_NAMES: [&str; 9] = [
+    "tex", "bind", "cmp", "gxp", "unif", "snapwait", "sa-stamp", "sa-cmp", "sa-miss",
+];
 
 /// The draw-phase segment of the summary line: per present, each
 /// phase's milliseconds and entries, so a phase is read as
 /// ms over entries and never as a bare total. Bytes ride only
 /// where a phase moves them (the compare and the miss path).
-fn draw_phase_segment(phases: &[(u64, u64, u64); 6], presents: f64) -> String {
+fn draw_phase_segment(phases: &[(u64, u64, u64); 9], presents: f64) -> String {
     let mut out = String::from("draw phases");
     for (name, (ns, entries, bytes)) in DRAW_PHASE_NAMES.iter().zip(phases) {
         out.push_str(&format!(
@@ -261,7 +264,7 @@ pub(crate) struct FrameTiming {
     owed_deferred: u32,
     /// The always-timed draw phases over the window, differenced
     /// per present by [`take_draw_phases`]: `(ns, entries, bytes)`.
-    draw_phases: [(u64, u64, u64); 6],
+    draw_phases: [(u64, u64, u64); 9],
 }
 
 impl FrameTiming {
@@ -532,13 +535,17 @@ mod tests {
                 (9_000_000, 1_200, 0),
                 (3_000_000, 600, 0),
                 (0, 0, 0),
+                (1_500_000, 600, 307_200),
+                (600_000, 300, 153_600),
+                (900_000, 60, 61_440),
             ],
             30.0,
         );
         assert_eq!(
             segment,
             "draw phases tex 1.00ms/10/100KB bind 0.50ms/20 cmp 0.20ms/30/1000KB \
-             gxp 0.30ms/40 unif 0.10ms/20 snapwait 0.00ms/0"
+             gxp 0.30ms/40 unif 0.10ms/20 snapwait 0.00ms/0 \
+             sa-stamp 0.05ms/20/10KB sa-cmp 0.02ms/10/5KB sa-miss 0.03ms/2/2KB"
         );
         assert!(timing.record(parts).is_none());
 

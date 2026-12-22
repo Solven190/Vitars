@@ -2194,3 +2194,111 @@ fn two_sided_face_passes_apply_each_face_state() {
     );
     assert_eq!(texel(&pixels, 0, 0), [0, 0, 0, 255]);
 }
+
+/// Draws sharing one SA bank allocation - the identity the
+/// capture now hands every draw whose bank provably did not
+/// change - place that bank in the scene arena ONCE: every
+/// draw binds the same offset, the arena carries one copy,
+/// and the picture is the bank's colour. The same bytes in
+/// distinct allocations still place per draw, so the dedup
+/// keys on identity, never on content.
+#[test]
+fn shared_sa_banks_place_once_in_the_scene_arena() {
+    let _knob = msaa_knob_read_lock();
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(_)) | Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("no usable Vulkan on this host - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let (vprog, fprog) = uniform_pair();
+    let mut sa = vec![0u8; 128];
+    for (i, value) in [0.0f32, 1.0, 0.0, 1.0].into_iter().enumerate() {
+        sa[64 + i * 4..68 + i * 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let shared: Arc<[u8]> = sa.clone().into();
+    let make = |vert: Arc<[u8]>, frag: Arc<[u8]>| {
+        let mut d = draw([1.0, 0.0, 0.0, 1.0]);
+        let gxp = d.gxp.as_mut().expect("gxp");
+        gxp.vprog = vprog.clone().into();
+        gxp.fprog = fprog.clone().into();
+        gxp.vert_sa = vert;
+        gxp.frag_sa = frag;
+        d
+    };
+    let intent = PassIntent {
+        retain_depth_sample: false,
+        readback: true,
+        retain_colour: false,
+        adopt_colour: false,
+        scale: 1,
+    };
+    let shared_scene = scene(vec![
+        make(shared.clone(), shared.clone()),
+        make(shared.clone(), shared.clone()),
+        make(shared.clone(), shared.clone()),
+    ]);
+    let planned = renderer
+        .plan_scene(
+            &device,
+            &shared_scene,
+            ColourStart::Clear([0.0; 4]),
+            intent,
+            &Vec::new(),
+        )
+        .expect("shared SA scene plans");
+    let sa_offsets: Vec<Vec<u64>> = planned
+        .draws
+        .iter()
+        .map(|d| {
+            d.uniforms
+                .iter()
+                .filter(|(set, binding, ..)| *binding == 0 && *set < 2)
+                .map(|(_, _, offset, ..)| *offset)
+                .collect()
+        })
+        .collect();
+    assert_eq!(sa_offsets.len(), 3);
+    assert!(
+        sa_offsets.iter().all(|o| o == &sa_offsets[0]),
+        "shared SA bank placed per draw: {sa_offsets:?}"
+    );
+    // One bank, one placement: both stages name the same
+    // allocation at the same declared extent.
+    assert_eq!(sa_offsets[0].len(), 2);
+    assert_eq!(sa_offsets[0][0], sa_offsets[0][1]);
+    let shared_arena = planned.arena.len();
+    drop(planned);
+    // Distinct allocations of the same bytes place per draw:
+    // identity is the proof, content is never compared.
+    let distinct_scene = scene(vec![
+        make(sa.clone().into(), sa.clone().into()),
+        make(sa.clone().into(), sa.clone().into()),
+        make(sa.clone().into(), sa.clone().into()),
+    ]);
+    let planned = renderer
+        .plan_scene(
+            &device,
+            &distinct_scene,
+            ColourStart::Clear([0.0; 4]),
+            intent,
+            &Vec::new(),
+        )
+        .expect("distinct SA scene plans");
+    assert!(
+        planned.arena.len() > shared_arena,
+        "distinct SA allocations deduped by content: {} vs {shared_arena}",
+        planned.arena.len()
+    );
+    drop(planned);
+    // And the shared placement draws the bank's colour.
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &shared_scene, [0.0, 0.0, 0.0, 1.0])
+            .expect("shared SA scene draws"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
+}

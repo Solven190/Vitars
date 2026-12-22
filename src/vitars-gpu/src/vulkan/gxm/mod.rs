@@ -546,6 +546,8 @@ struct ChainTiming {
     sets: u64,
     writes: u64,
     arena_bytes: u64,
+    sa_dedup_hits: u64,
+    sa_dedup_bytes: u64,
     vertex_hits: u64,
     vertex_misses: u64,
     forced_decodes: u64,

@@ -112,10 +112,42 @@ impl VitaState {
     pub(super) fn sa_bank_bytes(&self, ctx: &GuestCtx) -> Arc<[u8]> {
         let bank = self.sa_bank;
         if bank == 0 {
-            return Arc::from(&[][..]);
+            return crate::capture::no_bytes();
         }
         let len = ctx.read_u32(bank).min(MAX_DEFAULT_UNIFORM_REGS) as usize;
-        ctx.read_bytes_arc(bank + SA_BANK_DATA, len * 4)
+        self.sa_bank_snapshot(ctx, bank + SA_BANK_DATA, len * 4)
+    }
+
+    /// One draw's SA bank bytes at `addr`, identity-stable
+    /// while the guest leaves them alone - see
+    /// `TextureSnapshots::get_or_read_sa_bank`.
+    ///
+    /// NOT BEHIND THE RESOLVER, on the mem-window precedent:
+    /// when the snapshot lock is held by the flip-time read,
+    /// reading the bank straight out of guest memory costs
+    /// less than the wait on the guest thread, and the bytes
+    /// are the same either way - only the identity is fresh
+    /// that draw.
+    pub(super) fn sa_bank_snapshot(&self, ctx: &GuestCtx, addr: u32, len: usize) -> Arc<[u8]> {
+        if len == 0 {
+            return crate::capture::no_bytes();
+        }
+        let mut snaps = match self.texture_snapshots.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                crate::perf::note_hit(crate::perf::Phase::SnapsLockWait);
+                return ctx.read_bytes_arc(addr, len);
+            }
+        };
+        crate::perf::snaps_taken(crate::site!());
+        for _ in 0..self
+            .snaps_frames_pending
+            .swap(0, std::sync::atomic::Ordering::AcqRel)
+        {
+            snaps.begin_frame();
+        }
+        snaps.get_or_read_sa_bank(ctx, addr, len)
     }
 
     // SceIoFilemgr virtual filesystem

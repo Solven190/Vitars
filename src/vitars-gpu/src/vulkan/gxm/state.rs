@@ -697,6 +697,9 @@ pub(super) struct PlanSpares {
     /// cleared with the geometry map.
     pub(super) dynamic_packed: HashMap<RepackKey, (Arc<[u8]>, u64)>,
     pub(super) dynamic_clamped: HashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
+    /// The scene SA-bank arena dedup map, returned cleared
+    /// with the geometry map.
+    pub(super) sa_banks: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
     /// The scene texture dedup indexes, returned cleared
     /// after planning so their maps refill instead of
     /// reallocating a scene.
@@ -767,6 +770,11 @@ impl PlanSpares {
         dynamic_clamped.clear();
         if dynamic_clamped.capacity() >= self.dynamic_clamped.capacity() {
             self.dynamic_clamped = dynamic_clamped;
+        }
+        let mut sa_banks = std::mem::take(&mut planned.sa_banks);
+        sa_banks.clear();
+        if sa_banks.capacity() >= self.sa_banks.capacity() {
+            self.sa_banks = sa_banks;
         }
     }
 }
@@ -3232,6 +3240,19 @@ pub(super) struct PlannedScene {
     /// any index clamped, for the repeat's own refusal.
     pub(super) dynamic_packed: HashMap<RepackKey, (Arc<[u8]>, u64)>,
     pub(super) dynamic_clamped: HashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
+    /// Arena offsets of SA banks already placed this scene,
+    /// by allocation identity and declared extent: draws
+    /// sharing one bank allocation - the capture hands the
+    /// same one to every draw whose bank provably did not
+    /// change - copy it once and bind the same offset. The
+    /// held allocation keeps the identity from recycling
+    /// while the scene plans; content is never compared, so
+    /// distinct allocations of identical bytes place apart.
+    pub(super) sa_banks: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
+    /// SA placements this scene deduped, and the arena bytes
+    /// they did not write, for the chain timing line.
+    pub(super) sa_dedup_hits: u64,
+    pub(super) sa_dedup_bytes: u64,
     /// Texture staging bytes.
     pub(super) staging: Vec<u8>,
 }
@@ -3629,6 +3650,9 @@ mod tests {
             arena: Vec::with_capacity(64),
             geometry: HashMap::new(),
             dynamic_packed: HashMap::new(),
+            sa_banks: HashMap::new(),
+            sa_dedup_hits: 0,
+            sa_dedup_bytes: 0,
             dynamic_clamped: HashMap::new(),
             staging: Vec::with_capacity(32),
         };

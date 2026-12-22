@@ -861,6 +861,53 @@ impl TextureSnapshots {
     pub(super) fn get_or_read_window(
         &mut self, ctx: &GuestCtx, addr: u32, len: usize,
     ) -> Arc<[u8]> {
+        self.get_or_read_bank(
+            ctx,
+            addr,
+            len,
+            (
+                crate::perf::Phase::WindowHitStamp,
+                crate::perf::Phase::WindowHitCompare,
+                crate::perf::Phase::WindowMiss,
+            ),
+            false,
+        )
+    }
+
+    /// One draw's default uniform (SA) bank at `addr`, on the
+    /// window snapshot's exact proof: the dirty map, else an
+    /// in-place compare, else a fresh read. A bank the guest
+    /// did not rewrite since the last draw hands back the SAME
+    /// allocation, so the capture stops allocating and copying
+    /// both stages' banks on every draw and the identity the
+    /// renderer's arena dedup keys on stands still. Counted
+    /// apart from the windows, hit bytes being the copy not
+    /// made, so a device log says whether a title's banks are
+    /// stable enough for this to fire at all.
+    pub(super) fn get_or_read_sa_bank(
+        &mut self, ctx: &GuestCtx, addr: u32, len: usize,
+    ) -> Arc<[u8]> {
+        self.get_or_read_bank(
+            ctx,
+            addr,
+            len,
+            (
+                crate::perf::Phase::SaBankHitStamp,
+                crate::perf::Phase::SaBankHitCompare,
+                crate::perf::Phase::SaBankMiss,
+            ),
+            true,
+        )
+    }
+
+    fn get_or_read_bank(
+        &mut self,
+        ctx: &GuestCtx,
+        addr: u32,
+        len: usize,
+        phases: (crate::perf::Phase, crate::perf::Phase, crate::perf::Phase),
+        count_hit_bytes: bool,
+    ) -> Arc<[u8]> {
         if len == 0 {
             return Arc::from(&[][..]);
         }
@@ -870,7 +917,10 @@ impl TextureSnapshots {
             && *stamp != 0
             && ctx.dirty_since(addr, len, *stamp) == Some(false)
         {
-            crate::perf::note_hit(crate::perf::Phase::WindowHitStamp);
+            crate::perf::note_hit(phases.0);
+            if count_hit_bytes {
+                crate::perf::note_bytes(phases.0, len);
+            }
             return bytes.clone();
         }
         // Compared in place first - see the same step in `get_or_read_vertices`.
@@ -882,17 +932,26 @@ impl TextureSnapshots {
         {
             *st = self.scene_stamp;
             ctx.protect_range(addr, len);
-            crate::perf::note_hit(crate::perf::Phase::WindowHitCompare);
+            crate::perf::note_hit(phases.1);
+            if count_hit_bytes {
+                crate::perf::note_bytes(phases.1, len);
+            }
             return held.clone();
         }
-        crate::perf::note_hit(crate::perf::Phase::WindowMiss);
-        crate::perf::note_bytes(crate::perf::Phase::WindowMiss, len);
+        crate::perf::note_hit(phases.2);
+        crate::perf::note_bytes(phases.2, len);
         let raw = ctx.read_bytes_arc(addr, len);
         let stamp = self.scene_stamp;
         if let Some((held, st)) = self.window_entries.get_mut(&key) {
             if bytes_eq(&raw, held) {
                 *st = stamp;
                 ctx.protect_range(addr, len);
+                if count_hit_bytes {
+                    // Proven by the compare after the read: the
+                    // allocation is saved, the copy was not, so
+                    // this counts as a compare hit with no bytes.
+                    crate::perf::note_hit(phases.1);
+                }
                 return held.clone();
             }
             *held = raw.clone();

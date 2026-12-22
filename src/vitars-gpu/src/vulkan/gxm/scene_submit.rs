@@ -317,6 +317,8 @@ pub(super) struct SceneStats {
     pub(super) sets: u64,
     pub(super) writes: u64,
     pub(super) arena_bytes: u64,
+    pub(super) sa_dedup_hits: u64,
+    pub(super) sa_dedup_bytes: u64,
 }
 
 /// Submit every recorded-but-unsubmitted flight in pass order
@@ -1424,6 +1426,8 @@ impl GxmSceneRenderer {
             sets: sets.len() as u64,
             writes: writes.len() as u64,
             arena_bytes: planned.arena.len() as u64,
+            sa_dedup_hits: planned.sa_dedup_hits,
+            sa_dedup_bytes: planned.sa_dedup_bytes,
         };
         // Register the pass in the surface stores now, at
         // submission, in the order its finish used to: the

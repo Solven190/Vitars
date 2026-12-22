@@ -2781,3 +2781,57 @@ fn stamp_worker_releases_slot_before_snapshot_lock() {
     st.async_resolve.stop();
     worker.join().expect("stamp worker stops");
 }
+
+/// The fallback SA bank a draw reads when no default uniform
+/// buffer is bound: an unchanged bank hands back the SAME
+/// allocation draw after draw (no fresh copy per draw, and
+/// the identity downstream arena dedup keys on), a guest
+/// rewrite is seen at once, and an identical rewrite keeps
+/// the identity.
+#[test]
+fn sa_bank_snapshot_reuses_identity_until_the_guest_rewrites_it() {
+    let mut mem = StampedMemory::new(64 * PAGE, Counters::default());
+    let mut st = VitaState::new(0, (64 * PAGE) as u32, Box::new(DeterministicWorld::default()));
+    st.set_alloc_base((16 * PAGE) as u32);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let bank = {
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let words: Vec<u8> = [1.0f32, 0.5, 0.25, 1.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        st.set_uniforms(&mut ctx, 0, &words, 4);
+        st.sa_bank()
+    };
+    assert_ne!(bank, 0);
+    let (first, second) = {
+        let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        (st.sa_bank_bytes(&ctx), st.sa_bank_bytes(&ctx))
+    };
+    assert_eq!(first.len(), 16);
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "unchanged SA bank re-copied per draw"
+    );
+    // A guest store into the bank (the inlined
+    // sceGxmSetUniformDataF form) stamps its page: the next
+    // snapshot must carry the new byte, not the held one.
+    mem.guest_store(bank as usize + 4, 0xff);
+    let third = {
+        let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        st.sa_bank_bytes(&ctx)
+    };
+    assert_eq!(third[0], 0xff, "guest rewrite not seen");
+    assert_ne!(first[0], 0xff, "held snapshot mutated");
+    // Rewriting the identical byte stamps the page again;
+    // the compare proof keeps the identity.
+    mem.guest_store(bank as usize + 4, 0xff);
+    let fourth = {
+        let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        st.sa_bank_bytes(&ctx)
+    };
+    assert!(
+        Arc::ptr_eq(&third, &fourth),
+        "identical rewrite lost the bank identity"
+    );
+}

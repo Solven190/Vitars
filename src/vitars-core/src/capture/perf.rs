@@ -9,9 +9,9 @@
 //! is chosen rather than guessed.
 //!
 //! Gated on `VITARS_PERF`, cached in a `OnceLock`, so an ordinary run pays one
-//! relaxed atomic load per phase and no clock read at all - except the six
+//! relaxed atomic load per phase and no clock read at all - except the nine
 //! draw-cost phases in [`Phase::always_timed`], which are timed on every run:
-//! a device log carries no knob, and those six are the split that decides
+//! a device log carries no knob, and those nine are the split that decides
 //! whether texture proving can leave `sceGxmDraw` at all.
 
 use std::sync::OnceLock;
@@ -304,10 +304,22 @@ pub enum Phase {
     /// The resolve's window RE-READS: every window whose draw-time bytes say nothing was
     /// written yet (a deferred placeholder included) read again at the GPU wait.
     ResolveWindows,
+    /// HIT-ONLY counters for a draw's SA uniform banks, the
+    /// window counters' twin for the two default banks every
+    /// draw captures: proven by the dirty map, proven by an
+    /// in-place compare, and a MISS (a fresh read + insert).
+    /// Hit bytes are the copy NOT made; miss bytes are the
+    /// copy made. Counted on every run beside the always-timed
+    /// phases, because whether the banks a title binds are
+    /// stable enough to reuse is exactly what a device log
+    /// with no knob has to answer.
+    SaBankHitStamp,
+    SaBankHitCompare,
+    SaBankMiss,
 }
 
 impl Phase {
-    const COUNT: usize = 63;
+    const COUNT: usize = 66;
 
     /// The draw-cost phases timed whether or not `VITARS_PERF` is set, in
     /// report order: the texture miss path, the every-draw binding gate, the
@@ -318,7 +330,7 @@ impl Phase {
     /// texture proving off the guest thread is worth its lock-order cost
     /// (see `defer_textures`). A handful of clock reads per draw is the
     /// price; every other phase stays gated.
-    pub fn always_timed() -> [Phase; 6] {
+    pub fn always_timed() -> [Phase; 9] {
         [
             Phase::DrawTextures,
             Phase::DrawTextureBind,
@@ -326,6 +338,9 @@ impl Phase {
             Phase::DrawGxpCapture,
             Phase::DrawUniforms,
             Phase::SnapsLockWait,
+            Phase::SaBankHitStamp,
+            Phase::SaBankHitCompare,
+            Phase::SaBankMiss,
         ]
     }
 
@@ -338,6 +353,9 @@ impl Phase {
                 | Phase::DrawGxpCapture
                 | Phase::DrawUniforms
                 | Phase::SnapsLockWait
+                | Phase::SaBankHitStamp
+                | Phase::SaBankHitCompare
+                | Phase::SaBankMiss
         )
     }
 
@@ -406,6 +424,9 @@ impl Phase {
             Phase::ResolveJob => 60,
             Phase::ResolveStage1 => 61,
             Phase::ResolveWindows => 62,
+            Phase::SaBankHitStamp => 63,
+            Phase::SaBankHitCompare => 64,
+            Phase::SaBankMiss => 65,
         }
     }
 
@@ -454,6 +475,9 @@ impl Phase {
             Phase::ResolveJob,
             Phase::ResolveStage1,
             Phase::ResolveWindows,
+            Phase::SaBankHitStamp,
+            Phase::SaBankHitCompare,
+            Phase::SaBankMiss,
             Phase::DrawRecord,
             Phase::BuildClassify,
             Phase::BuildBody,
@@ -530,6 +554,11 @@ impl Phase {
             Phase::ResolveJob => "resolve: the WHOLE deferred read at the GPU wait",
             Phase::ResolveStage1 => "resolve:   ...of which stage 1 (probe + fetch indices, windows)",
             Phase::ResolveWindows => "resolve:   ...of which the window RE-READS",
+            Phase::SaBankHitStamp => "draw:     ...SA bank proven by the DIRTY MAP (bytes not copied)",
+            Phase::SaBankHitCompare => {
+                "draw:     ...SA bank proven by an IN-PLACE compare (bytes not copied)"
+            }
+            Phase::SaBankMiss => "draw:     ...SA bank MISS (read + memo insert)",
             Phase::DrawRecord => "draw: build record + push scene",
             Phase::DrawUniforms => "draw: uniforms + material",
             Phase::BuildClassify => "build: classify the draw (interpret + layout) ONLY",
@@ -892,7 +921,7 @@ pub fn read(phase: Phase) -> (u64, u64, u64) {
 /// [`Phase::always_timed`] order. Cumulative, not taken: a frame reporter
 /// differences two snapshots for its window, and the phase table keeps
 /// reading the same counters.
-pub fn always_counters() -> [(Phase, u64, u64, u64); 6] {
+pub fn always_counters() -> [(Phase, u64, u64, u64); 9] {
     Phase::always_timed().map(|p| {
         let (ns, hits, bytes) = read(p);
         (p, ns, hits, bytes)
@@ -1073,7 +1102,7 @@ mod tests {
     /// `VITARS_PERF` is set: a phone run carries no knob, and a phase table
     /// that only exists under one reads as zero cost where it is paid.
     /// Every other phase stays gated, so an ordinary run pays clock reads
-    /// only for the named six.
+    /// only for the named nine.
     #[test]
     fn draw_phases_are_timed_without_the_perf_knob() {
         reset();
@@ -1086,7 +1115,7 @@ mod tests {
             assert_eq!(read(Phase::DrawRecord).1, 0);
         }
         // The cumulative snapshot the frame line differences carries the
-        // same six, in the same order.
+        // same nine, in the same order.
         let counters = always_counters();
         assert_eq!(counters.len(), Phase::always_timed().len());
         for ((phase, _, hits, _), want) in counters.iter().zip(Phase::always_timed()) {

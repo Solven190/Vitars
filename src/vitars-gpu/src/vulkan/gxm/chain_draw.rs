@@ -1206,6 +1206,8 @@ impl GxmSceneRenderer {
                     stats.sets += flight.stats.sets;
                     stats.writes += flight.stats.writes;
                     stats.arena_bytes += flight.stats.arena_bytes;
+                    stats.sa_dedup_hits += flight.stats.sa_dedup_hits;
+                    stats.sa_dedup_bytes += flight.stats.sa_dedup_bytes;
                     scene_stats.set(stats);
                     let mut slot = LiveColour::new(TargetSurface::from(target));
                     slot.gpu = flight.colour_ref;
@@ -1391,6 +1393,8 @@ impl GxmSceneRenderer {
                 sets: stats.sets,
                 writes: stats.writes,
                 arena_bytes: stats.arena_bytes,
+                sa_dedup_hits: stats.sa_dedup_hits,
+                sa_dedup_bytes: stats.sa_dedup_bytes,
                 vertex_hits: vertex_after.0 - vertex_before.0,
                 vertex_misses: vertex_after.1 - vertex_before.1,
                 forced_decodes: vitars_platform::gpu::forced_decodes_total()

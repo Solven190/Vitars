@@ -695,6 +695,9 @@ impl GxmSceneRenderer {
             geometry: std::mem::take(&mut self.state.spares.geometry),
             dynamic_packed: std::mem::take(&mut self.state.spares.dynamic_packed),
             dynamic_clamped: std::mem::take(&mut self.state.spares.dynamic_clamped),
+            sa_banks: std::mem::take(&mut self.state.spares.sa_banks),
+            sa_dedup_hits: 0,
+            sa_dedup_bytes: 0,
             staging: std::mem::take(&mut self.state.spares.staging),
         };
         // Texture images deduplicated by content identity plus every
@@ -1356,12 +1359,26 @@ impl GxmSceneRenderer {
                 return refuse(IneligibleReason::ResourceLimit);
             }
             // The guest's bank, zero-padded or truncated
-            // to the declared lane extent, in place.
+            // to the declared lane extent, in place - once
+            // per allocation this scene, however many draws
+            // bind it (see `PlannedScene::sa_banks`).
             let len = (lanes.div_ceil(4) as usize) * 16;
-            let offset = arena_reserve(&mut planned.arena, len, uniform_align)?;
-            let take = source.len().min(len);
-            planned.arena[offset as usize..offset as usize + take]
-                .copy_from_slice(&source[..take]);
+            let key = (Arc::as_ptr(source) as *const u8 as usize, len);
+            let offset = match planned.sa_banks.get(&key) {
+                Some((held, offset)) if Arc::ptr_eq(held, source) => {
+                    planned.sa_dedup_hits += 1;
+                    planned.sa_dedup_bytes += len as u64;
+                    *offset
+                }
+                _ => {
+                    let offset = arena_reserve(&mut planned.arena, len, uniform_align)?;
+                    let take = source.len().min(len);
+                    planned.arena[offset as usize..offset as usize + take]
+                        .copy_from_slice(&source[..take]);
+                    planned.sa_banks.insert(key, (source.clone(), offset));
+                    offset
+                }
+            };
             uniforms.push((set, 0, offset, len as u64,
                 vk::DescriptorType::UNIFORM_BUFFER,
             ));

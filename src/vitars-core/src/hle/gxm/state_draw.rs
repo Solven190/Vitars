@@ -319,11 +319,12 @@ impl VitaState {
         };
         let mut uniform_ranges: Vec<(usize, usize)> = Vec::new();
         if gxp_live_capture() && !ctx.mem.direct() {
+            // The default banks are not prefetched: they are
+            // read through the snapshot cache below, which
+            // proves or compares against guest memory itself.
+            // Only the SA-resident buffers `sa_uniform_image`
+            // reads through `uctx` ride the prefetch.
             let mut addrs: Vec<(u32, usize)> = Vec::new();
-            if frag_uniform.buf != 0 {
-                addrs.push((frag_uniform.buf, frag_uniform.size as usize));
-            }
-            addrs.extend(vert_src);
             self.sa_uniform_ranges(ctx, &blk, vheader, UniformStage::Vertex, &mut addrs);
             self.sa_uniform_ranges(ctx, &blk, fheader, UniformStage::Fragment, &mut addrs);
             uniform_ranges.extend(addrs.into_iter().filter_map(|(a, l)| {
@@ -451,8 +452,11 @@ impl VitaState {
             let _g = crate::perf::scope(crate::perf::Phase::DrawGxpCapture);
             if gxp_live_capture() && frag_uniform.buf != 0 {
                 let _s = crate::perf::scope(crate::perf::Phase::DrawGxpFragSa);
-                // Into the `Arc`'s own allocation, not a `Vec` that is copied into one below.
-                uctx.read_bytes_arc(frag_uniform.buf, frag_uniform.size as usize)
+                // Identity-stable while the guest leaves the
+                // bank alone: a material batch binding one
+                // fragment bank stops allocating and copying
+                // it on every draw.
+                self.sa_bank_snapshot(ctx, frag_uniform.buf, frag_uniform.size as usize)
             } else {
                 crate::capture::no_bytes()
             }
@@ -491,7 +495,7 @@ impl VitaState {
             // allocation and copy of the bank per draw per stage otherwise). `vert_src` was
             // decided above, once, so a stale binding is reported once a draw.
             let raw = match vert_src {
-                Some((addr, len)) => uctx.read_bytes_arc(addr, len),
+                Some((addr, len)) => self.sa_bank_snapshot(ctx, addr, len),
                 None => self.sa_bank_bytes(ctx),
             };
             crate::perf::note_bytes(crate::perf::Phase::DrawUniforms, raw.len());
