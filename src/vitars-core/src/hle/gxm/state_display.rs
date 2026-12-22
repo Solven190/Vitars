@@ -143,6 +143,20 @@ impl VitaState {
                     )
                 });
             match frame {
+                // A known GXM buffer whose guest bytes are all
+                // zero is the stale half of a double-buffered
+                // present: its scenes were drained before this
+                // late callback, and the GPU picture was never
+                // written back. Snapshotting it shows opaque
+                // black alternating with the GPU final image.
+                // Nonzero bytes are a CPU redraw and snapshot
+                // as usual; the retained GPU picture presents
+                // for the suppressed half.
+                Some(Some(frame))
+                    if frame.is_all_black() && self.is_gxm_colour_buffer(base) =>
+                {
+                    report_stale_gxm_snapshot(base);
+                }
                 Some(Some(frame)) => self.capture.set_display_frame(frame),
                 _ => report_unusable_display_buffer(base, pitch, format, width, height),
             }
@@ -952,5 +966,25 @@ fn report_unusable_display_buffer(base: u32, pitch: u32, format: u32, width: u32
         "display: presented buffer {base:#x} is {width}x{height} pitch {pitch} format {format:#x}, \
          which cannot be shown as described (only A8B8G8R8, pitch at least the width); \
          the previous picture stays up."
+    );
+}
+
+/// Report once per buffer that a stale GXM snapshot was
+/// suppressed - see [`VitaState::present_display_buffer`].
+fn report_stale_gxm_snapshot(base: u32) {
+    use std::collections::BTreeSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<BTreeSet<u32>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(BTreeSet::new()));
+    if !seen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(base)
+    {
+        return;
+    }
+    tracing::info!(
+        target: "vitars::display",
+        "display: presented GXM buffer {base:#x} has all-zero guest bytes and no          captured scene; not snapshotting it as a black CPU picture, the retained          GPU picture stays up"
     );
 }

@@ -263,6 +263,36 @@ fn a_cpu_present_is_snapshotted_unless_a_scene_rendered_the_buffer() {
         st.capture.take_display_frame().is_none(),
         "a GXM-rendered buffer is not snapshotted from guest memory"
     );
+
+    // The same buffer presented again after the frontend
+    // drained its scenes - the alternating double-buffer
+    // present whose other half is the GPU final image.
+    // Guest memory was never written back, so it reads all
+    // zero: snapshotting it presents opaque black over the
+    // retained GPU picture every other frame.
+    st.capture.take_frame_scenes();
+    {
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0x1000);
+        ctx.write_bytes(0x1100, &[0; 8]);
+        st.present_display_buffer(&ctx, 0x1100, 2, 0, 2, 1);
+    }
+    assert!(
+        st.capture.take_display_frame().is_none(),
+        "a drained GXM buffer's stale zero bytes are not a CPU picture"
+    );
+
+    // A former GXM buffer the guest has since CPU-drawn
+    // into (nonzero bytes) is a CPU picture again.
+    {
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0x1000);
+        ctx.write_bytes(0x1100, &[9, 8, 7, 0, 6, 5, 4, 0]);
+        st.present_display_buffer(&ctx, 0x1100, 2, 0, 2, 1);
+    }
+    let frame = st
+        .capture
+        .take_display_frame()
+        .expect("CPU redraw of a former GXM buffer snapshots");
+    assert_eq!(frame.rgba, vec![9, 8, 7, 255, 6, 5, 4, 255]);
 }
 
 #[test]

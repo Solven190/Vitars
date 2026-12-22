@@ -1296,6 +1296,11 @@ struct PresentOutcomes {
     out_of_date: u32,
     recreate_suboptimal: u32,
     recreate_out_of_date: u32,
+    /// Quad sources: GPU image, CPU picture, clear. An
+    /// alternating black frame is one of these taking
+    /// every other present, and the split names which.
+    image: u32,
+    picture: u32,
     clear: u32,
     retained_no_picture: u32,
 }
@@ -1783,8 +1788,10 @@ impl VulkanGfx {
             };
             source = attempt_source;
             self.outcomes.quads += 1;
-            if source == QuadSource::Clear {
-                self.outcomes.clear += 1;
+            match source {
+                QuadSource::Image => self.outcomes.image += 1,
+                QuadSource::Picture => self.outcomes.picture += 1,
+                QuadSource::Clear => self.outcomes.clear += 1,
             }
             match outcome {
                 PresentOutcome::Presented => self.outcomes.presented += 1,
@@ -1902,13 +1909,16 @@ impl VulkanGfx {
                 target: "vitars::gxm",
                 "{line}; present-outcomes quad {} presented {} suboptimal {} \
                  out-of-date {} recreate-suboptimal {} recreate-out-of-date {} \
-                 clear {} retained-no-picture {} src {:#x} seq {} age {}ms",
+                 image {} picture {} clear {} retained-no-picture {} \
+                 src {:#x} seq {} age {}ms",
                 outcomes.quads,
                 outcomes.presented,
                 outcomes.suboptimal,
                 outcomes.out_of_date,
                 outcomes.recreate_suboptimal,
                 outcomes.recreate_out_of_date,
+                outcomes.image,
+                outcomes.picture,
                 outcomes.clear,
                 outcomes.retained_no_picture,
                 self.last_source_addr,

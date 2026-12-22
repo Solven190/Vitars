@@ -440,6 +440,13 @@ impl VitaState {
         self.color_surfaces.set(addr, surface);
     }
 
+    /// Whether `addr` backs a colour surface the guest
+    /// initialised, or a recent scene rendered into it.
+    pub fn is_gxm_colour_buffer(&self, addr: u32) -> bool {
+        self.color_surfaces.is_data_addr(addr)
+            || self.capture.was_recent_gxm_target(addr)
+    }
+
     // scene assembly (used by the gxm handlers)
 
     pub fn begin_scene(

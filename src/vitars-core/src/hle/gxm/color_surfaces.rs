@@ -17,6 +17,10 @@ pub(super) struct ColorSurfaces {
     /// frame, and every init then scanned all of them for the overlap report: 42 us per
     /// `sceGxmColorSurfaceSetGammaMode` and rising, MEASURED at frame 11,800.
     surfaces: FxHashMap<u32, ColorSurface>,
+    /// Every data address a colour surface was initialised
+    /// over: the buffers whose guest bytes are not the
+    /// picture when the GPU drew into them.
+    data_addrs: HashSet<u32>,
     /// Per-color-surface gamma-correction mode set by `sceGxmColorSurfaceSetGammaMode`, as
     /// `(SceGxmColorSurface*, data address, mode)`. Absent = SCE_GXM_COLOR_SURFACE_GAMMA_NONE.
     ///
@@ -52,7 +56,15 @@ impl ColorSurfaces {
     /// Record `surface` at struct address `addr`, reporting any overlap with another first.
     pub(super) fn set(&mut self, addr: u32, surface: ColorSurface) {
         self.report_overlaps(&surface);
+        if surface.data_addr != 0 {
+            self.data_addrs.insert(surface.data_addr);
+        }
         self.surfaces.insert(addr, surface);
+    }
+
+    /// Whether `addr` is a colour surface's data buffer.
+    pub(super) fn is_data_addr(&self, addr: u32) -> bool {
+        addr != 0 && self.data_addrs.contains(&addr)
     }
 
     pub(super) fn get(&self, addr: u32) -> Option<ColorSurface> {

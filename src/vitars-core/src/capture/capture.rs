@@ -984,6 +984,16 @@ impl DisplayFrame {
         })
     }
 
+    /// Every pixel's RGB is zero (alpha is forced opaque at
+    /// conversion, so it says nothing): the shape a GXM
+    /// buffer's guest bytes have when the GPU picture was
+    /// never written back into them.
+    pub fn is_all_black(&self) -> bool {
+        self.rgba
+            .chunks_exact(4)
+            .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
+    }
+
     /// The blacked-out display (`sceDisplaySetFrameBuf` with no buffer) at the
     /// geometry the controller last declared.
     pub fn blackout(width: u32, height: u32) -> DisplayFrame {
@@ -1025,6 +1035,13 @@ pub struct Capture {
     /// `scenes_pushed` when `display_frame` was presented. A CPU present is
     /// the latest picture only while no scene has been pushed after it.
     display_frame_at_scene: u64,
+    /// Colour-target addresses of the most recent scenes,
+    /// distinct, newest last, bounded: a display buffer a
+    /// scene rendered into stays known after the frontend
+    /// drains that scene, which is when its late
+    /// `sceDisplaySetFrameBuf` arrives. See
+    /// [`Capture::was_recent_gxm_target`].
+    recent_gxm_targets: std::collections::VecDeque<u32>,
     /// (library_nid, func_nid) pairs the guest called that are not implemented
     /// yet, with a count, so gaps are visible instead of silently skipped.
     pub unimplemented: Vec<(u32, u32, String)>,
@@ -1283,6 +1300,15 @@ impl Capture {
     /// run and a long one and destroy the only cross-engine equivalence check there
     /// is.
     pub fn push_scene(&mut self, scene: Scene) {
+        if let Some(addr) = scene.color.as_ref().map(|c| c.data_addr)
+            && addr != 0
+        {
+            self.recent_gxm_targets.retain(|&a| a != addr);
+            self.recent_gxm_targets.push_back(addr);
+            while self.recent_gxm_targets.len() > 16 {
+                self.recent_gxm_targets.pop_front();
+            }
+        }
         self.scenes.push(scene);
         self.frame_scenes += 1;
         self.scenes_pushed += 1;
@@ -1514,6 +1540,13 @@ impl Capture {
             self.egress.len(),
             self.call_count,
         )
+    }
+
+    /// Whether a recent scene rendered into `addr`, drained
+    /// or not: guest memory behind such a buffer does not
+    /// hold the picture the GPU drew into it.
+    pub fn was_recent_gxm_target(&self, addr: u32) -> bool {
+        addr != 0 && self.recent_gxm_targets.contains(&addr)
     }
 
     /// Record the latest CPU-presented frame with its present order.
