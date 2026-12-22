@@ -1,21 +1,5 @@
 use super::*;
 
-/// Open the test device, or state why this host skips.
-fn device_or_skip() -> Option<Device> {
-    match Device::open() {
-        Ok(device) => Some(device),
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            None
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            None
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    }
-}
-
 /// A fullscreen draw at one NDC depth: -1 is the near
 /// plane (window depth 0), 1 the far plane (window 1).
 fn at_depth(colour: [f32; 4], z: f32) -> GxmDraw {
@@ -107,7 +91,8 @@ fn plane_reader(addr: u32, base: u32, selector: u32, row: u32) -> RenderScene {
 /// Only the colour pass returns a target entry.
 #[test]
 fn depth_only_pass_writes_depth_later_pass_tests_and_samples() {
-    let Some(device) = device_or_skip() else {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
         return;
     };
     let mut renderer = GxmSceneRenderer::new(&device);
@@ -187,7 +172,8 @@ fn depth_only_pass_writes_depth_later_pass_tests_and_samples() {
 /// and its stencil mark samples back exactly.
 #[test]
 fn depth_only_load_preserves_and_stencil_marks() {
-    let Some(device) = device_or_skip() else {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
         return;
     };
     let mut renderer = GxmSceneRenderer::new(&device);
@@ -259,7 +245,8 @@ fn depth_only_load_preserves_and_stencil_marks() {
 /// refuses, as does one naming no depth extent.
 #[test]
 fn trailing_depth_only_draws_and_extentless_refuses() {
-    let Some(device) = device_or_skip() else {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
         return;
     };
     let mut renderer = GxmSceneRenderer::new(&device);
@@ -338,7 +325,8 @@ fn trailing_depth_only_draws_and_extentless_refuses() {
 /// nothing on either chain and still skip exact.
 #[test]
 fn empty_depth_only_sampled_refuses_and_unsampled_skips() {
-    let Some(device) = device_or_skip() else {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
         return;
     };
     let mut renderer = GxmSceneRenderer::new(&device);
@@ -381,7 +369,8 @@ fn empty_depth_only_sampled_refuses_and_unsampled_skips() {
 /// still skips.
 #[test]
 fn no_effective_colour_clear_draws_when_sampled() {
-    let Some(device) = device_or_skip() else {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
         return;
     };
     let mut renderer = GxmSceneRenderer::new(&device);
@@ -434,7 +423,8 @@ fn no_effective_colour_clear_draws_when_sampled() {
 /// range would cover the sampled plane whole.
 #[test]
 fn depth_only_pass_samples_retained_planes() {
-    let Some(device) = device_or_skip() else {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
         return;
     };
     let blue = [0.0, 0.0, 1.0, 1.0];
@@ -470,7 +460,8 @@ fn depth_only_pass_samples_retained_planes() {
 /// bindings still face the shape judgement.
 #[test]
 fn dead_depth_only_pass_skips_and_live_ones_draw() {
-    let Some(device) = device_or_skip() else {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
         return;
     };
     let mut renderer = GxmSceneRenderer::new(&device);
@@ -534,7 +525,8 @@ fn dead_depth_only_pass_skips_and_live_ones_draw() {
 /// sampler: it reads the clear, not the guest bytes.
 #[test]
 fn no_effective_colour_clear_draws_for_vertex_sampler() {
-    let Some(device) = device_or_skip() else {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
         return;
     };
     let blue = [0.0, 0.0, 1.0, 1.0];
@@ -582,7 +574,8 @@ fn no_effective_colour_clear_draws_for_vertex_sampler() {
 /// paints the left half red over it.
 #[test]
 fn no_effective_colour_clear_draws_for_composition() {
-    let Some(device) = device_or_skip() else {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
         return;
     };
     let blue = [0.0, 0.0, 1.0, 1.0];

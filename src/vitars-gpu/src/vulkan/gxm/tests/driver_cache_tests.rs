@@ -9,18 +9,8 @@ use super::*;
 /// without Vulkan skip.
 #[test]
 fn the_driver_pipeline_cache_persists_across_renderers() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let dir = std::env::temp_dir()
         .join(format!("vitars-driver-cache-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

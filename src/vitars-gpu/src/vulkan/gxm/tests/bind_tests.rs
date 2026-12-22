@@ -1,22 +1,5 @@
 use super::*;
 
-/// The real loader, where the host has one; hosts without
-/// Vulkan skip, as the other host tests spell it.
-fn open_device() -> Option<Device> {
-    match Device::open() {
-        Ok(device) => Some(device),
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            None
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            None
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    }
-}
-
 /// Record cost of the measured shape: 561 draws, every
 /// vertex and index blob a distinct allocation, one
 /// pipeline. Distinct allocations land at distinct arena
@@ -30,6 +13,7 @@ fn open_device() -> Option<Device> {
 #[test]
 #[ignore = "bench: run explicitly with --ignored"]
 fn bench_561_distinct_allocations_bind_index_once() {
+    let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -228,7 +212,7 @@ fn assert_columns(pixels: &[u8]) {
 /// Vulkan skip.
 #[test]
 fn arena_and_resident_binds_draw_exact_across_cuts() {
-    let _knob = msaa_knob_read_lock();
+    let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];

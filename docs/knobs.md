@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-497 knobs.
+498 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -404,6 +404,7 @@ during boot.
 | `VITARS_RAW_WORD_VIEW` | src/vitars-gpu/src/gpu_state.rs | Whether a sampler reading one 32-bit word of a raw 64-bit surface as a double-width texture is bound to that word view (see the pass encoder). |
 | `VITARS_REACH_MEMO` | src/vitars-shader/src/reach.rs | `VITARS_REACH_MEMO=0` walks the program for every draw, the arm back from the answer memo in [`per_draw_extents`]. |
 | `VITARS_REGION_CLIP_SCENE` | src/vitars-core/src/hle/gxm/handlers/scene.rs | - |
+| `VITARS_REQUIRE_VULKAN` | src/vitars-gpu/src/vulkan/gxm/tests/mod.rs | Whether `VITARS_REQUIRE_VULKAN` asks the gate to fail rather than skip where no Vulkan device opens: set to anything but an off spelling (`0`, `false`, `no`, `off`), as the knob flags spell it. |
 | `VITARS_RESIDENT_COMPACT_EARLY` | src/vitars-gpu/src/gpu_state.rs | The 2026-09-28 memory bounds, each with its arm back (`=0`): `VITARS_SUBRECT_POOL` (reuse sub-rectangle copy textures), `VITARS_RESIDENT_COMPACT_EARLY` (compact a resident heap below its budget instead of doubling), `VITARS_ARENA_TRIM` (drop idle trailing pass arenas), `VITARS_STAGING_TRIM` (destroy surplus free staging chunks). |
 | `VITARS_RESIDENT_GEOM` | src/vitars-gpu/src/gxm/gxp_types.rs | `VITARS_RESIDENT_GEOM=0` is the A/B arm. |
 | `VITARS_RESIDENT_GEOM_MB` | src/vitars-gpu/src/gxm/gxp_types.rs | The byte budget for each of the two heaps (`VITARS_RESIDENT_GEOM_MB`, per heap). |

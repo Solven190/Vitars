@@ -9,29 +9,96 @@ use vitars_shader::gxpwrite::{
 use vitars_shader::ir::Bank;
 use vitars_shader::usse::asm::{self, Dest, Src};
 
-/// The anti-aliasing knob is process-global. The one
-/// test that flips it holds the write lock whole; a test
-/// whose verdict names a sample count - a multisampled
-/// scene, a depth writeback plan - holds the read lock
-/// whole, so the flip cannot rasterise its scenes at a
-/// forced count while read holders still run beside
-/// each other. A test that merely draws at the guest
-/// count without naming it takes neither.
-fn msaa_knob_lock() -> &'static std::sync::RwLock<()> {
+/// The graphics knobs a test can flip - MSAA, internal
+/// resolution, texture anisotropy - are process-global
+/// overrides, read per pass. A test that flips one holds
+/// the write lock whole; every test that draws or plans
+/// on a device holds the read lock whole, so no flip can
+/// rasterise its scenes at a forced count, a scaled
+/// extent or a raised anisotropy cap mid-verdict, while
+/// read holders still run beside each other. The rule is
+/// greppable: a device test with neither lock is a bug,
+/// and a `set_override` outside [`flip_knob`] is a bug.
+fn knob_lock() -> &'static std::sync::RwLock<()> {
     static LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
     &LOCK
 }
 
-fn msaa_knob_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
-    msaa_knob_lock()
+fn knob_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
+    knob_lock()
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn msaa_knob_write_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
-    msaa_knob_lock()
+fn knob_write_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
+    knob_lock()
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// One flipped knob, restored on drop - panic included,
+/// where the manual restore it replaces left the forced
+/// value standing for every later test in the process.
+/// The caller holds the write lock whole; the guard
+/// restores the value effective before the flip, or
+/// `default` where none was set.
+struct KnobFlip {
+    name: &'static str,
+    restore: String,
+}
+
+fn flip_knob(name: &'static str, value: &str, default: &str) -> KnobFlip {
+    let restore = vitars_platform::knobs::var(name).unwrap_or_else(|_| default.to_string());
+    vitars_platform::knobs::set_override(name, value);
+    KnobFlip { name, restore }
+}
+
+impl Drop for KnobFlip {
+    fn drop(&mut self) {
+        vitars_platform::knobs::set_override(self.name, &self.restore);
+    }
+}
+
+/// Whether `VITARS_REQUIRE_VULKAN` asks the gate to fail
+/// rather than skip where no Vulkan device opens: set to
+/// anything but an off spelling (`0`, `false`, `no`,
+/// `off`), as the knob flags spell it.
+fn require_vulkan() -> bool {
+    std::env::var("VITARS_REQUIRE_VULKAN").is_ok_and(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// The real loader, where the host has one. Without
+/// Vulkan the test skips - unless `VITARS_REQUIRE_VULKAN`
+/// is set, where the skip is a panic: a gate run must
+/// never read green on a host that drew nothing. Every
+/// GXM device test opens through here, so the rule has
+/// one spelling.
+fn open_device() -> Option<Device> {
+    match Device::open() {
+        Ok(device) => Some(device),
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            assert!(
+                !require_vulkan(),
+                "VITARS_REQUIRE_VULKAN is set but no usable Vulkan on this host: {why}"
+            );
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            None
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            assert!(
+                !require_vulkan(),
+                "VITARS_REQUIRE_VULKAN is set but Vulkan has no graphics device"
+            );
+            eprintln!("Vulkan present but no graphics device - skipping");
+            None
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    }
 }
 
 /// Record a retained surface from CPU bytes alone, as the

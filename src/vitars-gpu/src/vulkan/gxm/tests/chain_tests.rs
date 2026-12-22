@@ -854,18 +854,8 @@ fn pipeline_key_equality_is_exact() {
 /// exactly the composition.
 #[test]
 fn independent_chain_passes_pipeline_and_compose() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -1242,18 +1232,8 @@ fn geometry_writers_spell_exact_bytes() {
 /// skips that seam alone.
 #[test]
 fn the_host_draws_cube_and_float_textures() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     for (direction, face) in [
@@ -1340,18 +1320,8 @@ fn the_host_draws_cube_and_float_textures() {
 /// 2D sampler take the same chain.
 #[test]
 fn the_host_samples_generated_cube_mips_on_every_face() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     // One face: border coloured, centre 2x2 black.
@@ -1479,18 +1449,8 @@ fn the_host_samples_generated_cube_mips_on_every_face() {
 /// generates per face like the flat one.
 #[test]
 fn the_host_samples_generated_float_mips() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let centre = |i: usize| (1..3).contains(&(i % 4)) && (1..3).contains(&(i / 4));
@@ -1701,18 +1661,8 @@ fn authored_destination_pair_links_to_its_binding() {
 /// attachment copy. Hosts without Vulkan skip.
 #[test]
 fn the_host_draws_destination_reads_through_the_input_attachment() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = draw([1.0, 0.0, 0.0, 1.0]);
@@ -1775,18 +1725,8 @@ fn authored_destination_pair_links_dual_source() {
 /// Hosts without Vulkan skip.
 #[test]
 fn the_host_draws_destination_reads() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = draw([1.0, 0.0, 0.0, 1.0]);
@@ -1827,23 +1767,13 @@ fn the_host_draws_destination_reads() {
 /// Vulkan skip.
 #[test]
 fn dest_and_plain_fragments_draw_exactly_in_both_orders_after_drops() {
+    let _knob = knob_read_lock();
     assert_eq!(
         dual_dest_fragment().len(),
         colour_fragment().len(),
         "the reuse hazard needs same-length blobs"
     );
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     // Red, then the second draw's fragment over it:
@@ -1881,18 +1811,8 @@ fn dest_and_plain_fragments_draw_exactly_in_both_orders_after_drops() {
 /// before. Hosts without Vulkan skip.
 #[test]
 fn the_host_draws_unused_factor11_blend_state() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     // Factor 11 in both equations, both functions ADD.
@@ -2020,18 +1940,8 @@ fn the_host_draws_unused_factor11_blend_state() {
 /// without Vulkan skip.
 #[test]
 fn the_host_draws_memory_windows_and_vertex_samplers() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let window = |colour: [f32; 4]| {
@@ -2425,18 +2335,8 @@ fn deferral_gate_refuses_what_cannot_cross_late() {
 /// while the first is held. Hosts without Vulkan skip.
 #[test]
 fn submitted_chain_finishes_as_the_synchronous_chain() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -2497,7 +2397,7 @@ fn submitted_chain_finishes_as_the_synchronous_chain() {
 /// tiler load holds them.
 #[test]
 fn overlap_targets_seed_from_the_standing_overlay() {
-    let _knob = msaa_knob_read_lock();
+    let _knob = knob_read_lock();
     let target = |addr: u32, width: u32, height: u32, stride_px: u32, format: u32| RttTarget {
         data_addr: addr,
         width,
@@ -2747,7 +2647,7 @@ fn chain_retains_names_the_overlap_seed_reader() {
 /// overlap, bounded to its scene cap.
 #[test]
 fn dry_run_names_masked_refusal_families() {
-    let _knob = msaa_knob_read_lock();
+    let _knob = knob_read_lock();
     let writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     let mut unseedable = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     unseedable.target.as_mut().expect("target").height = 8;
@@ -2821,18 +2721,8 @@ fn dry_run_names_masked_refusal_families() {
 /// uncovered texels are the earlier surface's, loaded.
 #[test]
 fn overlap_seed_preserves_unpainted_texels() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     let mut green_draw = draw([0.0, 1.0, 0.0, 1.0]);
@@ -3105,18 +2995,8 @@ fn dry_run_bounds_work_and_labels_samplers() {
 /// nothing drawn refuse whole by name instead.
 #[test]
 fn exact_empty_chain_passes_skip_and_inexact_ones_refuse() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -3187,18 +3067,8 @@ fn exact_empty_chain_passes_skip_and_inexact_ones_refuse() {
 /// past a whole one still draws the whole one.
 #[test]
 fn partial_primitive_draws_skip_instead_of_refusing() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -3303,18 +3173,8 @@ fn partial_primitive_draws_skip_instead_of_refusing() {
 /// `depth_only_tests`.)
 #[test]
 fn extentless_depth_only_pass_sampled_later_refuses() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let mut writer = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
@@ -3426,18 +3286,8 @@ fn store_window_detail_classifies_and_names_values() {
 /// an unknown primitive stays effective, judged whole.
 #[test]
 fn non_rasterising_draws_judge_no_binding_or_window() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let blue = [0.0, 0.0, 1.0, 1.0];
     let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -3616,18 +3466,8 @@ fn non_rasterising_draws_judge_no_binding_or_window() {
 /// rasterising reader still retains and reads whole.
 #[test]
 fn non_rasterising_readers_retain_and_read_nothing() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let blue = [0.0, 0.0, 1.0, 1.0];
     // Dead depth-only writer: no store, and a draw

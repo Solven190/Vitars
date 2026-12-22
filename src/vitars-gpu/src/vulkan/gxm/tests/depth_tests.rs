@@ -10,7 +10,7 @@ use super::*;
 /// the drawing half.
 #[test]
 fn multisampled_targets_resolve_and_seed_on_vulkan() {
-    let _knob = msaa_knob_write_lock();
+    let _knob = knob_write_lock();
     use vitars_platform::knobs::MsaaMode;
     assert_eq!(target_sample_count(0, false, MsaaMode::Native), Some(1));
     assert_eq!(target_sample_count(0, true, MsaaMode::Native), Some(1));
@@ -44,18 +44,7 @@ fn multisampled_targets_resolve_and_seed_on_vulkan() {
     );
     assert_eq!(chain_shape(&[plain, sampled]), Ok(()));
 
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     // Raw-sample storage draws: the readback is the
@@ -181,9 +170,9 @@ fn multisampled_targets_resolve_and_seed_on_vulkan() {
         ("2", &single, true),
         ("off", &msaa, false),
     ] {
-        vitars_platform::knobs::set_override("VITARS_MSAA", value);
+        let flip = flip_knob("VITARS_MSAA", value, "native");
         let outcome = renderer.draw_scene(&device, scene, clear);
-        vitars_platform::knobs::set_override("VITARS_MSAA", "native");
+        drop(flip);
         let pixels = match outcome.expect("forced msaa scene") {
             GxmSceneOutcome::Drawn(pixels) => pixels,
             GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa) => {
@@ -246,19 +235,8 @@ fn multisampled_targets_resolve_and_seed_on_vulkan() {
 /// memory; over the cap it stays on the GPU alone.
 #[test]
 fn stored_depth_stencil_reads_back_for_guest_memory() {
-    let _knob = msaa_knob_read_lock();
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     // A near strip over the left half, marking stencil 255
@@ -320,19 +298,8 @@ fn stored_depth_stencil_reads_back_for_guest_memory() {
 /// stencil, priced against the cap at the stored texels.
 #[test]
 fn msaa_stored_depth_stencil_reads_back_at_the_sample_grid() {
-    let _knob = msaa_knob_read_lock();
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     // A near strip over the left half, marking stencil 255
@@ -605,7 +572,7 @@ fn retained_targets_load_across_frames() {
 
 #[test]
 fn depth_writeback_plan_and_encode_are_exact() {
-    let _knob = msaa_knob_read_lock();
+    let _knob = knob_read_lock();
     let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     scene.depth_addr = 0x8000;
     scene.stencil_addr = 0x9000;
@@ -1301,14 +1268,8 @@ fn guest_state_tables_map_exactly() {
 /// depth-clamp feature the fix enables, skip.
 #[test]
 fn depth_clamp_is_per_fragment_not_per_vertex() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(_)) | Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("no usable Vulkan on this host - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     if !device.depth_clamp() {
         eprintln!("device has no depth-clamp feature - skipping");
         return;

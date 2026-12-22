@@ -16,19 +16,8 @@ use super::*;
 /// the per-sample copy. Hosts without Vulkan skip.
 #[test]
 fn gamma_destination_read_decodes_exactly_once() {
-    let _knob = msaa_knob_read_lock();
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     for (multisample, samples) in [(0, 1), (2, 4)] {
@@ -137,18 +126,8 @@ fn facing_draw(colour: [f32; 4], back: bool, two_sided: bool, stencil: [u32; 14]
 /// each land blue instead. Hosts without Vulkan skip.
 #[test]
 fn two_sided_stencil_applies_each_face_state() {
-    let device = match Device::open() {
-        Ok(device) => device,
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            return;
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            return;
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    };
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
     let green = [0, 255, 0, 255];

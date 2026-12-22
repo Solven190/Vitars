@@ -73,6 +73,7 @@ fn self_window_spec_spells_the_logged_shape_and_gates() {
 /// and sample order is row-major.
 #[test]
 fn raw_msaa_stored_extent_and_sample_order() {
+    let _knob = knob_read_lock();
     let target = |multisample: u32, downscale: bool| RttTarget {
         data_addr: 0x1000,
         width: 360,
@@ -114,21 +115,6 @@ fn raw_msaa_stored_extent_and_sample_order() {
     assert_eq!(depth_bytes(8, 4, 4), 8 * 4 * 4 * 8);
 }
 
-fn open_device() -> Option<Device> {
-    match Device::open() {
-        Ok(device) => Some(device),
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            None
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            eprintln!("Vulkan present but no graphics device - skipping");
-            None
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    }
-}
-
 /// Narrow a draw's viewport to a rectangle of the 8x4
 /// test target, in both captures planning reads.
 fn viewport(draw: &mut GxmDraw, x: f32, y: f32, width: f32, height: f32) {
@@ -166,6 +152,7 @@ fn window_reader() -> GxmDraw {
 /// found, not the red under it.
 #[test]
 fn self_window_live_and_start_draw_on_vulkan() {
+    let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -202,6 +189,7 @@ fn self_window_live_and_start_draw_on_vulkan() {
 /// overlap.
 #[test]
 fn self_window_earlier_answer_stands_in_a_chain() {
+    let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -229,7 +217,7 @@ fn self_window_earlier_answer_stands_in_a_chain() {
 /// pass's colour through the contraction seed.
 #[test]
 fn raw_msaa_grid_samples_and_composes_in_a_chain() {
-    let _knob = msaa_knob_read_lock();
+    let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -285,7 +273,7 @@ fn raw_msaa_grid_samples_and_composes_in_a_chain() {
 /// where a cleared depth would let it paint.
 #[test]
 fn msaa_depth_hand_off_occludes_in_a_chain() {
-    let _knob = msaa_knob_read_lock();
+    let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let blue = [0.0, 0.0, 1.0, 1.0];
@@ -346,7 +334,7 @@ fn msaa_depth_hand_off_occludes_in_a_chain() {
 /// back through the per-sample conversion.
 #[test]
 fn msaa_depth_samples_at_the_stored_extent() {
-    let _knob = msaa_knob_read_lock();
+    let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -393,7 +381,7 @@ fn msaa_depth_samples_at_the_stored_extent() {
 /// stored extent binds it whole.
 #[test]
 fn raw_2x_grid_samples_in_a_chain() {
-    let _knob = msaa_knob_read_lock();
+    let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -440,7 +428,7 @@ fn raw_2x_grid_samples_in_a_chain() {
 /// readback never stands as the grid's CPU bytes.
 #[test]
 fn raw_distinct_samples_compose_expand_and_keep_identity() {
-    let _knob = msaa_knob_read_lock();
+    let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -547,6 +535,7 @@ fn raw_distinct_samples_compose_expand_and_keep_identity() {
 /// for an answer and bind stale guest bytes.
 #[test]
 fn cube_self_window_refuses_in_a_chain() {
+    let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];

@@ -58,6 +58,24 @@ Reference projects may inform behaviour and organisation, but do not copy
 their code or assets unless the licence clearly permits it and the reuse is
 recorded. State the permissive source behind a clean-room implementation.
 
+## Tests
+
+The GPU gate is the `vitars-gpu` suite on a real Vulkan
+device, software Vulkan (lavapipe) included:
+
+```text
+VK_ICD_FILENAMES=<lavapipe-icd.json> VITARS_REQUIRE_VULKAN=1 \
+    cargo test -p vitars-gpu --locked
+cargo clippy -p vitars-gpu --all-targets --locked -- -D warnings
+```
+
+Without `VITARS_REQUIRE_VULKAN`, a host with no usable
+Vulkan skips the device tests and still reads green, so
+that green proves nothing about drawing. With it, a
+device that cannot open fails the run. Capability skips
+inside a test (a sample count or format the device does
+not carry) still skip either way.
+
 ## Changes
 
 Keep each change to one topic. A behaviour change needs a test that fails
