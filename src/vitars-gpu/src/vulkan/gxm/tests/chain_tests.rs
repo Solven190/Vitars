@@ -1812,6 +1812,61 @@ fn the_host_draws_destination_reads() {
     }
 }
 
+/// A destination-reading fragment and a plain one draw
+/// exactly in BOTH orders, each scene's blobs dropped
+/// before the next scene allocates its own. The two
+/// programs are the same length, so a dropped blob's
+/// allocation is exactly what the next scene's blob can
+/// reuse - and the per-blob verdict memos (destination
+/// read, dual-source plan, fold, window, blend width)
+/// must answer for the blob in hand, never for the one
+/// whose address it inherited: plain-then-destination
+/// inheriting a plain verdict loses the destination read
+/// and paints green where yellow belongs. Hosts without
+/// Vulkan skip.
+#[test]
+fn dest_and_plain_fragments_draw_exactly_in_both_orders_after_drops() {
+    assert_eq!(
+        dual_dest_fragment().len(),
+        colour_fragment().len(),
+        "the reuse hazard needs same-length blobs"
+    );
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // Red, then the second draw's fragment over it:
+    // destination plus green is yellow, plain green
+    // replaces. Every texel, exact bytes.
+    let over_red = |renderer: &mut GxmSceneRenderer, fprog: Vec<u8>, colour: [f32; 4]| {
+        let red = draw([1.0, 0.0, 0.0, 1.0]);
+        let mut over = draw(colour);
+        over.gxp.as_mut().expect("gxp").fprog = fprog.into();
+        let scene = scene(vec![red, over]);
+        let pixels = drawn(renderer.draw_scene(&device, &scene, clear).expect("scene draws"));
+        drop(scene);
+        pixels
+    };
+    let yellow = [255u8, 255, 0, 255].repeat(32);
+    let green = [0u8, 255, 0, 255].repeat(32);
+    // Destination first, its blob dropped, then plain.
+    assert_eq!(over_red(&mut renderer, dual_dest_fragment(), [0.0, 1.0, 0.0, 0.0]), yellow);
+    assert_eq!(over_red(&mut renderer, colour_fragment(), [0.0, 1.0, 0.0, 1.0]), green);
+    // Plain first, its blob dropped, then destination.
+    assert_eq!(over_red(&mut renderer, colour_fragment(), [0.0, 1.0, 0.0, 1.0]), green);
+    assert_eq!(over_red(&mut renderer, dual_dest_fragment(), [0.0, 1.0, 0.0, 0.0]), yellow);
+}
+
 /// Factor 11 (`DST_ALPHA_SATURATE`) has no exact Vulkan
 /// spelling and a plain draw carrying it refuses by name
 /// (the host draw test). Where the guest blend equations

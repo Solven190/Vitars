@@ -744,6 +744,99 @@ pub(super) fn fnv64(seed: u64, bytes: &[u8]) -> u64 {
     h ^ (h >> 33)
 }
 
+/// Bound on one [`BlobMemo`]: distinct fragment programs a title binds run to the
+/// hundreds, and a verdict is a bool, a gate list or a prepared fold - so this stops
+/// growth across a session without ever being a working-set limit.
+const BLOB_MEMO_CAP: usize = 1024;
+
+/// A per-blob verdict memoised on the blob's SHARED ALLOCATION, the shape every
+/// fragment-program question below shares. The capture reads each container out of
+/// guest memory once and every draw bound to it carries the same `Arc`
+/// ([`GxpRecompile::fprog`]), so the allocation is a stable identity while it lives -
+/// and hashing a few hundred bytes per draw per frame is not free: these questions run
+/// in the pre-scan, before any pass is encoded, and the work lands in the guest's own
+/// clock.
+///
+/// The entry holds a `Weak`, never the blob itself, and a hit requires the weak to
+/// upgrade to THIS allocation (`Arc::ptr_eq`). The pointer alone is not an identity:
+/// a dropped blob's address is reused by the next same-sized allocation, and a
+/// pointer-keyed entry answering for it hands one program another program's verdict -
+/// a destination read that never splits the pass, or a split no draw needed. Dead
+/// entries are purged on the next miss and the map is capped, shedding its oldest
+/// quarter at the cap ([`evict_oldest`]) rather than clearing whole.
+struct BlobMemo<V> {
+    entries: HashMap<(usize, usize, u64), (std::sync::Weak<[u8]>, V, u64)>,
+    seq: u64,
+    cap: usize,
+}
+
+impl<V> Default for BlobMemo<V> {
+    fn default() -> Self {
+        Self::with_cap(BLOB_MEMO_CAP)
+    }
+}
+
+impl<V> BlobMemo<V> {
+    fn with_cap(cap: usize) -> Self {
+        Self { entries: HashMap::default(), seq: 0, cap }
+    }
+}
+
+impl<V: Clone> BlobMemo<V> {
+    fn get_or_insert_with(
+        &mut self,
+        fprog: &std::sync::Arc<[u8]>,
+        compute: impl FnOnce(&[u8]) -> V,
+    ) -> V {
+        self.get_or_insert_with_extra(fprog, 0, compute)
+    }
+
+    /// As [`BlobMemo::get_or_insert_with`], for a verdict that also depends on a
+    /// per-draw value the caller hashes into `extra` - the colour fold's uniform
+    /// bytes. The blob half of the key is proven the same way; `extra` alone never
+    /// answers for a different blob.
+    fn get_or_insert_with_extra(
+        &mut self,
+        fprog: &std::sync::Arc<[u8]>,
+        extra: u64,
+        compute: impl FnOnce(&[u8]) -> V,
+    ) -> V {
+        let key = (std::sync::Arc::as_ptr(fprog) as *const u8 as usize, fprog.len(), extra);
+        self.get_or_insert_keyed(key, fprog, compute)
+    }
+
+    /// The keyed seam under [`BlobMemo::get_or_insert_with`]: the key is a parameter
+    /// so a test can force the address reuse a dropped allocation invites, which the
+    /// allocator itself will not promise on demand.
+    fn get_or_insert_keyed(
+        &mut self,
+        key: (usize, usize, u64),
+        fprog: &std::sync::Arc<[u8]>,
+        compute: impl FnOnce(&[u8]) -> V,
+    ) -> V {
+        if let Some((weak, verdict, _)) = self.entries.get(&key)
+            && weak
+                .upgrade()
+                .is_some_and(|held| std::sync::Arc::ptr_eq(&held, fprog))
+        {
+            return verdict.clone();
+        }
+        // A miss is an absent key, a dead entry, or a key
+        // a fresh allocation reused: purge the dead, shed
+        // the oldest quarter at the cap, then answer from
+        // this blob's own bytes.
+        self.entries.retain(|_, (weak, _, _)| weak.strong_count() > 0);
+        if self.entries.len() >= self.cap {
+            evict_oldest(&mut self.entries, evict_target(self.cap), u64::MAX, |entry| entry.2);
+        }
+        let verdict = compute(fprog);
+        self.seq = self.seq.wrapping_add(1);
+        self.entries
+            .insert(key, (std::sync::Arc::downgrade(fprog), verdict.clone(), self.seq));
+        verdict
+    }
+}
+
 /// Whether this FRAGMENT blob blends for itself by reading the destination colour out of its
 /// output bank - memoised on the blob's content hash, because the answer needs decoding the
 /// whole program and the question is asked once per draw per frame.
@@ -772,27 +865,25 @@ pub(super) fn fragment_dual_plan(fprog: &std::sync::Arc<[u8]>) -> Option<std::sy
     }) {
         return plan;
     }
-    static MEMO: OnceLock<Mutex<HashMap<(usize, usize), Option<Arc<Vec<(u32, u32, u8)>>>>>> = OnceLock::new();
-    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::default()));
-    let key = (Arc::as_ptr(fprog) as *const u8 as usize, fprog.len());
-    let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
-    let plan = g.entry(key)
-        .or_insert_with(|| match vitars_shader::fragment_dual_source_plan(fprog) {
+    static MEMO: OnceLock<Mutex<BlobMemo<Option<Arc<Vec<(u32, u32, u8)>>>>>> = OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(BlobMemo::default()));
+    let id = Arc::as_ptr(fprog) as *const u8 as usize;
+    let plan = memo
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(fprog, |bytes| match vitars_shader::fragment_dual_source_plan(bytes) {
             Ok(p) => Some(Arc::new(p)),
             Err(why) => {
                 // Only for a blob that READS the destination: every other fragment blob
                 // is refused for the same uninteresting reason.
-                if vitars_shader::fragment_reads_dest_color(fprog) {
+                if vitars_shader::fragment_reads_dest_color(bytes) {
                     report_status!(
-                        "gxp dual-source: fragment blob {:#x} keeps the pass split - {why}",
-                        key.0
+                        "gxp dual-source: fragment blob {id:#x} keeps the pass split - {why}"
                     );
                 }
                 None
             }
-        })
-        .clone();
-    drop(g);
+        });
     LAST.with(|last| {
         *last.borrow_mut() = Some((Arc::downgrade(fprog), plan.clone()));
     });
@@ -871,13 +962,13 @@ pub(super) fn fragment_fold_program(
 ) -> Option<std::sync::Arc<vitars_shader::fold::FoldProgram>> {
     use std::sync::{Arc, Mutex, OnceLock};
     type Prepared = Option<Arc<vitars_shader::fold::FoldProgram>>;
-    static MEMO: OnceLock<Mutex<HashMap<(usize, usize), Prepared>>> = OnceLock::new();
-    let cell = MEMO.get_or_init(|| Mutex::new(HashMap::default()));
-    let key = (Arc::as_ptr(fprog) as *const u8 as usize, fprog.len());
-    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-    g.entry(key)
-        .or_insert_with(|| vitars_shader::fold::FoldProgram::prepare(fprog).map(Arc::new))
-        .clone()
+    static MEMO: OnceLock<Mutex<BlobMemo<Prepared>>> = OnceLock::new();
+    let cell = MEMO.get_or_init(|| Mutex::new(BlobMemo::default()));
+    cell.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(fprog, |bytes| {
+            vitars_shader::fold::FoldProgram::prepare(bytes).map(Arc::new)
+        })
 }
 
 /// THIS IS THE LARGEST SINGLE CPU ITEM IN A FRAME ON THIS TITLE, AND TWO ATTEMPTS TO
@@ -923,7 +1014,6 @@ pub(super) fn fragment_fold_program(
 /// `key` was a phase name that implied a hash - and this one only because a census that
 /// needs no clock could be left ON while the thing it measures runs.
 pub(super) fn draw_colour_is_noop(gxp: &GxpRecompile) -> bool {
-    use std::sync::Arc;
     if !crate::gpu_state::elide_noop_draws() {
         return false;
     }
@@ -931,19 +1021,19 @@ pub(super) fn draw_colour_is_noop(gxp: &GxpRecompile) -> bool {
         enc(&ENC.fold_l1_rejects, 1);
         return false;
     };
-    let blob = (Arc::as_ptr(&gxp.fprog) as *const u8 as usize, gxp.fprog.len());
     // LEVEL TWO: the draw's own bytes. Hashed rather than compared because the key has to
     // be `Copy` and small; a collision can only misreport ONE draw's blend as another's,
     // and both sides of that are draws of the SAME program whose windows are a few dozen
     // bytes - so the hash covers the base addresses too, and the fold is re-run for any
-    // byte pattern not seen before.
-    draw_colour_is_noop_by_bytes(gxp, &fp, blob)
+    // byte pattern not seen before. The SAME program is proven, not assumed from the
+    // pointer: the memo holds the blob weakly as [`BlobMemo`] does, so a fresh program
+    // reusing a dropped one's address re-folds instead of inheriting its verdict.
+    draw_colour_is_noop_by_bytes(gxp, &fp)
 }
 
 pub(super) fn draw_colour_is_noop_by_bytes(
     gxp: &GxpRecompile,
     fp: &vitars_shader::fold::FoldProgram,
-    blob: (usize, usize),
 ) -> bool {
     use std::sync::{Mutex, OnceLock};
     // The census (see `EncodeWork::fold_asks`): what this hash READS, counted before it
@@ -957,30 +1047,31 @@ pub(super) fn draw_colour_is_noop_by_bytes(
         enc(&ENC.fold_hash_bytes, bytes.len() as u64);
         h = fnv64(h ^ u64::from(*base), bytes);
     }
-    static MEMO: OnceLock<Mutex<HashMap<(usize, u64), bool>>> = OnceLock::new();
-    let cell = MEMO.get_or_init(|| Mutex::new(HashMap::default()));
-    let mut g = cell.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(v) = g.get(&(blob.0, h)) {
+    static MEMO: OnceLock<Mutex<BlobMemo<bool>>> = OnceLock::new();
+    let cell = MEMO.get_or_init(|| Mutex::new(BlobMemo::with_cap(PAIR_KEY_CACHE_CAP)));
+    let missed = std::cell::Cell::new(false);
+    let v = cell
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with_extra(&gxp.fprog, h, |_| {
+            missed.set(true);
+            let windows: Vec<(u32, &[u8])> =
+                gxp.frag_mem_windows.iter().map(|(a, b)| (*a, &b[..])).collect();
+            let terms = vitars_shader::fold::fragment_colour_terms_prepared(
+                fp,
+                &vitars_shader::fold::DrawUniforms { frag_sa: &gxp.frag_sa, windows: &windows },
+                &mut None,
+            );
+            // G == 0 and F == 1 in every channel, or this draw paints something - the
+            // same verdict `fragment_colour_is_destination` reads off the terms, taken
+            // here because the prepared path returns the terms themselves.
+            terms.is_some_and(|(g, f)| (0..4).all(|c| g[c] == Some(0.0) && f[c] == Some(1.0)))
+        });
+    if missed.get() {
+        enc(&ENC.fold_memo_misses, 1);
+    } else {
         enc(&ENC.fold_memo_hits, 1);
-        return *v;
     }
-    enc(&ENC.fold_memo_misses, 1);
-    let windows: Vec<(u32, &[u8])> = gxp.frag_mem_windows.iter().map(|(a, b)| (*a, &b[..])).collect();
-    let terms = vitars_shader::fold::fragment_colour_terms_prepared(
-        fp,
-        &vitars_shader::fold::DrawUniforms { frag_sa: &gxp.frag_sa, windows: &windows },
-        &mut None,
-    );
-    // G == 0 and F == 1 in every channel, or this draw paints something - the same verdict
-    // `fragment_colour_is_destination` reads off the terms, taken here because the prepared
-    // path returns the terms themselves.
-    let v = terms.is_some_and(|(g, f)| (0..4).all(|c| g[c] == Some(0.0) && f[c] == Some(1.0)));
-    // Bounded like every other cache here: the key is derived from the entry's own
-    // contents, so clearing wholesale costs a re-fold and never correctness.
-    if g.len() >= PAIR_KEY_CACHE_CAP {
-        g.clear();
-    }
-    g.insert((blob.0, h), v);
     v
 }
 
@@ -1015,21 +1106,17 @@ pub(crate) fn fragment_reads_dest(fprog: &std::sync::Arc<[u8]>) -> bool {
     }) {
         return reads;
     }
-    static MEMO: OnceLock<Mutex<HashMap<(usize, usize), bool>>> = OnceLock::new();
-    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::default()));
-    // Keyed on the SHARED ALLOCATION, not on a content hash. The capture reads each
-    // container out of guest memory once and every draw bound to it carries the same `Arc`
-    // ([`GxpRecompile::fprog`]), so the pointer is a stable identity - and hashing a few
-    // hundred bytes per draw per frame is not. That is not a micro-optimisation: this runs
-    // in the pre-scan, before any pass is encoded, and the work it does lands in the guest's
-    // own clock. Hashing here moved two unrelated titles' TIMELINES far enough that an A/B
-    // of the arm this scan gates came back "9 of 10 frames differ" on a change that touches
-    // neither title. The length joins the key because a freed allocation can be reused.
-    let key = (Arc::as_ptr(fprog) as *const u8 as usize, fprog.len());
-    let reads = {
-        let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
-        *g.entry(key).or_insert_with(|| vitars_shader::fragment_reads_dest_color(fprog))
-    };
+    static MEMO: OnceLock<Mutex<BlobMemo<bool>>> = OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(BlobMemo::default()));
+    // Keyed on the SHARED ALLOCATION, not on a content hash - see [`BlobMemo`]. That is
+    // not a micro-optimisation: this runs in the pre-scan, before any pass is encoded,
+    // and the work it does lands in the guest's own clock. Hashing here moved two
+    // unrelated titles' TIMELINES far enough that an A/B of the arm this scan gates came
+    // back "9 of 10 frames differ" on a change that touches neither title.
+    let reads = memo
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(fprog, vitars_shader::fragment_reads_dest_color);
     LAST.with(|last| {
         *last.borrow_mut() = Some((Arc::downgrade(fprog), reads));
     });
@@ -1043,12 +1130,12 @@ pub(crate) fn fragment_reads_dest(fprog: &std::sync::Arc<[u8]>) -> bool {
 /// the answer needs decoding the whole program.
 pub(crate) fn fragment_window_dependent(fprog: &std::sync::Arc<[u8]>) -> bool {
     use std::sync::{Mutex, OnceLock};
-    static MEMO: OnceLock<Mutex<HashMap<(usize, usize), bool>>> = OnceLock::new();
-    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::default()));
-    let key = (std::sync::Arc::as_ptr(fprog) as *const u8 as usize, fprog.len());
-    let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
-    *g.entry(key)
-        .or_insert_with(|| vitars_shader::fragment_reads_window_position_or_derivative(fprog))
+    static MEMO: OnceLock<Mutex<BlobMemo<bool>>> = OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(BlobMemo::default()));
+    memo.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(
+        fprog,
+        vitars_shader::fragment_reads_window_position_or_derivative,
+    )
 }
 
 /// Whether a fragment blob blends against the destination at REGISTER (half/float)
@@ -1057,11 +1144,12 @@ pub(crate) fn fragment_window_dependent(fprog: &std::sync::Arc<[u8]>) -> bool {
 /// [`fragment_reads_dest`] gives: it runs in the per-pass pre-scan.
 pub(super) fn fragment_blends_wide(fprog: &std::sync::Arc<[u8]>) -> bool {
     use std::sync::{Mutex, OnceLock};
-    static MEMO: OnceLock<Mutex<HashMap<(usize, usize), bool>>> = OnceLock::new();
-    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::default()));
-    let key = (std::sync::Arc::as_ptr(fprog) as *const u8 as usize, fprog.len());
-    let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
-    *g.entry(key).or_insert_with(|| vitars_shader::fragment_blends_at_register_precision(fprog))
+    static MEMO: OnceLock<Mutex<BlobMemo<bool>>> = OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(BlobMemo::default()));
+    memo.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(
+        fprog,
+        vitars_shader::fragment_blends_at_register_precision,
+    )
 }
 
 #[cfg(test)]
@@ -1107,6 +1195,67 @@ mod last_hit_tests {
                 fragment_dual_plan(blob).map(|plan| (*plan).clone()),
                 vitars_shader::fragment_dual_source_plan(blob).ok()
             );
+        }
+    }
+
+    #[test]
+    fn a_reused_allocation_key_never_answers_for_the_dropped_blob() {
+        // The seam forces the key a reused address would
+        // present: same pointer, same length, different
+        // blob. The verdict must be recomputed from the
+        // blob in hand - in both directions - while the
+        // same live blob still hits without recomputing.
+        let key = (0x5eedusize, 32usize, 0u64);
+        let calls = std::cell::Cell::new(0u32);
+        let verdict = |memo: &mut BlobMemo<bool>, blob: &std::sync::Arc<[u8]>| {
+            memo.get_or_insert_keyed(key, blob, |bytes| {
+                calls.set(calls.get() + 1);
+                bytes[0] == 1
+            })
+        };
+        let mut memo = BlobMemo::default();
+        let first: std::sync::Arc<[u8]> = std::sync::Arc::from(&[1u8; 32][..]);
+        assert!(verdict(&mut memo, &first));
+        assert!(verdict(&mut memo, &first), "the same live blob hits");
+        assert_eq!(calls.get(), 1, "a hit does not recompute");
+        // A different live blob under the same key is not
+        // the entry's blob, however the key arrived.
+        let other: std::sync::Arc<[u8]> = std::sync::Arc::from(&[0u8; 32][..]);
+        assert!(!verdict(&mut memo, &other), "another blob's verdict is stale");
+        drop(other);
+        drop(first);
+        // The dropped blob's key, reused by a fresh
+        // allocation of the same length: its own bytes
+        // decide, both ways round.
+        let fresh: std::sync::Arc<[u8]> = std::sync::Arc::from(&[1u8; 32][..]);
+        assert!(verdict(&mut memo, &fresh));
+        drop(fresh);
+        let fresh: std::sync::Arc<[u8]> = std::sync::Arc::from(&[0u8; 32][..]);
+        assert!(!verdict(&mut memo, &fresh), "the dropped blob's verdict is stale");
+    }
+
+    #[test]
+    fn blob_memo_purges_the_dead_and_stays_bounded() {
+        let mut memo = BlobMemo::<bool>::default();
+        // Dead entries go on the next miss, cap or no cap.
+        let gone: Vec<std::sync::Arc<[u8]>> =
+            (0..10).map(|_| std::sync::Arc::from(&[0u8; 8][..])).collect();
+        for (i, blob) in gone.iter().enumerate() {
+            memo.get_or_insert_keyed((i, 8, 0), blob, |_| true);
+        }
+        assert_eq!(memo.entries.len(), 10);
+        drop(gone);
+        let live: std::sync::Arc<[u8]> = std::sync::Arc::from(&[0u8; 8][..]);
+        memo.get_or_insert_keyed((usize::MAX, 8, 0), &live, |_| false);
+        assert_eq!(memo.entries.len(), 1, "dead entries purged on a miss");
+        // Live entries past the cap shed the oldest, never
+        // grow past it.
+        let blobs: Vec<std::sync::Arc<[u8]>> = (0..BLOB_MEMO_CAP + 64)
+            .map(|_| std::sync::Arc::from(&[0u8; 8][..]))
+            .collect();
+        for (i, blob) in blobs.iter().enumerate() {
+            memo.get_or_insert_keyed((i, 8, 0), blob, |_| true);
+            assert!(memo.entries.len() <= BLOB_MEMO_CAP, "memo outgrew its cap");
         }
     }
 }
