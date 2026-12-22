@@ -44,20 +44,42 @@ impl StampMap for CtxStampMap<'_, '_> {
 }
 
 /// A 128-bit hash of a whole snapshot buffer, for
-/// [`TextureSnapshots::record_identity`]: two word-wise
-/// accumulators over alternating words, cross-mixed at the
-/// end, so a return is proven over every byte at memory
-/// bandwidth rather than sampled. Identity restoration is
-/// the one place a collision would serve stale texels, so
-/// it does not rest on a single 64-bit fold.
+/// [`TextureSnapshots::record_identity`]: eight word-wise
+/// accumulators over strided words, cross-mixed at the end,
+/// so a return is proven over every byte at memory bandwidth
+/// rather than sampled. Eight independent lanes, not two:
+/// each lane is a multiply-rotate dependency chain, and two
+/// chains leave a wide core waiting on multiply latency -
+/// measured locally at 31 MB, 5.6 GB/s for two lanes against
+/// 15.8 GB/s for eight. Identity restoration is the one
+/// place a collision would serve stale texels, so it does
+/// not rest on a single 64-bit fold.
 fn snapshot_content_hash(bytes: &[u8]) -> [u64; 2] {
-    let mut hash = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
-    let mut words = bytes.chunks_exact(8);
-    for (at, word) in (&mut words).enumerate() {
+    let mut hash = [
+        0xcbf2_9ce4_8422_2325u64,
+        0x8422_2325_cbf2_9ce4,
+        0x9e37_79b9_7f4a_7c15,
+        0xc2b2_ae3d_27d4_eb4f,
+        0x1656_67b1_9e37_79f9,
+        0x85eb_ca77_c2b2_ae63,
+        0x27d4_eb2f_1656_67c5,
+        0x9fb2_1c65_1e98_df25,
+    ];
+    let mut chunks = bytes.chunks_exact(64);
+    for chunk in &mut chunks {
+        for (lane, word) in hash.iter_mut().zip(chunk.chunks_exact(8)) {
+            let word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+            *lane = (*lane ^ word)
+                .wrapping_mul(0x0000_0100_0000_01b3)
+                .rotate_left(13);
+        }
+    }
+    let mut words = chunks.remainder().chunks_exact(8);
+    for (lane, word) in hash.iter_mut().zip(&mut words) {
         let word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
-        let lane = &mut hash[at & 1];
-        *lane = (*lane ^ word).wrapping_mul(0x0000_0100_0000_01b3);
-        *lane = lane.rotate_left(13);
+        *lane = (*lane ^ word)
+            .wrapping_mul(0x0000_0100_0000_01b3)
+            .rotate_left(13);
     }
     let tail = words.remainder();
     if !tail.is_empty() {
@@ -67,10 +89,28 @@ fn snapshot_content_hash(bytes: &[u8]) -> [u64; 2] {
         }
         hash[0] = (hash[0] ^ word).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    hash[0] ^= hash[1].rotate_left(29);
-    hash[1] ^= hash[0].rotate_left(31);
-    hash
+    let mut a =
+        hash[0] ^ hash[2].rotate_left(17) ^ hash[4].rotate_left(29) ^ hash[6].rotate_left(41);
+    let mut b =
+        hash[1] ^ hash[3].rotate_left(23) ^ hash[5].rotate_left(37) ^ hash[7].rotate_left(53);
+    a = a.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    b = b.wrapping_mul(0xc2b2_ae3d_27d4_eb4f);
+    a ^= b.rotate_left(29);
+    b ^= a.rotate_left(31);
+    [a, b]
 }
+
+/// Identity hashing is skipped for a large range streaming
+/// through never-held contents: at this size the hash is a
+/// flip-time tax, below it reclaim is worth more.
+const IDENTITY_STREAM_MIN_BYTES: usize = 256 * 1024;
+/// Changed inserts with no reclaim before a large range is
+/// streaming. History keeps a range's last four contents,
+/// so any cycle that could reclaim would have hit by then.
+const IDENTITY_STREAM_MISSES: u8 = 8;
+/// Suppressed inserts before hashing reprobes for a window:
+/// a range that stops streaming gets its reclaim back.
+const IDENTITY_STREAM_REPROBE: u8 = 72;
 
 /// What a stamp-only proof made of a set: proven, declined for
 /// the guest ladder, or declined because a stamp landing
@@ -2568,6 +2608,7 @@ impl TextureSnapshots {
             // is an IDENTITY - a stale entry could hand a fresh buffer its predecessor's id
             // and every cache keyed on that id would hit wrongly.
             self.pixel_ids.remove(k);
+            self.identity_miss_streak.remove(k);
             self.stamps.remove(k);
             self.used.remove(k);
             self.mutable.remove(k);
@@ -2834,6 +2875,14 @@ impl TextureSnapshots {
         // instead of hashing the same bytes a second time;
         // a first read stores `None` and its departure pays
         // the hash then, once.
+        let streak = self
+            .identity_miss_streak
+            .get(&range)
+            .copied()
+            .unwrap_or(0);
+        let streaming = old.is_some()
+            && len >= IDENTITY_STREAM_MIN_BYTES
+            && (IDENTITY_STREAM_MISSES..IDENTITY_STREAM_REPROBE).contains(&streak);
         let identity = if let Some(proven) = proven.filter(|_| old.is_none()) {
             // Proven unchanged since eviction by stamps (see
             // `stamp_restored_identity`): restored, unhashed.
@@ -2844,6 +2893,23 @@ impl TextureSnapshots {
             // exactly as it was: re-inserting unchanged
             // contents settles nothing new.
             old_identity.expect("a nonzero identity is stored")
+        } else if streaming {
+            // A large range replaced by never-held contents
+            // eight times running is streaming (a dynamic
+            // texture rewritten every frame): history holds
+            // only its last four contents, so hashing each
+            // arrival at the flip cannot reclaim anything a
+            // cycle would not already have reclaimed. Mint
+            // fresh - exactly what changed contents got
+            // anyway - and reprobe after a bounded run, or
+            // at eviction, where the departing contents are
+            // recorded once for an unchanged return.
+            self.note_identity(vitars_platform::gpu::TextureIdentityEvent::MintedReplaced);
+            self.identity_miss_streak.insert(range, streak + 1);
+            PixelIdentity {
+                id: crate::capture::next_pixels_id(),
+                hash: None,
+            }
         } else if old.is_some() || self.identity_history.contains_key(&range) {
             let replaced = old.is_some();
             if let Some(old) = &old {
@@ -2863,6 +2929,7 @@ impl TextureSnapshots {
                     self.note_identity(
                         vitars_platform::gpu::TextureIdentityEvent::SnapshotRestored,
                     );
+                    self.identity_miss_streak.remove(&range);
                     id
                 }
                 None => {
@@ -2876,6 +2943,19 @@ impl TextureSnapshots {
                     } else {
                         vitars_platform::gpu::TextureIdentityEvent::MintedHistoryMiss
                     });
+                    if len >= IDENTITY_STREAM_MIN_BYTES {
+                        if !self.identity_miss_streak.contains_key(&range)
+                            && self.identity_miss_streak.len() >= 8192
+                        {
+                            self.identity_miss_streak.clear();
+                        }
+                        let at = if streak >= IDENTITY_STREAM_REPROBE {
+                            1
+                        } else {
+                            streak + 1
+                        };
+                        self.identity_miss_streak.insert(range, at);
+                    }
                     let id = crate::capture::next_pixels_id();
                     self.record_identity_hash(range, hash, id, None);
                     id
@@ -3890,6 +3970,64 @@ mod identity_history_tests {
         cache.insert(at, 4096, bytes(2));
         assert_eq!(cache.pixels_id(at, 4096), id_b);
         assert_eq!(cache.identity_counts.hashed_bytes, 6 * 4096);
+    }
+
+    #[test]
+    fn content_hash_distinguishes_every_lane_tail_and_length() {
+        let base: Vec<u8> = (0..512u32).map(|i| (i * 37 + 11) as u8).collect();
+        let want = snapshot_content_hash(&base);
+        for lane in 0..8 {
+            let mut changed = base.clone();
+            changed[lane * 8] ^= 1;
+            assert_ne!(snapshot_content_hash(&changed), want, "lane {lane}");
+            let mut moved = base.clone();
+            moved.swap(lane * 8, lane * 8 + 64);
+            assert_ne!(snapshot_content_hash(&moved), want, "moved lane {lane}");
+        }
+        let mut tail = base.clone();
+        tail.push(7);
+        assert_ne!(snapshot_content_hash(&tail), want, "tail byte");
+        assert_ne!(snapshot_content_hash(&base[..511]), want, "length");
+        assert_eq!(snapshot_content_hash(&base), want, "deterministic");
+    }
+
+    #[test]
+    fn a_large_streaming_range_stops_hashing_for_identity() {
+        // History keeps only a range's last few contents, so a
+        // large buffer replaced by never-held contents again
+        // and again cannot reclaim: hashing every arrival at
+        // the flip is pure tax. After eight such misses the
+        // range mints without hashing until eviction, where
+        // the departing contents are recorded once and an
+        // unchanged return still reclaims.
+        let mut cache = TextureSnapshots::new();
+        let at = 0x8100_0000;
+        let len = 256 * 1024;
+        let large = |byte: u8| Arc::from(vec![byte; len].into_boxed_slice());
+        cache.insert(at, len, large(1));
+        for byte in 2..=9u8 {
+            cache.insert(at, len, large(byte));
+        }
+        assert_eq!(cache.identity_counts.hashed_bytes, 9 * len as u64);
+        cache.insert(at, len, large(10));
+        let id_10 = cache.pixels_id(at, len);
+        cache.insert(at, len, large(11));
+        let id_11 = cache.pixels_id(at, len);
+        assert_ne!(id_11, id_10);
+        assert_eq!(
+            cache.identity_counts.hashed_bytes,
+            9 * len as u64,
+            "streaming arrivals mint without hashing"
+        );
+        cache.insert(at, len, large(11));
+        assert_eq!(cache.pixels_id(at, len), id_11);
+        cache.begin_frame();
+        cache.begin_frame();
+        cache.evict_textures_to_budget(200 << 20);
+        assert!(cache.entries.is_empty());
+        cache.insert(at, len, large(11));
+        assert_eq!(cache.pixels_id(at, len), id_11);
+        assert_eq!(cache.identity_counts.hashed_bytes, 11 * len as u64);
     }
 
     #[test]

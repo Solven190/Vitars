@@ -35,6 +35,10 @@ pub fn classify_block(reason: &str) -> usize {
     let has = |needle: &str| reason.contains(needle);
     if has("lwmutex") {
         0
+    } else if has("lwcond") {
+        6
+    } else if has("cond") {
+        7
     } else if has("mutex") {
         1
     } else if has("rwlock") {
@@ -45,10 +49,6 @@ pub fn classify_block(reason: &str) -> usize {
         4
     } else if has("eventflag") {
         5
-    } else if has("lwcond") {
-        6
-    } else if has("cond") {
-        7
     } else if has("sleeping") {
         8
     } else if has("joining") {
@@ -268,6 +268,10 @@ mod tests {
         assert_eq!(classify_block("blocked on mutex uid=0x1"), 1);
         assert_eq!(classify_block("blocked on lwcond work=0x1"), 6);
         assert_eq!(classify_block("blocked on cond uid=0x1"), 7);
+        assert_eq!(
+            classify_block("blocked on cond uid=0x1 (mutex uid=0x2)"),
+            7
+        );
         assert_eq!(classify_block("blocked on sema uid=0x1 need=1"), 3);
         assert_eq!(classify_block("blocked on eventflag uid=0x1"), 5);
         assert_eq!(classify_block("sleeping until_us=5 (now 1)"), 8);

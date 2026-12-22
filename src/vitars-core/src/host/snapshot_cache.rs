@@ -102,6 +102,10 @@ pub(super) struct TextureSnapshots {
     /// [`Self::identity_history`] entries oldest first, for
     /// its total bound.
     pub(super) identity_history_order: std::collections::VecDeque<((u32, usize), [u64; 2])>,
+    /// Consecutive changed inserts at a large range that
+    /// reclaimed nothing - see `insert_inner`'s streaming
+    /// gate. Bounded by clearing at the history cap.
+    pub(super) identity_miss_streak: FxHashMap<(u32, usize), u8>,
     /// Palette expansion identities by (range, index
     /// identity, palette hash), remembered past the
     /// expansion memo's eviction for the same reason as

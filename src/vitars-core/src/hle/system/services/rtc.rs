@@ -15,9 +15,9 @@ pub(crate) const RTC_UNIX_EPOCH_TICKS: u64 = 719_162 * 86_400 * 1_000_000;
 #[hostcall]
 pub(in crate::vita) fn rtc_get_current_tick(ctx: &mut GuestCtx, st: &mut VitaState, tick: Ptr) -> i32 {
     if !tick.is_null() {
-        let t = RTC_UNIX_EPOCH_TICKS + st.guest_wall_us();
+        let t = RTC_UNIX_EPOCH_TICKS.wrapping_add(st.guest_wall_us());
         ctx.write_u32(tick.addr(), t as u32);
-        ctx.write_u32(tick.addr() + 4, (t >> 32) as u32);
+        ctx.write_u32(tick.addr().wrapping_add(4), (t >> 32) as u32);
     }
     0
 }
@@ -30,7 +30,7 @@ pub(in crate::vita) fn rtc_get_current_tick(ctx: &mut GuestCtx, st: &mut VitaSta
 /// is marshalled by hand like `sceIoLseek`. There is no argument to validate and no failure
 /// path, so nothing but the two halves is written.
 pub(in crate::vita) fn rtc_get_accumulative_time(ctx: &mut GuestCtx, st: &mut VitaState) {
-    let t = RTC_UNIX_EPOCH_TICKS + st.guest_wall_us();
+    let t = RTC_UNIX_EPOCH_TICKS.wrapping_add(st.guest_wall_us());
     ctx.regs[0] = t as u32;
     ctx.regs[1] = (t >> 32) as u32;
 }
@@ -62,9 +62,9 @@ pub(in crate::vita) fn rtc_get_current_network_tick(
     tick: Ptr,
 ) -> i32 {
     if !tick.is_null() {
-        let t = RTC_UNIX_EPOCH_TICKS + st.guest_wall_us();
+        let t = RTC_UNIX_EPOCH_TICKS.wrapping_add(st.guest_wall_us());
         ctx.write_u32(tick.addr(), t as u32);
-        ctx.write_u32(tick.addr() + 4, (t >> 32) as u32);
+        ctx.write_u32(tick.addr().wrapping_add(4), (t >> 32) as u32);
     }
     0
 }

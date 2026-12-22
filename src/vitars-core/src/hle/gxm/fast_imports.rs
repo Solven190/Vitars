@@ -75,6 +75,11 @@
 //! `LibcClock` reads the world's frame-stamped clock in the
 //! run-to-completion host, where the spellings disagree, and one
 //! cache serves them all (`VitaState::fast_clock_us`).
+//! `sceDisplayGetVcount` and the RTC tick spellings are the same
+//! pure function of that cached clock (vblank units; the wall
+//! epoch plus the clock), so they ride the same cache and gate.
+//! `sceRtcGetTickResolution` is the constant both hosts answer,
+//! so it needs no cache.
 //!
 //! # Deliberately absent
 //! - `sceGxmSetUniformDataF`: a guest-sized copy plus the SA-bank record.
@@ -90,7 +95,10 @@
 
 use super::gxmctx::{self, off};
 use super::gxmprog;
-use crate::nid::{gxm as g, libkernel as lk, lwsync as lw, processmgr as pm, sync as sy};
+use crate::nid::{
+    display as dn, gxm as g, libkernel as lk, lwsync as lw, processmgr as pm, services as sv,
+    sync as sy,
+};
 use crate::vita::lwwork;
 use crate::{REG_COUNT, SP, VFP_ARG_COUNT};
 
@@ -149,6 +157,15 @@ pub enum FastImport {
     /// The low clock spellings and `sceKernelLibcClock`: the cached
     /// clock truncated to r0; r1 is the caller's and stays.
     ClockLow,
+    /// `sceDisplayGetVcount`: the cached clock in vblank units.
+    Vcount,
+    /// The RTC tick stores: the wall tick through r0 (nothing for
+    /// a null pointer), return 0.
+    RtcTickStore,
+    /// `sceRtcGetAccumulativeTime`: the wall tick in r0/r1.
+    RtcTickWide,
+    /// `sceRtcGetTickResolution`: the constant both hosts answer.
+    RtcTickResolution,
 }
 
 /// Every fast import, by function NID. Function NIDs are globally
@@ -413,6 +430,17 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
     (lk::GET_PROCESS_TIME_LOW, FastImport::ClockLow),
     (pm::GET_PROCESS_TIME_LOW_CORE, FastImport::ClockLow),
     (pm::LIBC_CLOCK, FastImport::ClockLow),
+    // Vcount and the RTC tick family: the same cached clock.
+    (dn::GET_VCOUNT, FastImport::Vcount),
+    (sv::RTC_GET_CURRENT_TICK, FastImport::RtcTickStore),
+    (sv::RTC_GET_CURRENT_TICK_UNDERSCORE, FastImport::RtcTickStore),
+    (sv::RTC_GET_CURRENT_NETWORK_TICK, FastImport::RtcTickStore),
+    (
+        sv::RTC_GET_CURRENT_NETWORK_TICK_UNDERSCORE,
+        FastImport::RtcTickStore,
+    ),
+    (sv::RTC_GET_ACCUMULATIVE_TIME, FastImport::RtcTickWide),
+    (sv::RTC_GET_TICK_RESOLUTION, FastImport::RtcTickResolution),
 ];
 
 /// The fast form of `func_nid`, if it has one.
@@ -631,8 +659,31 @@ pub fn plan(
             out.ret_hi = Some((t >> 32) as u32);
         }
         FastImport::ClockLow => out.ret = clock_us? as u32,
+        FastImport::Vcount => {
+            out.ret = (clock_us? / crate::vita::display::VBLANK_US) as u32;
+        }
+        FastImport::RtcTickStore => {
+            let tick = rtc_tick(clock_us?);
+            if context != 0 {
+                push(context, tick as u32);
+                push(context.wrapping_add(4), (tick >> 32) as u32);
+            }
+        }
+        FastImport::RtcTickWide => {
+            let tick = rtc_tick(clock_us?);
+            out.ret = tick as u32;
+            out.ret_hi = Some((tick >> 32) as u32);
+        }
+        FastImport::RtcTickResolution => out.ret = 1_000_000,
     }
     Some(out)
+}
+
+/// The RTC tick for a cached clock: the handler's expression,
+/// over the same constants (`VitaState::guest_wall_tick`).
+fn rtc_tick(clock_us: u64) -> u64 {
+    crate::vita::services::rtc::RTC_UNIX_EPOCH_TICKS
+        .wrapping_add(crate::host_calls::GUEST_WALL_EPOCH_US.wrapping_add(clock_us))
 }
 
 /// The adopted context a phase-B form may write, or the fallback:
@@ -1123,6 +1174,105 @@ mod tests {
         assert_eq!(st.fast_clock_us(), None);
         st.set_preemptive(true);
         assert_eq!(st.fast_clock_us(), Some(CLOCK_US));
+    }
+
+    /// Vcount and the RTC tick family are pure functions of the
+    /// same cached clock; resolution is the constant both hosts
+    /// answer. A null RTC out-pointer stores nothing.
+    #[test]
+    fn vcount_and_rtc_forms_plan_exactly() {
+        use crate::nid::{display as dn, services as sv};
+        let (mut regs, vfp, mem) = seeded();
+        let tick = crate::vita::services::rtc::RTC_UNIX_EPOCH_TICKS
+            .wrapping_add(crate::host_calls::GUEST_WALL_EPOCH_US.wrapping_add(CLOCK_US));
+        let lo = tick as u32;
+        let hi = (tick >> 32) as u32;
+        for (nid, writes, ret, ret_hi, cached) in [
+            (
+                dn::GET_VCOUNT,
+                [(0, 0), (0, 0)],
+                (CLOCK_US / crate::vita::display::VBLANK_US) as u32,
+                None,
+                true,
+            ),
+            (sv::RTC_GET_CURRENT_TICK, [(CTX, lo), (CTX + 4, hi)], 0, None, true),
+            (
+                sv::RTC_GET_CURRENT_TICK_UNDERSCORE,
+                [(CTX, lo), (CTX + 4, hi)],
+                0,
+                None,
+                true,
+            ),
+            (
+                sv::RTC_GET_CURRENT_NETWORK_TICK,
+                [(CTX, lo), (CTX + 4, hi)],
+                0,
+                None,
+                true,
+            ),
+            (
+                sv::RTC_GET_CURRENT_NETWORK_TICK_UNDERSCORE,
+                [(CTX, lo), (CTX + 4, hi)],
+                0,
+                None,
+                true,
+            ),
+            (
+                sv::RTC_GET_ACCUMULATIVE_TIME,
+                [(0, 0), (0, 0)],
+                lo,
+                Some(hi),
+                true,
+            ),
+            (
+                sv::RTC_GET_TICK_RESOLUTION,
+                [(0, 0), (0, 0)],
+                1_000_000,
+                None,
+                false,
+            ),
+        ] {
+            let spec = fast_import(nid).expect("clock-family spelling is fast");
+            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, None, Some(CLOCK_US), 0x1234)
+                .expect("cached clock plans");
+            let want_writes = if writes[0].0 == 0 { 0 } else { 2 };
+            assert_eq!(planned.write_count, want_writes, "NID {nid:#010x}");
+            assert_eq!(
+                &planned.writes[..planned.write_count],
+                &writes[..want_writes],
+                "NID {nid:#010x}"
+            );
+            assert_eq!(planned.ret, ret, "NID {nid:#010x}");
+            assert_eq!(planned.ret_hi, ret_hi, "NID {nid:#010x}");
+            assert_eq!(
+                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, 0x1234).is_some(),
+                !cached,
+                "uncached gate, NID {nid:#010x}"
+            );
+        }
+        regs[0] = 0;
+        for nid in [
+            sv::RTC_GET_CURRENT_TICK,
+            sv::RTC_GET_CURRENT_TICK_UNDERSCORE,
+            sv::RTC_GET_CURRENT_NETWORK_TICK,
+            sv::RTC_GET_CURRENT_NETWORK_TICK_UNDERSCORE,
+        ] {
+            let planned = plan(
+                fast_import(nid).expect("RTC store is fast"),
+                &regs,
+                &vfp,
+                &mem,
+                BASE,
+                None,
+                None,
+                Some(CLOCK_US),
+                0x1234,
+            )
+            .expect("null RTC pointer still plans");
+            assert_eq!(planned.write_count, 0, "NID {nid:#010x}");
+            assert_eq!(planned.ret, 0, "NID {nid:#010x}");
+            assert_eq!(planned.ret_hi, None, "NID {nid:#010x}");
+        }
     }
 
     /// A context at the very edge of guest memory: the handler drops

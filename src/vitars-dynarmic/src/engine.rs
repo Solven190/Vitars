@@ -1864,13 +1864,17 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             // One registered landing for the plan's writes:
             // stamp before bytes, as a host write does, so a
             // proving worker cannot scan clean over bytes that
-            // have already changed.
-            let guard = self.shared.dirty.begin_stamp();
+            // have already changed. A zero-write plan lands no
+            // bytes and stamps no pages, so it registers no
+            // landing at all.
+            let guard = (plan.write_count > 0).then(|| self.shared.dirty.begin_stamp());
             for &(addr, value) in &plan.writes[..plan.write_count] {
                 if let Some(off) =
                     fast_imports::store_offset(addr, self.shared.base, mem_bytes.len())
                 {
-                    self.shared.dirty.stamp_range_held(&guard, off, 4);
+                    if let Some(guard) = &guard {
+                        self.shared.dirty.stamp_range_held(guard, off, 4);
+                    }
                     mem_bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
                 }
             }
