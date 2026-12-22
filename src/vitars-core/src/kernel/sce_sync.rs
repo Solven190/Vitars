@@ -126,8 +126,9 @@ pub(super) fn lock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, try_lock: bool)
     // guest code took it, and did the other thread take the same one" always is. Traced on the
     // `vitars::sema` target alongside the semaphores and event flags, which carried every
     // other blocking primitive EXCEPT the mutexes - so a run asking what serialises two threads
-    // saw everything but the answer.
-    let lr = format_args!("{:#010x}", ctx.regs[14]).to_string();
+    // saw everything but the answer. Formatted inside each trace
+    // call, never before it: a `String` built here was allocated on
+    // every dispatched lock, traced or not.
     if st.mutex_lock_overflows(ctx, id, count) {
         ctx.ret(SCE_KERNEL_ERROR_MUTEX_LOCK_OVF);
         return SvcOutcome::Continue;
@@ -135,7 +136,7 @@ pub(super) fn lock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, try_lock: bool)
     if (try_lock || timeout_us == Some(0)) && st.mutex_contended(ctx, id) {
         tracing::trace!(
             target: "vitars::sema",
-            id, thread = st.current_thread(), lr, "mutex TRYLOCK refused"
+            id, thread = st.current_thread(), lr = format_args!("{:#010x}", ctx.regs[14]), "mutex TRYLOCK refused"
         );
         ctx.ret(ERR_MUTEX_FAILED_TO_OWN);
         return SvcOutcome::Continue;
@@ -145,13 +146,13 @@ pub(super) fn lock_mutex(ctx: &mut GuestCtx, st: &mut VitaState, try_lock: bool)
     if st.mutex_lock_timed(ctx, id, count, timeout_us.filter(|&us| us != 0)) {
         tracing::trace!(
             target: "vitars::sema",
-            id, thread = st.current_thread(), lr, try_lock, "mutex lock acquired"
+            id, thread = st.current_thread(), lr = format_args!("{:#010x}", ctx.regs[14]), try_lock, "mutex lock acquired"
         );
         SvcOutcome::Continue
     } else {
         tracing::trace!(
             target: "vitars::sema",
-            id, thread = st.current_thread(), lr, "mutex lock BLOCK"
+            id, thread = st.current_thread(), lr = format_args!("{:#010x}", ctx.regs[14]), "mutex lock BLOCK"
         );
         SvcOutcome::Block
     }

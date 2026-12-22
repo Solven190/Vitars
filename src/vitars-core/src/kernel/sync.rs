@@ -501,6 +501,21 @@ pub(super) struct SyncObjects {
     closed_creating: Vec<i32>,
 }
 
+
+/// The index of `uid` in a UID-sorted table (see the UID tables note
+/// in [`SyncObjects`]), or `None` when no record carries it.
+fn uid_index<T>(table: &[T], uid: i32, key: impl Fn(&T) -> i32) -> Option<usize> {
+    table.binary_search_by_key(&uid, key).ok()
+}
+
+/// Insert `rec` keeping `table` sorted by its UID key. Creation is
+/// rare next to the lookups this serves, and with monotonic UIDs the
+/// insertion point is the end, so this is an append in production.
+fn insert_sorted<T>(table: &mut Vec<T>, rec: T, key: impl Fn(&T) -> i32) {
+    let at = table.partition_point(|r| key(r) <= key(&rec));
+    table.insert(at, rec);
+}
+
 impl SyncObjects {
     /// `SCE_KERNEL_RW_LOCK_ATTR_RECURSIVE`. vitasdk names no RW-lock attribute bits; this is the
     /// mutex family's `SCE_KERNEL_MUTEX_ATTR_RECURSIVE`, which the kernel's attribute words share.
@@ -516,20 +531,90 @@ impl SyncObjects {
     /// exactly this bit and uses each as a one-shot wake between a producer and one waiter.
     pub(super) const SIMPLE_EVENT_AUTO_RESET: u32 = 0x100;
 
+
+    // UID tables
+    //
+    // Every table keyed by a kernel UID - semaphores, mutexes, conds,
+    // rwlocks, event flags, opened-UID aliases, and the closed-creating
+    // set - is kept sorted by that UID, and creation inserts at the
+    // sorted position. Production UIDs are handed out monotonically, so
+    // the insertion is an append there; keeping the invariant at
+    // creation rather than resting on the allocator is what lets every
+    // lookup below binary-search instead of scanning. A dispatched sync
+    // call used to walk its table once per question it asked (exists,
+    // recursive, owner, depth, the take itself), so its cost grew with
+    // every object the title had ever created; measured on the bench
+    // harness, lock+unlock of the last of 200 mutexes cost five times
+    // the same pair on the only mutex. Deletion removes one record and
+    // keeps the rest sorted. Name lookups (`*_by_name`, at open time
+    // only) still scan, as do the work-address-keyed lightweight tables.
+
+    fn sema_index(&self, uid: i32) -> Option<usize> {
+        uid_index(&self.semaphores, uid, |s| s.uid)
+    }
+    fn sema_rec(&self, uid: i32) -> Option<&SemaRec> {
+        self.sema_index(uid).map(|i| &self.semaphores[i])
+    }
+    fn sema_rec_mut(&mut self, uid: i32) -> Option<&mut SemaRec> {
+        let i = self.sema_index(uid)?;
+        Some(&mut self.semaphores[i])
+    }
+    fn mutex_index(&self, uid: i32) -> Option<usize> {
+        uid_index(&self.mutexes, uid, |m| m.uid)
+    }
+    fn mutex_rec(&self, uid: i32) -> Option<&MutexRec> {
+        self.mutex_index(uid).map(|i| &self.mutexes[i])
+    }
+    fn mutex_rec_mut(&mut self, uid: i32) -> Option<&mut MutexRec> {
+        let i = self.mutex_index(uid)?;
+        Some(&mut self.mutexes[i])
+    }
+    fn cond_index(&self, uid: i32) -> Option<usize> {
+        uid_index(&self.conds, uid, |c| c.uid)
+    }
+    fn cond_rec(&self, uid: i32) -> Option<&CondRec> {
+        self.cond_index(uid).map(|i| &self.conds[i])
+    }
+    fn cond_rec_mut(&mut self, uid: i32) -> Option<&mut CondRec> {
+        let i = self.cond_index(uid)?;
+        Some(&mut self.conds[i])
+    }
+    fn rwlock_index(&self, uid: i32) -> Option<usize> {
+        uid_index(&self.rwlocks, uid, |l| l.uid)
+    }
+    fn rwlock_rec(&self, uid: i32) -> Option<&RwLockRec> {
+        self.rwlock_index(uid).map(|i| &self.rwlocks[i])
+    }
+    fn rwlock_rec_mut(&mut self, uid: i32) -> Option<&mut RwLockRec> {
+        let i = self.rwlock_index(uid)?;
+        Some(&mut self.rwlocks[i])
+    }
+    fn evf_index(&self, uid: i32) -> Option<usize> {
+        uid_index(&self.event_flags, uid, |&(u, _)| u)
+    }
+    fn evf_rec(&self, uid: i32) -> Option<&(i32, u32)> {
+        self.evf_index(uid).map(|i| &self.event_flags[i])
+    }
+    fn evf_rec_mut(&mut self, uid: i32) -> Option<&mut (i32, u32)> {
+        let i = self.evf_index(uid)?;
+        Some(&mut self.event_flags[i])
+    }
+    fn alias_index(&self, uid: i32) -> Option<usize> {
+        uid_index(&self.uid_aliases, uid, |&(alias, _)| alias)
+    }
+
     // UID references
 
     /// The creating uid an opened `uid` names; any other uid is itself.
     pub(super) fn resolve_uid(&self, uid: i32) -> i32 {
-        self.uid_aliases
-            .iter()
-            .find(|(alias, _)| *alias == uid)
-            .map_or(uid, |(_, canonical)| *canonical)
+        self.alias_index(uid)
+            .map_or(uid, |i| self.uid_aliases[i].1)
     }
 
     /// A guest-supplied uid as the object it names, or -1 when it is a
     /// creating uid already deleted under its opened UIDs.
     pub(super) fn guest_uid(&self, uid: i32) -> i32 {
-        if self.closed_creating.contains(&uid) {
+        if self.closed_creating.binary_search(&uid).is_ok() {
             -1
         } else {
             self.resolve_uid(uid)
@@ -539,7 +624,7 @@ impl SyncObjects {
     /// The opened attribute bit `uid` contributes to an info report: set
     /// for an opened UID, clear for the creating one.
     fn uid_attr(&self, uid: i32) -> u32 {
-        if self.uid_aliases.iter().any(|(alias, _)| *alias == uid) {
+        if self.alias_index(uid).is_some() {
             UID_ATTR_OPENED
         } else {
             0
@@ -549,35 +634,35 @@ impl SyncObjects {
     /// Whether `uid` is an opened UID. Delete ends the creating UID and
     /// close ends an opened one; each refuses the other kind.
     pub(super) fn is_opened_uid(&self, uid: i32) -> bool {
-        self.uid_aliases.iter().any(|(alias, _)| *alias == uid)
+        self.alias_index(uid).is_some()
     }
 
     /// Whether `uid` is a creating UID still live: not opened, and not
     /// already deleted under its opened UIDs.
     pub(super) fn is_creator_uid(&self, uid: i32) -> bool {
-        !self.is_opened_uid(uid) && !self.closed_creating.contains(&uid)
+        !self.is_opened_uid(uid) && !self.closed_creating.binary_search(&uid).is_ok()
     }
 
     /// Record `alias` as an opened UID of the object created as `canonical`.
     pub(super) fn register_alias(&mut self, canonical: i32, alias: i32) {
-        self.uid_aliases.push((alias, canonical));
+        insert_sorted(&mut self.uid_aliases, (alias, canonical), |&(a, _)| a);
     }
 
     /// Release the one reference `uid` is: `(creating uid, was it the last)`.
     /// The caller has already verified `uid` names a live object of its
     /// family; `None` when this UID was already ended.
     pub(super) fn take_reference(&mut self, uid: i32) -> Option<(i32, bool)> {
-        if let Some(idx) = self.uid_aliases.iter().position(|(alias, _)| *alias == uid) {
+        if let Some(idx) = self.alias_index(uid) {
             let (_, canonical) = self.uid_aliases.remove(idx);
             let last = !self.uid_aliases.iter().any(|(_, c)| *c == canonical)
-                && self.closed_creating.contains(&canonical);
+                && self.closed_creating.binary_search(&canonical).is_ok();
             return Some((canonical, last));
         }
-        if self.closed_creating.contains(&uid) {
+        if self.closed_creating.binary_search(&uid).is_ok() {
             return None;
         }
         if self.uid_aliases.iter().any(|(_, c)| *c == uid) {
-            self.closed_creating.push(uid);
+            insert_sorted(&mut self.closed_creating, uid, |&c| c);
             Some((uid, false))
         } else {
             Some((uid, true))
@@ -593,19 +678,23 @@ impl SyncObjects {
     // semaphores
 
     pub(super) fn create_sema(&mut self, uid: i32, name: &str, attr: u32, init: i32, max: i32) {
-        self.semaphores.push(SemaRec {
-            uid,
-            name: name.to_string(),
-            attr,
-            init,
-            max,
-            count: init,
-        });
+        insert_sorted(
+            &mut self.semaphores,
+            SemaRec {
+                uid,
+                name: name.to_string(),
+                attr,
+                init,
+                max,
+                count: init,
+            },
+            |s| s.uid,
+        );
     }
 
     pub(super) fn sema_exists(&self, uid: i32) -> bool {
         let uid = self.resolve_uid(uid);
-        self.semaphores.iter().any(|s| s.uid == uid)
+        self.sema_index(uid).is_some()
     }
 
     pub(super) fn sema_by_name(&self, name: &str) -> Option<i32> {
@@ -621,7 +710,7 @@ impl SyncObjects {
     pub(super) fn sema_info(&self, uid: i32) -> Option<(&str, u32, i32, i32, i32, i32)> {
         let opened = self.uid_attr(uid);
         let uid = self.resolve_uid(uid);
-        let s = self.semaphores.iter().find(|s| s.uid == uid)?;
+        let s = self.sema_rec(uid)?;
         let waiting = self.sema_waiters.iter().filter(|w| w.uid == uid).count() as i32;
         Some((
             s.name.as_str(),
@@ -635,13 +724,13 @@ impl SyncObjects {
 
     pub(super) fn sema_signal_overflows(&self, uid: i32, n: i32) -> Option<bool> {
         let uid = self.resolve_uid(uid);
-        let s = self.semaphores.iter().find(|s| s.uid == uid)?;
+        let s = self.sema_rec(uid)?;
         Some(s.count.saturating_add(n) > s.max)
     }
 
     pub(super) fn sema_try_acquire(&mut self, uid: i32, need: i32) -> bool {
         let uid = self.resolve_uid(uid);
-        if let Some(s) = self.semaphores.iter_mut().find(|s| s.uid == uid)
+        if let Some(s) = self.sema_rec_mut(uid)
             && s.count >= need
         {
             s.count -= need;
@@ -652,14 +741,14 @@ impl SyncObjects {
 
     pub(super) fn sema_wait(&mut self, uid: i32, n: i32) {
         let uid = self.resolve_uid(uid);
-        if let Some(s) = self.semaphores.iter_mut().find(|s| s.uid == uid) {
+        if let Some(s) = self.sema_rec_mut(uid) {
             s.count = (s.count - n).max(0);
         }
     }
 
     pub(super) fn sema_signal(&mut self, uid: i32, n: i32) {
         let uid = self.resolve_uid(uid);
-        if let Some(s) = self.semaphores.iter_mut().find(|s| s.uid == uid) {
+        if let Some(s) = self.sema_rec_mut(uid) {
             s.count += n;
         }
     }
@@ -708,10 +797,7 @@ impl SyncObjects {
         let uid = self.resolve_uid(uid);
         self.sema_signal(uid, n);
         loop {
-            let count = self
-                .semaphores
-                .iter()
-                .find(|s| s.uid == uid)
+            let count = self.sema_rec(uid)
                 .map(|s| s.count)
                 .unwrap_or(0);
             // The first waiter on this semaphore whose need the count can meet.
@@ -732,7 +818,7 @@ impl SyncObjects {
     /// Returns the waiter count, or `None` for an unknown uid.
     pub(super) fn sema_cancel(&mut self, cx: &mut Sched, uid: i32, set_count: i32) -> Option<i32> {
         let uid = self.resolve_uid(uid);
-        let s = self.semaphores.iter_mut().find(|s| s.uid == uid)?;
+        let s = self.sema_rec_mut(uid)?;
         s.count = if set_count < 0 { s.init } else { set_count };
         let mut waiters = Vec::new();
         self.sema_waiters.retain(|w| {
@@ -757,7 +843,7 @@ impl SyncObjects {
     /// `SCE_KERNEL_ERROR_WAIT_DELETE`. `false` for an unknown uid.
     pub(super) fn delete_sema(&mut self, cx: &mut Sched, uid: i32) -> bool {
         let uid = self.resolve_uid(uid);
-        let Some(idx) = self.semaphores.iter().position(|s| s.uid == uid) else {
+        let Some(idx) = self.sema_index(uid) else {
             return false;
         };
         self.semaphores.remove(idx);
@@ -804,9 +890,7 @@ impl SyncObjects {
         if self.mutex_in_table(w, uid) {
             return crate::vita::kmutex::owner(w, self.mutex_table, uid);
         }
-        self.mutexes
-            .iter()
-            .find(|m| m.uid == uid)
+        self.mutex_rec(uid)
             .and_then(|m| m.owner)
     }
 
@@ -820,7 +904,7 @@ impl SyncObjects {
             kmutex::set_count(w, self.mutex_table, uid, n + count);
             return;
         }
-        if let Some(m) = self.mutexes.iter_mut().find(|m| m.uid == uid) {
+        if let Some(m) = self.mutex_rec_mut(uid) {
             m.owner = Some(thid);
             m.count += count;
         }
@@ -831,9 +915,7 @@ impl SyncObjects {
         if self.mutex_in_table(w, uid) {
             return crate::vita::kmutex::count(w, self.mutex_table, uid);
         }
-        self.mutexes
-            .iter()
-            .find(|m| m.uid == uid)
+        self.mutex_rec(uid)
             .map_or(0, |m| m.count)
     }
 
@@ -843,10 +925,7 @@ impl SyncObjects {
         if !self.mutex_in_table(w, uid) {
             return;
         }
-        let n = self
-            .mutexes
-            .iter()
-            .find(|m| m.uid == uid)
+        let n = self.mutex_rec(uid)
             .map_or(0, |m| m.waiters.len());
         crate::vita::kmutex::set_waiters(w, self.mutex_table, uid, n);
     }
@@ -876,7 +955,7 @@ impl SyncObjects {
             crate::vita::kmutex::set_owner(w, self.mutex_table, uid, creator.unwrap());
             crate::vita::kmutex::set_count(w, self.mutex_table, uid, held);
         }
-        self.mutexes.push(MutexRec {
+        insert_sorted(&mut self.mutexes, MutexRec {
             uid,
             name: name.to_string(),
             attr,
@@ -888,7 +967,7 @@ impl SyncObjects {
             },
             count: if in_table { 0 } else { held },
             waiters: Vec::new(),
-        });
+        }, |m| m.uid);
     }
 
     pub(super) fn mutex_info(
@@ -898,7 +977,7 @@ impl SyncObjects {
     ) -> Option<(String, u32, i32, i32, i32, i32)> {
         let opened = self.uid_attr(uid);
         let uid = self.resolve_uid(uid);
-        let m = self.mutexes.iter().find(|m| m.uid == uid)?;
+        let m = self.mutex_rec(uid)?;
         let count = if self.mutex_in_table(w, uid) {
             crate::vita::kmutex::count(w, self.mutex_table, uid)
         } else {
@@ -917,15 +996,13 @@ impl SyncObjects {
 
     pub(super) fn mutex_exists(&self, uid: i32) -> bool {
         let uid = self.resolve_uid(uid);
-        self.mutexes.iter().any(|m| m.uid == uid)
+        self.mutex_index(uid).is_some()
     }
 
     /// Whether mutex `uid` was created with the recursive attribute.
     pub(super) fn mutex_recursive(&self, uid: i32) -> bool {
         let uid = self.resolve_uid(uid);
-        self.mutexes
-            .iter()
-            .find(|m| m.uid == uid)
+        self.mutex_rec(uid)
             .is_some_and(|m| m.attr & SCE_KERNEL_MUTEX_ATTR_RECURSIVE != 0)
     }
 
@@ -956,7 +1033,7 @@ impl SyncObjects {
         uid: i32,
     ) -> bool {
         let uid = self.resolve_uid(uid);
-        let Some(idx) = self.mutexes.iter().position(|m| m.uid == uid) else {
+        let Some(idx) = self.mutex_index(uid) else {
             return false;
         };
         let m = self.mutexes.remove(idx);
@@ -991,7 +1068,7 @@ impl SyncObjects {
         owner: Option<i32>,
     ) -> Option<Result<i32, u32>> {
         let uid = self.resolve_uid(uid);
-        let idx = self.mutexes.iter().position(|m| m.uid == uid)?;
+        let idx = self.mutex_index(uid)?;
         if new_count > 1 && self.mutexes[idx].attr & SCE_KERNEL_MUTEX_ATTR_RECURSIVE == 0 {
             return Some(Err(SCE_KERNEL_ERROR_ILLEGAL_COUNT));
         }
@@ -1010,7 +1087,7 @@ impl SyncObjects {
                 kmutex::set_count(w, self.mutex_table, uid, 0);
             }
             kmutex::set_waiters(w, self.mutex_table, uid, 0);
-        } else if let Some(m) = self.mutexes.iter_mut().find(|m| m.uid == uid) {
+        } else if let Some(m) = self.mutex_rec_mut(uid) {
             match (new_count > 0).then_some(owner).flatten() {
                 Some(owner) => {
                     m.owner = Some(owner);
@@ -1042,7 +1119,7 @@ impl SyncObjects {
         deadline: Option<u64>,
     ) -> bool {
         let uid = self.resolve_uid(uid);
-        if !self.mutexes.iter().any(|m| m.uid == uid) {
+        if !self.mutex_index(uid).is_some() {
             // Unknown mutex: treat as uncontended success.
             return true;
         }
@@ -1056,7 +1133,7 @@ impl SyncObjects {
                 true
             }
             Some(_) => {
-                if let Some(m) = self.mutexes.iter_mut().find(|m| m.uid == uid) {
+                if let Some(m) = self.mutex_rec_mut(uid) {
                     m.waiters.push(MutexWaiter {
                         thid: cur,
                         deadline,
@@ -1086,7 +1163,7 @@ impl SyncObjects {
 
     pub(super) fn mutex_contended(&self, w: &dyn GuestWords, uid: i32, cur: i32) -> bool {
         let uid = self.resolve_uid(uid);
-        if !self.mutexes.iter().any(|m| m.uid == uid) {
+        if !self.mutex_index(uid).is_some() {
             return false;
         }
         matches!(self.mutex_owner(w, uid), Some(o) if o != cur)
@@ -1106,7 +1183,7 @@ impl SyncObjects {
         use crate::vita::kmutex;
         let mut wake = None;
         let in_table = self.mutex_in_table(w, uid);
-        if self.mutexes.iter().any(|m| m.uid == uid) {
+        if self.mutex_index(uid).is_some() {
             if self.mutex_owner(w, uid) != Some(cx.current) {
                 return Err(SCE_KERNEL_ERROR_MUTEX_NOT_OWNED);
             }
@@ -1118,19 +1195,13 @@ impl SyncObjects {
                 kmutex::set_count(w, self.mutex_table, uid, n);
                 n
             } else {
-                let m = self
-                    .mutexes
-                    .iter_mut()
-                    .find(|m| m.uid == uid)
+                let m = self.mutex_rec_mut(uid)
                     .expect("just checked");
                 m.count = (m.count - count).max(0);
                 m.count
             };
             if remaining == 0 {
-                let next = self
-                    .mutexes
-                    .iter_mut()
-                    .find(|m| m.uid == uid)
+                let next = self.mutex_rec_mut(uid)
                     .and_then(|m| {
                         (!m.waiters.is_empty()).then(|| {
                             let waiter = m.waiters.remove(0);
@@ -1144,7 +1215,7 @@ impl SyncObjects {
                         // Republish even with nobody to hand to: a timed waiter may
                         // have expired out of the queue since the count was written.
                         self.mutex_publish_waiters(w, uid);
-                        if !in_table && let Some(m) = self.mutexes.iter_mut().find(|m| m.uid == uid)
+                        if !in_table && let Some(m) = self.mutex_rec_mut(uid)
                         {
                             m.owner = None;
                         }
@@ -1176,12 +1247,12 @@ impl SyncObjects {
     /// just wakes the thread.
     fn mutex_acquire_for(&mut self, cx: &mut Sched, w: &mut dyn GuestWords, uid: i32, thid: i32) {
         let mut wake = true;
-        if self.mutexes.iter().any(|m| m.uid == uid) {
+        if self.mutex_index(uid).is_some() {
             match self.mutex_owner(w, uid) {
                 None => self.mutex_take(w, uid, thid, 1),
                 Some(o) if o == thid => self.mutex_take(w, uid, thid, 1),
                 Some(_) => {
-                    if let Some(m) = self.mutexes.iter_mut().find(|m| m.uid == uid) {
+                    if let Some(m) = self.mutex_rec_mut(uid) {
                         m.waiters.push(MutexWaiter {
                             thid,
                             deadline: None,
@@ -1201,20 +1272,24 @@ impl SyncObjects {
     // reader/writer locks
 
     pub(super) fn create_rwlock(&mut self, uid: i32, name: &str, attr: u32) {
-        self.rwlocks.push(RwLockRec {
-            uid,
-            name: name.to_string(),
-            attr,
-            writer: None,
-            write_count: 0,
-            readers: Vec::new(),
-            waiters: Vec::new(),
-        });
+        insert_sorted(
+            &mut self.rwlocks,
+            RwLockRec {
+                uid,
+                name: name.to_string(),
+                attr,
+                writer: None,
+                write_count: 0,
+                readers: Vec::new(),
+                waiters: Vec::new(),
+            },
+            |l| l.uid,
+        );
     }
 
     pub(super) fn delete_rwlock(&mut self, cx: &mut Sched, uid: i32) -> bool {
         let uid = self.resolve_uid(uid);
-        let Some(idx) = self.rwlocks.iter().position(|l| l.uid == uid) else {
+        let Some(idx) = self.rwlock_index(uid) else {
             return false;
         };
         let l = self.rwlocks.remove(idx);
@@ -1236,7 +1311,7 @@ impl SyncObjects {
             || self.mutex_exists(uid)
             || self.cond_exists(uid)
             || self.evf_exists(uid)
-            || self.rwlocks.iter().any(|l| l.uid == uid)
+            || self.rwlock_index(uid).is_some()
             || self.msg_pipe_params.contains_key(&uid)
     }
 
@@ -1259,7 +1334,7 @@ impl SyncObjects {
         owner: Option<i32>,
     ) -> Option<Result<(u32, u32), u32>> {
         let uid = self.resolve_uid(uid);
-        let Some(idx) = self.rwlocks.iter().position(|l| l.uid == uid) else {
+        let Some(idx) = self.rwlock_index(uid) else {
             return (flag as u32 > 1 && self.sync_object_exists(uid))
                 .then_some(Err(SCE_KERNEL_ERROR_INVALID_FLAGS));
         };
@@ -1299,7 +1374,7 @@ impl SyncObjects {
 
     pub(super) fn rwlock_try(&mut self, uid: i32, write: bool, cur: i32) -> RwLockResult {
         let uid = self.resolve_uid(uid);
-        let Some(l) = self.rwlocks.iter_mut().find(|l| l.uid == uid) else {
+        let Some(l) = self.rwlock_rec_mut(uid) else {
             return RwLockResult::Unknown;
         };
         let recursive = l.attr & Self::RWLOCK_ATTR_RECURSIVE != 0;
@@ -1343,7 +1418,7 @@ impl SyncObjects {
     pub(super) fn rwlock_info(&self, uid: i32) -> Option<(&str, u32, u32, i32, u32, u32)> {
         let opened = self.uid_attr(uid);
         let uid = self.resolve_uid(uid);
-        let l = self.rwlocks.iter().find(|l| l.uid == uid)?;
+        let l = self.rwlock_rec(uid)?;
         let count = match l.writer {
             Some(_) => l.write_count,
             None => l.readers.iter().map(|&(_, n)| n).sum(),
@@ -1362,7 +1437,7 @@ impl SyncObjects {
 
     pub(super) fn rwlock_block(&mut self, uid: i32, write: bool, thid: i32, deadline: Option<u64>) {
         let uid = self.resolve_uid(uid);
-        if let Some(l) = self.rwlocks.iter_mut().find(|l| l.uid == uid) {
+        if let Some(l) = self.rwlock_rec_mut(uid) {
             l.waiters.push(RwWaiter {
                 thid,
                 write,
@@ -1374,7 +1449,7 @@ impl SyncObjects {
     pub(super) fn rwlock_unlock(&mut self, cx: &mut Sched, uid: i32, write: bool) -> RwLockResult {
         let uid = self.resolve_uid(uid);
         let cur = cx.current;
-        let Some(l) = self.rwlocks.iter_mut().find(|l| l.uid == uid) else {
+        let Some(l) = self.rwlock_rec_mut(uid) else {
             return RwLockResult::Unknown;
         };
         if write {
@@ -1404,7 +1479,7 @@ impl SyncObjects {
     /// that arrived after it.
     fn rwlock_grant(&mut self, cx: &mut Sched, uid: i32) {
         let mut woken = Vec::new();
-        if let Some(l) = self.rwlocks.iter_mut().find(|l| l.uid == uid) {
+        if let Some(l) = self.rwlock_rec_mut(uid) {
             while let Some(w) = l.waiters.first() {
                 if l.writer.is_some() {
                     break;
@@ -1806,18 +1881,22 @@ impl SyncObjects {
 
     pub(super) fn create_cond(&mut self, uid: i32, name: &str, attr: u32, mutex_uid: i32) {
         let mutex_uid = self.resolve_uid(mutex_uid);
-        self.conds.push(CondRec {
-            uid,
-            name: name.to_string(),
-            attr,
-            mutex: mutex_uid,
-            waiters: Vec::new(),
-        });
+        insert_sorted(
+            &mut self.conds,
+            CondRec {
+                uid,
+                name: name.to_string(),
+                attr,
+                mutex: mutex_uid,
+                waiters: Vec::new(),
+            },
+            |c| c.uid,
+        );
     }
 
     pub(super) fn cond_exists(&self, uid: i32) -> bool {
         let uid = self.resolve_uid(uid);
-        self.conds.iter().any(|c| c.uid == uid)
+        self.cond_index(uid).is_some()
     }
 
     pub(super) fn cond_by_name(&self, name: &str) -> Option<i32> {
@@ -1833,7 +1912,7 @@ impl SyncObjects {
     // Cond info fields
     pub(super) fn cond_info(&self, uid: i32) -> Option<(&str, u32, i32, i32)> {
         let uid = self.resolve_uid(uid);
-        let c = self.conds.iter().find(|c| c.uid == uid)?;
+        let c = self.cond_rec(uid)?;
         Some((c.name.as_str(), c.attr, c.mutex, c.waiters.len() as i32))
     }
 
@@ -1847,7 +1926,7 @@ impl SyncObjects {
         timeout_addr: u32,
     ) {
         let uid = self.resolve_uid(uid);
-        let Some(mutex) = self.conds.iter().find(|c| c.uid == uid).map(|c| c.mutex) else {
+        let Some(mutex) = self.cond_rec(uid).map(|c| c.mutex) else {
             return;
         };
         let _ = self.mutex_unlock(cx, w, mutex, 1);
@@ -1864,7 +1943,7 @@ impl SyncObjects {
         callback: bool,
         timeout_addr: u32,
     ) {
-        if let Some(c) = self.conds.iter_mut().find(|c| c.uid == uid) {
+        if let Some(c) = self.cond_rec_mut(uid) {
             c.waiters.push(CondWaiter {
                 thid,
                 deadline,
@@ -1877,7 +1956,7 @@ impl SyncObjects {
     /// Reinsert a cond waiter at its old queue index (delivery rollback).
     pub(super) fn cond_reinsert(&mut self, thid: i32, index: usize, parked: CbParked) {
         if let CbParked::Cond { uid, timeout_addr, deadline, .. } = parked
-            && let Some(c) = self.conds.iter_mut().find(|c| c.uid == uid)
+            && let Some(c) = self.cond_rec_mut(uid)
         {
             let index = index.min(c.waiters.len());
             c.waiters.insert(index, CondWaiter {
@@ -1899,7 +1978,7 @@ impl SyncObjects {
     ) {
         let uid = self.resolve_uid(uid);
         let (mutex, woken) = {
-            let Some(c) = self.conds.iter_mut().find(|c| c.uid == uid) else {
+            let Some(c) = self.cond_rec_mut(uid) else {
                 return;
             };
             let woken: Vec<CondWaiter> = if all {
@@ -1928,7 +2007,7 @@ impl SyncObjects {
         target: i32,
     ) {
         let uid = self.resolve_uid(uid);
-        let Some(c) = self.conds.iter_mut().find(|c| c.uid == uid) else {
+        let Some(c) = self.cond_rec_mut(uid) else {
             return;
         };
         let Some(pos) = c.waiters.iter().position(|waiter| waiter.thid == target) else {
@@ -1950,7 +2029,7 @@ impl SyncObjects {
         uid: i32,
     ) -> bool {
         let uid = self.resolve_uid(uid);
-        let Some(idx) = self.conds.iter().position(|c| c.uid == uid) else {
+        let Some(idx) = self.cond_index(uid) else {
             return false;
         };
         let c = self.conds.remove(idx);
@@ -2113,7 +2192,7 @@ impl SyncObjects {
     // event flags and simple events
 
     pub(super) fn create_event_flag(&mut self, uid: i32, init: u32) {
-        self.event_flags.push((uid, init));
+        insert_sorted(&mut self.event_flags, (uid, init), |&(u, _)| u);
     }
 
     pub(super) fn name_event_flag(&mut self, uid: i32, name: &str) {
@@ -2131,7 +2210,7 @@ impl SyncObjects {
     pub(super) fn event_flag_info(&self, uid: i32) -> Option<(u32, u32, u32, u32)> {
         let opened = self.uid_attr(uid);
         let uid = self.resolve_uid(uid);
-        let &(_, current) = self.event_flags.iter().find(|(u, _)| *u == uid)?;
+        let &(_, current) = self.evf_rec(uid)?;
         let (attr, init) = self.event_flag_params.get(&uid).copied().unwrap_or((0, 0));
         let waiters = self.evf_waiters.iter().filter(|w| w.uid == uid).count() as u32;
         Some((attr | opened, init, current, waiters))
@@ -2160,7 +2239,7 @@ impl SyncObjects {
 
     pub(super) fn event_set(&mut self, uid: i32, bits: u32) {
         let uid = self.resolve_uid(uid);
-        if let Some((_, p)) = self.event_flags.iter_mut().find(|(u, _)| *u == uid) {
+        if let Some((_, p)) = self.evf_rec_mut(uid) {
             *p |= bits;
         }
     }
@@ -2176,12 +2255,12 @@ impl SyncObjects {
 
     pub(super) fn evf_exists(&self, uid: i32) -> bool {
         let uid = self.resolve_uid(uid);
-        self.event_flags.iter().any(|(u, _)| *u == uid)
+        self.evf_index(uid).is_some()
     }
 
     pub(super) fn evf_try_wait(&mut self, uid: i32, bits: u32, mode: u32) -> Option<u32> {
         let uid = self.resolve_uid(uid);
-        let (_, p) = self.event_flags.iter_mut().find(|(u, _)| *u == uid)?;
+        let (_, p) = self.evf_rec_mut(uid)?;
         if !Self::evf_satisfied(*p, bits, mode) {
             return None;
         }
@@ -2337,7 +2416,7 @@ impl SyncObjects {
     /// Take thread `thid`'s parked cond wait on `uid` specifically.
     pub(super) fn take_cb_cond_waiter(&mut self, thid: i32, uid: i32) -> Option<CbParked> {
         let uid = self.resolve_uid(uid);
-        let c = self.conds.iter_mut().find(|c| c.uid == uid)?;
+        let c = self.cond_rec_mut(uid)?;
         let idx = c
             .waiters
             .iter()
@@ -2387,10 +2466,7 @@ impl SyncObjects {
     /// count can satisfy stands ahead of this wait.
     pub(super) fn sema_cb_try_resume(&mut self, uid: i32, need: i32) -> bool {
         let uid = self.resolve_uid(uid);
-        let count = self
-            .semaphores
-            .iter()
-            .find(|s| s.uid == uid)
+        let count = self.sema_rec(uid)
             .map(|s| s.count)
             .unwrap_or(0);
         if count < need
@@ -2442,7 +2518,7 @@ impl SyncObjects {
 
     pub(super) fn event_clear(&mut self, uid: i32, bits: u32) {
         let uid = self.resolve_uid(uid);
-        if let Some((_, p)) = self.event_flags.iter_mut().find(|(u, _)| *u == uid) {
+        if let Some((_, p)) = self.evf_rec_mut(uid) {
             *p &= bits;
         }
     }
@@ -2553,7 +2629,7 @@ impl SyncObjects {
         if !self.evf_exists(uid) || self.simple_events.contains_key(&uid) {
             return None;
         }
-        if let Some((_, p)) = self.event_flags.iter_mut().find(|(u, _)| *u == uid) {
+        if let Some((_, p)) = self.evf_rec_mut(uid) {
             *p = set_pattern;
         }
         let waiters = self.take_evf_waiters(uid);
@@ -3166,5 +3242,85 @@ impl SyncObjects {
             "lwcond->mutex bindings (cond_work, mutex_work): {:x?}",
             self.lwcond_mutex
         );
+    }
+}
+
+#[cfg(test)]
+mod uid_table_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Words(BTreeMap<u32, u32>);
+
+    impl GuestWords for Words {
+        fn word(&self, addr: u32) -> u32 {
+            self.0.get(&addr).copied().unwrap_or(0)
+        }
+        fn set_word(&mut self, addr: u32, value: u32) {
+            self.0.insert(addr, value);
+        }
+    }
+
+    // The uid tables are binary-searched on every dispatched sync
+    // call, so creation must keep each one sorted by uid even when
+    // uids arrive out of order, and every lookup must still name
+    // exactly the object a linear scan would have found.
+    #[test]
+    fn uid_tables_stay_sorted_and_lookups_stay_exact() {
+        let mut sync = SyncObjects::default();
+        let mut words = Words::default();
+        // Deliberately out of order, with gaps: production uids are
+        // monotonic, but the invariant must not rest on that.
+        let uids = [0x410, 0x108, 0x2f0, 0x109, 0x900, 0x10a];
+        for &uid in &uids {
+            sync.create_sema(uid, "s", 0, 1, 4);
+            sync.create_mutex(&mut words, uid + 1, "m", 0x02, 0, None);
+            sync.create_cond(uid + 2, "c", 0, uid + 1);
+            sync.create_rwlock(uid + 3, "r", 0);
+            sync.create_event_flag(uid + 4, 0);
+        }
+        let sorted = |v: &[i32]| v.windows(2).all(|w| w[0] < w[1]);
+        assert!(sorted(
+            &sync.semaphores.iter().map(|s| s.uid).collect::<Vec<_>>()
+        ));
+        assert!(sorted(
+            &sync.mutexes.iter().map(|m| m.uid).collect::<Vec<_>>()
+        ));
+        assert!(sorted(&sync.conds.iter().map(|c| c.uid).collect::<Vec<_>>()));
+        assert!(sorted(
+            &sync.rwlocks.iter().map(|l| l.uid).collect::<Vec<_>>()
+        ));
+        assert!(sorted(
+            &sync.event_flags.iter().map(|&(u, _)| u).collect::<Vec<_>>()
+        ));
+
+        for &uid in &uids {
+            assert!(sync.sema_exists(uid), "sema {uid:#x}");
+            assert!(sync.mutex_exists(uid + 1), "mutex {:#x}", uid + 1);
+            assert!(sync.mutex_recursive(uid + 1));
+            assert!(sync.cond_exists(uid + 2), "cond {:#x}", uid + 2);
+            assert!(!sync.sema_exists(uid + 5));
+            assert!(!sync.mutex_exists(uid + 5));
+            // Each semaphore's own count moves, nobody else's.
+            assert!(sync.sema_try_acquire(uid, 1));
+            assert!(!sync.sema_try_acquire(uid, 1));
+            sync.sema_signal(uid, 1);
+            assert!(sync.sema_try_acquire(uid, 1));
+        }
+
+        // An opened alias resolves to its creating uid, and a
+        // deleted creating uid stops naming the object while the
+        // alias still does.
+        sync.register_alias(uids[0], 0x777);
+        assert_eq!(sync.resolve_uid(0x777), uids[0]);
+        assert!(sync.sema_exists(0x777));
+        let (canonical, last) = sync.take_reference(uids[0]).expect("a live reference");
+        assert_eq!((canonical, last), (uids[0], false));
+        assert_eq!(sync.guest_uid(uids[0]), -1);
+        assert_eq!(sync.guest_uid(0x777), uids[0]);
+        let (canonical, last) = sync.take_reference(0x777).expect("the alias reference");
+        assert_eq!((canonical, last), (uids[0], true));
+        assert_eq!(sync.resolve_uid(0x777), 0x777);
     }
 }
