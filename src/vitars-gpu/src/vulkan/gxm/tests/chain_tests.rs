@@ -601,6 +601,78 @@ fn mixed_reader() -> RenderScene {
     reader
 }
 
+/// The shrunk mixed tail with a caller-spelled writer:
+/// a green 16x4 colour surface at 0x1000 ending at
+/// 0x1100, the writer's plane there, and a 16x1 reader
+/// four bytes into the colour's last row, so its last
+/// texel is the plane's first four guest bytes.
+fn mixed_tail_chain(writer: RenderScene) -> [RenderScene; 3] {
+    let mut quad = draw([0.0, 1.0, 0.0, 1.0]);
+    quad.viewport = [8.0, 8.0, 2.0, -2.0, 0.5, 0.5];
+    quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+    let mut colour = scene(vec![quad]);
+    {
+        let target = colour.target.as_mut().expect("target");
+        target.data_addr = 0x1000;
+        target.width = 16;
+        target.height = 4;
+        target.stride_px = 16;
+    }
+    let mut reader = mixed_reader();
+    {
+        let tex =
+            &mut Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x10c4;
+        tex.height = 1;
+        tex.base_format = 0x0c;
+        tex.texel = TexelSeam::Rgba8;
+        tex.rgba = Texels::ready(vec![0; 16 * 4]);
+    }
+    [colour, writer, reader]
+}
+
+/// The mixed tail scaled past the old patch bound: a
+/// green 2048x8 colour surface at 0x1_0000 ending at
+/// 0x2_0000, a D16 plane there, and a 4096x1 reader
+/// four bytes into the colour's last row, so 8196 of
+/// its guest bytes are the plane's.
+fn mixed_large_patch_chain() -> [RenderScene; 3] {
+    let mut quad = draw([0.0, 1.0, 0.0, 1.0]);
+    quad.viewport = [1024.0, 1024.0, 4.0, -4.0, 0.5, 0.5];
+    quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+    let mut colour = scene(vec![quad]);
+    {
+        let target = colour.target.as_mut().expect("target");
+        target.data_addr = 0x1_0000;
+        target.width = 2048;
+        target.height = 8;
+        target.stride_px = 2048;
+    }
+    let mut writer_draw = draw([1.0, 0.0, 0.0, 1.0]);
+    writer_draw.viewport = [2048.0, 2048.0, 4.0, -4.0, 0.5, 0.5];
+    writer_draw.gxp.as_mut().expect("gxp").viewport = writer_draw.viewport;
+    let mut writer = scene(vec![writer_draw]);
+    writer.target = None;
+    writer.depth_addr = 0x2_0000;
+    writer.stencil_addr = 0;
+    writer.depth_extent = Some((4096, 8));
+    writer.zls_control = 0x0244_4000 | 0x4;
+    let mut reader = mixed_reader();
+    reader.target.as_mut().expect("target").data_addr = 0x4_0000;
+    {
+        let tex =
+            &mut Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1_e004;
+        tex.width = 4096;
+        tex.height = 1;
+        tex.base_format = 0x0c;
+        tex.texel = TexelSeam::Rgba8;
+        tex.row_bytes = 4096 * 4;
+        tex.rgba = Texels::ready(vec![0; 4096 * 4]);
+    }
+    [colour, writer, reader]
+}
+
 #[test]
 fn mixed_colour_depth_tail_is_exact() {
     let chain = |zls: u32| [mixed_colour(0x1000), mixed_depth(zls), mixed_reader()];
@@ -1448,6 +1520,212 @@ fn mixed_tail_converts_and_patches_on_gpu() {
     }
 }
 
+/// The packed S8D24 tail on the GPU whole: the patch
+/// loads both aspects of the retained image and spells
+/// the guest word as the CPU crossing does - stencil
+/// 0xa5 over the 24-bit depth window 0.5 quantises to,
+/// bytes [0, 0, 128, 0xa5] - with no materialisation
+/// and no CPU reconstruction, linear and tiled alike.
+#[test]
+fn mixed_s8d24_tail_patches_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    for zls in [0x0126_6000 | 0x4, 0x0126_6000 | 0x0001_1000 | 0x4] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut writer = mixed_depth(zls);
+        writer.stencil_clear = 0xa5;
+        let chain = mixed_tail_chain(writer);
+        for round in 0..2 {
+            match renderer
+                .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+                .expect("mixed S8D24 tail chain")
+            {
+                GxmChainOutcome::Drawn(targets) => {
+                    assert_eq!(texel(&targets[1].rgba, 1, 0), [0, 255, 0, 255]);
+                    assert_eq!(texel(&targets[1].rgba, 7, 0), [0, 0, 128, 0xa5]);
+                }
+                GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+                    eprintln!("depth format cannot transfer on this host - skipping");
+                    return;
+                }
+                GxmChainOutcome::Ineligible(reason) => {
+                    panic!("mixed S8D24 tail chain refused: {}", reason.as_str())
+                }
+            }
+            let timing = &renderer.chain_timing;
+            assert_eq!(
+                timing.cpu_distinct, 0,
+                "round {round}: CPU reconstruction ran"
+            );
+            assert_eq!(timing.mat_live, 0, "round {round}: colour materialised");
+            assert_eq!(timing.mat_plane, 0, "round {round}: plane crossed to CPU");
+            assert_eq!(timing.materialisations, 0, "round {round}");
+            assert!(
+                timing.byte_conversions >= 1,
+                "round {round}: no byte conversion"
+            );
+        }
+    }
+}
+
+/// The separate stencil plane's tail on the GPU whole:
+/// a DF32_S8 writer whose stencil plane stands where
+/// the colour surface ends and whose depth plane stands
+/// elsewhere, so the patch group loads the stencil
+/// aspect alone and spells its 0xa5 bytes exact, with
+/// no materialisation, linear and tiled alike.
+#[test]
+fn mixed_stencil_tail_patches_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    for zls in [0x0006_6000 | 0x4, 0x0006_6000 | 0x0001_1000 | 0x4] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut writer = mixed_depth(zls);
+        writer.depth_addr = 0x2000;
+        writer.stencil_addr = 0x1100;
+        writer.stencil_clear = 0xa5;
+        let chain = mixed_tail_chain(writer);
+        for round in 0..2 {
+            match renderer
+                .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+                .expect("mixed stencil tail chain")
+            {
+                GxmChainOutcome::Drawn(targets) => {
+                    assert_eq!(texel(&targets[1].rgba, 1, 0), [0, 255, 0, 255]);
+                    assert_eq!(texel(&targets[1].rgba, 7, 0), [0xa5, 0xa5, 0xa5, 0xa5]);
+                }
+                GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+                    eprintln!("depth format cannot transfer on this host - skipping");
+                    return;
+                }
+                GxmChainOutcome::Ineligible(reason) => {
+                    panic!("mixed stencil tail chain refused: {}", reason.as_str())
+                }
+            }
+            let timing = &renderer.chain_timing;
+            assert_eq!(
+                timing.cpu_distinct, 0,
+                "round {round}: CPU reconstruction ran"
+            );
+            assert_eq!(timing.mat_live, 0, "round {round}: colour materialised");
+            assert_eq!(timing.mat_plane, 0, "round {round}: plane crossed to CPU");
+            assert_eq!(timing.materialisations, 0, "round {round}");
+            assert!(
+                timing.byte_conversions >= 1,
+                "round {round}: no byte conversion"
+            );
+        }
+    }
+}
+
+/// A patch past the old 8192-byte bound on the GPU
+/// whole: 8196 injected D16 guest bytes spell the
+/// reader's plane half exact - window depth 0.5 as
+/// 0x8000 samples - with no materialisation and no
+/// CPU reconstruction.
+#[test]
+fn mixed_large_patch_patches_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let chain = mixed_large_patch_chain();
+    for round in 0..2 {
+        match renderer
+            .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+            .expect("mixed large patch chain")
+        {
+            GxmChainOutcome::Drawn(targets) => {
+                assert_eq!(texel(&targets[1].rgba, 1, 0), [0, 255, 0, 255]);
+                assert_eq!(texel(&targets[1].rgba, 7, 0), [0, 128, 0, 128]);
+            }
+            GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+                eprintln!("depth format cannot transfer on this host - skipping");
+                return;
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("mixed large patch chain refused: {}", reason.as_str())
+            }
+        }
+        let timing = &renderer.chain_timing;
+        assert_eq!(
+            timing.cpu_distinct, 0,
+            "round {round}: CPU reconstruction ran"
+        );
+        assert_eq!(timing.mat_live, 0, "round {round}: colour materialised");
+        assert_eq!(timing.mat_plane, 0, "round {round}: plane crossed to CPU");
+        assert_eq!(timing.materialisations, 0, "round {round}");
+        assert!(
+            timing.byte_conversions >= 1,
+            "round {round}: no byte conversion"
+        );
+    }
+}
+
+/// The patch bound itself: a judged injection of the
+/// mixed plan's whole 64 KiB cap groups for the GPU,
+/// and one byte past it keeps the CPU reconstruction.
+/// The stencil and S8D24 spellings group too, naming
+/// the aspects their shaders load.
+#[test]
+fn plane_patch_groups_cover_stencil_s8d24_and_the_whole_cap() {
+    let reader = mixed_reader();
+    let mut texture = reader.draws[0].gxp.as_ref().expect("gxp").textures[0]
+        .tex
+        .clone();
+    texture.base_format = 0x0c;
+    texture.texel = TexelSeam::Rgba8;
+    texture.width = 16384;
+    texture.height = 1;
+    texture.row_bytes = 16384 * 4;
+    let writer = |guest_format: u32| PlaneWriter {
+        depth_addr: 0x2_0000,
+        stencil_addr: 0x3_0000,
+        width: 32768,
+        height: 4,
+        stride_samples: 32768,
+        guest_format,
+        layout: PlaneLayout::Linear,
+    };
+    let groups = |guest_format: u32, stencil: bool, len: usize| {
+        let plan = MixedPlan {
+            injections: vec![PlaneInjection {
+                writer: writer(guest_format),
+                stencil,
+                segments: vec![(0, 0, len)],
+            }],
+        };
+        plane_patch_groups(&texture, &plan, 0, &mut |_, _| {
+            Some(PlaneSource {
+                image: vk::Image::null(),
+                format: vk::Format::D32_SFLOAT_S8_UINT,
+            })
+        })
+    };
+    // The whole mixed cap patches; past it does not.
+    let whole = groups(0x0244_4000, false, 65536).expect("64 KiB patch groups");
+    assert_eq!(whole.len(), 1);
+    assert_eq!(whole[0].bytes.len(), 65536);
+    assert!(groups(0x0244_4000, false, 65537).is_none());
+    // A separate stencil plane loads the stencil aspect
+    // alone; packed S8D24 loads both.
+    let stencil = groups(0x0006_6000, true, 4).expect("stencil patch groups");
+    assert!(!stencil[0].spec().needs_depth());
+    assert!(stencil[0].spec().needs_stencil());
+    let s8d24 = groups(0x0126_6000, false, 4).expect("S8D24 patch groups");
+    assert!(s8d24[0].spec().needs_depth());
+    assert!(s8d24[0].spec().needs_stencil());
+    // A stencil-only writer's plane groups the same way.
+    let s8 = groups(0x0002_2000, true, 4).expect("S8 patch groups");
+    assert!(!s8[0].spec().needs_depth());
+    assert!(s8[0].spec().needs_stencil());
+}
+
 /// The phone log's mixed shape at full size: a 720x408
 /// raw64 colour surface, a tiled D16 plane where it
 /// ends, and a 1440x408 S8 descriptor four bytes into
@@ -1458,6 +1736,62 @@ fn mixed_tail_converts_and_patches_on_gpu() {
 #[test]
 #[ignore = "bench: run explicitly with --ignored"]
 fn bench_mixed_tail_chain() {
+    bench_mixed_phone_tail(0x0255_50fd, 0, "bench_mixed_tail_chain");
+}
+
+/// The phone shape with a tiled S8D24 writer instead:
+/// the same descriptor tail is the packed word's first
+/// sample, so the CPU reconstruction and the GPU patch
+/// price the stencil-aspect load on the same workload.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_mixed_s8d24_tail_chain() {
+    bench_mixed_phone_tail(0x0137_70fd, 0xa5, "bench_mixed_s8d24_tail_chain");
+}
+
+/// The large patch timed whole-chain: 8196 injected
+/// bytes over a 16 KiB descriptor, so the CPU
+/// reconstruction prices against the GPU patch past
+/// the old bound on the same workload.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_mixed_large_patch_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let chain = mixed_large_patch_chain();
+    let rounds = 100;
+    let mut started = std::time::Instant::now();
+    for round in 0..rounds + 3 {
+        match renderer
+            .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+            .expect("bench chain")
+        {
+            GxmChainOutcome::Drawn(_) => {}
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("bench chain refused: {}", reason.as_str())
+            }
+        }
+        if round == 2 {
+            started = std::time::Instant::now();
+        }
+    }
+    let timing = &renderer.chain_timing;
+    eprintln!(
+        "bench_mixed_large_patch_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
+         cpu_distinct {}, materialisations {}, byte_conversions {}",
+        rounds,
+        started.elapsed().as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1000.0 / rounds as f64,
+        timing.cpu_distinct,
+        timing.materialisations,
+        timing.byte_conversions
+    );
+}
+
+fn bench_mixed_phone_tail(zls: u32, stencil_clear: u8, label: &str) {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else {
         return;
@@ -1480,7 +1814,8 @@ fn bench_mixed_tail_chain() {
     depth_only.depth_addr = 0x10_0000 + 720 * 408 * 8;
     depth_only.stencil_addr = 0;
     depth_only.depth_extent = Some((720, 408));
-    depth_only.zls_control = 0x0255_50fd;
+    depth_only.zls_control = zls;
+    depth_only.stencil_clear = stencil_clear;
     let mut reader = mixed_reader();
     {
         let tex = &mut Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)[0]
@@ -1522,7 +1857,7 @@ fn bench_mixed_tail_chain() {
     let tex_misses = timing.texture_misses;
     let tex_upload_kb = timing.texture_upload_bytes / 1024;
     eprintln!(
-        "bench_mixed_tail_chain: {} rounds in {:.1}ms ({:.2}ms/chain), cpu_distinct {cpu_distinct}, \
+        "{label}: {} rounds in {:.1}ms ({:.2}ms/chain), cpu_distinct {cpu_distinct}, \
          materialisations {materialisations}, byte_conversions {byte_conversions}, \
          tex_misses {tex_misses}, tex_upload_kb {tex_upload_kb}",
         rounds,

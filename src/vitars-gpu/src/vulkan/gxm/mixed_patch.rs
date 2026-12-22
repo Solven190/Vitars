@@ -26,11 +26,15 @@
 
 use super::*;
 
-/// The most guest bytes one descriptor's patch writes.
-/// The mixed plan already caps injections at 64 KiB;
-/// past this bound the CPU reconstruction's per-texel
-/// walk is the cheaper spelling and keeps the binding.
-pub(super) const PLANE_PATCH_MAX_BYTES: usize = 8192;
+/// The most guest bytes one descriptor's patch writes:
+/// the mixed plan's own 64 KiB injection cap whole, so
+/// every judged injection patches where its writer's
+/// image is held. At the cap the entries ride 1 MiB of
+/// arena and the dispatch runs 1024 workgroups, still
+/// writing only the injected bytes where the CPU
+/// reconstruction materialises both surfaces, rebuilds
+/// the descriptor whole and re-uploads it.
+pub(super) const PLANE_PATCH_MAX_BYTES: usize = 65536;
 
 /// The retained depth-stencil image a plane writer left,
 /// named by handle as a colour conversion names its
@@ -132,14 +136,6 @@ pub(super) fn plane_patch_groups(
             continue;
         }
         let writer = injection.writer;
-        // A group loading the stencil aspect - a separate
-        // stencil plane, or the packed S8D24 word - keeps
-        // the CPU reconstruction until a device test pins
-        // the stencil load's byte whole; the depth groups
-        // are the measured crossing and are proven exact.
-        if injection.stencil || writer.guest_format == 0x0126_6000 {
-            return None;
-        }
         let sample = if injection.stencil {
             usize::from(writer.has_stencil_plane())
         } else {
