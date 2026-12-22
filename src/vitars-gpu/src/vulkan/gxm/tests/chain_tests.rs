@@ -457,6 +457,212 @@ fn mixed_colour_depth_tail_is_exact() {
     );
 }
 
+#[test]
+fn mixed_tiled_depth_tail_is_exact_at_the_origin_only() {
+    let chain = |zls: u32| [mixed_colour(0x1000), mixed_depth(zls), mixed_reader()];
+    // The phone writer: D16, TILED type 0x11000,
+    // FORCE_STORE. The descriptor's last texel is the
+    // plane's first four guest bytes, samples (0,0) and
+    // (1,0), so the chain draws; without the store the
+    // mixed reader retains the writer the same way.
+    assert_eq!(chain_shape(&chain(0x0244_4000 | 0x0001_1000 | 0x4)), Ok(()));
+    assert_eq!(chain_shape(&chain(0x0244_4000 | 0x0001_1000)), Ok(()));
+    // A type value neither LINEAR (0) nor TILED
+    // (0x11000) has no established spelling and refuses.
+    for unknown in [0x0000_1000, 0x0001_0000] {
+        assert_eq!(
+            chain_shape(&chain(0x0244_4000 | unknown | 0x4)),
+            Err(IneligibleReason::Texture),
+            "type {unknown:#x}"
+        );
+        assert_eq!(plane_writer(&mixed_depth(0x0244_4000 | unknown | 0x4)), None);
+    }
+    // The substituted last texel is the tiled plane's
+    // first two samples exact, crossed as the origin
+    // range alone.
+    let reader = mixed_reader();
+    let mut slot = LiveColour::new(TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 4,
+        stride_px: 8,
+        format: 0x0100_0000,
+        gamma: false,
+    });
+    slot.standing = true;
+    slot.cpu = Some((0..256u32).map(|at| at as u8).collect::<Vec<u8>>().into());
+    let earlier = [mixed_colour(0x1000), mixed_depth(0x0244_4000 | 0x0001_1000 | 0x4)];
+    let (_, writers) = byte_writers(&earlier, &[true, false], &[true, true], &[false, false]);
+    let (scene_out, _) = substitute_rendered(
+        &reader,
+        &mut [slot],
+        &mut RetainedTargets::new(),
+        &|_| panic!("mixed reconstruction must not materialise"),
+        &mut |_| false,
+        ConvertSupport::default(),
+        &writers,
+        &|request: &PlaneRequest<'_>| {
+            assert_eq!(request.writer.layout, PlaneLayout::Tiled);
+            assert_eq!(
+                request.ranges,
+                [PlaneRange {
+                    stencil: false,
+                    offset: 0,
+                    len: 4,
+                }]
+            );
+            Ok(Some(PlaneBytes {
+                segments: vec![PlaneSegment {
+                    stencil: false,
+                    offset: 0,
+                    // Samples 0x1234 and 0x5678, little-endian.
+                    bytes: vec![0x34, 0x12, 0x78, 0x56],
+                }],
+                copied_bytes: 8,
+            }))
+        },
+    )
+    .expect("tiled mixed sample");
+    let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    let lanes = |at: usize| -> [u16; 4] {
+        tex.rgba[at * 8..at * 8 + 8]
+            .chunks_exact(2)
+            .map(|half| u16::from_le_bytes(half.try_into().expect("half")))
+            .collect::<Vec<u16>>()
+            .try_into()
+            .expect("lanes")
+    };
+    assert_eq!(
+        lanes(62),
+        [-4.0, -3.0, -2.0, -1.0].map(|lane| crate::gxm::f32_to_half(lane / 127.0))
+    );
+    assert_eq!(
+        lanes(63),
+        [52.0, 18.0, 120.0, 86.0].map(|lane| crate::gxm::f32_to_half(lane / 127.0)),
+        "the last texel is samples (0,0) and (1,0) of the tiled plane"
+    );
+    // Past the origin segment the guest offset of a
+    // texel is not established, so the plan refuses: a
+    // tail at samples 30..32, the segment's last two,
+    // injects; a tail crossing its end or standing
+    // wholly past it refuses, unless a later colour
+    // write over the tail answers instead. The writer
+    // is the phone plane's shape: D16 1024x1024 at a
+    // 1024-sample stride, segment 64 guest bytes.
+    let writer = PlaneWriter {
+        depth_addr: 0x1_0000,
+        stencil_addr: 0,
+        width: 1024,
+        height: 1024,
+        stride_samples: 1024,
+        guest_format: 0x0244_4000,
+        layout: PlaneLayout::Tiled,
+    };
+    let plan_at = |desc: u32, colour: u32| {
+        let mut reader = mixed_reader();
+        {
+            let tex = &mut Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)
+                [0]
+            .tex;
+            tex.data_addr = desc;
+            tex.height = 1;
+        }
+        let tex = &reader.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+        let surface = TargetSurface {
+            addr: colour,
+            width: 8,
+            height: 1,
+            stride_px: 8,
+            format: 0x0100_0000,
+            gamma: false,
+        };
+        let writers = [
+            ByteWriter::Plane {
+                ranges: writer.ranges(),
+                writer: Some(writer),
+            },
+            ByteWriter::Colour(0),
+        ];
+        mixed_overlay_plan(tex, &[surface], &writers)
+    };
+    let plan = plan_at(0x1_0000, 0xfffc).expect("segment tail");
+    assert_eq!(plan.injections.len(), 1);
+    assert_eq!(plan.injections[0].segments, [(60, 60, 4)]);
+    assert!(plan_at(0x1_0002, 0xfffe).is_none(), "crossing the segment end");
+    assert!(plan_at(0x1_0004, 0x1_0000).is_none(), "past the segment");
+    let plan = plan_at(0x1_0004, 0x1_0004).expect("later colour over the tail");
+    assert!(plan.injections.iter().all(|held| held.segments.is_empty()));
+    // The provider's rect guard spells the same rule:
+    // origin ranges copy row 0's texels, a range past
+    // the segment refuses instead of naming a texel.
+    let rects = |offset: usize| {
+        plane_copy_rects(
+            &writer,
+            &[PlaneRange {
+                stencil: false,
+                offset,
+                len: 4,
+            }],
+        )
+    };
+    assert_eq!(
+        rects(0),
+        Some(vec![PlaneRect {
+            stencil: false,
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 1,
+        }])
+    );
+    assert_eq!(rects(60).expect("segment end")[0].x, 30);
+    assert_eq!(rects(62), None);
+    assert_eq!(rects(64), None);
+    // A separate stencil plane's segment is 32 bytes:
+    // one byte a sample over the same tile row.
+    let stencil_writer = PlaneWriter {
+        stencil_addr: 0x3_0000,
+        guest_format: 0x0006_6000,
+        ..writer
+    };
+    let stencil_rects = |offset: usize| {
+        plane_copy_rects(
+            &stencil_writer,
+            &[PlaneRange {
+                stencil: true,
+                offset,
+                len: 4,
+            }],
+        )
+    };
+    assert_eq!(stencil_rects(28).expect("stencil segment")[0].x, 28);
+    assert_eq!(stencil_rects(32), None);
+    // Whole-plane paths are unchanged: the depth
+    // writeback still refuses a tiled plane whole, and
+    // an exact U16 sample of it still serves from the
+    // retained image, where the guest layout never
+    // enters.
+    assert!(depth_writeback_plan(&mixed_depth(0x0244_4000 | 0x4), true, 65536).is_some());
+    assert_eq!(
+        depth_writeback_plan(&mixed_depth(0x0244_4000 | 0x0001_1000 | 0x4), true, 65536),
+        None
+    );
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1100;
+        tex.width = 32;
+        tex.height = 4;
+        tex.base_format = 0x09;
+        tex.row_bytes = 64;
+    }
+    let tex = &bound.gxp.as_ref().expect("gxp").textures[0].tex;
+    let spec = exact_depth_sample(tex, &mixed_depth(0x0244_4000 | 0x0001_1000 | 0x4))
+        .expect("exact U16 sample of a tiled plane");
+    assert_eq!(spec.plane, DepthPlane::Depth);
+    assert_eq!(spec.base_format, 0x09);
+}
+
 /// The substituted image is exact texel for texel: the
 /// colour overlay shifted by the descriptor's four
 /// bytes, and the last texel from the plane - a clear
@@ -646,6 +852,7 @@ fn mixed_tail_substitutes_plane_bytes_exactly() {
         height: 4096,
         stride_samples: 32,
         guest_format: 0x0244_4000,
+        layout: PlaneLayout::Linear,
     };
     let writers = [
         ByteWriter::Colour(0),
@@ -675,6 +882,7 @@ fn mixed_mid_plane_intersection_copies_only_its_texels() {
         height: 1024,
         stride_samples: 2048,
         guest_format: 0x0244_4000,
+        layout: PlaneLayout::Linear,
     };
     // Row 512's tight bytes start at
     // 0x10000 + 512 * 4096 = 0x210000; sample 100 sits
@@ -812,45 +1020,49 @@ fn mixed_tail_chain_draws_on_device() {
     let Some(device) = open_device() else {
         return;
     };
-    let mut renderer = GxmSceneRenderer::new(&device);
-    let mut quad = draw([0.0, 1.0, 0.0, 1.0]);
-    quad.viewport = [8.0, 8.0, 2.0, -2.0, 0.5, 0.5];
-    quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
-    let mut colour = scene(vec![quad]);
-    {
-        let target = colour.target.as_mut().expect("target");
-        target.data_addr = 0x1000;
-        target.width = 16;
-        target.height = 4;
-        target.stride_px = 16;
-    }
-    let mut reader = mixed_reader();
-    {
-        let tex = &mut Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)[0]
-            .tex;
-        tex.data_addr = 0x10c4;
-        tex.height = 1;
-        tex.base_format = 0x0c;
-        tex.texel = TexelSeam::Rgba8;
-        tex.rgba = Texels::ready(vec![0; 16 * 4]);
-    }
-    let chain = [colour, mixed_depth(0x0244_4000 | 0x4), reader];
-    match renderer
-        .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
-        .expect("mixed tail chain")
-    {
-        GxmChainOutcome::Drawn(targets) => {
-            assert_eq!(targets.len(), 2, "depth-only pass returns no entry");
-            assert_eq!(texel(&targets[1].rgba, 1, 0), [0, 255, 0, 255]);
-            // The reader's last pixel: the plane tail,
-            // two 0x8000 samples as bytes.
-            assert_eq!(texel(&targets[1].rgba, 7, 0), [0, 128, 0, 128]);
+    // Linear and tiled writers alike: the tail is
+    // the origin segment both spell the same way.
+    for zls in [0x0244_4000 | 0x4, 0x0244_4000 | 0x0001_1000 | 0x4] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut quad = draw([0.0, 1.0, 0.0, 1.0]);
+        quad.viewport = [8.0, 8.0, 2.0, -2.0, 0.5, 0.5];
+        quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+        let mut colour = scene(vec![quad]);
+        {
+            let target = colour.target.as_mut().expect("target");
+            target.data_addr = 0x1000;
+            target.width = 16;
+            target.height = 4;
+            target.stride_px = 16;
         }
-        GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
-            eprintln!("depth format cannot transfer on this host - skipping");
+        let mut reader = mixed_reader();
+        {
+            let tex = &mut Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+                .tex;
+            tex.data_addr = 0x10c4;
+            tex.height = 1;
+            tex.base_format = 0x0c;
+            tex.texel = TexelSeam::Rgba8;
+            tex.rgba = Texels::ready(vec![0; 16 * 4]);
         }
-        GxmChainOutcome::Ineligible(reason) => {
-            panic!("mixed tail chain refused: {}", reason.as_str())
+        let chain = [colour, mixed_depth(zls), reader];
+        match renderer
+            .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+            .expect("mixed tail chain")
+        {
+            GxmChainOutcome::Drawn(targets) => {
+                assert_eq!(targets.len(), 2, "depth-only pass returns no entry");
+                assert_eq!(texel(&targets[1].rgba, 1, 0), [0, 255, 0, 255]);
+                // The reader's last pixel: the plane tail,
+                // two 0x8000 samples as bytes.
+                assert_eq!(texel(&targets[1].rgba, 7, 0), [0, 128, 0, 128]);
+            }
+            GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+                eprintln!("depth format cannot transfer on this host - skipping");
+            }
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("mixed tail chain refused: {}", reason.as_str())
+            }
         }
     }
 }

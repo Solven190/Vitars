@@ -2994,18 +2994,34 @@ pub(super) fn depth_plane_ranges(scene: &RenderScene) -> Option<[(u32, u64); 2]>
 }
 
 /// The injectable plane writer one scene spells, where
-/// its guest form is known exactly: a published format
-/// at a linear stride, one sample (a multisampled
-/// plane's guest grid is the sample rows, whose aspect
-/// copy is a separate path the mixed reconstruction does
-/// not take), a stated extent, and the stencil plane
-/// named where the format writes one separately. An
-/// unknown format, a swizzled type or a multisampled
-/// plane returns `None`: its bytes have no established
-/// guest form here and a descriptor crossing it refuses
-/// as it always has.
+/// its guest form is known exactly: a published format,
+/// one sample (a multisampled plane's guest grid is the
+/// sample rows, whose aspect copy is a separate path
+/// the mixed reconstruction does not take), a stated
+/// extent, and the stencil plane named where the format
+/// writes one separately. The type field spells
+/// `LINEAR` (0), whose tight rows inject whole, or
+/// `TILED` (0x11000), whose origin segment alone
+/// injects - the measured writer is tiled, its first
+/// four guest bytes the descriptor's last texel, and
+/// the layout past the first tile row is not
+/// established in this tree (see [`PlaneLayout`]). An
+/// unknown format, a type value neither of those, or a
+/// multisampled plane returns `None`: its bytes have
+/// no established guest form here and a descriptor
+/// crossing it refuses as it always has. Whole-plane
+/// consumers keep their own linear rule: the depth
+/// writeback and the stencil mirror still refuse a
+/// tiled plane whole, and an exact plane sample reads
+/// the retained image by address and extent, where
+/// the guest layout never enters.
 pub(super) fn plane_writer(scene: &RenderScene) -> Option<PlaneWriter> {
-    if scene.depth_addr == 0 || scene.zls_control & 0x0001_1000 != 0 {
+    let layout = match scene.zls_control & 0x0001_1000 {
+        0 => PlaneLayout::Linear,
+        0x0001_1000 => PlaneLayout::Tiled,
+        _ => return None,
+    };
+    if scene.depth_addr == 0 {
         return None;
     }
     let guest_format = scene.zls_control & 0x07EE_E000;
@@ -3035,6 +3051,7 @@ pub(super) fn plane_writer(scene: &RenderScene) -> Option<PlaneWriter> {
         height,
         stride_samples: ((((scene.zls_control >> 3) & 0xff) + 1) * 32).max(width),
         guest_format,
+        layout,
     })
 }
 

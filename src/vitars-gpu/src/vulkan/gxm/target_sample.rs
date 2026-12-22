@@ -205,6 +205,34 @@ impl From<&RttTarget> for TargetSurface {
 /// the byte budget above.
 const TARGET_SAMPLE_MAX_INTERVALS: usize = 1 << 20;
 
+/// How a plane writer's guest bytes are laid out, by
+/// the `zlsControl` type field: `LINEAR` (0) rows at
+/// the stride, or `TILED` (0x11000). The tiled layout
+/// past its first tile is not established in this tree
+/// - the stencil mirror and the transfer path both
+/// refuse it by that name, and no colour or texture
+/// tiled decode here spells it - so a tiled writer is
+/// injectable only over the one segment every tiled
+/// spelling shares with linear: the first tile stands
+/// at the plane base and its first row begins
+/// left-to-right as row 0 does, samples (0,0), (1,0),
+/// ... up to the tile width. Tiled is its own type
+/// beside the Morton swizzled layout, not that layout.
+/// Every guest byte past that segment keeps the
+/// refusal a non-injectable plane has always had,
+/// however small the crossing; a later colour write
+/// over it still wins, as over any plane byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum PlaneLayout {
+    Linear,
+    Tiled,
+}
+
+/// Samples in a tiled plane's first tile row: the
+/// segment above, and the whole of what a tiled
+/// writer injects.
+const TILED_ORIGIN_SAMPLES: u32 = 32;
+
 /// One earlier pass's depth and stencil planes in the
 /// guest byte space, where their guest form is known
 /// exactly: the plane addresses, the stored extent, the
@@ -223,6 +251,7 @@ pub(super) struct PlaneWriter {
     pub(super) height: u32,
     pub(super) stride_samples: u32,
     pub(super) guest_format: u32,
+    pub(super) layout: PlaneLayout,
 }
 
 impl PlaneWriter {
@@ -258,9 +287,29 @@ impl PlaneWriter {
         self.has_stencil_plane() || self.guest_format == 0x0126_6000
     }
 
+    /// Guest bytes at the named plane's base a tiled
+    /// writer injects: its first tile row, at the
+    /// plane's sample width, where guest offset, tight
+    /// offset and row 0 all spell the same bytes. A
+    /// linear writer injects its whole tight rows and
+    /// answers `None` here.
+    pub(super) fn tiled_origin_bytes(&self, stencil: bool) -> Option<usize> {
+        if self.layout != PlaneLayout::Tiled {
+            return None;
+        }
+        let sample = if stencil {
+            usize::from(self.has_stencil_plane())
+        } else {
+            self.depth_sample_bytes()
+        };
+        Some(self.width.min(TILED_ORIGIN_SAMPLES) as usize * sample)
+    }
+
     /// The planes' guest spans, depth then stencil, at
     /// the row stride: what a descriptor crossing either
-    /// intersects, padding included.
+    /// intersects, padding included. A tiled plane
+    /// claims the same span; only its origin segment
+    /// above is injectable, the rest stands blocked.
     pub(super) fn ranges(&self) -> [(u32, u64); 2] {
         let rows = |sample: usize| {
             (self.stride_samples as u64)
@@ -414,7 +463,12 @@ pub(super) struct PlaneRect {
 /// plane. `None` where a range names a plane the
 /// writer does not write or runs past its tight rows,
 /// so a malformed request refuses instead of copying
-/// outside the retained image.
+/// outside the retained image, and where a tiled
+/// writer's range leaves its origin segment: past it
+/// the guest offset of a texel is not established, so
+/// no rectangle here could name it exactly. Within
+/// the segment the tight offset is the guest offset
+/// and row 0's texels answer it.
 pub(super) fn plane_copy_rects(
     writer: &PlaneWriter,
     ranges: &[PlaneRange],
@@ -432,6 +486,11 @@ pub(super) fn plane_copy_rects(
             writer.depth_sample_bytes()
         };
         if sample == 0 {
+            return None;
+        }
+        if let Some(origin) = writer.tiled_origin_bytes(range.stencil)
+            && range.offset.checked_add(range.len)? > origin
+        {
             return None;
         }
         let tight = (writer.width as usize)
@@ -1038,10 +1097,14 @@ fn clip_to_rows(
 /// A byte a non-injectable plane wrote last, a byte
 /// nothing covers, a descriptor no colour byte touches
 /// (a plane reinterpretation, not a mixed tail), and an
-/// intersection past the cap all refuse. Plane stride
-/// padding is no writer's byte: the store lands tight
-/// rows there, so a descriptor byte in the padding
-/// keeps the earlier writer or grace it already had.
+/// intersection past the cap all refuse. A linear
+/// plane's stride padding is no writer's byte: the
+/// store lands tight rows there, so a descriptor byte
+/// in the padding keeps the earlier writer or grace it
+/// already had. A tiled plane injects its origin
+/// segment alone and blocks the rest of its span,
+/// padding included: which texel a byte past the
+/// segment holds is not established.
 pub(super) fn mixed_overlay_plan(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
@@ -1092,6 +1155,34 @@ pub(super) fn mixed_overlay_plan(
                     ),
                 ] {
                     if addr == 0 || sample == 0 {
+                        continue;
+                    }
+                    if let Some(origin) = plane.tiled_origin_bytes(stencil) {
+                        // A tiled writer injects its origin
+                        // segment alone, guest offset and
+                        // tight offset the same bytes; the
+                        // rest of its span stands blocked
+                        // as a non-injectable plane's does,
+                        // padding included, so a byte past
+                        // the segment it wrote last refuses
+                        // and only a later colour write
+                        // over it answers instead.
+                        let base = addr as u128;
+                        let span = plane.ranges()[usize::from(stencil)].1 as u128;
+                        let inject = [(base, base + origin as u128, 0)];
+                        let segments =
+                            clip_to_rows(&inject, origin as u128, &shape.rows, desc_tight)?;
+                        if !segments.is_empty() {
+                            ordered.push((Kind::Inject(*plane, stencil), segments));
+                        }
+                        if span > origin as u128 {
+                            let blocked = [(base + origin as u128, base + span, 0)];
+                            let segments =
+                                clip_to_rows(&blocked, 0, &shape.rows, desc_tight)?;
+                            if !segments.is_empty() {
+                                ordered.push((Kind::Blocked, segments));
+                            }
+                        }
                         continue;
                     }
                     let tight = plane.width as u128 * sample as u128;
