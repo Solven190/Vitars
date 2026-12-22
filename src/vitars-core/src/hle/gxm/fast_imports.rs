@@ -59,6 +59,23 @@
 //! owner written is the scheduler's current thread, handed to
 //! [`plan`] by the engine - not the fiber-logical thread id.
 //!
+//! # Clock reads
+//! The process/system clock spellings (`GetProcessTime{,Wide,Low}`
+//! and their `Core` twins, `GetSystemTimeWide`, `LibcClock`) are one
+//! pure function of the virtual clock, differing only in where the
+//! value lands: through the r0 pointer, in the r0/r1 return pair, or
+//! truncated to r0. The clock cannot move while guest code runs - it
+//! advances in the scheduler (quantum charge, flip, idle jump) and
+//! inside host dispatches, never between them - so the engine caches
+//! it after every host-path dispatch and drops the cache at every
+//! resume boundary, the points where it can observably change. A
+//! cached read is therefore the exact answer the handler would have
+//! given, not an approximation of it. Uncached, they fall back whole.
+//! The cache is only ever filled under the preemptive scheduler:
+//! `LibcClock` reads the world's frame-stamped clock in the
+//! run-to-completion host, where the spellings disagree, and one
+//! cache serves them all (`VitaState::fast_clock_us`).
+//!
 //! # Deliberately absent
 //! - `sceGxmSetUniformDataF`: a guest-sized copy plus the SA-bank record.
 //! - `sceGxmSetVisibilityBuffer` and the back-visibility-test setters:
@@ -73,7 +90,7 @@
 
 use super::gxmctx::{self, off};
 use super::gxmprog;
-use crate::nid::{gxm as g, libkernel as lk, lwsync as lw};
+use crate::nid::{gxm as g, libkernel as lk, lwsync as lw, processmgr as pm, sync as sy};
 use crate::vita::lwwork;
 use crate::{REG_COUNT, SP, VFP_ARG_COUNT};
 
@@ -122,6 +139,16 @@ pub enum FastImport {
     /// Count-1 lightweight-mutex take of a free work area, or owner
     /// release with nobody parked. See the module docs.
     LwMutex { lock: bool },
+    /// `sceKernelGetProcessTime` and its `Core` twin: the cached
+    /// clock's two words stored through r0, return 0. Uncached, it
+    /// falls back (see the module docs).
+    ClockStore,
+    /// The wide clock spellings: the cached clock in r0 (low) and
+    /// r1 (high, [`FastPlan::ret_hi`]).
+    ClockWide,
+    /// The low clock spellings and `sceKernelLibcClock`: the cached
+    /// clock truncated to r0; r1 is the caller's and stays.
+    ClockLow,
 }
 
 /// Every fast import, by function NID. Function NIDs are globally
@@ -376,6 +403,16 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
     (lw::UNLOCK_LW_MUTEX, FastImport::LwMutex { lock: false }),
     (lw::UNLOCK_LW_MUTEX2, FastImport::LwMutex { lock: false }),
     (lw::UNLOCK_LW_MUTEX_0, FastImport::LwMutex { lock: false }),
+    // Clock reads, every spelling the dispatch routes to the same
+    // three handlers (see the module docs).
+    (lk::GET_PROCESS_TIME, FastImport::ClockStore),
+    (pm::GET_PROCESS_TIME_CORE, FastImport::ClockStore),
+    (lk::GET_PROCESS_TIME_WIDE, FastImport::ClockWide),
+    (pm::GET_PROCESS_TIME_WIDE_CORE, FastImport::ClockWide),
+    (sy::GET_SYSTEM_TIME_WIDE, FastImport::ClockWide),
+    (lk::GET_PROCESS_TIME_LOW, FastImport::ClockLow),
+    (pm::GET_PROCESS_TIME_LOW_CORE, FastImport::ClockLow),
+    (pm::LIBC_CLOCK, FastImport::ClockLow),
 ];
 
 /// The fast form of `func_nid`, if it has one.
@@ -387,7 +424,8 @@ pub fn fast_import(func_nid: u32) -> Option<FastImport> {
 }
 
 /// What a fast import does, before anything is written: the guest word
-/// stores in handler order and the r0 return value. Planning first is
+/// stores in handler order, the r0 return value and, for the wide
+/// clock spellings alone, the r1 high word. Planning first is
 /// what lets the engine fall back whole - before any store lands - when
 /// a store would touch a code page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -395,6 +433,9 @@ pub struct FastPlan {
     pub writes: [(u32, u32); 6],
     pub write_count: usize,
     pub ret: u32,
+    /// The r1 write, `Some` only where the handler writes r1 (the
+    /// wide clock spellings); `None` leaves the caller's r1 alone.
+    pub ret_hi: Option<u32>,
 }
 
 /// Plan `spec` against the register files and guest memory (the stack
@@ -413,6 +454,7 @@ pub fn plan(
     base: u32,
     thread_id: Option<u32>,
     gxm_context: Option<u32>,
+    clock_us: Option<u64>,
     thid: i32,
 ) -> Option<FastPlan> {
     let context = regs[0];
@@ -420,6 +462,7 @@ pub fn plan(
         writes: [(0, 0); 6],
         write_count: 0,
         ret: 0,
+        ret_hi: None,
     };
     let mut push = |addr: u32, value: u32| {
         out.writes[out.write_count] = (addr, value);
@@ -577,6 +620,17 @@ pub fn plan(
                 push(work.wrapping_add(lwwork::off::COUNT), held - 1);
             }
         }
+        FastImport::ClockStore => {
+            let t = clock_us?;
+            push(context, t as u32);
+            push(context.wrapping_add(4), (t >> 32) as u32);
+        }
+        FastImport::ClockWide => {
+            let t = clock_us?;
+            out.ret = t as u32;
+            out.ret_hi = Some((t >> 32) as u32);
+        }
+        FastImport::ClockLow => out.ret = clock_us? as u32,
     }
     Some(out)
 }
@@ -640,6 +694,10 @@ mod tests {
     const TEXTURE: u32 = BASE + 0x600;
     const OUT: u32 = BASE + 0x700;
     const RING: u32 = BASE + 0x2000;
+    /// The clock both paths read: a nonzero high word and a low
+    /// word no seeded register carries, so a dropped or swapped
+    /// half cannot pass unnoticed.
+    const CLOCK_US: u64 = 0x0000_0002_89ab_cdef;
     /// Lightweight-mutex fixtures: one free, one held by the
     /// seeded current thread (0x1234) one level deep.
     const LW_FREE: u32 = BASE + 0x1000;
@@ -741,6 +799,7 @@ mod tests {
         // holds after a host-path answer on this thread.
         st.set_preemptive(true);
         st.set_current(0x1234);
+        st.advance_time_to(CLOCK_US);
         // The adopted context the engine's cache holds: the
         // one r0 names, the only shape phase B claims.
         st.adopt_gxm_context(regs[0]);
@@ -762,14 +821,27 @@ mod tests {
         vfp: &mut [u32; VFP_ARG_COUNT],
         mem: &mut [u8],
     ) {
-        let plan = plan(spec, regs, vfp, mem, BASE, Some(0x1234), Some(regs[0]), 0x1234)
-            .expect("seeded arguments take the fast path");
+        let plan = plan(
+            spec,
+            regs,
+            vfp,
+            mem,
+            BASE,
+            Some(0x1234),
+            Some(regs[0]),
+            Some(CLOCK_US),
+            0x1234,
+        )
+        .expect("seeded arguments take the fast path");
         for &(addr, value) in &plan.writes[..plan.write_count] {
             if let Some(off) = store_offset(addr, BASE, mem.len()) {
                 mem[off..off + 4].copy_from_slice(&value.to_le_bytes());
             }
         }
         regs[0] = plan.ret;
+        if let Some(hi) = plan.ret_hi {
+            regs[1] = hi;
+        }
         let _ = vfp;
     }
 
@@ -797,14 +869,24 @@ mod tests {
     }
 
     /// The fallback gates: a nonzero W enable, an out-of-range index
-    /// and an uncached thread id all plan to nothing, so the host
+    /// and an uncached thread id or clock all plan to nothing, so the host
     /// handler (and its warnings) runs instead.
     #[test]
     fn gated_forms_fall_back() {
         let (mut regs, vfp, mem) = seeded();
         for nid in [g::SET_W_CLAMP_ENABLE, g::SET_W_BUFFER_ENABLE] {
             assert_eq!(
-                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX), 0x1234),
+                plan(
+                    fast_import(nid).unwrap(),
+                    &regs,
+                    &vfp,
+                    &mem,
+                    BASE,
+                    None,
+                    Some(CTX),
+                    None,
+                    0x1234
+                ),
                 None
             );
         }
@@ -818,6 +900,7 @@ mod tests {
                 BASE,
                 None,
                 Some(CTX),
+                None,
                 0x1234
             ),
             None
@@ -825,7 +908,17 @@ mod tests {
         regs[1] = gxmctx::MAX_UNIFORM_BUFFERS as u32;
         for nid in [g::SET_VERTEX_UNIFORM_BUFFER, g::SET_FRAGMENT_UNIFORM_BUFFER] {
             assert_eq!(
-                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX), 0x1234),
+                plan(
+                    fast_import(nid).unwrap(),
+                    &regs,
+                    &vfp,
+                    &mem,
+                    BASE,
+                    None,
+                    Some(CTX),
+                    None,
+                    0x1234
+                ),
                 None
             );
         }
@@ -838,6 +931,7 @@ mod tests {
                 BASE,
                 None,
                 Some(CTX),
+                None,
                 0x1234
             ),
             None
@@ -856,7 +950,7 @@ mod tests {
             seed_phase_b(&mut regs, spec);
             for cached in [None, Some(0)] {
                 assert_eq!(
-                    plan(spec, &regs, &vfp, &mem, BASE, None, cached, 0x1234),
+                    plan(spec, &regs, &vfp, &mem, BASE, None, cached, None, 0x1234),
                     None,
                     "NID {nid:#010x} cached {cached:?}"
                 );
@@ -880,7 +974,7 @@ mod tests {
             let spec = fast_import(nid).unwrap();
             seed_phase_b(&mut regs, spec);
             assert_eq!(
-                plan(spec, &regs, &vfp, &mem, BASE, None, Some(CTX), 0x1234),
+                plan(spec, &regs, &vfp, &mem, BASE, None, Some(CTX), None, 0x1234),
                 None,
                 "NID {nid:#010x} naming a non-adopted context"
             );
@@ -891,7 +985,17 @@ mod tests {
         regs[2] = TEXTURE;
         for nid in [g::SET_FRAGMENT_TEXTURE, g::SET_VERTEX_TEXTURE] {
             assert_eq!(
-                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX), 0x1234),
+                plan(
+                    fast_import(nid).unwrap(),
+                    &regs,
+                    &vfp,
+                    &mem,
+                    BASE,
+                    None,
+                    Some(CTX),
+                    None,
+                    0x1234
+                ),
                 None
             );
         }
@@ -904,15 +1008,21 @@ mod tests {
         let mut unstamped = mem.clone();
         let at = (HANDLE - BASE) as usize;
         unstamped[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(plan(reserve, &regs, &vfp, &unstamped, BASE, None, Some(CTX), 0x1234), None);
+        assert_eq!(
+            plan(reserve, &regs, &vfp, &unstamped, BASE, None, Some(CTX), None, 0x1234),
+            None
+        );
         let mut no_ring = mem.clone();
         let at = (CTX + off::UNIFORM_RING_BASE - BASE) as usize;
         no_ring[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(plan(reserve, &regs, &vfp, &no_ring, BASE, None, Some(CTX), 0x1234), None);
+        assert_eq!(plan(reserve, &regs, &vfp, &no_ring, BASE, None, Some(CTX), None, 0x1234), None);
         let mut wrapping = mem.clone();
         let at = (CTX + off::UNIFORM_RING_CURSOR - BASE) as usize;
         wrapping[at..at + 4].copy_from_slice(&(RING + 0x1f80).to_le_bytes());
-        assert_eq!(plan(reserve, &regs, &vfp, &wrapping, BASE, None, Some(CTX), 0x1234), None);
+        assert_eq!(
+            plan(reserve, &regs, &vfp, &wrapping, BASE, None, Some(CTX), None, 0x1234),
+            None
+        );
         // Lightweight mutexes: only the free take and the owner
         // release with nobody parked are claimed. Held (recursion
         // included), contended, waited-on, copied, unstamped,
@@ -929,7 +1039,7 @@ mod tests {
             regs[0] = work;
             regs[1] = count;
             assert_eq!(
-                plan(spec, &regs, &vfp, &mem, BASE, None, None, 0x1234),
+                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, 0x1234),
                 None,
                 "work {work:#x} count {count}"
             );
@@ -942,7 +1052,7 @@ mod tests {
         copied.copy_within(at..at + 16, at + 0x40);
         regs[0] = LW_FREE + 0x40;
         regs[1] = 1;
-        assert_eq!(plan(lock, &regs, &vfp, &copied, BASE, None, None, 0x1234), None);
+        assert_eq!(plan(lock, &regs, &vfp, &copied, BASE, None, None, None, 0x1234), None);
         for (spec, work, word, value) in [
             (lock, LW_FREE, lwwork::off::WAITERS, 1),
             (unlock, LW_HELD, lwwork::off::WAITERS, 1),
@@ -955,11 +1065,64 @@ mod tests {
             regs[0] = work;
             regs[1] = 1;
             assert_eq!(
-                plan(spec, &regs, &vfp, &parked, BASE, None, None, 0x1234),
+                plan(spec, &regs, &vfp, &parked, BASE, None, None, None, 0x1234),
                 None,
                 "work {work:#x} word {word:#x}"
             );
         }
+    }
+
+    /// The clock spellings plan to exactly their handlers' shapes:
+    /// the wide forms alone write r1 (the high word), the low forms
+    /// truncate, the store forms write both words through r0 and
+    /// return 0 - and every one falls back uncached. The cache the
+    /// engine fills from is preemptive-only, because `LibcClock`
+    /// reads a different clock in the run-to-completion host.
+    #[test]
+    fn clock_forms_plan_exactly_and_fall_back_uncached() {
+        let (regs, vfp, mem) = seeded();
+        let lo = CLOCK_US as u32;
+        let hi = (CLOCK_US >> 32) as u32;
+        assert_ne!(hi, 0, "the fixture must exercise the high word");
+        for (nid, writes, ret, ret_hi) in [
+            (lk::GET_PROCESS_TIME, [(CTX, lo), (CTX + 4, hi)], 0, None),
+            (pm::GET_PROCESS_TIME_CORE, [(CTX, lo), (CTX + 4, hi)], 0, None),
+            (lk::GET_PROCESS_TIME_WIDE, [(0, 0), (0, 0)], lo, Some(hi)),
+            (pm::GET_PROCESS_TIME_WIDE_CORE, [(0, 0), (0, 0)], lo, Some(hi)),
+            (sy::GET_SYSTEM_TIME_WIDE, [(0, 0), (0, 0)], lo, Some(hi)),
+            (lk::GET_PROCESS_TIME_LOW, [(0, 0), (0, 0)], lo, None),
+            (pm::GET_PROCESS_TIME_LOW_CORE, [(0, 0), (0, 0)], lo, None),
+            (pm::LIBC_CLOCK, [(0, 0), (0, 0)], lo, None),
+        ] {
+            let spec = fast_import(nid).expect("clock spelling is fast");
+            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, None, Some(CLOCK_US), 0x1234)
+                .expect("cached clock plans");
+            let want_writes = if writes[0].0 == 0 { 0 } else { 2 };
+            assert_eq!(planned.write_count, want_writes, "NID {nid:#010x}");
+            assert_eq!(
+                &planned.writes[..planned.write_count],
+                &writes[..want_writes],
+                "NID {nid:#010x}"
+            );
+            assert_eq!(planned.ret, ret, "NID {nid:#010x}");
+            assert_eq!(planned.ret_hi, ret_hi, "NID {nid:#010x}");
+            assert_eq!(
+                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, 0x1234),
+                None,
+                "uncached clock falls back, NID {nid:#010x}"
+            );
+        }
+        // The fill source: nothing to cache without the preemptive
+        // scheduler, the virtual clock itself with it.
+        let mut st = VitaState::new(
+            BASE,
+            MEM_LEN as u32,
+            Box::new(DeterministicWorld::default()),
+        );
+        st.advance_time_to(CLOCK_US);
+        assert_eq!(st.fast_clock_us(), None);
+        st.set_preemptive(true);
+        assert_eq!(st.fast_clock_us(), Some(CLOCK_US));
     }
 
     /// A context at the very edge of guest memory: the handler drops

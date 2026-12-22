@@ -1622,6 +1622,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             last_import: None,
             thread_id_cache: None,
             gxm_context_cache: None,
+            clock_cache: None,
         })
     }
 }
@@ -1693,6 +1694,13 @@ pub struct DynarmicThread<H> {
     /// cooperative scheduler no other guest thread runs while this
     /// one does, so the cache cannot go stale between those points.
     gxm_context_cache: Option<u32>,
+    /// The guest clock the host last reported, for the fast clock
+    /// imports. Refreshed after every host-path dispatch and dropped
+    /// at every resume boundary: the clock moves only in the
+    /// scheduler and inside host dispatches, never while guest code
+    /// runs, so between those points the cache is the exact answer
+    /// the handler would give (see `FastImport::ClockWide`).
+    clock_cache: Option<u64>,
 }
 
 struct CallFrame {
@@ -1783,6 +1791,7 @@ struct ImportDispatcher<'a, H> {
     last_import: &'a mut Option<(u32, u32)>,
     thread_id_cache: &'a mut Option<u32>,
     gxm_context_cache: &'a mut Option<u32>,
+    clock_cache: &'a mut Option<u64>,
 }
 
 impl<H: ImportDispatch> ImportDispatcher<'_, H> {
@@ -1844,6 +1853,7 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                 self.shared.base,
                 *self.thread_id_cache,
                 *self.gxm_context_cache,
+                *self.clock_cache,
                 self.thid,
             )
             && !plan.writes[..plan.write_count].iter().any(|&(addr, _)| {
@@ -1866,6 +1876,9 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             }
             drop(guard);
             regs[0] = plan.ret;
+            if let Some(hi) = plan.ret_hi {
+                regs[1] = hi;
+            }
             state.regs = regs;
             self.shared
                 .stats
@@ -1884,6 +1897,7 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             );
             let outcome = host.dispatch(index, &mut regs, &mut vfp, &mut slice, self.shared.base);
             *self.gxm_context_cache = Some(host.gxm_context());
+            *self.clock_cache = host.fast_clock_us();
             // Before the guest runs again: blocks covering anything
             // the service wrote into a code page are stale.
             self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
@@ -1921,6 +1935,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             last_import: &mut self.last_import,
             thread_id_cache: &mut self.thread_id_cache,
             gxm_context_cache: &mut self.gxm_context_cache,
+            clock_cache: &mut self.clock_cache,
         }
     }
 
@@ -2006,6 +2021,11 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
         // Another thread may have adopted a GXM context while this
         // one was not running; the phase-B cache goes with it.
         self.gxm_context_cache = None;
+        // The scheduler may have advanced the clock while this
+        // thread was not running (quantum charge, flip, idle jump);
+        // the clock cache goes with the others, and the first clock
+        // read of the resume crosses to refill it.
+        self.clock_cache = None;
         // Context switch: drop any load-exclusive record, exactly
         // as the old engine's per-resume monitor clear. Exits inside
         // the resume (imports, guest calls, hints that continue) do
@@ -2103,6 +2123,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         last_import: &mut self.last_import,
                         thread_id_cache: &mut self.thread_id_cache,
                         gxm_context_cache: &mut self.gxm_context_cache,
+                        clock_cache: &mut self.clock_cache,
                     };
                     let mut handler = |imm: u32,
                                        state: &mut CpuState,

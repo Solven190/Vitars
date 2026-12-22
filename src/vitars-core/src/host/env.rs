@@ -442,6 +442,17 @@ pub trait ImportDispatch {
         0
     }
 
+    /// The guest clock the engine may cache for the fast clock
+    /// imports, refreshed after every host-path dispatch and dropped
+    /// at every resume boundary - the points where the clock can
+    /// observably change, since it never moves while guest code
+    /// runs. `None` (the default) keeps every clock spelling on the
+    /// host path; a host answers it only where all spellings read
+    /// the one clock (see `VitaState::fast_clock_us`).
+    fn fast_clock_us(&self) -> Option<u64> {
+        None
+    }
+
     // preemptive scheduler hooks (default no-ops)
     //
     // The single-worker `Vm`/`Scheduler` never call these; only the preemptive
@@ -863,6 +874,10 @@ impl ImportDispatch for VitaEnv {
 
     fn gxm_context(&self) -> u32 {
         self.state.gxm_context()
+    }
+
+    fn fast_clock_us(&self) -> Option<u64> {
+        self.state.fast_clock_us()
     }
 
     fn set_thread_exit(&mut self, thid: i32, code: u32) {
@@ -1323,6 +1338,10 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn gxm_context(&self) -> u32 {
         self.borrow().gxm_context()
+    }
+
+    fn fast_clock_us(&self) -> Option<u64> {
+        self.borrow().fast_clock_us()
     }
 
     fn set_current_thread(&mut self, thid: i32) {

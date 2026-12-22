@@ -2055,6 +2055,227 @@ fn phase_b_fast_imports_skip_the_host_once_cached() {
     assert_eq!(word(PHASE_B_CTX + off::VERTEX_UNIFORM + 8), BASE + 0x9300);
 }
 
+/// Fast clock imports: the cache fills after a host dispatch,
+/// refreshes when a later dispatch moves the clock, drops at the
+/// resume boundary, and never fills when the host reports no
+/// cacheable clock. Imports: 0 unknown (moves the clock), 1
+/// GetProcessTimeWide, 2 GetProcessTimeLow, 3 GetProcessTime,
+/// 4 LibcClock, 5 unknown that blocks once.
+#[derive(Default)]
+struct ClockMock {
+    calls: Vec<u32>,
+    clock: Option<u64>,
+    blocked: bool,
+    woke: bool,
+}
+
+const CLOCK_T1: u64 = 0x0000_0001_1111_1111;
+const CLOCK_T2: u64 = 0x0000_0002_2222_2222;
+const CLOCK_T3: u64 = 0x0000_0003_3333_3333;
+const CLOCK_T4: u64 = 0x0000_0004_4444_4444;
+
+impl ImportDispatch for ClockMock {
+    fn dispatch(
+        &mut self,
+        index: u32,
+        regs: &mut [u32; 16],
+        _vfp: &mut [u32; 16],
+        mem: &mut dyn RuntimeMemory,
+        base: u32,
+    ) -> SvcOutcome {
+        self.calls.push(index);
+        // The host answer a crossed clock spelling gets: the wide
+        // pair for 1, the truncated word for 2 and 4, both words
+        // through r0 for 3. A host with no cacheable clock still
+        // answers, from a value the cache must never serve.
+        let t = self.clock.unwrap_or(CLOCK_T3);
+        match index {
+            0 => {
+                self.clock = Some(CLOCK_T2);
+                regs[0] = 0;
+                SvcOutcome::Continue
+            }
+            1 => {
+                regs[0] = t as u32;
+                regs[1] = (t >> 32) as u32;
+                SvcOutcome::Continue
+            }
+            3 => {
+                mem.write((regs[0] - base) as usize, &(t as u32).to_le_bytes());
+                mem.write(
+                    (regs[0] + 4 - base) as usize,
+                    &((t >> 32) as u32).to_le_bytes(),
+                );
+                regs[0] = 0;
+                SvcOutcome::Continue
+            }
+            5 => {
+                self.clock = Some(CLOCK_T3);
+                self.blocked = true;
+                SvcOutcome::Block
+            }
+            _ => {
+                regs[0] = t as u32;
+                SvcOutcome::Continue
+            }
+        }
+    }
+
+    fn fast_clock_us(&self) -> Option<u64> {
+        self.clock
+    }
+
+    fn take_wakes(&mut self) -> Vec<i32> {
+        // The clock moves again while the thread is suspended, as a
+        // scheduler charge would move it: only a dropped cache
+        // keeps the next read from serving the pre-block value.
+        if self.blocked && !self.woke {
+            self.woke = true;
+            self.clock = Some(CLOCK_T4);
+            vec![0x40]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+fn clock_engine(
+    code: &[u8],
+    host: Arc<Mutex<ClockMock>>,
+) -> DynarmicEngine<ClockMock> {
+    let externs: Vec<(u32, u32)> = (0..6).map(|i| (STUB + i * 4, i)).collect();
+    let import_nids = [
+        (0, 0xDEAD_BEEF),
+        (0, vitars_core::nid::libkernel::GET_PROCESS_TIME_WIDE),
+        (0, vitars_core::nid::libkernel::GET_PROCESS_TIME_LOW),
+        (0, vitars_core::nid::libkernel::GET_PROCESS_TIME),
+        (0, vitars_core::nid::processmgr::LIBC_CLOCK),
+        (0, 0xDEAD_BEE0),
+    ];
+    DynarmicEngine::new(
+        code,
+        BASE,
+        0x4_0000,
+        &externs,
+        &[],
+        &import_nids,
+        false,
+        host,
+        1_000_000,
+        DEFAULT_CODE_CACHE,
+        16,
+    )
+    .expect("engine")
+}
+
+#[test]
+fn fast_clock_reads_refresh_after_dispatch_and_drop_at_resume() {
+    const BUF: u32 = BASE + 0x8000;
+    let mut code = vec![0u8; 0x100];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    // Each read's r0/r1 pair is stored at r4, which then advances
+    // one slot; the store form writes its own slot and its return
+    // value lands in the slot after.
+    put(0x00, 0xE92D_4000); // push {lr}
+    put(0x04, 0xE59F_4074); // ldr r4, [pc, #0x74] -> BUF at 0x80
+    put(0x08, bl(BASE + 0x08, STUB + 4)); // wide: crosses, fills cache
+    put(0x0C, 0xE584_0000); // str r0, [r4]
+    put(0x10, 0xE584_1004); // str r1, [r4, #4]
+    put(0x14, 0xE284_4008); // add r4, r4, #8
+    put(0x18, bl(BASE + 0x18, STUB + 4)); // wide: fast, same clock
+    put(0x1C, 0xE584_0000);
+    put(0x20, 0xE584_1004);
+    put(0x24, 0xE284_4008);
+    put(0x28, bl(BASE + 0x28, STUB)); // unknown: host moves the clock
+    put(0x2C, bl(BASE + 0x2C, STUB + 4)); // wide: fast, refreshed clock
+    put(0x30, 0xE584_0000);
+    put(0x34, 0xE584_1004);
+    put(0x38, 0xE284_4008);
+    put(0x3C, bl(BASE + 0x3C, STUB + 8)); // low: fast, r1 stays
+    put(0x40, 0xE584_0000);
+    put(0x44, 0xE584_1004);
+    put(0x48, 0xE284_4008);
+    put(0x4C, 0xE1A0_0004); // mov r0, r4
+    put(0x50, bl(BASE + 0x50, STUB + 12)); // store form: fast
+    put(0x54, 0xE584_0008); // str r0, [r4, #8] (the return value)
+    put(0x58, 0xE284_4010); // add r4, r4, #16
+    put(0x5C, bl(BASE + 0x5C, STUB + 16)); // LibcClock: fast, r1 stays
+    put(0x60, 0xE584_0000);
+    put(0x64, 0xE584_1004);
+    put(0x68, 0xE284_4008);
+    put(0x6C, bl(BASE + 0x6C, STUB + 20)); // blocks; clock moves twice
+    put(0x70, bl(BASE + 0x70, STUB + 4)); // wide: cache dropped, crosses
+    put(0x74, 0xE584_0000);
+    put(0x78, 0xE584_1004);
+    put(0x7C, 0xE8BD_8000); // pop {pc}
+    put(0x80, BUF);
+    let host = Arc::new(Mutex::new(ClockMock {
+        clock: Some(CLOCK_T1),
+        ..ClockMock::default()
+    }));
+    let engine = clock_engine(&code, host.clone());
+    let main = engine
+        .spawn_main(BASE, BASE + 0x3_0000, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
+    assert_eq!(
+        scheduler.run_frames(u64::MAX, 10_000),
+        RunReport::Finished(CLOCK_T4 as u32)
+    );
+    assert_eq!(
+        host.lock().unwrap().calls,
+        vec![1, 0, 5, 1],
+        "only the first wide, the clock-moving unknown, the block \
+         and the post-resume wide cross"
+    );
+    assert_eq!(engine.guest_stats()[13], 5, "five fast clock reads");
+    let words: Vec<u32> = engine
+        .read_guest(BUF, 64)
+        .chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap()))
+        .collect();
+    let pair = |t: u64| [t as u32, (t >> 32) as u32];
+    let mut want = Vec::new();
+    want.extend(pair(CLOCK_T1)); // crossed wide
+    want.extend(pair(CLOCK_T1)); // fast wide, cache exact
+    want.extend(pair(CLOCK_T2)); // fast wide after refresh
+    want.extend(pair(CLOCK_T2)); // fast low, high word untouched
+    want.extend(pair(CLOCK_T2)); // fast store form
+    want.extend([0, 0]); // its return value, then untouched
+    want.extend(pair(CLOCK_T2)); // fast LibcClock, high untouched
+    want.extend(pair(CLOCK_T4)); // crossed wide after the resume
+    assert_eq!(words, want);
+}
+
+#[test]
+fn clock_reads_cross_when_no_clock_is_cacheable() {
+    let mut code = vec![0u8; 0x100];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE92D_4000); // push {lr}
+    put(0x04, bl(BASE + 0x04, STUB + 4)); // wide: crosses
+    put(0x08, bl(BASE + 0x08, STUB + 4)); // wide: crosses again
+    put(0x0C, bl(BASE + 0x0C, STUB + 16)); // LibcClock: crosses
+    put(0x10, 0xE8BD_8000); // pop {pc}
+    // No cacheable clock, as in the run-to-completion host: the
+    // refresh after each dispatch still reports none.
+    let host = Arc::new(Mutex::new(ClockMock::default()));
+    let engine = clock_engine(&code, host.clone());
+    let main = engine
+        .spawn_main(BASE, BASE + 0x3_0000, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine.clone(), host.clone(), main);
+    assert_eq!(
+        scheduler.run_frames(u64::MAX, 10_000),
+        RunReport::Finished(CLOCK_T3 as u32)
+    );
+    assert_eq!(host.lock().unwrap().calls, vec![1, 1, 4]);
+    assert_eq!(engine.guest_stats()[13], 0, "no fast clock reads");
+}
+
 /// Mock for inline-import equivalence: 0 Continue (r0 and s0
 /// bump), 1 Block once, 2 Flip, 3 CallGuest once, 4 ThreadExit,
 /// 5 Halt, 6 Fatal, 7 Reschedule, 8 lr redirect to a Thumb

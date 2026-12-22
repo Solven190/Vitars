@@ -49,6 +49,21 @@ impl VitaState {
         }
     }
 
+    /// The clock the engine may cache for the fast clock imports
+    /// (`vita::fast_imports`), or `None` when it may not.
+    ///
+    /// One cached value serves every spelling, `sceKernelLibcClock`
+    /// included, so it exists only where they all read the same
+    /// clock: under the preemptive scheduler that is
+    /// [`now_us`](Self::now_us), which is also what
+    /// [`guest_mono_us`](Self::guest_mono_us) answers there. In the
+    /// run-to-completion host `LibcClock` reads the world's
+    /// frame-stamped clock instead, the spellings disagree, and the
+    /// fast forms fall back whole.
+    pub fn fast_clock_us(&self) -> Option<u64> {
+        self.is_preemptive().then_some(self.virtual_us)
+    }
+
     /// The guest's WALL clock: a fixed epoch plus [`guest_mono_us`](Self::guest_mono_us).
     ///
     /// Same argument as that function - a wall clock that only ticks at a display flip is
