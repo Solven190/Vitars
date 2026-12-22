@@ -16,7 +16,7 @@
 //! the crypto seam below).
 
 use super::Error;
-use super::filesdb::{FilesDb, Node};
+use super::filesdb::{FilesDb, Node, resolve_path};
 use super::unicv::{FileTable, UnicvDb};
 
 /// A file inside a PFS image, paired with its integrity table.
@@ -205,24 +205,6 @@ impl PfsCrypto for Unavailable {
             "PFS key derivation (klicensee -> page key/iv/hmac) not available",
         ))
     }
-}
-
-/// Walk parent links from `node` to the root (id 0), building `a/b/c`.
-fn resolve_path(node: &Node, by_id: &std::collections::HashMap<u32, &Node>) -> Option<String> {
-    let mut parts = vec![node.name.clone()];
-    let mut parent = node.parent_id;
-    let mut guard = 0;
-    while parent != 0 {
-        let p = by_id.get(&parent)?;
-        parts.push(p.name.clone());
-        parent = p.parent_id;
-        guard += 1;
-        if guard > 4096 {
-            return None;
-        }
-    }
-    parts.reverse();
-    Some(parts.join("/"))
 }
 
 #[cfg(test)]

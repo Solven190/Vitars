@@ -185,7 +185,7 @@ impl FilesDb {
 }
 
 /// Walk parent links from `node` up to the root (id 0), building `a/b/c`.
-fn resolve_path(node: &Node, by_id: &std::collections::HashMap<u32, &Node>) -> Option<String> {
+pub(crate) fn resolve_path(node: &Node, by_id: &std::collections::HashMap<u32, &Node>) -> Option<String> {
     let mut parts = vec![node.name.clone()];
     let mut parent = node.parent_id;
     // The root directory is id 0 and is its own containing scope; bound the walk
