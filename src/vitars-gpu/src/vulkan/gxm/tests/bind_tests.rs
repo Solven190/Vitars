@@ -84,6 +84,248 @@ fn bench_561_distinct_allocations_bind_index_once() {
     );
 }
 
+/// The bench shape at gate size: 61 distinct-allocation
+/// draws, one pipeline. The deterministic half of the
+/// ignored 561 bench, un-ignored: descriptor sets bind a
+/// draw, every other family binds once whole. Hosts
+/// without Vulkan skip, unless the gate requires it.
+#[test]
+fn distinct_allocations_bind_once_at_gate_size() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    chain_drawn(
+        renderer
+            .draw_chain(
+                &device,
+                &[scene(vec![draw([1.0, 0.0, 0.0, 1.0])])],
+                clear,
+                1024,
+            )
+            .expect("warm chain"),
+    );
+    let draws: Vec<GxmDraw> = (0..61)
+        .map(|i| draw([i as f32 / 61.0, 0.0, 0.0, 1.0]))
+        .collect();
+    let before = renderer.chain_timing.binds;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[scene(draws)], clear, 1024)
+            .expect("gate chain"),
+    );
+    assert_eq!(targets.len(), 1);
+    assert_eq!(
+        binds_since(&renderer, before),
+        BindCounts {
+            descriptor_full: 61,
+            descriptor_texture: 0,
+            vertex: 1,
+            index: 1,
+            pipeline: 1,
+            viewport: 1,
+            scissor: 1,
+            stencil: 1,
+        }
+    );
+}
+
+/// The measured shape at gate size: 61 distinct-
+/// allocation draws in one scene - 56 solid, 5 sampling
+/// one texture - then a second scene sampling the first
+/// scene's target. Every counter the chain timing line
+/// reports is pinned exact, so a recording regression
+/// (a rebind per draw, a dedup lost, a texture re-upload,
+/// a CPU materialisation) fails here by family instead
+/// of surfacing as a slower phone frame. Hosts without
+/// Vulkan skip, unless the gate requires it.
+#[test]
+fn measured_shape_chain_counters_are_exact() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // Warm the solid pipeline and caches the chain reuses.
+    chain_drawn(
+        renderer
+            .draw_chain(
+                &device,
+                &[scene(vec![draw([1.0, 0.0, 0.0, 1.0])])],
+                clear,
+                1024,
+            )
+            .expect("warm chain"),
+    );
+    let mut draws: Vec<GxmDraw> = (0..56)
+        .map(|i| draw([i as f32 / 56.0, 0.0, 0.0, 1.0]))
+        .collect();
+    draws.extend((0..5).map(|_| textured_draw(2, 0.0, 1.0)));
+    let mut reader = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut reader.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 32;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+    }
+    let mut second = scene(vec![reader]);
+    second.target.as_mut().expect("target").data_addr = 0x3000;
+    let before = renderer.chain_timing.binds;
+    let timing_before = (
+        renderer.chain_timing.draws,
+        renderer.chain_timing.materialisations,
+        renderer.chain_timing.conversions,
+        renderer.chain_timing.sets,
+        renderer.chain_timing.writes,
+        renderer.chain_timing.arena_bytes,
+        renderer.chain_timing.sa_dedup_hits,
+        renderer.chain_timing.sa_dedup_bytes,
+        renderer.chain_timing.window_dedup_hits,
+        renderer.chain_timing.depth_dedup_hits,
+        renderer.chain_timing.vertex_hits,
+        renderer.chain_timing.vertex_misses,
+        renderer.chain_timing.texture_hits,
+        renderer.chain_timing.texture_misses,
+        renderer.chain_timing.texture_upload_bytes,
+        renderer.chain_timing.texture_promotions,
+        renderer.chain_timing.pipelines_created,
+        renderer.chain_timing.pipe_hits,
+        renderer.chain_timing.pipe_misses,
+        renderer.chain_timing.samplers_created,
+        renderer.chain_timing.passes_created,
+        renderer.chain_timing.resources_created,
+        renderer.chain_timing.claimed_bindings,
+        renderer.chain_timing.distinct_claimed,
+    );
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[scene(draws), second], clear, 1024)
+            .expect("measured chain"),
+    );
+    assert_eq!(targets.len(), 2);
+    // The textured draws leave red left, green right; the
+    // reader samples that target whole.
+    assert_eq!(texel(&targets[1].rgba, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&targets[1].rgba, 7, 0), [0, 255, 0, 255]);
+    let binds = binds_since(&renderer, before);
+    let t = &renderer.chain_timing;
+    // Binds: one descriptor set a draw (its SA bank is a
+    // distinct allocation), every other family once a
+    // scene, plus the solid-to-textured pipeline switch.
+    // A rebind per draw in any of them fails here.
+    assert_eq!(
+        binds,
+        BindCounts {
+            descriptor_full: 62,
+            descriptor_texture: 0,
+            vertex: 2,
+            index: 2,
+            pipeline: 3,
+            viewport: 2,
+            scissor: 2,
+            stencil: 2,
+        }
+    );
+    assert_eq!(t.draws - timing_before.0, 62, "draws");
+    // The reader samples the retained target on the GPU:
+    // nothing materialises or converts through the CPU.
+    assert_eq!(t.materialisations - timing_before.1, 0, "materialisations");
+    assert_eq!(t.conversions - timing_before.2, 0, "conversions");
+    assert_eq!(
+        (t.sets - timing_before.3, t.writes - timing_before.4),
+        (12, 13),
+        "descriptor sets allocated / written"
+    );
+    // Arena placement arithmetic whole: a layout change
+    // that grows the upload names its family here. Family
+    // bytes are lengths and exact on any device; pad is
+    // alignment gaps, exact at the 16-byte uniform
+    // alignment lavapipe reports and larger where a
+    // device aligns wider.
+    let arena = ArenaBytes {
+        geometry: t.arena_bytes.geometry - timing_before.5.geometry,
+        sa: t.arena_bytes.sa - timing_before.5.sa,
+        window: t.arena_bytes.window - timing_before.5.window,
+        depth: t.arena_bytes.depth - timing_before.5.depth,
+        pad: t.arena_bytes.pad - timing_before.5.pad,
+    };
+    assert_eq!(
+        (arena.geometry, arena.sa, arena.window, arena.depth),
+        (8944, 7936, 0, 336),
+        "arena family bytes"
+    );
+    let uniform_align = device
+        .limits()
+        .min_uniform_buffer_offset_alignment
+        .max(16);
+    if uniform_align <= 16 {
+        assert_eq!(arena.pad, 1168, "arena pad at 16-byte alignment");
+    } else {
+        assert!(arena.pad >= 1168, "arena pad at {uniform_align}-byte alignment: {}", arena.pad);
+    }
+    // Dedup: SA banks are distinct allocations and place
+    // each; identical depth blocks place three times
+    // (solid, textured, reader) and dedupe the other 59.
+    assert_eq!(
+        (
+            t.sa_dedup_hits - timing_before.6,
+            t.sa_dedup_bytes - timing_before.7,
+            t.window_dedup_hits - timing_before.8,
+            t.depth_dedup_hits - timing_before.9,
+        ),
+        (0, 0, 0, 59),
+        "sa / window / depth dedup"
+    );
+    // Geometry: every blob a distinct allocation, so the
+    // vertex cache misses both blobs of all 62 draws.
+    assert_eq!(
+        (
+            t.vertex_hits - timing_before.10,
+            t.vertex_misses - timing_before.11,
+        ),
+        (0, 124),
+        "vertex cache hits / misses"
+    );
+    // Texture: five bindings of one texture upload its
+    // 8 bytes once and hit four times; the reader's
+    // retained target is neither.
+    assert_eq!(
+        (
+            t.texture_hits - timing_before.12,
+            t.texture_misses - timing_before.13,
+            t.texture_upload_bytes - timing_before.14,
+            t.texture_promotions - timing_before.15,
+        ),
+        (4, 1, 8, 1),
+        "texture hits / misses / upload bytes / promotions"
+    );
+    // Pipelines: the textured shape compiles once, the
+    // other 61 draws hit; one sampler is created.
+    assert_eq!(
+        (
+            t.pipelines_created - timing_before.16,
+            t.pipe_hits - timing_before.17,
+            t.pipe_misses - timing_before.18,
+            t.samplers_created - timing_before.19,
+        ),
+        (1, 61, 1, 1),
+        "pipelines created / pipe hits / misses / samplers"
+    );
+    assert_eq!(
+        (
+            t.passes_created - timing_before.20,
+            t.resources_created - timing_before.21,
+            t.claimed_bindings - timing_before.22,
+            t.distinct_claimed - timing_before.23,
+        ),
+        (1, 2, 1, 1),
+        "passes / resources created, claimed bindings / distinct"
+    );
+}
+
 fn binds_since(renderer: &GxmSceneRenderer, before: BindCounts) -> BindCounts {
     let now = renderer.chain_timing.binds;
     BindCounts {
