@@ -3253,6 +3253,29 @@ fn partial_primitive_draws_skip_instead_of_refusing() {
         "the whole triangle draws: {:?}",
         &targets[0].rgba[..16]
     );
+    // A partial-only pass is no effective draw, so the
+    // guards a no-effective-draw pass answers to apply to
+    // it whole: trailing on a different surface it leaves
+    // that surface's old contents presented, and with a
+    // depth FORCE_STORE skipping it would lose the store.
+    // Treating it as drawn presented its clear instead.
+    let mut partial_other = partial(0, 2);
+    partial_other.target.as_mut().expect("target").data_addr = 0x3000;
+    let mut partial_storing = partial(0, 2);
+    partial_storing.depth_addr = 0x9000;
+    partial_storing.zls_control = 0x4;
+    for chain in [
+        vec![red.clone(), partial_other],
+        vec![red.clone(), partial_storing],
+    ] {
+        assert_eq!(
+            renderer
+                .draw_chain(&device, &chain, clear, 16)
+                .expect("refused partial-only chain"),
+            GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+            "partial-only pass answers the no-effective-draw guards"
+        );
+    }
     // The dry-run names no refusal for a draw that skips:
     // its store window never stores.
     let mut storing_partial = partial(0, 2);
@@ -3267,6 +3290,71 @@ fn partial_primitive_draws_skip_instead_of_refusing() {
             .iter()
             .all(|(reason, _, _)| *reason != IneligibleReason::StoreWindow),
         "partial draw names no store window: {families:?}"
+    );
+}
+
+/// A depth-only pass names no colour target, so its
+/// plane's extent is the depth extent it rasterised at.
+/// A later pass sampling that plane exactly makes
+/// skipping the unnamed pass lose the depth it wrote:
+/// the chain refuses whole instead of sampling stale
+/// guest bytes.
+#[test]
+fn unnamed_depth_only_pass_sampled_later_refuses() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut writer = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    writer.target = None;
+    writer.depth_addr = 0x3000;
+    writer.depth_extent = Some((8, 4));
+    let mut reader = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    reader.draws[0].gxp.as_mut().expect("gxp").textures = Arc::from([GxpTex {
+        unit: 0,
+        lod_bias: 0.0,
+        tex: GxmTexture {
+            key: 1,
+            data_addr: 0x3000,
+            width: 8,
+            height: 4,
+            faces: 1,
+            rgba: Texels::ready(vec![0; 8 * 4 * 4]),
+            texel: TexelSeam::Rgba8,
+            base_format: 0x12,
+            swizzle: 0,
+            guest_bytes_unwritten: false,
+            row_bytes: 8 * 4,
+            min_filter_linear: false,
+            mag_filter_linear: false,
+            addr_mode_u: 2,
+            addr_mode_v: 2,
+            lod_min: 0,
+            gamma: false,
+            levels: 1,
+            mip_filter: 0,
+            compressed: None,
+            raw: None,
+            planar_yuv: None,
+            guest_mips: None,
+        },
+    }]);
+    assert_eq!(
+        renderer
+            .draw_chain(&device, &[writer, reader], clear, 16)
+            .expect("refused depth-only chain"),
+        GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+        "a sampled depth-only pass cannot skip"
     );
 }
 

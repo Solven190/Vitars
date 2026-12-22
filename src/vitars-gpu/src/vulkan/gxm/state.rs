@@ -2848,15 +2848,25 @@ pub(super) fn exact_depth_sample(
     earlier: &RenderScene,
 ) -> Option<DepthSampleSpec> {
     let spec = depth_sample_shape(texture, false)?;
-    let target = earlier.target.as_ref()?;
     // The descriptor names the plane at its raster
     // extent or, under multisampling, at the stored
-    // sample grid; both spell the retained surface.
-    let (scale_x, scale_y) = sample_scale_for_count(scene_samples(target));
-    let raster = texture.width == target.width && texture.height == target.height;
-    let stored = texture.width == target.width.saturating_mul(scale_x)
-        && texture.height == target.height.saturating_mul(scale_y);
-    if earlier.depth_addr == 0 || !(raster || stored) || texture.data_addr == target.data_addr {
+    // sample grid; both spell the retained surface. A
+    // depth-only pass names no colour target, so its
+    // raster extent is the depth extent it drew at.
+    let (width, height, scale_x, scale_y, colour_addr) = match earlier.target.as_ref() {
+        Some(target) => {
+            let (scale_x, scale_y) = sample_scale_for_count(scene_samples(target));
+            (target.width, target.height, scale_x, scale_y, target.data_addr)
+        }
+        None => {
+            let (width, height) = earlier.depth_extent?;
+            (width, height, 1, 1, 0)
+        }
+    };
+    let raster = texture.width == width && texture.height == height;
+    let stored = texture.width == width.saturating_mul(scale_x)
+        && texture.height == height.saturating_mul(scale_y);
+    if !(raster || stored) || texture.data_addr == colour_addr {
         return None;
     }
     let plane_addr = match spec.plane {
@@ -2877,26 +2887,51 @@ pub(super) fn exact_depth_sample(
 pub(super) fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
     let mut later: std::collections::HashSet<(u32, u32, u32, DepthPlane)> =
         std::collections::HashSet::new();
+    // Later plane addresses at any extent, for a writer
+    // whose extent nothing states: a binding naming its
+    // plane cannot be proved another surface's, so the
+    // skip guard retains it.
+    let mut later_planes: std::collections::HashSet<(u32, DepthPlane)> =
+        std::collections::HashSet::new();
     let mut flags = vec![false; scenes.len()];
     for (index, scene) in scenes.iter().enumerate().rev() {
-        if let Some(target) = scene.target.as_ref()
-            && scene.depth_addr != 0
-        {
-            let (scale_x, scale_y) = sample_scale_for_count(scene_samples(target));
-            let plane = |addr: u32, plane: DepthPlane| {
-                addr != 0
-                    && addr != target.data_addr
-                    && (later.contains(&(addr, target.width, target.height, plane))
-                        || later.contains(&(
-                            addr,
-                            target.width.saturating_mul(scale_x),
-                            target.height.saturating_mul(scale_y),
-                            plane,
-                        )))
+        // The extents a later descriptor may name this
+        // pass's planes at: the colour target's raster
+        // and stored grids, or a depth-only pass's depth
+        // extent. No target and no depth extent leaves
+        // the extent unstated, judged by address alone.
+        let extents: Option<[(u32, u32); 2]> =
+            if scene.depth_addr == 0 && scene.stencil_addr == 0 {
+                None
+            } else {
+                match scene.target.as_ref() {
+                    Some(target) => {
+                        let (scale_x, scale_y) =
+                            sample_scale_for_count(scene_samples(target));
+                        Some([
+                            (target.width, target.height),
+                            (
+                                target.width.saturating_mul(scale_x),
+                                target.height.saturating_mul(scale_y),
+                            ),
+                        ])
+                    }
+                    None => scene.depth_extent.map(|extent| [extent, extent]),
+                }
             };
-            flags[index] = plane(scene.depth_addr, DepthPlane::Depth)
-                || plane(scene.stencil_addr, DepthPlane::Stencil);
-        }
+        let colour_addr = scene.target.as_ref().map_or(0, |target| target.data_addr);
+        let plane = |addr: u32, plane: DepthPlane| {
+            addr != 0
+                && addr != colour_addr
+                && match extents {
+                    Some(extents) => extents
+                        .iter()
+                        .any(|&(width, height)| later.contains(&(addr, width, height, plane))),
+                    None => later_planes.contains(&(addr, plane)),
+                }
+        };
+        flags[index] = plane(scene.depth_addr, DepthPlane::Depth)
+            || plane(scene.stencil_addr, DepthPlane::Stencil);
         for bound in scene
             .draws
             .iter()
@@ -2910,6 +2945,7 @@ pub(super) fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
                     bound.tex.height,
                     spec.plane,
                 ));
+                later_planes.insert((bound.tex.data_addr, spec.plane));
             }
         }
     }

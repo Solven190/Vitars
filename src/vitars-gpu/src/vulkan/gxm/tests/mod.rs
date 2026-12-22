@@ -864,8 +864,26 @@ fn retain_depth_flags_match_the_exact_sample_rule() {
     assert_eq!(retain_depth_flags(&scenes), vec![false, false]);
     // A reader before the writer retains nothing: only a
     // later pass samples an earlier surface.
-    let scenes = [bound(0x3000, 8, 4, 0x12), writer];
+    let scenes = [bound(0x3000, 8, 4, 0x12), writer.clone()];
     assert_eq!(retain_depth_flags(&scenes), vec![false, false]);
+    // A depth-only writer names no colour target: its
+    // plane extent is the depth extent it rasterised at,
+    // and the exact reader retains it all the same. With
+    // no extent stated, a reader naming the plane at any
+    // extent retains it: the skip guard cannot prove the
+    // sample is another surface's.
+    let mut depth_only = writer;
+    depth_only.target = None;
+    depth_only.depth_extent = Some((8, 4));
+    let scenes = [depth_only.clone(), bound(0x3000, 8, 4, 0x12)];
+    assert_eq!(retain_depth_flags(&scenes), vec![true, false]);
+    let scenes = [depth_only.clone(), bound(0x4000, 8, 4, 0x00)];
+    assert_eq!(retain_depth_flags(&scenes), vec![true, false]);
+    let scenes = [depth_only.clone(), bound(0x3000, 4, 4, 0x12)];
+    assert_eq!(retain_depth_flags(&scenes), vec![false, false]);
+    depth_only.depth_extent = None;
+    let scenes = [depth_only, bound(0x3000, 4, 4, 0x12)];
+    assert_eq!(retain_depth_flags(&scenes), vec![true, false]);
 }
 
 #[test]

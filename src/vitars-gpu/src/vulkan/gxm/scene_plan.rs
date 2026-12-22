@@ -217,15 +217,16 @@ impl GxmSceneRenderer {
         if scene.draws.len() > (u32::MAX / 4) as usize {
             return refuse(IneligibleReason::ResourceLimit);
         }
-        // A draw clipped away whole, or with no indices, contributes
-        // nothing whatever its state; skipping it is exact. A scene
+        // A draw clipped away whole, or assembling no whole
+        // primitive, contributes nothing whatever its state;
+        // skipping it is exact. A scene
         // whose draws all skip is exactly its clear, so the gates
         // below do not refuse it.
         // The fixed-function count is zero for every shader draw in
         // the live builder, so the GXP count is the draw's own when
         // a shader pair is present.
         let skipped = |draw: &GxmDraw| {
-            effective_index_count(draw) == 0
+            !draw_is_effective(draw)
                 || draw
                     .region_clip
                     .rect_in(target.width, target.height)

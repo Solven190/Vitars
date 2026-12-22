@@ -30,12 +30,23 @@ pub(super) fn whole_index_count(draw: &GxmDraw) -> Option<u32> {
     Some(gxp.index_count - gxp.index_count % multiple)
 }
 
+/// Whether `draw` assembles anything: indices naming at
+/// least one whole primitive. An unknown primitive or a
+/// draw with no shader pair stays effective where it
+/// names indices at all - assembly there is not this
+/// judgement's to guess, and planning refuses it by
+/// name. A partial-only draw is not effective: it
+/// rasterises, samples and stores nothing.
+pub(super) fn draw_is_effective(draw: &GxmDraw) -> bool {
+    effective_index_count(draw) != 0 && whole_index_count(draw) != Some(0)
+}
+
 /// Whether any draw in `scene` rasterises into a `width` x `height`
 /// target: a scene with none is exactly its clear, which this
 /// renderer never presents or writes back as a drawn target.
 pub(super) fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32) -> bool {
     scene.draws.iter().any(|draw| {
-        effective_index_count(draw) != 0
+        draw_is_effective(draw)
             && !draw
                 .region_clip
                 .rect_in(width, height)
@@ -47,7 +58,7 @@ pub(super) fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32)
 /// draws produces no pass at all, as on the wgpu chain:
 /// neither colour nor depth is loaded, cleared or stored,
 /// so skipping it is exact whatever surface it names. A
-/// pass whose draws all skip (no indices, or a region clip
+/// pass whose draws all skip (no whole primitive, or a region clip
 /// with no area) likewise paints and samples nothing, and
 /// skipping it is exact while no depth store or later
 /// depth sample would have read the attachment it cleared
@@ -77,14 +88,14 @@ fn depth_store_acts(scene: &RenderScene) -> bool {
         && crate::gpu_state::zls_on()
 }
 
-/// Whether any draw in `scene` would rasterise: indices
-/// to assemble and a region clip with area in the target
+/// Whether any draw in `scene` would rasterise: a whole
+/// primitive to assemble and a region clip with area in the target
 /// it names, or any clip but clip-all where it names none.
 pub(super) fn scene_has_effective_draw(scene: &RenderScene) -> bool {
     match scene.target.as_ref() {
         Some(target) => scene_draws_anything(scene, target.width, target.height),
         None => scene.draws.iter().any(|draw| {
-            effective_index_count(draw) != 0
+            draw_is_effective(draw)
                 && draw.region_clip.mode & 0xC000_0000
                     != vitars_platform::gpu::RegionClip::ALL
         }),
@@ -115,11 +126,16 @@ pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool) -> ChainPass {
             } else if retain_depth {
                 ChainPass::Refuse("unnamed-effective-draw-depth-sampled")
             } else if scene.draws.iter().any(|draw| {
-                effective_index_count(draw) != 0
-                    && draw
-                        .gxp
-                        .as_ref()
-                        .is_some_and(|gxp| !gxp.frag_store_windows.is_empty())
+                // The linked spec beside the captured
+                // windows: a capture that missed the
+                // window does not make the guest write
+                // skippable.
+                draw_is_effective(draw)
+                    && draw.gxp.as_ref().is_some_and(|gxp| {
+                        !gxp.frag_store_windows.is_empty()
+                            || !vitars_shader::store_windows_for_fragment_blob(&gxp.fprog)
+                                .is_empty()
+                    })
             }) {
                 ChainPass::Refuse("unnamed-effective-draw-store-window")
             } else {
@@ -390,7 +406,7 @@ pub(super) fn note_pass_refusal(
     let effective = scene
         .draws
         .iter()
-        .filter(|draw| effective_index_count(draw) != 0)
+        .filter(|draw| draw_is_effective(draw))
         .count();
     let target_key = scene
         .target
@@ -1180,7 +1196,7 @@ pub(super) fn dry_run_refusals(
                 let effective = scene
                     .draws
                     .iter()
-                    .filter(|draw| effective_index_count(draw) != 0)
+                    .filter(|draw| draw_is_effective(draw))
                     .count();
                 let target_key = scene
                     .target
@@ -1231,8 +1247,7 @@ pub(super) fn dry_run_refusals(
             );
         }
         let skipped = |draw: &GxmDraw| {
-            effective_index_count(draw) == 0
-                || whole_index_count(draw) == Some(0)
+            !draw_is_effective(draw)
                 || draw
                     .region_clip
                     .rect_in(target.width, target.height)

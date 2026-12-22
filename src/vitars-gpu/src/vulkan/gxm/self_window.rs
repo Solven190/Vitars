@@ -174,7 +174,7 @@ pub(super) struct DrawnRects {
 
 impl DrawnRects {
     pub(super) fn push_draw(&mut self, draw: &GxmDraw, width: u32, height: u32) {
-        if effective_index_count(draw) != 0
+        if draw_is_effective(draw)
             && !draw
                 .region_clip
                 .rect_in(width, height)
