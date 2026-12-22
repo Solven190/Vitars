@@ -2581,6 +2581,51 @@ pub(super) fn depth_plane_ranges(scene: &RenderScene) -> Option<[(u32, u64); 2]>
     ])
 }
 
+/// The injectable plane writer one scene spells, where
+/// its guest form is known exactly: a published format
+/// at a linear stride, one sample (a multisampled
+/// plane's guest grid is the sample rows, whose aspect
+/// copy is a separate path the mixed reconstruction does
+/// not take), a stated extent, and the stencil plane
+/// named where the format writes one separately. An
+/// unknown format, a swizzled type or a multisampled
+/// plane returns `None`: its bytes have no established
+/// guest form here and a descriptor crossing it refuses
+/// as it always has.
+pub(super) fn plane_writer(scene: &RenderScene) -> Option<PlaneWriter> {
+    if scene.depth_addr == 0 || scene.zls_control & 0x0001_1000 != 0 {
+        return None;
+    }
+    let guest_format = scene.zls_control & 0x07EE_E000;
+    match guest_format {
+        // DF32, DF32M, D16, packed S8D24: no separate
+        // stencil plane to name.
+        0x0004_4000 | 0x000C_C000 | 0x0244_4000 | 0x0126_6000 => {}
+        // DF32_S8, DF32M_S8, S8: the stencil plane is
+        // named or its bytes are nowhere to inject from.
+        0x0006_6000 | 0x000E_E000 | 0x0002_2000 if scene.stencil_addr != 0 => {}
+        _ => return None,
+    }
+    let (width, height, samples) = match scene.target.as_ref() {
+        Some(target) => (target.width, target.height, scene_samples(target)),
+        None => {
+            let (width, height) = depth_only_extent(scene)?;
+            (width, height, 1)
+        }
+    };
+    if width == 0 || height == 0 || samples != 1 {
+        return None;
+    }
+    Some(PlaneWriter {
+        depth_addr: scene.depth_addr,
+        stencil_addr: scene.stencil_addr,
+        width,
+        height,
+        stride_samples: ((((scene.zls_control >> 3) & 0xff) + 1) * 32).max(width),
+        guest_format,
+    })
+}
+
 /// The guest ranges one scene's depth store writes: its
 /// planes' ranges, where it stores at all.
 pub(super) fn depth_store_ranges(scene: &RenderScene, zls_on: bool) -> Option<[(u32, u64); 2]> {
@@ -2924,7 +2969,17 @@ pub(super) fn exact_depth_sample(
 /// bindings' exact-sample keys; judging every pass
 /// against every later draw again was quadratic in the
 /// chain's scenes for the same verdict
-/// [`exact_depth_sample`] spells per binding.
+/// [`exact_depth_sample`] spells per binding. A later
+/// descriptor crossing from an earlier colour surface
+/// into this pass's planes retains it the same way: the
+/// mixed reconstruction injects its guest bytes where
+/// the plane wrote last, and skipping the writer would
+/// leave that tail reading the overlay's zero grace.
+/// That judgement is deliberately the cheap superset -
+/// a known-format plane, a reconstruction-shaped
+/// descriptor tight-crossing it and overlapping an
+/// earlier colour surface - and the chain shape decides
+/// exactness whole.
 pub(super) fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
     let mut later: std::collections::HashSet<(u32, u32, u32, DepthPlane)> =
         std::collections::HashSet::new();
@@ -2934,6 +2989,9 @@ pub(super) fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
     // skip guard retains it.
     let mut later_planes: std::collections::HashSet<(u32, DepthPlane)> =
         std::collections::HashSet::new();
+    // Later descriptors a mixed reconstruction could
+    // spell, whole: their tight rows decide the crossing.
+    let mut later_mixed: Vec<GxmTexture> = Vec::new();
     let mut flags = vec![false; scenes.len()];
     for (index, scene) in scenes.iter().enumerate().rev() {
         // The extents a later descriptor may name this
@@ -2973,6 +3031,22 @@ pub(super) fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
         };
         flags[index] = plane(scene.depth_addr, DepthPlane::Depth)
             || plane(scene.stencil_addr, DepthPlane::Stencil);
+        if !flags[index] && let Some(writer) = plane_writer(scene) {
+            flags[index] = later_mixed.iter().any(|texture| {
+                writer.ranges().iter().any(|&(addr, bytes)| {
+                    descriptor_tight_intersects_range(texture, addr, bytes)
+                }) && scenes[..index].iter().any(|earlier| {
+                    earlier.target.as_ref().is_some_and(|target| {
+                        ranges_overlap(
+                            texture.data_addr,
+                            texture_guest_bytes(texture),
+                            target.data_addr,
+                            target_bytes(target),
+                        )
+                    })
+                })
+            });
+        }
         for bound in scene
             .draws
             .iter()
@@ -2988,6 +3062,20 @@ pub(super) fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
                     spec.plane,
                 ));
                 later_planes.insert((bound.tex.data_addr, spec.plane));
+            }
+            if bound.tex.faces == 1
+                && bound.tex.compressed.is_none()
+                && bound.tex.planar_yuv.is_none()
+                && descriptor_bytes(bound.tex.base_format).is_some()
+                && !later_mixed.iter().any(|held| {
+                    held.data_addr == bound.tex.data_addr
+                        && held.width == bound.tex.width
+                        && held.height == bound.tex.height
+                        && held.row_bytes == bound.tex.row_bytes
+                        && held.base_format == bound.tex.base_format
+                })
+            {
+                later_mixed.push(bound.tex.clone());
             }
         }
     }

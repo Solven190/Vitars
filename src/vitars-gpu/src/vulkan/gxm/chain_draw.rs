@@ -250,187 +250,18 @@ impl GxmSceneRenderer {
         if plan.samples > 1 {
             return self.read_msaa_depth_writeback(device, plan, image, format);
         }
-        let Some(texel_bytes) = depth_copy_texel_bytes(format) else {
+        let Some((depth, stencil)) = read_depth_image_guest(
+            device,
+            image,
+            format,
+            plan.width,
+            plan.height,
+            plan.guest_format,
+            plan.write_depth,
+            plan.write_stencil,
+        )?
+        else {
             return Ok(None);
-        };
-        let texels = plan.width as u64 * plan.height as u64;
-        let depth_bytes = if plan.write_depth {
-            texels * texel_bytes
-        } else {
-            0
-        };
-        let stencil_offset = depth_bytes.div_ceil(4) * 4;
-        let stencil_bytes = if plan.write_stencil { texels } else { 0 };
-        let total = (stencil_offset + stencil_bytes).max(16);
-        let d = device.handle().clone();
-        let (buffer, memory) = host_buffer(device, total, vk::BufferUsageFlags::TRANSFER_DST)?;
-        // Set only when a submitted copy could not be waited
-        // or idled: its handles are leaked, never destroyed in
-        // flight.
-        let mut leaked = false;
-        // Every handle created here is destroyed on every path
-        // after the fence, or before any submission names it.
-        let run = (|| -> Result<Vec<u8>, VulkanError> {
-            let family = device
-                .candidate()
-                .graphics_family
-                .expect("selection only picks a graphics family");
-            let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
-            // SAFETY: pool_info outlives the call.
-            let pool = unsafe { d.create_command_pool(&pool_info, None) }?;
-            let result = (|| -> Result<Vec<u8>, VulkanError> {
-                let command_info = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1);
-                // SAFETY: command_info outlives the call.
-                let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
-                let begin_info = vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-                // SAFETY: the command buffer was just allocated.
-                unsafe { d.begin_command_buffer(command, &begin_info) }?;
-                let mut regions = Vec::new();
-                if plan.write_depth {
-                    regions.push(
-                        vk::BufferImageCopy::default()
-                            .buffer_offset(0)
-                            .buffer_row_length(plan.width)
-                            .buffer_image_height(plan.height)
-                            .image_subresource(vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::DEPTH,
-                                mip_level: 0,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })
-                            .image_extent(vk::Extent3D {
-                                width: plan.width,
-                                height: plan.height,
-                                depth: 1,
-                            }),
-                    );
-                }
-                if plan.write_stencil {
-                    regions.push(
-                        vk::BufferImageCopy::default()
-                            .buffer_offset(stencil_offset)
-                            .buffer_row_length(plan.width)
-                            .buffer_image_height(plan.height)
-                            .image_subresource(vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::STENCIL,
-                                mip_level: 0,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })
-                            .image_extent(vk::Extent3D {
-                                width: plan.width,
-                                height: plan.height,
-                                depth: 1,
-                            }),
-                    );
-                }
-                // SAFETY: recording on the live command buffer;
-                // the retained image rests in transfer-source
-                // layout, its store made visible by the fence
-                // the drawing scene waited, and the buffer
-                // outlives the fence wait below.
-                unsafe {
-                    d.cmd_copy_image_to_buffer(
-                        command,
-                        image,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        buffer,
-                        &regions,
-                    );
-                    d.end_command_buffer(command)?;
-                }
-                let fence_info = vk::FenceCreateInfo::default();
-                // SAFETY: fence_info outlives the call.
-                let fence = unsafe { d.create_fence(&fence_info, None) }?;
-                let commands = [command];
-                let submit = vk::SubmitInfo::default().command_buffers(&commands);
-                let submitted = {
-                    let _queue = device.lock_queue();
-                    // SAFETY: submit outlives the call; the queue
-                    // lock is held and everything recorded
-                    // outlives the fence wait.
-                    let sent =
-                        unsafe { d.queue_submit(device.graphics_queue(), &[submit], fence) };
-                    match sent {
-                        Ok(()) => {
-                            // SAFETY: the fence was just submitted
-                            // on this device.
-                            unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }
-                        }
-                        Err(error) => Err(error),
-                    }
-                };
-                if submitted.is_err() {
-                    // The copy may still be executing: idle the
-                    // device before anything it names is
-                    // destroyed, and leak rather than destroy
-                    // in flight if even that fails.
-                    // SAFETY: device_wait_idle is valid on this
-                    // device; on error the handles below are
-                    // deliberately leaked by the caller path.
-                    if unsafe { d.device_wait_idle() }.is_err() {
-                        leaked = true;
-                        return Err(VulkanError::from(submitted.expect_err("checked above")));
-                    }
-                }
-                // SAFETY: the fence is waited, never submitted,
-                // or the device is idle.
-                unsafe { d.destroy_fence(fence, None) };
-                submitted?;
-                // SAFETY: the memory is host-visible and
-                // coherent, and the fence proves the copy
-                // finished.
-                let bytes = unsafe {
-                    let mapped = d.map_memory(memory, 0, total, vk::MemoryMapFlags::empty())?;
-                    let bytes =
-                        std::slice::from_raw_parts(mapped.cast::<u8>(), total as usize).to_vec();
-                    d.unmap_memory(memory);
-                    bytes
-                };
-                Ok(bytes)
-            })();
-            if !leaked {
-                // SAFETY: the pool's command buffer is finished
-                // or was never submitted.
-                unsafe { d.destroy_command_pool(pool, None) };
-            }
-            result
-        })();
-        if !leaked {
-            // SAFETY: the buffer is finished or was never
-            // submitted.
-            unsafe {
-                d.destroy_buffer(buffer, None);
-                d.free_memory(memory, None);
-            }
-        }
-        let copied = run?;
-        let copied_stencil =
-            &copied[stencil_offset as usize..(stencil_offset + stencil_bytes) as usize];
-        let depth = if plan.write_depth {
-            match encode_guest_depth(
-                plan.guest_format,
-                format,
-                &copied[..depth_bytes as usize],
-                copied_stencil,
-                texels as usize,
-            ) {
-                Some(depth) => depth,
-                None => return Ok(None),
-            }
-        } else {
-            Vec::new()
-        };
-        // A packed surface's stencil already rode into the
-        // depth word; only a separate plane writes its own.
-        let stencil = if plan.write_stencil && plan.guest_format != 0x0126_6000 {
-            copied_stencil.to_vec()
-        } else {
-            Vec::new()
         };
         Ok(Some(GxmDepthWriteback {
             depth_addr: plan.depth_addr,
@@ -1122,6 +953,48 @@ impl GxmSceneRenderer {
                 }
                 ready
             };
+            // The mixed byte space the earlier passes
+            // left, as the shape judgement spelled it:
+            // standing colour surfaces by their live slot,
+            // every earlier pass drawn (the chain filtered
+            // to drawn passes above), planes retained by
+            // store or by a later reader. Plane bytes
+            // cross on demand like colour bytes, from the
+            // retained depth surface the writer left.
+            let mut slot = 0usize;
+            let live_flags: Vec<bool> = scenes[..index]
+                .iter()
+                .map(|earlier| {
+                    if earlier.target.is_some() {
+                        let standing = live.get(slot).is_some_and(|held| held.standing);
+                        slot += 1;
+                        standing
+                    } else {
+                        false
+                    }
+                })
+                .collect();
+            let drew_flags = vec![true; index];
+            let (_, writers) = byte_writers(
+                &scenes[..index],
+                &live_flags,
+                &drew_flags,
+                &retain_depth[..index],
+            );
+            let sampled_depth = &self.state.sampled_depth;
+            let pending_depth = &self.state.pending_depth;
+            let committed_depth = &self.state.depth;
+            let plane_bytes = |writer: &PlaneWriter| {
+                materialisations.set(materialisations.get() + 1);
+                flush_flights(device, &mut flights.borrow_mut())?;
+                read_plane_guest_bytes(
+                    device,
+                    sampled_depth,
+                    pending_depth,
+                    committed_depth,
+                    writer,
+                )
+            };
             let (substituted, direct) = match substitute_rendered(
                 scene,
                 &mut live,
@@ -1129,6 +1002,8 @@ impl GxmSceneRenderer {
                 &materialize,
                 &mut convert_ready,
                 convert_support,
+                &writers,
+                &plane_bytes,
             ) {
                 Ok(pair) => pair,
                 Err(PlanError::Ineligible(reason)) => {
@@ -2522,4 +2397,257 @@ impl GxmSceneRenderer {
             }
         }
     }
+}
+
+/// One retained depth-stencil image's guest plane bytes,
+/// tight rows: the aspect copies encoded in the guest
+/// form, depth and separate stencil. `None` where the
+/// device format cannot carry a plane the guest named:
+/// writing half a surface would leave the other plane
+/// stale beside fresh bytes, so the whole read is held
+/// back instead. The image rests in transfer-source
+/// layout, its writer's fence waited by the caller.
+#[allow(clippy::too_many_arguments)]
+fn read_depth_image_guest(
+    device: &Device,
+    image: vk::Image,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+    guest_format: u32,
+    write_depth: bool,
+    write_stencil: bool,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, VulkanError> {
+    let Some(texel_bytes) = depth_copy_texel_bytes(format) else {
+        return Ok(None);
+    };
+    let texels = width as u64 * height as u64;
+    let depth_bytes = if write_depth {
+        texels * texel_bytes
+    } else {
+        0
+    };
+    let stencil_offset = depth_bytes.div_ceil(4) * 4;
+    let stencil_bytes = if write_stencil { texels } else { 0 };
+    let total = (stencil_offset + stencil_bytes).max(16);
+    let d = device.handle().clone();
+    let (buffer, memory) = host_buffer(device, total, vk::BufferUsageFlags::TRANSFER_DST)?;
+    // Set only when a submitted copy could not be waited
+    // or idled: its handles are leaked, never destroyed in
+    // flight.
+    let mut leaked = false;
+    // Every handle created here is destroyed on every path
+    // after the fence, or before any submission names it.
+    let run = (|| -> Result<Vec<u8>, VulkanError> {
+        let family = device
+            .candidate()
+            .graphics_family
+            .expect("selection only picks a graphics family");
+        let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
+        // SAFETY: pool_info outlives the call.
+        let pool = unsafe { d.create_command_pool(&pool_info, None) }?;
+        let result = (|| -> Result<Vec<u8>, VulkanError> {
+            let command_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            // SAFETY: command_info outlives the call.
+            let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
+            let begin_info = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            // SAFETY: the command buffer was just allocated.
+            unsafe { d.begin_command_buffer(command, &begin_info) }?;
+            let mut regions = Vec::new();
+            if write_depth {
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(0)
+                        .buffer_row_length(width)
+                        .buffer_image_height(height)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::DEPTH,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth: 1,
+                        }),
+                );
+            }
+            if write_stencil {
+                regions.push(
+                    vk::BufferImageCopy::default()
+                        .buffer_offset(stencil_offset)
+                        .buffer_row_length(width)
+                        .buffer_image_height(height)
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::STENCIL,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth: 1,
+                        }),
+                );
+            }
+            // SAFETY: recording on the live command buffer;
+            // the retained image rests in transfer-source
+            // layout, its store made visible by the fence
+            // the drawing scene waited, and the buffer
+            // outlives the fence wait below.
+            unsafe {
+                d.cmd_copy_image_to_buffer(
+                    command,
+                    image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buffer,
+                    &regions,
+                );
+                d.end_command_buffer(command)?;
+            }
+            let fence_info = vk::FenceCreateInfo::default();
+            // SAFETY: fence_info outlives the call.
+            let fence = unsafe { d.create_fence(&fence_info, None) }?;
+            let commands = [command];
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            let submitted = {
+                let _queue = device.lock_queue();
+                // SAFETY: submit outlives the call; the queue
+                // lock is held and everything recorded
+                // outlives the fence wait.
+                let sent =
+                    unsafe { d.queue_submit(device.graphics_queue(), &[submit], fence) };
+                match sent {
+                    Ok(()) => {
+                        // SAFETY: the fence was just submitted
+                        // on this device.
+                        unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }
+                    }
+                    Err(error) => Err(error),
+                }
+            };
+            if submitted.is_err() {
+                // The copy may still be executing: idle the
+                // device before anything it names is
+                // destroyed, and leak rather than destroy
+                // in flight if even that fails.
+                // SAFETY: device_wait_idle is valid on this
+                // device; on error the handles below are
+                // deliberately leaked by the caller path.
+                if unsafe { d.device_wait_idle() }.is_err() {
+                    leaked = true;
+                    return Err(VulkanError::from(submitted.expect_err("checked above")));
+                }
+            }
+            // SAFETY: the fence is waited, never submitted,
+            // or the device is idle.
+            unsafe { d.destroy_fence(fence, None) };
+            submitted?;
+            // SAFETY: the memory is host-visible and
+            // coherent, and the fence proves the copy
+            // finished.
+            let bytes = unsafe {
+                let mapped = d.map_memory(memory, 0, total, vk::MemoryMapFlags::empty())?;
+                let bytes =
+                    std::slice::from_raw_parts(mapped.cast::<u8>(), total as usize).to_vec();
+                d.unmap_memory(memory);
+                bytes
+            };
+            Ok(bytes)
+        })();
+        if !leaked {
+            // SAFETY: the pool's command buffer is finished
+            // or was never submitted.
+            unsafe { d.destroy_command_pool(pool, None) };
+        }
+        result
+    })();
+    if !leaked {
+        // SAFETY: the buffer is finished or was never
+        // submitted.
+        unsafe {
+            d.destroy_buffer(buffer, None);
+            d.free_memory(memory, None);
+        }
+    }
+    let copied = run?;
+    let copied_stencil =
+        &copied[stencil_offset as usize..(stencil_offset + stencil_bytes) as usize];
+    let depth = if write_depth {
+        match encode_guest_depth(
+            guest_format,
+            format,
+            &copied[..depth_bytes as usize],
+            copied_stencil,
+            texels as usize,
+        ) {
+            Some(depth) => depth,
+            None => return Ok(None),
+        }
+    } else {
+        Vec::new()
+    };
+    // A packed surface's stencil already rode into the
+    // depth word; only a separate plane writes its own.
+    let stencil = if write_stencil && guest_format != 0x0126_6000 {
+        copied_stencil.to_vec()
+    } else {
+        Vec::new()
+    };
+    Ok(Some((depth, stencil)))
+}
+
+/// One plane writer's guest bytes from the retained
+/// depth surface it left in-chain, newest store first:
+/// kept for a sample, staged by its store, then the
+/// committed surface an earlier frame stored under the
+/// same key. `None` where no store holds it - a later
+/// write retired it, or the device format cannot carry
+/// its stencil - and the mixed reconstruction refuses
+/// rather than injecting zeroes.
+fn read_plane_guest_bytes(
+    device: &Device,
+    sampled: &DepthStore<DepthImage>,
+    pending: &DepthStore<DepthImage>,
+    committed: &DepthStore<DepthImage>,
+    writer: &PlaneWriter,
+) -> Result<Option<PlaneBytes>, VulkanError> {
+    let Some((key, image)) = [sampled, pending, committed]
+        .iter()
+        .flat_map(|store| store.entries.iter())
+        .find(|(key, entry)| {
+            key.0 == writer.depth_addr
+                && key.1 == writer.width
+                && key.2 == writer.height
+                && key.4 == 1
+                && (!writer.has_stencil_plane() || entry.stencil_addr == writer.stencil_addr)
+        })
+        .map(|(key, entry)| (*key, entry.payload.image))
+    else {
+        return Ok(None);
+    };
+    let format = vk::Format::from_raw(key.3);
+    if writer.writes_stencil() && !has_stencil(format) {
+        return Ok(None);
+    }
+    let Some((depth, stencil)) = read_depth_image_guest(
+        device,
+        image,
+        format,
+        writer.width,
+        writer.height,
+        writer.guest_format,
+        writer.writes_depth(),
+        writer.writes_stencil(),
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(PlaneBytes { depth, stencil }))
 }

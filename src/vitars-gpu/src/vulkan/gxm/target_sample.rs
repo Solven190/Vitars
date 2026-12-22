@@ -23,12 +23,17 @@
 //! only where every tight row is a live surface's tight
 //! row, with no zero grace: coverage itself is then the
 //! witness that it names those surfaces and not a
-//! recycled allocation beside them. What refuses is a
-//! spelling the byte space cannot honour: a compressed,
-//! planar or paletted payload, a cube, a non-identity raw
-//! plan, a tight row the applicable coverage does not
-//! cover, or a format at either end with no established
-//! layout.
+//! recycled allocation beside them. A descriptor crossing
+//! from the colour overlay into an earlier depth or
+//! stencil plane reconstructs from the mixed byte space
+//! instead: every writer in pass order, the latest write
+//! of each byte answering it, plane guest bytes injected
+//! where the plane wrote last within a small cap. What
+//! refuses is a spelling the byte space cannot honour: a
+//! compressed, planar or paletted payload, a cube, a
+//! non-identity raw plan, a tight row the applicable
+//! coverage does not cover, or a format at either end
+//! with no established layout.
 //!
 //! The encode mirrors the core writeback's row encoders
 //! where they exist and is the inverse of the core texture
@@ -199,6 +204,125 @@ impl From<&RttTarget> for TargetSurface {
 /// refuses whole rather than enumerating first, as past
 /// the byte budget above.
 const TARGET_SAMPLE_MAX_INTERVALS: usize = 1 << 20;
+
+/// One earlier pass's depth and stencil planes in the
+/// guest byte space, where their guest form is known
+/// exactly: the plane addresses, the stored extent, the
+/// row stride in samples and the `zlsControl` format
+/// field. A descriptor the colour overlay covers except
+/// where it crosses into such a plane - the measured
+/// chain's last texel is the first two D16 samples of
+/// the plane allocated where the colour surface ends -
+/// reconstructs from both: colour bytes where colour
+/// wrote last, plane guest bytes where the plane did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct PlaneWriter {
+    pub(super) depth_addr: u32,
+    pub(super) stencil_addr: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) stride_samples: u32,
+    pub(super) guest_format: u32,
+}
+
+impl PlaneWriter {
+    /// Guest bytes a depth sample holds, zero where the
+    /// surface is stencil alone.
+    pub(super) fn depth_sample_bytes(&self) -> usize {
+        match self.guest_format {
+            // S8: no depth plane.
+            0x0002_2000 => 0,
+            // D16.
+            0x0244_4000 => 2,
+            // DF32/DF32M and their _S8 pair, packed S8D24.
+            _ => 4,
+        }
+    }
+
+    /// Whether a separate stencil plane stands beside
+    /// the depth plane (packed S8D24 holds its stencil
+    /// in the depth word, DF32/D16 write none).
+    pub(super) fn has_stencil_plane(&self) -> bool {
+        matches!(self.guest_format, 0x0002_2000 | 0x0006_6000 | 0x000E_E000)
+    }
+
+    /// Whether the depth aspect holds guest bytes the
+    /// reconstruction injects.
+    pub(super) fn writes_depth(&self) -> bool {
+        self.depth_sample_bytes() > 0
+    }
+
+    /// Whether the stencil aspect holds guest bytes,
+    /// packed into the depth word or in its own plane.
+    pub(super) fn writes_stencil(&self) -> bool {
+        self.has_stencil_plane() || self.guest_format == 0x0126_6000
+    }
+
+    /// The planes' guest spans, depth then stencil, at
+    /// the row stride: what a descriptor crossing either
+    /// intersects, padding included.
+    pub(super) fn ranges(&self) -> [(u32, u64); 2] {
+        let rows = |sample: usize| {
+            (self.stride_samples as u64)
+                .saturating_mul(sample as u64)
+                .saturating_mul(self.height as u64)
+        };
+        [
+            (self.depth_addr, rows(self.depth_sample_bytes())),
+            (
+                if self.has_stencil_plane() {
+                    self.stencil_addr
+                } else {
+                    0
+                },
+                if self.has_stencil_plane() {
+                    rows(1)
+                } else {
+                    0
+                },
+            ),
+        ]
+    }
+}
+
+/// One plane writer's guest bytes, tight rows: depth in
+/// its guest sample form (D16 u16 quantised, DF32 f32,
+/// S8D24 packed over stencil), stencil a byte a sample
+/// where a separate plane stands. Empty where the
+/// surface writes no such plane.
+pub(super) struct PlaneBytes {
+    pub(super) depth: Vec<u8>,
+    pub(super) stencil: Vec<u8>,
+}
+
+/// One writer of the guest byte space, in pass order: a
+/// standing colour surface by its index among the
+/// overlay's surfaces, or a drawn pass's planes. A plane
+/// writer is injectable only where it carries its
+/// [`PlaneWriter`] - known guest form, retained in the
+/// chain - and otherwise stands by its spans alone: a
+/// byte it wrote last refuses, however exactly colour
+/// covers the rest, as the overlay alone always has.
+pub(super) enum ByteWriter {
+    Colour(usize),
+    Plane {
+        ranges: [(u32, u64); 2],
+        writer: Option<PlaneWriter>,
+    },
+}
+
+/// The most plane bytes one descriptor's reconstruction
+/// injects. The measured intersection is a four-byte
+/// allocation-boundary sliver; 64 KiB covers a tail
+/// crossing many rows while bounding the per-binding
+/// sweep and copy, and a descriptor reading more of a
+/// plane than that is a plane sample in disguise, which
+/// the exact depth spelling serves or the chain refuses.
+const MIXED_PLANE_MAX_BYTES: usize = 64 * 1024;
+
+/// The most injection segments one reconstruction walks,
+/// on the same bound.
+const MIXED_PLANE_MAX_SEGMENTS: usize = 16 * 1024;
 
 /// A surface's guest geometry, when its format has an
 /// established layout the attachment encodes into.
@@ -382,7 +506,11 @@ fn tight_intervals(
 /// reconstruction cannot encode refuses the spelling when
 /// its rows touch the descriptor's, whatever covers the
 /// rest: those bytes are its, in a form nothing here reads.
-fn overlay_covers(shape: &OverlayShape, surfaces: &[TargetSurface]) -> bool {
+fn overlay_covers(
+    shape: &OverlayShape,
+    surfaces: &[TargetSurface],
+    extra: &[(u128, u128)],
+) -> bool {
     let lo = shape.rows.first().map_or(0, |row| row.0);
     let hi = shape.rows.last().map_or(0, |row| row.1);
     let mut budget = TARGET_SAMPLE_MAX_INTERVALS - shape.rows.len();
@@ -423,6 +551,9 @@ fn overlay_covers(shape: &OverlayShape, surfaces: &[TargetSurface]) -> bool {
             covered.push((past_end, past_end + geometry.pitch));
         }
     }
+    // Bytes a plane writer wrote last and the mixed
+    // reconstruction injects cover as tight rows do.
+    covered.extend_from_slice(extra);
     covered.sort_unstable();
     let mut merged: Vec<(u128, u128)> = Vec::with_capacity(covered.len());
     for interval in covered {
@@ -568,7 +699,7 @@ pub(super) fn descriptor_range_covered_by_surfaces(
 /// refuses.
 fn overlay_judged(texture: &GxmTexture, surfaces: &[TargetSurface]) -> Option<OverlayShape> {
     let shape = overlay_shape(texture, surfaces)?;
-    overlay_covers(&shape, surfaces).then_some(shape)
+    overlay_covers(&shape, surfaces, &[]).then_some(shape)
 }
 
 /// Whether a texture naming earlier targets' bytes reads
@@ -578,6 +709,262 @@ fn overlay_judged(texture: &GxmTexture, surfaces: &[TargetSurface]) -> Option<Ov
 /// texture here.
 pub(super) fn exact_overlay_sample(texture: &GxmTexture, surfaces: &[TargetSurface]) -> bool {
     overlay_judged(texture, surfaces).is_some()
+}
+
+/// One plane's bytes landing in the descriptor's guest
+/// rows: `(row offset, plane tight offset, length)`
+/// segments, in the order the reverse walk found them.
+pub(super) struct PlaneInjection {
+    pub(super) writer: PlaneWriter,
+    pub(super) stencil: bool,
+    pub(super) segments: Vec<(usize, usize, usize)>,
+}
+
+/// A descriptor's mixed reconstruction, judged whole:
+/// the plane bytes to inject over the colour overlay.
+/// Empty where the overlay alone is exact and every
+/// plane byte a later colour write overwrote.
+pub(super) struct MixedPlan {
+    pub(super) injections: Vec<PlaneInjection>,
+}
+
+/// One writer's bytes clipped to the descriptor's tight
+/// rows: guest interval, offset in the descriptor's
+/// guest rows, offset in the writer's tight rows.
+struct WriterSegment {
+    start: u128,
+    end: u128,
+    dst: usize,
+    src: usize,
+}
+
+/// Clip sorted writer row intervals `(start, end, row)`
+/// of tight width `tight` to the descriptor's rows.
+fn clip_to_rows(
+    intervals: &[(u128, u128, u32)],
+    tight: u128,
+    rows: &[(u128, u128, u32)],
+    desc_tight: usize,
+) -> Option<Vec<WriterSegment>> {
+    let mut segments = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < intervals.len() && j < rows.len() {
+        let (start, end) = (
+            intervals[i].0.max(rows[j].0),
+            intervals[i].1.min(rows[j].1),
+        );
+        if start < end {
+            segments.push(WriterSegment {
+                start,
+                end,
+                dst: rows[j].2 as usize * desc_tight + usize::try_from(start - rows[j].0).ok()?,
+                src: intervals[i].2 as usize * usize::try_from(tight).ok()?
+                    + usize::try_from(start - intervals[i].0).ok()?,
+            });
+        }
+        if intervals[i].1 <= rows[j].1 {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    Some(segments)
+}
+
+/// Judge `texture` against the mixed byte space
+/// `writers` left in pass order over the overlay's
+/// `surfaces`: exact where every tight byte is covered
+/// by a colour tight row, the anchored zero grace, or a
+/// plane byte the plan injects, and the latest writer
+/// of every byte is one the reconstruction can spell -
+/// colour, or an injectable plane within the byte cap.
+/// A byte a non-injectable plane wrote last, a byte
+/// nothing covers, a descriptor no colour byte touches
+/// (a plane reinterpretation, not a mixed tail), and an
+/// intersection past the cap all refuse. Plane stride
+/// padding is no writer's byte: the store lands tight
+/// rows there, so a descriptor byte in the padding
+/// keeps the earlier writer or grace it already had.
+pub(super) fn mixed_overlay_plan(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    writers: &[ByteWriter],
+) -> Option<MixedPlan> {
+    let shape = overlay_shape(texture, surfaces)?;
+    let desc_tight = texture.width as usize * shape.desc_bpp;
+    let lo = shape.rows.first().map_or(0, |row| row.0);
+    let hi = shape.rows.last().map_or(0, |row| row.1);
+    let mut budget = TARGET_SAMPLE_MAX_INTERVALS - shape.rows.len();
+    enum Kind {
+        Colour,
+        Inject(PlaneWriter, bool),
+        Blocked,
+    }
+    let mut ordered: Vec<(Kind, Vec<WriterSegment>)> = Vec::new();
+    let mut colour_touches = false;
+    for writer in writers {
+        match writer {
+            ByteWriter::Colour(index) => {
+                let surface = surfaces.get(*index)?;
+                let geometry = shape.geometries.get(*index)?;
+                let tight = tight_intervals(surface, geometry.as_ref(), lo, hi, &mut budget)?;
+                if geometry.is_none() {
+                    // As the overlay judgement: a surface
+                    // whose layout nothing encodes refuses
+                    // where its rows touch the descriptor.
+                    if intervals_intersect(&tight, &shape.rows) {
+                        return None;
+                    }
+                    continue;
+                }
+                let geometry = geometry.as_ref().expect("checked");
+                let segments = clip_to_rows(&tight, geometry.tight, &shape.rows, desc_tight)?;
+                colour_touches |= !segments.is_empty();
+                ordered.push((Kind::Colour, segments));
+            }
+            ByteWriter::Plane {
+                writer: Some(plane),
+                ..
+            } => {
+                for (stencil, addr, sample) in [
+                    (false, plane.depth_addr, plane.depth_sample_bytes()),
+                    (
+                        true,
+                        plane.stencil_addr,
+                        usize::from(plane.has_stencil_plane()),
+                    ),
+                ] {
+                    if addr == 0 || sample == 0 {
+                        continue;
+                    }
+                    let tight = plane.width as u128 * sample as u128;
+                    let intervals = row_intervals(
+                        addr as u128,
+                        plane.stride_samples as u128 * sample as u128,
+                        tight,
+                        plane.height,
+                        lo,
+                        hi,
+                        &mut budget,
+                    )?;
+                    let segments = clip_to_rows(&intervals, tight, &shape.rows, desc_tight)?;
+                    if !segments.is_empty() {
+                        ordered.push((Kind::Inject(*plane, stencil), segments));
+                    }
+                }
+            }
+            ByteWriter::Plane {
+                ranges,
+                writer: None,
+            } => {
+                // No guest form or no retained surface:
+                // the whole span stands as the writer, as
+                // the plane claim prices it, padding and
+                // all.
+                let mut spans: Vec<(u128, u128, u32)> = ranges
+                    .iter()
+                    .filter(|&&(addr, bytes)| addr != 0 && bytes > 0)
+                    .map(|&(addr, bytes)| (addr as u128, addr as u128 + bytes as u128, 0))
+                    .collect();
+                spans.sort_unstable();
+                let segments = clip_to_rows(&spans, 0, &shape.rows, desc_tight)?;
+                if !segments.is_empty() {
+                    ordered.push((Kind::Blocked, segments));
+                }
+            }
+        }
+    }
+    if !colour_touches {
+        return None;
+    }
+    // Latest writer wins, walked in reverse: a writer's
+    // segments minus the bytes a later writer already
+    // claimed are the bytes it wrote last.
+    let mut claimed: Vec<(u128, u128)> = Vec::new();
+    let mut injections: Vec<PlaneInjection> = Vec::new();
+    let mut injected: Vec<(u128, u128)> = Vec::new();
+    let mut total = 0usize;
+    let mut segment_count = 0usize;
+    for (kind, segments) in ordered.iter().rev() {
+        for segment in segments {
+            // The pieces of this segment no later writer
+            // claimed.
+            let mut pieces: Vec<(u128, u128)> = Vec::new();
+            let mut at = segment.start;
+            for &(start, end) in &claimed {
+                if end <= at {
+                    continue;
+                }
+                if start >= segment.end {
+                    break;
+                }
+                if start > at {
+                    pieces.push((at, start.min(segment.end)));
+                }
+                at = at.max(end);
+                if at >= segment.end {
+                    break;
+                }
+            }
+            if at < segment.end {
+                pieces.push((at, segment.end));
+            }
+            match kind {
+                Kind::Colour => {}
+                Kind::Blocked => {
+                    if !pieces.is_empty() {
+                        return None;
+                    }
+                }
+                Kind::Inject(plane, stencil) => {
+                    for (start, end) in pieces {
+                        let len = usize::try_from(end - start).ok()?;
+                        total = total.checked_add(len)?;
+                        segment_count += 1;
+                        if total > MIXED_PLANE_MAX_BYTES
+                            || segment_count > MIXED_PLANE_MAX_SEGMENTS
+                        {
+                            return None;
+                        }
+                        let offset = usize::try_from(start - segment.start).ok()?;
+                        injected.push((start, end));
+                        let entry = match injections
+                            .iter_mut()
+                            .find(|held| held.writer == *plane && held.stencil == *stencil)
+                        {
+                            Some(entry) => entry,
+                            None => {
+                                injections.push(PlaneInjection {
+                                    writer: *plane,
+                                    stencil: *stencil,
+                                    segments: Vec::new(),
+                                });
+                                injections.last_mut().expect("pushed")
+                            }
+                        };
+                        entry
+                            .segments
+                            .push((segment.dst + offset, segment.src + offset, len));
+                    }
+                }
+            }
+        }
+        // This writer's bytes stand claimed for every
+        // earlier writer, merged into the sorted set.
+        for segment in segments {
+            claimed.push((segment.start, segment.end));
+        }
+        claimed.sort_unstable();
+        let mut merged: Vec<(u128, u128)> = Vec::with_capacity(claimed.len());
+        for interval in claimed.drain(..) {
+            match merged.last_mut() {
+                Some(last) if interval.0 <= last.1 => last.1 = last.1.max(interval.1),
+                _ => merged.push(interval),
+            }
+        }
+        claimed = merged;
+    }
+    overlay_covers(&shape, surfaces, &injected).then_some(MixedPlan { injections })
 }
 
 /// Whether `texture` names `surface` so exactly that the
@@ -1032,6 +1419,19 @@ fn overlay_guest_rows(
 ) -> Option<(Vec<u8>, usize)> {
     let geometries: Vec<TargetSurface> = surfaces.iter().map(|(surface, _)| *surface).collect();
     let shape = overlay_judged(texture, &geometries)?;
+    paint_guest_rows(texture, surfaces, &shape)
+}
+
+/// The descriptor's guest rows painted from the
+/// surfaces' readbacks in pass order under a judged
+/// shape: tight rows land where they sit in guest
+/// memory, and bytes no surface wrote stay zero, as the
+/// grace spells them.
+fn paint_guest_rows(
+    texture: &GxmTexture,
+    surfaces: &[(TargetSurface, &[u8])],
+    shape: &OverlayShape,
+) -> Option<(Vec<u8>, usize)> {
     let desc_tight = texture.width as usize * shape.desc_bpp;
     let mut guest_rows = zeroed(desc_tight.checked_mul(texture.height as usize)?)?;
     let lo = shape.rows.first().map_or(0, |row| row.0);
@@ -1114,6 +1514,62 @@ pub(super) fn overlay_sample_bytes(
     surfaces: &[(TargetSurface, &[u8])],
 ) -> Option<Vec<u8>> {
     let (guest_rows, desc_bpp) = overlay_guest_rows(texture, surfaces)?;
+    decode_guest_rows(texture, guest_rows, desc_bpp)
+}
+
+/// The descriptor's image reconstructed from the mixed
+/// byte space under a judged `plan`: the colour overlay
+/// painted as always, the plan's plane guest bytes
+/// injected where the plane wrote last, then the
+/// descriptor's own decode. `planes` carries each
+/// injection writer's tight guest bytes; a missing or
+/// short plane refuses whole rather than injecting
+/// zeroes where the plane wrote.
+pub(super) fn mixed_overlay_sample_bytes(
+    texture: &GxmTexture,
+    surfaces: &[(TargetSurface, &[u8])],
+    plan: &MixedPlan,
+    planes: &[(PlaneWriter, PlaneBytes)],
+) -> Option<Vec<u8>> {
+    let geometries: Vec<TargetSurface> = surfaces.iter().map(|(surface, _)| *surface).collect();
+    let shape = overlay_shape(texture, &geometries)?;
+    let (mut guest_rows, desc_bpp) = paint_guest_rows(texture, surfaces, &shape)?;
+    for injection in &plan.injections {
+        let plane = &injection.writer;
+        let bytes = planes
+            .iter()
+            .find(|(held, _)| held == plane)
+            .map(|(_, bytes)| bytes)?;
+        let (source, tight) = if injection.stencil {
+            (
+                &bytes.stencil,
+                plane.width as usize * plane.height as usize,
+            )
+        } else {
+            (
+                &bytes.depth,
+                plane.width as usize * plane.height as usize * plane.depth_sample_bytes(),
+            )
+        };
+        if source.len() != tight {
+            return None;
+        }
+        for &(dst, src, len) in &injection.segments {
+            guest_rows
+                .get_mut(dst..dst.checked_add(len)?)?
+                .copy_from_slice(source.get(src..src.checked_add(len)?)?);
+        }
+    }
+    decode_guest_rows(texture, guest_rows, desc_bpp)
+}
+
+/// Guest rows decoded under the descriptor's own format
+/// and swizzle, to the seam the caller substitutes.
+fn decode_guest_rows(
+    texture: &GxmTexture,
+    guest_rows: Vec<u8>,
+    desc_bpp: usize,
+) -> Option<Vec<u8>> {
     if decode_is_identity(texture) {
         return Some(guest_rows);
     }

@@ -144,6 +144,8 @@ fn substitute_cpu<'a>(
         },
         &mut |_| false,
         ConvertSupport::default(),
+        &[],
+        &|_| Ok(None),
     ) {
         Ok((scene, _)) => Ok(scene),
         Err(PlanError::Ineligible(reason)) => Err(reason),

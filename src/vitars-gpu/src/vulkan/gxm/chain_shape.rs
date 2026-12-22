@@ -896,6 +896,7 @@ pub(super) fn chain_shape_counted(
                                 &scenes[..index],
                                 &live,
                                 &drew,
+                                &retain_depth[..index],
                             ) {
                                 Ok(claimed) => claimed,
                                 Err(reason) => {
@@ -1644,6 +1645,49 @@ pub(super) fn note_dry_run_refusals(
     }
 }
 
+/// The mixed byte space the earlier scenes left, in
+/// pass order: each standing colour surface (the
+/// overlay's surfaces, in their order) and each drawn
+/// pass's planes behind its own colour, the depth store
+/// being the later write within a pass. A plane writer
+/// is injectable only where the chain retained it - its
+/// store acts, or a later sample or mixed reader
+/// retained it - and its guest form is known; otherwise
+/// it stands by its spans and a byte it wrote last
+/// refuses. The shape judgement and substitution build
+/// the one list, so neither can spell a writer the other
+/// refuses.
+pub(super) fn byte_writers(
+    earlier: &[RenderScene],
+    live: &[bool],
+    drew: &[bool],
+    retain: &[bool],
+) -> (Vec<TargetSurface>, Vec<ByteWriter>) {
+    let mut surfaces: Vec<TargetSurface> = Vec::new();
+    let mut writers: Vec<ByteWriter> = Vec::new();
+    for (at, scene) in earlier.iter().enumerate() {
+        if !drew.get(at).copied().unwrap_or(false) {
+            continue;
+        }
+        if live.get(at).copied().unwrap_or(false)
+            && let Some(target) = scene.target.as_ref()
+        {
+            writers.push(ByteWriter::Colour(surfaces.len()));
+            surfaces.push(TargetSurface::from(target));
+        }
+        let ranges =
+            depth_plane_ranges(scene).unwrap_or([(scene.depth_addr, 4), (scene.stencil_addr, 1)]);
+        if ranges.iter().any(|&(addr, bytes)| addr != 0 && bytes > 0) {
+            let writer = (depth_store_acts(scene)
+                || retain.get(at).copied().unwrap_or(false))
+            .then(|| plane_writer(scene))
+            .flatten();
+            writers.push(ByteWriter::Plane { ranges, writer });
+        }
+    }
+    (surfaces, writers)
+}
+
 /// Judge one texture binding against the earlier scenes:
 /// `Ok(true)` where an earlier surface claims it and the
 /// claim is served exactly, `Ok(false)` where nothing
@@ -1656,6 +1700,7 @@ fn judge_claimed_texture(
     earlier: &[RenderScene],
     live: &[bool],
     drew: &[bool],
+    retain: &[bool],
 ) -> Result<bool, IneligibleReason> {
     // An earlier surface claims this texture when its
     // priced range overlaps the texture's: the bytes
@@ -1742,16 +1787,16 @@ fn judge_claimed_texture(
     if colour_claim.is_none() && depth_claim.is_none() {
         return Ok(false);
     }
-    let live_surfaces: Vec<TargetSurface> = earlier
-        .iter()
-        .zip(live)
-        .filter(|(_, live)| **live)
-        .filter_map(|(scene, _)| scene.target.as_ref().map(TargetSurface::from))
-        .collect();
+    let (live_surfaces, writers) = byte_writers(earlier, live, drew, retain);
     // A depth or stencil plane whose bytes the
     // descriptor reads, and no later colour write
     // overwrote, is not the colour overlay's to
-    // answer, however exactly it covers the rest.
+    // answer, however exactly it covers the rest. The
+    // mixed byte space answers it instead where the
+    // plane writer was retained in-chain under a known
+    // guest form and the intersection is small: colour
+    // bytes where colour wrote last, plane guest bytes
+    // where the plane did.
     let plane_unoverwritten = earlier.iter().enumerate().any(|(at, scene)| {
         if !drew[at] {
             return false;
@@ -1786,9 +1831,19 @@ fn judge_claimed_texture(
         && live_surfaces
             .iter()
             .any(|surface| surface_tight_intersects_descriptor(texture, surface));
-    if exact_overlay_sample(texture, &live_surfaces)
-        && !plane_unoverwritten
-        && !plane_shaped_colour
+    let plane_intersects = writers.iter().any(|writer| match writer {
+        ByteWriter::Plane { ranges, .. } => ranges.iter().any(|&(addr, bytes)| {
+            ranges_overlap(texture.data_addr, texture_bytes, addr, bytes)
+                && descriptor_tight_intersects_range(texture, addr, bytes)
+        }),
+        ByteWriter::Colour(_) => false,
+    });
+    let mixed = plane_intersects
+        .then(|| mixed_overlay_plan(texture, &live_surfaces, &writers))
+        .flatten();
+    if !plane_shaped_colour
+        && ((exact_overlay_sample(texture, &live_surfaces) && !plane_unoverwritten)
+            || mixed.is_some())
     {
         return Ok(true);
     }
@@ -2088,12 +2143,20 @@ fn note_materialisation(
 /// bytes: bound directly from the retained GPU image where
 /// the descriptor spells it exactly, and carrying the
 /// overlay of materialised bytes where it spells another
-/// view. A target a later depth store superseded no longer
-/// stands as the surface's colour and does not substitute.
-/// Sampler state - filters, address modes, gamma, declared
-/// levels - is the guest binding's own and stays. The scene
-/// clones only where CPU bytes or a window fill replace
-/// captured state; a direct bind alone borrows it whole.
+/// view. A descriptor crossing from the overlay into an
+/// earlier plane carries the mixed reconstruction instead,
+/// its plane bytes crossed through `plane_bytes` as colour
+/// crosses through `materialize`; `writers` is the mixed
+/// byte space [`byte_writers`] spelled for the passes
+/// before this scene, its colour indices naming the
+/// standing surfaces in their order. A target a later
+/// depth store superseded no longer stands as the
+/// surface's colour and does not substitute. Sampler
+/// state - filters, address modes, gamma, declared
+/// levels - is the guest binding's own and stays. The
+/// scene clones only where CPU bytes or a window fill
+/// replace captured state; a direct bind alone borrows it
+/// whole.
 pub(super) fn substitute_rendered<'a>(
     scene: &'a RenderScene,
     live: &mut [LiveColour],
@@ -2101,6 +2164,8 @@ pub(super) fn substitute_rendered<'a>(
     materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
     support: ConvertSupport,
+    writers: &[ByteWriter],
+    plane_bytes: &dyn Fn(&PlaneWriter) -> Result<Option<PlaneBytes>, VulkanError>,
 ) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds)> {
     // Standing surfaces in pass order, by live index.
     let standing: Vec<usize> = live
@@ -2147,6 +2212,14 @@ pub(super) fn substitute_rendered<'a>(
                     standing
                         .iter()
                         .any(|&index| overlaps(bound.tex.data_addr, range, &live[index].surface))
+                        || writers.iter().any(|writer| match writer {
+                            ByteWriter::Plane { ranges, .. } => ranges.iter().any(
+                                |&(addr, bytes)| {
+                                    ranges_overlap(bound.tex.data_addr, range, addr, bytes)
+                                },
+                            ),
+                            ByteWriter::Colour(_) => false,
+                        })
                         || (bound.tex.guest_bytes_unwritten
                             && retained.images.keys().any(|key| {
                                 ranges_overlap(
@@ -2179,6 +2252,10 @@ pub(super) fn substitute_rendered<'a>(
     // separates a live overlay from a retained one.
     type OverlayKey = [u64; 11];
     let mut overlay_memo: HashMap<OverlayKey, Texels> = HashMap::new();
+    // Plane guest bytes crossed for this scene's mixed
+    // reconstructions, by writer: a plane crosses at
+    // most once a scene, however many bindings inject it.
+    let mut plane_cache: Vec<(PlaneWriter, PlaneBytes)> = Vec::new();
     // Conversions memoise the same way: one spelling a
     // scene converts once however many draws bind it, and
     // planning dedupes the converted image by its sources.
@@ -2281,6 +2358,56 @@ pub(super) fn substitute_rendered<'a>(
                     .rev()
                     .copied()
                     .find(|&index| overlaps(tex.data_addr, range, &live[index].surface));
+                let at_live_base = standing
+                    .iter()
+                    .any(|&index| live[index].surface.addr == tex.data_addr);
+                // A reconstruction this scene already
+                // spelled answers whole, mixed tail
+                // included: the writers do not change
+                // during the scan, so neither does its
+                // verdict, and a lighting pass binding one
+                // descriptor in many draws pays the mixed
+                // judgement once.
+                if let Some(bytes) = overlay_memo
+                    .get(&overlay_key(false, tex))
+                    .or_else(|| overlay_memo.get(&overlay_key(true, tex)))
+                {
+                    clone_needed = true;
+                    direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
+                    actions.push((
+                        draw_index,
+                        vertex,
+                        binding_index,
+                        Action::Cpu(bytes.clone()),
+                    ));
+                    continue;
+                }
+                // A descriptor crossing into an earlier
+                // plane is judged against the mixed byte
+                // space whole, as the shape judgement
+                // judged it: where a plane byte wrote last
+                // and the plan injects it, no direct bind
+                // or GPU conversion of the colour surfaces
+                // spells those bytes, so the CPU mixed
+                // reconstruction below is the one answer.
+                // Where no plan spells it, the refusal
+                // below names it rather than leaving stale
+                // guest bytes standing.
+                let plane_intersects = writers.iter().any(|writer| match writer {
+                    ByteWriter::Plane { ranges, .. } => ranges.iter().any(|&(addr, bytes)| {
+                        ranges_overlap(tex.data_addr, range, addr, bytes)
+                            && descriptor_tight_intersects_range(tex, addr, bytes)
+                    }),
+                    ByteWriter::Colour(_) => false,
+                });
+                let mixed = if plane_intersects && (!plane_shaped || at_live_base) {
+                    mixed_overlay_plan(tex, &standing_surfaces, writers)
+                } else {
+                    None
+                };
+                let mixed_cpu = mixed
+                    .as_ref()
+                    .is_some_and(|plan| !plan.injections.is_empty());
                 // Direct binding is the first answer, over
                 // every standing surface, not only the
                 // claiming one: a neighbour may claim the
@@ -2299,7 +2426,9 @@ pub(super) fn substitute_rendered<'a>(
                         }))
                     .then_some(gpu)
                 });
-                if let Some(gpu) = direct_at {
+                if !mixed_cpu
+                    && let Some(gpu) = direct_at
+                {
                     direct.push((
                         draw_index,
                         vertex,
@@ -2309,15 +2438,13 @@ pub(super) fn substitute_rendered<'a>(
                     actions.push((draw_index, vertex, binding_index, Action::Direct));
                     continue;
                 }
-                let at_live_base = standing
-                    .iter()
-                    .any(|&index| live[index].surface.addr == tex.data_addr);
                 // A memoised conversion answers only where a
                 // fresh one could: a plane-shaped descriptor
                 // away from a live base is the retained
                 // depth surface's to answer, however an
                 // identical spelling converted before.
-                if (!plane_shaped || at_live_base)
+                if !mixed_cpu
+                    && (!plane_shaped || at_live_base)
                     && let Some(bind) = convert_memo
                         .get(&overlay_key(false, tex))
                         .or_else(|| convert_memo.get(&overlay_key(true, tex)))
@@ -2333,7 +2460,7 @@ pub(super) fn substitute_rendered<'a>(
                 // in this scene's command buffer, where the
                 // overlay reconstruction waited a fence and
                 // crossed to the CPU.
-                if !plane_shaped || at_live_base {
+                if !mixed_cpu && (!plane_shaped || at_live_base) {
                     let claiming_at =
                         claiming.and_then(|index| standing.iter().position(|&held| held == index));
                     if let Some(convert) = convert_bind(
@@ -2351,20 +2478,6 @@ pub(super) fn substitute_rendered<'a>(
                         actions.push((draw_index, vertex, binding_index, Action::Direct));
                         continue;
                     }
-                }
-                if let Some(bytes) = overlay_memo
-                    .get(&overlay_key(false, tex))
-                    .or_else(|| overlay_memo.get(&overlay_key(true, tex)))
-                {
-                    clone_needed = true;
-                    direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
-                    actions.push((
-                        draw_index,
-                        vertex,
-                        binding_index,
-                        Action::Cpu(bytes.clone()),
-                    ));
-                    continue;
                 }
                 // The live surfaces overlay in pass order: a
                 // later pass overwrites its tight rows and
@@ -2396,7 +2509,8 @@ pub(super) fn substitute_rendered<'a>(
                     .saturating_mul(u64::from(tex.row_bytes))
                     .saturating_add(u64::from(tex.width).saturating_mul(desc_bpp));
                 let candidate = tex.height > 0
-                    && standing.iter().any(|&index| {
+                    && (mixed_cpu
+                        || standing.iter().any(|&index| {
                         let surface = live[index].surface;
                         let bpp = crate::gpu_state::gxm_color_bytes_per_pixel(surface.format)
                             .unwrap_or(4) as u64;
@@ -2414,7 +2528,7 @@ pub(super) fn substitute_rendered<'a>(
                             )
                             .saturating_add(pitch),
                         )
-                    });
+                        }));
                 // Judge the overlay on geometry alone first:
                 // materialising a surface the descriptor's
                 // tight rows never touch, or one whose bytes
@@ -2422,7 +2536,7 @@ pub(super) fn substitute_rendered<'a>(
                 // and a full readback for nothing.
                 let overlay = if candidate
                     && (!plane_shaped || at_live_base)
-                    && exact_overlay_sample(tex, &standing_surfaces)
+                    && (mixed_cpu || exact_overlay_sample(tex, &standing_surfaces))
                 {
                     let touching: Vec<TargetSurface> = standing
                         .iter()
@@ -2459,7 +2573,26 @@ pub(super) fn substitute_rendered<'a>(
                             )
                         })
                         .collect();
-                    overlay_sample_bytes(tex, &surfaces)
+                    if mixed_cpu {
+                        // Cross each injection writer's
+                        // plane bytes once; a writer no
+                        // retained surface answers leaves
+                        // the reconstruction unspelled and
+                        // the refusal below names it.
+                        let plan = mixed.as_ref().expect("mixed_cpu judged");
+                        for injection in &plan.injections {
+                            if !plane_cache
+                                .iter()
+                                .any(|(held, _)| *held == injection.writer)
+                                && let Some(bytes) = plane_bytes(&injection.writer)?
+                            {
+                                plane_cache.push((injection.writer, bytes));
+                            }
+                        }
+                        mixed_overlay_sample_bytes(tex, &surfaces, plan, &plane_cache)
+                    } else {
+                        overlay_sample_bytes(tex, &surfaces)
+                    }
                 } else {
                     None
                 };
@@ -2468,6 +2601,35 @@ pub(super) fn substitute_rendered<'a>(
                         let bytes = Texels::ready(bytes);
                         overlay_memo.insert(overlay_key(false, tex), bytes.clone());
                         Action::Cpu(bytes)
+                    }
+                    // A descriptor crossing an earlier plane
+                    // that no mixed plan spells - unknown
+                    // guest form, unretained writer, over
+                    // the cap - or whose plane bytes no
+                    // retained surface crossed, refuses
+                    // named: the shape judgement refused it
+                    // whole, and leaving the guest bytes
+                    // standing here would bind what the
+                    // plane replaced.
+                    None if (!plane_shaped || at_live_base)
+                        && (mixed_cpu || (plane_intersects && mixed.is_none())) =>
+                    {
+                        note_texture_refusal_keyed(
+                            format!("mixed depth overlap tex [{}]", texture_shape_key(tex)),
+                            || {
+                                format!(
+                                    "mixed depth overlap tex {:#x} {}x{} format {:#x} row {} unwritten {} writers {}",
+                                    tex.data_addr,
+                                    tex.width,
+                                    tex.height,
+                                    tex.base_format,
+                                    tex.row_bytes,
+                                    tex.guest_bytes_unwritten,
+                                    writers.len()
+                                )
+                            },
+                        );
+                        return refuse(IneligibleReason::Texture);
                     }
                     // A claimed descriptor no exact answer
                     // spells refuses named, plane-shaped at a

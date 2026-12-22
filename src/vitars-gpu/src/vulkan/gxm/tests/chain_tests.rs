@@ -228,6 +228,8 @@ fn direct_bind_wins_over_a_neighbouring_priced_claim() {
         &|_| panic!("direct bind must not materialise"),
         &mut |_| false,
         ConvertSupport::default(),
+        &[],
+        &|_| Ok(None),
     )
     .expect("direct sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
@@ -270,6 +272,8 @@ fn a_plane_spelling_at_a_colour_base_refuses_named() {
         &|_| panic!("refusal must not materialise"),
         &mut |_| false,
         ConvertSupport::default(),
+        &[],
+        &|_| Ok(None),
     );
     assert!(matches!(
         result,
@@ -370,6 +374,325 @@ fn d16_plane_claim_prices_two_bytes_a_sample() {
     assert_eq!(chain_shape(&[colour, depth_only, reader(0x4200)]), Ok(()));
 }
 
+/// The phone chain, shrunk with its arithmetic exact: a
+/// raw64 colour surface 8x4 at 0x1000 (64-byte rows,
+/// ending at 0x1100), a D16 depth-only pass at 0x1100,
+/// and a descriptor at 0x1004, 16x4 at the same 64-byte
+/// pitch, whose tight rows the colour overlay covers
+/// whole except the last texel: its four bytes are the
+/// plane's first two D16 samples.
+fn mixed_colour(addr: u32) -> RenderScene {
+    let mut quad = draw([1.0, 0.0, 0.0, 1.0]);
+    quad.viewport = [4.0, 4.0, 2.0, -2.0, 0.5, 0.5];
+    quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+    let mut colour = scene(vec![quad]);
+    let target = colour.target.as_mut().expect("target");
+    target.data_addr = addr;
+    target.width = 8;
+    target.height = 4;
+    target.stride_px = 8;
+    target.format = 0x0100_0000;
+    colour
+}
+
+fn mixed_depth(zls: u32) -> RenderScene {
+    let mut depth_only = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    depth_only.target = None;
+    depth_only.depth_addr = 0x1100;
+    depth_only.stencil_addr = 0;
+    depth_only.depth_extent = Some((32, 4));
+    depth_only.zls_control = zls;
+    depth_only
+}
+
+fn mixed_reader() -> RenderScene {
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    bound.viewport = [4.0, 4.0, 2.0, -2.0, 0.5, 0.5];
+    bound.gxp.as_mut().expect("gxp").viewport = bound.viewport;
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1004;
+        tex.width = 16;
+        tex.height = 4;
+        tex.base_format = 0x0d;
+        tex.texel = TexelSeam::Rgba16Float;
+        tex.row_bytes = 64;
+        tex.rgba = Texels::ready(vec![0; 16 * 4 * 8]);
+        tex.guest_bytes_unwritten = true;
+    }
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x3000;
+    reader
+}
+
+#[test]
+fn mixed_colour_depth_tail_is_exact() {
+    let chain = |zls: u32| [mixed_colour(0x1000), mixed_depth(zls), mixed_reader()];
+    // D16 at a 32-sample stride, FORCE_STORE: retained
+    // in-chain, its guest form known, so the mixed byte
+    // space reconstructs exactly and the chain draws.
+    assert_eq!(chain_shape(&chain(0x0244_4000 | 0x4)), Ok(()));
+    // The same plane under a format field no guest form
+    // spells refuses as it always has.
+    assert_eq!(
+        chain_shape(&chain(0x0200_0000 | 0x4)),
+        Err(IneligibleReason::Texture)
+    );
+    // Without the store the mixed reader retains the
+    // writer for the chain, as an exact plane sample
+    // does: skipping it would leave the tail reading the
+    // overlay's zero grace instead of the plane's bytes.
+    assert_eq!(chain_shape(&chain(0x0244_4000)), Ok(()));
+    // A later colour surface over the tail overwrites
+    // the plane byte whole: the overlay alone answers,
+    // even where the plane format is unknown.
+    assert_eq!(
+        chain_shape(&[
+            mixed_colour(0x1000),
+            mixed_depth(0x0200_0000 | 0x4),
+            mixed_colour(0x1100),
+            mixed_reader(),
+        ]),
+        Ok(())
+    );
+}
+
+/// The substituted image is exact texel for texel: the
+/// colour overlay shifted by the descriptor's four
+/// bytes, and the last texel from the plane - a clear
+/// at depth 1.0 quantises to 0xffff D16 samples, whose
+/// bytes the S8S8S8S8 descriptor reads as -1 lanes. A
+/// later colour write over the tail wins over the
+/// plane, and an intersection past the cap refuses.
+#[test]
+fn mixed_tail_substitutes_plane_bytes_exactly() {
+    let reader = mixed_reader();
+    let slot = |addr: u32, first: u8| {
+        let mut slot = LiveColour::new(TargetSurface {
+            addr,
+            width: 8,
+            height: 4,
+            stride_px: 8,
+            format: 0x0100_0000,
+            gamma: false,
+        });
+        slot.standing = true;
+        slot.cpu = Some(
+            (0..256u32)
+                .map(|at| first.wrapping_add(at as u8))
+                .collect::<Vec<u8>>()
+                .into(),
+        );
+        slot
+    };
+    let plane = |_: &PlaneWriter| {
+        Ok(Some(PlaneBytes {
+            depth: vec![0xff; 32 * 4 * 2],
+            stencil: Vec::new(),
+        }))
+    };
+    let earlier = [mixed_colour(0x1000), mixed_depth(0x0244_4000 | 0x4)];
+    let (_, writers) = byte_writers(&earlier, &[true, false], &[true, true], &[false, false]);
+    let (scene_out, direct) = substitute_rendered(
+        &reader,
+        &mut [slot(0x1000, 0)],
+        &mut RetainedTargets::new(),
+        &|_| panic!("mixed reconstruction must not materialise"),
+        &mut |_| false,
+        ConvertSupport::default(),
+        &writers,
+        &plane,
+    )
+    .expect("mixed sample");
+    assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
+    let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    let lanes = |at: usize| -> [u16; 4] {
+        tex.rgba[at * 8..at * 8 + 8]
+            .chunks_exact(2)
+            .map(|half| u16::from_le_bytes(half.try_into().expect("half")))
+            .collect::<Vec<u16>>()
+            .try_into()
+            .expect("lanes")
+    };
+    // Texel 62 reads colour bytes 252..256, snorm lanes.
+    assert_eq!(
+        lanes(62),
+        [-4.0, -3.0, -2.0, -1.0].map(|lane| crate::gxm::f32_to_half(lane / 127.0))
+    );
+    // The last texel is the plane's first two samples:
+    // 0xff bytes as snorm lanes, -1/127 each.
+    assert_eq!(lanes(63), [crate::gxm::f32_to_half(-1.0 / 127.0); 4]);
+    // A later colour surface at the plane's address
+    // wrote the tail last: its bytes answer, and the
+    // plane is never crossed.
+    let earlier = [
+        mixed_colour(0x1000),
+        mixed_depth(0x0244_4000 | 0x4),
+        mixed_colour(0x1100),
+    ];
+    let (_, writers) = byte_writers(
+        &earlier,
+        &[true, false, true],
+        &[true, true, true],
+        &[false, false, false],
+    );
+    let (scene_out, _) = substitute_rendered(
+        &reader,
+        &mut [slot(0x1000, 0), slot(0x1100, 0x40)],
+        &mut RetainedTargets::new(),
+        &|_| panic!("overlay must not materialise"),
+        &mut |_| false,
+        ConvertSupport::default(),
+        &writers,
+        &|_| panic!("overwritten plane must not cross"),
+    )
+    .expect("later colour wins");
+    let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    let last: [u16; 4] = tex.rgba[63 * 8..63 * 8 + 8]
+        .chunks_exact(2)
+        .map(|half| u16::from_le_bytes(half.try_into().expect("half")))
+        .collect::<Vec<u16>>()
+        .try_into()
+        .expect("lanes");
+    // Colour bytes 0x40..0x44 as snorm lanes.
+    assert_eq!(
+        last,
+        [64.0, 65.0, 66.0, 67.0].map(|lane| crate::gxm::f32_to_half(lane / 127.0))
+    );
+    // The stencil plane injects through the same seam:
+    // a DF32_S8 writer whose stencil plane stands where
+    // the colour surface ends, its depth plane elsewhere.
+    let mut depth = mixed_depth(0x0006_6000 | 0x4);
+    depth.depth_addr = 0x2000;
+    depth.stencil_addr = 0x1100;
+    let earlier = [mixed_colour(0x1000), depth];
+    let (_, writers) = byte_writers(&earlier, &[true, false], &[true, true], &[false, false]);
+    let (scene_out, _) = substitute_rendered(
+        &reader,
+        &mut [slot(0x1000, 0)],
+        &mut RetainedTargets::new(),
+        &|_| panic!("mixed reconstruction must not materialise"),
+        &mut |_| false,
+        ConvertSupport::default(),
+        &writers,
+        &|_| {
+            let mut stencil = vec![0u8; 32 * 4];
+            stencil[..4].copy_from_slice(&[64, 65, 66, 67]);
+            Ok(Some(PlaneBytes {
+                depth: vec![0; 32 * 4 * 4],
+                stencil,
+            }))
+        },
+    )
+    .expect("stencil tail");
+    let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    let last: [u16; 4] = tex.rgba[63 * 8..63 * 8 + 8]
+        .chunks_exact(2)
+        .map(|half| u16::from_le_bytes(half.try_into().expect("half")))
+        .collect::<Vec<u16>>()
+        .try_into()
+        .expect("lanes");
+    assert_eq!(
+        last,
+        [64.0, 65.0, 66.0, 67.0].map(|lane| crate::gxm::f32_to_half(lane / 127.0))
+    );
+    // Past the injection cap the plan refuses: a plane
+    // over the colour surface whole, every descriptor
+    // row reading it last, is a plane sample in
+    // disguise, not a boundary sliver.
+    let surface = TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 4096,
+        stride_px: 8,
+        format: 0x0100_0000,
+        gamma: false,
+    };
+    let mut tall = mixed_reader();
+    {
+        let tex = &mut Arc::make_mut(&mut tall.draws[0].gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.height = 4096;
+    }
+    let tex = &tall.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    let writer = PlaneWriter {
+        depth_addr: 0x1020,
+        stencil_addr: 0,
+        width: 32,
+        height: 4096,
+        stride_samples: 32,
+        guest_format: 0x0244_4000,
+    };
+    let writers = [
+        ByteWriter::Colour(0),
+        ByteWriter::Plane {
+            ranges: writer.ranges(),
+            writer: Some(writer),
+        },
+    ];
+    assert!(mixed_overlay_plan(tex, &[surface], &writers).is_none());
+}
+
+/// The shrunk phone chain on the device, in a byte
+/// spelling whose pixels name their source: a green
+/// colour surface 16x4 at 0x1000 (64-byte rows, ending
+/// at 0x1100), a D16 depth-only FORCE_STORE at 0x1100
+/// clearing to depth 1.0, and a reader sampling the
+/// surface's last row shifted four bytes, so its last
+/// texel is the plane's first two D16 samples. Colour
+/// texels read green; the plane tail reads the depth
+/// the pass drew there, window depth 0.5 quantised to
+/// 0x8000 samples, where the zero grace read black -
+/// and the chain draws at all where it refused whole
+/// before.
+#[test]
+fn mixed_tail_chain_draws_on_device() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut quad = draw([0.0, 1.0, 0.0, 1.0]);
+    quad.viewport = [8.0, 8.0, 2.0, -2.0, 0.5, 0.5];
+    quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+    let mut colour = scene(vec![quad]);
+    {
+        let target = colour.target.as_mut().expect("target");
+        target.data_addr = 0x1000;
+        target.width = 16;
+        target.height = 4;
+        target.stride_px = 16;
+    }
+    let mut reader = mixed_reader();
+    {
+        let tex = &mut Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+            .tex;
+        tex.data_addr = 0x10c4;
+        tex.height = 1;
+        tex.base_format = 0x0c;
+        tex.texel = TexelSeam::Rgba8;
+        tex.rgba = Texels::ready(vec![0; 16 * 4]);
+    }
+    let chain = [colour, mixed_depth(0x0244_4000 | 0x4), reader];
+    match renderer
+        .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+        .expect("mixed tail chain")
+    {
+        GxmChainOutcome::Drawn(targets) => {
+            assert_eq!(targets.len(), 2, "depth-only pass returns no entry");
+            assert_eq!(texel(&targets[1].rgba, 1, 0), [0, 255, 0, 255]);
+            // The reader's last pixel: the plane tail,
+            // two 0x8000 samples as bytes.
+            assert_eq!(texel(&targets[1].rgba, 7, 0), [0, 128, 0, 128]);
+        }
+        GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+            eprintln!("depth format cannot transfer on this host - skipping");
+        }
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("mixed tail chain refused: {}", reason.as_str())
+        }
+    }
+}
+
 #[test]
 fn cull_and_sampler_follow_the_software_and_wide_rules() {
     // Only MVP-space draws cull, as the software
@@ -432,6 +755,8 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
         &|_| panic!("exact sample must not materialise"),
         &mut |_| false,
         ConvertSupport::default(),
+        &[],
+        &|_| Ok(None),
     )
     .expect("exact sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
@@ -454,6 +779,8 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
             &materialize,
             &mut |_| false,
             ConvertSupport::default(),
+            &[],
+            &|_| Ok(None),
         )
         .expect("window sample");
         assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
@@ -473,6 +800,8 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
         &materialize,
         &mut |_| false,
         ConvertSupport::default(),
+        &[],
+        &|_| Ok(None),
     )
     .expect("twice sample");
     let first = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
@@ -525,6 +854,8 @@ fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
             float_shader: true,
             byte: false,
         },
+        &[],
+        &|_| Ok(None),
     )
     .expect("direct sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
@@ -558,6 +889,8 @@ fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
         &|_| Ok(readback.clone()),
         &mut |_| false,
         ConvertSupport::default(),
+        &[],
+        &|_| Ok(None),
     )
     .expect("cpu sample");
     assert!(matches!(scene_out, std::borrow::Cow::Owned(_)));
@@ -650,6 +983,8 @@ fn logged_byte_view_overlay_converts_on_the_gpu() {
             float_shader: false,
             byte: true,
         },
+        &[],
+        &|_| Ok(None),
     )
     .expect("byte view sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
@@ -748,6 +1083,8 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
         &|_| panic!("signed view must not materialise"),
         &mut |_| true,
         support,
+        &[],
+        &|_| Ok(None),
     )
     .expect("offset view sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
@@ -777,6 +1114,8 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
         &|_| panic!("half view must not materialise"),
         &mut |_| true,
         support,
+        &[],
+        &|_| Ok(None),
     )
     .expect("half view sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
@@ -2876,6 +3215,8 @@ fn far_composite_sample_binds_the_cpu_overlay() {
         &|_| panic!("composite bytes are already on the CPU"),
         &mut |_| false,
         ConvertSupport::default(),
+        &[],
+        &|_| Ok(None),
     )
     .expect("composite sample");
     assert!(
@@ -3484,6 +3825,8 @@ fn non_rasterising_draws_judge_no_binding_or_window() {
         &|_| panic!("no materialisation for a skipped binding"),
         &mut |_| false,
         ConvertSupport::default(),
+        &[],
+        &|_| Ok(None),
     )
     .expect("substitution skips the binding");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
@@ -3505,6 +3848,8 @@ fn non_rasterising_draws_judge_no_binding_or_window() {
         &|_| panic!("cpu bytes already stand"),
         &mut |_| false,
         ConvertSupport::default(),
+        &[],
+        &|_| Ok(None),
     )
     .expect("window fill substitution");
     let windows: Vec<&[u8]> = scene_out

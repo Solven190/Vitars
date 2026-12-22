@@ -2042,6 +2042,8 @@ fn logged_subrectangle_samples_and_converts_exactly() {
             float_shader: true,
             byte: false,
         },
+        &[],
+        &|_| Ok(None),
     )
     .expect("converted sub-rectangle");
     assert_eq!(direct.len(), 1);
@@ -2060,6 +2062,8 @@ fn logged_subrectangle_samples_and_converts_exactly() {
         &|_| Ok(readback.clone()),
         &mut |_| false,
         ConvertSupport::default(),
+        &[],
+        &|_| Ok(None),
     )
     .expect("reconstructed sub-rectangle");
     assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
