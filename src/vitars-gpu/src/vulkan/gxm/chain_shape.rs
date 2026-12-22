@@ -1618,38 +1618,90 @@ fn convert_bind(
             return Some(bind);
         }
     }
-    if support.byte
-        && let Some((parts, selector, offset, texel_bytes)) = byte_view_parts(texture, surfaces)
-    {
-        let mut copies = Vec::with_capacity(parts.len());
-        for part in parts {
-            copies.push(ByteCopy {
-                source: gpus[part.index]?,
-                guest_bpp: part.guest_bpp,
-                pitch_px: part.pitch_px,
-                rows: part.rows,
-                shift: part.shift,
-            });
-        }
-        let format = match texture.texel {
-            TexelSeam::Rgba16Float if texture.base_format == 0x0d => {
-                vk::Format::R8G8B8A8_SNORM
-            }
-            TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
-            TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
-            _ if texture.gamma => vk::Format::R8G8B8A8_SRGB,
-            _ => vk::Format::R8G8B8A8_UNORM,
-        };
-        return Some(ConvertBind::Byte {
-            copies,
-            row_bytes: texture.row_bytes,
-            selector,
-            offset,
-            texel_bytes,
-            format,
-        });
+    if support.byte && let Some(parts) = byte_view_parts(texture, surfaces) {
+        return byte_bind(texture, gpus, parts, Vec::new());
     }
     None
+}
+
+/// A byte-view bind from its judged parts: each part's
+/// retained image, the sample format the descriptor's
+/// seam spells, and the plane patch a mixed descriptor
+/// carries over the copies. A part with no GPU image
+/// leaves the overlay to answer.
+fn byte_bind(
+    texture: &GxmTexture,
+    gpus: &[Option<ColourRef>],
+    (parts, selector, offset, texel_bytes): (Vec<ByteViewPart>, u32, u64, u32),
+    patch: Vec<PlanePatchGroup>,
+) -> Option<ConvertBind> {
+    let mut copies = Vec::with_capacity(parts.len());
+    for part in parts {
+        copies.push(ByteCopy {
+            source: gpus[part.index]?,
+            guest_bpp: part.guest_bpp,
+            pitch_px: part.pitch_px,
+            rows: part.rows,
+            shift: part.shift,
+        });
+    }
+    let format = match texture.texel {
+        TexelSeam::Rgba16Float if texture.base_format == 0x0d => vk::Format::R8G8B8A8_SNORM,
+        TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+        TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
+        _ if texture.gamma => vk::Format::R8G8B8A8_SRGB,
+        _ => vk::Format::R8G8B8A8_UNORM,
+    };
+    Some(ConvertBind::Byte {
+        copies,
+        row_bytes: texture.row_bytes,
+        selector,
+        offset,
+        texel_bytes,
+        format,
+        patch,
+    })
+}
+
+/// The GPU mixed reconstruction answering `texture`
+/// under a judged `plan`: the byte view of the colour
+/// surfaces, patched with the plan's plane guest bytes
+/// from the retained depth images `plane_source` names.
+/// `None` where no byte view spells the colour part, a
+/// writer's image is not held, or the patch passes its
+/// bound - the CPU mixed reconstruction answers then,
+/// exactly as before.
+fn mixed_byte_bind(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    gpus: &[Option<ColourRef>],
+    plan: &MixedPlan,
+    support: ConvertSupport,
+    plane_source: &mut dyn FnMut(&PlaneWriter, bool) -> Option<PlaneSource>,
+) -> Option<ConvertBind> {
+    if !support.byte {
+        return None;
+    }
+    let desc_tight = texture.width as usize * descriptor_bytes(texture.base_format)?;
+    if desc_tight == 0 {
+        return None;
+    }
+    // The injections' guest intervals: a segment sits in
+    // one descriptor row, at its tight offset there.
+    let injected: Vec<(u128, u128)> = plan
+        .injections
+        .iter()
+        .flat_map(|injection| &injection.segments)
+        .map(|&(dst, _, len)| {
+            let start = texture.data_addr as u128
+                + (dst / desc_tight) as u128 * texture.row_bytes as u128
+                + (dst % desc_tight) as u128;
+            (start, start + len as u128)
+        })
+        .collect();
+    let parts = byte_view_parts_mixed(texture, surfaces, &injected)?;
+    let patch = plane_patch_groups(texture, plan, parts.2, plane_source)?;
+    byte_bind(texture, gpus, parts, patch)
 }
 
 /// One materialisation's shape in the log, once per
@@ -1770,6 +1822,7 @@ pub(super) fn substitute_rendered<'a>(
         writers,
         &[],
         plane_bytes,
+        &mut |_, _| None,
         &mut SelfWindowSpecCache::default(),
     )
     .map(|(scene, direct, _)| (scene, direct))
@@ -1788,6 +1841,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     writers: &[ByteWriter],
     earlier_planes: &[EarlierPlane],
     plane_bytes: &dyn Fn(&PlaneRequest<'_>) -> Result<Option<PlaneBytes>, VulkanError>,
+    plane_source: &mut dyn FnMut(&PlaneWriter, bool) -> Option<PlaneSource>,
     self_specs: &mut SelfWindowSpecCache,
 ) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds, ClaimedStats)> {
     // Standing surfaces in pass order, by live index.
@@ -2179,8 +2233,10 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 // space whole: where a plane byte wrote last
                 // and the plan injects it, no direct bind
                 // or GPU conversion of the colour surfaces
-                // spells those bytes, so the CPU mixed
-                // reconstruction below is the one answer.
+                // spells those bytes, so the mixed
+                // reconstruction - patched byte view where
+                // one spells it, CPU below otherwise - is
+                // the one answer.
                 // Where no plan spells it, the refusal
                 // below names it rather than leaving stale
                 // guest bytes standing.
@@ -2196,7 +2252,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 } else {
                     None
                 };
-                let mixed_cpu = mixed
+                let mixed_injects = mixed
                     .as_ref()
                     .is_some_and(|plan| !plan.injections.is_empty());
                 // A plane byte in the descriptor's tight
@@ -2227,7 +2283,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         }))
                     .then_some(gpu)
                 });
-                if !mixed_cpu
+                if !mixed_injects
                     && let Some(gpu) = direct_at
                 {
                     count_claimed!(true, true);
@@ -2248,9 +2304,12 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 // fresh one could: a plane-shaped descriptor
                 // away from a live base is the retained
                 // depth surface's to answer, however an
-                // identical spelling converted before.
-                if !mixed_cpu
-                    && (!plane_shaped || at_live_base)
+                // identical spelling converted before. A
+                // mixed spelling memoises its patched byte
+                // view the same way: the writers do not
+                // change during the scan, so an identical
+                // descriptor crosses the same plane bytes.
+                if (!plane_shaped || at_live_base)
                     && let Some((bind, claimed_flag)) = convert_memo
                         .get(&overlay_key(false, tex))
                         .map(|bind| (bind, true))
@@ -2275,19 +2334,38 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 // under it. Either queues behind the writers
                 // in this scene's command buffer, where the
                 // overlay reconstruction waited a fence and
-                // crossed to the CPU.
-                if !mixed_cpu && (!plane_shaped || at_live_base) {
+                // crossed to the CPU. A mixed descriptor
+                // converts the same way where its colour part
+                // is a byte view: the copies land the colour
+                // byte space and the patch writes the plane
+                // bytes over it from the retained depth
+                // image, so neither surface crosses to the
+                // CPU for a boundary tail.
+                if !plane_shaped || at_live_base {
                     let claiming_at =
                         claiming.and_then(|index| standing.iter().position(|&held| held == index));
-                    if let Some(convert) = convert_bind(
-                        tex,
-                        &standing_surfaces,
-                        &standing_gpus,
-                        claiming_at,
-                        support,
-                        convert_ready,
-                    )
-                    {
+                    let convert = if mixed_injects {
+                        mixed.as_ref().and_then(|plan| {
+                            mixed_byte_bind(
+                                tex,
+                                &standing_surfaces,
+                                &standing_gpus,
+                                plan,
+                                support,
+                                plane_source,
+                            )
+                        })
+                    } else {
+                        convert_bind(
+                            tex,
+                            &standing_surfaces,
+                            &standing_gpus,
+                            claiming_at,
+                            support,
+                            convert_ready,
+                        )
+                    };
+                    if let Some(convert) = convert {
                         let bind = SampleBind::Convert(convert);
                         convert_memo.insert(overlay_key(false, tex), bind.clone());
                         count_claimed!(true, true);
@@ -2354,7 +2432,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     .saturating_mul(u64::from(tex.row_bytes))
                     .saturating_add(u64::from(tex.width).saturating_mul(desc_bpp));
                 let candidate = tex.height > 0
-                    && (mixed_cpu
+                    && (mixed_injects
                         || standing.iter().any(|&index| {
                         let surface = live[index].surface;
                         let bpp = crate::gpu_state::gxm_color_bytes_per_pixel(surface.format)
@@ -2381,7 +2459,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 // and a full readback for nothing.
                 let overlay = if candidate
                     && (!plane_shaped || at_live_base)
-                    && (mixed_cpu || exact_overlay_sample(tex, &standing_surfaces))
+                    && (mixed_injects || exact_overlay_sample(tex, &standing_surfaces))
                 {
                     let touching: Vec<TargetSurface> = standing
                         .iter()
@@ -2429,7 +2507,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                             )
                         })
                         .collect();
-                    if mixed_cpu {
+                    if mixed_injects {
                         // Cross only the tight ranges
                         // this plan injects from each
                         // writer, less what an earlier
@@ -2438,7 +2516,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         // answers leaves the
                         // reconstruction unspelled and
                         // the refusal below names it.
-                        let plan = mixed.as_ref().expect("mixed_cpu judged");
+                        let plan = mixed.as_ref().expect("mixed_injects judged");
                         let mut writers: Vec<PlaneWriter> = Vec::new();
                         for injection in &plan.injections {
                             if !writers.contains(&injection.writer) {
@@ -2570,7 +2648,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     // standing here would bind what the
                     // plane replaced.
                     None if (!plane_shaped || at_live_base)
-                        && (mixed_cpu || (plane_intersects && mixed.is_none())) =>
+                        && (mixed_injects || (plane_intersects && mixed.is_none())) =>
                     {
                         note_mixed_depth_overlap(tex, range, writers);
                         return refuse(IneligibleReason::Texture);

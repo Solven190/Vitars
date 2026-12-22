@@ -2252,7 +2252,23 @@ pub(super) enum ColourSamplePlan {
         selector: u32,
         offset: u64,
         texel_bytes: u32,
+        /// Plane patches over the copies, planned whole:
+        /// each group's entries placed in the arena and
+        /// its pipeline resolved, empty where the colour
+        /// overlay alone spells the descriptor.
+        patch: Vec<PlannedPlanePatch>,
     },
+}
+
+/// One plane patch planned whole: the group to write,
+/// its cached pipeline, and where its entries - one
+/// `vec4<u32>` a guest byte, scratch offset and sample
+/// column, row and lane - sit in the scene arena.
+pub(super) struct PlannedPlanePatch {
+    pub(super) group: PlanePatchGroup,
+    pub(super) pipeline: usize,
+    pub(super) entries_offset: u64,
+    pub(super) entries_bytes: u64,
 }
 
 impl ColourSamplePlan {
@@ -4428,6 +4444,7 @@ pub(super) struct GxmState {
     pub(super) sampled_depth: DepthStore<DepthImage>,
     pub(super) depth_converts: Vec<CachedDepthConvert>,
     pub(super) colour_converts: Vec<CachedColourConvert>,
+    pub(super) plane_patches: Vec<CachedPlanePatch>,
     pub(super) expands: Vec<CachedExpand>,
     /// Uploaded texture images retained across scenes.
     pub(super) textures: TextureCache<CachedTextureImage>,
@@ -4483,6 +4500,9 @@ impl Drop for GxmState {
         for convert in &self.colour_converts {
             convert.destroy(device);
         }
+        for patch in &self.plane_patches {
+            patch.destroy(device);
+        }
         for expand in &self.expands {
             expand.destroy(device);
         }
@@ -4517,6 +4537,7 @@ mod tests {
             selector: 0,
             offset,
             texel_bytes: 4,
+            patch: Vec::new(),
         }
     }
 

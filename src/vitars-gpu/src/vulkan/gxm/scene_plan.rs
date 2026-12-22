@@ -95,6 +95,7 @@ fn convert_dedup_hash(
             selector,
             offset,
             texel_bytes,
+            patch,
             ..
         } => {
             1u8.hash(&mut hasher);
@@ -108,6 +109,19 @@ fn convert_dedup_hash(
                     copy.shift,
                 )
                     .hash(&mut hasher);
+            }
+            patch.len().hash(&mut hasher);
+            for group in patch {
+                (
+                    group.writer,
+                    group.stencil,
+                    group.source.image.as_raw(),
+                    group.bytes.len(),
+                )
+                    .hash(&mut hasher);
+                for byte in &group.bytes {
+                    (byte.dst, byte.x, byte.y, byte.lane).hash(&mut hasher);
+                }
             }
         }
     }
@@ -2412,6 +2426,7 @@ impl GxmSceneRenderer {
                                 selector,
                                 offset,
                                 texel_bytes,
+                                patch,
                             }),
                             ConvertBind::Byte {
                                 copies: wanted,
@@ -2419,6 +2434,7 @@ impl GxmSceneRenderer {
                                 selector: wanted_selector,
                                 offset: wanted_offset,
                                 texel_bytes: wanted_texel_bytes,
+                                patch: wanted_patch,
                                 ..
                             },
                         ) => {
@@ -2433,6 +2449,13 @@ impl GxmSceneRenderer {
                                         && held.pitch_px == wanted.pitch_px
                                         && held.rows == wanted.rows
                                         && held.shift == wanted.shift
+                                })
+                                && patch.len() == wanted_patch.len()
+                                && patch.iter().zip(wanted_patch).all(|(held, wanted)| {
+                                    held.group.writer == wanted.writer
+                                        && held.group.stencil == wanted.stencil
+                                        && held.group.source.image == wanted.source.image
+                                        && held.group.bytes == wanted.bytes
                                 })
                         }
                         _ => false,
@@ -2492,14 +2515,47 @@ impl GxmSceneRenderer {
                     selector,
                     offset,
                     texel_bytes,
+                    patch,
                     ..
-                } => ColourSamplePlan::Byte {
-                    copies: copies.clone(),
-                    row_bytes: *row_bytes,
-                    selector: *selector,
-                    offset: *offset,
-                    texel_bytes: *texel_bytes,
-                },
+                } => {
+                    // Each patch group's entries ride the
+                    // arena as storage the dispatch reads,
+                    // at the device's storage offset
+                    // alignment; the pipeline was probed at
+                    // substitution, so this only names it.
+                    let mut planned_patch = Vec::with_capacity(patch.len());
+                    for group in patch {
+                        let entries_bytes = (group.bytes.len() * 16) as u64;
+                        let entries_offset = planned.arena_reserve(
+                            ArenaFamily::Depth,
+                            entries_bytes as usize,
+                            limits.min_storage_buffer_offset_alignment as usize,
+                        )?;
+                        let entries = &mut planned.arena
+                            [entries_offset as usize..(entries_offset + entries_bytes) as usize];
+                        for (byte, entry) in group.bytes.iter().zip(entries.chunks_exact_mut(16)) {
+                            for (word, value) in
+                                entry.chunks_exact_mut(4).zip([byte.dst, byte.x, byte.y, byte.lane])
+                            {
+                                word.copy_from_slice(&value.to_le_bytes());
+                            }
+                        }
+                        planned_patch.push(PlannedPlanePatch {
+                            group: group.clone(),
+                            pipeline: self.plane_patch(device, group.spec())?,
+                            entries_offset,
+                            entries_bytes,
+                        });
+                    }
+                    ColourSamplePlan::Byte {
+                        copies: copies.clone(),
+                        row_bytes: *row_bytes,
+                        selector: *selector,
+                        offset: *offset,
+                        texel_bytes: *texel_bytes,
+                        patch: planned_patch,
+                    }
+                }
             };
             let index = planned.textures.len();
             planned.textures.push(PlannedTexture {
@@ -3324,6 +3380,7 @@ mod dedup_index_tests {
             selector: 0,
             offset: 0,
             texel_bytes: 4,
+            patch: Vec::new(),
             format: vk::Format::R8G8B8A8_UNORM,
         })
     }

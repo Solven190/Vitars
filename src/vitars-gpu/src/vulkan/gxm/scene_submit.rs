@@ -300,10 +300,12 @@ pub(super) struct SubmitSpares {
     texture_sets: Vec<vk::DescriptorSet>,
     draw_sets: Vec<[vk::DescriptorSet; 4]>,
     convert_sets: Vec<Option<(vk::DescriptorSet, vk::Framebuffer)>>,
+    patch_sets: Vec<Vec<vk::DescriptorSet>>,
     buffer_infos: Vec<vk::DescriptorBufferInfo>,
     image_infos: Vec<vk::DescriptorImageInfo>,
     convert_infos: Vec<vk::DescriptorImageInfo>,
     convert_writes: Vec<(vk::DescriptorSet, u32, usize)>,
+    patch_writes: Vec<(vk::DescriptorSet, u32, vk::DescriptorType, usize)>,
 }
 
 /// One submitted scene whose fence has not been waited yet:
@@ -1149,6 +1151,13 @@ impl GxmSceneRenderer {
                 layouts.push(self.state.colour_converts[*convert].set_layout);
             }
         }
+        for texture in &planned.textures {
+            if let Some(ColourSamplePlan::Byte { patch, .. }) = &texture.colour_sample {
+                for group in patch {
+                    layouts.push(self.state.plane_patches[group.pipeline].set_layout);
+                }
+            }
+        }
         if let Some(index) = seed_pipeline {
             layouts.push(self.state.seed_pipelines[index].set_layout);
         }
@@ -1346,6 +1355,86 @@ impl GxmSceneRenderer {
             )?;
             convert_sets.push(Some((set, framebuffer)));
         }
+        // Plane patch sets, aligned with `planned.textures`:
+        // the scratch and the group's arena entries as
+        // storage, the plane aspects it loads as sampled
+        // images through views this scene alone holds.
+        let mut patch_sets = std::mem::take(&mut spares.patch_sets);
+        patch_sets.clear();
+        patch_sets.reserve(planned.textures.len());
+        let mut patch_writes = std::mem::take(&mut spares.patch_writes);
+        patch_writes.clear();
+        for texture in &planned.textures {
+            let mut held = Vec::new();
+            if let Some(ColourSamplePlan::Byte { patch, .. }) = &texture.colour_sample {
+                for group in patch {
+                    let set = sets[next_set];
+                    next_set += 1;
+                    held.push(set);
+                    patch_writes.push((
+                        set,
+                        0,
+                        vk::DescriptorType::STORAGE_BUFFER,
+                        buffer_infos.len(),
+                    ));
+                    buffer_infos.push(
+                        vk::DescriptorBufferInfo::default()
+                            .buffer(res.readback_buffer)
+                            .offset(0)
+                            .range(vk::WHOLE_SIZE),
+                    );
+                    patch_writes.push((
+                        set,
+                        1,
+                        vk::DescriptorType::STORAGE_BUFFER,
+                        buffer_infos.len(),
+                    ));
+                    buffer_infos.push(
+                        vk::DescriptorBufferInfo::default()
+                            .buffer(res.arena_buffer)
+                            .offset(group.entries_offset)
+                            .range(group.entries_bytes),
+                    );
+                    let spec = group.group.spec();
+                    for (binding, aspect, wanted) in [
+                        (2, vk::ImageAspectFlags::DEPTH, spec.needs_depth()),
+                        (3, vk::ImageAspectFlags::STENCIL, spec.needs_stencil()),
+                    ] {
+                        if !wanted {
+                            continue;
+                        }
+                        let view_info = vk::ImageViewCreateInfo::default()
+                            .image(group.group.source.image)
+                            .view_type(vk::ImageViewType::TYPE_2D)
+                            .format(group.group.source.format)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: aspect,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            });
+                        // SAFETY: view_info outlives the call and names
+                        // the retained surface, which outlives the
+                        // submission through the depth stores.
+                        let view = unsafe { d.create_image_view(&view_info, None) }?;
+                        res.convert_views.push(view);
+                        patch_writes.push((
+                            set,
+                            binding,
+                            vk::DescriptorType::SAMPLED_IMAGE,
+                            convert_infos.len(),
+                        ));
+                        convert_infos.push(
+                            vk::DescriptorImageInfo::default()
+                                .image_view(view)
+                                .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+                        );
+                    }
+                }
+            }
+            patch_sets.push(held);
+        }
         // A sampleable retained image binds as the seed
         // texture itself; only a CPU seed or an unsampleable
         // image copies into the pooled seed image first.
@@ -1459,6 +1548,17 @@ impl GxmSceneRenderer {
                     .image_info(std::slice::from_ref(&convert_infos[*info])),
             );
         }
+        for (set, binding, ty, info) in &patch_writes {
+            let write = vk::WriteDescriptorSet::default()
+                .dst_set(*set)
+                .dst_binding(*binding)
+                .descriptor_type(*ty);
+            writes.push(if *ty == vk::DescriptorType::STORAGE_BUFFER {
+                write.buffer_info(std::slice::from_ref(&buffer_infos[*info]))
+            } else {
+                write.image_info(std::slice::from_ref(&convert_infos[*info]))
+            });
+        }
         if let Some((_, set)) = seed_set {
             writes.push(
                 vk::WriteDescriptorSet::default()
@@ -1550,6 +1650,7 @@ impl GxmSceneRenderer {
             &draw_sets,
             &set_plan.offsets,
             &convert_sets,
+            &patch_sets,
             seed_offset,
             store_image,
             store_colour,
@@ -1600,6 +1701,8 @@ impl GxmSceneRenderer {
         recycle(&mut spares.texture_sets, texture_sets);
         recycle(&mut spares.draw_sets, draw_sets);
         recycle(&mut spares.convert_sets, convert_sets);
+        recycle(&mut spares.patch_sets, patch_sets);
+        recycle(&mut spares.patch_writes, patch_writes);
         recycle(&mut spares.buffer_infos, buffer_infos);
         recycle(&mut spares.image_infos, image_infos);
         recycle(&mut spares.convert_infos, convert_infos);
@@ -1898,6 +2001,7 @@ impl GxmSceneRenderer {
         draw_sets: &[[vk::DescriptorSet; 4]],
         draw_offsets: &[([u32; 5], usize)],
         convert_sets: &[Option<(vk::DescriptorSet, vk::Framebuffer)>],
+        patch_sets: &[Vec<vk::DescriptorSet>],
         seed_offset: u64,
         store_image: Option<vk::Image>,
         store_colour: Option<(vk::Image, bool)>,
@@ -2089,14 +2193,19 @@ impl GxmSceneRenderer {
             // distinct converted images and only read the
             // retained sources, so their order against each
             // other spells nothing.
-            for ((texture, (image, _, _)), _) in
-                planned.textures.iter().zip(&res.textures).zip(convert_sets)
+            for (((texture, (image, _, _)), _), patch_sets) in planned
+                .textures
+                .iter()
+                .zip(&res.textures)
+                .zip(convert_sets)
+                .zip(patch_sets)
             {
                 let Some(sample @ ColourSamplePlan::Byte {
                     copies,
                     row_bytes,
                     offset,
                     texel_bytes,
+                    patch,
                     ..
                 }) = &texture.colour_sample
                 else {
@@ -2177,10 +2286,100 @@ impl GxmSceneRenderer {
                             })],
                     );
                 }
-                buffer_barrier(
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                );
+                if patch.is_empty() {
+                    buffer_barrier(
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    );
+                } else {
+                    // The mixed patch: the copies' scratch
+                    // writes and the host-written entries
+                    // become visible to compute, each plane
+                    // source moves to read-only for its
+                    // dispatch and back to its resting
+                    // layout after, and the patched scratch
+                    // becomes visible to the upload. The
+                    // sources queue behind their writers on
+                    // this queue, so no fence stands between
+                    // the plane and the patch.
+                    d.cmd_pipeline_barrier(
+                        command,
+                        vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(
+                                vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_WRITE,
+                            )
+                            .dst_access_mask(
+                                vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
+                            )],
+                        &[],
+                        &[],
+                    );
+                    let mut patch_sources: Vec<(vk::Image, vk::Format)> = Vec::new();
+                    for group in patch {
+                        let source = (group.group.source.image, group.group.source.format);
+                        if !patch_sources.contains(&source) {
+                            patch_sources.push(source);
+                            depth_barrier(
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::COMPUTE_SHADER,
+                                vk::AccessFlags::TRANSFER_READ,
+                                vk::AccessFlags::SHADER_READ,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                                source.0,
+                                depth_aspect(source.1),
+                            );
+                        }
+                    }
+                    for (group, set) in patch.iter().zip(patch_sets) {
+                        let held = &self.state.plane_patches[group.pipeline];
+                        d.cmd_bind_pipeline(
+                            command,
+                            vk::PipelineBindPoint::COMPUTE,
+                            held.pipeline,
+                        );
+                        d.cmd_bind_descriptor_sets(
+                            command,
+                            vk::PipelineBindPoint::COMPUTE,
+                            held.layout,
+                            0,
+                            &[*set],
+                            &[],
+                        );
+                        d.cmd_dispatch(
+                            command,
+                            (group.group.bytes.len() as u32).div_ceil(64),
+                            1,
+                            1,
+                        );
+                    }
+                    for source in patch_sources {
+                        depth_barrier(
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::AccessFlags::SHADER_READ,
+                            vk::AccessFlags::TRANSFER_READ,
+                            vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            source.0,
+                            depth_aspect(source.1),
+                        );
+                    }
+                    d.cmd_pipeline_barrier(
+                        command,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
+                        &[],
+                        &[],
+                    );
+                }
                 colour_barrier(
                     vk::PipelineStageFlags::TOP_OF_PIPE,
                     vk::PipelineStageFlags::TRANSFER,

@@ -138,6 +138,7 @@ fn bench_measured_chain_substitute() {
                 &[],
                 &[],
                 &|_| Ok(None),
+                &mut |_, _| None,
                 &mut self_specs,
             )
             .expect("bench substitute");

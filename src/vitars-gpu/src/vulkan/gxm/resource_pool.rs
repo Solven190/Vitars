@@ -445,6 +445,27 @@ pub(super) fn scene_needs(
             })
             .count() as u32
         + planned.expand.is_some() as u32;
+    // Plane patches dispatch one set a group, binding
+    // the scratch and entries as storage and the plane
+    // aspects they load as sampled images.
+    let patch_groups: Vec<&PlannedPlanePatch> = planned
+        .textures
+        .iter()
+        .filter_map(|texture| match &texture.colour_sample {
+            Some(ColourSamplePlan::Byte { patch, .. }) => Some(patch.iter()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let patch_sets = patch_groups.len() as u32;
+    let patch_storage = patch_sets * 2;
+    let patch_images: u32 = patch_groups
+        .iter()
+        .map(|patch| {
+            let spec = patch.group.spec();
+            spec.needs_depth() as u32 + spec.needs_stencil() as u32
+        })
+        .sum();
     // Byte-view conversions stage through the readback
     // buffer before the pass; a readback copy recorded
     // after it overwrites the scratch whole, so one buffer
@@ -504,10 +525,11 @@ pub(super) fn scene_needs(
             // and deduplicated; conversions and the seed
             // add their sampled images here.
             let mut descriptors = set_plan.descriptors;
-            descriptors[2] += convert_images + seed_sets;
+            descriptors[1] += patch_storage;
+            descriptors[2] += convert_images + seed_sets + patch_images;
             descriptors
         },
-        sets: (set_plan.sets + convert_count + seed_sets).max(1),
+        sets: (set_plan.sets + convert_count + seed_sets + patch_sets).max(1),
     }
 }
 
@@ -605,7 +627,12 @@ pub(super) fn create_scene_resources(
     (res.readback_buffer, res.readback_memory) = host_buffer(
         device,
         needs.buffers[2],
-        vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::TRANSFER_SRC,
+        // Storage as well as transfer: a mixed patch
+        // dispatch writes its guest bytes into the byte
+        // view's scratch in place.
+        vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::STORAGE_BUFFER,
     )?;
     // Map the three host buffers once for the set's life: a
     // pooled set then writes and reads them with no map or

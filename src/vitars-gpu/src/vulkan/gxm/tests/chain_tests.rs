@@ -338,6 +338,7 @@ fn substitution_refuses_window_plane_colour_and_superseded_claims() {
             writers,
             planes,
             &|_| Ok(None),
+            &mut |_, _| None,
             &mut SelfWindowSpecCache::default(),
         )
         .map(|_| ())
@@ -1378,6 +1379,158 @@ fn mixed_tail_chain_draws_on_device() {
     }
 }
 
+/// The mixed tail on the GPU whole: the byte view copies
+/// the colour surface and the plane patch writes the
+/// tail's guest bytes from the retained depth image, so
+/// nothing materialises, no CPU reconstruction runs and
+/// no reconstructed image uploads - the counters the
+/// phone log prices at 22.8ms of recon and a 4.6MB
+/// upload a chain. Pixels stay exact, tiled writer
+/// included, and a second identical chain reuses the
+/// patch pipeline instead of creating another.
+#[test]
+fn mixed_tail_converts_and_patches_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    for zls in [0x0244_4000 | 0x4, 0x0244_4000 | 0x0001_1000 | 0x4] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut quad = draw([0.0, 1.0, 0.0, 1.0]);
+        quad.viewport = [8.0, 8.0, 2.0, -2.0, 0.5, 0.5];
+        quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+        let mut colour = scene(vec![quad]);
+        {
+            let target = colour.target.as_mut().expect("target");
+            target.data_addr = 0x1000;
+            target.width = 16;
+            target.height = 4;
+            target.stride_px = 16;
+        }
+        let mut reader = mixed_reader();
+        {
+            let tex = &mut Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+                .tex;
+            tex.data_addr = 0x10c4;
+            tex.height = 1;
+            tex.base_format = 0x0c;
+            tex.texel = TexelSeam::Rgba8;
+            tex.rgba = Texels::ready(vec![0; 16 * 4]);
+        }
+        let chain = [colour, mixed_depth(zls), reader];
+        for round in 0..2 {
+            match renderer
+                .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+                .expect("mixed tail chain")
+            {
+                GxmChainOutcome::Drawn(targets) => {
+                    assert_eq!(texel(&targets[1].rgba, 1, 0), [0, 255, 0, 255]);
+                    assert_eq!(texel(&targets[1].rgba, 7, 0), [0, 128, 0, 128]);
+                }
+                GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+                    eprintln!("depth format cannot transfer on this host - skipping");
+                    return;
+                }
+                GxmChainOutcome::Ineligible(reason) => {
+                    panic!("mixed tail chain refused: {}", reason.as_str())
+                }
+            }
+            let timing = &renderer.chain_timing;
+            assert_eq!(timing.cpu_distinct, 0, "round {round}: CPU reconstruction ran");
+            assert_eq!(timing.mat_live, 0, "round {round}: colour materialised");
+            assert_eq!(timing.mat_plane, 0, "round {round}: plane crossed to CPU");
+            assert_eq!(timing.materialisations, 0, "round {round}");
+            assert!(
+                timing.byte_conversions >= 1,
+                "round {round}: no byte conversion"
+            );
+        }
+    }
+}
+
+/// The phone log's mixed shape at full size: a 720x408
+/// raw64 colour surface, a tiled D16 plane where it
+/// ends, and a 1440x408 S8 descriptor four bytes into
+/// the surface whose last texel is the plane's first
+/// two samples. Timed whole-chain so the CPU
+/// reconstruction and its upload price against the
+/// GPU byte view and patch on the same workload.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_mixed_tail_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut quad = draw([0.0, 1.0, 0.0, 1.0]);
+    quad.viewport = [360.0, 204.0, 2.0, -2.0, 0.5, 0.5];
+    quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+    let mut colour = scene(vec![quad]);
+    {
+        let target = colour.target.as_mut().expect("target");
+        target.data_addr = 0x10_0000;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+        target.format = 0x1100_0000;
+    }
+    let mut depth_only = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    depth_only.target = None;
+    depth_only.depth_addr = 0x10_0000 + 720 * 408 * 8;
+    depth_only.stencil_addr = 0;
+    depth_only.depth_extent = Some((720, 408));
+    depth_only.zls_control = 0x0255_50fd;
+    let mut reader = mixed_reader();
+    {
+        let tex = &mut Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+            .tex;
+        tex.data_addr = 0x10_0004;
+        tex.width = 1440;
+        tex.height = 408;
+        tex.base_format = 0x0d;
+        tex.texel = TexelSeam::Rgba16Float;
+        tex.row_bytes = 5760;
+        tex.rgba = Texels::ready(vec![0; 1440 * 408 * 8]);
+    }
+    let chain = [colour, depth_only, reader];
+    let rounds = 30;
+    let mut started = std::time::Instant::now();
+    for round in 0..rounds + 3 {
+        match renderer
+            .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+            .expect("bench chain")
+        {
+            GxmChainOutcome::Drawn(_) => {}
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("bench chain refused: {}", reason.as_str())
+            }
+        }
+        if round == 2 {
+            // Warmup done: pipelines and pools are warm.
+            started = std::time::Instant::now();
+        }
+    }
+    // The timing window holds the last chains whole:
+    // its counters are the steady per-window totals.
+    let timing = &renderer.chain_timing;
+    let (cpu_distinct, materialisations, byte_conversions) = (
+        timing.cpu_distinct,
+        timing.materialisations,
+        timing.byte_conversions,
+    );
+    let tex_misses = timing.texture_misses;
+    let tex_upload_kb = timing.texture_upload_bytes / 1024;
+    eprintln!(
+        "bench_mixed_tail_chain: {} rounds in {:.1}ms ({:.2}ms/chain), cpu_distinct {cpu_distinct}, \
+         materialisations {materialisations}, byte_conversions {byte_conversions}, \
+         tex_misses {tex_misses}, tex_upload_kb {tex_upload_kb}",
+        rounds,
+        started.elapsed().as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1000.0 / rounds as f64
+    );
+}
+
 #[test]
 fn cull_and_sampler_follow_the_software_and_wide_rules() {
     // Only MVP-space draws cull, as the software
@@ -1472,6 +1625,7 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
             &[],
             &[],
             &|_| Ok(None),
+            &mut |_, _| None,
             &mut SelfWindowSpecCache::default(),
         )
         .expect("window sample");

@@ -1589,6 +1589,20 @@ pub(super) fn byte_view_parts(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
+    byte_view_parts_mixed(texture, surfaces, &[])
+}
+
+/// [`byte_view_parts`] where plane injections cover the
+/// descriptor bytes the colour overlay does not: the
+/// copies paint the colour byte space as always and the
+/// patch writes the injected bytes over it, so coverage
+/// is the overlay's plus the injections' guest
+/// intervals, judged by the one overlay judgement.
+pub(super) fn byte_view_parts_mixed(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    injected: &[(u128, u128)],
+) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     let texel_bytes: u32 = match (texture.base_format, texture.texel) {
         (0x0c, TexelSeam::Rgba8) => 4,
         // S8S8S8S8 samples the copied byte space as
@@ -1606,7 +1620,8 @@ pub(super) fn byte_view_parts(
         || !texture.row_bytes.is_multiple_of(texel_bytes)
         || mips_for_texture(texture)
         || float_guest_chain_present(texture)
-        || !exact_overlay_sample(texture, surfaces)
+        || !overlay_shape(texture, surfaces)
+            .is_some_and(|shape| overlay_covers(&shape, surfaces, injected))
     {
         return None;
     }

@@ -249,6 +249,7 @@ fn chain_verdict_counted(scenes: &[RenderScene]) -> Result<ClaimedStats, Ineligi
             &writers,
             &planes,
             &plane_bytes,
+            &mut |_, _| None,
             &mut SelfWindowSpecCache::default(),
         ) {
             Ok((_, _, scene_claimed)) => claimed.add(scene_claimed),

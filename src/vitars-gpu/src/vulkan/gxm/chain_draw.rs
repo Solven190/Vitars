@@ -52,6 +52,7 @@ impl GxmSceneRenderer {
                 sampled_depth: DepthStore::new(),
                 depth_converts: Vec::new(),
                 colour_converts: Vec::new(),
+                plane_patches: Vec::new(),
                 expands: Vec::new(),
                 textures: TextureCache::new(TEXTURE_CACHE_CAP_BYTES),
                 vertices: VertexCache::new(),
@@ -804,13 +805,13 @@ impl GxmSceneRenderer {
             // answer the binding instead of refusing the
             // scene the overlay would have drawn.
             let converts = &mut self.state.colour_converts;
-            let pipelines_created = &mut self.state.pipelines_created;
+            let pipelines_created = std::cell::Cell::new(0u64);
             let pipeline_cache = self.state.pipeline_cache;
             let mut convert_ready = |spec: ColourConvertSpec| {
                 let held = converts.len();
                 let ready = colour_convert_pipeline(converts, pipeline_cache, device, spec).is_ok();
                 if converts.len() > held {
-                    *pipelines_created += 1;
+                    pipelines_created.set(pipelines_created.get() + 1);
                 }
                 if !ready {
                     note_once(format!(
@@ -874,7 +875,51 @@ impl GxmSceneRenderer {
                 mat_wait.set(mat_wait.get() + started.elapsed());
                 bytes
             };
-            let (substituted, direct, claimed) = match substitute_rendered_with_specs(
+            // The retained depth image a mixed patch reads,
+            // resolved where the CPU crossing resolves it,
+            // with its patch pipeline probed here: no image,
+            // a format the device cannot sample, or a
+            // pipeline the cache cannot build leaves the
+            // CPU mixed reconstruction to answer.
+            let patches = &mut self.state.plane_patches;
+            let mut plane_source = |writer: &PlaneWriter, stencil: bool| {
+                let (key, image) = plane_source_image(
+                    sampled_depth,
+                    pending_depth,
+                    committed_depth,
+                    writer,
+                )?;
+                let format = vk::Format::from_raw(key.3);
+                if writer.writes_stencil() && !has_stencil(format) {
+                    return None;
+                }
+                if !device
+                    .format_features(format)
+                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                {
+                    return None;
+                }
+                let spec = PlanePatchSpec {
+                    guest_format: writer.guest_format,
+                    stencil,
+                };
+                let held = patches.len();
+                let ready =
+                    plane_patch_pipeline(patches, pipeline_cache, device, spec).is_ok();
+                if patches.len() > held {
+                    pipelines_created.set(pipelines_created.get() + 1);
+                }
+                if !ready {
+                    note_once(format!(
+                        "plane patch pipeline unavailable guest_format {:#x} stencil {}; \
+                         CPU reconstruction answers",
+                        writer.guest_format, stencil
+                    ));
+                    return None;
+                }
+                Some(PlaneSource { image, format })
+            };
+            let substituted_result = substitute_rendered_with_specs(
                 scene,
                 &mut live,
                 &mut self.state.retained,
@@ -884,8 +929,11 @@ impl GxmSceneRenderer {
                 &writers,
                 &planes,
                 &plane_bytes,
+                &mut plane_source,
                 &mut self_specs,
-            ) {
+            );
+            self.state.pipelines_created += pipelines_created.get();
+            let (substituted, direct, claimed) = match substituted_result {
                 Ok(pair) => pair,
                 Err(PlanError::Ineligible(reason)) => {
                     note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
@@ -972,7 +1020,7 @@ impl GxmSceneRenderer {
                 // string a bind.
                 let mut shader_seen: Vec<(ColourConvertSpec, vk::Image)> =
                     Vec::with_capacity(direct.len());
-                let mut byte_seen: Vec<(u32, u32, u64, &[ByteCopy])> =
+                let mut byte_seen: Vec<(u32, u32, u64, &[ByteCopy], &[PlanePatchGroup])> =
                     Vec::with_capacity(direct.len());
                 for (_, _, _, bind) in &direct {
                     let fresh = match bind {
@@ -990,23 +1038,32 @@ impl GxmSceneRenderer {
                             row_bytes,
                             selector,
                             offset,
+                            patch,
                             ..
                         }) => {
-                            let same = |held: &(u32, u32, u64, &[ByteCopy])| {
-                                held.0 == *row_bytes
-                                    && held.1 == *selector
-                                    && held.2 == *offset
-                                    && held.3.len() == copies.len()
-                                    && held.3.iter().zip(copies).all(|(held, copy)| {
-                                        held.source.image == copy.source.image
-                                            && held.rows == copy.rows
-                                            && held.shift == copy.shift
-                                    })
-                            };
+                            let same =
+                                |held: &(u32, u32, u64, &[ByteCopy], &[PlanePatchGroup])| {
+                                    held.0 == *row_bytes
+                                        && held.1 == *selector
+                                        && held.2 == *offset
+                                        && held.3.len() == copies.len()
+                                        && held.3.iter().zip(copies).all(|(held, copy)| {
+                                            held.source.image == copy.source.image
+                                                && held.rows == copy.rows
+                                                && held.shift == copy.shift
+                                        })
+                                        && held.4.len() == patch.len()
+                                        && held.4.iter().zip(patch).all(|(held, group)| {
+                                            held.writer == group.writer
+                                                && held.stencil == group.stencil
+                                                && held.source.image == group.source.image
+                                                && held.bytes == group.bytes
+                                        })
+                                };
                             if byte_seen.iter().any(same) {
                                 false
                             } else {
-                                byte_seen.push((*row_bytes, *selector, *offset, copies));
+                                byte_seen.push((*row_bytes, *selector, *offset, copies, patch));
                                 true
                             }
                         }
@@ -2407,6 +2464,31 @@ fn read_depth_image_guest(
     Ok(Some((depth, stencil)))
 }
 
+/// The retained depth image a plane writer left, newest
+/// store first: kept for a sample, staged by its store,
+/// then the committed surface an earlier frame stored
+/// under the same key. The CPU crossing and the GPU
+/// patch resolve the writer through this one lookup, so
+/// neither can name a surface the other would not.
+fn plane_source_image(
+    sampled: &DepthStore<DepthImage>,
+    pending: &DepthStore<DepthImage>,
+    committed: &DepthStore<DepthImage>,
+    writer: &PlaneWriter,
+) -> Option<(DepthKey, vk::Image)> {
+    [sampled, pending, committed]
+        .iter()
+        .flat_map(|store| store.entries.iter())
+        .find(|(key, entry)| {
+            key.0 == writer.depth_addr
+                && key.1 == writer.width
+                && key.2 == writer.height
+                && key.4 == 1
+                && (!writer.has_stencil_plane() || entry.stencil_addr == writer.stencil_addr)
+        })
+        .map(|(key, entry)| (*key, entry.payload.image))
+}
+
 /// One plane writer's requested guest bytes from the
 /// retained depth surface it left in-chain, newest
 /// store first: kept for a sample, staged by its store,
@@ -2430,18 +2512,7 @@ fn read_plane_guest_bytes(
     request: &PlaneRequest<'_>,
 ) -> Result<Option<PlaneBytes>, VulkanError> {
     let writer = request.writer;
-    let Some((key, image)) = [sampled, pending, committed]
-        .iter()
-        .flat_map(|store| store.entries.iter())
-        .find(|(key, entry)| {
-            key.0 == writer.depth_addr
-                && key.1 == writer.width
-                && key.2 == writer.height
-                && key.4 == 1
-                && (!writer.has_stencil_plane() || entry.stencil_addr == writer.stencil_addr)
-        })
-        .map(|(key, entry)| (*key, entry.payload.image))
-    else {
+    let Some((key, image)) = plane_source_image(sampled, pending, committed, writer) else {
         return Ok(None);
     };
     let format = vk::Format::from_raw(key.3);

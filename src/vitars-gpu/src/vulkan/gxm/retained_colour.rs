@@ -245,6 +245,11 @@ pub(super) enum ConvertBind {
         offset: u64,
         texel_bytes: u32,
         format: vk::Format,
+        /// Plane guest bytes a mixed descriptor's tail
+        /// reads, patched into the scratch on the GPU
+        /// after the copies land; empty where the colour
+        /// overlay alone spells the descriptor.
+        patch: Vec<PlanePatchGroup>,
     },
 }
 
