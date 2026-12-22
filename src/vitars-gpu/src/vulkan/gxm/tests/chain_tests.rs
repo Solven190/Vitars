@@ -1452,9 +1452,14 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
     let window = reader(4, 16);
     let mut live = [slot()];
     let calls = std::cell::Cell::new(0);
-    let materialize = |_: ColourRef| {
+    let materialize = |colours: &[ColourRef]| {
         calls.set(calls.get() + 1);
-        Ok::<Arc<[u8]>, VulkanError>([255, 0, 0, 255].repeat(32).into())
+        Ok::<Vec<Arc<[u8]>>, VulkanError>(
+            colours
+                .iter()
+                .map(|_| [255, 0, 0, 255].repeat(32).into())
+                .collect(),
+        )
     };
     for pass in 0..2 {
         let (scene_out, direct, claimed) = substitute_rendered_with_specs(
@@ -1585,7 +1590,9 @@ fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
         &reader,
         &mut [slot()],
         &mut RetainedTargets::new(),
-        &|_| Ok(readback.clone()),
+        &|colours: &[ColourRef]| {
+            Ok(colours.iter().map(|_| readback.clone()).collect())
+        },
         &mut |_| false,
         ConvertSupport::default(),
         &[],
@@ -3534,7 +3541,7 @@ fn overlap_targets_seed_from_the_standing_overlay() {
             .flat_map(|&i| [i, i + 100, 7, 255])
             .collect()
     };
-    let no_materialise = |_: ColourRef| -> Result<Arc<[u8]>, VulkanError> {
+    let no_materialise = |_: &[ColourRef]| -> Result<Vec<Arc<[u8]>>, VulkanError> {
         panic!("seed bytes are already on the CPU")
     };
     let writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
@@ -3714,9 +3721,11 @@ fn overlap_targets_seed_from_the_standing_overlay() {
     elsewhere.gpu = Some(null_colour(2, 2).reference(0));
     let mut live = [touching, elsewhere];
     let calls = std::cell::Cell::new(0);
-    let seed = overlap_seed(&smaller, &mut live, &|_| {
+    let seed = overlap_seed(&smaller, &mut live, &|colours: &[ColourRef]| {
         calls.set(calls.get() + 1);
-        Ok::<Arc<[u8]>, VulkanError>(pattern.clone().into())
+        Ok::<Vec<Arc<[u8]>>, VulkanError>(
+            colours.iter().map(|_| pattern.clone().into()).collect(),
+        )
     })
     .expect("seed")
     .bytes()
@@ -3973,7 +3982,7 @@ fn padding_overlap_and_held_writers_owe_no_seed() {
         slot.cpu = cpu.map(Into::into);
         slot
     };
-    let no_materialise = |_: ColourRef| -> Result<Arc<[u8]>, VulkanError> {
+    let no_materialise = |_: &[ColourRef]| -> Result<Vec<Arc<[u8]>>, VulkanError> {
         panic!("no seed is owed, so nothing materialises")
     };
     // The target's tight rows sit at pitch 64 with 32

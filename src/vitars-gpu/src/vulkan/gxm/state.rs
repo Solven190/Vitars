@@ -4299,6 +4299,11 @@ pub(super) struct GxmState {
     pub(super) vertices: VertexCache,
     /// Recycled per-draw plan buffers, see [`PlanSpares`].
     pub(super) spares: PlanSpares,
+    /// Pooled synchronous readback objects, see
+    /// [`ReadbackPool`]: interior-mutable because the
+    /// materialisation closures borrow it shared beside
+    /// the retained store they fill.
+    pub(super) readback: std::cell::RefCell<ReadbackPool>,
     /// Pipeline compilation cache shared by every pipeline
     /// this state creates; null when its creation failed.
     pub(super) pipeline_cache: vk::PipelineCache,
@@ -4315,6 +4320,7 @@ impl Drop for GxmState {
         // device is still live here; idling first means nothing
         // submitted through the caches still runs.
         let _ = unsafe { device.device_wait_idle() };
+        self.readback.borrow_mut().destroy(device);
         for pipeline in &self.pipelines {
             pipeline.destroy(device);
         }

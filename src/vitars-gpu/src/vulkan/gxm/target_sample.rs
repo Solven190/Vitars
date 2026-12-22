@@ -1728,10 +1728,39 @@ fn paint_guest_rows(
     shape: &OverlayShape,
 ) -> Option<(Vec<u8>, usize)> {
     let desc_tight = texture.width as usize * shape.desc_bpp;
-    let mut guest_rows = zeroed(desc_tight.checked_mul(texture.height as usize)?)?;
     let lo = shape.rows.first().map_or(0, |row| row.0);
     let hi = shape.rows.last().map_or(0, |row| row.1);
     let mut budget = TARGET_SAMPLE_MAX_INTERVALS - shape.rows.len();
+    // One surface whose tight rows are the descriptor's
+    // rows byte for byte: its encoded rows are the guest
+    // rows whole, with no zeroed buffer or paint copy
+    // between them. The interval equality is the proof;
+    // any grace byte or drift keeps the paint below.
+    if let [(surface, readback)] = surfaces
+        && let [Some(geometry)] = &shape.geometries[..]
+        && desc_tight == surface.width as usize * geometry.guest_bpp
+        && surface.height == texture.height
+        && readback.len() as u128
+            == surface.width as u128
+                * surface.height as u128
+                * geometry.kind.bytes_per_texel() as u128
+        && tight_intervals(surface, Some(geometry), lo, hi, &mut budget)
+            .is_some_and(|tight| tight == shape.rows)
+    {
+        let guest_rows = if encode_is_identity(geometry.kind, surface.format) {
+            readback.to_vec()
+        } else {
+            encode_guest_rows(
+                geometry.kind,
+                surface.format,
+                surface.width,
+                surface.height,
+                readback,
+            )?
+        };
+        return Some((guest_rows, shape.desc_bpp));
+    }
+    let mut guest_rows = zeroed(desc_tight.checked_mul(texture.height as usize)?)?;
     // Paint in pass order: each surface's tight rows land
     // where they sit in guest memory, overwriting what an
     // earlier surface left there and nothing else.
@@ -1835,6 +1864,18 @@ pub(super) fn mixed_overlay_sample_bytes(
             .iter()
             .find(|(held, _)| held == plane)
             .map(|(_, bytes)| bytes)?;
+        // The crossed pieces sorted once, so each segment
+        // finds its piece by binary search instead of
+        // rescanning every piece a row: pieces of one
+        // writer spell the same guest bytes where they
+        // overlap, so the latest starting at or before
+        // the offset answers as the first covering did.
+        let mut pieces: Vec<&PlaneSegment> = bytes
+            .segments
+            .iter()
+            .filter(|piece| piece.stencil == injection.stencil)
+            .collect();
+        pieces.sort_by_key(|piece| piece.offset);
         for &(dst, src, len) in &injection.segments {
             // Walk the crossed pieces covering this
             // segment; they may split it where two
@@ -1842,11 +1883,12 @@ pub(super) fn mixed_overlay_sample_bytes(
             let mut done = 0usize;
             while done < len {
                 let at = src.checked_add(done)?;
-                let piece = bytes.segments.iter().find(|piece| {
-                    piece.stencil == injection.stencil
-                        && piece.offset <= at
-                        && at < piece.offset + piece.bytes.len()
-                })?;
+                let found = pieces.partition_point(|piece| piece.offset <= at);
+                let piece = pieces[..found]
+                    .iter()
+                    .rev()
+                    .find(|piece| at < piece.offset + piece.bytes.len())
+                    .copied()?;
                 let take = (piece.offset + piece.bytes.len() - at).min(len - done);
                 guest_rows
                     .get_mut(dst + done..dst.checked_add(done + take)?)?
@@ -1872,41 +1914,29 @@ fn decode_guest_rows(
     if decode_is_identity(texture) {
         return Some(guest_rows);
     }
+    let sel = selector(texture);
     if descriptor_is_wide(texture.base_format) && texture.texel == TexelSeam::Rgba8 {
-        let desc_tight = texture.width as usize * desc_bpp;
         let mut out = zeroed(texture.width as usize * texture.height as usize * 8)?;
-        for y in 0..texture.height as usize {
-            let guest_row = &guest_rows[y * desc_tight..(y + 1) * desc_tight];
-            for x in 0..texture.width as usize {
-                let texel = &guest_row[x * desc_bpp..(x + 1) * desc_bpp];
-                let lanes =
-                    decode_wide_descriptor_texel(texture.base_format, selector(texture), texel);
-                let at = (y * texture.width as usize + x) * 8;
-                for (lane, dst) in lanes.iter().zip(out[at..at + 8].chunks_exact_mut(2)) {
-                    dst.copy_from_slice(&lane.to_le_bytes());
-                }
+        for (texel, dst) in guest_rows
+            .chunks_exact(desc_bpp)
+            .zip(out.chunks_exact_mut(8))
+        {
+            let lanes = decode_wide_descriptor_texel(texture.base_format, sel, texel);
+            for (lane, dst) in lanes.iter().zip(dst.chunks_exact_mut(2)) {
+                dst.copy_from_slice(&lane.to_le_bytes());
             }
         }
         return Some(out);
     }
-    let desc_tight = texture.width as usize * desc_bpp;
     let seam_bpp = texture.texel.bytes_per_texel();
     let mut out = zeroed(
         texture.width as usize * texture.height as usize * seam_bpp,
     )?;
-    for y in 0..texture.height as usize {
-        let guest_row = &guest_rows[y * desc_tight..(y + 1) * desc_tight];
-        for x in 0..texture.width as usize {
-            let texel = &guest_row[x * desc_bpp..(x + 1) * desc_bpp];
-            let at = (y * texture.width as usize + x) * seam_bpp;
-            decode_texel(
-                texture.base_format,
-                selector(texture),
-                texture.texel,
-                texel,
-                &mut out[at..at + seam_bpp],
-            );
-        }
+    for (texel, dst) in guest_rows
+        .chunks_exact(desc_bpp)
+        .zip(out.chunks_exact_mut(seam_bpp))
+    {
+        decode_texel(texture.base_format, sel, texture.texel, texel, dst);
     }
     Some(out)
 }
@@ -2324,13 +2354,16 @@ fn encode_guest_rows(
     {
         return None;
     }
-    let mut out = Vec::with_capacity(width as usize * height as usize * guest_bpp);
-    for px in readback.chunks_exact(kind.bytes_per_texel()) {
-        let before = out.len();
-        encode_texel(kind, format, px, &mut out);
-        if out.len() - before != guest_bpp {
-            return None;
-        }
+    // Every supported spelling writes its guest bytes
+    // whole (the arms and `encode_supported` name the
+    // same set), so the rows land in a pre-sized buffer
+    // a texel chunk at a time.
+    let mut out = zeroed(width as usize * height as usize * guest_bpp)?;
+    for (px, dst) in readback
+        .chunks_exact(kind.bytes_per_texel())
+        .zip(out.chunks_exact_mut(guest_bpp))
+    {
+        encode_texel(kind, format, px, dst);
     }
     Some(out)
 }
@@ -2342,11 +2375,16 @@ fn encode_guest_rows(
 /// order from red, as the core writeback encodes them -
 /// a single-channel alpha surface has already routed its
 /// alpha into red at the pipeline.
-fn encode_texel(kind: ColourKind, format: u32, px: &[u8], out: &mut Vec<u8>) {
+/// One encoded texel's bytes into its guest chunk.
+fn put(out: &mut [u8], bytes: &[u8]) {
+    out[..bytes.len()].copy_from_slice(bytes);
+}
+
+fn encode_texel(kind: ColourKind, format: u32, px: &[u8], out: &mut [u8]) {
     let base = format & 0xF180_0000;
     let sel = (format >> 20) & 3;
     match kind {
-        ColourKind::Raw64 => out.extend_from_slice(&px[..8]),
+        ColourKind::Raw64 => put(out, &px[..8]),
         ColourKind::Float16 => encode_texel_float(base, sel, px, out),
         ColourKind::Unorm8 | ColourKind::Srgb8 => encode_texel_bytes(base, sel, px, out),
     }
@@ -2354,12 +2392,12 @@ fn encode_texel(kind: ColourKind, format: u32, px: &[u8], out: &mut Vec<u8>) {
 
 /// A float surface's texel from its halves, mirroring the
 /// core writeback's float row encoder.
-fn encode_texel_float(base: u32, sel: u32, px: &[u8], out: &mut Vec<u8>) {
+fn encode_texel_float(base: u32, sel: u32, px: &[u8], out: &mut [u8]) {
     let c = |i: usize| half_to_f32(u16::from_le_bytes([px[2 * i], px[2 * i + 1]]));
     match base {
-        0xF000_0000 => out.extend_from_slice(&px[0..2]), // F16
-        0x0080_0000 => out.extend_from_slice(&px[0..4]), // F16F16
-        0x1080_0000 => out.extend_from_slice(&c(0).to_le_bytes()), // F32
+        0xF000_0000 => put(out, &px[0..2]), // F16
+        0x0080_0000 => put(out, &px[0..4]), // F16F16
+        0x1080_0000 => put(out, &c(0).to_le_bytes()), // F32
         0x2100_0000 => {
             // F11F11F10: selector 1 puts red in the 10-bit
             // lane at the top, as the decoder reads it.
@@ -2368,14 +2406,14 @@ fn encode_texel_float(base: u32, sel: u32, px: &[u8], out: &mut Vec<u8>) {
             let w = unsigned_float(l0, 6)
                 | (unsigned_float(l1, 6) << 11)
                 | (unsigned_float(l2, 5) << 22);
-            out.extend_from_slice(&w.to_le_bytes());
+            put(out, &w.to_le_bytes());
         }
         0x3100_0000 => {
             // SE5M9M9M9: the finest shared exponent the
             // largest lane fits, lanes past one kept.
             let (r, g, b) = (c(0), c(1), c(2));
             let lanes = if sel == 1 { [b, g, r] } else { [r, g, b] };
-            out.extend_from_slice(&encode_se5_float(lanes).to_le_bytes());
+            put(out, &encode_se5_float(lanes).to_le_bytes());
         }
         0x4100_0000 => {
             // U2F10F10F10 under a 2-bit unorm alpha.
@@ -2386,7 +2424,7 @@ fn encode_texel_float(base: u32, sel: u32, px: &[u8], out: &mut Vec<u8>) {
                 | (unsigned_float(hi, 5) << 20)
                 | (unsigned_float(mid, 5) << 10)
                 | unsigned_float(lo, 5);
-            out.extend_from_slice(&w.to_le_bytes());
+            put(out, &w.to_le_bytes());
         }
         _ => {}
     }
@@ -2396,27 +2434,27 @@ fn encode_texel_float(base: u32, sel: u32, px: &[u8], out: &mut Vec<u8>) {
 /// inverse of the equivalent texture format's decode at
 /// the same selector, quantised as the core writeback
 /// quantises where it has an encoder.
-fn encode_texel_bytes(base: u32, sel: u32, px: &[u8], out: &mut Vec<u8>) {
+fn encode_texel_bytes(base: u32, sel: u32, px: &[u8], out: &mut [u8]) {
     let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
     let v = |c: u8| c as f32 / 255.0;
     match base {
         // Four byte lanes permuted by the selector.
         0x0000_0000 | 0xD080_0000 | 0xE080_0000 => {
-            out.extend_from_slice(&inverse_swizzle4([r, g, b, a], sel));
+            put(out, &inverse_swizzle4([r, g, b, a], sel));
         }
         0x1000_0000 => {
             // U8U8U8: BGR at selector 0, RGB at 1.
             if sel == 1 {
-                out.extend_from_slice(&[b, g, r]);
+                put(out, &[b, g, r]);
             } else {
-                out.extend_from_slice(&[r, g, b]);
+                put(out, &[r, g, b]);
             }
         }
         0x3000_0000 => {
             // U5U6U5.
             let (hi, lo) = if sel == 0 { (b, r) } else { (r, b) };
             let w = (quantise(hi, 31) << 11) | (quantise(g, 63) << 5) | quantise(lo, 31);
-            out.extend_from_slice(&(w as u16).to_le_bytes());
+            put(out, &(w as u16).to_le_bytes());
         }
         0x4000_0000 => {
             // U1U5U5U5.
@@ -2425,7 +2463,7 @@ fn encode_texel_bytes(base: u32, sel: u32, px: &[u8], out: &mut Vec<u8>) {
                 | (quantise(hi, 31) << 10)
                 | (quantise(mid, 31) << 5)
                 | quantise(lo, 31);
-            out.extend_from_slice(&(w as u16).to_le_bytes());
+            put(out, &(w as u16).to_le_bytes());
         }
         0x5000_0000 => {
             // U4U4U4U4: nibble lanes in memory order.
@@ -2434,7 +2472,7 @@ fn encode_texel_bytes(base: u32, sel: u32, px: &[u8], out: &mut Vec<u8>) {
                 | (quantise(lanes[1], 15) << 4)
                 | (quantise(lanes[2], 15) << 8)
                 | (quantise(lanes[3], 15) << 12);
-            out.extend_from_slice(&(w as u16).to_le_bytes());
+            put(out, &(w as u16).to_le_bytes());
         }
         0x6000_0000 => {
             // U8U3U3U2: lanes MSB to LSB 8/3/3/2.
@@ -2443,23 +2481,23 @@ fn encode_texel_bytes(base: u32, sel: u32, px: &[u8], out: &mut Vec<u8>) {
                 | (quantise(lanes[2], 7) << 5)
                 | (quantise(lanes[1], 7) << 2)
                 | quantise(lanes[0], 3);
-            out.extend_from_slice(&(w as u16).to_le_bytes());
+            put(out, &(w as u16).to_le_bytes());
         }
-        0xF000_0000 => out.extend_from_slice(&f32_to_half(v(r)).to_le_bytes()),
+        0xF000_0000 => put(out, &f32_to_half(v(r)).to_le_bytes()),
         0x0080_0000 => {
-            out.extend_from_slice(&f32_to_half(v(r)).to_le_bytes());
-            out.extend_from_slice(&f32_to_half(v(g)).to_le_bytes());
+            put(out, &f32_to_half(v(r)).to_le_bytes());
+            put(&mut out[2..], &f32_to_half(v(g)).to_le_bytes());
         }
-        0x1080_0000 => out.extend_from_slice(&v(r).to_le_bytes()),
-        0x2080_0000 => out.extend_from_slice(&snorm(r, 32767).to_le_bytes()),
+        0x1080_0000 => put(out, &v(r).to_le_bytes()),
+        0x2080_0000 => put(out, &snorm(r, 32767).to_le_bytes()),
         0x3080_0000 => {
-            out.extend_from_slice(&snorm(r, 32767).to_le_bytes());
-            out.extend_from_slice(&snorm(g, 32767).to_le_bytes());
+            put(out, &snorm(r, 32767).to_le_bytes());
+            put(&mut out[2..], &snorm(g, 32767).to_le_bytes());
         }
-        0x4080_0000 => out.extend_from_slice(&((r as u16) * 257).to_le_bytes()),
+        0x4080_0000 => put(out, &((r as u16) * 257).to_le_bytes()),
         0x5080_0000 => {
-            out.extend_from_slice(&((r as u16) * 257).to_le_bytes());
-            out.extend_from_slice(&((g as u16) * 257).to_le_bytes());
+            put(out, &((r as u16) * 257).to_le_bytes());
+            put(&mut out[2..], &((g as u16) * 257).to_le_bytes());
         }
         0x6080_0000 => {
             // U2U10U10U10.
@@ -2468,31 +2506,31 @@ fn encode_texel_bytes(base: u32, sel: u32, px: &[u8], out: &mut Vec<u8>) {
                 | (quantise(hi, 1023) << 20)
                 | (quantise(mid, 1023) << 10)
                 | quantise(lo, 1023);
-            out.extend_from_slice(&w.to_le_bytes());
+            put(out, &w.to_le_bytes());
         }
         // The single-channel family takes red, in memory
         // order. S8's byte is the raw lane the decoder
         // routes, as the core decoder reads it.
-        0x8080_0000 | 0x9080_0000 => out.push(r),
+        0x8080_0000 | 0x9080_0000 => out[0] = r,
         0xA080_0000 => {
             // S5S5U6: signed 5-bit lanes over a 6-bit lane.
             let (hi, lo) = if sel == 1 { (r, b) } else { (b, r) };
             let w = (signed5(hi) << 11) | (signed5(g) << 6) | quantise(lo, 63);
-            out.extend_from_slice(&(w as u16).to_le_bytes());
+            put(out, &(w as u16).to_le_bytes());
         }
-        0xB080_0000 => out.extend_from_slice(&[r, g]),
+        0xB080_0000 => put(out, &[r, g]),
         0xC080_0000 => {
-            out.push(snorm(r, 127) as u8);
-            out.push(snorm(g, 127) as u8);
+            out[0] = snorm(r, 127) as u8;
+            out[1] = snorm(g, 127) as u8;
         }
         0x2100_0000 => {
             let (l0, l1, l2) = if sel == 1 { (b, g, r) } else { (r, g, b) };
             let w = unsigned_float(v(l0), 6)
                 | (unsigned_float(v(l1), 6) << 11)
                 | (unsigned_float(v(l2), 5) << 22);
-            out.extend_from_slice(&w.to_le_bytes());
+            put(out, &w.to_le_bytes());
         }
-        0x3100_0000 => out.extend_from_slice(&encode_se5([r, g, b], sel).to_le_bytes()),
+        0x3100_0000 => put(out, &encode_se5([r, g, b], sel).to_le_bytes()),
         0x4100_0000 => {
             // U2F10F10F10 from bytes: the lane word whose
             // decode is nearest the byte, as the core
@@ -2503,7 +2541,7 @@ fn encode_texel_bytes(base: u32, sel: u32, px: &[u8], out: &mut Vec<u8>) {
                 | ((table[hi as usize] as u32) << 20)
                 | ((table[mid as usize] as u32) << 10)
                 | table[lo as usize] as u32;
-            out.extend_from_slice(&w.to_le_bytes());
+            put(out, &w.to_le_bytes());
         }
         _ => {}
     }
@@ -3208,13 +3246,8 @@ mod tests {
                     ),
                     _ => (vec![200, 100, 50, 255], [200, 100, 50, 255]),
                 };
-                let mut guest = Vec::new();
+                let mut guest = vec![0u8; guest_bytes_per_pixel(base).expect("sized")];
                 encode_texel(kind, format, &px, &mut guest);
-                assert_eq!(
-                    guest.len(),
-                    guest_bytes_per_pixel(base).expect("sized"),
-                    "colour format {format:#010x}"
-                );
                 let decoded = decode_rgba8(tex_base, sel, &guest);
                 for channel in 0..4 {
                     if carried[channel] {
@@ -3231,7 +3264,7 @@ mod tests {
         // out, permuted by the half seam's selector.
         let px: Vec<u8> = (0..8).collect();
         for base in [0x0100_0000, 0x1100_0000] {
-            let mut guest = Vec::new();
+            let mut guest = vec![0u8; 8];
             encode_texel(ColourKind::Raw64, base, &px, &mut guest);
             assert_eq!(guest, px);
         }

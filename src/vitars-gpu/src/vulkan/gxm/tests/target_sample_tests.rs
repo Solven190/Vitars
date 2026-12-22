@@ -2115,7 +2115,9 @@ fn logged_subrectangle_samples_and_converts_exactly() {
         &reader,
         &mut [slot()],
         &mut RetainedTargets::new(),
-        &|_| Ok(readback.clone()),
+        &|colours: &[ColourRef]| {
+            Ok(colours.iter().map(|_| readback.clone()).collect())
+        },
         &mut |_| false,
         ConvertSupport::default(),
         &[],
@@ -2184,4 +2186,180 @@ fn far_and_composite_windows_keep_their_refusals() {
     // the CPU reconstruction.
     let wide = byte_view(surface.addr + 384 * 1024 + 800, 128, 64, 0x1a, 0, 1024);
     assert!(convert_spec(&wide, &surface).is_none());
+}
+
+/// Synthetic bench, debug profile: one 960x544 mixed
+/// reconstruction a round - a float surface encoded to
+/// guest rows, a plane tail injected row by row, the
+/// descriptor decoded wide to halves - the shape the
+/// phone log's single distinct CPU action prices.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_mixed_reconstruction() {
+    let (width, height) = (960u32, 544u32);
+    let texels = (width * height) as usize;
+    // Halves near 0.5 in every lane.
+    let readback: Vec<u8> = (0..texels * 8)
+        .map(|i| if i % 2 == 0 { 0x00 } else { 0x38 })
+        .collect();
+    let surface = TargetSurface {
+        addr: 0x1000_0000,
+        width,
+        height,
+        stride_px: width,
+        format: 0x2100_0000,
+        gamma: false,
+    };
+    let mut draw = textured_draw(2, 0.0, 1.0);
+    let mut tex = Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .clone();
+    tex.data_addr = surface.addr;
+    tex.width = width;
+    tex.height = height;
+    tex.texel = TexelSeam::Rgba8;
+    tex.base_format = 0x1a;
+    tex.swizzle = 0;
+    tex.row_bytes = width * 4;
+    tex.guest_bytes_unwritten = true;
+    tex.gamma = false;
+    // The plane tail: the last 64 rows' guest bytes,
+    // crossed as one piece a row.
+    let writer = PlaneWriter {
+        depth_addr: surface.addr,
+        stencil_addr: 0,
+        width,
+        height,
+        stride_samples: width,
+        guest_format: 0x0244_4000,
+        layout: PlaneLayout::Linear,
+    };
+    let tail_rows = 64usize;
+    let row = width as usize * 4;
+    let plan = MixedPlan {
+        injections: vec![PlaneInjection {
+            writer,
+            stencil: false,
+            segments: (0..tail_rows)
+                .map(|r| {
+                    let at = (height as usize - tail_rows + r) * row;
+                    (at, at, row)
+                })
+                .collect(),
+        }],
+    };
+    let planes = vec![(
+        writer,
+        PlaneBytes {
+            segments: (0..tail_rows)
+                .map(|r| PlaneSegment {
+                    stencil: false,
+                    offset: (height as usize - tail_rows + r) * row,
+                    bytes: vec![0x40; row],
+                })
+                .collect(),
+            copied_bytes: 0,
+        },
+    )];
+    let surfaces = [(surface, readback.as_slice())];
+    let rounds = 30;
+    for (name, mixed) in [("mixed", true), ("overlay", false)] {
+        let mut times = Vec::new();
+        for _ in 0..rounds {
+            let started = std::time::Instant::now();
+            let bytes = if mixed {
+                mixed_overlay_sample_bytes(&tex, &surfaces, &plan, &planes)
+            } else {
+                overlay_sample_bytes(&tex, &surfaces)
+            }
+            .expect("reconstruction");
+            assert_eq!(bytes.len(), texels * 8);
+            times.push(started.elapsed());
+        }
+        times.sort();
+        eprintln!(
+            "bench {name} reconstruction 960x544: median {:.3}ms",
+            times[rounds / 2].as_secs_f64() * 1000.0
+        );
+    }
+}
+
+/// Mixed injection exactness: crossed pieces out of
+/// order and split across two crossings land byte for
+/// byte, and a gap in the pieces refuses whole.
+#[test]
+fn mixed_injection_lands_exact_from_split_pieces() {
+    let (width, height) = (8u32, 4u32);
+    // Identity-encode raw64 surface: guest rows are the
+    // readback's first half of each row pair spelled as
+    // 4-byte texels under the descriptor below.
+    let surface = TargetSurface {
+        addr: 0x1000_0000,
+        width,
+        height,
+        stride_px: width,
+        format: 0x0000_0000,
+        gamma: false,
+    };
+    let readback: Vec<u8> = (0..width * height * 4).map(|i| i as u8).collect();
+    let mut draw = textured_draw(2, 0.0, 1.0);
+    let mut tex = Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .clone();
+    tex.data_addr = surface.addr;
+    tex.width = width;
+    tex.height = height;
+    tex.texel = TexelSeam::Rgba8;
+    tex.base_format = 0x0c;
+    tex.swizzle = 0;
+    tex.row_bytes = width * 4;
+    tex.guest_bytes_unwritten = true;
+    tex.gamma = false;
+    let writer = PlaneWriter {
+        depth_addr: surface.addr,
+        stencil_addr: 0,
+        width,
+        height,
+        stride_samples: width,
+        guest_format: 0x0244_4000,
+        layout: PlaneLayout::Linear,
+    };
+    // Inject bytes 40..72 (row 1 tail into row 2 head).
+    let plan = MixedPlan {
+        injections: vec![PlaneInjection {
+            writer,
+            stencil: false,
+            segments: vec![(40, 40, 32)],
+        }],
+    };
+    let piece = |offset: usize, len: usize| PlaneSegment {
+        stencil: false,
+        offset,
+        bytes: (0..len).map(|i| 100 + (offset + i) as u8).collect(),
+    };
+    let surfaces = [(surface, readback.as_slice())];
+    // Pieces split and out of order.
+    let planes = vec![(
+        writer,
+        PlaneBytes {
+            segments: vec![piece(56, 16), piece(40, 16)],
+            copied_bytes: 0,
+        },
+    )];
+    let bytes = mixed_overlay_sample_bytes(&tex, &surfaces, &plan, &planes)
+        .expect("mixed reconstruction");
+    let mut expected = readback.clone();
+    for i in 40..72 {
+        expected[i] = 100 + i as u8;
+    }
+    assert_eq!(bytes, expected);
+    // A gap refuses whole.
+    let planes = vec![(
+        writer,
+        PlaneBytes {
+            segments: vec![piece(40, 16)],
+            copied_bytes: 0,
+        },
+    )];
+    assert!(mixed_overlay_sample_bytes(&tex, &surfaces, &plan, &planes).is_none());
 }

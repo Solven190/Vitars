@@ -56,6 +56,7 @@ impl GxmSceneRenderer {
                 textures: TextureCache::new(TEXTURE_CACHE_CAP_BYTES),
                 vertices: VertexCache::new(),
                 spares: PlanSpares::default(),
+                readback: std::cell::RefCell::new(ReadbackPool::new()),
                 pipeline_cache,
                 driver_cache,
             },
@@ -254,6 +255,7 @@ impl GxmSceneRenderer {
             return self.read_msaa_depth_writeback(device, plan, image, format);
         }
         let Some((depth, stencil)) = read_depth_image_guest(
+            &mut self.state.readback.borrow_mut(),
             device,
             image,
             format,
@@ -277,163 +279,6 @@ impl GxmSceneRenderer {
             stencil,
         }))
     }
-
-    /// Materialise one retained colour image's tight bytes
-    /// on the CPU, for the consumers that truly need them:
-    /// an inexact sample reconstruction or a raw64 window.
-    /// The copy queues behind any in-flight
-    /// passes on the same queue and its fence proves them
-    /// all, so the bytes are the surface as last written;
-    /// the image rests in transfer-source layout before and
-    /// after. Callers cache the bytes in the entry they
-    /// came from, so a surface crosses at most once.
-    pub(super) fn read_colour_image(
-        device: &Device,
-        colour: ColourRef,
-    ) -> Result<Arc<[u8]>, VulkanError> {
-        let size = colour
-            .kind
-            .readback_size(colour.width, colour.height)
-            .max(16);
-        let d = device.handle().clone();
-        let (buffer, memory) = host_buffer(device, size, vk::BufferUsageFlags::TRANSFER_DST)?;
-        let family = device
-            .candidate()
-            .graphics_family
-            .expect("selection only picks a graphics family");
-        let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
-        // SAFETY: pool_info outlives the call.
-        let pool = unsafe { d.create_command_pool(&pool_info, None) }?;
-        let fence_info = vk::FenceCreateInfo::default();
-        // SAFETY: fence_info outlives the call.
-        let fence = match unsafe { d.create_fence(&fence_info, None) } {
-            Ok(fence) => fence,
-            Err(error) => {
-                // SAFETY: nothing was submitted naming these.
-                unsafe {
-                    d.destroy_command_pool(pool, None);
-                    d.destroy_buffer(buffer, None);
-                    d.free_memory(memory, None);
-                }
-                return Err(error.into());
-            }
-        };
-        let run = (|| -> Result<Vec<u8>, VulkanError> {
-            let command_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            // SAFETY: command_info outlives the call.
-            let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
-            let begin_info = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            // SAFETY: the command buffer was just allocated.
-            unsafe { d.begin_command_buffer(command, &begin_info) }?;
-            // SAFETY: recording on the live command buffer;
-            // the retained image rests in transfer-source
-            // layout and its owner outlives this submission,
-            // whose fence is waited below.
-            unsafe {
-                let range = vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                };
-                d.cmd_pipeline_barrier(
-                    command,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[vk::ImageMemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                        .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
-                        .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(colour.image)
-                        .subresource_range(range)],
-                );
-                d.cmd_copy_image_to_buffer(
-                    command,
-                    colour.image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    buffer,
-                    &[vk::BufferImageCopy::default()
-                        .image_subresource(vk::ImageSubresourceLayers {
-                            aspect_mask: vk::ImageAspectFlags::COLOR,
-                            mip_level: 0,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        })
-                        .image_extent(vk::Extent3D {
-                            width: colour.width,
-                            height: colour.height,
-                            depth: 1,
-                        })],
-                );
-                d.end_command_buffer(command)?;
-            }
-            let commands = [command];
-            let submit = vk::SubmitInfo::default().command_buffers(&commands);
-            {
-                let _queue = device.lock_queue();
-                // SAFETY: submit outlives the call and the
-                // queue lock is held.
-                unsafe { d.queue_submit(device.graphics_queue(), &[submit], fence) }?;
-            }
-            // SAFETY: the fence was submitted above.
-            unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }?;
-            // SAFETY: host-visible coherent memory, sized
-            // for the copy the fence proved finished.
-            let bytes = unsafe {
-                let mapped = d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty())?;
-                let bytes =
-                    std::slice::from_raw_parts(mapped.cast::<u8>(), size as usize).to_vec();
-                d.unmap_memory(memory);
-                bytes
-            };
-            Ok(bytes)
-        })();
-        match run {
-            Ok(mut bytes) => {
-                // SAFETY: the fence proved the copy finished.
-                unsafe {
-                    d.destroy_fence(fence, None);
-                    d.destroy_command_pool(pool, None);
-                    d.destroy_buffer(buffer, None);
-                    d.free_memory(memory, None);
-                }
-                bytes.truncate(
-                    colour.kind.readback_size(colour.width, colour.height) as usize
-                );
-                fix_alpha_not_stored(colour.guest_format, &mut bytes);
-                Ok(bytes.into())
-            }
-            Err(error) => {
-                // A failed submit or wait may leave the copy
-                // in flight: idle before destroying, and leak
-                // rather than destroy in flight if even that
-                // fails.
-                // SAFETY: device_wait_idle is valid here.
-                if unsafe { d.device_wait_idle() }.is_ok() {
-                    // SAFETY: the device is idle.
-                    unsafe {
-                        d.destroy_fence(fence, None);
-                        d.destroy_command_pool(pool, None);
-                        d.destroy_buffer(buffer, None);
-                        d.free_memory(memory, None);
-                    }
-                }
-                Err(error)
-            }
-        }
-    }
-
     /// `draw_scene` from a named colour start: the chain's
     /// composition pass loads its target's earlier image
     /// instead of clearing it, on the GPU where the image
@@ -933,12 +778,13 @@ impl GxmSceneRenderer {
             // A CPU materialisation queues its copy on the same
             // queue, so the passes it reads must be submitted
             // first: flush the batch on demand, only then.
-            let materialize = |colour: ColourRef| {
-                materialisations.set(materialisations.get() + 1);
+            let readback = &self.state.readback;
+            let materialize = |colours: &[ColourRef]| {
+                materialisations.set(materialisations.get() + colours.len() as u64);
                 let started = std::time::Instant::now();
                 let bytes = (|| {
                     flush_flights(device, &mut flights.borrow_mut())?;
-                    Self::read_colour_image(device, colour)
+                    materialise_colour(&mut readback.borrow_mut(), device, colours)
                 })();
                 mat_wait.set(mat_wait.get() + started.elapsed());
                 bytes
@@ -946,11 +792,11 @@ impl GxmSceneRenderer {
             // The seed's materialisations, counted by
             // site beside substitution's: same flush and
             // readback, outside the substitute split.
-            let seed_materialize = |colour: ColourRef| {
-                materialisations.set(materialisations.get() + 1);
-                mat_seed.set(mat_seed.get() + 1);
+            let seed_materialize = |colours: &[ColourRef]| {
+                materialisations.set(materialisations.get() + colours.len() as u64);
+                mat_seed.set(mat_seed.get() + colours.len() as u64);
                 flush_flights(device, &mut flights.borrow_mut())?;
-                Self::read_colour_image(device, colour)
+                materialise_colour(&mut readback.borrow_mut(), device, colours)
             };
             // A conversion pipeline is probed at
             // substitution, where a full cache or a failed
@@ -1017,6 +863,7 @@ impl GxmSceneRenderer {
                 let bytes = (|| {
                     flush_flights(device, &mut flights.borrow_mut())?;
                     read_plane_guest_bytes(
+                        &mut readback.borrow_mut(),
                         device,
                         sampled_depth,
                         pending_depth,
@@ -1192,8 +1039,8 @@ impl GxmSceneRenderer {
             // A depth-only pass starts no colour surface:
             // the dummy clear names nothing it loads.
             let chain_start = match target {
-                Some(target) => self.chain_start(
-                    device,
+                Some(target) => Self::chain_start(
+                    &mut self.state.retained,
                     target,
                     &mut live,
                     if is_final { clear } else { [0.0, 0.0, 0.0, 0.0] },
@@ -1569,13 +1416,12 @@ impl GxmSceneRenderer {
     /// there as the seed lands; a CPU seed's bytes carry
     /// it already.
     pub(super) fn chain_start(
-        &mut self,
-        _device: &Device,
+        retained: &mut RetainedTargets,
         target: &RttTarget,
         live: &mut [LiveColour],
         clear: [f32; 4],
         clear_every_frame: bool,
-        materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
+        materialize: &dyn Fn(&[ColourRef]) -> Result<Vec<Arc<[u8]>>, VulkanError>,
     ) -> PlanResult<(ColourStart, Option<usize>, bool)> {
         match overlap_seed(target, live, materialize)? {
             OverlapSeed::Bytes(bytes) => {
@@ -1655,9 +1501,7 @@ impl GxmSceneRenderer {
             return Ok((ColourStart::Clear([0.0; 4]), None, false));
         }
         Ok((
-            self.state
-                .retained
-                .start(retained_key(target), clear, clear_every_frame),
+            retained.start(retained_key(target), clear, clear_every_frame),
             None,
             false,
         ))
@@ -2457,130 +2301,6 @@ impl GxmSceneRenderer {
     }
 }
 
-/// Copy `regions` of one retained depth-stencil image
-/// into a host buffer of `total` bytes and return it
-/// whole: the one submission both the whole-plane
-/// writeback read and the mixed reconstruction's
-/// sub-rectangle read queue, fence and drain. The image
-/// rests in transfer-source layout, its writer's fence
-/// waited by the caller.
-fn copy_depth_regions(
-    device: &Device,
-    image: vk::Image,
-    total: u64,
-    regions: &[vk::BufferImageCopy],
-) -> Result<Vec<u8>, VulkanError> {
-    let total = total.max(16);
-    let d = device.handle().clone();
-    let (buffer, memory) = host_buffer(device, total, vk::BufferUsageFlags::TRANSFER_DST)?;
-    // Set only when a submitted copy could not be waited
-    // or idled: its handles are leaked, never destroyed in
-    // flight.
-    let mut leaked = false;
-    // Every handle created here is destroyed on every path
-    // after the fence, or before any submission names it.
-    let run = (|| -> Result<Vec<u8>, VulkanError> {
-        let family = device
-            .candidate()
-            .graphics_family
-            .expect("selection only picks a graphics family");
-        let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
-        // SAFETY: pool_info outlives the call.
-        let pool = unsafe { d.create_command_pool(&pool_info, None) }?;
-        let result = (|| -> Result<Vec<u8>, VulkanError> {
-            let command_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            // SAFETY: command_info outlives the call.
-            let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
-            let begin_info = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            // SAFETY: the command buffer was just allocated.
-            unsafe { d.begin_command_buffer(command, &begin_info) }?;
-            // SAFETY: recording on the live command buffer;
-            // the retained image rests in transfer-source
-            // layout, its store made visible by the fence
-            // the drawing scene waited, and the buffer
-            // outlives the fence wait below.
-            unsafe {
-                d.cmd_copy_image_to_buffer(
-                    command,
-                    image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    buffer,
-                    regions,
-                );
-                d.end_command_buffer(command)?;
-            }
-            let fence_info = vk::FenceCreateInfo::default();
-            // SAFETY: fence_info outlives the call.
-            let fence = unsafe { d.create_fence(&fence_info, None) }?;
-            let commands = [command];
-            let submit = vk::SubmitInfo::default().command_buffers(&commands);
-            let submitted = {
-                let _queue = device.lock_queue();
-                // SAFETY: submit outlives the call; the queue
-                // lock is held and everything recorded
-                // outlives the fence wait.
-                let sent =
-                    unsafe { d.queue_submit(device.graphics_queue(), &[submit], fence) };
-                match sent {
-                    Ok(()) => {
-                        // SAFETY: the fence was just submitted
-                        // on this device.
-                        unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }
-                    }
-                    Err(error) => Err(error),
-                }
-            };
-            if submitted.is_err() {
-                // The copy may still be executing: idle the
-                // device before anything it names is
-                // destroyed, and leak rather than destroy
-                // in flight if even that fails.
-                // SAFETY: device_wait_idle is valid on this
-                // device; on error the handles below are
-                // deliberately leaked by the caller path.
-                if unsafe { d.device_wait_idle() }.is_err() {
-                    leaked = true;
-                    return Err(VulkanError::from(submitted.expect_err("checked above")));
-                }
-            }
-            // SAFETY: the fence is waited, never submitted,
-            // or the device is idle.
-            unsafe { d.destroy_fence(fence, None) };
-            submitted?;
-            // SAFETY: the memory is host-visible and
-            // coherent, and the fence proves the copy
-            // finished.
-            let bytes = unsafe {
-                let mapped = d.map_memory(memory, 0, total, vk::MemoryMapFlags::empty())?;
-                let bytes =
-                    std::slice::from_raw_parts(mapped.cast::<u8>(), total as usize).to_vec();
-                d.unmap_memory(memory);
-                bytes
-            };
-            Ok(bytes)
-        })();
-        if !leaked {
-            // SAFETY: the pool's command buffer is finished
-            // or was never submitted.
-            unsafe { d.destroy_command_pool(pool, None) };
-        }
-        result
-    })();
-    if !leaked {
-        // SAFETY: the buffer is finished or was never
-        // submitted.
-        unsafe {
-            d.destroy_buffer(buffer, None);
-            d.free_memory(memory, None);
-        }
-    }
-    run
-}
-
 /// One aspect rectangle's copy region into `offset` of
 /// the host buffer, its rows tight at the rectangle's
 /// own width.
@@ -2621,6 +2341,7 @@ fn depth_copy_region(
 /// layout, its writer's fence waited by the caller.
 #[allow(clippy::too_many_arguments)]
 fn read_depth_image_guest(
+    pool: &mut ReadbackPool,
     device: &Device,
     image: vk::Image,
     format: vk::Format,
@@ -2659,7 +2380,7 @@ fn read_depth_image_guest(
             stencil_offset,
         ));
     }
-    let copied = copy_depth_regions(device, image, stencil_offset + stencil_bytes, &regions)?;
+    let copied = copy_depth_regions(pool, device, image, stencil_offset + stencil_bytes, &regions)?;
     let copied_stencil =
         &copied[stencil_offset as usize..(stencil_offset + stencil_bytes) as usize];
     let depth = if write_depth {
@@ -2701,6 +2422,7 @@ fn read_depth_image_guest(
 /// stencil - and the mixed reconstruction refuses
 /// rather than injecting zeroes.
 fn read_plane_guest_bytes(
+    pool: &mut ReadbackPool,
     device: &Device,
     sampled: &DepthStore<DepthImage>,
     pending: &DepthStore<DepthImage>,
@@ -2782,7 +2504,7 @@ fn read_plane_guest_bytes(
             stencil_at,
         });
     }
-    let copied = copy_depth_regions(device, image, total, &regions)?;
+    let copied = copy_depth_regions(pool, device, image, total, &regions)?;
     // Encode each rectangle's texels in the guest form
     // and spell them as one tight piece a row, at the
     // offset that row holds in the whole plane.

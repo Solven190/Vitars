@@ -995,7 +995,7 @@ impl OverlapSeed {
 pub(super) fn overlap_seed(
     target: &RttTarget,
     live: &mut [LiveColour],
-    materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
+    materialize: &dyn Fn(&[ColourRef]) -> Result<Vec<Arc<[u8]>>, VulkanError>,
 ) -> Result<OverlapSeed, VulkanError> {
     let earlier: Vec<(TargetSurface, bool)> =
         live.iter().map(|slot| (slot.surface, slot.standing)).collect();
@@ -1033,14 +1033,24 @@ pub(super) fn overlap_seed(
     if !exact_overlay_sample(&descriptor, &standing_surfaces) {
         return Ok(unavailable(2, "not-exact"));
     }
+    let mut needed: Vec<usize> = Vec::new();
     for &index in &standing {
         if surface_tight_intersects_descriptor(&descriptor, &live[index].surface)
             && live[index].cpu.is_none()
         {
-            let Some(gpu) = live[index].gpu else {
+            if live[index].gpu.is_none() {
                 return Ok(unavailable(3, "no-image"));
-            };
-            live[index].cpu = Some(materialize(gpu)?);
+            }
+            needed.push(index);
+        }
+    }
+    if !needed.is_empty() {
+        let colours: Vec<ColourRef> = needed
+            .iter()
+            .map(|&index| live[index].gpu.expect("checked above"))
+            .collect();
+        for (&index, bytes) in needed.iter().zip(materialize(&colours)?) {
+            live[index].cpu = Some(bytes);
         }
     }
     let surfaces: Vec<(TargetSurface, &[u8])> = standing
@@ -1744,7 +1754,7 @@ pub(super) fn substitute_rendered<'a>(
     scene: &'a RenderScene,
     live: &mut [LiveColour],
     retained: &mut RetainedTargets,
-    materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
+    materialize: &dyn Fn(&[ColourRef]) -> Result<Vec<Arc<[u8]>>, VulkanError>,
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
     support: ConvertSupport,
     writers: &[ByteWriter],
@@ -1772,7 +1782,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     scene: &'a RenderScene,
     live: &mut [LiveColour],
     retained: &mut RetainedTargets,
-    materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
+    materialize: &dyn Fn(&[ColourRef]) -> Result<Vec<Arc<[u8]>>, VulkanError>,
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
     support: ConvertSupport,
     writers: &[ByteWriter],
@@ -2391,13 +2401,23 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                             support,
                         );
                     }
-                    for &index in &standing {
-                        if surface_tight_intersects_descriptor(tex, &live[index].surface)
-                            && live[index].cpu.is_none()
-                            && let Some(gpu) = live[index].gpu
-                        {
-                            claimed.split.mat_live += 1;
-                            live[index].cpu = Some(materialize(gpu)?);
+                    let needed: Vec<usize> = standing
+                        .iter()
+                        .copied()
+                        .filter(|&index| {
+                            surface_tight_intersects_descriptor(tex, &live[index].surface)
+                                && live[index].cpu.is_none()
+                                && live[index].gpu.is_some()
+                        })
+                        .collect();
+                    if !needed.is_empty() {
+                        claimed.split.mat_live += needed.len() as u64;
+                        let colours: Vec<ColourRef> = needed
+                            .iter()
+                            .map(|&index| live[index].gpu.expect("filtered above"))
+                            .collect();
+                        for (&index, bytes) in needed.iter().zip(materialize(&colours)?) {
+                            live[index].cpu = Some(bytes);
                         }
                     }
                     let surfaces: Vec<(TargetSurface, &[u8])> = standing
@@ -2856,17 +2876,36 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                             support,
                                         );
                                     }
-                                    for (key, surface) in held.iter().zip(&geometries) {
-                                        if !surface_tight_intersects_descriptor(tex, surface) {
-                                            continue;
-                                        }
-                                        let entry =
-                                            retained.images.get_mut(key).expect("key listed");
-                                        if entry.cpu.is_none()
-                                            && let Some(gpu) = entry.reference(*key)
+                                    let needed: Vec<RetainedKey> = held
+                                        .iter()
+                                        .zip(&geometries)
+                                        .filter(|(key, surface)| {
+                                            surface_tight_intersects_descriptor(tex, surface)
+                                                && retained.images[key].cpu.is_none()
+                                                && retained.images[key]
+                                                    .reference(**key)
+                                                    .is_some()
+                                        })
+                                        .map(|(key, _)| *key)
+                                        .collect();
+                                    if !needed.is_empty() {
+                                        claimed.split.mat_retained += needed.len() as u64;
+                                        let colours: Vec<ColourRef> = needed
+                                            .iter()
+                                            .map(|key| {
+                                                retained.images[key]
+                                                    .reference(*key)
+                                                    .expect("filtered above")
+                                            })
+                                            .collect();
+                                        for (key, bytes) in
+                                            needed.iter().zip(materialize(&colours)?)
                                         {
-                                            claimed.split.mat_retained += 1;
-                                            entry.cpu = Some(materialize(gpu)?);
+                                            retained
+                                                .images
+                                                .get_mut(key)
+                                                .expect("key listed")
+                                                .cpu = Some(bytes);
                                         }
                                     }
                                 }
@@ -3151,7 +3190,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     );
                     claimed.split.mat_window += 1;
                     claimed.split.clone += clone_started.elapsed();
-                    let materialised = materialize(gpu);
+                    let materialised = materialize(&[gpu]).map(|mut bytes| bytes.remove(0));
                     clone_started = std::time::Instant::now();
                     live[index].cpu = Some(materialised?);
                 }

@@ -174,16 +174,21 @@ fn chain_verdict_counted(scenes: &[RenderScene]) -> Result<ClaimedStats, Ineligi
     let mut ranges: Vec<(u32, u64)> = Vec::new();
     let mut drew: Vec<bool> = Vec::new();
     let mut claimed = ClaimedStats::default();
-    let materialize = |colour: ColourRef| {
-        Ok(Arc::from(
-            vec![
-                0u8;
-                (colour.width as usize)
-                    .saturating_mul(colour.height as usize)
-                    .saturating_mul(colour.kind.bytes_per_texel())
-            ]
-            .as_slice(),
-        ))
+    let materialize = |colours: &[ColourRef]| {
+        Ok(colours
+            .iter()
+            .map(|colour| {
+                Arc::from(
+                    vec![
+                        0u8;
+                        (colour.width as usize)
+                            .saturating_mul(colour.height as usize)
+                            .saturating_mul(colour.kind.bytes_per_texel())
+                    ]
+                    .as_slice(),
+                )
+            })
+            .collect())
     };
     for (index, scene) in scenes.iter().enumerate() {
         match chain_pass(scene, retain[index], colour_read[index]) {
@@ -308,6 +313,7 @@ mod draw_state_tests;
 mod driver_cache_tests;
 mod gamma_stencil_pin_tests;
 mod host_draw_tests;
+mod readback_tests;
 mod self_msaa_tests;
 mod shape_perf_tests;
 mod target_sample_tests;
