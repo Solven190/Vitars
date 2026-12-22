@@ -2463,11 +2463,18 @@ impl RenderSceneBuilder {
             // nothing. See `silent_state`.
             self.silent_state.count_draw(
                 &d.render_state,
-                face_plan != super::silent_state::BackFacePlan::Unapplied,
+                face_plan,
+                mvp.is_some(),
+                d.primitive,
+                !d.vprog.is_empty(),
                 d.textures
                     .iter()
-                    .chain(d.vertex_textures.iter())
-                    .map(|t| (t.u_addr_mode, t.v_addr_mode)),
+                    .map(|t| (t.u_addr_mode, t.v_addr_mode, false))
+                    .chain(
+                        d.vertex_textures
+                            .iter()
+                            .map(|t| (t.u_addr_mode, t.v_addr_mode, true)),
+                    ),
             );
             let mut built_draw = GxmDraw {
                 space: to_draw_space(&interp.space),

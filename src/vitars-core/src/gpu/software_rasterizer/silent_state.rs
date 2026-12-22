@@ -26,10 +26,13 @@
 //! colour, but neither the non-fill mode values nor the
 //! border colours are named anywhere in this tree, so
 //! applying either would be guessing hardware semantics.
-//! The counters name how often a title actually asks,
+//! The counters name how often a title actually asks
+//! and with which values - the exact polygon mode
+//! words, the border modes by axis and stage, and the
+//! shape that left a back-face divergence unapplied -
 //! aggregated over a window of built scenes, so
-//! implementing any of them is decided by a phone log
-//! instead of a guess. They count draws CARRYING the
+//! implementing any of them is decided by one phone
+//! log instead of a guess. They count draws CARRYING the
 //! state, not fragments it reached: culling, coverage and
 //! whether a bound sampler is sampled are not judged
 //! here.
@@ -132,45 +135,117 @@ pub(super) struct SilentStateWindow {
     /// Mode 4 is repeat-ignore-border, whose repeat
     /// spelling is exact, so it is not counted.
     border: [u64; 3],
-    front_polygon_nonfill: u64,
-    /// Back-face non-fill, counted only under two-sided
-    /// rendering: with it disabled the hardware applies
-    /// the front mode to both faces, so a back mode
-    /// standing alone diverges from nothing.
-    back_polygon_nonfill: u64,
+    /// The same border bindings split by axis, and how
+    /// many of them a vertex-stage binding carried: a
+    /// border spelling is a sampler state, and which
+    /// axis and stage ask decides where it must land.
+    border_u: [u64; 3],
+    border_v: [u64; 3],
+    border_vertex: u64,
+    /// Non-fill polygon draws by the exact mode word:
+    /// values 1..=7 in their own slots, any larger word
+    /// in the last. The values are what a mapping to a
+    /// host polygon mode would be decided from; a bare
+    /// count cannot distinguish one mode from another.
+    front_polygon_values: [u64; 8],
+    /// Back-face non-fill by mode word, counted only
+    /// under two-sided rendering: with it disabled the
+    /// hardware applies the front mode to both faces, so
+    /// a back mode standing alone diverges from nothing.
+    back_polygon_values: [u64; 8],
+    /// Why a divergent back-face state stayed unapplied,
+    /// in the order `back_face_plan` judges the shapes:
+    /// non-MVP space, a faceless primitive, no shader
+    /// payload, an unknown cull mode. Each shape needs
+    /// a different spelling, so the split decides which
+    /// one a title actually asks for.
+    back_unapplied_shape: [u64; 4],
+}
+
+/// The histogram slot for one non-fill polygon mode
+/// word: values 1..=7 keep their own, larger words
+/// share the last.
+fn polygon_slot(mode: u32) -> usize {
+    if (1..=7).contains(&mode) {
+        (mode - 1) as usize
+    } else {
+        7
+    }
+}
+
+/// One polygon histogram as `value:count` pairs, the
+/// shared last slot named `8+`.
+fn polygon_values(values: &[u64; 8]) -> String {
+    let parts: Vec<String> = values
+        .iter()
+        .enumerate()
+        .filter(|(_, count)| **count > 0)
+        .map(|(slot, count)| {
+            if slot == 7 {
+                format!("8+:{count}")
+            } else {
+                format!("{}:{count}", slot + 1)
+            }
+        })
+        .collect();
+    format!("[{}]", parts.join(" "))
 }
 
 impl SilentStateWindow {
-    /// Count one built draw: its render state, whether
-    /// its back-face divergence was applied by the plan,
-    /// and the `(u, v)` address modes of every texture
-    /// it binds.
+    /// Count one built draw: its render state, the plan
+    /// its back-face divergence took with the shape that
+    /// decided it, and the `(u, v, vertex-stage)` address
+    /// modes of every texture it binds.
     pub(super) fn count_draw(
         &mut self,
         state: &RenderState,
-        back_applied: bool,
-        addr_modes: impl Iterator<Item = (u32, u32)>,
+        plan: BackFacePlan,
+        mvp: bool,
+        primitive: u32,
+        has_gxp: bool,
+        addr_modes: impl Iterator<Item = (u32, u32, bool)>,
     ) {
         self.draws += 1;
         if state.two_sided != 0 {
-            if !back_applied {
+            if plan == BackFacePlan::Unapplied {
                 let (func, write, fragment, bias) = back_divergence(state);
                 self.back_depth_func += u64::from(func);
                 self.back_depth_write += u64::from(write);
                 self.back_fragment += u64::from(fragment);
                 self.back_depth_bias += u64::from(bias);
+                let triangles = matches!(
+                    primitive,
+                    PRIM_TRIANGLES | PRIM_TRIANGLE_STRIP | PRIM_TRIANGLE_FAN
+                );
+                let shape = if !mvp {
+                    0
+                } else if !triangles {
+                    1
+                } else if !has_gxp {
+                    2
+                } else {
+                    3
+                };
+                self.back_unapplied_shape[shape] += 1;
             }
             if state.back_polygon_mode != 0 {
-                self.back_polygon_nonfill += 1;
+                self.back_polygon_values[polygon_slot(state.back_polygon_mode)] += 1;
             }
         }
         if state.front_polygon_mode != 0 {
-            self.front_polygon_nonfill += 1;
+            self.front_polygon_values[polygon_slot(state.front_polygon_mode)] += 1;
         }
-        for (u, v) in addr_modes {
-            for mode in [u, v] {
+        for (u, v, vertex) in addr_modes {
+            for (mode, axis) in [(u, 0), (v, 1)] {
                 if (5..=7).contains(&mode) {
-                    self.border[(mode - 5) as usize] += 1;
+                    let slot = (mode - 5) as usize;
+                    self.border[slot] += 1;
+                    if axis == 0 {
+                        self.border_u[slot] += 1;
+                    } else {
+                        self.border_v[slot] += 1;
+                    }
+                    self.border_vertex += u64::from(vertex);
                 }
             }
         }
@@ -192,8 +267,8 @@ impl SilentStateWindow {
             && window.back_fragment == 0
             && window.back_depth_bias == 0
             && window.border == [0; 3]
-            && window.front_polygon_nonfill == 0
-            && window.back_polygon_nonfill == 0
+            && window.front_polygon_values == [0; 8]
+            && window.back_polygon_values == [0; 8]
         {
             return None;
         }
@@ -201,8 +276,10 @@ impl SilentStateWindow {
             "gxm silent state over {} scenes: {} draws built, unapplied back-face \
              divergence under two-sided depth-func {} depth-write {} fragment {} \
              depth-bias {}, border address modes 5/6/7 axis bindings {}/{}/{}, \
-             non-fill polygon front {} back (two-sided) {} draws; rendered as front \
-             depth/fragment, fill and clamp-to-edge",
+             non-fill polygon front {} back (two-sided) {} draws, front polygon \
+             values {} back polygon values {}, border u/v/vertex {}/{}/{}, \
+             unapplied shapes non-mvp/faceless/no-payload/unknown-cull {}/{}/{}/{}; \
+             rendered as front depth/fragment, fill and clamp-to-edge",
             window.scenes,
             window.draws,
             window.back_depth_func,
@@ -212,8 +289,17 @@ impl SilentStateWindow {
             window.border[0],
             window.border[1],
             window.border[2],
-            window.front_polygon_nonfill,
-            window.back_polygon_nonfill,
+            window.front_polygon_values.iter().sum::<u64>(),
+            window.back_polygon_values.iter().sum::<u64>(),
+            polygon_values(&window.front_polygon_values),
+            polygon_values(&window.back_polygon_values),
+            window.border_u.iter().sum::<u64>(),
+            window.border_v.iter().sum::<u64>(),
+            window.border_vertex,
+            window.back_unapplied_shape[0],
+            window.back_unapplied_shape[1],
+            window.back_unapplied_shape[2],
+            window.back_unapplied_shape[3],
         ))
     }
 }
@@ -222,16 +308,25 @@ impl SilentStateWindow {
 mod tests {
     use super::*;
 
-    fn counted(state: &RenderState, modes: &[(u32, u32)]) -> SilentStateWindow {
+    fn counted(state: &RenderState, modes: &[(u32, u32, bool)]) -> SilentStateWindow {
         let mut window = SilentStateWindow::default();
-        window.count_draw(state, false, modes.iter().copied());
+        // An unapplied plan in MVP space with a payload:
+        // the unknown-cull shape, unless a test says so.
+        window.count_draw(
+            state,
+            BackFacePlan::Unapplied,
+            true,
+            PRIM_TRIANGLES,
+            true,
+            modes.iter().copied(),
+        );
         window
     }
 
     #[test]
     fn silent_state_counts_are_exact() {
         // The guest default carries nothing silent.
-        let window = counted(&RenderState::default(), &[(2, 2)]);
+        let window = counted(&RenderState::default(), &[(2, 2, false)]);
         assert_eq!(window.draws, 1);
         assert_eq!(
             (
@@ -240,10 +335,11 @@ mod tests {
                 window.back_fragment,
                 window.back_depth_bias,
                 window.border,
-                window.front_polygon_nonfill,
-                window.back_polygon_nonfill
+                window.front_polygon_values,
+                window.back_polygon_values,
+                window.back_unapplied_shape
             ),
-            (0, 0, 0, 0, [0; 3], 0, 0)
+            (0, 0, 0, 0, [0; 3], [0; 8], [0; 8], [0; 4])
         );
         // Divergent back state with two-sided DISABLED
         // diverges from nothing: the hardware applies the
@@ -259,7 +355,7 @@ mod tests {
             back_polygon_mode: 2,
             ..RenderState::default()
         };
-        let window = counted(&state, &[(5, 6), (7, 4), (2, 5)]);
+        let window = counted(&state, &[(5, 6, false), (7, 4, true), (2, 5, false)]);
         assert_eq!(
             (
                 window.back_depth_func,
@@ -267,10 +363,24 @@ mod tests {
                 window.back_fragment,
                 window.back_depth_bias,
                 window.border,
-                window.front_polygon_nonfill,
-                window.back_polygon_nonfill
+                window.border_u,
+                window.border_v,
+                window.border_vertex,
+                window.front_polygon_values,
+                window.back_polygon_values
             ),
-            (0, 0, 0, 0, [2, 1, 1], 1, 0)
+            (
+                0,
+                0,
+                0,
+                0,
+                [2, 1, 1],
+                [1, 0, 1],
+                [1, 1, 0],
+                1,
+                [1, 0, 0, 0, 0, 0, 0, 0],
+                [0; 8]
+            )
         );
         // The same state under two-sided rendering counts
         // every divergence and both non-fill faces, unless
@@ -283,13 +393,29 @@ mod tests {
                 window.back_depth_write,
                 window.back_fragment,
                 window.back_depth_bias,
-                window.front_polygon_nonfill,
-                window.back_polygon_nonfill
+                window.front_polygon_values,
+                window.back_polygon_values,
+                window.back_unapplied_shape
             ),
-            (1, 1, 1, 1, 1, 1)
+            (
+                1,
+                1,
+                1,
+                1,
+                [1, 0, 0, 0, 0, 0, 0, 0],
+                [0, 1, 0, 0, 0, 0, 0, 0],
+                [0, 0, 0, 1]
+            )
         );
         let mut window = SilentStateWindow::default();
-        window.count_draw(&state, true, [].into_iter());
+        window.count_draw(
+            &state,
+            BackFacePlan::Split,
+            true,
+            PRIM_TRIANGLES,
+            true,
+            [].into_iter(),
+        );
         assert_eq!(
             (
                 window.back_depth_func,
@@ -427,10 +553,17 @@ mod tests {
     fn silent_state_window_logs_aggregated_and_resets() {
         let mut window = SilentStateWindow::default();
         let state = RenderState {
-            front_polygon_mode: 1,
+            front_polygon_mode: 3,
             ..RenderState::default()
         };
-        window.count_draw(&state, false, [(5, 2)].into_iter());
+        window.count_draw(
+            &state,
+            BackFacePlan::Front,
+            true,
+            PRIM_TRIANGLES,
+            true,
+            [(5, 2, false)].into_iter(),
+        );
         for _ in 1..WINDOW_SCENES {
             assert_eq!(window.finish_scene(), None);
         }
@@ -438,15 +571,57 @@ mod tests {
         assert!(
             line.contains("over 30 scenes: 1 draws built")
                 && line.contains("border address modes 5/6/7 axis bindings 1/0/0")
-                && line.contains("non-fill polygon front 1 back (two-sided) 0"),
+                && line.contains("non-fill polygon front 1 back (two-sided) 0")
+                && line.contains("front polygon values [3:1]")
+                && line.contains("border u/v/vertex 1/0/0"),
             "{line}"
         );
         // The next window starts clean: a full window
         // with no silent state logs nothing.
-        window.count_draw(&RenderState::default(), false, [(2, 2)].into_iter());
+        window.count_draw(
+            &RenderState::default(),
+            BackFacePlan::Front,
+            true,
+            PRIM_TRIANGLES,
+            true,
+            [(2, 2, false)].into_iter(),
+        );
         for _ in 0..WINDOW_SCENES {
             assert_eq!(window.finish_scene(), None);
         }
         assert_eq!(window.draws, 0);
+    }
+    #[test]
+    fn unapplied_shapes_and_polygon_values_are_exact() {
+        let divergent = RenderState {
+            two_sided: 1,
+            back_depth_func: 0,
+            front_polygon_mode: 9,
+            back_polygon_mode: 7,
+            ..RenderState::default()
+        };
+        let mut window = SilentStateWindow::default();
+        // One draw per unapplied shape, in judgement order.
+        for (mvp, primitive, has_gxp) in [
+            (false, PRIM_TRIANGLES, true),
+            (true, 0x0400_0000, true),
+            (true, PRIM_TRIANGLES, false),
+            (true, PRIM_TRIANGLES, true),
+        ] {
+            window.count_draw(
+                &divergent,
+                BackFacePlan::Unapplied,
+                mvp,
+                primitive,
+                has_gxp,
+                [].into_iter(),
+            );
+        }
+        assert_eq!(window.back_unapplied_shape, [1, 1, 1, 1]);
+        assert_eq!(window.front_polygon_values, [0, 0, 0, 0, 0, 0, 0, 4]);
+        assert_eq!(window.back_polygon_values, [0, 0, 0, 0, 0, 0, 4, 0]);
+        assert_eq!(polygon_values(&window.front_polygon_values), "[8+:4]");
+        assert_eq!(polygon_values(&window.back_polygon_values), "[7:4]");
+        assert_eq!(polygon_values(&[0; 8]), "[]");
     }
 }

@@ -224,6 +224,25 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         assert_eq!(texel(&pixels, 7, 0), right, "addr mode {addr_mode} right");
     }
 
+    // The border address modes spell clamp-to-edge, as
+    // on the wgpu chain: no border colour is captured,
+    // so the edge texels are what an out-of-range
+    // coordinate reads. Pinned exactly, so a border
+    // spelling changes this picture deliberately.
+    for addr_mode in [5, 6, 7] {
+        let pixels = drawn(
+            renderer
+                .draw_scene(
+                    &device,
+                    &scene(vec![textured_draw(addr_mode, -0.75, 1.75)]),
+                    clear,
+                )
+                .expect("border address mode scene"),
+        );
+        assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255], "border mode {addr_mode} left");
+        assert_eq!(texel(&pixels, 7, 0), [0, 255, 0, 255], "border mode {addr_mode} right");
+    }
+
     // A minified mip-filtered texture samples the generated chain:
     // red, black, black, green in one pixel averages to a quarter
     // of each end colour, where the base level alone is black.
