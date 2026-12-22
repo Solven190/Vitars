@@ -2419,6 +2419,7 @@ fn submitted_chain_finishes_as_the_synchronous_chain() {
 /// tiler load holds them.
 #[test]
 fn overlap_targets_seed_from_the_standing_overlay() {
+    let _knob = msaa_knob_read_lock();
     let target = |addr: u32, width: u32, height: u32, stride_px: u32, format: u32| RttTarget {
         data_addr: addr,
         width,
@@ -2668,6 +2669,7 @@ fn chain_retains_names_the_overlap_seed_reader() {
 /// overlap, bounded to its scene cap.
 #[test]
 fn dry_run_names_masked_refusal_families() {
+    let _knob = msaa_knob_read_lock();
     let writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     let mut unseedable = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     unseedable.target.as_mut().expect("target").height = 8;

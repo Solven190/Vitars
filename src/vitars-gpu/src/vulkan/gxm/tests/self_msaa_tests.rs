@@ -229,6 +229,7 @@ fn self_window_earlier_answer_stands_in_a_chain() {
 /// pass's colour through the contraction seed.
 #[test]
 fn raw_msaa_grid_samples_and_composes_in_a_chain() {
+    let _knob = msaa_knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -284,6 +285,7 @@ fn raw_msaa_grid_samples_and_composes_in_a_chain() {
 /// where a cleared depth would let it paint.
 #[test]
 fn msaa_depth_hand_off_occludes_in_a_chain() {
+    let _knob = msaa_knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let blue = [0.0, 0.0, 1.0, 1.0];
@@ -344,6 +346,7 @@ fn msaa_depth_hand_off_occludes_in_a_chain() {
 /// back through the per-sample conversion.
 #[test]
 fn msaa_depth_samples_at_the_stored_extent() {
+    let _knob = msaa_knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -390,6 +393,7 @@ fn msaa_depth_samples_at_the_stored_extent() {
 /// stored extent binds it whole.
 #[test]
 fn raw_2x_grid_samples_in_a_chain() {
+    let _knob = msaa_knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];
@@ -436,6 +440,7 @@ fn raw_2x_grid_samples_in_a_chain() {
 /// readback never stands as the grid's CPU bytes.
 #[test]
 fn raw_distinct_samples_compose_expand_and_keep_identity() {
+    let _knob = msaa_knob_read_lock();
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
     let clear = [0.0, 0.0, 0.0, 1.0];

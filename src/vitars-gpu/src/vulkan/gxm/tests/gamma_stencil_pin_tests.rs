@@ -16,6 +16,7 @@ use super::*;
 /// the per-sample copy. Hosts without Vulkan skip.
 #[test]
 fn gamma_destination_read_decodes_exactly_once() {
+    let _knob = msaa_knob_read_lock();
     let device = match Device::open() {
         Ok(device) => device,
         Err(VulkanError::LoaderUnavailable(why)) => {

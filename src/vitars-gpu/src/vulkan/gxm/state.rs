@@ -2357,6 +2357,10 @@ pub(super) fn depth_store_range(scene: &RenderScene, zls_on: bool) -> Option<(u3
 
 /// One scene's depth writeback, planned whole: the guest
 /// planes it names and the stride their rows land at.
+/// `width`/`height` are the stored extent the planes hold:
+/// the sample grid where the pass rasterised at the
+/// guest's multisample count, the raster extent at one
+/// sample. `samples` is that raster count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct DepthWritebackPlan {
     pub(super) depth_addr: u32,
@@ -2364,6 +2368,7 @@ pub(super) struct DepthWritebackPlan {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) stride_samples: u32,
+    pub(super) samples: u32,
     pub(super) write_depth: bool,
     pub(super) write_stencil: bool,
     /// The guest depth sample form, by `zlsControl` format.
@@ -2382,25 +2387,66 @@ pub(super) struct DepthWritebackPlan {
 /// writeback's rule. The `zlsControl` fields are the ones
 /// `sceGxmDepthStencilSurfaceInit` packs: format at
 /// `0x07EEE000`, type at `0x00011000` (0 is linear), stride
-/// in samples at bits 10:3 as `stride / 32 - 1`.
+/// in samples at bits 10:3 as `stride / 32 - 1`. A
+/// colour-less pass plans none: the chain filters it out
+/// before planning and retains no depth for it, so the
+/// Android head's plan for one is superset-only and
+/// never pairs with a harvest.
 pub(super) fn depth_writeback_plan(
     scene: &RenderScene,
     zls_on: bool,
     cap_texels: u32,
 ) -> Option<DepthWritebackPlan> {
+    depth_writeback_plan_mode(
+        scene,
+        zls_on,
+        cap_texels,
+        vitars_platform::knobs::msaa_mode(),
+    )
+}
+
+/// As [`depth_writeback_plan`], at a named anti-aliasing
+/// mode: the guest planes hold the guest count's sample
+/// grid whatever the colour surface stores, so only a
+/// pass rasterised at that count spells them exact. A
+/// forced count of its own has no exact spelling at the
+/// guest grid and the writeback is held back by name; one
+/// sample (the setting off, a raw64 surface) keeps the
+/// raster-extent writeback those paths already land.
+pub(super) fn depth_writeback_plan_mode(
+    scene: &RenderScene,
+    zls_on: bool,
+    cap_texels: u32,
+    mode: vitars_platform::knobs::MsaaMode,
+) -> Option<DepthWritebackPlan> {
     if cap_texels == 0 || depth_store_range(scene, zls_on).is_none() {
         return None;
     }
     let target = scene.target.as_ref()?;
-    // A multisampled store's guest planes hold raw
-    // samples; reading them back exact needs the
-    // per-sample expansion, so the writeback stays
-    // single-sample and the retained image is the
-    // hand-off.
-    if scene_samples(target) > 1 {
+    let guest_samples = match target.multisample {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => return None,
+    };
+    let samples = if vitars_platform::gpu::raw64_color_format(target.format) {
+        1
+    } else {
+        target_sample_count(target.multisample, target.msaa_downscale, mode).unwrap_or(1)
+    };
+    if samples > 1 && samples != guest_samples {
+        note_once(format!(
+            "depth writeback held back at {:#x}: rasterised at {samples} samples \
+             where the guest planes hold the {guest_samples}-sample grid",
+            scene.depth_addr
+        ));
         return None;
     }
-    let (width, height) = (target.width, target.height);
+    let (scale_x, scale_y) = sample_scale_for_count(samples);
+    let (width, height) = (
+        target.width.saturating_mul(scale_x),
+        target.height.saturating_mul(scale_y),
+    );
     if width == 0
         || height == 0
         || (width as u64).saturating_mul(height as u64) > cap_texels as u64
@@ -2430,6 +2476,7 @@ pub(super) fn depth_writeback_plan(
         width,
         height,
         stride_samples,
+        samples,
         write_depth,
         write_stencil,
         guest_format,

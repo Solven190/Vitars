@@ -10,6 +10,7 @@ use super::*;
 /// the drawing half.
 #[test]
 fn multisampled_targets_resolve_and_seed_on_vulkan() {
+    let _knob = msaa_knob_write_lock();
     use vitars_platform::knobs::MsaaMode;
     assert_eq!(target_sample_count(0, false, MsaaMode::Native), Some(1));
     assert_eq!(target_sample_count(0, true, MsaaMode::Native), Some(1));
@@ -245,6 +246,7 @@ fn multisampled_targets_resolve_and_seed_on_vulkan() {
 /// memory; over the cap it stays on the GPU alone.
 #[test]
 fn stored_depth_stencil_reads_back_for_guest_memory() {
+    let _knob = msaa_knob_read_lock();
     let device = match Device::open() {
         Ok(device) => device,
         Err(VulkanError::LoaderUnavailable(why)) => {
@@ -310,6 +312,200 @@ fn stored_depth_stencil_reads_back_for_guest_memory() {
             .expect("capped depth chain"),
     );
     assert_eq!(targets[0].depth_writeback, None);
+}
+
+/// A multisampled FORCE_STORE depth-stencil surface reads
+/// back at its stored sample grid: 4x as 2x2 samples a
+/// raster texel, 2x as 2x1, each sample's own depth and
+/// stencil, priced against the cap at the stored texels.
+#[test]
+fn msaa_stored_depth_stencil_reads_back_at_the_sample_grid() {
+    let _knob = msaa_knob_read_lock();
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // A near strip over the left half, marking stencil 255
+    // there; the rest keeps the cleared depth and stencil.
+    let strip_scene = |multisample: u32| {
+        let mut strip = draw([1.0, 0.0, 0.0, 1.0]);
+        strip.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        strip.gxp.as_mut().expect("gxp").stencil =
+            [7 << 25, 0, 0, 2, 0xff, 0xff, 0xff, 7 << 25, 0, 0, 2, 0xff, 0xff, 0xff];
+        let mut writer = scene(vec![strip]);
+        {
+            let target = writer.target.as_mut().expect("target");
+            target.multisample = multisample;
+            target.msaa_downscale = true;
+        }
+        writer.depth_addr = 0x4000;
+        writer.stencil_addr = 0x5000;
+        // DF32_S8, linear, stride 32, FORCE_STORE.
+        writer.zls_control = 0x0006_6000 | 0x4;
+        writer
+    };
+    for (multisample, stored) in [(2, (16, 8)), (1, (16, 4))] {
+        let writer = strip_scene(multisample);
+        let targets = match renderer.draw_chain(&device, &[writer], clear, 65536) {
+            Ok(GxmChainOutcome::Drawn(targets)) => targets,
+            Ok(GxmChainOutcome::Ineligible(IneligibleReason::TargetMsaa))
+                if multisample == 1 =>
+            {
+                // Vulkan guarantees 4x framebuffer counts,
+                // not 2x: a device without 2x skips only
+                // that half.
+                eprintln!("device cannot carry 2x depth - skipping that half");
+                continue;
+            }
+            Ok(GxmChainOutcome::Ineligible(reason)) => {
+                panic!("msaa depth writeback refused: {}", reason.as_str())
+            }
+            Err(error) => panic!("msaa depth writeback failed: {error}"),
+        };
+        let writeback = targets[0]
+            .depth_writeback
+            .as_ref()
+            .expect("msaa stored surface reads back");
+        assert_eq!(
+            (writeback.width, writeback.height, writeback.stride_samples),
+            (stored.0, stored.1, 32)
+        );
+        assert_eq!(writeback.depth.len(), (stored.0 * stored.1 * 4) as usize);
+        assert_eq!(writeback.stencil.len(), (stored.0 * stored.1) as usize);
+        let depth_at = |x: usize, y: usize| {
+            let at = (y * stored.0 as usize + x) * 4;
+            f32::from_le_bytes(writeback.depth[at..at + 4].try_into().expect("depth texel"))
+        };
+        // The strip covers raster texels 0..4, so stored
+        // columns 0..8 hold its samples on every stored row.
+        assert_eq!(depth_at(0, 0), 0.5, "strip sample depth");
+        assert_eq!(depth_at(7, stored.1 as usize - 1), 0.5, "last strip sample");
+        assert_eq!(depth_at(8, 0), 1.0, "cleared sample beside the strip");
+        assert_eq!(depth_at(15, stored.1 as usize - 1), 1.0, "cleared far sample");
+        assert_eq!(writeback.stencil[7], 255);
+        assert_eq!(writeback.stencil[8], 0);
+    }
+    // The cap prices stored texels: 127 holds the 4x grid
+    // of 128 samples back whole, 128 admits it.
+    let writer = strip_scene(2);
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, std::slice::from_ref(&writer), clear, 127)
+            .expect("capped msaa depth chain"),
+    );
+    assert_eq!(targets[0].depth_writeback, None);
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[writer], clear, 128)
+            .expect("admitted msaa depth chain"),
+    );
+    assert!(targets[0].depth_writeback.is_some());
+
+    // A diagonal edge covers some samples of a texel and
+    // not others: the grid carries that mix per sample,
+    // never one sample replicated or a resolve.
+    let mut diagonal = draw([1.0, 0.0, 0.0, 1.0]);
+    diagonal.gxp.as_mut().expect("gxp").vertices = vertices_at(
+        [
+            [-1.0, -1.0, 0.0, 1.0],
+            [1.0, -1.0, 0.0, 1.0],
+            [-1.0, 1.0, 0.0, 1.0],
+        ],
+        [1.0, 0.0, 0.0, 1.0],
+    )
+    .into();
+    diagonal.gxp.as_mut().expect("gxp").stencil =
+        [7 << 25, 0, 0, 2, 0xff, 0xff, 0xff, 7 << 25, 0, 0, 2, 0xff, 0xff, 0xff];
+    let mut writer = scene(vec![diagonal]);
+    {
+        let target = writer.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    writer.depth_addr = 0x4000;
+    writer.stencil_addr = 0x5000;
+    writer.zls_control = 0x0006_6000 | 0x4;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[writer], clear, 65536)
+            .expect("diagonal msaa depth chain"),
+    );
+    let writeback = targets[0]
+        .depth_writeback
+        .as_ref()
+        .expect("diagonal stored surface reads back");
+    let depths: Vec<f32> = writeback
+        .depth
+        .chunks_exact(4)
+        .map(|word| f32::from_le_bytes(word.try_into().expect("depth texel")))
+        .collect();
+    assert!(depths.iter().all(|depth| *depth == 0.5 || *depth == 1.0));
+    for (depth, stencil) in depths.iter().zip(&writeback.stencil) {
+        assert_eq!(*stencil, if *depth == 0.5 { 255 } else { 0 });
+    }
+    let covered = depths.iter().filter(|depth| **depth == 0.5).count();
+    assert!(
+        (32..96).contains(&covered),
+        "the diagonal covers about half the samples: {covered} of 128"
+    );
+    // Some raster texel's 2x2 grid mixes covered and clear.
+    let mixed = (0..4).any(|y| {
+        (0..8).any(|x| {
+            let grid = [
+                depths[(2 * y) * 16 + 2 * x],
+                depths[(2 * y) * 16 + 2 * x + 1],
+                depths[(2 * y + 1) * 16 + 2 * x],
+                depths[(2 * y + 1) * 16 + 2 * x + 1],
+            ];
+            grid.contains(&0.5) && grid.contains(&1.0)
+        })
+    });
+    assert!(mixed, "an edge texel mixes per-sample depths");
+
+    // A stored extent past the device frame limit - a
+    // legal raster extent doubled at the grid, within the
+    // texel cap - holds back by name instead of failing
+    // the chain on the expansion image. The gate precedes
+    // any use of the source, so none is named here.
+    let over = DepthWritebackPlan {
+        depth_addr: 0x4000,
+        stencil_addr: 0x5000,
+        width: device
+            .limits()
+            .max_framebuffer_width
+            .saturating_add(1),
+        height: 4,
+        stride_samples: 32,
+        samples: 4,
+        write_depth: true,
+        write_stencil: true,
+        guest_format: 0x0006_6000,
+    };
+    assert!(
+        renderer
+            .read_msaa_depth_writeback(
+                &device,
+                over,
+                vk::Image::null(),
+                vk::Format::D32_SFLOAT_S8_UINT,
+            )
+            .expect("over-limit stored extent holds back, not fails")
+            .is_none(),
+        "stored extent past the frame limit held back whole"
+    );
 }
 
 #[test]
@@ -409,6 +605,7 @@ fn retained_targets_load_across_frames() {
 
 #[test]
 fn depth_writeback_plan_and_encode_are_exact() {
+    let _knob = msaa_knob_read_lock();
     let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     scene.depth_addr = 0x8000;
     scene.stencil_addr = 0x9000;
@@ -449,6 +646,43 @@ fn depth_writeback_plan_and_encode_are_exact() {
         let plan = depth_writeback_plan(&shaped, true, 65536).expect("format plan");
         assert_eq!((plan.write_depth, plan.write_stencil), (depth, stencil));
     }
+    // A multisampled store plans at its stored grid, cap
+    // and stride priced there; a forced count that is not
+    // the guest's has no exact spelling at that grid, the
+    // setting off keeps the raster extent, and a raw
+    // surface keeps the guest count under a forced one.
+    use vitars_platform::knobs::MsaaMode;
+    let mut msaa = scene.clone();
+    {
+        let target = msaa.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    let plan = depth_writeback_plan_mode(&msaa, true, 65536, MsaaMode::Native)
+        .expect("msaa plan");
+    assert_eq!((plan.width, plan.height, plan.samples), (16, 8, 4));
+    assert_eq!(depth_writeback_plan_mode(&msaa, true, 127, MsaaMode::Native), None);
+    assert!(depth_writeback_plan_mode(&msaa, true, 128, MsaaMode::Native).is_some());
+    assert_eq!(depth_writeback_plan_mode(&msaa, true, 65536, MsaaMode::Force2), None);
+    let plan = depth_writeback_plan_mode(&msaa, true, 65536, MsaaMode::Off).expect("off plan");
+    assert_eq!((plan.width, plan.height, plan.samples), (8, 4, 1));
+    let mut raw = msaa.clone();
+    raw.target.as_mut().expect("target").msaa_downscale = false;
+    let plan =
+        depth_writeback_plan_mode(&raw, true, 65536, MsaaMode::Force2).expect("raw plan");
+    assert_eq!((plan.width, plan.height, plan.samples), (16, 8, 4));
+    let mut two = msaa.clone();
+    two.target.as_mut().expect("target").multisample = 1;
+    let plan = depth_writeback_plan_mode(&two, true, 65536, MsaaMode::Native).expect("2x plan");
+    assert_eq!((plan.width, plan.height, plan.samples), (16, 4, 2));
+    // A stride covering the raster width but not the
+    // stored grid cannot spell the planes.
+    let mut narrow = msaa.clone();
+    narrow.target.as_mut().expect("target").width = 24;
+    assert_eq!(
+        depth_writeback_plan_mode(&narrow, true, 65536, MsaaMode::Native),
+        None
+    );
     // Encode: float copies whole, unorm widens, packed and
     // D16 quantise, a short copy writes nothing.
     let half = 0.5f32.to_le_bytes();

@@ -2737,13 +2737,23 @@ fn held_writebacks(targets: &[GxmChainTarget], plans: &[HeldWriteback]) -> Vec<O
 /// Plan the depth writebacks a chain may owe, mirroring the
 /// renderer's own depth plan scene-side: a FORCE_STOREd,
 /// linear, known-format depth surface at a stride covering
-/// the colour extent, within the same texel cap. It is a
-/// superset - draws, multisampling and the ZLS knob can only
-/// refuse a plan the head made, costing its fingerprint - so
-/// every writeback the job harvests finds its baseline here,
-/// and one that does not is dropped, never landed unguarded.
-/// Baselines fingerprint the exact rows each plane would
-/// overwrite, padding excluded, with the guest stopped.
+/// the extent, within the same texel cap. It is a
+/// superset - draws and the ZLS knob can only refuse a
+/// plan the head made, costing its fingerprint - so every
+/// writeback the job harvests finds its baseline here,
+/// and one that does not is dropped, never landed
+/// unguarded. A multisampled scene plans both extents the
+/// renderer may harvest: the stored sample grid a pass at
+/// the guest count writes, and the raster extent one
+/// sample writes, each priced and fingerprinted at its
+/// own rows. A depth-only scene plans from its render
+/// target extent as superset only: the renderer filters
+/// a colour-less pass from the chain and plans its
+/// writeback from a colour target alone, so that plan
+/// never pairs with a harvest today and costs only its
+/// fingerprint. Baselines fingerprint the exact rows
+/// each plane would overwrite, padding excluded, with
+/// the guest stopped.
 fn plan_depth_writebacks(
     scenes: &[Scene],
     read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
@@ -2755,17 +2765,25 @@ fn plan_depth_writebacks(
     }
     let mut planned: Vec<HeldDepthWriteback> = Vec::new();
     for scene in scenes {
-        let (Some(colour), Some(depth)) = (scene.color.as_ref(), scene.depth.as_ref()) else {
+        let Some(depth) = scene.depth.as_ref() else {
             continue;
         };
-        let (width, height) = (colour.width, colour.height);
+        // A depth-only pass names its extent through the
+        // render target alone; superset-only, as above.
+        let Some((width, height)) = scene
+            .color
+            .as_ref()
+            .map(|colour| (colour.width, colour.height))
+            .or(scene.target_extent)
+        else {
+            continue;
+        };
         let zls = depth.zls_control;
-        // FORCE_STORE, linear type, a depth address, an extent
-        // the cap admits and a stride covering it: the renderer's
-        // conditions, read off the captured surface.
+        // FORCE_STORE, linear type and a depth address:
+        // the renderer's conditions, read off the captured
+        // surface. Cap and stride judge each extent below.
         if width == 0
             || height == 0
-            || u64::from(width) * u64::from(height) > u64::from(cap)
             || zls & 0x4 == 0
             || zls & 0x0001_1000 != 0
             || depth.depth_addr == 0
@@ -2773,9 +2791,6 @@ fn plan_depth_writebacks(
             continue;
         }
         let stride_samples = (((zls >> 3) & 0xff) + 1) * 32;
-        if stride_samples < width {
-            continue;
-        }
         // The builder names no separate stencil plane where the
         // guest named the depth address itself.
         let stencil_addr = if depth.stencil_addr == depth.depth_addr {
@@ -2796,48 +2811,63 @@ fn plan_depth_writebacks(
             0x0002_2000 if stencil_addr != 0 => (false, true, 4),
             _ => continue,
         };
-        if planned.iter().any(|held| {
-            held.depth_addr == depth.depth_addr
-                && held.stencil_addr == stencil_addr
-                && held.width == width
-                && held.height == height
-                && held.stride_samples == stride_samples
-                && held.depth_sample_bytes == depth_sample_bytes
-        }) {
-            continue;
+        let (scale_x, scale_y) = match scene.multisample {
+            1 => (2, 1),
+            2 => (2, 2),
+            _ => (1, 1),
+        };
+        let mut extents = vec![(width, height)];
+        let stored = (width.saturating_mul(scale_x), height.saturating_mul(scale_y));
+        if stored != (width, height) {
+            extents.push(stored);
         }
-        let depth_baseline = write_depth
-            .then(|| {
-                plane_fingerprint(
-                    depth.depth_addr,
-                    height as usize,
-                    stride_samples as usize * depth_sample_bytes as usize,
-                    width as usize * depth_sample_bytes as usize,
-                    read_guest,
-                )
-            })
-            .flatten();
-        let stencil_baseline = write_stencil
-            .then(|| {
-                plane_fingerprint(
-                    stencil_addr,
-                    height as usize,
-                    stride_samples as usize,
-                    width as usize,
-                    read_guest,
-                )
-            })
-            .flatten();
-        planned.push(HeldDepthWriteback {
-            depth_addr: depth.depth_addr,
-            stencil_addr,
-            width,
-            height,
-            stride_samples,
-            depth_sample_bytes,
-            depth_baseline,
-            stencil_baseline,
-        });
+        for (width, height) in extents {
+            if u64::from(width) * u64::from(height) > u64::from(cap)
+                || stride_samples < width
+                || planned.iter().any(|held| {
+                    held.depth_addr == depth.depth_addr
+                        && held.stencil_addr == stencil_addr
+                        && held.width == width
+                        && held.height == height
+                        && held.stride_samples == stride_samples
+                        && held.depth_sample_bytes == depth_sample_bytes
+                })
+            {
+                continue;
+            }
+            let depth_baseline = write_depth
+                .then(|| {
+                    plane_fingerprint(
+                        depth.depth_addr,
+                        height as usize,
+                        stride_samples as usize * depth_sample_bytes as usize,
+                        width as usize * depth_sample_bytes as usize,
+                        read_guest,
+                    )
+                })
+                .flatten();
+            let stencil_baseline = write_stencil
+                .then(|| {
+                    plane_fingerprint(
+                        stencil_addr,
+                        height as usize,
+                        stride_samples as usize,
+                        width as usize,
+                        read_guest,
+                    )
+                })
+                .flatten();
+            planned.push(HeldDepthWriteback {
+                depth_addr: depth.depth_addr,
+                stencil_addr,
+                width,
+                height,
+                stride_samples,
+                depth_sample_bytes,
+                depth_baseline,
+                stencil_baseline,
+            });
+        }
     }
     planned
 }
@@ -3881,6 +3911,116 @@ mod tests {
         let (stashed, writes) = run_case(0x21500, |_| {}, 0x24400);
         assert_eq!(stashed, 1, "only the colour writeback stashed");
         assert_eq!(writes, colour(0x21500));
+    }
+
+    #[test]
+    fn msaa_depth_writeback_pairs_at_the_stored_grid() {
+        use vitars_core::capture::{ColorSurface, DepthSurface};
+        use vitars_gpu::vulkan::GxmDepthWriteback;
+        // A 4x scene plans the raster extent and the 2x2
+        // stored grid; the grid writeback the renderer
+        // harvests pairs with the grid baseline and lands
+        // whole, and a guest write into a stored-only row
+        // drops it.
+        let run_case = |mutate: fn(&mut [u8])| {
+            let mut scene = Scene::default();
+            scene.color = Some(ColorSurface {
+                format: 0,
+                surface_type: 0,
+                width: 2,
+                height: 2,
+                stride_pixels: 2,
+                data_addr: 0x21000,
+                scale_mode: 1,
+                gamma: 0,
+            });
+            scene.multisample = 2;
+            scene.depth = Some(DepthSurface {
+                zls_control: 0x0006_6004,
+                depth_addr: 0x24000,
+                stencil_addr: 0x25000,
+                ..DepthSurface::default()
+            });
+            let scenes = [scene];
+            let guest = std::rc::Rc::new(std::cell::RefCell::new(vec![0u8; 0x26000]));
+            let mut read = {
+                let guest = guest.clone();
+                move |addr: u32, len: usize| {
+                    let guest = guest.borrow();
+                    let at = addr as usize;
+                    guest[at..(at + len).min(guest.len())].to_vec()
+                }
+            };
+            let plans = plan_depth_writebacks(&scenes, &mut read);
+            assert_eq!(
+                plans
+                    .iter()
+                    .map(|plan| (plan.width, plan.height))
+                    .collect::<Vec<_>>(),
+                vec![(2, 2), (4, 4)],
+                "raster and stored extents planned"
+            );
+            mutate(&mut guest.borrow_mut());
+            let targets = [GxmChainTarget {
+                data_addr: 0x21000,
+                width: 2,
+                height: 2,
+                stride_px: 0,
+                format: 0,
+                gamma: false,
+                raw_msaa: false,
+                rgba: Vec::new().into(),
+                depth_writeback: Some(GxmDepthWriteback {
+                    depth_addr: 0x24000,
+                    stencil_addr: 0x25000,
+                    width: 4,
+                    height: 4,
+                    stride_samples: 32,
+                    depth_sample_bytes: 4,
+                    depth: (0..64).collect(),
+                    stencil: (0..16).collect(),
+                }),
+                final_image: None,
+            }];
+            let owed = held_depth_writebacks(&targets, &plans);
+            assert_eq!(owed.len(), 1, "grid writeback paired");
+            let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
+            apply_owed_depth_writebacks(owed, &mut read, &mut |addr, bytes| {
+                writes.push((addr, bytes.to_vec()))
+            });
+            writes
+        };
+        let writes = run_case(|_| {});
+        assert_eq!(writes.len(), 8, "four depth rows, four stencil rows");
+        assert_eq!(writes[0], (0x24000, (0..16).collect::<Vec<u8>>()));
+        assert_eq!(writes[3], (0x24180, (48..64).collect::<Vec<u8>>()));
+        assert_eq!(writes[7], (0x25060, (12..16).collect::<Vec<u8>>()));
+        // The fourth stored row exists only at the grid
+        // extent: a guest write there breaks the grid
+        // baseline and the whole writeback drops.
+        let writes = run_case(|guest| guest[0x24180] = 9);
+        assert!(writes.is_empty(), "guest grid write dropped the writeback");
+        // A depth-only scene plans from its render target
+        // extent alone, superset-only: no renderer harvest
+        // pairs with it today.
+        let mut scene = Scene::default();
+        scene.target_extent = Some((2, 2));
+        scene.multisample = 1;
+        scene.depth = Some(DepthSurface {
+            zls_control: 0x0006_6004,
+            depth_addr: 0x24000,
+            stencil_addr: 0x25000,
+            ..DepthSurface::default()
+        });
+        let plans = plan_depth_writebacks(&[scene], &mut |_, len| vec![0; len]);
+        assert_eq!(
+            plans
+                .iter()
+                .map(|plan| (plan.width, plan.height))
+                .collect::<Vec<_>>(),
+            vec![(2, 2), (4, 2)],
+            "depth-only 2x extents planned, superset-only"
+        );
     }
 
     #[test]

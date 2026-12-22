@@ -26,7 +26,9 @@
 //! established linear format is also read back for the caller
 //! to write into guest memory, under the same texel cap the
 //! colour writeback uses, so a title reading its depth or
-//! stencil on the CPU finds what the GPU stored. A target the
+//! stencil on the CPU finds what the GPU stored; a
+//! multisampled store expands per sample into the stored
+//! grid its guest planes hold. A target the
 //! guest created multisampled (2x or 4x) whose colour surface
 //! stores the downscale resolve rasterises into multisampled
 //! colour and depth attachments at exactly that count and

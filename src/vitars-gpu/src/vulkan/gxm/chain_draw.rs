@@ -195,29 +195,38 @@ impl GxmSceneRenderer {
     /// stale beside fresh bytes, so the whole writeback is
     /// held back instead.
     pub(super) fn read_depth_writeback(
-        &self,
+        &mut self,
         device: &Device,
         plan: DepthWritebackPlan,
     ) -> Result<Option<GxmDepthWriteback>, VulkanError> {
-        let Some((key, entry)) = self
+        // The retained key names the raster extent and
+        // count; the plan names the stored grid they hold.
+        let (scale_x, scale_y) = sample_scale_for_count(plan.samples);
+        let Some((key, image)) = self
             .state
             .pending_depth
             .entries
             .iter()
             .chain(self.state.depth.entries.iter())
             .find(|(key, entry)| {
-            key.0 == plan.depth_addr
-                && key.1 == plan.width
-                && key.2 == plan.height
-                && (!plan.write_stencil
-                    || plan.guest_format == 0x0126_6000
-                    || entry.stencil_addr == plan.stencil_addr)
-        }) else {
+                key.0 == plan.depth_addr
+                    && key.1 == plan.width / scale_x
+                    && key.2 == plan.height / scale_y
+                    && key.4 == plan.samples
+                    && (!plan.write_stencil
+                        || plan.guest_format == 0x0126_6000
+                        || entry.stencil_addr == plan.stencil_addr)
+            })
+            .map(|(key, entry)| (*key, entry.payload.image))
+        else {
             return Ok(None);
         };
         let format = vk::Format::from_raw(key.3);
         if plan.write_stencil && !has_stencil(format) {
             return Ok(None);
+        }
+        if plan.samples > 1 {
+            return self.read_msaa_depth_writeback(device, plan, image, format);
         }
         let Some(texel_bytes) = depth_copy_texel_bytes(format) else {
             return Ok(None);
@@ -305,7 +314,7 @@ impl GxmSceneRenderer {
                 unsafe {
                     d.cmd_copy_image_to_buffer(
                         command,
-                        entry.payload.image,
+                        image,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         buffer,
                         &regions,

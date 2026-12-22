@@ -6,6 +6,7 @@ use super::*;
 /// deciding a readback. Hosts without Vulkan skip.
 #[test]
 fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
+    let _knob = msaa_knob_read_lock();
     let device = match Device::open() {
         Ok(device) => device,
         Err(VulkanError::LoaderUnavailable(why)) => {

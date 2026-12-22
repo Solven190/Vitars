@@ -9,6 +9,31 @@ use vitars_shader::gxpwrite::{
 use vitars_shader::ir::Bank;
 use vitars_shader::usse::asm::{self, Dest, Src};
 
+/// The anti-aliasing knob is process-global. The one
+/// test that flips it holds the write lock whole; a test
+/// whose verdict names a sample count - a multisampled
+/// scene, a depth writeback plan - holds the read lock
+/// whole, so the flip cannot rasterise its scenes at a
+/// forced count while read holders still run beside
+/// each other. A test that merely draws at the guest
+/// count without naming it takes neither.
+fn msaa_knob_lock() -> &'static std::sync::RwLock<()> {
+    static LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    &LOCK
+}
+
+fn msaa_knob_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
+    msaa_knob_lock()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn msaa_knob_write_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
+    msaa_knob_lock()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Record a retained surface from CPU bytes alone, as the
 /// bookkeeping tests spell it: no GPU image is held.
 fn record_cpu(retained: &mut RetainedTargets, key: RetainedKey, rgba: Arc<[u8]>) {
