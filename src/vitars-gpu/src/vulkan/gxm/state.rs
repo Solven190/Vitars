@@ -902,6 +902,123 @@ impl PartialEq for PipelineKey {
 }
 
 impl PipelineKey {
+    /// Spell this key as pipeline creation reads it, so
+    /// states creation cannot tell apart share the one
+    /// pipeline instead of each paying a driver compile
+    /// (measured 29ms a new pipeline on the phone, the
+    /// whole of plan pipe beside naga, at 0.2 new a
+    /// chain with 98.6 hits). Creation reads the key
+    /// alone, so the invariant is by construction:
+    /// equal canonical keys build identical pipelines,
+    /// layouts and modules from the same linked words.
+    /// What creation never reads, or reads only in
+    /// part, canonicalises away: a vertex attribute's
+    /// guest lane, format, components and fill (the
+    /// layout names locations alone; the repack reads
+    /// the guest list beside the key), sampler unit
+    /// numbers (the layout names counts alone), the
+    /// stencil reference (dynamic state, bound per
+    /// draw), stencil words past the bits each face
+    /// spells, a back face two-sided off never binds,
+    /// the whole stencil where the default disables
+    /// the test, cull and depth bias on a primitive
+    /// with no faces, the primitive spellings sharing
+    /// one topology, depth-func bits past the compare
+    /// code, blend mask bits past the four channels,
+    /// and blend equations no written channel blends
+    /// with, replace and min/max factors included.
+    /// The draw-state key keeps the raw spelling
+    /// whole: its entry carries the per-draw stencil
+    /// references and geometry lists this key drops.
+    pub(super) fn canonicalize(&mut self) {
+        let has_faces = !matches!(self.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000);
+        self.primitive = match self.primitive {
+            0x0400_0000 | 0x1400_0000 => 0x0400_0000,
+            0x0800_0000 => 0x0800_0000,
+            _ => 0,
+        };
+        if !has_faces {
+            self.cull_mode = 0;
+            self.depth_bias = (0, 0);
+        }
+        self.depth_func &= 0x7 << 22;
+        for layout in &mut self.vertex_layout {
+            layout.1 = 0;
+            layout.2 = 0;
+            layout.3 = 0;
+            layout.4 = [0; 4];
+        }
+        self.sampler_units.fill(0);
+        self.vertex_sampler_units.fill(0);
+        if self.depth_only || !self.fragment_program_enabled {
+            // No attachment blends, or no channel is
+            // written: the mask and equations alike
+            // never reach the pipeline. The shader's
+            // masked-off spelling stands in its own
+            // field beside this.
+            self.blend_state = [0; 7];
+        } else {
+            // An alpha-single target stores the alpha
+            // channel alone, so its mask spells that
+            // bit alone.
+            self.blend_state[0] &= if self.alpha_single { 0x01 } else { 0x0f };
+            let (colour_used, alpha_used) = guest_blend_equations_used(
+                self.blend_state[0],
+                true,
+                self.colour == ColourKind::Raw64,
+                self.alpha_single,
+                self.dual_source,
+                self.dest_blend.is_some(),
+            );
+            // An unused equation, replace, and min/max
+            // (whose operands creation forces to one)
+            // spell their factors as zero.
+            let equation = |used: bool, func: u8, src: u8, dst: u8| {
+                if !used {
+                    (0, 0, 0)
+                } else if matches!(func, 0 | 4 | 5) {
+                    (func, 0, 0)
+                } else {
+                    (func, src, dst)
+                }
+            };
+            let colour = equation(
+                colour_used,
+                self.blend_state[1],
+                self.blend_state[3],
+                self.blend_state[4],
+            );
+            let alpha = equation(
+                alpha_used,
+                self.blend_state[2],
+                self.blend_state[5],
+                self.blend_state[6],
+            );
+            self.blend_state = [
+                self.blend_state[0], colour.0, alpha.0, colour.1, colour.2, alpha.1, alpha.2,
+            ];
+        }
+        if stencil_is_default(&self.stencil, self.two_sided) {
+            self.stencil = [7 << 25, 0, 0, 0, 0xff, 0xff, 0, 7 << 25, 0, 0, 0, 0xff, 0xff, 0];
+            self.two_sided = false;
+        } else {
+            for offset in [0usize, 7] {
+                if offset == 7 && !self.two_sided {
+                    self.stencil[7..].fill(0);
+                    break;
+                }
+                let face = &mut self.stencil[offset..offset + 7];
+                face[0] = (face[0] >> 25 & 0x7) << 25;
+                face[1] &= 0x7;
+                face[2] &= 0x7;
+                face[3] &= 0x7;
+                face[4] &= 0xff;
+                face[5] &= 0xff;
+                face[6] = 0;
+            }
+        }
+    }
+
     /// The bucket this key indexes under: every field
     /// equality compares except the shader blobs, whose
     /// lengths stand in for them. Equal keys therefore

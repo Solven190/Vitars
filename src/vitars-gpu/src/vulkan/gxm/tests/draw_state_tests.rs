@@ -279,7 +279,9 @@ fn repeated_draw_state_hits_and_variants_miss() {
     drop(planned);
 
     // Pipeline-state variants select their own pipeline.
-    let pipeline_variants: [(&str, GxmDraw); 5] = [
+    // Spellings creation cannot tell apart share one
+    // instead; see the canonical-spellings test below.
+    let pipeline_variants: [(&str, GxmDraw); 3] = [
         ("blend", {
             let mut draw = base.clone();
             draw.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 4, 5, 4, 5];
@@ -288,16 +290,6 @@ fn repeated_draw_state_hits_and_variants_miss() {
         ("depth write", {
             let mut draw = base.clone();
             draw.gxp.as_mut().expect("gxp").depth_write = false;
-            draw
-        }),
-        ("stencil ref", {
-            let mut draw = base.clone();
-            draw.gxp.as_mut().expect("gxp").stencil[6] = 1;
-            draw
-        }),
-        ("primitive", {
-            let mut draw = base.clone();
-            draw.gxp.as_mut().expect("gxp").primitive = 0x0C00_0000;
             draw
         }),
         ("fragment disabled", {
@@ -409,4 +401,166 @@ fn draw_state_cache_restamps_on_device_or_epoch_move() {
     assert!(cache.entries.is_empty(), "an epoch move drops the entries");
     cache.restamp(12, 4);
     assert_eq!((cache.device, cache.epoch), (12, 4));
+}
+
+/// Spellings pipeline creation cannot tell apart share
+/// one pipeline however often the draw state misses:
+/// the stencil reference is dynamic state, the triangle
+/// primitives spell one topology, depth-func bits past
+/// the compare code and blend equations no written
+/// channel blends with never reach the pipeline, and a
+/// guest attribute's format repacks geometry without
+/// moving the vertex layout's locations. Each variant
+/// still misses the draw-state cache, whose entry
+/// carries the per-draw spelling whole. Hosts without
+/// Vulkan skip.
+#[test]
+fn pipeline_spellings_creation_cannot_tell_apart_share_one_pipeline() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let intent = PassIntent {
+        retain_depth_sample: false,
+        readback: true,
+        retain_colour: false,
+        adopt_colour: false,
+        scale: 1,
+    };
+    let base = draw([1.0, 0.0, 0.0, 1.0]);
+    let variants: [(&str, GxmDraw); 6] = [
+        ("stencil reference", {
+            let mut draw = base.clone();
+            draw.gxp.as_mut().expect("gxp").stencil[6] = 5;
+            draw
+        }),
+        ("triangle primitive class", {
+            let mut draw = base.clone();
+            draw.gxp.as_mut().expect("gxp").primitive = 0x0C00_0000;
+            draw
+        }),
+        ("depth func stray bits", {
+            let mut draw = base.clone();
+            draw.gxp.as_mut().expect("gxp").depth_func |= 0x003F_FFFF;
+            draw
+        }),
+        ("blend factors under replace", {
+            let mut draw = base.clone();
+            draw.gxp.as_mut().expect("gxp").blend_state = [15, 0, 0, 4, 5, 6, 7];
+            draw
+        }),
+        ("blend equation no channel writes", {
+            let mut draw = base.clone();
+            // Alpha alone written: the colour equation is
+            // never evaluated.
+            draw.gxp.as_mut().expect("gxp").blend_state = [1, 1, 0, 4, 5, 0, 0];
+            draw
+        }),
+        ("guest attribute format", {
+            let mut draw = base.clone();
+            let gxp = draw.gxp.as_mut().expect("gxp");
+            let mut attrs = gxp.attributes.to_vec();
+            attrs[1].gxm_format = 8;
+            attrs[1].components = 3;
+            gxp.attributes = attrs.into();
+            draw
+        }),
+    ];
+    // The alpha-only variant writes no colour channel, so
+    // it shares the pipeline of its own base spelling,
+    // not the fully-written base: plan it against that.
+    let mut alpha_base = base.clone();
+    alpha_base.gxp.as_mut().expect("gxp").blend_state = [1, 0, 0, 0, 0, 0, 0];
+    for (name, variant) in variants {
+        let held = if name == "blend equation no channel writes" {
+            alpha_base.clone()
+        } else {
+            base.clone()
+        };
+        let created_before = renderer.state.pipelines_created;
+        let planned = renderer
+            .plan_scene(
+                &device,
+                &scene(vec![held, variant]),
+                ColourStart::Clear([0.0; 4]),
+                intent,
+                &Vec::new(),
+            )
+            .expect("scene plans");
+        assert_eq!(
+            planned.draws[0].pipeline, planned.draws[1].pipeline,
+            "{name} shares the held pipeline"
+        );
+        assert!(
+            renderer.state.pipelines_created - created_before <= 1,
+            "{name} creates at most the held pipeline"
+        );
+        drop(planned);
+    }
+}
+
+/// Synthetic variant churn at the phone chain's shape:
+/// 99 draws a chain whose spellings differ only where
+/// pipeline creation cannot tell them apart (stencil
+/// reference, triangle primitive class, depth-func
+/// stray bits, blend factors under replace), the
+/// viewport moving a chain so every draw state misses
+/// and pipeline selection runs whole. Ignored: a
+/// bench, run explicitly, median plan a chain and the
+/// pipelines created over the measured chains.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_pipeline_variant_churn() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let intent = PassIntent {
+        retain_depth_sample: false,
+        readback: true,
+        retain_colour: false,
+        adopt_colour: false,
+        scale: 1,
+    };
+    let base = draw([1.0, 0.0, 0.0, 1.0]);
+    let chain = |at: usize| {
+        let draws: Vec<GxmDraw> = (0..99usize)
+            .map(|i| {
+                let mut draw = base.clone();
+                let gxp = draw.gxp.as_mut().expect("gxp");
+                gxp.stencil[0] = 6 << 25;
+                gxp.stencil[6] = (i % 32) as u32;
+                gxp.primitive = if i % 2 == 0 { 0 } else { 0x0C00_0000 };
+                gxp.depth_func |= (i as u32) & 0x3f_ffff;
+                gxp.blend_state = [15, 0, 0, (i % 11) as u8, ((i / 11) % 11) as u8, 0, 0];
+                gxp.viewport[0] = 4.0 + at as f32 * 0.001;
+                draw.viewport = gxp.viewport;
+                draw
+            })
+            .collect();
+        scene(draws)
+    };
+    for at in 0..3 {
+        drop(
+            renderer
+                .plan_scene(&device, &chain(at), ColourStart::Clear([0.0; 4]), intent, &Vec::new())
+                .expect("warm chain plans"),
+        );
+    }
+    let mut plan_ms = Vec::new();
+    for at in 3..34 {
+        let started = std::time::Instant::now();
+        let planned = renderer
+            .plan_scene(&device, &chain(at), ColourStart::Clear([0.0; 4]), intent, &Vec::new())
+            .expect("bench chain plans");
+        plan_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(planned.draws.len(), 99);
+        drop(planned);
+    }
+    plan_ms.sort_by(f64::total_cmp);
+    eprintln!(
+        "bench pipeline variant churn: plan median {:.3}ms/chain, {} pipelines created whole, {} measured chains, {} held",
+        plan_ms[plan_ms.len() / 2],
+        renderer.state.pipelines_created,
+        plan_ms.len(),
+        renderer.state.pipelines.len(),
+    );
 }

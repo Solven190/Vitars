@@ -2044,7 +2044,7 @@ impl GxmSceneRenderer {
             depth_only: planned.depth_only,
         };
         let pipeline_started = std::time::Instant::now();
-        let pipeline = self.pipeline(device, pipeline_key, &linked, gxp, render_pass);
+        let pipeline = self.pipeline(device, pipeline_key, &linked, render_pass);
         self.state.plan_split.pipeline += pipeline_started.elapsed();
         let pipeline = pipeline?;
 

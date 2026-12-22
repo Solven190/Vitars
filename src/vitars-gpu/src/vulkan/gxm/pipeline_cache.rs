@@ -159,11 +159,14 @@ impl GxmSceneRenderer {
     pub(super) fn pipeline(
         &mut self,
         device: &Device,
-        key: PipelineKey,
+        mut key: PipelineKey,
         linked: &Arc<vitars_shader::LinkedProgram>,
-        gxp: &GxpRecompile,
         render_pass: vk::RenderPass,
     ) -> PlanResult<usize> {
+        // Creation reads the canonical key alone, so a
+        // state spelling creation cannot tell from a
+        // held one hits it instead of compiling again.
+        key.canonicalize();
         let hash = key.index_hash();
         if let Some(index) = self.state.pipeline_index.get(&hash).and_then(|bucket| {
             bucket
@@ -351,9 +354,9 @@ impl GxmSceneRenderer {
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 // Guest (factor, units) spelled as the wgpu path
                 // spells them: slope factor, constant factor.
-                .depth_bias_enable(has_faces && gxp.depth_bias != (0, 0))
-                .depth_bias_constant_factor(gxp.depth_bias.1 as f32)
-                .depth_bias_slope_factor(gxp.depth_bias.0 as f32)
+                .depth_bias_enable(has_faces && key.depth_bias != (0, 0))
+                .depth_bias_constant_factor(key.depth_bias.1 as f32)
+                .depth_bias_slope_factor(key.depth_bias.0 as f32)
                 .depth_bias_clamp(0.0)
                 .line_width(1.0);
             // The guest's exact sample count, no
@@ -367,17 +370,17 @@ impl GxmSceneRenderer {
                 .rasterization_samples(sample_flags(key.samples))
                 .sample_shading_enable(sample_shading)
                 .min_sample_shading(if sample_shading { 1.0 } else { 0.0 });
-            let front = stencil_face(&gxp.stencil, 0);
-            let back = if gxp.two_sided {
-                stencil_face(&gxp.stencil, 7)
+            let front = stencil_face(&key.stencil, 0);
+            let back = if key.two_sided {
+                stencil_face(&key.stencil, 7)
             } else {
                 front
             };
             let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(true)
-                .depth_write_enable(gxp.depth_write)
-                .depth_compare_op(compare_op(gxp.depth_func >> 22))
-                .stencil_test_enable(!stencil_is_default(&gxp.stencil, gxp.two_sided))
+                .depth_write_enable(key.depth_write)
+                .depth_compare_op(compare_op(key.depth_func >> 22))
+                .stencil_test_enable(!stencil_is_default(&key.stencil, key.two_sided))
                 .front(front)
                 .back(back);
             let [
@@ -388,14 +391,14 @@ impl GxmSceneRenderer {
                 color_dst,
                 alpha_src,
                 alpha_dst,
-            ] = gxp.blend_state;
+            ] = key.blend_state;
             // Only an equation the pipeline blends with is
             // evaluated; an unused one takes replace, which
             // the overrides below overwrite or the write
             // mask and disabled blending discard.
             let (colour_used, alpha_used) = guest_blend_equations_used(
-                gxp.blend_state[0],
-                gxp.fragment_program_enabled,
+                key.blend_state[0],
+                key.fragment_program_enabled,
                 key.colour == ColourKind::Raw64,
                 key.alpha_single,
                 key.dual_source,
@@ -469,9 +472,9 @@ impl GxmSceneRenderer {
                 (cs, cd, co, asrc, adst, ao)
             };
             let mask = if key.alpha_single {
-                alpha_single_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
+                alpha_single_write_mask(key.blend_state[0], key.fragment_program_enabled)
             } else {
-                colour_write_mask(gxp.blend_state[0], gxp.fragment_program_enabled)
+                colour_write_mask(key.blend_state[0], key.fragment_program_enabled)
             };
             // A depth-only pipeline blends into no
             // attachment: the blend state list is empty
