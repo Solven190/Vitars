@@ -45,6 +45,20 @@
 //! Diagnostic loss beyond phase A's: the texture-bind counters and
 //! the reserve trace line are host bookkeeping the fast forms skip.
 //!
+//! # Lightweight mutexes
+//! `sceKernelLockLwMutex` / `TryLock` / `Unlock` in their count-1
+//! uncontended form are guest memory alone by design: identity,
+//! owner, depth and the parked-waiter count are the four words of
+//! the work area (`crate::vita::lwwork`), whose `fast_lock` /
+//! `fast_unlock` guards this plan mirrors. Only a FREE take and an
+//! owner release with nobody parked are claimed; recursion (the
+//! handler's non-recursive refusal needs the creation attr, which
+//! is host state), contention, a copy, an unstamped or deleted
+//! work area and any other count fall back whole. The `_CB` lock
+//! variant is absent: it also processes pending callbacks. The
+//! owner written is the scheduler's current thread, handed to
+//! [`plan`] by the engine - not the fiber-logical thread id.
+//!
 //! # Deliberately absent
 //! - `sceGxmSetUniformDataF`: a guest-sized copy plus the SA-bank record.
 //! - `sceGxmSetVisibilityBuffer` and the back-visibility-test setters:
@@ -59,7 +73,8 @@
 
 use super::gxmctx::{self, off};
 use super::gxmprog;
-use crate::nid::{gxm as g, libkernel as lk};
+use crate::nid::{gxm as g, libkernel as lk, lwsync as lw};
+use crate::vita::lwwork;
 use crate::{REG_COUNT, SP, VFP_ARG_COUNT};
 
 /// One fast import's shape. `offset` is a byte offset into the context
@@ -104,6 +119,9 @@ pub enum FastImport {
     /// `r1` as the stage's default uniform buffer in the adopted
     /// context, sized by the drawing program, return 0.
     SetDefaultUniform { vertex: bool },
+    /// Count-1 lightweight-mutex take of a free work area, or owner
+    /// release with nobody parked. See the module docs.
+    LwMutex { lock: bool },
 }
 
 /// Every fast import, by function NID. Function NIDs are globally
@@ -342,6 +360,22 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
         g::SET_FRAGMENT_DEFAULT_UNIFORM_BUFFER,
         FastImport::SetDefaultUniform { vertex: false },
     ),
+    // Lightweight mutexes, every spelling the dispatch routes to
+    // the same handler except the callback-processing `_CB` lock.
+    (lw::LOCK_LW_MUTEX, FastImport::LwMutex { lock: true }),
+    (
+        lw::LOCK_LW_MUTEX_UNDERSCORE,
+        FastImport::LwMutex { lock: true },
+    ),
+    (lw::LOCK_LW_MUTEX_0, FastImport::LwMutex { lock: true }),
+    (lw::TRY_LOCK_LW_MUTEX, FastImport::LwMutex { lock: true }),
+    (
+        lw::TRY_LOCK_LW_MUTEX_16XX,
+        FastImport::LwMutex { lock: true },
+    ),
+    (lw::UNLOCK_LW_MUTEX, FastImport::LwMutex { lock: false }),
+    (lw::UNLOCK_LW_MUTEX2, FastImport::LwMutex { lock: false }),
+    (lw::UNLOCK_LW_MUTEX_0, FastImport::LwMutex { lock: false }),
 ];
 
 /// The fast form of `func_nid`, if it has one.
@@ -379,6 +413,7 @@ pub fn plan(
     base: u32,
     thread_id: Option<u32>,
     gxm_context: Option<u32>,
+    thid: i32,
 ) -> Option<FastPlan> {
     let context = regs[0];
     let mut out = FastPlan {
@@ -508,6 +543,40 @@ pub fn plan(
             // USER_UNIFORM_BUFFER: sized by the drawing program.
             push(record.wrapping_add(8), u32::MAX);
         }
+        FastImport::LwMutex { lock } => {
+            // `lwwork::fast_lock` / `fast_unlock`'s guard, narrowed
+            // to the shapes needing no host state (module docs).
+            let work = regs[0];
+            if regs[1] != 1
+                || work == 0
+                || word_at(mem, base, work.wrapping_add(lwwork::off::ID)) != work
+                || word_at(mem, base, work.wrapping_add(lwwork::off::WAITERS)) != 0
+            {
+                return None;
+            }
+            let held = word_at(mem, base, work.wrapping_add(lwwork::off::COUNT));
+            if held & lwwork::CONTENDED != 0 {
+                return None;
+            }
+            if lock {
+                if held != 0 {
+                    return None;
+                }
+                // Count before owner, `lwwork::take_free`'s order.
+                push(work.wrapping_add(lwwork::off::COUNT), 1);
+                push(work.wrapping_add(lwwork::off::OWNER), thid as u32);
+            } else {
+                if held == 0
+                    || word_at(mem, base, work.wrapping_add(lwwork::off::OWNER)) != thid as u32
+                {
+                    return None;
+                }
+                if held == 1 {
+                    push(work.wrapping_add(lwwork::off::OWNER), lwwork::NO_OWNER);
+                }
+                push(work.wrapping_add(lwwork::off::COUNT), held - 1);
+            }
+        }
     }
     Some(out)
 }
@@ -571,6 +640,10 @@ mod tests {
     const TEXTURE: u32 = BASE + 0x600;
     const OUT: u32 = BASE + 0x700;
     const RING: u32 = BASE + 0x2000;
+    /// Lightweight-mutex fixtures: one free, one held by the
+    /// seeded current thread (0x1234) one level deep.
+    const LW_FREE: u32 = BASE + 0x1000;
+    const LW_HELD: u32 = BASE + 0x1020;
 
     /// Distinctive register/VFP/stack contents: every argument slot a
     /// different value, the VFP file carrying bit patterns a float
@@ -622,6 +695,15 @@ mod tests {
         {
             put(TEXTURE + i as u32 * 4, *w);
         }
+        // The work areas as `lwwork::init` / `init_held` lay them
+        // out, so the host registration in `host_path` rewrites
+        // the same words and only the call itself differs.
+        for (work, owner, count) in [(LW_FREE, lwwork::NO_OWNER, 0), (LW_HELD, 0x1234, 1)] {
+            put(work + lwwork::off::ID, work);
+            put(work + lwwork::off::OWNER, owner);
+            put(work + lwwork::off::COUNT, count);
+            put(work + lwwork::off::WAITERS, 0);
+        }
         (regs, vfp, mem)
     }
 
@@ -635,6 +717,10 @@ mod tests {
             }
             FastImport::ReserveUniform { .. } => regs[1] = OUT,
             FastImport::SetDefaultUniform { .. } => regs[1] = BASE + 0x900,
+            FastImport::LwMutex { lock } => {
+                regs[0] = if lock { LW_FREE } else { LW_HELD };
+                regs[1] = 1;
+            }
             _ => {}
         }
     }
@@ -660,6 +746,12 @@ mod tests {
         st.adopt_gxm_context(regs[0]);
         let mut slice = SliceMemory(mem);
         let mut ctx = crate::host_calls::GuestCtx::new(regs, vfp, &mut slice, BASE);
+        // The mutex fixtures are known to the host, as a create
+        // would have left them; an unknown stamp is a fallback.
+        if matches!(fast_import(func_nid), Some(FastImport::LwMutex { .. })) {
+            st.lwmutex_register(&mut ctx, LW_FREE);
+            st.lwmutex_register_init(&mut ctx, LW_HELD, 1);
+        }
         crate::vita::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
     }
 
@@ -670,7 +762,7 @@ mod tests {
         vfp: &mut [u32; VFP_ARG_COUNT],
         mem: &mut [u8],
     ) {
-        let plan = plan(spec, regs, vfp, mem, BASE, Some(0x1234), Some(regs[0]))
+        let plan = plan(spec, regs, vfp, mem, BASE, Some(0x1234), Some(regs[0]), 0x1234)
             .expect("seeded arguments take the fast path");
         for &(addr, value) in &plan.writes[..plan.write_count] {
             if let Some(off) = store_offset(addr, BASE, mem.len()) {
@@ -712,7 +804,7 @@ mod tests {
         let (mut regs, vfp, mem) = seeded();
         for nid in [g::SET_W_CLAMP_ENABLE, g::SET_W_BUFFER_ENABLE] {
             assert_eq!(
-                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX)),
+                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX), 0x1234),
                 None
             );
         }
@@ -725,14 +817,15 @@ mod tests {
                 &mem,
                 BASE,
                 None,
-                Some(CTX)
+                Some(CTX),
+                0x1234
             ),
             None
         );
         regs[1] = gxmctx::MAX_UNIFORM_BUFFERS as u32;
         for nid in [g::SET_VERTEX_UNIFORM_BUFFER, g::SET_FRAGMENT_UNIFORM_BUFFER] {
             assert_eq!(
-                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX)),
+                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX), 0x1234),
                 None
             );
         }
@@ -744,7 +837,8 @@ mod tests {
                 &mem,
                 BASE,
                 None,
-                Some(CTX)
+                Some(CTX),
+                0x1234
             ),
             None
         );
@@ -762,7 +856,7 @@ mod tests {
             seed_phase_b(&mut regs, spec);
             for cached in [None, Some(0)] {
                 assert_eq!(
-                    plan(spec, &regs, &vfp, &mem, BASE, None, cached),
+                    plan(spec, &regs, &vfp, &mem, BASE, None, cached, 0x1234),
                     None,
                     "NID {nid:#010x} cached {cached:?}"
                 );
@@ -786,7 +880,7 @@ mod tests {
             let spec = fast_import(nid).unwrap();
             seed_phase_b(&mut regs, spec);
             assert_eq!(
-                plan(spec, &regs, &vfp, &mem, BASE, None, Some(CTX)),
+                plan(spec, &regs, &vfp, &mem, BASE, None, Some(CTX), 0x1234),
                 None,
                 "NID {nid:#010x} naming a non-adopted context"
             );
@@ -797,7 +891,7 @@ mod tests {
         regs[2] = TEXTURE;
         for nid in [g::SET_FRAGMENT_TEXTURE, g::SET_VERTEX_TEXTURE] {
             assert_eq!(
-                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX)),
+                plan(fast_import(nid).unwrap(), &regs, &vfp, &mem, BASE, None, Some(CTX), 0x1234),
                 None
             );
         }
@@ -810,15 +904,62 @@ mod tests {
         let mut unstamped = mem.clone();
         let at = (HANDLE - BASE) as usize;
         unstamped[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(plan(reserve, &regs, &vfp, &unstamped, BASE, None, Some(CTX)), None);
+        assert_eq!(plan(reserve, &regs, &vfp, &unstamped, BASE, None, Some(CTX), 0x1234), None);
         let mut no_ring = mem.clone();
         let at = (CTX + off::UNIFORM_RING_BASE - BASE) as usize;
         no_ring[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(plan(reserve, &regs, &vfp, &no_ring, BASE, None, Some(CTX)), None);
+        assert_eq!(plan(reserve, &regs, &vfp, &no_ring, BASE, None, Some(CTX), 0x1234), None);
         let mut wrapping = mem.clone();
         let at = (CTX + off::UNIFORM_RING_CURSOR - BASE) as usize;
         wrapping[at..at + 4].copy_from_slice(&(RING + 0x1f80).to_le_bytes());
-        assert_eq!(plan(reserve, &regs, &vfp, &wrapping, BASE, None, Some(CTX)), None);
+        assert_eq!(plan(reserve, &regs, &vfp, &wrapping, BASE, None, Some(CTX), 0x1234), None);
+        // Lightweight mutexes: only the free take and the owner
+        // release with nobody parked are claimed. Held (recursion
+        // included), contended, waited-on, copied, unstamped,
+        // another count and a non-owner release keep the handler.
+        let lock = fast_import(lw::LOCK_LW_MUTEX).unwrap();
+        let unlock = fast_import(lw::UNLOCK_LW_MUTEX).unwrap();
+        for (spec, work, count) in [
+            (lock, LW_HELD, 1),
+            (lock, LW_FREE, 2),
+            (lock, LW_FREE + 0x40, 1),
+            (unlock, LW_FREE, 1),
+            (unlock, LW_HELD, 2),
+        ] {
+            regs[0] = work;
+            regs[1] = count;
+            assert_eq!(
+                plan(spec, &regs, &vfp, &mem, BASE, None, None, 0x1234),
+                None,
+                "work {work:#x} count {count}"
+            );
+        }
+        // A copy carries the original's stamp; a waited-on or
+        // contended work area names parked threads only the host
+        // can wake; a non-owner cannot release.
+        let mut copied = mem.clone();
+        let at = (LW_FREE - BASE) as usize;
+        copied.copy_within(at..at + 16, at + 0x40);
+        regs[0] = LW_FREE + 0x40;
+        regs[1] = 1;
+        assert_eq!(plan(lock, &regs, &vfp, &copied, BASE, None, None, 0x1234), None);
+        for (spec, work, word, value) in [
+            (lock, LW_FREE, lwwork::off::WAITERS, 1),
+            (unlock, LW_HELD, lwwork::off::WAITERS, 1),
+            (unlock, LW_HELD, lwwork::off::COUNT, 1 | lwwork::CONTENDED),
+            (unlock, LW_HELD, lwwork::off::OWNER, 0x9999),
+        ] {
+            let mut parked = mem.clone();
+            let at = (work + word - BASE) as usize;
+            parked[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            regs[0] = work;
+            regs[1] = 1;
+            assert_eq!(
+                plan(spec, &regs, &vfp, &parked, BASE, None, None, 0x1234),
+                None,
+                "work {work:#x} word {word:#x}"
+            );
+        }
     }
 
     /// A context at the very edge of guest memory: the handler drops
@@ -834,7 +975,9 @@ mod tests {
                 // that gate is `gated_forms_fall_back`'s.
                 if matches!(
                     spec,
-                    FastImport::ThreadId | FastImport::ReserveUniform { .. }
+                    FastImport::ThreadId
+                        | FastImport::ReserveUniform { .. }
+                        | FastImport::LwMutex { .. }
                 ) {
                     continue;
                 }

@@ -1826,6 +1826,7 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                 self.shared.base,
                 *self.thread_id_cache,
                 *self.gxm_context_cache,
+                self.thid,
             )
             && !plan.writes[..plan.write_count].iter().any(|&(addr, _)| {
                 fast_imports::store_offset(addr, self.shared.base, mem_bytes.len()).is_some()
