@@ -1838,7 +1838,7 @@ fn chain_shape_memo_counts_claimed_bindings() {
     // bindings, one distinct descriptor judged.
     let shared = reader(0x3000, vec![reader_draw.clone(); 8]);
     assert_eq!(
-        chain_shape_counted(&[first.clone(), shared.clone()]),
+        chain_shape_counted(&[first.clone(), shared.clone()], &[false; 3]),
         Ok(ChainShapeStats {
             claimed_bindings: 8,
             distinct_claimed: 1,
@@ -1849,7 +1849,7 @@ fn chain_shape_memo_counts_claimed_bindings() {
     // scene's verdict: the scene index keys the memo.
     let third = reader(0x5000, vec![reader_draw.clone(); 8]);
     assert_eq!(
-        chain_shape_counted(&[first.clone(), shared, third]),
+        chain_shape_counted(&[first.clone(), shared, third], &[false; 3]),
         Ok(ChainShapeStats {
             claimed_bindings: 16,
             distinct_claimed: 2,
@@ -1862,7 +1862,7 @@ fn chain_shape_memo_counts_claimed_bindings() {
     let mut draws = vec![reader_draw.clone(); 4];
     draws.extend(vec![other_draw; 4]);
     assert_eq!(
-        chain_shape_counted(&[first.clone(), reader(0x3000, draws)]),
+        chain_shape_counted(&[first.clone(), reader(0x3000, draws)], &[false; 3]),
         Ok(ChainShapeStats {
             claimed_bindings: 8,
             distinct_claimed: 2,
@@ -1871,7 +1871,7 @@ fn chain_shape_memo_counts_claimed_bindings() {
     // A texture no earlier surface claims counts neither.
     let plain = reader(0x3000, vec![textured_draw(2, 0.25, 0.75); 4]);
     assert_eq!(
-        chain_shape_counted(&[first.clone(), plain]),
+        chain_shape_counted(&[first.clone(), plain], &[false; 3]),
         Ok(ChainShapeStats::default())
     );
     // A claimed descriptor no exact spelling serves still
@@ -1881,7 +1881,7 @@ fn chain_shape_memo_counts_claimed_bindings() {
         .tex
         .row_bytes = 16;
     assert_eq!(
-        chain_shape_counted(&[first, reader(0x3000, vec![bound_draw; 8])]),
+        chain_shape_counted(&[first, reader(0x3000, vec![bound_draw; 8])], &[false; 3]),
         Err(IneligibleReason::Texture)
     );
 }

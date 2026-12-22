@@ -100,6 +100,7 @@ impl GxmSceneRenderer {
         &mut self,
         device: &Device,
         scene: &RenderScene,
+        target: &RttTarget,
         texture: &GxmTexture,
         spec: DepthSampleSpec,
         limits: &vk::PhysicalDeviceLimits,
@@ -125,13 +126,21 @@ impl GxmSceneRenderer {
         if source == DepthSampleSource::Committed && !texture.guest_bytes_unwritten {
             return Ok(None);
         }
-        let target = scene.target.as_ref().expect("target checked");
         // The conversion snapshots the retained surface before
         // the pass, so sampling the depth this pass also loads
         // and tests against is exact. Writing colour over the
         // plane being sampled, or naming the pass's other
         // plane, is not: which surface the binding means stops
-        // being provable, so the scene refuses whole.
+        // being provable, so the scene refuses whole. A
+        // depth-only pass plans through an extent-only target
+        // at address zero: it writes no colour surface, so
+        // its colour range is zero and a low guest plane
+        // cannot overlap it however wide the extent prices.
+        let colour_bytes = if target.data_addr == 0 {
+            0
+        } else {
+            target_bytes(target)
+        };
         let texture_bytes = (texture.row_bytes as u64).saturating_mul(texture.height as u64);
         let other_plane = match spec.plane {
             DepthPlane::Depth => scene.stencil_addr,
@@ -143,7 +152,7 @@ impl GxmSceneRenderer {
                 texture.data_addr,
                 texture_bytes,
                 target.data_addr,
-                target_bytes(target),
+                colour_bytes,
             )
             || (other_plane != 0 && texture.data_addr == other_plane)
         {

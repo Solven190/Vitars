@@ -2314,7 +2314,7 @@ impl GxmSceneRenderer {
         if !cube_sampler
             && let Some(spec) = depth_sample_shape(texture, false)
             && let Some(index) =
-                self.plan_depth_texture(device, scene, texture, spec, limits, planned, dedup)?
+                self.plan_depth_texture(device, scene, target, texture, spec, limits, planned, dedup)?
         {
             return Ok(index);
         }

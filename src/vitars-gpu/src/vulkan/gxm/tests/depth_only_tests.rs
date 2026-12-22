@@ -424,3 +424,185 @@ fn no_effective_colour_clear_draws_when_sampled() {
     assert_eq!(targets.len(), 1, "unsampled clear pass still skips");
     assert_eq!(texel(&targets[0].rgba, 0, 0), [255, 0, 0, 255]);
 }
+
+/// A depth-only pass sampling a retained plane exactly
+/// plans against its extent-only target: no colour
+/// surface stands behind it, so the low guest plane it
+/// samples cannot overlap a colour range, and planning
+/// must not demand a target the pass never named. Both
+/// planes spell it, at an extent whose priced colour
+/// range would cover the sampled plane whole.
+#[test]
+fn depth_only_pass_samples_retained_planes() {
+    let Some(device) = device_or_skip() else {
+        return;
+    };
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    // (sampled plane address, base format, selector, row)
+    for (addr, base, selector, row) in [(0x4000, 0x12, 0, 32), (0x5000, 0x00, 5, 8)] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let writer = depth_only(vec![near_strip()], 0x0006_6000 | 0x4);
+        let mut reader = plane_reader(addr, base, selector, row);
+        reader.target = None;
+        reader.depth_addr = 0x8000;
+        reader.stencil_addr = 0x9000;
+        reader.depth_extent = Some((128, 64));
+        // DF32_S8 at a 128-sample stride, FORCE_STORE, so
+        // the pass draws and stores its own planes.
+        reader.zls_control = 0x0006_6000 | (3 << 3) | 0x4;
+        let mut presented = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        presented.target.as_mut().expect("target").data_addr = 0x3000;
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[writer, reader, presented], blue, 32)
+                .expect("depth-only plane sample chain"),
+        );
+        assert_eq!(targets.len(), 1, "only the colour pass returns a target");
+        assert_eq!(texel(&targets[0].rgba, 0, 0), [255, 0, 0, 255]);
+    }
+}
+
+/// A depth-only pass nothing reads and that stores
+/// nothing is dead: skipping it is exact, so even a draw
+/// planning would refuse cannot refuse the chain. The
+/// same pass storing, or sampled exactly later, draws -
+/// and its refusal stands. A retained depth-only pass's
+/// bindings still face the shape judgement.
+#[test]
+fn dead_depth_only_pass_skips_and_live_ones_draw() {
+    let Some(device) = device_or_skip() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    // An address mode planning refuses by name.
+    let dead = depth_only(vec![textured_draw(99, 0.0, 1.0)], 0x0006_6000);
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[dead.clone(), red.clone()], blue, 32)
+            .expect("dead depth-only chain"),
+    );
+    assert_eq!(targets.len(), 1, "only the drawn pass returns a target");
+    assert_eq!(texel(&targets[0].rgba, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(chain_shape(&[dead.clone(), red.clone()]), Ok(()));
+    // Storing, the same pass draws and refuses whole.
+    let mut storing = dead.clone();
+    storing.zls_control |= 0x4;
+    assert_eq!(
+        renderer
+            .draw_chain(&device, &[storing, red.clone()], blue, 32)
+            .expect("storing depth-only chain"),
+        GxmChainOutcome::Ineligible(IneligibleReason::SamplerState),
+        "a storing depth-only pass draws, refusal and all"
+    );
+    // Sampled exactly later, it draws the same way.
+    assert_eq!(
+        renderer
+            .draw_chain(
+                &device,
+                &[dead, plane_reader(0x4000, 0x12, 0, 32)],
+                blue,
+                32
+            )
+            .expect("sampled depth-only chain"),
+        GxmChainOutcome::Ineligible(IneligibleReason::SamplerState),
+        "a sampled depth-only pass draws, refusal and all"
+    );
+    // Retained for a later sample, its own binding of an
+    // earlier surface at a pitch no spelling covers
+    // refuses in the shape judgement, not past it.
+    let mut first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    first.target.as_mut().expect("target").data_addr = 0x2000;
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x2000;
+    tex.width = 8;
+    tex.height = 4;
+    tex.row_bytes = 64;
+    tex.rgba = Texels::ready([0u8, 255, 0, 255].repeat(8 * 4));
+    let retained = depth_only(vec![bound], 0x0006_6000);
+    assert_eq!(
+        chain_shape(&[first, retained, plane_reader(0x4000, 0x12, 0, 32)]),
+        Err(IneligibleReason::Texture),
+        "a retained depth-only pass's bindings are judged"
+    );
+}
+
+/// The clear a no-effective pass owes its surface is
+/// read by a vertex sampler, not only by a fragment
+/// sampler: it reads the clear, not the guest bytes.
+#[test]
+fn no_effective_colour_clear_draws_for_vertex_sampler() {
+    let Some(device) = device_or_skip() else {
+        return;
+    };
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let mut partial = draw([0.0, 1.0, 0.0, 1.0]);
+    partial.gxp.as_mut().expect("gxp").index_count = 0;
+    let mut writer = scene(vec![partial]);
+    writer.target.as_mut().expect("target").data_addr = 0x2000;
+    // Vertex sampler over the writer's surface, guest
+    // bytes green where the clear is black.
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    {
+        let gxp = bound.gxp.as_mut().expect("gxp");
+        let tex = &mut Arc::make_mut(&mut gxp.textures)[0].tex;
+        tex.data_addr = 0x2000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.rgba = Texels::ready([0u8, 255, 0, 255].repeat(8 * 4));
+        tex.row_bytes = 32;
+        gxp.vprog = sampler_vertex_program().into();
+        gxp.fprog = colour_fragment().into();
+        gxp.vertex_textures = gxp.textures.clone();
+        gxp.textures = Arc::from([]);
+    }
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x3000;
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[writer, reader], blue, 32)
+            .expect("vertex-sampled clear chain"),
+    );
+    assert_eq!(targets.len(), 2, "the clear pass returns its target");
+    let sampled = texel(&targets[1].rgba, 0, 0);
+    assert_eq!(
+        &sampled[..3],
+        [0, 0, 0],
+        "the vertex sampler reads the clear, not guest green: {sampled:?}"
+    );
+}
+
+/// Composition onto the same target loads the surface
+/// a no-effective pass cleared: that pass stands as a
+/// drawn entry the composer loads, its clear the chain
+/// clear the final surface is owed, and the strip
+/// paints the left half red over it.
+#[test]
+fn no_effective_colour_clear_draws_for_composition() {
+    let Some(device) = device_or_skip() else {
+        return;
+    };
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let mut partial = draw([0.0, 1.0, 0.0, 1.0]);
+    partial.gxp.as_mut().expect("gxp").index_count = 0;
+    let mut writer = scene(vec![partial]);
+    writer.target.as_mut().expect("target").data_addr = 0x2000;
+    let mut composer = scene(vec![near_strip()]);
+    composer.target.as_mut().expect("target").data_addr = 0x2000;
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[writer, composer], blue, 32)
+            .expect("composition clear chain"),
+    );
+    assert_eq!(targets.len(), 2, "the clear pass returns its target");
+    assert_eq!(texel(&targets[1].rgba, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(
+        texel(&targets[1].rgba, 7, 0),
+        [0, 0, 255, 255],
+        "composition loads the clear the writer owed"
+    );
+}

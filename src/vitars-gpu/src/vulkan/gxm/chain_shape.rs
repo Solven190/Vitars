@@ -75,11 +75,14 @@ pub(super) fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32)
 /// memory through a store window, and no later pass
 /// samples its depth. An effective pass with no target
 /// but a named depth surface at a stated extent draws
-/// depth-only instead: a render pass whose sole
-/// attachment is the depth-stencil surface, loading and
-/// storing it as named, so a later load or exact sample
-/// reads what it wrote. Every other shape refuses by
-/// class rather than skipping a side effect.
+/// depth-only instead where its depth is read back - a
+/// store, or a later exact sample: a render pass whose
+/// sole attachment is the depth-stencil surface, loading
+/// and storing it as named, so that read sees what it
+/// wrote. Where nothing reads its depth the pass is
+/// dead and skips exact, as an unnamed pass always did.
+/// Every other shape refuses by class rather than
+/// skipping a side effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChainPass {
     Draw,
@@ -180,7 +183,13 @@ pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool, colour_read: b
                 // Depth-only: the store and the later
                 // sample are served by drawing it, at
                 // the extent its depth surface states.
-                ChainPass::Draw
+                // Neither standing, nothing reads its
+                // depth and the skip is exact.
+                if depth_store_acts(scene) || retain_depth {
+                    ChainPass::Draw
+                } else {
+                    ChainPass::Skip
+                }
             } else if depth_store_acts(scene) {
                 ChainPass::Refuse("unnamed-effective-draw-depth-store")
             } else if retain_depth {
@@ -193,8 +202,10 @@ pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool, colour_read: b
 }
 
 /// Which passes a later effective draw reads the colour
-/// surface of, by texture binding or memory window
-/// overlapping the target's guest range. Only a pass
+/// surface of, by fragment or vertex texture binding or
+/// memory window overlapping the target's guest range,
+/// or by composing onto a target overlapping it, whose
+/// load or seed reads the surface whole. Only a pass
 /// whose draws all skip needs the verdict: it draws its
 /// clear where the read stands, and skips exact where
 /// nothing reads the surface it would have cleared.
@@ -211,25 +222,49 @@ pub(super) fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
             }
             let bytes = target_bytes(target);
             scenes[index + 1..].iter().any(|later| {
-                later.draws.iter().filter(|draw| draw_is_effective(draw)).any(|draw| {
-                    let Some(gxp) = draw.gxp.as_ref() else {
-                        return false;
-                    };
-                    gxp.textures.iter().any(|bound| {
-                        let tex = &bound.tex;
-                        ranges_overlap(
-                            tex.data_addr,
-                            (tex.row_bytes.max(tex.width.saturating_mul(4)) as u64)
-                                .saturating_mul(tex.height as u64),
+                // Composition: a later pass drawing into a
+                // target overlapping this surface loads or
+                // seeds from what stands there, so the
+                // clear is part of its picture.
+                let composes = later.target.as_ref().is_some_and(|later_target| {
+                    later_target.data_addr != 0
+                        && ranges_overlap(
+                            later_target.data_addr,
+                            target_bytes(later_target),
                             target.data_addr,
                             bytes,
                         )
-                    }) || gxp
-                        .mem_windows
+                }) && scene_has_effective_draw(later);
+                composes
+                    || later
+                        .draws
                         .iter()
-                        .chain(gxp.frag_mem_windows.iter())
-                        .any(|window| window_overlaps(window, target.data_addr, bytes))
-                })
+                        .filter(|draw| draw_is_effective(draw))
+                        .any(|draw| {
+                            let Some(gxp) = draw.gxp.as_ref() else {
+                                return false;
+                            };
+                            gxp.textures
+                                .iter()
+                                .chain(gxp.vertex_textures.iter())
+                                .any(|bound| {
+                                    let tex = &bound.tex;
+                                    ranges_overlap(
+                                        tex.data_addr,
+                                        (tex.row_bytes.max(tex.width.saturating_mul(4)) as u64)
+                                            .saturating_mul(tex.height as u64),
+                                        target.data_addr,
+                                        bytes,
+                                    )
+                                })
+                                || gxp
+                                    .mem_windows
+                                    .iter()
+                                    .chain(gxp.frag_mem_windows.iter())
+                                    .any(|window| {
+                                        window_overlaps(window, target.data_addr, bytes)
+                                    })
+                        })
             })
         })
         .collect()
@@ -296,7 +331,7 @@ pub(super) struct ChainShapeStats {
 
 #[cfg(test)]
 pub(super) fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
-    chain_shape_counted(scenes).map(|_| ())
+    chain_shape_counted(scenes, &retain_depth_flags(scenes)).map(|_| ())
 }
 
 /// One target's shape for a refusal detail: every field
@@ -585,6 +620,7 @@ const DRY_RUN_SHAPE_WORK: usize = 65_536;
 /// the first refusal is the verdict.
 pub(super) fn chain_shape_counted(
     scenes: &[RenderScene],
+    retain_depth: &[bool],
 ) -> Result<ChainShapeStats, IneligibleReason> {
     if scenes.is_empty() {
         return Err(refuse_err(IneligibleReason::NoTarget));
@@ -626,7 +662,11 @@ pub(super) fn chain_shape_counted(
         // with its values, and its bindings are still
         // judged below so the dry-run names what else the
         // chain would refuse.
-        let pass = chain_pass(scene, false, colour_read[index]);
+        let pass = chain_pass(
+            scene,
+            retain_depth.get(index).copied().unwrap_or(false),
+            colour_read[index],
+        );
         if pass == ChainPass::Skip {
             live.push(false);
             drew.push(false);

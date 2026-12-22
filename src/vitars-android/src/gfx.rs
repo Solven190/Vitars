@@ -2817,12 +2817,11 @@ fn held_writebacks(targets: &[GxmChainTarget], plans: &[HeldWriteback]) -> Vec<O
 /// renderer may harvest: the stored sample grid a pass at
 /// the guest count writes, and the raster extent one
 /// sample writes, each priced and fingerprinted at its
-/// own rows. A depth-only scene plans from its render
-/// target extent as superset only: the renderer filters
-/// a colour-less pass from the chain and plans its
-/// writeback from a colour target alone, so that plan
-/// never pairs with a harvest today and costs only its
-/// fingerprint. Baselines fingerprint the exact rows
+/// own rows. A depth-only scene plans from its captured
+/// target extent at one sample, as the renderer draws
+/// the colour-less pass at its depth extent and plans
+/// its writeback from that extent, so the plan pairs
+/// with its harvest. Baselines fingerprint the exact rows
 /// each plane would overwrite, padding excluded, with
 /// the guest stopped.
 fn plan_depth_writebacks(
@@ -2840,7 +2839,7 @@ fn plan_depth_writebacks(
             continue;
         };
         // A depth-only pass names its extent through the
-        // render target alone; superset-only, as above.
+        // captured target extent alone, as above.
         let Some((width, height)) = scene
             .color
             .as_ref()

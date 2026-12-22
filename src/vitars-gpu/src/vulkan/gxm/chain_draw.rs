@@ -922,10 +922,15 @@ impl GxmSceneRenderer {
             &filtered
         };
         let shape_started = std::time::Instant::now();
-        let shape_stats = match chain_shape_counted(scenes) {
+        // The shape judgement reads the same retain
+        // verdict the passes below do: a depth-only pass
+        // kept for a later sample draws there, so its
+        // bindings are judged here, not skipped past.
+        let retain_depth = retain_depth_flags(scenes);
+        let shape_stats = match chain_shape_counted(scenes, &retain_depth) {
             Ok(stats) => stats,
             Err(reason) => {
-                note_dry_run_refusals(scenes, &retain_depth_flags(scenes), 0);
+                note_dry_run_refusals(scenes, &retain_depth, 0);
                 self.invalidate_chain(scenes);
                 return Ok(ChainSubmission::Ineligible(reason));
             }
@@ -953,7 +958,6 @@ impl GxmSceneRenderer {
         // removing it from the outcome.
         let mut live: Vec<LiveColour> = Vec::with_capacity(scenes.len());
         let mut ranges: Vec<(u32, u64)> = Vec::with_capacity(scenes.len());
-        let retain_depth = retain_depth_flags(scenes);
         // Only small writebacks cross to the CPU; every
         // surface a later pass or frame reads retains on
         // the GPU instead, and the final picture presents
