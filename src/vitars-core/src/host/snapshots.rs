@@ -307,6 +307,7 @@ impl TextureSnapshots {
         // upload caches on this buffer's IDENTITY, so handing back a fresh `Arc` holding
         // byte-identical pixels would re-decode and re-upload an unchanged texture every
         // scene. Same answer, same bytes, one buffer.
+        let was_resident = retained.is_some();
         if let Some(p) = retained
             && bytes_eq(&raw, &p)
         {
@@ -315,7 +316,15 @@ impl TextureSnapshots {
         }
         let bytes: Arc<[u8]> = raw;
         crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
-        self.insert(addr, len, bytes.clone());
+        // No resident entry: an evicted identity the stamp map
+        // still proves clean restores without hashing the
+        // return (see `stamp_restored_identity`). Checked
+        // after the read, so a write landing during it stamps
+        // its pages first and the scan sees them dirty.
+        let proven = (!was_resident)
+            .then(|| self.stamp_restored_identity(ctx, addr, len))
+            .flatten();
+        self.insert_inner(addr, len, bytes.clone(), proven);
         self.restamp(ctx, addr, len);
         bytes
     }
@@ -473,9 +482,8 @@ impl TextureSnapshots {
     /// every fact this shortcut skipped. It declines when the
     /// stamps are being falsified (`bytes` check, stamp verify),
     /// when the epoch renumbered since the stamp was copied
-    /// (generation mismatch), when the snapshot entry itself was
-    /// evicted (its bytes and identity are the cache's to account)
-    /// or is not the very buffer the memo holds (for a paletted
+    /// (generation mismatch), when a resident snapshot entry is
+    /// not the very buffer the memo holds (for a paletted
     /// expansion that buffer is the INDEX buffer it was built
     /// from, and its palette is proved beside it - see
     /// [`Self::prove_inputs_clean_map`]), when
@@ -526,13 +534,18 @@ impl TextureSnapshots {
         if generation != self.stamp_generation || self.scene_stamp == 0 {
             return StampProof::Declined;
         }
-        if !self
-            .entries
-            .get(&snap)
-            .is_some_and(|entry| Arc::ptr_eq(entry, held))
-        {
-            return StampProof::Declined;
-        }
+        // A resident entry holding a different buffer declines:
+        // the range was re-established over the memo's bytes. An
+        // EVICTED entry does not: the memo holds the buffer and
+        // a clean scan proves guest memory still holds those
+        // bytes, so residency decided nothing - it only turned
+        // every evicted dep into a miss whose ladder re-read and
+        // hashed the texture to rediscover it unchanged.
+        let resident = match self.entries.get(&snap) {
+            Some(entry) if Arc::ptr_eq(entry, held) => true,
+            Some(_) => return StampProof::Declined,
+            None => false,
+        };
         let Some(off) = snap.0.checked_sub(base) else {
             return StampProof::Declined;
         };
@@ -546,6 +559,11 @@ impl TextureSnapshots {
         // where the scan sees it, and the arm's own stack
         // stamping is not a writer racing the proof.
         let activity = map.stamp_activity();
+        if !activity.quiescent() {
+            // A landing in flight declines whatever the scan
+            // would say; do not spend the scan to learn it.
+            return StampProof::Activity;
+        }
         let clean = {
             let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
             map.dirty_since(off as usize, snap.1, recorded) == Some(false)
@@ -557,7 +575,9 @@ impl TextureSnapshots {
             return StampProof::Declined;
         }
         if *used_frame != self.frame_seq {
-            self.used.insert(snap, self.frame_seq);
+            if resident {
+                self.used.insert(snap, self.frame_seq);
+            }
             *used_frame = self.frame_seq;
         }
         // Keep the map stamp fresh, or the rebase retain
@@ -565,10 +585,15 @@ impl TextureSnapshots {
         // pays the full ladder. No re-arm: see above. The stamp
         // recorded here is safe to share with the guest thread's
         // ladder - a later write stamps at or after it - unlike
-        // the scene-scoped mark below.
-        self.stamps.insert(snap, self.scene_stamp);
-        if scene_scoped {
-            self.checked_this_scene.insert(snap);
+        // the scene-scoped mark below. An evicted entry gets no
+        // orphan stamp or checked mark: the dep carries the
+        // returned stamp, and a later re-read must still run
+        // its own ladder.
+        if resident {
+            self.stamps.insert(snap, self.scene_stamp);
+            if scene_scoped {
+                self.checked_this_scene.insert(snap);
+            }
         }
         StampProof::Proven((self.scene_stamp, generation))
     }
@@ -2527,10 +2552,14 @@ impl TextureSnapshots {
                 // A resident whose arrival already paid for its hash
                 // records that hash as-is; only a never-hashed one
                 // (`None` - see [`PixelIdentity`]) is hashed here.
+                // The entry's stamp rides along, so a re-read the
+                // map still proves clean restores the identity
+                // without hashing the return at all.
                 if let Some(identity) = self.pixel_ids.get(k).copied() {
+                    let stamp = self.stamps.get(k).map(|&s| (s, self.stamp_generation));
                     match identity.hash {
-                        Some(hash) => self.record_identity_hash(*k, hash, identity.id),
-                        None => self.record_identity(*k, &old, identity.id),
+                        Some(hash) => self.record_identity_hash(*k, hash, identity.id, stamp),
+                        None => self.record_identity(*k, &old, identity.id, stamp),
                     }
                 }
             }
@@ -2683,23 +2712,40 @@ impl TextureSnapshots {
     /// never a wrong one - the hash is 128 bits over the
     /// whole buffer, and it is only ever compared against
     /// contents of the same guest range.
-    fn record_identity(&mut self, range: (u32, usize), bytes: &[u8], id: u64) {
+    fn record_identity(
+        &mut self,
+        range: (u32, usize),
+        bytes: &[u8],
+        id: u64,
+        stamp: Option<(u8, u64)>,
+    ) {
         if id == 0 {
             return;
         }
         let hash = self.hash_identity_bytes(bytes);
-        self.record_identity_hash(range, hash, id);
+        self.record_identity_hash(range, hash, id, stamp);
     }
 
-    fn record_identity_hash(&mut self, range: (u32, usize), hash: [u64; 2], id: u64) {
+    fn record_identity_hash(
+        &mut self,
+        range: (u32, usize),
+        hash: [u64; 2],
+        id: u64,
+        stamp: Option<(u8, u64)>,
+    ) {
         if id == 0 {
             return;
         }
         let held = self.identity_history.entry(range).or_default();
-        if held.iter().any(|&(known, _)| known == hash) {
+        if let Some(known) = held.iter_mut().find(|known| known.hash == hash) {
+            // Known contents departing again: refresh the stamp
+            // a clean re-read will be proven against.
+            if stamp.is_some() {
+                known.stamp = stamp;
+            }
             return;
         }
-        held.push((hash, id));
+        held.push(IdentityHistoryEntry { hash, id, stamp });
         // A range cycling more contents than this is
         // streaming, not returning; keep its latest few.
         if held.len() > 4 {
@@ -2712,7 +2758,7 @@ impl TextureSnapshots {
                 break;
             };
             if let Some(held) = self.identity_history.get_mut(&range) {
-                held.retain(|&(known, _)| known != hash);
+                held.retain(|known| known.hash != hash);
                 if held.is_empty() {
                     self.identity_history.remove(&range);
                 }
@@ -2721,6 +2767,43 @@ impl TextureSnapshots {
     }
 
     pub(super) fn insert(&mut self, addr: u32, len: usize, bytes: Arc<[u8]>) {
+        self.insert_inner(addr, len, bytes, None);
+    }
+
+    /// The identity a re-read of an evicted range restores
+    /// from stamps alone, when the history entry recorded at
+    /// eviction still proves clean: guest memory holds the
+    /// very bytes that identity named, so hashing the return
+    /// would only re-establish what the scan just proved.
+    /// `None` - written, renumbered, no stamp recorded, or
+    /// stamps being falsified - leaves the return to the hash.
+    fn stamp_restored_identity(
+        &self,
+        ctx: &GuestCtx,
+        addr: u32,
+        len: usize,
+    ) -> Option<PixelIdentity> {
+        if texture_check() == TextureCheck::Bytes || stamp_verify() {
+            return None;
+        }
+        self.identity_history.get(&(addr, len))?.iter().find_map(|held| {
+            let (stamp, generation) = held.stamp?;
+            (generation == self.stamp_generation
+                && ctx.dirty_since(addr, len, stamp) == Some(false))
+            .then_some(PixelIdentity {
+                id: held.id,
+                hash: Some(held.hash),
+            })
+        })
+    }
+
+    fn insert_inner(
+        &mut self,
+        addr: u32,
+        len: usize,
+        bytes: Arc<[u8]>,
+        proven: Option<PixelIdentity>,
+    ) {
         if self.bytes + bytes.len() > texture_snapshot_budget() {
             self.evict_textures_to_budget(bytes.len());
         }
@@ -2751,7 +2834,12 @@ impl TextureSnapshots {
         // instead of hashing the same bytes a second time;
         // a first read stores `None` and its departure pays
         // the hash then, once.
-        let identity = if old.as_deref() == Some(&bytes[..]) && old_id != 0 {
+        let identity = if let Some(proven) = proven.filter(|_| old.is_none()) {
+            // Proven unchanged since eviction by stamps (see
+            // `stamp_restored_identity`): restored, unhashed.
+            self.note_identity(vitars_platform::gpu::TextureIdentityEvent::SnapshotRestored);
+            proven
+        } else if old.as_deref() == Some(&bytes[..]) && old_id != 0 {
             // The resident buffer stands, hash or `None`
             // exactly as it was: re-inserting unchanged
             // contents settles nothing new.
@@ -2760,16 +2848,16 @@ impl TextureSnapshots {
             let replaced = old.is_some();
             if let Some(old) = &old {
                 match old_identity.and_then(|identity| identity.hash) {
-                    Some(hash) => self.record_identity_hash(range, hash, old_id),
-                    None => self.record_identity(range, old, old_id),
+                    Some(hash) => self.record_identity_hash(range, hash, old_id, None),
+                    None => self.record_identity(range, old, old_id, None),
                 }
             }
             let hash = self.hash_identity_bytes(&bytes);
             let id = match self
                 .identity_history
                 .get(&range)
-                .and_then(|held| held.iter().find(|&&(known, _)| known == hash))
-                .map(|&(_, id)| id)
+                .and_then(|held| held.iter().find(|known| known.hash == hash))
+                .map(|known| known.id)
             {
                 Some(id) => {
                     self.note_identity(
@@ -2789,7 +2877,7 @@ impl TextureSnapshots {
                         vitars_platform::gpu::TextureIdentityEvent::MintedHistoryMiss
                     });
                     let id = crate::capture::next_pixels_id();
-                    self.record_identity_hash(range, hash, id);
+                    self.record_identity_hash(range, hash, id, None);
                     id
                 }
             };

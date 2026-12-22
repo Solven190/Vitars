@@ -30,6 +30,17 @@ pub(super) struct PixelIdentity {
     pub(super) hash: Option<[u64; 2]>,
 }
 
+/// One remembered contents of a range: its hash and identity,
+/// plus - when it departed by eviction - the stamp its bytes
+/// were proven at, so a re-read the stamp map still proves
+/// clean restores the identity without hashing the return.
+#[derive(Clone, Copy)]
+pub(super) struct IdentityHistoryEntry {
+    pub(super) hash: [u64; 2],
+    pub(super) id: u64,
+    pub(super) stamp: Option<(u8, u64)>,
+}
+
 /// Snapshots of guest texture bytes, keyed by (guest data address, byte length).
 ///
 /// # The problem
@@ -87,7 +98,7 @@ pub(super) struct TextureSnapshots {
     /// re-uploading 96 MB while evicting 93. Bounded per range
     /// and in total; forgetting one costs a re-upload, never
     /// correctness. See [`TextureSnapshots::insert`].
-    pub(super) identity_history: FxHashMap<(u32, usize), Vec<([u64; 2], u64)>>,
+    pub(super) identity_history: FxHashMap<(u32, usize), Vec<IdentityHistoryEntry>>,
     /// [`Self::identity_history`] entries oldest first, for
     /// its total bound.
     pub(super) identity_history_order: std::collections::VecDeque<((u32, usize), [u64; 2])>,

@@ -2835,3 +2835,109 @@ fn sa_bank_snapshot_reuses_identity_until_the_guest_rewrites_it() {
         "identical rewrite lost the bank identity"
     );
 }
+
+/// A kept set whose snapshot entry was EVICTED still proves
+/// from stamps: the dep holds the buffer, and a clean scan
+/// proves guest memory still holds those bytes, so residency
+/// adds nothing. Before this, eviction turned every such set
+/// into a stamp miss and the guest ladder re-read and hashed
+/// the whole texture to rediscover it unchanged. A resident
+/// entry holding a DIFFERENT buffer still declines, and a
+/// guest store after eviction still declines.
+#[test]
+fn an_evicted_snapshot_still_proves_its_kept_set_from_stamps() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[addr as usize..addr as usize + len].fill(3);
+    let (binding, list) =
+        kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, len, 42, 9);
+    let lent = mem.lent();
+    // Evict the snapshot entry; the set (proven this scene)
+    // survives the memo sweep and keeps holding the buffer.
+    snaps.begin_frame();
+    snaps.begin_frame();
+    snaps.evict_textures_to_budget(200 << 20);
+    assert!(!snaps.entries.contains_key(&(addr, len)), "entry evicted");
+    assert!(snaps.snapshot_sets.contains_key(&42), "set kept");
+    snaps.begin_scene();
+    let got = snaps
+        .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+        .expect("clean stamps prove the set past snapshot eviction");
+    assert!(Arc::ptr_eq(&got, &list));
+    // A guest store after eviction: the scan sees it and declines.
+    mem.guest_store(addr as usize, 9);
+    snaps.begin_scene();
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "a stored-into texture must not prove past eviction"
+    );
+}
+
+/// An evicted snapshot re-read unchanged restores its identity
+/// from the stamp recorded at eviction, without hashing the
+/// returning bytes: the clean scan is the same proof the hash
+/// was re-establishing. Changed contents after eviction fall
+/// back to the hash and mint, exactly as before.
+#[test]
+fn an_evicted_snapshot_restores_identity_from_its_stamp_without_hashing() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[addr as usize..addr as usize + len].fill(3);
+    let first_id = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        let pixels = snaps.get_or_read(&ctx, addr, len);
+        assert_eq!(pixels[0], 3);
+        snaps.pixels_id(addr, len)
+    };
+    assert_ne!(first_id, 0);
+    assert_eq!(snaps.identity_counts.hashed_bytes, 0, "first read hashes nothing");
+    // Eviction records the departing identity; a first read was
+    // never hashed, so departure pays that hash once.
+    snaps.begin_frame();
+    snaps.begin_frame();
+    snaps.evict_textures_to_budget(200 << 20);
+    assert!(!snaps.entries.contains_key(&(addr, len)), "entry evicted");
+    assert_eq!(snaps.identity_counts.hashed_bytes, len as u64);
+    // Re-read unchanged: restored by stamp, no arrival hash.
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        let pixels = snaps.get_or_read(&ctx, addr, len);
+        assert_eq!(pixels[0], 3);
+    }
+    assert_eq!(snaps.pixels_id(addr, len), first_id, "identity restored");
+    assert_eq!(snaps.identity_counts.snapshot_restored, 1);
+    assert_eq!(
+        snaps.identity_counts.hashed_bytes,
+        len as u64,
+        "the return hashed nothing"
+    );
+    // Evict again (stored hash: departure hashes nothing), then
+    // the guest writes: the stamp no longer proves the return,
+    // so the arrival hashes and mints a history miss.
+    snaps.begin_frame();
+    snaps.begin_frame();
+    snaps.evict_textures_to_budget(200 << 20);
+    assert_eq!(snaps.identity_counts.hashed_bytes, len as u64);
+    mem.guest_store(addr as usize, 9);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        let pixels = snaps.get_or_read(&ctx, addr, len);
+        assert_eq!(pixels[0], 9);
+    }
+    assert_ne!(snaps.pixels_id(addr, len), first_id, "changed contents mint");
+    assert_eq!(snaps.identity_counts.minted_history_miss, 1);
+    assert_eq!(snaps.identity_counts.hashed_bytes, 2 * len as u64);
+}
