@@ -1456,8 +1456,8 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
         calls.set(calls.get() + 1);
         Ok::<Arc<[u8]>, VulkanError>([255, 0, 0, 255].repeat(32).into())
     };
-    for _ in 0..2 {
-        let (scene_out, direct) = substitute_rendered(
+    for pass in 0..2 {
+        let (scene_out, direct, claimed) = substitute_rendered_with_specs(
             &window,
             &mut live,
             &mut RetainedTargets::new(),
@@ -1465,9 +1465,23 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
             &mut |_| false,
             ConvertSupport::default(),
             &[],
+            &[],
             &|_| Ok(None),
+            &mut SelfWindowSpecCache::default(),
         )
         .expect("window sample");
+        // The split names this scene's costs: one live
+        // materialisation on the first pass alone, one
+        // distinct CPU action and one cloned draw a pass.
+        assert_eq!(
+            (
+                claimed.split.mat_live,
+                claimed.split.cpu_distinct,
+                claimed.split.clone_draws
+            ),
+            (u64::from(pass == 0), 1, 1),
+            "substitute split counts"
+        );
         assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
         let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
         assert!(tex.rgba.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));

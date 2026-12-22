@@ -886,6 +886,16 @@ impl GxmSceneRenderer {
         // no draw or materialisation count cannot be split.
         let convert_support = self.convert_support;
         let materialisations = std::cell::Cell::new(0u64);
+        // Substitution's materialisation wait, timed in
+        // the closures below where the fence is: the
+        // flush, the synchronous copy's wait and the
+        // readback, against the reconstruction and clone
+        // substitution times itself. The seed's
+        // materialisations run outside substitution and
+        // count by site alone, so the split sums to the
+        // substitute figure it splits.
+        let mat_wait = std::cell::Cell::new(std::time::Duration::ZERO);
+        let mat_seed = std::cell::Cell::new(0u64);
         let conversions = std::cell::Cell::new(0u64);
         let shader_conversions = std::cell::Cell::new(0u64);
         let byte_conversions = std::cell::Cell::new(0u64);
@@ -925,6 +935,20 @@ impl GxmSceneRenderer {
             // first: flush the batch on demand, only then.
             let materialize = |colour: ColourRef| {
                 materialisations.set(materialisations.get() + 1);
+                let started = std::time::Instant::now();
+                let bytes = (|| {
+                    flush_flights(device, &mut flights.borrow_mut())?;
+                    Self::read_colour_image(device, colour)
+                })();
+                mat_wait.set(mat_wait.get() + started.elapsed());
+                bytes
+            };
+            // The seed's materialisations, counted by
+            // site beside substitution's: same flush and
+            // readback, outside the substitute split.
+            let seed_materialize = |colour: ColourRef| {
+                materialisations.set(materialisations.get() + 1);
+                mat_seed.set(mat_seed.get() + 1);
                 flush_flights(device, &mut flights.borrow_mut())?;
                 Self::read_colour_image(device, colour)
             };
@@ -989,14 +1013,19 @@ impl GxmSceneRenderer {
             let committed_depth = &self.state.depth;
             let plane_bytes = |request: &PlaneRequest<'_>| {
                 materialisations.set(materialisations.get() + 1);
-                flush_flights(device, &mut flights.borrow_mut())?;
-                read_plane_guest_bytes(
-                    device,
-                    sampled_depth,
-                    pending_depth,
-                    committed_depth,
-                    request,
-                )
+                let started = std::time::Instant::now();
+                let bytes = (|| {
+                    flush_flights(device, &mut flights.borrow_mut())?;
+                    read_plane_guest_bytes(
+                        device,
+                        sampled_depth,
+                        pending_depth,
+                        committed_depth,
+                        request,
+                    )
+                })();
+                mat_wait.set(mat_wait.get() + started.elapsed());
+                bytes
             };
             let (substituted, direct, claimed) = match substitute_rendered_with_specs(
                 scene,
@@ -1169,7 +1198,7 @@ impl GxmSceneRenderer {
                     &mut live,
                     if is_final { clear } else { [0.0, 0.0, 0.0, 0.0] },
                     !is_final && crate::gpu_state::rtt_clear_every_frame(),
-                    &materialize,
+                    &seed_materialize,
                 ),
                 None => Ok((ColourStart::Clear([0.0; 4]), None, false)),
             };
@@ -1456,6 +1485,16 @@ impl GxmSceneRenderer {
                 ),
                 record: recorded,
                 substitute: substitute_time,
+                substitute_mat_wait: mat_wait.get(),
+                substitute_recon: claimed_stats.split.recon,
+                substitute_clone: claimed_stats.split.clone,
+                cpu_distinct: claimed_stats.split.cpu_distinct,
+                clone_draws: claimed_stats.split.clone_draws,
+                mat_live: claimed_stats.split.mat_live,
+                mat_retained: claimed_stats.split.mat_retained,
+                mat_window: claimed_stats.split.mat_window,
+                mat_plane: claimed_stats.split.mat_plane,
+                mat_seed: mat_seed.get(),
                 plan: self.plan_time - plan_before,
                 plan_pipeline: self.state.plan_split.pipeline - plan_split_before.pipeline,
                 plan_geometry: self.state.plan_split.geometry - plan_split_before.geometry,
@@ -1543,6 +1582,16 @@ impl GxmSceneRenderer {
                 return Ok((ColourStart::LoadCpu(bytes), None, true));
             }
             OverlapSeed::Refused => {
+                // The earlier surfaces whose tight rows
+                // wrote into this target, and the standing
+                // overlay the seed would compose from:
+                // naming the later target alone left the
+                // claimer - the surface to answer - out
+                // of the log whole. A refusal path, so
+                // the claimer list formats here and the
+                // detail carries it whole.
+                let earlier: Vec<(TargetSurface, bool)> =
+                    live.iter().map(|slot| (slot.surface, slot.standing)).collect();
                 return refuse_detail_keyed(
                     IneligibleReason::ChainShape,
                     format!(
@@ -1551,13 +1600,15 @@ impl GxmSceneRenderer {
                     ),
                     || {
                         format!(
-                            "required overlay seed unavailable target {:#x} {}x{} stride {} format {:#x} gamma {}",
+                            "required overlay seed unavailable target {:#x} {}x{} stride {} format {:#x} gamma {} {} {}",
                             target.data_addr,
                             target.width,
                             target.height,
                             target.stride_px,
                             target.format,
-                            target.gamma
+                            target.gamma,
+                            seed_claimer_detail(target, &earlier),
+                            standing_detail(&earlier)
                         )
                     },
                 );

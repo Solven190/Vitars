@@ -356,12 +356,51 @@ pub(super) fn overlay_summary(scenes: &[RenderScene], live: &[bool]) -> String {
 pub(super) struct ClaimedStats {
     pub(super) claimed_bindings: u64,
     pub(super) distinct_claimed: u64,
+    /// Where substitution's time went, for the timing
+    /// line's split - see [`SubstituteSplit`].
+    pub(super) split: SubstituteSplit,
 }
 
 impl ClaimedStats {
     pub(super) fn add(&mut self, other: ClaimedStats) {
         self.claimed_bindings += other.claimed_bindings;
         self.distinct_claimed += other.distinct_claimed;
+        self.split.add(other.split);
+    }
+}
+
+/// Substitution's cost split, summed a chain: the
+/// per-texel reconstruction, the scene clone a CPU
+/// action forces, how many distinct CPU actions were
+/// spelled and draws the clone carried, and the
+/// materialisations by the site that paid each fence
+/// wait. The materialisation wait itself is timed in
+/// the caller's closures, where the fence is; what is
+/// left of substitution after wait, reconstruction and
+/// clone is the scan, named as the rest in the timing
+/// line instead of inferred from the total.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SubstituteSplit {
+    pub(super) recon: std::time::Duration,
+    pub(super) clone: std::time::Duration,
+    pub(super) cpu_distinct: u64,
+    pub(super) clone_draws: u64,
+    pub(super) mat_live: u64,
+    pub(super) mat_retained: u64,
+    pub(super) mat_window: u64,
+    pub(super) mat_plane: u64,
+}
+
+impl SubstituteSplit {
+    pub(super) fn add(&mut self, other: SubstituteSplit) {
+        self.recon += other.recon;
+        self.clone += other.clone;
+        self.cpu_distinct += other.cpu_distinct;
+        self.clone_draws += other.clone_draws;
+        self.mat_live += other.mat_live;
+        self.mat_retained += other.mat_retained;
+        self.mat_window += other.mat_window;
+        self.mat_plane += other.mat_plane;
     }
 }
 
@@ -554,6 +593,114 @@ fn texture_shape_key(texture: &GxmTexture) -> String {
     )
 }
 
+/// A surface whole, address included, for a refusal
+/// detail: the claimer a folded refusal used to leave
+/// unnamed, so the log says which surface claimed the
+/// descriptor and at what delta.
+fn surface_detail(surface: &TargetSurface) -> String {
+    format!(
+        "[{:#x} {}x{} stride {} format {:#x} gamma {}]",
+        surface.addr, surface.width, surface.height, surface.stride_px, surface.format,
+        surface.gamma
+    )
+}
+
+/// The plane writers a descriptor's tight rows cross, in
+/// detail: each range whole with its delta from the
+/// descriptor, and the writer behind it where one is
+/// retained - depth and stencil addresses, extent,
+/// stride, guest format and layout - or that none is,
+/// which is itself the refusal's cause. Formatted only
+/// where a refusal's dedup key is new.
+pub(super) fn mixed_plane_detail(texture: &GxmTexture, range: u64, writers: &[ByteWriter]) -> String {
+    let mut named: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for writer in writers {
+        let ByteWriter::Plane {
+            ranges,
+            writer: plane,
+        } = writer
+        else {
+            continue;
+        };
+        for &(addr, bytes) in ranges {
+            if !ranges_overlap(texture.data_addr, range, addr, bytes)
+                || !descriptor_tight_intersects_range(texture, addr, bytes)
+            {
+                continue;
+            }
+            total += 1;
+            if named.len() < 4 {
+                let writer = match plane {
+                    Some(plane) => format!(
+                        "writer depth {:#x} stencil {:#x} {}x{} stride {} format {:#x} layout {:?}",
+                        plane.depth_addr,
+                        plane.stencil_addr,
+                        plane.width,
+                        plane.height,
+                        plane.stride_samples,
+                        plane.guest_format,
+                        plane.layout
+                    ),
+                    None => "writer none".to_string(),
+                };
+                named.push(format!(
+                    "[range {:#x}+{} delta {} {}]",
+                    addr,
+                    bytes,
+                    i64::from(texture.data_addr) - i64::from(addr),
+                    writer
+                ));
+            }
+        }
+    }
+    format!("planes {total} [{}]", named.join(" "))
+}
+
+/// Name a mixed depth overlap refusal whole: the
+/// descriptor, and every plane range its tight rows
+/// cross. The dedup key carries the first crossing
+/// range's size and whether a writer is retained, so
+/// an injectable crossing and an unretained one log
+/// apart; addresses ride the detail alone.
+fn note_mixed_depth_overlap(texture: &GxmTexture, range: u64, writers: &[ByteWriter]) {
+    let first = writers.iter().find_map(|writer| match writer {
+        ByteWriter::Plane {
+            ranges,
+            writer: plane,
+        } => ranges
+            .iter()
+            .find(|&&(addr, bytes)| {
+                ranges_overlap(texture.data_addr, range, addr, bytes)
+                    && descriptor_tight_intersects_range(texture, addr, bytes)
+            })
+            .map(|&(_, bytes)| (bytes, plane.is_some())),
+        ByteWriter::Colour(_) => None,
+    });
+    let (plane_bytes, injectable) = first.unwrap_or((0, false));
+    note_texture_refusal_keyed(
+        format!(
+            "mixed depth overlap tex [{}] plane-bytes {} injectable {}",
+            texture_shape_key(texture),
+            plane_bytes,
+            injectable
+        ),
+        || {
+            format!(
+                "mixed depth overlap tex {:#x} {}x{} format {:#x} row {} unwritten {} writers {} {}",
+                texture.data_addr,
+                texture.width,
+                texture.height,
+                texture.base_format,
+                texture.row_bytes,
+                texture.guest_bytes_unwritten,
+                writers.len(),
+                mixed_plane_detail(texture, range, writers)
+            )
+        },
+    );
+}
+
 /// A pass the chain cannot skip exactly, in detail, once
 /// per distinct shape: its class, draw and effective-draw
 /// counts, the depth hand-off it names, and its target
@@ -700,46 +847,119 @@ fn seed_need(target: &RttTarget, earlier: &[(TargetSurface, bool)]) -> SeedNeed 
         .iter()
         .rposition(|(surface, standing)| *standing && exact_identity(*surface, target));
     let mut need = SeedNeed::None;
-    for (at, (surface, standing)) in earlier.iter().enumerate() {
-        if *standing && exact_identity(*surface, target) {
-            continue;
-        }
-        if latest_exact.is_some_and(|exact| at < exact) {
-            continue;
-        }
-        // Tight rows sit inside priced ranges, so a
-        // priced miss is a tight miss without walking
-        // rows: the steady pass pays the cheap test.
-        if !ranges_overlap(
-            target.data_addr,
-            target_bytes(target),
-            surface.addr,
-            surface_bytes(
-                surface.stride_px,
-                surface.width,
-                surface.height,
-                surface.format,
-            ),
-        ) {
-            continue;
-        }
-        if !surface_tight_intersects_descriptor(&tight, surface) {
-            continue;
-        }
-        let (stored_width, stored_height) = stored_extent(target);
-        let reformat = surface.addr == target.data_addr
-            && surface.width == stored_width
-            && surface.height == stored_height
-            && surface.stride_px == target.stride_px;
-        if reformat {
-            if need == SeedNeed::None {
-                need = SeedNeed::Exempt;
+    for at in 0..earlier.len() {
+        match seed_writer(target, earlier, at, &tight, latest_exact) {
+            Some(true) => {
+                if need == SeedNeed::None {
+                    need = SeedNeed::Exempt;
+                }
             }
-        } else {
-            return SeedNeed::Required;
+            Some(false) => return SeedNeed::Required,
+            None => {}
         }
     }
     need
+}
+
+/// Whether the earlier surface at `at` wrote into the
+/// target's tight rows on the seed judgement's terms -
+/// `Some(reformat)` where it did, the same-extent
+/// reformat marked - or `None` where the exact image
+/// already holds it or its rows never touch. Shared by
+/// the judgement and the detail that names its
+/// claimers, so the log cannot name a writer the
+/// judgement did not read.
+fn seed_writer(
+    target: &RttTarget,
+    earlier: &[(TargetSurface, bool)],
+    at: usize,
+    tight: &GxmTexture,
+    latest_exact: Option<usize>,
+) -> Option<bool> {
+    let (surface, standing) = &earlier[at];
+    if *standing && exact_identity(*surface, target) {
+        return None;
+    }
+    if latest_exact.is_some_and(|exact| at < exact) {
+        return None;
+    }
+    // Tight rows sit inside priced ranges, so a
+    // priced miss is a tight miss without walking
+    // rows: the steady pass pays the cheap test.
+    if !ranges_overlap(
+        target.data_addr,
+        target_bytes(target),
+        surface.addr,
+        surface_bytes(
+            surface.stride_px,
+            surface.width,
+            surface.height,
+            surface.format,
+        ),
+    ) {
+        return None;
+    }
+    if !surface_tight_intersects_descriptor(tight, surface) {
+        return None;
+    }
+    let (stored_width, stored_height) = stored_extent(target);
+    Some(
+        surface.addr == target.data_addr
+            && surface.width == stored_width
+            && surface.height == stored_height
+            && surface.stride_px == target.stride_px,
+    )
+}
+
+/// The earlier surfaces that wrote into the target's
+/// tight rows, in detail: each whole with its standing,
+/// its delta from the target, and whether it is the
+/// exempt reformat - the claimers a seed refusal used
+/// to leave unnamed beside the later target alone.
+/// Formatted only where a log line is actually taken.
+pub(super) fn seed_claimer_detail(
+    target: &RttTarget,
+    earlier: &[(TargetSurface, bool)],
+) -> String {
+    let tight = target_tight_descriptor(target);
+    let latest_exact = earlier
+        .iter()
+        .rposition(|(surface, standing)| *standing && exact_identity(*surface, target));
+    let mut named: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for at in 0..earlier.len() {
+        let Some(reformat) = seed_writer(target, earlier, at, &tight, latest_exact) else {
+            continue;
+        };
+        total += 1;
+        if named.len() < 4 {
+            let (surface, standing) = &earlier[at];
+            named.push(format!(
+                "[{} standing {} delta {} reformat {}]",
+                surface_detail(surface),
+                standing,
+                i64::from(target.data_addr) - i64::from(surface.addr),
+                reformat
+            ));
+        }
+    }
+    format!("claimers {total} [{}]", named.join(" "))
+}
+
+/// The standing overlay a seed would compose from, in
+/// detail, for the same log lines.
+pub(super) fn standing_detail(earlier: &[(TargetSurface, bool)]) -> String {
+    let standing: Vec<String> = earlier
+        .iter()
+        .filter(|(_, standing)| *standing)
+        .take(4)
+        .map(|(surface, _)| surface_detail(surface))
+        .collect();
+    format!(
+        "standing {} [{}]",
+        earlier.iter().filter(|(_, standing)| *standing).count(),
+        standing.join(" ")
+    )
 }
 
 /// What the overlap seed concluded: no seed owed, the
@@ -783,18 +1003,18 @@ pub(super) fn overlap_seed(
     if need != SeedNeed::Required {
         return Ok(OverlapSeed::NotNeeded);
     }
-    let standing_count = live.iter().filter(|slot| slot.standing).count();
     // One line a class a process, on a bit: the seeded
     // path is eligible and steady, so it formats and
     // locks nothing after the first.
     let unavailable = |bit: u32, class: &'static str| {
         note_once_bit(bit, || {
             format!(
-                "overlay seed unavailable class {} need {:?} target [{}] standing {}",
+                "overlay seed unavailable class {} need {:?} target [{}] {} {}",
                 class,
                 need,
                 target_shape(target),
-                standing_count
+                seed_claimer_detail(target, &earlier),
+                standing_detail(&earlier)
             )
         });
         OverlapSeed::Refused
@@ -837,10 +1057,11 @@ pub(super) fn overlap_seed(
     };
     note_once_bit(0, || {
         format!(
-            "overlay seed need {:?} target [{}] standing {}",
+            "overlay seed need {:?} target [{}] {} {}",
             need,
             target_shape(target),
-            standing_surfaces.len()
+            seed_claimer_detail(target, &earlier),
+            standing_detail(&earlier)
         )
     });
     Ok(OverlapSeed::Bytes(bytes.into()))
@@ -1873,15 +2094,40 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                 .join(" ")
                         ),
                         || {
+                            // The surfaces its tight rows
+                            // touch, whole with their
+                            // deltas, and the claiming
+                            // surface where one prices it:
+                            // the colour the plane reading
+                            // would have overwritten.
+                            let touching: Vec<String> = standing_surfaces
+                                .iter()
+                                .filter(|surface| {
+                                    surface_tight_intersects_descriptor(tex, surface)
+                                })
+                                .map(|surface| {
+                                    format!(
+                                        "[{} delta {}]",
+                                        surface_detail(surface),
+                                        i64::from(tex.data_addr) - i64::from(surface.addr)
+                                    )
+                                })
+                                .collect();
+                            let claiming = claiming.map_or_else(
+                                || "none".to_string(),
+                                |index| surface_detail(&live[index].surface),
+                            );
                             format!(
-                                "plane-shaped colour tex {:#x} {}x{} format {:#x} swizzle {:#x} row {} unwritten {}",
+                                "plane-shaped colour tex {:#x} {}x{} format {:#x} swizzle {:#x} row {} unwritten {} claiming {} touching [{}]",
                                 tex.data_addr,
                                 tex.width,
                                 tex.height,
                                 tex.base_format,
                                 tex.swizzle,
                                 tex.row_bytes,
-                                tex.guest_bytes_unwritten
+                                tex.guest_bytes_unwritten,
+                                claiming,
+                                touching.join(" ")
                             )
                         },
                     );
@@ -1950,21 +2196,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 // surfaces alone would ignore the byte the
                 // plane wrote last.
                 if plane_intersects && mixed.is_none() && (!plane_shaped || at_live_base) {
-                    note_texture_refusal_keyed(
-                        format!("mixed depth overlap tex [{}]", texture_shape_key(tex)),
-                        || {
-                            format!(
-                                "mixed depth overlap tex {:#x} {}x{} format {:#x} row {} unwritten {} writers {}",
-                                tex.data_addr,
-                                tex.width,
-                                tex.height,
-                                tex.base_format,
-                                tex.row_bytes,
-                                tex.guest_bytes_unwritten,
-                                writers.len()
-                            )
-                        },
-                    );
+                    note_mixed_depth_overlap(tex, range, writers);
                     return refuse(IneligibleReason::Texture);
                 }
                 // Direct binding is the first answer, over
@@ -2164,6 +2396,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                             && live[index].cpu.is_none()
                             && let Some(gpu) = live[index].gpu
                         {
+                            claimed.split.mat_live += 1;
                             live[index].cpu = Some(materialize(gpu)?);
                         }
                     }
@@ -2215,6 +2448,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                             if missing.is_empty() {
                                 continue;
                             }
+                            claimed.split.mat_plane += 1;
                             let Some(crossed) = plane_bytes(&PlaneRequest {
                                 writer: &writer,
                                 ranges: &missing,
@@ -2230,31 +2464,71 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                 None => plane_cache.push((writer, crossed)),
                             }
                         }
-                        mixed_overlay_sample_bytes(tex, &surfaces, plan, &plane_cache)
+                        let recon_started = std::time::Instant::now();
+                        let bytes =
+                            mixed_overlay_sample_bytes(tex, &surfaces, plan, &plane_cache);
+                        claimed.split.recon += recon_started.elapsed();
+                        bytes
                     } else {
-                        overlay_sample_bytes(tex, &surfaces)
+                        let recon_started = std::time::Instant::now();
+                        let bytes = overlay_sample_bytes(tex, &surfaces);
+                        claimed.split.recon += recon_started.elapsed();
+                        bytes
                     }
                 } else {
                     None
                 };
                 // Claims no standing answer spelled: a
+                // plane-shaped descriptor a standing
+                // surface prices away from its base, a
                 // superseded colour surface, or an earlier
                 // plane at its priced range. Either refuses
                 // below rather than binding the guest bytes
                 // the earlier render replaced, an exact
-                // depth sample alone excepted.
-                let unanswered_claim = overlay.is_none()
-                    && !depth_exact
-                    && ((claiming.is_some() && plane_shaped && !at_live_base)
-                        || (claiming.is_none()
-                        && live.iter().any(|slot| {
-                            !slot.standing && overlaps(tex.data_addr, range, &slot.surface)
-                        }))
-                        || earlier_planes.iter().any(|plane| {
-                            plane.ranges.iter().any(|&(addr, bytes)| {
-                                ranges_overlap(tex.data_addr, range, addr, bytes)
+                // depth sample alone excepted. The claim
+                // keeps its kind and claimer's shape for
+                // the refusal's dedup key: folded into one
+                // count, the three read as one refusal and
+                // no log could say which surface to answer.
+                // Kind and claimer by index, formatted
+                // only where the refusal below is taken:
+                // a retained answer may still serve this
+                // binding, and the steady scan allocates
+                // nothing for a claim it never names.
+                enum EarlierClaim {
+                    StandingPlaneShaped(usize),
+                    SupersededColour(usize),
+                    EarlierPlane(usize, u64),
+                }
+                let unanswered_claim: Option<EarlierClaim> =
+                    if overlay.is_none() && !depth_exact {
+                        if plane_shaped
+                            && !at_live_base
+                            && let Some(index) = claiming
+                        {
+                            Some(EarlierClaim::StandingPlaneShaped(index))
+                        } else if claiming.is_none()
+                            && let Some((index, _)) =
+                                live.iter().enumerate().rev().find(|(_, slot)| {
+                                    !slot.standing
+                                        && overlaps(tex.data_addr, range, &slot.surface)
+                                })
+                        {
+                            Some(EarlierClaim::SupersededColour(index))
+                        } else {
+                            earlier_planes.iter().enumerate().find_map(|(at, plane)| {
+                                plane
+                                    .ranges
+                                    .iter()
+                                    .find(|&&(addr, bytes)| {
+                                        ranges_overlap(tex.data_addr, range, addr, bytes)
+                                    })
+                                    .map(|&(_, bytes)| EarlierClaim::EarlierPlane(at, bytes))
                             })
-                        }));
+                        }
+                    } else {
+                        None
+                    };
                 // The bind a retained direct or conversion
                 // pushes inside the match, for the memo.
                 let mut final_bind: Option<SampleBind> = None;
@@ -2262,6 +2536,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 let action = match overlay {
                     Some(bytes) => {
                         final_claimed = true;
+                        claimed.split.cpu_distinct += 1;
                         let bytes = Texels::ready(bytes);
                         overlay_memo.insert(overlay_key(false, tex), bytes.clone());
                         Action::Cpu(bytes)
@@ -2277,21 +2552,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     None if (!plane_shaped || at_live_base)
                         && (mixed_cpu || (plane_intersects && mixed.is_none())) =>
                     {
-                        note_texture_refusal_keyed(
-                            format!("mixed depth overlap tex [{}]", texture_shape_key(tex)),
-                            || {
-                                format!(
-                                    "mixed depth overlap tex {:#x} {}x{} format {:#x} row {} unwritten {} writers {}",
-                                    tex.data_addr,
-                                    tex.width,
-                                    tex.height,
-                                    tex.base_format,
-                                    tex.row_bytes,
-                                    tex.guest_bytes_unwritten,
-                                    writers.len()
-                                )
-                            },
-                        );
+                        note_mixed_depth_overlap(tex, range, writers);
                         return refuse(IneligibleReason::Texture);
                     }
                     // A claimed descriptor no exact answer
@@ -2350,25 +2611,138 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         );
                         return refuse(IneligibleReason::Texture);
                     }
-                    None if unanswered_claim => {
+                    None if unanswered_claim.is_some() => {
+                        let (kind, claimer_shape) = match unanswered_claim.expect("guard checked")
+                        {
+                            EarlierClaim::StandingPlaneShaped(index) => (
+                                "standing-plane-shaped",
+                                surface_shape_key(&live[index].surface),
+                            ),
+                            EarlierClaim::SupersededColour(index) => {
+                                ("superseded-colour", surface_shape_key(&live[index].surface))
+                            }
+                            EarlierClaim::EarlierPlane(at, bytes) => {
+                                let plane = &earlier_planes[at];
+                                (
+                                    "earlier-plane",
+                                    format!(
+                                        "{}x{} scale {}x{} range-bytes {}",
+                                        plane.width, plane.height, plane.scale_x, plane.scale_y,
+                                        bytes
+                                    ),
+                                )
+                            }
+                        };
                         note_texture_refusal_keyed(
                             format!(
-                                "earlier claim inexact tex [{}] standing {} live {} planes {}",
+                                "earlier claim inexact kind {} tex [{}] claimer [{}] standing {} live {} planes {}",
+                                kind,
                                 texture_shape_key(tex),
+                                claimer_shape,
                                 standing.len(),
                                 live.len(),
                                 earlier_planes.len()
                             ),
                             || {
+                                // Every claimer, not only
+                                // the kind the key names:
+                                // a descriptor two claims
+                                // cross refuses for both,
+                                // and answering one alone
+                                // would leave the other.
+                                let standing_claim = if plane_shaped && !at_live_base {
+                                    claiming.map_or_else(
+                                        || "none".to_string(),
+                                        |index| {
+                                            let surface = live[index].surface;
+                                            format!(
+                                                "[{} delta {}]",
+                                                surface_detail(&surface),
+                                                i64::from(tex.data_addr)
+                                                    - i64::from(surface.addr)
+                                            )
+                                        },
+                                    )
+                                } else {
+                                    "none".to_string()
+                                };
+                                let superseded: Vec<String> = live
+                                    .iter()
+                                    .filter(|slot| {
+                                        !slot.standing
+                                            && overlaps(
+                                                tex.data_addr,
+                                                range,
+                                                &slot.surface,
+                                            )
+                                    })
+                                    .take(4)
+                                    .map(|slot| {
+                                        format!(
+                                            "[{} delta {}]",
+                                            surface_detail(&slot.surface),
+                                            i64::from(tex.data_addr)
+                                                - i64::from(slot.surface.addr)
+                                        )
+                                    })
+                                    .collect();
+                                let superseded_total = live
+                                    .iter()
+                                    .filter(|slot| {
+                                        !slot.standing
+                                            && overlaps(
+                                                tex.data_addr,
+                                                range,
+                                                &slot.surface,
+                                            )
+                                    })
+                                    .count();
+                                let mut planes: Vec<String> = Vec::new();
+                                let mut planes_total = 0usize;
+                                for plane in earlier_planes {
+                                    for &(addr, bytes) in &plane.ranges {
+                                        if !ranges_overlap(
+                                            tex.data_addr,
+                                            range,
+                                            addr,
+                                            bytes,
+                                        ) {
+                                            continue;
+                                        }
+                                        planes_total += 1;
+                                        if planes.len() < 4 {
+                                            planes.push(format!(
+                                                "[range {:#x}+{} delta {} depth {:#x} stencil {:#x} colour {:#x} {}x{} scale {}x{}]",
+                                                addr,
+                                                bytes,
+                                                i64::from(tex.data_addr)
+                                                    - i64::from(addr),
+                                                plane.depth_addr,
+                                                plane.stencil_addr,
+                                                plane.colour_addr,
+                                                plane.width,
+                                                plane.height,
+                                                plane.scale_x,
+                                                plane.scale_y
+                                            ));
+                                        }
+                                    }
+                                }
                                 format!(
-                                    "earlier claim inexact tex {:#x} {}x{} format {:#x} swizzle {:#x} row {} unwritten {}",
+                                    "earlier claim inexact kind {} tex {:#x} {}x{} format {:#x} swizzle {:#x} row {} unwritten {} standing-plane-shaped {} superseded-colour {} [{}] earlier-plane {} [{}]",
+                                    kind,
                                     tex.data_addr,
                                     tex.width,
                                     tex.height,
                                     tex.base_format,
                                     tex.swizzle,
                                     tex.row_bytes,
-                                    tex.guest_bytes_unwritten
+                                    tex.guest_bytes_unwritten,
+                                    standing_claim,
+                                    superseded_total,
+                                    superseded.join(" "),
+                                    planes_total,
+                                    planes.join(" ")
                                 )
                             },
                         );
@@ -2491,6 +2865,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                         if entry.cpu.is_none()
                                             && let Some(gpu) = entry.reference(*key)
                                         {
+                                            claimed.split.mat_retained += 1;
                                             entry.cpu = Some(materialize(gpu)?);
                                         }
                                     }
@@ -2511,8 +2886,12 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                         )
                                     })
                                     .collect();
-                                match overlay_sample_bytes(tex, &surfaces) {
+                                let recon_started = std::time::Instant::now();
+                                let reconstructed = overlay_sample_bytes(tex, &surfaces);
+                                claimed.split.recon += recon_started.elapsed();
+                                match reconstructed {
                                     Some(bytes) => {
+                                        claimed.split.cpu_distinct += 1;
                                         let bytes = Texels::ready(bytes);
                                         overlay_memo.insert(overlay_key(true, tex), bytes.clone());
                                         Action::Cpu(bytes)
@@ -2610,15 +2989,80 @@ pub(super) fn substitute_rendered_with_specs<'a>(
         });
         if depth_overlap || colour_overlap {
             let class = if depth_overlap { "depth" } else { "colour" };
+            // Both claim families count into the key: a
+            // window crossing a plane and a colour
+            // surface refuses for both, and the class
+            // alone named only the first.
+            let depth_claims = earlier_planes
+                .iter()
+                .flat_map(|plane| plane.ranges.iter())
+                .filter(|&&(addr, bytes)| window_overlaps(window, addr, bytes))
+                .count();
+            let colour_claims = live
+                .iter()
+                .filter(|slot| {
+                    !vitars_platform::gpu::raw64_color_format(slot.surface.format)
+                        && overlaps(window.0, window.1.len() as u64, &slot.surface)
+                })
+                .count();
             note_refusal_keyed(
                 IneligibleReason::MemoryWindow,
-                format!("chain window overlaps earlier {class} surface"),
+                format!(
+                    "chain window overlaps earlier {class} surface len {} depth-claims {} colour-claims {}",
+                    window.1.len(),
+                    depth_claims,
+                    colour_claims
+                ),
                 || {
+                    let mut planes: Vec<String> = Vec::new();
+                    for plane in earlier_planes {
+                        for &(addr, bytes) in &plane.ranges {
+                            if window_overlaps(window, addr, bytes) && planes.len() < 4 {
+                                planes.push(format!(
+                                    "[range {:#x}+{} delta {} depth {:#x} stencil {:#x} colour {:#x} {}x{} scale {}x{}]",
+                                    addr,
+                                    bytes,
+                                    i64::from(window.0) - i64::from(addr),
+                                    plane.depth_addr,
+                                    plane.stencil_addr,
+                                    plane.colour_addr,
+                                    plane.width,
+                                    plane.height,
+                                    plane.scale_x,
+                                    plane.scale_y
+                                ));
+                            }
+                        }
+                    }
+                    let colour: Vec<String> = live
+                        .iter()
+                        .filter(|slot| {
+                            !vitars_platform::gpu::raw64_color_format(slot.surface.format)
+                                && overlaps(
+                                    window.0,
+                                    window.1.len() as u64,
+                                    &slot.surface,
+                                )
+                        })
+                        .take(4)
+                        .map(|slot| {
+                            format!(
+                                "[{} standing {} delta {}]",
+                                surface_detail(&slot.surface),
+                                slot.standing,
+                                i64::from(window.0) - i64::from(slot.surface.addr)
+                            )
+                        })
+                        .collect();
                     format!(
-                        "chain window {:#x}+{} overlaps earlier {} surface",
+                        "chain window {:#x}+{} overlaps earlier {} surface depth-claims {} [{}] colour-claims {} [{}]",
                         window.0,
                         window.1.len(),
-                        class
+                        class,
+                        depth_claims,
+                        planes.join(" "),
+                        colour_claims,
+                        colour.join(" ")
                     )
                 },
             );
@@ -2628,6 +3072,12 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     if !clone_needed {
         return Ok((std::borrow::Cow::Borrowed(scene), direct, claimed));
     }
+    // The clone the CPU actions force, timed in segments
+    // around the window materialisations inside it: their
+    // fence wait is the caller's mat-wait, and counting
+    // it here too would double it in the split.
+    claimed.split.clone_draws += scene.draws.len() as u64;
+    let mut clone_started = std::time::Instant::now();
     let action_index: std::collections::HashMap<(usize, bool, usize), &Action> = actions
         .iter()
         .map(|(draw_at, vertex_at, binding_at, action)| {
@@ -2699,7 +3149,11 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                             )
                         },
                     );
-                    live[index].cpu = Some(materialize(gpu)?);
+                    claimed.split.mat_window += 1;
+                    claimed.split.clone += clone_started.elapsed();
+                    let materialised = materialize(gpu);
+                    clone_started = std::time::Instant::now();
+                    live[index].cpu = Some(materialised?);
                 }
                 if let Some(cpu) = &live[index].cpu {
                     fill_window_from_raw(
@@ -2751,6 +3205,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
             }
         }
     }
+    claimed.split.clone += clone_started.elapsed();
     Ok((std::borrow::Cow::Owned(scene), direct, claimed))
 }
 

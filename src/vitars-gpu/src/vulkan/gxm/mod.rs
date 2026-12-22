@@ -513,6 +513,19 @@ struct ChainTiming {
     // steady chain never drains mid-frame, and the log
     // proves it instead of assuming it.
     substitute: std::time::Duration,
+    // Substitution's split, as `PendingTiming` spells
+    // it: wait, reconstruction, clone, and the counts
+    // and materialisation sites behind them.
+    substitute_mat_wait: std::time::Duration,
+    substitute_recon: std::time::Duration,
+    substitute_clone: std::time::Duration,
+    cpu_distinct: u64,
+    clone_draws: u64,
+    mat_live: u64,
+    mat_retained: u64,
+    mat_window: u64,
+    mat_plane: u64,
+    mat_seed: u64,
     plan: std::time::Duration,
     plan_pipeline: std::time::Duration,
     plan_geometry: std::time::Duration,

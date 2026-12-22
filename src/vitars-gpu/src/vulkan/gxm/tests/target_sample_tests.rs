@@ -1856,6 +1856,7 @@ fn claimed_memo_counts_claimed_bindings() {
         Ok(ClaimedStats {
             claimed_bindings: 8,
             distinct_claimed: 1,
+            ..Default::default()
         })
     );
     // The same Arc in a later scene is served against
@@ -1867,6 +1868,7 @@ fn claimed_memo_counts_claimed_bindings() {
         Ok(ClaimedStats {
             claimed_bindings: 16,
             distinct_claimed: 2,
+            ..Default::default()
         })
     );
     // A second Arc spelling the same descriptor is its own
@@ -1880,6 +1882,7 @@ fn claimed_memo_counts_claimed_bindings() {
         Ok(ClaimedStats {
             claimed_bindings: 8,
             distinct_claimed: 2,
+            ..Default::default()
         })
     );
     // A texture no earlier surface claims counts neither.
@@ -1898,6 +1901,69 @@ fn claimed_memo_counts_claimed_bindings() {
         chain_verdict_counted(&[first, reader(0x3000, vec![bound_draw; 8])]),
         Err(IneligibleReason::Texture)
     );
+}
+
+/// A folded refusal's detail names its claimer whole:
+/// the seed's tight writer with address, standing and
+/// delta beside the later target, and the mixed
+/// overlap's plane range and writer beside the
+/// descriptor. Counts alone left both unnamed.
+#[test]
+fn refusal_details_name_their_claimers() {
+    let target = RttTarget {
+        data_addr: 0x2000,
+        width: 8,
+        height: 4,
+        format: 0,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: 8,
+    };
+    let writer = TargetSurface {
+        addr: 0x1f80,
+        width: 8,
+        height: 8,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
+    };
+    // The writer's rows run through the target's: a
+    // required seed's claimer, standing, delta named.
+    let detail = seed_claimer_detail(&target, &[(writer, true)]);
+    assert!(detail.contains("claimers 1"), "{detail}");
+    assert!(detail.contains("0x1f80"), "{detail}");
+    assert!(detail.contains("standing true"), "{detail}");
+    assert!(detail.contains("delta 128"), "{detail}");
+    let standing = standing_detail(&[(writer, true), (writer, false)]);
+    assert!(standing.contains("standing 1"), "{standing}");
+    assert!(standing.contains("0x1f80"), "{standing}");
+
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x3000;
+    tex.width = 8;
+    tex.height = 4;
+    tex.base_format = 0x0c;
+    tex.row_bytes = 32;
+    let writers = [ByteWriter::Plane {
+        ranges: [(0x3000, 128), (0, 0)],
+        writer: Some(PlaneWriter {
+            depth_addr: 0x3000,
+            stencil_addr: 0x4000,
+            width: 8,
+            height: 4,
+            stride_samples: 8,
+            guest_format: 0x0244_4000,
+            layout: PlaneLayout::Linear,
+        }),
+    }];
+    let detail = mixed_plane_detail(tex, 128, &writers);
+    assert!(detail.contains("planes 1"), "{detail}");
+    assert!(detail.contains("range 0x3000+128"), "{detail}");
+    assert!(detail.contains("delta 0"), "{detail}");
+    assert!(detail.contains("depth 0x3000"), "{detail}");
+    assert!(detail.contains("stencil 0x4000"), "{detail}");
 }
 
 /// The logged sub-rectangle: a 128x64 F11F11F10 descriptor

@@ -164,6 +164,7 @@ fn bench_measured_chain_substitute() {
             ClaimedStats {
                 claimed_bindings: 123,
                 distinct_claimed: 32,
+                ..Default::default()
             }
         );
         assert_eq!(kinds, [71, 52, 0], "direct, convert, earlier binds");
