@@ -768,6 +768,11 @@ impl Gfx {
                     last_wait: std::time::Duration::ZERO,
                     pending_head: std::time::Duration::ZERO,
                     pending_join_wait: std::time::Duration::ZERO,
+                    outcomes: PresentOutcomes::default(),
+                    last_source_addr: 0,
+                    picture_since: None,
+                    panel_has_picture: false,
+                    retained_no_picture_logged: false,
                 })))
             }
             BackendChoice::WgpuFallback => {
@@ -1258,6 +1263,36 @@ pub(crate) struct VulkanGfx {
     /// present's parts so no serial time is counted nowhere.
     pending_head: std::time::Duration,
     pending_join_wait: std::time::Duration,
+    /// Per-present quad outcomes since the last timing
+    /// line: what actually reached the panel, and every
+    /// swapchain recreation with its reason, so an
+    /// alternating black frame names its mechanism in
+    /// the timing window instead of hiding between the
+    /// presented count and the picture.
+    outcomes: PresentOutcomes,
+    /// Guest address of the surface the retained picture
+    /// came from, and when that picture was taken: a
+    /// retained re-present names its source and age.
+    last_source_addr: u32,
+    picture_since: Option<Instant>,
+    /// A picture has reached the panel through this
+    /// backend: a retained present with no picture left
+    /// must leave it there, never clear over it.
+    panel_has_picture: bool,
+    retained_no_picture_logged: bool,
+}
+
+/// Quad outcomes counted between timing lines.
+#[derive(Clone, Copy, Default)]
+struct PresentOutcomes {
+    quads: u32,
+    presented: u32,
+    suboptimal: u32,
+    out_of_date: u32,
+    recreate_suboptimal: u32,
+    recreate_out_of_date: u32,
+    clear: u32,
+    retained_no_picture: u32,
 }
 
 // SAFETY: same as WgpuGfx - the window pointer and the presentation are
@@ -1440,6 +1475,47 @@ impl VulkanGfx {
         }
         if path != FramePath::Retained {
             self.picture_seq = self.picture_seq.wrapping_add(1);
+            self.last_source_addr = cpu_frame.map_or_else(
+                || {
+                    scenes
+                        .last()
+                        .and_then(|scene| scene.color.as_ref())
+                        .map_or(0, |color| color.data_addr)
+                },
+                |frame| frame.base,
+            );
+            self.picture_since = Some(Instant::now());
+        }
+        if retained_would_clear_black(
+            path,
+            self.last_image.is_some(),
+            self.last_picture.is_some(),
+            self.panel_has_picture,
+        ) {
+            // The held finish retired the retained image
+            // and no CPU picture stands behind it: the
+            // quad would present a black clear over the
+            // picture already on the panel. Leave the
+            // panel alone until a fresh frame lands.
+            self.outcomes.retained_no_picture += 1;
+            if !self.retained_no_picture_logged {
+                self.retained_no_picture_logged = true;
+                tracing::warn!(
+                    target: "vitars::gxm",
+                    "retained present has no picture left (source {:#x} seq {}); \
+                     leaving the panel picture instead of clearing black",
+                    self.last_source_addr,
+                    self.picture_seq
+                );
+            }
+            let parts = PresentParts {
+                head: std::mem::take(&mut self.pending_head),
+                join_wait: std::mem::take(&mut self.pending_join_wait),
+                retained_skipped: true,
+                ..Default::default()
+            };
+            self.note_timing(parts);
+            return Ok(true);
         }
         let present_started = Instant::now();
         self.present_quad()?;
@@ -1673,39 +1749,49 @@ impl VulkanGfx {
         }
     }
 
-    /// Present the retained picture as a quad, recreating an
-    /// out-of-date swapchain once. True when a picture reached
-    /// the panel.
+    /// Present the retained picture as a quad, recreating a
+    /// suboptimal or out-of-date swapchain once and
+    /// re-presenting the same picture on it. True when a
+    /// picture reached the panel and stayed there: a
+    /// recreation blanks the panel until something presents
+    /// on the new swapchain, so ending a present on the
+    /// recreation itself leaves black until the next frame,
+    /// however long the guest takes to make one.
     fn present_quad(&mut self) -> Result<bool, String> {
-        // Out of date presented nothing: recreate at the reported
-        // size and retry once, like the wgpu acquire recovery. A
-        // second out-of-date skips the frame; the next present
-        // retries.
         let mut presented = false;
         for attempt in 0..2 {
-            let outcome = match self.present_once() {
-                Ok(outcome) => outcome,
+            let (outcome, source) = match self.present_once() {
+                Ok(done) => done,
                 Err(why) => {
                     self.presented = None;
                     return Err(why);
                 }
             };
+            self.outcomes.quads += 1;
+            if source == QuadSource::Clear {
+                self.outcomes.clear += 1;
+            }
             match outcome {
-                PresentOutcome::Presented => {
-                    presented = true;
+                PresentOutcome::Presented => self.outcomes.presented += 1,
+                PresentOutcome::Suboptimal => self.outcomes.suboptimal += 1,
+                PresentOutcome::OutOfDate => self.outcomes.out_of_date += 1,
+            }
+            match quad_step(outcome, attempt) {
+                QuadStep::Done(done) => {
+                    presented = done;
                     break;
                 }
-                PresentOutcome::Suboptimal => {
+                QuadStep::RecreateRetry => {
+                    match outcome {
+                        PresentOutcome::Suboptimal => self.outcomes.recreate_suboptimal += 1,
+                        _ => self.outcomes.recreate_out_of_date += 1,
+                    }
                     self.recreate()?;
-                    // The new swapchain has presented nothing yet.
-                    presented = false;
-                    break;
                 }
-                PresentOutcome::OutOfDate if attempt == 0 => self.recreate()?,
-                PresentOutcome::OutOfDate => break,
             }
         }
         if presented {
+            self.panel_has_picture = true;
             self.presented =
                 Some((self.picture_seq, self.width, self.height, self.scaling));
         } else {
@@ -1769,6 +1855,11 @@ impl VulkanGfx {
             .elapsed()
             .saturating_sub(self.last_build + self.last_draw);
         self.picture_seq = self.picture_seq.wrapping_add(1);
+        self.last_source_addr = scenes
+            .last()
+            .and_then(|scene| scene.color.as_ref())
+            .map_or(0, |color| color.data_addr);
+        self.picture_since = Some(Instant::now());
         let present_started = Instant::now();
         self.present_quad()?;
         let parts = PresentParts {
@@ -1788,7 +1879,27 @@ impl VulkanGfx {
 
     fn note_timing(&mut self, parts: PresentParts) {
         if let Some(line) = self.timing.record(parts) {
-            tracing::info!(target: "vitars::gxm", "{line}");
+            let outcomes = std::mem::take(&mut self.outcomes);
+            let age_ms = self
+                .picture_since
+                .map_or(0, |since| since.elapsed().as_millis());
+            tracing::info!(
+                target: "vitars::gxm",
+                "{line}; present-outcomes quad {} presented {} suboptimal {} \
+                 out-of-date {} recreate-suboptimal {} recreate-out-of-date {} \
+                 clear {} retained-no-picture {} src {:#x} seq {} age {}ms",
+                outcomes.quads,
+                outcomes.presented,
+                outcomes.suboptimal,
+                outcomes.out_of_date,
+                outcomes.recreate_suboptimal,
+                outcomes.recreate_out_of_date,
+                outcomes.clear,
+                outcomes.retained_no_picture,
+                self.last_source_addr,
+                self.picture_seq,
+                age_ms
+            );
         }
     }
 
@@ -2153,7 +2264,7 @@ impl VulkanGfx {
             .map_err(|error| format!("Vulkan swapchain recreate failed: {error}"))
     }
 
-    fn present_once(&mut self) -> Result<PresentOutcome, String> {
+    fn present_once(&mut self) -> Result<(PresentOutcome, QuadSource), String> {
         let Some(presentation) = self.presentation.as_mut() else {
             return Err("Vulkan presentation was released".to_string());
         };
@@ -2177,6 +2288,7 @@ impl VulkanGfx {
             let quad = quad_vertices(rect, extent, transform);
             return presentation
                 .present_image(clear, &quad, image)
+                .map(|outcome| (outcome, QuadSource::Image))
                 .map_err(|error| format!("Vulkan final image present failed: {error}"));
         }
         if let Some(cpu) = self.last_picture.as_ref() {
@@ -2190,6 +2302,7 @@ impl VulkanGfx {
                 let quad = quad_vertices(rect, extent, transform);
                 return presentation
                     .present_scene(clear, &quad, dw, dh, &cpu.rgba, Some(self.picture_seq))
+                    .map(|outcome| (outcome, QuadSource::Picture))
                     .map_err(|error| format!("Vulkan CPU frame present failed: {error}"));
             }
             if !self.cpu_warned {
@@ -2202,6 +2315,7 @@ impl VulkanGfx {
         }
         presentation
             .present_clear(clear)
+            .map(|outcome| (outcome, QuadSource::Clear))
             .map_err(|error| format!("Vulkan clear present failed: {error}"))
     }
 }
@@ -2238,6 +2352,59 @@ enum FramePath {
 /// that presents nothing new.
 fn retained_skip_allowed(held_age: Option<std::time::Duration>, owed: bool) -> bool {
     !owed && held_age.is_none_or(|age| age <= std::time::Duration::from_millis(100))
+}
+
+/// What one quad attempt sampled: the drawn final image, a
+/// CPU picture, or nothing - a black clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuadSource {
+    Image,
+    Picture,
+    Clear,
+}
+
+/// How one quad attempt ends the present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuadStep {
+    /// The present ends; the flag says a picture is on the
+    /// panel on the live swapchain.
+    Done(bool),
+    /// Recreate the swapchain and present the same picture
+    /// on it, once.
+    RecreateRetry,
+}
+
+/// One quad outcome's step. Suboptimal presented the
+/// picture, but recreating for it blanks the panel until
+/// the next present on the new swapchain, so the same
+/// picture presents again there instead of the present
+/// ending black; a second suboptimal leaves the picture
+/// standing and the next present retries the recreation.
+/// Out of date presented nothing: recreate and retry once,
+/// then skip the frame with the old picture still up.
+fn quad_step(outcome: PresentOutcome, attempt: u32) -> QuadStep {
+    match outcome {
+        PresentOutcome::Presented => QuadStep::Done(true),
+        PresentOutcome::Suboptimal if attempt == 0 => QuadStep::RecreateRetry,
+        PresentOutcome::Suboptimal => QuadStep::Done(true),
+        PresentOutcome::OutOfDate if attempt == 0 => QuadStep::RecreateRetry,
+        PresentOutcome::OutOfDate => QuadStep::Done(false),
+    }
+}
+
+/// A retained present whose picture is gone - the held
+/// finish retired the final image and no CPU picture
+/// stands behind it - would clear black over the picture
+/// already on the panel. Only that case skips: a fresh
+/// frame's own clear is the guest's picture, and a first
+/// present with nothing up still clears.
+fn retained_would_clear_black(
+    path: FramePath,
+    has_image: bool,
+    has_picture: bool,
+    panel_has_picture: bool,
+) -> bool {
+    path == FramePath::Retained && !has_image && !has_picture && panel_has_picture
 }
 
 fn frame_path(scenes: &[Scene], fresh: bool, cpu_arrived: bool) -> FramePath {
@@ -3110,6 +3277,88 @@ mod tests {
             backend_choice(true, Some(false)), BackendChoice::WgpuFallback
         );
         assert_eq!(backend_choice(true, None), BackendChoice::Wgpu);
+    }
+
+    #[test]
+    fn a_suboptimal_quad_represents_instead_of_ending_black() {
+        // Alternating frames whose every present reports
+        // suboptimal: each present recreates once and
+        // re-presents the same picture, ending with the
+        // picture on the live swapchain, never on the
+        // recreation's blank.
+        for _frame in 0..4 {
+            let mut recreates = 0;
+            let mut presented = false;
+            for attempt in 0..2 {
+                match quad_step(PresentOutcome::Suboptimal, attempt) {
+                    QuadStep::RecreateRetry => recreates += 1,
+                    QuadStep::Done(done) => {
+                        presented = done;
+                        break;
+                    }
+                }
+            }
+            assert!(presented);
+            assert_eq!(recreates, 1);
+        }
+        // Out of date retries once, then skips with the old
+        // picture still up; a clean present is done at once.
+        assert_eq!(
+            quad_step(PresentOutcome::OutOfDate, 0),
+            QuadStep::RecreateRetry
+        );
+        assert_eq!(
+            quad_step(PresentOutcome::OutOfDate, 1),
+            QuadStep::Done(false)
+        );
+        assert_eq!(
+            quad_step(PresentOutcome::Presented, 0),
+            QuadStep::Done(true)
+        );
+    }
+
+    #[test]
+    fn a_retained_present_without_a_picture_never_clears_black() {
+        // The held finish retired the image, no CPU picture
+        // behind it, a picture already on the panel: skip.
+        assert!(retained_would_clear_black(
+            FramePath::Retained,
+            false,
+            false,
+            true
+        ));
+        // A picture in hand presents; nothing up yet clears;
+        // a fresh frame's clear is the guest's own.
+        assert!(!retained_would_clear_black(
+            FramePath::Retained,
+            true,
+            false,
+            true
+        ));
+        assert!(!retained_would_clear_black(
+            FramePath::Retained,
+            false,
+            true,
+            true
+        ));
+        assert!(!retained_would_clear_black(
+            FramePath::Retained,
+            false,
+            false,
+            false
+        ));
+        assert!(!retained_would_clear_black(
+            FramePath::Software,
+            false,
+            false,
+            true
+        ));
+        assert!(!retained_would_clear_black(
+            FramePath::EligibleScenes,
+            false,
+            false,
+            true
+        ));
     }
 
     #[test]
