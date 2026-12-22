@@ -69,7 +69,7 @@ use std::sync::Arc;
 use ash::vk;
 use vitars_platform::gpu::{
     DrawSpace, GxmDraw, GxmTexture, GxpAttr, GxpRecompile, GxpTex, RenderScene, RttTarget,
-    SCE_GXM_VIEWPORT_DISABLED, TexelSeam, Texels,
+    SCE_GXM_VIEWPORT_DISABLED, TexelSeam, Texels, TexelsWeak,
 };
 
 use crate::gpu_state::{self_window_sampling, self_window_scene_start};
@@ -552,6 +552,7 @@ struct ChainTiming {
     texture_upload_bytes: u64,
     texture_promotions: u64,
     texture_evictions: u64,
+    texture_miss_reasons: TextureMissReasons,
 }
 
 /// Draws eligible GXM scenes on direct Vulkan pipelines, keeping the

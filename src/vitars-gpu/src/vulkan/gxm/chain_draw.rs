@@ -110,6 +110,7 @@ impl GxmSceneRenderer {
         // graveyard empties and a full pipeline or sampler
         // cache evicts its coldest here instead of mid-chain.
         self.flush_graveyard();
+        self.state.textures.begin_chain();
         if let Err(error) = self.evict_full_caches(device) {
             self.invalidate_chain(std::slice::from_ref(scene));
             return Err(error);
@@ -729,6 +730,7 @@ impl GxmSceneRenderer {
         // graveyard empties and a full pipeline or sampler
         // cache evicts its coldest here instead of mid-chain.
         self.flush_graveyard();
+        self.state.textures.begin_chain();
         if let Err(error) = self.evict_full_caches(device) {
             self.invalidate_chain(scenes);
             return Err(error);
@@ -903,6 +905,7 @@ impl GxmSceneRenderer {
             self.state.texture_upload_bytes,
             self.state.textures.promotions(),
             self.state.textures.evictions(),
+            self.state.textures.miss_reasons(),
         );
         let created_before = (
             self.state.pipelines_created,
@@ -1387,6 +1390,11 @@ impl GxmSceneRenderer {
                 texture_upload_bytes: self.state.texture_upload_bytes - texture_before.3,
                 promotions_before: texture_before.4,
                 evictions_before: texture_before.5,
+                texture_miss_reasons: self
+                    .state
+                    .textures
+                    .miss_reasons()
+                    .since(texture_before.6),
             },
         }))
     }

@@ -626,6 +626,33 @@ impl Texels {
         std::sync::Arc::ptr_eq(&self.0, &other.0)
             || (self.0.decode_id != 0 && self.0.decode_id == other.0.decode_id)
     }
+
+    /// The builder's decode identity, zero for none: a
+    /// cache that keeps only this can still prove a
+    /// rebuilt decode is the one it uploaded, without
+    /// pinning the decoded bytes beside the GPU image.
+    pub fn decode_id(&self) -> u64 {
+        self.0.decode_id
+    }
+
+    /// A handle that names this decode without keeping
+    /// its bytes alive: the decode cache's own budget
+    /// decides how long the CPU copy stays, and a
+    /// retained GPU image must not silently extend it.
+    pub fn downgrade(&self) -> TexelsWeak {
+        TexelsWeak(std::sync::Arc::downgrade(&self.0))
+    }
+}
+
+/// [`Texels::downgrade`]: upgrades while some owner
+/// still holds the decode, and answers nothing after.
+#[derive(Clone)]
+pub struct TexelsWeak(std::sync::Weak<TexelsInner>);
+
+impl TexelsWeak {
+    pub fn upgrade(&self) -> Option<Texels> {
+        self.0.upgrade().map(Texels)
+    }
 }
 
 impl std::ops::Deref for Texels {

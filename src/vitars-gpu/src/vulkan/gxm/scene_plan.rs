@@ -2483,6 +2483,7 @@ impl GxmSceneRenderer {
             return Err(IneligibleReason::Texture.into());
         }
         self.state.texture_misses += 1;
+        self.state.textures.note_miss(cache_key, &texture.rgba);
         // Name each distinct miss once, under the shared
         // diagnostic cap: address and shape decide churn
         // against genuinely dynamic content, and a title
