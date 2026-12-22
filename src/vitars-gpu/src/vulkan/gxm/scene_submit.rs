@@ -890,11 +890,6 @@ impl GxmSceneRenderer {
             // with the pooled one.
             res.direct_framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
         }
-        let arena_write_started = std::time::Instant::now();
-        if !planned.arena.is_empty() {
-            write_mapped(res.mapped[0], 0, &planned.arena);
-        }
-        let arena_write_time = arena_write_started.elapsed();
         // Texture staging first, then the composition seed: the
         // record step copies it from this offset into the colour
         // target before the load pass begins.
@@ -915,12 +910,22 @@ impl GxmSceneRenderer {
             ColourStart::LoadCpu(pixels) => pixels,
             ColourStart::Clear(_) | ColourStart::LoadGpu(_) => &[],
         };
+        // Every mapped upload copy in one interval - arena,
+        // texture staging and seed - so the split names the
+        // whole host-to-mapping cost a scene pays, not the
+        // arena's share of it. The seed's upscale above is
+        // planning work and stays outside.
+        let arena_write_started = std::time::Instant::now();
+        if !planned.arena.is_empty() {
+            write_mapped(res.mapped[0], 0, &planned.arena);
+        }
         if !planned.staging.is_empty() {
             write_mapped(res.mapped[1], 0, &planned.staging);
         }
         if !seed_bytes.is_empty() {
             write_mapped(res.mapped[1], seed_offset as usize, seed_bytes);
         }
+        let arena_write_time = arena_write_started.elapsed();
         // The readback's own size, whatever scratch the
         // byte-view conversions stage through the same
         // buffer before it: capacity is not length.

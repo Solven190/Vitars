@@ -2262,6 +2262,50 @@ fn rg32_upload_format_spells_half_only_for_unfilterable_linear() {
     assert_eq!(halves, [0x3c00, 0x0000, 0x0000, 0x3c00, 0x3800, 0xb400]);
 }
 
+/// The filled arena reservation the half conversion
+/// stages through: alignment padding zeroed, the filled
+/// bytes exact at the returned offset, the planning budget
+/// refusing whole, and the zeroed reservation beside it
+/// still zero where a writer leaves gaps.
+#[test]
+fn arena_reserve_filled_spells_exact_bytes() {
+    let mut arena = vec![9u8; 3];
+    // SAFETY: the fill writes every byte it is given.
+    let offset = unsafe {
+        arena_reserve_filled(&mut arena, 6, 4, |dst| dst.copy_from_slice(&[1, 2, 3, 4, 5, 6]))
+    }
+    .expect("filled reserve");
+    assert_eq!(offset, 4);
+    assert_eq!(arena, [9, 9, 9, 0, 1, 2, 3, 4, 5, 6]);
+    // A fill over a fresh allocation, grown past capacity.
+    let mut fresh: Vec<u8> = Vec::new();
+    // SAFETY: the fill writes every byte it is given.
+    let offset = unsafe {
+        arena_reserve_filled(&mut fresh, 5, 8, |dst| {
+            for (at, byte) in dst.iter_mut().enumerate() {
+                *byte = at as u8;
+            }
+        })
+    }
+    .expect("fresh filled reserve");
+    assert_eq!(offset, 0);
+    assert_eq!(fresh, [0, 1, 2, 3, 4]);
+    // Past the planning budget the reservation refuses and
+    // the arena stands as it was, padding included.
+    let mut refused = vec![7u8; 3];
+    // SAFETY: the fill is never reached past the budget.
+    let outcome = unsafe { arena_reserve_filled(&mut refused, 512 * 1024 * 1024, 4, |_| {}) };
+    assert!(outcome.is_err());
+    assert_eq!(refused, [7, 7, 7]);
+    // The zeroed reservation keeps its zeros for writers
+    // that leave gaps or a tail.
+    let mut zeroed = vec![9u8; 3];
+    assert_eq!(arena_reserve(&mut zeroed, 6, 4).expect("zeroed"), 4);
+    assert_eq!(zeroed, [9, 9, 9, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(arena_push(&mut zeroed, &[8, 8], 4).expect("push"), 12);
+    assert_eq!(&zeroed[10..], [0, 0, 8, 8]);
+}
+
 /// The geometry writers the arena and the cache share:
 /// exact bytes for a bound lane, a fill lane, an unbound
 /// attribute and no attributes, and the index clamp at
@@ -2414,6 +2458,68 @@ fn the_host_draws_cube_and_float_textures() {
             other => panic!("float scene failed: {other:?}"),
         }
     }
+}
+
+/// The real loader, where the host has one: a flat
+/// one-level texture replicated onto a cube sampler stages
+/// its one face once and every layer's copy reads that
+/// staging, as the mip branches already stage a replicated
+/// chain once. A distinct six-face cube still stages every
+/// face. Staging the replication per layer would move six
+/// faces through planning and the staging write for one
+/// face of source.
+#[test]
+fn the_host_stages_a_replicated_cube_face_once() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    for (at, direction) in [[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]]
+        .into_iter()
+        .enumerate()
+    {
+        let mut draw = cube_draw(direction);
+        let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.key = 0xc0be + at as u64;
+        tex.width = 4;
+        tex.height = 4;
+        tex.faces = 1;
+        tex.row_bytes = 16;
+        tex.levels = 1;
+        tex.rgba = Texels::ready([255, 0, 0, 255].repeat(16));
+        let staged_before = renderer.state.texture_upload_bytes;
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![draw]), clear)
+                .expect("replicated cube scene"),
+        );
+        assert!(
+            pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]),
+            "direction {direction:?} sampled another face"
+        );
+        assert_eq!(
+            renderer.state.texture_upload_bytes - staged_before,
+            64,
+            "one 4x4 face staged once for six layers"
+        );
+    }
+    // The distinct cube beside it stages all six faces.
+    let mut draw = cube_draw([1.0, 0.0, 0.0]);
+    Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0]
+        .tex
+        .key = 0xc0c0;
+    let staged_before = renderer.state.texture_upload_bytes;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![draw]), clear)
+            .expect("distinct cube scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    assert_eq!(
+        renderer.state.texture_upload_bytes - staged_before,
+        96,
+        "six 2x2 faces staged whole"
+    );
 }
 
 /// The real loader, where the host has one: a cube map

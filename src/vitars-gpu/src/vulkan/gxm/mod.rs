@@ -536,8 +536,8 @@ struct ChainTiming {
     retained_held: u64,
     submit: std::time::Duration,
     // The submit split inside `submit`: set planning,
-    // descriptor allocation and update, the arena copy
-    // and command recording.
+    // descriptor allocation and update, the mapped upload
+    // copies (arena, staging and seed) and recording.
     submit_set_plan: std::time::Duration,
     submit_alloc_update: std::time::Duration,
     submit_arena_write: std::time::Duration,

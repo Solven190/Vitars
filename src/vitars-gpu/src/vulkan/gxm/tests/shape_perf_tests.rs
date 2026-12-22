@@ -633,3 +633,57 @@ fn bench_measured_chain_plan_rest() {
         median(&mut rest_ms),
     );
 }
+
+/// A flat 256x256 texture replicated onto a cube sampler,
+/// a fresh cache key a scene so every scene uploads: the
+/// staging a replicated face moves through planning and
+/// the staging write, beside the six layer copies the GPU
+/// still makes. Ignored: a bench, run explicitly, median
+/// scene time with the staged bytes and the submit arena
+/// write a scene beside it.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_replicated_cube_upload() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let face: Vec<u8> = (0..256 * 256 * 4).map(|at| (at % 251) as u8).collect();
+    let draws: Vec<GxmDraw> = (0..56)
+        .map(|at| {
+            let mut draw = cube_draw([1.0, 0.0, 0.0]);
+            let tex = &mut Arc::make_mut(&mut draw.gxp.as_mut().expect("gxp").textures)[0].tex;
+            tex.key = 0xc100 + at;
+            tex.width = 256;
+            tex.height = 256;
+            tex.faces = 1;
+            tex.row_bytes = 1024;
+            tex.levels = 1;
+            tex.rgba = Texels::ready(face.clone());
+            draw
+        })
+        .collect();
+    let staged_before = renderer.state.texture_upload_bytes;
+    let arena_write_before = renderer.state.submit_split.arena_write;
+    let mut scene_ms = Vec::new();
+    for (at, draw) in draws.into_iter().enumerate() {
+        let started = std::time::Instant::now();
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![draw]), clear)
+                .expect("replicated cube bench scene"),
+        );
+        std::hint::black_box(&pixels);
+        if at >= 5 {
+            scene_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    scene_ms.sort_by(f64::total_cmp);
+    eprintln!(
+        "bench replicated cube: scene median {:.3}ms, staged {} bytes a scene, submit arena write {:.3}ms a scene",
+        scene_ms[scene_ms.len() / 2],
+        (renderer.state.texture_upload_bytes - staged_before) / 56,
+        (renderer.state.submit_split.arena_write - arena_write_before).as_secs_f64() * 1000.0
+            / 56.0,
+    );
+}

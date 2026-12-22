@@ -4186,9 +4186,10 @@ pub(super) struct PlanSplit {
 
 /// The four submit families timed inside `submit_scene`:
 /// descriptor set planning, descriptor allocation and
-/// update with their info and write lists, the arena
-/// upload copy, and command recording. Everything else
-/// submit does is the rest.
+/// update with their info and write lists, the mapped
+/// upload copies (arena, texture staging and seed), and
+/// command recording. Everything else submit does is the
+/// rest.
 #[derive(Clone, Copy, Default)]
 pub(super) struct SubmitSplit {
     pub(super) set_plan: std::time::Duration,

@@ -2919,10 +2919,17 @@ impl GxmSceneRenderer {
         } else {
             shape.bytes_per_texel
         };
+        // Staging carries each face the image actually
+        // samples once: every cube face, the one flat face
+        // a cube sampler replicates over its six layers, or
+        // face 0 of a cube on a 2D sampler. Every layer's
+        // copy reads its face's one staging, replicated
+        // layers included, in every branch below.
+        let built_faces = if shape.cube { shape.faces } else { 1 };
         let want = if shape.levels > 1 && !generate_mips {
             shape.expected_bytes * 2
         } else {
-            shape.expected_bytes / shape.bytes_per_texel * staging_bpt * shape.layers as usize
+            shape.expected_bytes / shape.bytes_per_texel * staging_bpt * built_faces as usize
                 / shape.faces.max(1) as usize
         };
         if planned.staging.capacity() - planned.staging.len() < want {
@@ -2930,11 +2937,6 @@ impl GxmSceneRenderer {
                 .staging
                 .reserve(want.max(planned.staging.capacity()));
         }
-        // A mip chain is built per face the image actually
-        // samples: every cube face, the one flat face a cube
-        // sampler replicates, or face 0 of a cube on a 2D
-        // sampler. Every other shape uploads its decoded
-        // source as stacked layers, one copy per face.
         let mut copies = Vec::with_capacity((shape.levels * shape.layers) as usize);
         // One face's chain bytes; the cache accounts the
         // chain whole over every layer however it is
@@ -2962,7 +2964,6 @@ impl GxmSceneRenderer {
                 ));
                 return Err(IneligibleReason::Texture.into());
             }
-            let built_faces = if shape.cube { shape.faces } else { 1 };
             let face_bytes = shape.expected_bytes / shape.faces as usize;
             let guest_face_bytes = mips.bytes / shape.faces as usize;
             let mut offsets = Vec::with_capacity((built_faces * shape.levels) as usize);
@@ -2984,12 +2985,13 @@ impl GxmSceneRenderer {
                     };
                     let offset = if shape.half_convert {
                         let staged = piece / shape.bytes_per_texel * staging_bpt;
-                        let offset = arena_reserve(&mut planned.staging, staged, staging_bpt)?;
-                        rg32_to_half_into(
-                            &mut planned.staging[offset as usize..offset as usize + staged],
-                            src,
-                        );
-                        offset
+                        // SAFETY: the conversion writes every
+                        // staged byte and reads none of it.
+                        unsafe {
+                            arena_reserve_filled(&mut planned.staging, staged, staging_bpt, |dst| {
+                                rg32_to_half_into(dst, src)
+                            })?
+                        }
                     } else {
                         arena_push(&mut planned.staging, src, staging_bpt)?
                     };
@@ -3017,7 +3019,6 @@ impl GxmSceneRenderer {
             // planning budget refuses at the same size.
             // Layer-major, as the wgpu upload lays them out:
             // every level of one face, then the next face.
-            let built_faces = if shape.cube { shape.faces } else { 1 };
             let base = planned
                 .staging
                 .len()
@@ -3060,31 +3061,39 @@ impl GxmSceneRenderer {
                 }
             }
         } else {
+            // Level 0 alone, staged per built face: a
+            // replicated flat face stages once and every
+            // layer's copy reads that staging, as the chain
+            // branches above already stage it.
             let face_bytes = shape.expected_bytes / shape.faces as usize;
             let staging_face_bytes = face_bytes / shape.bytes_per_texel * staging_bpt;
-            for layer in 0..shape.layers {
-                let start = (layer % shape.faces) as usize * face_bytes;
+            let mut offsets = Vec::with_capacity(built_faces as usize);
+            for face in 0..built_faces as usize {
+                let src = &texture.rgba[face * face_bytes..face * face_bytes + face_bytes];
                 let offset = if shape.half_convert {
                     // Convert straight into the staging
                     // reservation: no half-sized temporary
-                    // beside the decoded source.
-                    let offset =
-                        arena_reserve(&mut planned.staging, staging_face_bytes, staging_bpt)?;
-                    rg32_to_half_into(
-                        &mut planned.staging
-                            [offset as usize..offset as usize + staging_face_bytes],
-                        &texture.rgba[start..start + face_bytes],
-                    );
-                    offset
+                    // beside the decoded source, and no
+                    // zero-fill under bytes the conversion
+                    // overwrites whole.
+                    // SAFETY: the conversion writes every
+                    // staged byte and reads none of it.
+                    unsafe {
+                        arena_reserve_filled(
+                            &mut planned.staging,
+                            staging_face_bytes,
+                            staging_bpt,
+                            |dst| rg32_to_half_into(dst, src),
+                        )?
+                    }
                 } else {
-                    arena_push(
-                        &mut planned.staging,
-                        &texture.rgba[start..start + face_bytes],
-                        shape.bytes_per_texel,
-                    )?
+                    arena_push(&mut planned.staging, src, shape.bytes_per_texel)?
                 };
+                offsets.push(offset);
+            }
+            for layer in 0..shape.layers {
                 copies.push(PlannedCopy {
-                    offset,
+                    offset: offsets[(layer % shape.faces) as usize],
                     width: texture.width,
                     height: texture.height,
                     level: 0,
@@ -3109,11 +3118,11 @@ impl GxmSceneRenderer {
             cached: None,
             direct: false,
             linear_proven: linear,
-            upload_bytes: if shape.levels > 1 {
-                (chain_bytes * shape.layers as usize) as u64
-            } else {
-                (planned.staging.len() - staging_start) as u64
-            },
+            // The cache accounts the image whole - chain
+            // over every layer, one level included - however
+            // little staging carried it: a replicated face
+            // staged once still lands in six layers.
+            upload_bytes: (chain_bytes * shape.layers as usize) as u64,
             generate_mips,
         });
         self.state.texture_upload_bytes +=
