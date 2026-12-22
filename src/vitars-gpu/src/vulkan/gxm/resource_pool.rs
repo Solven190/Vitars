@@ -489,7 +489,7 @@ pub(super) fn scene_needs(
         },
         buffers: [
             bucket_buffer(planned.arena.len() as u64 + set_plan.arena_pad),
-            bucket_buffer(planned.staging.len() as u64 + seed_bytes),
+            bucket_buffer(planned.staging_len as u64 + seed_bytes),
             bucket_buffer(
                 (if planned.readback {
                     planned.colour.readback_size(planned.width, planned.height)

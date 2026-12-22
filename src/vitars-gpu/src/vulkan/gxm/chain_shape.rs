@@ -3287,22 +3287,6 @@ pub(super) fn planned_viewport(
     (x >= -16384.0 && y >= -16384.0 && w <= 16384.0 && h <= 16384.0).then_some((x, y, w, h))
 }
 
-/// Append `bytes` to an arena at `align`, returning the offset.
-pub(super) fn arena_push(arena: &mut Vec<u8>, bytes: &[u8], align: usize) -> PlanResult<u64> {
-    let offset = arena.len().next_multiple_of(align.max(1));
-    let end = offset
-        .checked_add(bytes.len())
-        .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
-    // A generous but finite planning budget: a pathological scene
-    // refuses cleanly instead of exhausting host memory.
-    if end > 512 * 1024 * 1024 {
-        return refuse(IneligibleReason::ResourceLimit);
-    }
-    arena.resize(offset, 0);
-    arena.extend_from_slice(bytes);
-    Ok(offset as u64)
-}
-
 /// Reserve `len` zeroed bytes in an arena at `align`,
 /// returning the offset: uniform blocks written in place
 /// instead of through a temporary vector a draw. The

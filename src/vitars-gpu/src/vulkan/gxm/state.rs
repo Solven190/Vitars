@@ -690,6 +690,7 @@ pub(super) struct PlanSpares {
     /// instead of allocating its own each scene.
     pub(super) arena: Vec<u8>,
     pub(super) staging: Vec<u8>,
+    pub(super) staging_writes: Vec<StagingWrite>,
     pub(super) draws: Vec<PlannedDraw>,
     pub(super) textures: Vec<PlannedTexture>,
     pub(super) geometry: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
@@ -751,6 +752,12 @@ impl PlanSpares {
         staging.clear();
         if staging.capacity() >= self.staging.capacity() {
             self.staging = staging;
+        }
+        planned.staging_len = 0;
+        let mut staging_writes = std::mem::take(&mut planned.staging_writes);
+        staging_writes.clear();
+        if staging_writes.capacity() >= self.staging_writes.capacity() {
+            self.staging_writes = staging_writes;
         }
         let mut draws = std::mem::take(&mut planned.draws);
         draws.clear();
@@ -2175,7 +2182,7 @@ pub(super) fn plan_dummy_texture(planned: &mut PlannedScene, cube: bool) -> Plan
     let layers = if cube { 6 } else { 1 };
     let mut copies = Vec::with_capacity(layers as usize);
     for layer in 0..layers {
-        let offset = arena_push(&mut planned.staging, &[0; 4], 4)?;
+        let offset = planned.staging_push(&[0; 4], 4)?;
         copies.push(PlannedCopy {
             offset,
             width: 1,
@@ -4105,8 +4112,45 @@ pub(super) struct PlannedScene {
     /// [`PlannedScene::arena_reserve`], so the total is
     /// the arena's length.
     pub(super) arena_bytes: ArenaBytes,
-    /// Texture staging bytes.
+    /// Texture staging bytes planning itself produced:
+    /// generated mip chains, half conversions and the
+    /// dummy texel, packed in placement order. A plain
+    /// copy of decoded texels is not among them - it
+    /// stages direct, below - so this list holds only
+    /// bytes no source allocation already carries.
     pub(super) staging: Vec<u8>,
+    /// Logical staging length: every placed piece and
+    /// its alignment padding, direct pieces included.
+    /// Copy offsets, the staging buffer's size and the
+    /// seed offset all name this, never `staging.len()`.
+    pub(super) staging_len: usize,
+    /// Every staging piece in placement order, for the
+    /// submit write into the mapped staging buffer.
+    pub(super) staging_writes: Vec<StagingWrite>,
+}
+
+/// One piece of a scene's texture staging: where it
+/// lands in the staging buffer, and where its bytes
+/// come from at submission.
+pub(super) struct StagingWrite {
+    pub(super) dst: usize,
+    pub(super) source: StagingSource,
+}
+
+/// Where one staging piece's bytes live until the
+/// submit write copies them into the mapped buffer.
+pub(super) enum StagingSource {
+    /// Bytes planning produced, in `PlannedScene::staging`.
+    Filled(std::ops::Range<usize>),
+    /// Decoded texels copied straight from their source
+    /// allocation: planning records the piece and copies
+    /// nothing, so the bytes cross host memory once -
+    /// source to mapping - instead of twice through a
+    /// staging vector beside the decode. The held
+    /// handle keeps the source alive until submission,
+    /// and the decode is already resident: the miss
+    /// path judged its length before placing the piece.
+    Direct(Texels, std::ops::Range<usize>),
 }
 
 impl PlannedScene {
@@ -4133,6 +4177,98 @@ impl PlannedScene {
         let tail = self.arena.len() + len;
         self.arena.resize(tail, 0);
         self.arena_bytes.add(family, len as u64);
+    }
+
+    /// The staging offset a piece of `len` bytes takes
+    /// at `align`, under the same planning budget the
+    /// arena pushes refuse past. Alignment padding
+    /// before the piece is logical only: no copy names
+    /// it, so nothing writes it.
+    fn staging_offset(&self, len: usize, align: usize) -> PlanResult<usize> {
+        let offset = self.staging_len.next_multiple_of(align.max(1));
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
+        if end > 512 * 1024 * 1024 {
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        Ok(offset)
+    }
+
+    fn staging_commit(&mut self, dst: usize, source: StagingSource, len: usize) -> u64 {
+        self.staging_writes.push(StagingWrite { dst, source });
+        self.staging_len = dst + len;
+        dst as u64
+    }
+
+    /// Place bytes planning produced, copied into the
+    /// filled staging list.
+    pub(super) fn staging_push(&mut self, bytes: &[u8], align: usize) -> PlanResult<u64> {
+        let dst = self.staging_offset(bytes.len(), align)?;
+        let start = self.staging.len();
+        self.staging.extend_from_slice(bytes);
+        Ok(self.staging_commit(
+            dst,
+            StagingSource::Filled(start..self.staging.len()),
+            bytes.len(),
+        ))
+    }
+
+    /// Place a plain copy of decoded texels direct from
+    /// their source: no planning copy at all, the one
+    /// copy is the submit write into the mapping.
+    pub(super) fn staging_direct(
+        &mut self,
+        source: Texels,
+        range: std::ops::Range<usize>,
+        align: usize,
+    ) -> PlanResult<u64> {
+        debug_assert!(range.end <= source.len());
+        let dst = self.staging_offset(range.len(), align)?;
+        let len = range.len();
+        Ok(self.staging_commit(dst, StagingSource::Direct(source, range), len))
+    }
+
+    /// Place `len` bytes `fill` writes in place in the
+    /// filled staging list, with no zero-fill under them.
+    ///
+    /// # Safety
+    ///
+    /// `fill` must write every byte of the slice it is
+    /// given and read none of it, as
+    /// [`arena_reserve_filled`] requires.
+    pub(super) unsafe fn staging_filled(
+        &mut self,
+        len: usize,
+        align: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> PlanResult<u64> {
+        let dst = self.staging_offset(len, align)?;
+        let start = self.staging.len();
+        // SAFETY: the caller's contract, forwarded.
+        unsafe { arena_reserve_filled(&mut self.staging, len, 1, fill)? };
+        Ok(self.staging_commit(
+            dst,
+            StagingSource::Filled(start..self.staging.len()),
+            len,
+        ))
+    }
+
+    /// Place whatever `build` appends to the filled
+    /// staging list - a generated mip chain, built in
+    /// place - at `align`. The caller priced the build
+    /// against the planning budget before running it.
+    pub(super) fn staging_built(
+        &mut self,
+        align: usize,
+        build: impl FnOnce(&mut Vec<u8>),
+    ) -> u64 {
+        let dst = self.staging_len.next_multiple_of(align.max(1));
+        let start = self.staging.len();
+        build(&mut self.staging);
+        let len = self.staging.len() - start;
+        debug_assert!(dst + len <= 512 * 1024 * 1024);
+        self.staging_commit(dst, StagingSource::Filled(start..self.staging.len()), len)
     }
 }
 
@@ -4615,6 +4751,8 @@ mod tests {
             arena_bytes: ArenaBytes::default(),
             dynamic_clamped: HashMap::new(),
             staging: Vec::with_capacity(32),
+            staging_len: 0,
+            staging_writes: Vec::with_capacity(2),
         };
         // Family placements count exact, padding apart:
         // geometry 12 at 0, SA 16 aligned to 16 (pad 4),
@@ -4655,7 +4793,41 @@ mod tests {
         );
         assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
         assert_eq!(planned.arena.len(), 176);
-        planned.staging.extend_from_slice(&[4, 5]);
+        // Staging pieces interleave direct and filled:
+        // the plain copy records its source and copies
+        // nothing into the filled list, the produced
+        // pieces land there packed, and every piece
+        // keeps the logical offset the old whole-list
+        // staging gave it, alignment padding included.
+        let decode = Texels::ready(vec![9; 8]);
+        assert_eq!(
+            planned.staging_direct(decode, 2..6, 4).expect("direct"),
+            0
+        );
+        assert!(planned.staging.is_empty(), "direct copied in planning");
+        assert_eq!(planned.staging_push(&[4, 5], 4).expect("filled"), 4);
+        assert_eq!(
+            planned.staging_built(4, |staging| staging.extend_from_slice(&[7, 7, 7])),
+            8
+        );
+        assert_eq!(planned.staging_len, 11);
+        assert_eq!(planned.staging, [4, 5, 7, 7, 7], "filled bytes only");
+        // The submit write, replayed into a buffer,
+        // lands every piece exact at its offset.
+        let mut mapped = vec![0u8; planned.staging_len];
+        for write in &planned.staging_writes {
+            match &write.source {
+                StagingSource::Filled(range) => {
+                    mapped[write.dst..write.dst + range.len()]
+                        .copy_from_slice(&planned.staging[range.clone()]);
+                }
+                StagingSource::Direct(source, range) => {
+                    mapped[write.dst..write.dst + range.len()]
+                        .copy_from_slice(&source[range.clone()]);
+                }
+            }
+        }
+        assert_eq!(mapped, [9, 9, 9, 9, 4, 5, 0, 0, 7, 7, 7]);
         planned
             .geometry
             .insert((7, 3), (Arc::from(&[1u8, 2, 3][..]), 16));
@@ -4668,6 +4840,9 @@ mod tests {
         assert_eq!(spares.arena.as_ptr(), arena_ptr);
         assert!(spares.staging.is_empty());
         assert_eq!(spares.staging.as_ptr(), staging_ptr);
+        assert_eq!(planned.staging_len, 0);
+        assert!(planned.staging_writes.is_empty());
+        assert!(spares.staging_writes.is_empty());
         assert!(spares.draws.is_empty() && spares.textures.is_empty());
         assert!(spares.geometry.is_empty());
         assert!(spares.dynamic_packed.is_empty() && spares.dynamic_clamped.is_empty());

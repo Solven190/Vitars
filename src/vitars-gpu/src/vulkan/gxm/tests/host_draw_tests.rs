@@ -1957,10 +1957,10 @@ fn scaled_cpu_seed_staging_buffer_holds_the_upscale() {
         },
     );
     assert!(
-        needs.buffers[1] >= planned.staging.len() as u64 + 128 * 128 * 16,
+        needs.buffers[1] >= planned.staging_len as u64 + 128 * 128 * 16,
         "staging buffer {} holds texture staging {} plus the upscaled seed {}",
         needs.buffers[1],
-        planned.staging.len(),
+        planned.staging_len,
         128 * 128 * 16
     );
 }

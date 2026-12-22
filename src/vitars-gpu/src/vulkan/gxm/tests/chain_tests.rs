@@ -2302,8 +2302,6 @@ fn arena_reserve_filled_spells_exact_bytes() {
     let mut zeroed = vec![9u8; 3];
     assert_eq!(arena_reserve(&mut zeroed, 6, 4).expect("zeroed"), 4);
     assert_eq!(zeroed, [9, 9, 9, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(arena_push(&mut zeroed, &[8, 8], 4).expect("push"), 12);
-    assert_eq!(&zeroed[10..], [0, 0, 8, 8]);
 }
 
 /// The geometry writers the arena and the cache share:

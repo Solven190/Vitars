@@ -893,7 +893,7 @@ impl GxmSceneRenderer {
         // Texture staging first, then the composition seed: the
         // record step copies it from this offset into the colour
         // target before the load pass begins.
-        let seed_offset = planned.staging.len() as u64;
+        let seed_offset = planned.staging_len as u64;
         // A scaled pass seeds from the guest surface
         // upscaled whole: nearest blocks, so the load is
         // the surface the guest left at the scaled extent.
@@ -919,8 +919,19 @@ impl GxmSceneRenderer {
         if !planned.arena.is_empty() {
             write_mapped(res.mapped[0], 0, &planned.arena);
         }
-        if !planned.staging.is_empty() {
-            write_mapped(res.mapped[1], 0, &planned.staging);
+        // Each staging piece from where its bytes live:
+        // filled pieces from the staging list, plain
+        // texture copies straight from the decode, the
+        // one host copy those bytes make.
+        for write in &planned.staging_writes {
+            match &write.source {
+                StagingSource::Filled(range) => {
+                    write_mapped(res.mapped[1], write.dst, &planned.staging[range.clone()]);
+                }
+                StagingSource::Direct(source, range) => {
+                    write_mapped(res.mapped[1], write.dst, &source[range.clone()]);
+                }
+            }
         }
         if !seed_bytes.is_empty() {
             write_mapped(res.mapped[1], seed_offset as usize, seed_bytes);

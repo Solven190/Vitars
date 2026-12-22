@@ -833,6 +833,8 @@ impl GxmSceneRenderer {
             depth_dedup_bytes: 0,
             arena_bytes: ArenaBytes::default(),
             staging: std::mem::take(&mut self.state.spares.staging),
+            staging_len: 0,
+            staging_writes: std::mem::take(&mut self.state.spares.staging_writes),
         };
         // Texture images deduplicated by content identity plus every
         // property that changes the image; sampler state is separate.
@@ -2902,9 +2904,12 @@ impl GxmSceneRenderer {
                 )
             },
         );
-        let staging_start = planned.staging.len();
-        // Reserve the miss's whole upload up front. A mip
-        // chain is under twice level 0. Growth at least
+        let staging_start = planned.staging_len;
+        // Reserve the filled staging a miss will produce
+        // up front: a generated chain or a half
+        // conversion. A plain copy stages direct from
+        // its decode and reserves nothing. A mip chain
+        // is under twice level 0. Growth at least
         // doubles the capacity: an exact reserve a miss
         // reallocates and copies the whole staging arena
         // again for nearly every miss in a scene.
@@ -2926,11 +2931,16 @@ impl GxmSceneRenderer {
         // copy reads its face's one staging, replicated
         // layers included, in every branch below.
         let built_faces = if shape.cube { shape.faces } else { 1 };
-        let want = if shape.levels > 1 && !generate_mips {
+        let cpu_chain = !(guest_chain && shape.levels > 1)
+            && shape.levels > 1
+            && !generate_mips;
+        let want = if cpu_chain || (shape.half_convert && guest_chain && shape.levels > 1) {
             shape.expected_bytes * 2
-        } else {
+        } else if shape.half_convert {
             shape.expected_bytes / shape.bytes_per_texel * staging_bpt * built_faces as usize
                 / shape.faces.max(1) as usize
+        } else {
+            0
         };
         if planned.staging.capacity() - planned.staging.len() < want {
             planned
@@ -2976,24 +2986,26 @@ impl GxmSceneRenderer {
                     let w = (texture.width >> level).max(1) as usize;
                     let h = (texture.height >> level).max(1) as usize;
                     let piece = w * h * shape.bytes_per_texel;
-                    let src = if level == 0 {
-                        &texture.rgba[face * face_bytes..face * face_bytes + piece]
+                    let (source, range) = if level == 0 {
+                        let at = face * face_bytes;
+                        (texture.rgba.clone(), at..at + piece)
                     } else {
                         let at = face * guest_face_bytes + cursor;
                         cursor += piece;
-                        &mips.texels[at..at + piece]
+                        (mips.texels.clone(), at..at + piece)
                     };
                     let offset = if shape.half_convert {
                         let staged = piece / shape.bytes_per_texel * staging_bpt;
+                        let src = &source[range];
                         // SAFETY: the conversion writes every
                         // staged byte and reads none of it.
                         unsafe {
-                            arena_reserve_filled(&mut planned.staging, staged, staging_bpt, |dst| {
+                            planned.staging_filled(staged, staging_bpt, |dst| {
                                 rg32_to_half_into(dst, src)
                             })?
                         }
                     } else {
-                        arena_push(&mut planned.staging, src, staging_bpt)?
+                        planned.staging_direct(source, range, staging_bpt)?
                     };
                     offsets.push(offset);
                 }
@@ -3013,33 +3025,35 @@ impl GxmSceneRenderer {
         } else if shape.levels > 1 && !generate_mips {
             // The chains build straight into staging at
             // the alignment each level's copy would have
-            // taken through `arena_push`: every level is
+            // taken as separate pieces: every level is
             // a whole number of texels, so the levels sit
             // back to back at the same offsets, and the
             // planning budget refuses at the same size.
             // Layer-major, as the wgpu upload lays them out:
             // every level of one face, then the next face.
             let base = planned
-                .staging
-                .len()
+                .staging_len
                 .next_multiple_of(shape.bytes_per_texel.max(1));
             if base + chain_bytes * built_faces as usize > 512 * 1024 * 1024 {
                 return Err(refuse_err(IneligibleReason::ResourceLimit).into());
             }
-            planned.staging.resize(base, 0);
             let face_bytes = shape.expected_bytes / shape.faces as usize;
-            let chain_levels = build_mip_chain_into(
-                &mut planned.staging,
-                texture.width,
-                texture.height,
-                built_faces,
-                &texture.rgba[..face_bytes * built_faces as usize],
-                texture.gamma,
-                shape.levels,
-            );
+            let mut chain_levels = 0;
+            let built = planned.staging_built(shape.bytes_per_texel, |staging| {
+                chain_levels = build_mip_chain_into(
+                    staging,
+                    texture.width,
+                    texture.height,
+                    built_faces,
+                    &texture.rgba[..face_bytes * built_faces as usize],
+                    texture.gamma,
+                    shape.levels,
+                );
+            });
+            debug_assert_eq!(built as usize, base);
             debug_assert_eq!(chain_levels, shape.levels);
             debug_assert_eq!(
-                planned.staging.len(),
+                planned.staging_len,
                 base + chain_bytes * built_faces as usize
             );
             for layer in 0..shape.layers {
@@ -3069,8 +3083,9 @@ impl GxmSceneRenderer {
             let staging_face_bytes = face_bytes / shape.bytes_per_texel * staging_bpt;
             let mut offsets = Vec::with_capacity(built_faces as usize);
             for face in 0..built_faces as usize {
-                let src = &texture.rgba[face * face_bytes..face * face_bytes + face_bytes];
+                let range = face * face_bytes..face * face_bytes + face_bytes;
                 let offset = if shape.half_convert {
+                    let src = &texture.rgba[range];
                     // Convert straight into the staging
                     // reservation: no half-sized temporary
                     // beside the decoded source, and no
@@ -3079,15 +3094,16 @@ impl GxmSceneRenderer {
                     // SAFETY: the conversion writes every
                     // staged byte and reads none of it.
                     unsafe {
-                        arena_reserve_filled(
-                            &mut planned.staging,
-                            staging_face_bytes,
-                            staging_bpt,
-                            |dst| rg32_to_half_into(dst, src),
-                        )?
+                        planned.staging_filled(staging_face_bytes, staging_bpt, |dst| {
+                            rg32_to_half_into(dst, src)
+                        })?
                     }
                 } else {
-                    arena_push(&mut planned.staging, src, shape.bytes_per_texel)?
+                    planned.staging_direct(
+                        texture.rgba.clone(),
+                        range,
+                        shape.bytes_per_texel,
+                    )?
                 };
                 offsets.push(offset);
             }
@@ -3126,7 +3142,7 @@ impl GxmSceneRenderer {
             generate_mips,
         });
         self.state.texture_upload_bytes +=
-            (planned.staging.len() - staging_start) as u64;
+            (planned.staging_len - staging_start) as u64;
         dedup.identity.entry(identity).or_insert(index);
         Ok(index)
     }
