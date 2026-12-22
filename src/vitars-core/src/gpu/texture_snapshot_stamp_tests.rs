@@ -1,6 +1,8 @@
 use super::*;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
 
 const PAGE: usize = 1 << 12;
 
@@ -22,25 +24,124 @@ struct Counters {
 /// the native host's `SharedView`.
 struct StampedMemory {
     bytes: Vec<u8>,
-    map: Vec<Cell<u8>>,
-    epoch: Cell<u8>,
+    // Shared so a lent stamp map can be taken over the same map,
+    // as the engine lends its tracker.
+    map: Arc<Vec<AtomicU8>>,
+    epoch: Arc<AtomicU8>,
     c: Counters,
+}
+
+/// The stamp map lent without the memory: same atomics, no
+/// bytes, plus the landing accounting a lent map owes the proof
+/// code - settable here so a test can hold a stamper in flight
+/// across a proof, or complete one during its scan.
+#[derive(Clone)]
+struct LentStampMap {
+    map: Arc<Vec<AtomicU8>>,
+    epoch: Arc<AtomicU8>,
+    activity: Arc<Mutex<StampActivity>>,
+    complete_on_scan: Arc<AtomicBool>,
+    /// A backing that cannot renumber: the arm falls back to
+    /// the wrap, as `rebase_epoch_if_exhausted` allows.
+    rebase_refused: Arc<AtomicBool>,
+}
+
+impl LentStampMap {
+    /// This map paired with `base`, as the engine pairs its own.
+    fn handle(&self, base: u32) -> StampHandle {
+        StampHandle::new(Arc::new(self.clone()), base)
+    }
+}
+
+impl StampMap for LentStampMap {
+    fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
+        if self.complete_on_scan.swap(false, Ordering::SeqCst) {
+            // A stamper completing during the scan.
+            self.activity.lock().unwrap().completed += 1;
+        }
+        if len == 0 {
+            return Some(false);
+        }
+        let first = (off >> 12).saturating_sub(1);
+        let last = ((off + len - 1) >> 12).min(self.map.len() - 1).max(first);
+        Some(
+            self.map[first..=last]
+                .iter()
+                .any(|s| s.load(Ordering::SeqCst) >= stamp),
+        )
+    }
+    fn bump_epoch(&self) -> Option<(u8, bool)> {
+        let next = self.epoch.load(Ordering::SeqCst).wrapping_add(1);
+        if next == 0 || next == u8::MAX {
+            for s in self.map.iter() {
+                s.store(0, Ordering::SeqCst);
+            }
+            self.epoch.store(1, Ordering::SeqCst);
+            return Some((1, true));
+        }
+        self.epoch.store(next, Ordering::SeqCst);
+        Some((next, false))
+    }
+    fn epoch(&self) -> Option<u8> {
+        Some(self.epoch.load(Ordering::SeqCst))
+    }
+    fn rebase_epoch(&self, floor: u8) -> Option<u8> {
+        if self.rebase_refused.load(Ordering::SeqCst) {
+            return None;
+        }
+        for s in self.map.iter() {
+            let v = s.load(Ordering::SeqCst);
+            s.store(
+                if v >= floor { v - floor + 1 } else { 0 },
+                Ordering::SeqCst,
+            );
+        }
+        let cur = self.epoch.load(Ordering::SeqCst);
+        let next = if cur >= floor { cur - floor + 1 } else { 1 };
+        self.epoch.store(next, Ordering::SeqCst);
+        Some(next)
+    }
+    fn stamp_pages(&self, off: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let last = ((off + len - 1) >> 12).min(self.map.len().saturating_sub(1));
+        for s in &self.map[(off >> 12).min(last)..=last] {
+            s.store(self.epoch.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        self.activity.lock().unwrap().completed += 1;
+    }
+    fn stamp_activity(&self) -> StampActivity {
+        *self.activity.lock().unwrap()
+    }
 }
 
 impl StampedMemory {
     fn new(len: usize, c: Counters) -> Self {
         StampedMemory {
             bytes: vec![0u8; len],
-            map: (0..len.div_ceil(PAGE) + 1).map(|_| Cell::new(0)).collect(),
-            epoch: Cell::new(1),
+            map: Arc::new((0..len.div_ceil(PAGE) + 1).map(|_| AtomicU8::new(0)).collect()),
+            epoch: Arc::new(AtomicU8::new(1)),
             c,
+        }
+    }
+
+    /// The stamp map lent without the memory, over the same
+    /// atomics, as the engine lends its tracker.
+    fn lent(&self) -> LentStampMap {
+        LentStampMap {
+            map: self.map.clone(),
+            epoch: self.epoch.clone(),
+            activity: Arc::new(Mutex::new(StampActivity::default())),
+            complete_on_scan: Arc::new(AtomicBool::new(false)),
+            rebase_refused: Arc::new(AtomicBool::new(false)),
         }
     }
 
     /// A GUEST store: change the bytes and stamp the page, exactly as guest execution does.
     fn guest_store(&mut self, off: usize, value: u8) {
         self.bytes[off] = value;
-        self.map[off >> 12].set(self.epoch.get());
+        self.map[off >> 12].store(self.epoch.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 }
 
@@ -55,7 +156,7 @@ impl GuestMemory for StampedMemory {
         let shift = DIRTY_SHIFT;
         let last = ((off + len - 1) >> shift).min(self.map.len().saturating_sub(1));
         for s in &self.map[(off >> shift).min(last)..=last] {
-            s.set(self.epoch.get());
+            s.store(self.epoch.load(Ordering::SeqCst), Ordering::SeqCst);
         }
     }
     fn read(&self, off: usize, buf: &mut [u8]) {
@@ -83,10 +184,10 @@ impl GuestMemory for StampedMemory {
         if last >= self.map.len() {
             return None;
         }
-        let overhang = first > 0 && self.map[first - 1].get() >= stamp;
+        let overhang = first > 0 && self.map[first - 1].load(Ordering::SeqCst) >= stamp;
         let mut run: Option<(usize, usize)> = None;
         for page in first..=last {
-            let dirty = self.map[page].get() >= stamp || (page == first && overhang);
+            let dirty = self.map[page].load(Ordering::SeqCst) >= stamp || (page == first && overhang);
             if !dirty {
                 if let Some(r) = run.take() {
                     out.push(r);
@@ -112,36 +213,43 @@ impl GuestMemory for StampedMemory {
         // One page below too - see `GuestMemory::dirty_since`'s overhang note.
         let first = (off >> 12).saturating_sub(1);
         let last = ((off + len - 1) >> 12).min(self.map.len() - 1).max(first);
-        Some(self.map[first..=last].iter().any(|s| s.get() >= stamp))
+        Some(
+            self.map[first..=last]
+                .iter()
+                .any(|s| s.load(Ordering::SeqCst) >= stamp),
+        )
     }
     fn protect_range(&self, _off: usize, _len: usize) {
         self.c.protects.set(self.c.protects.get() + 1);
     }
     fn dirty_epoch(&self) -> Option<u8> {
-        Some(self.epoch.get())
+        Some(self.epoch.load(Ordering::SeqCst))
     }
     fn rebase_dirty_epoch(&self, floor: u8) -> Option<u8> {
-        for s in &self.map {
-            let v = s.get();
-            s.set(if v >= floor { v - floor + 1 } else { 0 });
+        for s in self.map.iter() {
+            let v = s.load(Ordering::SeqCst);
+            s.store(
+                if v >= floor { v - floor + 1 } else { 0 },
+                Ordering::SeqCst,
+            );
         }
-        let cur = self.epoch.get();
+        let cur = self.epoch.load(Ordering::SeqCst);
         let next = if cur >= floor { cur - floor + 1 } else { 1 };
-        self.epoch.set(next);
+        self.epoch.store(next, Ordering::SeqCst);
         Some(next)
     }
     fn bump_dirty_epoch(&self) -> Option<(u8, bool)> {
         self.c.bumps.set(self.c.bumps.get() + 1);
-        let next = self.epoch.get().wrapping_add(1);
+        let next = self.epoch.load(Ordering::SeqCst).wrapping_add(1);
         if next == 0 || next == u8::MAX {
             self.c.wraps.set(self.c.wraps.get() + 1);
-            for s in &self.map {
-                s.set(0);
+            for s in self.map.iter() {
+                s.store(0, Ordering::SeqCst);
             }
-            self.epoch.set(1);
+            self.epoch.store(1, Ordering::SeqCst);
             return Some((1, true));
         }
-        self.epoch.set(next);
+        self.epoch.store(next, Ordering::SeqCst);
         Some((next, false))
     }
 }
@@ -152,6 +260,15 @@ fn ctx_over<'a>(
     mem: &'a mut StampedMemory,
 ) -> GuestCtx<'a> {
     GuestCtx::new(regs, vfp, mem, 0)
+}
+
+fn ctx_over_base<'a>(
+    regs: &'a mut [u32; REG_COUNT],
+    vfp: &'a mut [u32; VFP_ARG_COUNT],
+    mem: &'a mut StampedMemory,
+    base: u32,
+) -> GuestCtx<'a> {
+    GuestCtx::new(regs, vfp, mem, base)
 }
 
 /// A SPARSE DRAW READS THE ROWS IT REFERENCES AND NOTHING ELSE, AND DRAWS THE SAME.
@@ -1602,7 +1719,7 @@ fn a_clean_stamp_reproves_a_kept_set_without_rearming() {
     assert_eq!(c.borrows.get(), 0, "still no byte compare");
     // Epoch renumber: the recorded stamp is disowned, the full proof
     // answers, and the next scene is clean-stamp cheap again.
-    mem.epoch.set(254);
+    mem.epoch.store(254, Ordering::SeqCst);
     {
         let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
         snaps.begin_scene();
@@ -1635,5 +1752,525 @@ fn a_clean_stamp_reproves_a_kept_set_without_rearming() {
             .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
             .is_none(),
         "a stored-into texture must not re-prove"
+    );
+}
+
+/// A kept set proven from a LENT stamp map alone - no guest
+/// context, so no guest-memory lock for a worker to wait on -
+/// and a written set DECLINED with its entry intact for the
+/// guest thread's full ladder, not dropped as `set_validated`
+/// would drop it.
+#[test]
+fn a_lent_stamp_map_proves_a_kept_set_and_declines_without_dropping_it() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[addr as usize..addr as usize + len].fill(3);
+    let words = [0x1111_2222, 0x3333_4444, 0, 0];
+    let binding = TextureBinding {
+        unit: 0,
+        addr,
+        words,
+        from_precomputed: false,
+    };
+    let list: Arc<[crate::capture::BoundTexture]> = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        let pixels = snaps.get_or_read(&ctx, addr, len);
+        let tex = crate::capture::BoundTexture {
+            unit: 0,
+            base_format: 0x0c,
+            swizzle: 0,
+            tex_type: 3,
+            width: 64,
+            height: 64,
+            stride: 256,
+            faces: 1,
+            face_bytes: len as u32,
+            levels: 1,
+            declared_levels: 1,
+            data_addr: addr,
+            pixels,
+            pixels_id: 7,
+            u_addr_mode: 0,
+            v_addr_mode: 0,
+            lod_bias: 0,
+            lod_min: 0,
+            min_filter: 0,
+            mag_filter: 0,
+            mip_filter: 0,
+            gamma: 0,
+            yuv_profile: 0,
+        };
+        snaps.decoded.insert(
+            (addr, words),
+            DecodedEntry {
+                res: Ok(tex.clone()),
+                snap: Some((addr, len)),
+                degraded: false,
+                valid_scene: snaps.scene_seq,
+                stamp: snaps.proof_stamp((addr, len)),
+                used_frame: snaps.frame_seq,
+            },
+        );
+        let list: Arc<[crate::capture::BoundTexture]> = vec![tex].into();
+        snaps.set_insert(42, 9, std::slice::from_ref(&binding), list.clone());
+        list
+    };
+    let lent = mem.lent();
+    // Later scene, nothing stored: the lent map alone proves it,
+    // borrowing no bytes and re-arming nothing.
+    c.borrows.set(0);
+    c.protects.set(0);
+    snaps.begin_scene();
+    let live_scene = snaps.scene_seq;
+    let got = snaps
+        .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+        .expect("clean stamps prove the kept set from the lent map");
+    assert!(Arc::ptr_eq(&got, &list));
+    assert_eq!(c.borrows.get(), 0, "no guest bytes read");
+    assert_eq!(c.protects.get(), 0, "no re-arming");
+    // The worker proof is for a deferred scene, not the live
+    // one: it must not mark the entry valid for the live scene
+    // or the snapshot checked in it, or a guest draw could skip
+    // its dirty check on this proof's strength.
+    assert_ne!(
+        snaps.snapshot_sets.get(&42).map(|e| e.valid_scene),
+        Some(live_scene),
+        "worker proof does not claim the live scene"
+    );
+    assert!(
+        !snaps.checked_this_scene.contains(&(addr, len)),
+        "worker proof does not mark the snapshot checked"
+    );
+    // A guest store: stamps decline, and the entry survives
+    // whole for the guest thread's ladder to decide.
+    mem.guest_store(addr as usize, 9);
+    snaps.begin_scene();
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "a stored-into texture must not prove from stamps"
+    );
+    let entry = snaps
+        .snapshot_sets
+        .get(&42)
+        .expect("a stamp decline keeps the entry");
+    assert!(entry.deps.is_some(), "deps restored on decline");
+    // The full ladder then decides it - and drops it, as before.
+    let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+    assert!(
+        snaps
+            .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "changed bytes kill the set on the full ladder"
+    );
+    assert!(!snaps.snapshot_sets.contains_key(&42));
+}
+
+/// A kept set over one texture at `addr` (rebased `addr - base`
+/// in `mem`), established through the guest ladder and inserted
+/// under `key`/`tag` - the fixture the lent-map tests prove
+/// against. Returns the binding and the finished list.
+fn kept_set(
+    mem: &mut StampedMemory,
+    snaps: &mut TextureSnapshots,
+    regs: &mut [u32; REG_COUNT],
+    vfp: &mut [u32; VFP_ARG_COUNT],
+    base: u32,
+    addr: u32,
+    len: usize,
+    key: u64,
+    tag: u64,
+) -> (TextureBinding, Arc<[crate::capture::BoundTexture]>) {
+    let words = [0x1111_2222, 0x3333_4444, 0, 0];
+    let binding = TextureBinding {
+        unit: 0,
+        addr,
+        words,
+        from_precomputed: false,
+    };
+    let ctx = ctx_over_base(regs, vfp, mem, base);
+    snaps.begin_scene();
+    let pixels = snaps.get_or_read(&ctx, addr, len);
+    let tex = crate::capture::BoundTexture {
+        unit: 0,
+        base_format: 0x0c,
+        swizzle: 0,
+        tex_type: 3,
+        width: 64,
+        height: 64,
+        stride: 256,
+        faces: 1,
+        face_bytes: len as u32,
+        levels: 1,
+        declared_levels: 1,
+        data_addr: addr,
+        pixels,
+        pixels_id: 7,
+        u_addr_mode: 0,
+        v_addr_mode: 0,
+        lod_bias: 0,
+        lod_min: 0,
+        min_filter: 0,
+        mag_filter: 0,
+        mip_filter: 0,
+        gamma: 0,
+        yuv_profile: 0,
+    };
+    snaps.decoded.insert(
+        (addr, words),
+        DecodedEntry {
+            res: Ok(tex.clone()),
+            snap: Some((addr, len)),
+            degraded: false,
+            valid_scene: snaps.scene_seq,
+            stamp: snaps.proof_stamp((addr, len)),
+            used_frame: snaps.frame_seq,
+        },
+    );
+    let list: Arc<[crate::capture::BoundTexture]> = vec![tex].into();
+    snaps.set_insert(key, tag, std::slice::from_ref(&binding), list.clone());
+    (binding, list)
+}
+
+/// A stamp landing overlapping the proof declines it - still in
+/// flight across the scan, or completing during it - and the
+/// dependency stamp does not advance over the landing. This is
+/// the interleaving that read clean for ever when the proof
+/// recorded the armed epoch while a writer that had loaded the
+/// old epoch was still between load and store.
+#[test]
+fn a_stamp_landing_overlapping_the_proof_declines_it() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[addr as usize..addr as usize + len].fill(3);
+    let (binding, list) = kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, len, 42, 9);
+    let lent = mem.lent();
+    let dep_stamp = |snaps: &TextureSnapshots| {
+        snaps
+            .snapshot_sets
+            .get(&42)
+            .and_then(|e| e.deps.as_ref())
+            .and_then(|deps| deps.first())
+            .and_then(|dep| dep.stamp)
+    };
+    let recorded = dep_stamp(&snaps).expect("dep stamp recorded");
+    snaps.begin_scene();
+    // A stamper in flight across the scan.
+    lent.activity.lock().unwrap().in_flight = 1;
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "an in-flight stamp landing declines the proof"
+    );
+    assert_eq!(dep_stamp(&snaps), Some(recorded), "dep stamp not advanced");
+    assert!(
+        snaps.snapshot_sets.get(&42).is_some_and(|e| e.deps.is_some()),
+        "entry kept on an activity decline"
+    );
+    // A stamper completing during the scan.
+    lent.activity.lock().unwrap().in_flight = 0;
+    lent.complete_on_scan.store(true, Ordering::SeqCst);
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "a stamp landing completing during the scan declines the proof"
+    );
+    assert_eq!(dep_stamp(&snaps), Some(recorded), "dep stamp not advanced");
+    // Quiescent again: the same proof answers.
+    let got = snaps
+        .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+        .expect("quiescent stamps prove the kept set");
+    assert!(Arc::ptr_eq(&got, &list));
+    assert_ne!(dep_stamp(&snaps), Some(recorded), "dep stamp advanced");
+}
+
+/// A collision and a per-scene (`deps: None`) entry both decline
+/// from stamps with the entry kept; the full ladder then keeps
+/// the collision entry too and drops the per-scene one.
+#[test]
+fn stamp_only_collision_and_per_scene_entries_decline_kept() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[addr as usize..addr as usize + len].fill(3);
+    let (binding, _list) =
+        kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, len, 42, 9);
+    let lent = mem.lent();
+    snaps.begin_scene();
+    // Same key, different bindings: a fold collision.
+    let other = TextureBinding {
+        words: [9, 9, 9, 9],
+        ..binding
+    };
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&other))
+            .is_none(),
+        "a collision declines from stamps"
+    );
+    assert!(
+        snaps.snapshot_sets.get(&42).is_some_and(|e| e.deps.is_some()),
+        "collision entry kept, deps intact"
+    );
+    // A per-scene entry: no deps to prove from.
+    snaps.snapshot_sets.get_mut(&42).unwrap().deps = None;
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "a per-scene entry declines from stamps"
+    );
+    assert!(snaps.snapshot_sets.contains_key(&42), "per-scene entry kept");
+    // The full ladder drops the per-scene entry, as before.
+    let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+    assert!(
+        snaps
+            .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "the ladder drops a per-scene entry"
+    );
+    assert!(!snaps.snapshot_sets.contains_key(&42));
+}
+
+/// The lent map proves at a non-zero region base: offsets are
+/// rebased by the handle's base, so a store at the rebased page
+/// declines and the same set proves clean before it.
+#[test]
+fn a_lent_stamp_map_proves_at_a_nonzero_base() {
+    let base = 0x8000_0000u32;
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = base + 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[8 * PAGE..8 * PAGE + len].fill(3);
+    let (binding, list) =
+        kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, base, addr, len, 42, 9);
+    let lent = mem.lent();
+    snaps.begin_scene();
+    let got = snaps
+        .set_validated_stamp_only(&lent, base, 42, 9, std::slice::from_ref(&binding))
+        .expect("clean stamps prove at a non-zero base");
+    assert!(Arc::ptr_eq(&got, &list));
+    mem.guest_store(8 * PAGE, 9);
+    snaps.begin_scene();
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, base, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "a store at the rebased page declines"
+    );
+}
+
+/// Wrap and rebase through the lent map: the arm renumbers, the
+/// generation check declines the proof with the entry kept, the
+/// guest ladder re-establishes the stamp, and the lent proof
+/// answers again at the renumbered epoch.
+#[test]
+fn wrap_and_rebase_through_the_lent_map_decline_then_recover() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[addr as usize..addr as usize + len].fill(3);
+    let (binding, list) = kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, len, 42, 9);
+    let lent = mem.lent();
+    // Rebase: epoch near the ceiling, the arm renumbers it down
+    // and the recorded generation no longer matches.
+    mem.epoch.store(253, Ordering::SeqCst);
+    snaps.begin_scene();
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "a rebase declines the lent proof"
+    );
+    assert!(snaps.snapshot_sets.contains_key(&42), "entry kept over a rebase");
+    assert_eq!(snaps.scene_stamp, 130, "253 rebased by 124, then armed");
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        let got = snaps
+            .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+            .expect("the ladder re-establishes the set after a rebase");
+        assert!(Arc::ptr_eq(&got, &list));
+    }
+    snaps.begin_scene();
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_some(),
+        "the lent proof answers at the rebased epoch"
+    );
+    // Wrap: with renumbering refused, the arm zeroes the map
+    // and restarts the epoch instead.
+    lent.rebase_refused.store(true, Ordering::SeqCst);
+    mem.epoch.store(254, Ordering::SeqCst);
+    snaps.begin_scene();
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "a wrap declines the lent proof"
+    );
+    assert!(snaps.snapshot_sets.contains_key(&42), "entry kept over a wrap");
+    assert_eq!(mem.epoch.load(Ordering::SeqCst), 1, "epoch restarted");
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        let got = snaps
+            .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+            .expect("the ladder re-establishes the set after a wrap");
+        assert!(Arc::ptr_eq(&got, &list));
+    }
+    snaps.begin_scene();
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_some(),
+        "the lent proof answers after the wrap"
+    );
+}
+
+/// One deferred draw carrying `tex`, geometry empty - the
+/// stamp prover touches neither.
+fn deferred_draw(tex: Option<Box<DeferredTextures>>) -> DeferredGeometry {
+    DeferredGeometry {
+        index_addr: 0,
+        index_len: 0,
+        index_elem: 2,
+        index_wrap: 0,
+        streams: Arc::from([]),
+        bound_streams: [0; crate::vita::gxmctx::MAX_VERTEX_STREAMS],
+        base: Arc::from([]),
+        layout: RowLayout::default(),
+        stride: 0,
+        single_stream: false,
+        tex,
+    }
+}
+
+/// A sampler-block span binding `binding` at unit 0, every other
+/// unit unbound - the parse `prove_deferred_textures` runs.
+fn sampler_span(binding: &TextureBinding) -> Box<[u8]> {
+    let mut span = vec![0u8; 16 * 24];
+    span[0..4].copy_from_slice(&binding.addr.to_le_bytes());
+    for (i, w) in binding.words.iter().enumerate() {
+        span[4 + i * 4..8 + i * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    span.into_boxed_slice()
+}
+
+/// `prove_deferred_textures` across chunk boundaries: the
+/// previous draw's answer carries over a snapshot-lock release,
+/// a draw with no deferred textures stays positional, an
+/// unprovable set is a `Miss`, and the guest thread's live
+/// scene state on the shared cache is untouched throughout.
+#[test]
+fn prove_deferred_textures_chunks_without_touching_the_live_scene() {
+    let base = 0x8000_0000u32;
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = base + 8 * PAGE as u32;
+    let len = 2 * PAGE;
+    mem.bytes[8 * PAGE..8 * PAGE + len].fill(3);
+    // The set key the prover folds from the span and program.
+    let probe = TextureBinding {
+        unit: 0,
+        addr,
+        words: [0x1111_2222, 0x3333_4444, 0, 0],
+        from_precomputed: false,
+    };
+    let key = fold_set_key(9, std::slice::from_ref(&probe));
+    let (binding, list) =
+        kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, base, addr, len, key, 9);
+    let lent = mem.lent();
+    // The guest thread is mid-scene on the shared cache.
+    snaps.begin_scene();
+    let live_scene = snaps.scene_seq;
+    let entry_scene = snaps.snapshot_sets.get(&key).map(|e| e.valid_scene);
+    let snaps = Arc::new(Mutex::new(snaps));
+    let tex = |span: Option<Box<[u8]>>| {
+        Some(Box::new(DeferredTextures {
+            span,
+            fheader: 9,
+            want: 0,
+            albedo: None,
+            vert: None,
+        }))
+    };
+    // Forty draws: past the default sixteen-draw chunk, so the
+    // span-less draws cross at least one lock release. Draw 20
+    // defers nothing; the last binds a set the cache cannot
+    // prove.
+    let mut geo = Vec::new();
+    for i in 0..40 {
+        geo.push(deferred_draw(match i {
+            0 => tex(Some(sampler_span(&binding))),
+            20 => None,
+            39 => tex(Some(sampler_span(&TextureBinding {
+                addr: base + 32 * PAGE as u32,
+                ..binding
+            }))),
+            _ => tex(None),
+        }));
+    }
+    let mut job = ResolveJob {
+        frame: 1,
+        scenes: vec![ResolveScene {
+            id: 1,
+            continues: false,
+            geo,
+            windows: Vec::new(),
+            out: Vec::new(),
+            tex_out: Vec::new(),
+        }],
+    };
+    prove_deferred_textures(&snaps, &lent.handle(base), &mut job);
+    let tex_out = &job.scenes[0].tex_out;
+    assert_eq!(tex_out.len(), 40, "every draw positional");
+    for (i, out) in tex_out.iter().enumerate() {
+        match i {
+            20 => assert!(out.is_none(), "no deferred textures, no answer"),
+            39 => assert!(
+                matches!(out.as_ref().map(|t| &t.frag), Some(TexSet::Miss(..))),
+                "an unprovable set is a Miss for the ladder"
+            ),
+            _ => match out.as_ref().map(|t| &t.frag) {
+                Some(TexSet::Hit(got)) => {
+                    assert!(Arc::ptr_eq(got, &list), "draw {i} proven from stamps")
+                }
+                _ => panic!("draw {i} must prove from stamps"),
+            },
+        }
+    }
+    let snaps = snaps.lock().unwrap();
+    assert_eq!(snaps.scene_seq, live_scene, "no scene begun on the cache");
+    assert_eq!(
+        snaps.snapshot_sets.get(&key).map(|e| e.valid_scene),
+        entry_scene,
+        "entry validity still names the guest's scene"
+    );
+    assert!(
+        snaps.checked_this_scene.is_empty(),
+        "no snapshot marked checked in the live scene"
     );
 }

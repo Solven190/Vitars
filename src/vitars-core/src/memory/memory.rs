@@ -335,6 +335,155 @@ pub trait GuestMemory {
     fn protect_range(&self, off: usize, len: usize) {
         let _ = (off, len);
     }
+
+    /// This memory's dirty-stamp map as a lendable handle, when it
+    /// has one whose operations need no guest-memory lock - see
+    /// [`StampMap`]. `None` (the default) is not "no stores": it
+    /// is "not lendable", and a caller that wanted to prove from
+    /// stamps off the guest thread must decline, never guess.
+    fn stamp_map(&self) -> Option<Arc<dyn StampMap + Send + Sync>> {
+        None
+    }
+}
+
+/// THE DIRTY-STAMP MAP, LENT WITHOUT GUEST MEMORY.
+///
+/// The stamp half of texture proving - [`GuestMemory::dirty_since`]
+/// and the epoch operations around it - reads no guest bytes. On
+/// the Android engine the map itself is atomics, but it was only
+/// reachable through the guest-memory object, whose lock a resume
+/// holds for its whole quantum while dispatching host calls that
+/// take the snapshot lock: guest memory -> host -> snaps. A worker
+/// proving textures under snaps and waiting for guest memory
+/// closes that cycle and deadlocks (see `set_resolver_attached`).
+/// This handle is the seam that breaks it: every operation is
+/// `&self` over atomics, takes no lock, and may run while a guest
+/// resume holds guest memory, so a proving worker holds snaps and
+/// never waits for anything the guest thread holds.
+///
+/// The lent handle is `Send + Sync`; the trait itself is not,
+/// so a guest-thread adapter over a [`GuestCtx`] can run the
+/// same proof code without claiming to be lendable. Offsets are
+/// rebased, as [`GuestMemory`]'s are. The contract is
+/// the trait's own, operation for operation; an implementation
+/// that cannot honour it concurrently must not be lent at all
+/// ([`GuestMemory::stamp_map`] answers `None`).
+///
+/// Epoch advances are NOT atomic against each other: two callers
+/// bumping at once can hand out the same stamp. Callers arm
+/// epochs under the snapshot lock, which serialises them.
+///
+/// # Stamp landing is not atomic, and the accounting that covers it
+/// A writer stamps in pieces - load the epoch, store it per page,
+/// land the bytes - so a proving worker can arm the next epoch,
+/// scan clean and record it while a writer that loaded the old
+/// epoch is still between load and store; the writer then stamps
+/// the old epoch under the recorded one and the range reads clean
+/// over changed bytes for ever. The epoch values alone cannot
+/// close that (stamping one ahead only covers a single advance,
+/// and breaks the bump baseline a caller records after reading),
+/// so a lendable map accounts its stampers instead:
+/// [`Self::stamp_activity`] reports how many stamp landings are
+/// in flight and how many have completed, and the proof code
+/// records a stamp only when the activity was quiescent and
+/// unchanged across its scan. A stamper overlapping the scan
+/// therefore declines the proof, and a stamper starting after
+/// the final activity check loads an epoch at or after the
+/// recorded stamp - the advance that produced that stamp is
+/// ordered before the check - so its stamp reads dirty against
+/// the recording. Wrap and rebase renumber under the same
+/// accounting: a proof whose generation they changed declines,
+/// and a stamp landing after the renumber carries either the
+/// pre-renumber epoch (dirty against every renumbered stamp) or
+/// the new one (dirty against the stamp recorded from it).
+///
+/// That contract binds the WRITERS, not just this trait: every
+/// path that stamps a page or writes guest bytes a stamp covers
+/// must register before it loads the epoch or touches a byte,
+/// stamp before the bytes land, and complete only after both
+/// the stamp and the bytes have landed. The one exception is a
+/// guest store through a remapped page, which stamps nothing:
+/// the trap that remapped it landed a stamp first, and that
+/// stamp is at or after every recorded stamp the page has not
+/// yet been scanned against, so no proof can advance past it
+/// clean. An implementation whose writers cannot honour this
+/// must not be lent.
+pub trait StampMap {
+    /// [`GuestMemory::dirty_since`], from the lent map alone.
+    fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool>;
+    /// [`GuestMemory::bump_dirty_epoch`]. Serialise against other
+    /// advances - see the trait note.
+    fn bump_epoch(&self) -> Option<(u8, bool)>;
+    /// [`GuestMemory::dirty_epoch`].
+    fn epoch(&self) -> Option<u8>;
+    /// [`GuestMemory::rebase_dirty_epoch`]. Serialise as
+    /// [`Self::bump_epoch`].
+    fn rebase_epoch(&self, floor: u8) -> Option<u8>;
+    /// [`GuestMemory::stamp_dirty_pages`].
+    fn stamp_pages(&self, off: usize, len: usize);
+    /// The stamp-landing accounting the proof code validates
+    /// against - see the trait note. The default claims no
+    /// stamper can overlap a proof, which is exact only for a
+    /// map that is never lent: the guest-thread adapter, whose
+    /// proof runs inside a host call the guest cannot preempt
+    /// and external writers cannot enter without the guest-memory
+    /// lock that call already holds. A lent map MUST override
+    /// this with its real accounting.
+    fn stamp_activity(&self) -> StampActivity {
+        StampActivity::default()
+    }
+}
+
+/// A snapshot of a stamp map's landing accounting - see
+/// [`StampMap`]. The proof code takes one before its scan and
+/// one after, and records only when both are quiescent and
+/// equal: any stamper that overlapped the scan either is still
+/// in flight in the second snapshot or completed during it and
+/// moved `completed`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StampActivity {
+    /// Stamp landings registered and not yet completed.
+    pub in_flight: u64,
+    /// Stamp landings completed since the map was built.
+    pub completed: u64,
+}
+
+impl StampActivity {
+    /// No stamper is between registering and completing.
+    pub fn quiescent(&self) -> bool {
+        self.in_flight == 0
+    }
+}
+
+/// A lent stamp map WITH the guest-region base its offsets are
+/// rebased against, as one handle: a map paired with another
+/// region's base would prove the wrong pages clean, so the pair
+/// is made where both are known (the engine, a [`GuestCtx`])
+/// and never assembled at the proving call site.
+#[derive(Clone)]
+pub struct StampHandle {
+    map: Arc<dyn StampMap + Send + Sync>,
+    base: u32,
+}
+
+impl StampHandle {
+    /// Pair `map` with the base of the region it stamps. The
+    /// caller asserts the pairing; the engine and
+    /// [`GuestCtx::stamp_handle`] are the pairings that know.
+    pub fn new(map: Arc<dyn StampMap + Send + Sync>, base: u32) -> Self {
+        Self { map, base }
+    }
+
+    /// The guest-region base this handle's offsets rebase from.
+    pub fn base(&self) -> u32 {
+        self.base
+    }
+
+    /// The lent map alone, for the proof code that takes the
+    /// pair apart inside the crate.
+    pub fn map(&self) -> &dyn StampMap {
+        &*self.map
+    }
 }
 
 /// Dirty-map page size exponent: a page is `1 << DIRTY_SHIFT` bytes. The host that
@@ -581,6 +730,11 @@ impl GuestMemory for PrefetchedMemory<'_> {
     }
     fn protect_range(&self, off: usize, len: usize) {
         self.base.protect_range(off, len)
+    }
+    /// The LIVE map, not this overlay's copy: lending is for a
+    /// worker proving against current stamps.
+    fn stamp_map(&self) -> Option<Arc<dyn StampMap + Send + Sync>> {
+        self.base.stamp_map()
     }
 }
 
@@ -962,6 +1116,14 @@ impl<'a> GuestCtx<'a> {
     /// caller owes the same subtraction on every stamp it holds.
     pub fn rebase_dirty_epoch(&self, floor: u8) -> Option<u8> {
         self.mem.rebase_dirty_epoch(floor)
+    }
+
+    /// The lendable stamp map with this context's base - see
+    /// [`GuestMemory::stamp_map`] and [`StampHandle`].
+    pub fn stamp_handle(&self) -> Option<StampHandle> {
+        self.mem
+            .stamp_map()
+            .map(|map| StampHandle::new(map, self.base))
     }
 
     /// Write `bytes` at guest address `addr` (clamped to range).

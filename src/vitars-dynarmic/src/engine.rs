@@ -58,7 +58,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use vitars_core::host_calls::{GuestMemory as RuntimeMemory, SliceMemory, dirty_runs_from_pages};
+use vitars_core::host_calls::{
+    GuestMemory as RuntimeMemory, SliceMemory, StampActivity, StampHandle, StampMap,
+    dirty_runs_from_pages,
+};
 use vitars_core::sched::{FiberEnd, GuestEngine, GuestThread, Stop, ThreadHandle, ThreadStep};
 use vitars_core::vita::fast_imports::{self, FastImport};
 use vitars_core::{ImportDispatch, Reentry, SvcOutcome};
@@ -346,10 +349,41 @@ enum InvalWriter {
 /// and remaps it (a load stamps too - conservative, and the
 /// re-read it costs is one page). Pages never protected need
 /// no stamp: no proof covers them. Host writes stamp directly.
+///
+/// Stamp landing is accounted (`in_flight`/`completed`, see
+/// `StampMap` in the core): every writer registers with
+/// [`DirtyTracker::begin_stamp`] before it loads the epoch or
+/// touches a byte, stamps before its bytes land, and completes
+/// the guard only after both have landed. The epoch, the page
+/// stamps and the accounting are all `SeqCst`, so the proof
+/// code's activity check either sees a stamper that overlapped
+/// its scan or the stamper's epoch load is ordered after the
+/// advance that produced the recorded stamp. The `protected`
+/// flags stay `Relaxed`: only the guest thread sets them
+/// (`protect_range`, inside a resume) and only the guest thread
+/// reads them (`note_access`), and the proving worker never
+/// reads them at all.
 struct DirtyTracker {
     stamps: Vec<AtomicU8>,
     protected: Vec<AtomicBool>,
     epoch: AtomicU8,
+    /// Stamp landings registered and not yet completed.
+    in_flight: AtomicU64,
+    /// Stamp landings completed since construction.
+    completed: AtomicU64,
+}
+
+/// One registered stamp landing. Dropping it completes the
+/// landing: the completion count moves before the in-flight
+/// count drops, so a proof reading activity either side of its
+/// scan cannot miss a landing that overlapped it.
+struct StampGuard<'a>(&'a DirtyTracker);
+
+impl Drop for StampGuard<'_> {
+    fn drop(&mut self) {
+        self.0.completed.fetch_add(1, Ordering::SeqCst);
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl DirtyTracker {
@@ -359,6 +393,8 @@ impl DirtyTracker {
             stamps: (0..pages).map(|_| AtomicU8::new(0)).collect(),
             protected: (0..pages).map(|_| AtomicBool::new(false)).collect(),
             epoch: AtomicU8::new(1),
+            in_flight: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
         }
     }
 
@@ -371,11 +407,48 @@ impl DirtyTracker {
         (first <= last).then_some((first, last))
     }
 
+    /// Register a stamp landing. The guard must be taken
+    /// before the epoch is loaded or any covered byte is
+    /// written, and held until the stamp and the bytes have
+    /// both landed.
+    fn begin_stamp(&self) -> StampGuard<'_> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        StampGuard(self)
+    }
+
+    /// The landing accounting, read in-flight first: a landing
+    /// that completes between the two loads has already moved
+    /// `completed` before it dropped `in_flight`, so the second
+    /// load cannot miss it.
+    fn activity(&self) -> StampActivity {
+        let in_flight = self.in_flight.load(Ordering::SeqCst);
+        let completed = self.completed.load(Ordering::SeqCst);
+        StampActivity {
+            in_flight,
+            completed,
+        }
+    }
+
+    fn epoch(&self) -> u8 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Stamp `[off, off + len)` at the current epoch, as one
+    /// self-contained landing with no bytes of its own - the
+    /// stack stamping an arm does. A writer with bytes takes
+    /// [`Self::begin_stamp`] itself and stamps under it.
     fn stamp_range(&self, off: usize, len: usize) {
-        let epoch = self.epoch.load(Ordering::Relaxed);
+        let guard = self.begin_stamp();
+        self.stamp_range_held(&guard, off, len);
+    }
+
+    /// [`Self::stamp_range`] under a guard the caller holds
+    /// across its byte write as well.
+    fn stamp_range_held(&self, _guard: &StampGuard<'_>, off: usize, len: usize) {
+        let epoch = self.epoch();
         if let Some((first, last)) = self.page_range(off, len) {
             for page in first..=last {
-                self.stamps[page].store(epoch, Ordering::Relaxed);
+                self.stamps[page].store(epoch, Ordering::SeqCst);
             }
         }
     }
@@ -391,7 +464,7 @@ impl DirtyTracker {
         Some(
             self.stamps[first..=last]
                 .iter()
-                .any(|s| s.load(Ordering::Relaxed) >= stamp),
+                .any(|s| s.load(Ordering::SeqCst) >= stamp),
         )
     }
 
@@ -415,7 +488,7 @@ impl DirtyTracker {
             |page| {
                 self.stamps
                     .get(page)
-                    .map_or(0, |s| s.load(Ordering::Relaxed))
+                    .map_or(0, |s| s.load(Ordering::SeqCst))
             },
             out,
         );
@@ -423,30 +496,57 @@ impl DirtyTracker {
     }
 
     fn bump_epoch(&self) -> Option<(u8, bool)> {
-        let next = self.epoch.load(Ordering::Relaxed).wrapping_add(1);
+        let next = self.epoch().wrapping_add(1);
         if next == 0 || next == u8::MAX {
             for s in &self.stamps {
-                s.store(0, Ordering::Relaxed);
+                s.store(0, Ordering::SeqCst);
             }
-            self.epoch.store(1, Ordering::Relaxed);
+            self.epoch.store(1, Ordering::SeqCst);
             return Some((1, true));
         }
-        self.epoch.store(next, Ordering::Relaxed);
+        self.epoch.store(next, Ordering::SeqCst);
         Some((next, false))
     }
 
     fn rebase_epoch(&self, floor: u8) -> Option<u8> {
         for s in &self.stamps {
-            let v = s.load(Ordering::Relaxed);
+            let v = s.load(Ordering::SeqCst);
             s.store(
                 if v >= floor { v - floor + 1 } else { 0 },
-                Ordering::Relaxed,
+                Ordering::SeqCst,
             );
         }
-        let cur = self.epoch.load(Ordering::Relaxed);
+        let cur = self.epoch();
         let next = if cur >= floor { cur - floor + 1 } else { 1 };
-        self.epoch.store(next, Ordering::Relaxed);
+        self.epoch.store(next, Ordering::SeqCst);
         Some(next)
+    }
+}
+
+/// The lendable stamp map: the tracker alone, atomics only.
+/// Every operation is the tracker's own; none takes the
+/// guest-memory lock, so a proving worker may hold the snapshot
+/// lock and still never wait on a guest resume.
+struct EngineStampMap(Arc<DirtyTracker>);
+
+impl StampMap for EngineStampMap {
+    fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
+        self.0.dirty_since(off, len, stamp)
+    }
+    fn bump_epoch(&self) -> Option<(u8, bool)> {
+        self.0.bump_epoch()
+    }
+    fn epoch(&self) -> Option<u8> {
+        Some(self.0.epoch())
+    }
+    fn rebase_epoch(&self, floor: u8) -> Option<u8> {
+        self.0.rebase_epoch(floor)
+    }
+    fn stamp_pages(&self, off: usize, len: usize) {
+        self.0.stamp_range(off, len);
+    }
+    fn stamp_activity(&self) -> StampActivity {
+        self.0.activity()
     }
 }
 
@@ -506,7 +606,11 @@ struct Shared<H> {
     /// [`DirtyTracker`]). Without a page table every access
     /// already callbacks, and the tracker still answers: the
     /// callback stamps protected pages the same way.
-    dirty: DirtyTracker,
+    dirty: Arc<DirtyTracker>,
+    /// The stamp map as a lendable handle, built once over
+    /// `dirty`: proving textures from stamps needs no guest
+    /// memory and must not wait for its lock.
+    stamp_map: Arc<dyn StampMap + Send + Sync>,
     externs: TrapMap<u32>,
     redirects: TrapMap<(u32, bool)>,
     /// Per-import-index fast form, built at construction from the
@@ -653,16 +757,29 @@ impl MemView<'_> {
     /// current epoch and remap it, unless it is a code page
     /// (those stay unmapped so stores keep recording dirty
     /// ranges; the stamp still lands on every access).
+    ///
+    /// The landing is registered before the epoch load, so a
+    /// proving worker either declines over it or records a
+    /// stamp this access then stamps at or after. The guard
+    /// ends when the stamp has landed and the page is remapped,
+    /// before the guest's own store: that store and every later
+    /// direct store to the page are covered by the landed
+    /// stamp, which is at or after every recorded stamp the
+    /// page has not yet been scanned against, so no proof can
+    /// advance past it clean.
     fn note_access(&self, off: usize, len: usize) {
         let Some((first, last)) = self.dirty.page_range(off, len) else {
             return;
         };
+        if !(first..=last).any(|page| self.dirty.protected[page].load(Ordering::Relaxed)) {
+            return;
+        }
+        let _guard = self.dirty.begin_stamp();
         for page in first..=last {
             if !self.dirty.protected[page].load(Ordering::Relaxed) {
                 continue;
             }
-            self.dirty.stamps[page]
-                .store(self.dirty.epoch.load(Ordering::Relaxed), Ordering::Relaxed);
+            self.dirty.stamps[page].store(self.dirty.epoch(), Ordering::SeqCst);
             let code = self
                 .code_pages
                 .get(page / 64)
@@ -721,6 +838,7 @@ struct HostMem<'a> {
     code_pages: &'a [AtomicU64],
     fetched: &'a FetchedCode,
     tracker: &'a DirtyTracker,
+    stamp_map: Option<&'a Arc<dyn StampMap + Send + Sync>>,
     protect: &'a dyn Fn(usize, usize),
     dirty: DirtyRanges,
 }
@@ -730,6 +848,7 @@ impl<'a> HostMem<'a> {
         bytes: &'a mut [u8], base: u32, code_pages: &'a [AtomicU64],
         fetched: &'a FetchedCode,
         tracker: &'a DirtyTracker,
+        stamp_map: Option<&'a Arc<dyn StampMap + Send + Sync>>,
         protect: &'a dyn Fn(usize, usize),
     ) -> Self {
         Self {
@@ -738,6 +857,7 @@ impl<'a> HostMem<'a> {
             code_pages,
             fetched,
             tracker,
+            stamp_map,
             protect,
             dirty: DirtyRanges::default(),
         }
@@ -755,8 +875,15 @@ impl RuntimeMemory for HostMem<'_> {
         self.inner.read(off, buf);
     }
     fn write(&mut self, off: usize, bytes: &[u8]) {
+        // Registered before the epoch load, stamp before the
+        // bytes, completed after both: a proving worker either
+        // declines over this write or records a stamp it then
+        // stamps at or after. Bytes first would let a proof
+        // scan clean over bytes that had already changed.
+        let guard = self.tracker.begin_stamp();
+        self.tracker.stamp_range_held(&guard, off, bytes.len());
         self.inner.write(off, bytes);
-        self.tracker.stamp_range(off, bytes.len());
+        drop(guard);
         if let Some(addr) = (off as u64)
             .checked_add(self.base as u64)
             .and_then(|a| u32::try_from(a).ok())
@@ -788,13 +915,16 @@ impl RuntimeMemory for HostMem<'_> {
         self.tracker.bump_epoch()
     }
     fn dirty_epoch(&self) -> Option<u8> {
-        Some(self.tracker.epoch.load(Ordering::Relaxed))
+        Some(self.tracker.epoch())
     }
     fn rebase_dirty_epoch(&self, floor: u8) -> Option<u8> {
         self.tracker.rebase_epoch(floor)
     }
     fn protect_range(&self, off: usize, len: usize) {
         (self.protect)(off, len);
+    }
+    fn stamp_map(&self) -> Option<Arc<dyn StampMap + Send + Sync>> {
+        self.stamp_map.cloned()
     }
 }
 
@@ -1015,6 +1145,15 @@ impl<H> DynarmicEngine<H> {
         (self.shared.base, self.shared.mem_len)
     }
 
+    /// The dirty-stamp map as a lendable handle, paired with
+    /// this engine's guest-region base: a worker proving
+    /// texture sets from stamps alone takes this and the
+    /// snapshot lock, and never the guest-memory lock a resume
+    /// holds. See `StampMap` in the core.
+    pub fn stamp_handle(&self) -> StampHandle {
+        StampHandle::new(self.shared.stamp_map.clone(), self.shared.base)
+    }
+
     fn offset(&self, addr: u32, len: usize) -> Option<usize> {
         let off = addr.checked_sub(self.shared.base)? as usize;
         (off.checked_add(len)? <= self.shared.mem_len).then_some(off)
@@ -1056,14 +1195,19 @@ impl<H> DynarmicEngine<H> {
         };
         {
             let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
-            // Stamp before the bytes land, under the lock, so no
-            // snapshot can take a clean proof over the new bytes.
-            self.shared.dirty.stamp_range(off, bytes.len());
+            // Registered before the epoch load and held across
+            // the bytes, so a proving worker - which takes no
+            // guest-memory lock - either declines over this
+            // write or records a stamp it then stamps at or
+            // after. The lock alone no longer orders it.
+            let guard = self.shared.dirty.begin_stamp();
+            self.shared.dirty.stamp_range_held(&guard, off, bytes.len());
             if let Some(dst) = mem.get_mut(off..off + bytes.len()) {
                 dst.copy_from_slice(bytes);
             } else {
                 return;
             }
+            drop(guard);
         }
         self.shared.invalidate_range(addr, bytes.len(), InvalWriter::Host);
     }
@@ -1226,6 +1370,9 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 import_nids.len()
             );
         }
+        let dirty = Arc::new(DirtyTracker::new(mem.len()));
+        let stamp_map: Arc<dyn StampMap + Send + Sync> =
+            Arc::new(EngineStampMap(dirty.clone()));
         Some(Self {
             shared: Arc::new(Shared {
                 host,
@@ -1233,7 +1380,8 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 code_pages: (0..code_page_words).map(|_| AtomicU64::new(0)).collect(),
                 fetched: FetchedCode::default(),
                 page_table,
-                dirty: DirtyTracker::new(mem.len()),
+                dirty,
+                stamp_map,
                 mem: Mutex::new(mem),
                 base,
                 externs: extern_map,
@@ -1383,8 +1531,10 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             if src.checked_add(len).is_some_and(|end| end <= mem.len())
                 && dst.checked_add(len).is_some_and(|end| end <= mem.len())
             {
+                let guard = self.shared.dirty.begin_stamp();
+                self.shared.dirty.stamp_range_held(&guard, dst, len);
                 mem.copy_within(src..src + len, dst);
-                self.shared.dirty.stamp_range(dst, len);
+                drop(guard);
                 drop(mem);
                 // Host write like any other: no thread may keep
                 // compiled blocks over the copied bytes.
@@ -1648,16 +1798,20 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                     && touches_code_page(&self.shared.code_pages, self.shared.base, addr, 4)
             })
         {
+            // One registered landing for the plan's writes:
+            // stamp before bytes, as a host write does, so a
+            // proving worker cannot scan clean over bytes that
+            // have already changed.
+            let guard = self.shared.dirty.begin_stamp();
             for &(addr, value) in &plan.writes[..plan.write_count] {
                 if let Some(off) =
                     fast_imports::store_offset(addr, self.shared.base, mem_bytes.len())
                 {
-                    // The host write's own side effects, in its order:
-                    // the bytes, then the dirty stamp.
+                    self.shared.dirty.stamp_range_held(&guard, off, 4);
                     mem_bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
-                    self.shared.dirty.stamp_range(off, 4);
                 }
             }
+            drop(guard);
             regs[0] = plan.ret;
             state.regs = regs;
             self.shared
@@ -1673,7 +1827,7 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             let mut slice = HostMem::new(
                 mem_bytes, self.shared.base, &self.shared.code_pages,
                 &self.shared.fetched, &self.shared.dirty,
-                &protect,
+                Some(&self.shared.stamp_map), &protect,
             );
             let outcome = host.dispatch(index, &mut regs, &mut vfp, &mut slice, self.shared.base);
             *self.gxm_context_cache = Some(host.gxm_context());
@@ -2128,6 +2282,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                                 &self.shared.code_pages,
                                 &self.shared.fetched,
                                 &self.shared.dirty,
+                                Some(&self.shared.stamp_map),
                                 &protect,
                             );
                             call.seed(&mut regs, &mut slice, self.shared.base);
@@ -2305,7 +2460,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
                         HostMem::new(
                         mem_bytes, self.shared.base, &self.shared.code_pages,
                         &self.shared.fetched, &self.shared.dirty,
-                        &protect,
+                        Some(&self.shared.stamp_map), &protect,
                     );
                     call.seed(&mut regs, &mut slice, self.shared.base);
                     self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
@@ -2417,7 +2572,7 @@ mod coherence_tests {
         let pages: Vec<AtomicU64> = (0..1).map(|_| AtomicU64::new(0)).collect();
         let tracker = DirtyTracker::new(4096);
         let fetched = FetchedCode::default();
-        let mem = HostMem::new(&mut bytes, 0x8000_0000, &pages, &fetched, &tracker, &|_, _| {});
+        let mem = HostMem::new(&mut bytes, 0x8000_0000, &pages, &fetched, &tracker, None, &|_, _| {});
         assert!(mem.direct());
     }
 
@@ -2465,5 +2620,119 @@ mod coherence_tests {
             "below region"
         );
         assert!(!touches_code_page(&pages, base, base + 0x1000, 0), "empty");
+    }
+
+    /// The epoch race a proving worker opens, closed by the
+    /// landing accounting: a stamper that loaded the old epoch
+    /// is paused before its page store while the prover arms
+    /// the next epoch and scans clean. Recording the armed
+    /// stamp there read clean over the changed bytes for ever;
+    /// the activity check declines instead, the recorded stamp
+    /// stays where it was, and the landed stamp reads dirty
+    /// against it.
+    #[test]
+    fn a_paused_stamp_landing_declines_the_proof() {
+        use std::sync::Barrier;
+        let tracker = Arc::new(DirtyTracker::new(0x1_0000));
+        let (recorded, wrapped) = tracker.bump_epoch().expect("epoch");
+        assert!(!wrapped);
+        let loaded = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let stamper = {
+            let tracker = tracker.clone();
+            let loaded = loaded.clone();
+            let release = release.clone();
+            std::thread::spawn(move || {
+                let guard = tracker.begin_stamp();
+                let epoch = tracker.epoch();
+                loaded.wait();
+                release.wait();
+                tracker.stamps[8].store(epoch, Ordering::SeqCst);
+                drop(guard);
+            })
+        };
+        loaded.wait();
+        // The prover arms and scans while the landing is paused.
+        let (armed, wrapped) = tracker.bump_epoch().expect("epoch");
+        assert!(!wrapped);
+        let before = tracker.activity();
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, recorded), Some(false));
+        let after = tracker.activity();
+        // The proof declines: it does not record `armed`.
+        assert!(
+            !before.quiescent() || after != before,
+            "activity must expose the paused landing: {before:?} -> {after:?}"
+        );
+        release.wait();
+        stamper.join().expect("stamper");
+        // The hazard the decline avoided, and the answer the
+        // un-advanced recording gives for ever after.
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, armed), Some(false));
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, recorded), Some(true));
+        assert!(tracker.activity().quiescent());
+    }
+
+    /// A landing that completes between the prover's scan and
+    /// its second activity read moves the completion count, so
+    /// the proof declines there too - and a stamper starting
+    /// after that read loads the armed epoch, so its stamp
+    /// reads dirty against the recording.
+    #[test]
+    fn a_landing_completing_during_the_scan_declines_the_proof() {
+        let tracker = DirtyTracker::new(0x1_0000);
+        let (recorded, _) = tracker.bump_epoch().expect("epoch");
+        let (armed, _) = tracker.bump_epoch().expect("epoch");
+        let before = tracker.activity();
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, recorded), Some(false));
+        // The stamper that loaded the pre-arm epoch lands now,
+        // bytes and all, and completes.
+        {
+            let guard = tracker.begin_stamp();
+            tracker.stamps[8].store(recorded, Ordering::SeqCst);
+            drop(guard);
+        }
+        assert_ne!(tracker.activity(), before, "completion must move activity");
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, armed), Some(false));
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, recorded), Some(true));
+        // A stamper starting after a quiescent check stamps the
+        // armed epoch itself.
+        let before = tracker.activity();
+        assert!(before.quiescent());
+        tracker.stamp_range(0x9000, 0x1000);
+        assert_eq!(tracker.dirty_since(0x9000, 0x1000, armed), Some(true));
+    }
+
+    /// Wrap and rebase under a paused landing: the renumber
+    /// proceeds, the activity check declines the proof, and
+    /// the stamp that lands afterwards - carrying the
+    /// pre-renumber epoch - reads dirty against every
+    /// renumbered recording.
+    #[test]
+    fn wrap_and_rebase_under_a_paused_landing_stay_dirty() {
+        // Wrap: epoch 254, the arm zeroes the map and restarts.
+        let tracker = DirtyTracker::new(0x1_0000);
+        tracker.epoch.store(254, Ordering::SeqCst);
+        let guard = tracker.begin_stamp();
+        let loaded = tracker.epoch();
+        let (armed, wrapped) = tracker.bump_epoch().expect("epoch");
+        assert!(wrapped);
+        assert_eq!(armed, 1);
+        assert!(!tracker.activity().quiescent(), "landing still in flight");
+        tracker.stamps[8].store(loaded, Ordering::SeqCst);
+        drop(guard);
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, armed), Some(true));
+        // Rebase: epoch 253 renumbered by floor 125, a recording
+        // of 200 renumbered to 76.
+        let tracker = DirtyTracker::new(0x1_0000);
+        tracker.epoch.store(253, Ordering::SeqCst);
+        let guard = tracker.begin_stamp();
+        let loaded = tracker.epoch();
+        let rebased = tracker.rebase_epoch(125).expect("epoch");
+        assert_eq!(rebased, 129);
+        assert!(!tracker.activity().quiescent(), "landing still in flight");
+        tracker.stamps[8].store(loaded, Ordering::SeqCst);
+        drop(guard);
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, 76), Some(true));
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, rebased), Some(true));
     }
 }

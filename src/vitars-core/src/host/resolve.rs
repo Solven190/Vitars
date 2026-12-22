@@ -139,17 +139,23 @@ pub(super) static RESOLVER_ATTACHED: std::sync::atomic::AtomicBool = std::sync::
 /// `sceGxmDraw` on Android and only its counters move - see
 /// `Phase::always_timed`.
 ///
-/// One edge of that cycle is already gone: re-proving a kept texture
-/// set now needs only the dirty-stamp map and the retained buffers,
-/// no guest bytes and no re-arming (`prove_stamp_clean`). What a
-/// resolver still cannot do without the lock is everything else a
-/// job reads - geometry, uniform windows, a set it cannot prove
-/// (building one reads guest pixels and the host's recorded
-/// formats) - and the stamp map itself is not yet lendable: it
-/// lives behind the same guest-memory object. Lending the stamps
-/// alone would let a worker prove the clean sets and hand the rest
-/// back as misses for the guest thread, with no cycle: the worker
-/// would hold snaps and never wait for guest memory.
+/// The stamp edge of that cycle is gone: re-proving a kept texture
+/// set needs only the dirty-stamp map and the retained buffers, no
+/// guest bytes and no re-arming (`prove_stamp_clean`), and the map
+/// is now lendable without the guest-memory lock ([`StampMap`],
+/// [`prove_deferred_textures`]). A worker proving stamps alone
+/// holds snaps and never waits for guest memory, so it closes no
+/// cycle and may attach on Android - provided it proves through
+/// the lent handle, whose landing accounting is what makes a
+/// proof recorded while the guest writes sound (see
+/// [`StampMap`]); a set a landing overlaps declines to a `Miss`
+/// for the guest thread's ladder. What still cannot move is
+/// everything else a job reads - geometry, uniform windows, a set
+/// stamps cannot prove (building one reads guest pixels and the
+/// host's recorded formats): those stay with the guest thread,
+/// which takes the stamp worker's misses at apply. Attaching the
+/// FULL resolver here remains barred until guest bytes are
+/// lendable the same way.
 pub fn set_resolver_attached(on: bool) {
     RESOLVER_ATTACHED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
@@ -179,6 +185,13 @@ pub struct ResolverHandles {
 impl ResolverHandles {
     pub fn post(&self) -> Arc<AsyncResolve> {
         self.post.clone()
+    }
+
+    /// Prove `job`'s deferred texture sets from stamps alone -
+    /// see [`prove_deferred_textures`]. The worker form: holds
+    /// only the snapshot lock, never guest memory.
+    pub fn prove_textures(&self, stamps: &StampHandle, job: &mut ResolveJob) {
+        prove_deferred_textures(&self.snaps, stamps, job);
     }
 }
 
@@ -216,6 +229,16 @@ pub struct FlipResolveJob {
     pub(super) job: ResolveJob,
     pub(super) post: Arc<AsyncResolve>,
     pub(super) snaps: Arc<std::sync::Mutex<TextureSnapshots>>,
+}
+
+impl FlipResolveJob {
+    /// Prove this job's deferred texture sets from stamps alone,
+    /// where its geometry stays with the guest thread instead of
+    /// [`compute_flip_resolve_job`]. See
+    /// [`prove_deferred_textures`].
+    pub fn prove_textures(&mut self, stamps: &StampHandle) {
+        prove_deferred_textures(&self.snaps, stamps, &mut self.job);
+    }
 }
 
 /// Compute a taken flip job over guest memory `mem` (region base `base`) and post it. Takes no
@@ -352,6 +375,144 @@ pub(super) fn compute_resolve_job_chunked(
     }
 }
 
+/// One scene's deferred texture sets, proven draw by draw through
+/// `validate` - the full ladder over live memory in
+/// [`compute_resolve_job`], stamps alone in
+/// [`prove_deferred_textures`]. `prev`/`prev_vert` carry the
+/// previous draw's answer across calls, so a caller may chunk a
+/// scene across snapshot-lock holds without changing an answer.
+fn prove_scene_draws(
+    snaps: &mut TextureSnapshots,
+    geo: &[DeferredGeometry],
+    prev: &mut Option<TexSet>,
+    prev_vert: &mut Option<(u64, TexSet)>,
+    raw: &mut Vec<(u32, crate::vita::gxmctx::TexBinding)>,
+    validate: &mut dyn FnMut(
+        &mut TextureSnapshots,
+        u64,
+        u64,
+        &[TextureBinding],
+    ) -> Option<Arc<[crate::capture::BoundTexture]>>,
+) -> Vec<Option<ResolvedTextures>> {
+    let mut tex_out = Vec::with_capacity(geo.len());
+    for g in geo.iter() {
+        let Some(t) = &g.tex else {
+            tex_out.push(None);
+            continue;
+        };
+        let frag = match &t.span {
+            // The same bytes as the previous draw of this scene: the same list, exactly as
+            // `set_from_previous_draw` answers at the draw.
+            None => prev
+                .clone()
+                .unwrap_or_else(|| TexSet::Hit(crate::capture::no_textures())),
+            Some(span) => {
+                crate::vita::gxmctx::texture_bindings_in_span(span, raw);
+                // ONLY THE UNITS THIS PROGRAM SAMPLES - `draw_textures_now`'s narrowing.
+                let narrow = t.want != 0 && sampler_narrow_enabled();
+                let binds: Vec<TextureBinding> = raw
+                    .iter()
+                    .filter(|(unit, _)| {
+                        !(narrow && (*unit >= 32 || t.want & (1u32 << *unit) == 0))
+                    })
+                    .map(|(unit, b)| TextureBinding {
+                        unit: *unit,
+                        addr: b.addr,
+                        words: b.words,
+                        from_precomputed: b.from_precomputed,
+                    })
+                    .collect();
+                let key = fold_set_key(t.fheader as u64, &binds);
+                match validate(snaps, key, t.fheader as u64, &binds) {
+                    Some(list) => TexSet::Hit(list),
+                    None => TexSet::Miss(key, binds.into()),
+                }
+            }
+        };
+        *prev = Some(frag.clone());
+        let vert = t.vert.as_ref().map(|(generation, binds)| match &*prev_vert {
+            Some((g2, set)) if g2 == generation => set.clone(),
+            _ => {
+                let key = fold_set_key(VERTEX_STAGE_TAG, binds);
+                let set = match validate(snaps, key, VERTEX_STAGE_TAG, binds) {
+                    Some(list) => TexSet::Hit(list),
+                    None => TexSet::Miss(key, binds.clone()),
+                };
+                *prev_vert = Some((*generation, set.clone()));
+                set
+            }
+        });
+        tex_out.push(Some(ResolvedTextures {
+            frag,
+            vert,
+            fheader: t.fheader,
+            albedo: t.albedo,
+        }));
+    }
+    tex_out
+}
+
+/// Prove a job's deferred texture sets from STAMPS ALONE, over a
+/// lent map - the half of the resolver that may run off the guest
+/// thread on an engine whose resume holds guest memory (see
+/// [`StampMap`] and `set_resolver_attached`). Holds only the
+/// snapshot lock, in [`resolve_chunk`] draws at a time so a draw
+/// on the guest thread waits for at most one chunk, and never
+/// waits for guest memory or the host lock: no lock cycle exists
+/// for it to close.
+///
+/// Fills each scene's `tex_out` as [`compute_resolve_job`]
+/// does - a set stamps cannot prove is a `Miss` for the apply
+/// step's full ladder, its entry kept - and touches neither
+/// geometry nor windows: those still read guest bytes and remain
+/// the guest thread's (or a memory-lending engine's) work. A
+/// scene with no deferred textures is left as found.
+///
+/// It does NOT begin a scene on the shared cache, unlike
+/// [`compute_resolve_job`]: the guest thread may be mid-scene on
+/// that cache, and `begin_scene` would clear its checked marks,
+/// advance the scene sequence its entries' `valid_scene` names,
+/// and reset the stamp it armed. The stamp proof needs none of
+/// that - it arms the epoch lazily if the guest has not, records
+/// only stamp-guarded state, and neither reads nor writes the
+/// scene-scoped marks (see `set_validated_stamp_only`). Between
+/// chunks the guest thread may therefore begin and prove its own
+/// scenes; each set here is re-verified by key, bindings,
+/// dependency stamps, stamp generation and landing accounting
+/// in the chunk that proves it, against the cache as that chunk
+/// finds it - the same terms the full resolver proves on, whose
+/// sync points bar a rewrite landing before apply.
+pub(super) fn prove_deferred_textures(
+    snaps: &std::sync::Mutex<TextureSnapshots>,
+    stamps: &StampHandle,
+    job: &mut ResolveJob,
+) {
+    let chunk = resolve_chunk().max(1);
+    for rs in job.scenes.iter_mut() {
+        if rs.geo.iter().all(|g| g.tex.is_none()) {
+            continue;
+        }
+        let _t = crate::perf::scope(crate::perf::Phase::DrawTextureBind);
+        let (mut prev, mut prev_vert, mut raw) = (None, None, Vec::new());
+        let mut tex_out = Vec::with_capacity(rs.geo.len());
+        for draws in rs.geo.chunks(chunk) {
+            let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
+            crate::perf::snaps_taken(crate::site!());
+            tex_out.extend(prove_scene_draws(
+                &mut s,
+                draws,
+                &mut prev,
+                &mut prev_vert,
+                &mut raw,
+                &mut |snaps, key, tag, binds| {
+                    snaps.set_validated_stamp_only(stamps.map(), stamps.base(), key, tag, binds)
+                },
+            ));
+        }
+        rs.tex_out = tex_out;
+    }
+}
+
 /// Read every draw of `job`: its index bytes, the vertex rows they reach, and any uniform
 /// window the draw-time snapshot says had not been written yet. `job.scenes[..].out` is filled
 /// in draw order.
@@ -384,65 +545,15 @@ pub(super) fn compute_resolve_job(snaps: &mut TextureSnapshots, ctx: &GuestCtx, 
             snaps.begin_scene();
         }
         let _t = crate::perf::scope(crate::perf::Phase::DrawTextureBind);
-        let mut prev: Option<TexSet> = None;
-        let mut prev_vert: Option<(u64, TexSet)> = None;
-        let mut raw = Vec::new();
-        let mut tex_out = Vec::with_capacity(rs.geo.len());
-        for g in rs.geo.iter() {
-            let Some(t) = &g.tex else {
-                tex_out.push(None);
-                continue;
-            };
-            let frag = match &t.span {
-                // The same bytes as the previous draw of this scene: the same list, exactly as
-                // `set_from_previous_draw` answers at the draw.
-                None => prev
-                    .clone()
-                    .unwrap_or_else(|| TexSet::Hit(crate::capture::no_textures())),
-                Some(span) => {
-                    crate::vita::gxmctx::texture_bindings_in_span(span, &mut raw);
-                    // ONLY THE UNITS THIS PROGRAM SAMPLES - `draw_textures_now`'s narrowing.
-                    let narrow = t.want != 0 && sampler_narrow_enabled();
-                    let binds: Vec<TextureBinding> = raw
-                        .iter()
-                        .filter(|(unit, _)| {
-                            !(narrow && (*unit >= 32 || t.want & (1u32 << *unit) == 0))
-                        })
-                        .map(|(unit, b)| TextureBinding {
-                            unit: *unit,
-                            addr: b.addr,
-                            words: b.words,
-                            from_precomputed: b.from_precomputed,
-                        })
-                        .collect();
-                    let key = fold_set_key(t.fheader as u64, &binds);
-                    match snaps.set_validated(ctx, key, t.fheader as u64, &binds) {
-                        Some(list) => TexSet::Hit(list),
-                        None => TexSet::Miss(key, binds.into()),
-                    }
-                }
-            };
-            prev = Some(frag.clone());
-            let vert = t.vert.as_ref().map(|(generation, binds)| match &prev_vert {
-                Some((g2, set)) if g2 == generation => set.clone(),
-                _ => {
-                    let key = fold_set_key(VERTEX_STAGE_TAG, binds);
-                    let set = match snaps.set_validated(ctx, key, VERTEX_STAGE_TAG, binds) {
-                        Some(list) => TexSet::Hit(list),
-                        None => TexSet::Miss(key, binds.clone()),
-                    };
-                    prev_vert = Some((*generation, set.clone()));
-                    set
-                }
-            });
-            tex_out.push(Some(ResolvedTextures {
-                frag,
-                vert,
-                fheader: t.fheader,
-                albedo: t.albedo,
-            }));
-        }
-        rs.tex_out = tex_out;
+        let (mut prev, mut prev_vert, mut raw) = (None, None, Vec::new());
+        rs.tex_out = prove_scene_draws(
+            snaps,
+            &rs.geo,
+            &mut prev,
+            &mut prev_vert,
+            &mut raw,
+            &mut |snaps, key, tag, binds| snaps.set_validated(ctx, key, tag, binds),
+        );
     }
     // TWO CROSSINGS FOR THE WHOLE RESOLVE, NOT ONE PER RANGE. See `PrefetchedMemory`.
     // Stage 1: every draw's index bytes and uniform windows (addresses known now), plus

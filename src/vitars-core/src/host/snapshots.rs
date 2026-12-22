@@ -15,6 +15,34 @@ fn uncovered(len: usize, cover: &[(u32, u32)]) -> impl Iterator<Item = (usize, u
         })
 }
 
+/// A [`GuestCtx`]'s stamp operations as a [`StampMap`], for the
+/// engines whose map is not lendable: the proof code runs one
+/// form, and only a lent map may leave the guest thread. Its
+/// `stamp_activity` keeps the trait default - no stamper can
+/// overlap a proof inside a host call - which is the claim that
+/// confines this adapter to the guest thread.
+struct CtxStampMap<'a, 'b>(&'a GuestCtx<'b>);
+
+impl StampMap for CtxStampMap<'_, '_> {
+    fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
+        self.0
+            .dirty_since(self.0.base.wrapping_add(off as u32), len, stamp)
+    }
+    fn bump_epoch(&self) -> Option<(u8, bool)> {
+        self.0.bump_dirty_epoch()
+    }
+    fn epoch(&self) -> Option<u8> {
+        self.0.dirty_epoch()
+    }
+    fn rebase_epoch(&self, floor: u8) -> Option<u8> {
+        self.0.rebase_dirty_epoch(floor)
+    }
+    fn stamp_pages(&self, off: usize, len: usize) {
+        self.0
+            .stamp_dirty_pages(self.0.base.wrapping_add(off as u32), len);
+    }
+}
+
 impl TextureSnapshots {
     /// A cache that knows no stacks - the unit tests' form; the engine builds one with its
     /// stacks ([`Self::with_stacks`]).
@@ -36,8 +64,17 @@ impl TextureSnapshots {
     /// EVERY successful [`GuestCtx::bump_dirty_epoch`] in this cache, wrapped or not: a wrap
     /// zeroed the map, and these pages must not read as clean against the new stamps either.
     pub(super) fn stamp_stacks(&self, ctx: &GuestCtx) {
+        self.stamp_stacks_map(&CtxStampMap(ctx), ctx.base);
+    }
+
+    /// [`Self::stamp_stacks`] over a lent stamp map - see
+    /// [`StampMap`]. A stack below the region base stamps
+    /// nothing, as the ctx form's offset check did.
+    pub(super) fn stamp_stacks_map(&self, map: &dyn StampMap, base: u32) {
         for (lo, hi) in self.stacks.snapshot() {
-            ctx.stamp_dirty_pages(lo, (hi - lo) as usize);
+            if let Some(off) = lo.checked_sub(base) {
+                map.stamp_pages(off as usize, (hi - lo) as usize);
+            }
         }
     }
 
@@ -394,12 +431,15 @@ impl TextureSnapshots {
     /// evicted (its bytes and identity are the cache's to account)
     /// or is not the very buffer the memo holds (a paletted
     /// expansion is built from the snapshot, not it, and its
-    /// palette is a second input this scan does not cover), and
-    /// when the map says written or will not answer.
+    /// palette is a second input this scan does not cover), when
+    /// the map says written or will not answer, and when a stamp
+    /// landing overlapped the scan (see [`StampMap`]'s landing
+    /// accounting - the guest-thread form never sees one, the
+    /// lent form declines and leaves the set to the ladder).
     ///
     /// This is also the half of texture proving that needs no guest
     /// BYTES - only the stamp map and the retained buffers - which
-    /// is what a future resolver worker would need lent to it; see
+    /// is what a resolver worker needs lent to it; see
     /// `set_resolver_attached` for the edges that remain.
     ///
     /// Returns the stamp to store in place of `stamp`.
@@ -411,13 +451,48 @@ impl TextureSnapshots {
         used_frame: &mut u64,
         held: &Arc<[u8]>,
     ) -> Option<(u8, u64)> {
+        self.prove_stamp_clean_map(
+            &CtxStampMap(ctx),
+            ctx.base,
+            snap,
+            stamp,
+            used_frame,
+            held,
+            true,
+        )
+    }
+
+    /// [`Self::prove_stamp_clean`] over a lent stamp map: no
+    /// guest bytes, no guest-memory lock - the form a proving
+    /// worker off the guest thread runs. See [`StampMap`] for
+    /// the landing accounting this validates before recording.
+    ///
+    /// `scene_scoped` is the guest thread's form: the proof is
+    /// for the live scene, so it also marks the snapshot checked
+    /// for that scene. The worker form passes `false` - its
+    /// scene is a deferred one, not the guest's live scene, and
+    /// the scene-scoped marks (`checked_this_scene`, an entry's
+    /// `valid_scene`) belong to the guest thread alone: a worker
+    /// writing them would let a later guest draw skip its dirty
+    /// check on the strength of a proof made for another scene,
+    /// over bytes the guest may have written since.
+    pub(super) fn prove_stamp_clean_map(
+        &mut self,
+        map: &dyn StampMap,
+        base: u32,
+        snap: (u32, usize),
+        stamp: Option<(u8, u64)>,
+        used_frame: &mut u64,
+        held: &Arc<[u8]>,
+        scene_scoped: bool,
+    ) -> Option<(u8, u64)> {
         if texture_check() == TextureCheck::Bytes || stamp_verify() {
             return None;
         }
         let (recorded, generation) = stamp?;
         // Arming first: a wrap or rebase here renumbers the epoch,
         // and the generation check below then declines honestly.
-        self.arm_scene_stamp(ctx);
+        self.arm_scene_stamp_map(map, base);
         if generation != self.stamp_generation || self.scene_stamp == 0 {
             return None;
         }
@@ -428,11 +503,22 @@ impl TextureSnapshots {
         {
             return None;
         }
+        let off = snap.0.checked_sub(base)?;
+        // The landing accounting, read either side of the scan:
+        // a stamper overlapping it - still in flight, or
+        // completed during it - declines the proof instead of
+        // letting it record the armed stamp over a stamp that
+        // lands underneath it. See `StampMap`. Arming above is
+        // outside the window on purpose: a stamper that
+        // completed before the first read has landed its stamp
+        // where the scan sees it, and the arm's own stack
+        // stamping is not a writer racing the proof.
+        let activity = map.stamp_activity();
         let clean = {
             let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
-            ctx.dirty_since(snap.0, snap.1, recorded) == Some(false)
+            map.dirty_since(off as usize, snap.1, recorded) == Some(false)
         };
-        if !clean {
+        if !clean || !activity.quiescent() || map.stamp_activity() != activity {
             return None;
         }
         if *used_frame != self.frame_seq {
@@ -441,9 +527,14 @@ impl TextureSnapshots {
         }
         // Keep the map stamp fresh, or the rebase retain
         // ages a memo-proven entry out and the next proof
-        // pays the full ladder. No re-arm: see above.
+        // pays the full ladder. No re-arm: see above. The stamp
+        // recorded here is safe to share with the guest thread's
+        // ladder - a later write stamps at or after it - unlike
+        // the scene-scoped mark below.
         self.stamps.insert(snap, self.scene_stamp);
-        self.checked_this_scene.insert(snap);
+        if scene_scoped {
+            self.checked_this_scene.insert(snap);
+        }
         Some((self.scene_stamp, generation))
     }
 
@@ -2059,16 +2150,26 @@ impl TextureSnapshots {
     /// epoch value at all - a title with many texture-free passes would otherwise burn the byte
     /// on scenes that never ask a question of it.
     pub(super) fn arm_scene_stamp(&mut self, ctx: &GuestCtx) {
+        self.arm_scene_stamp_map(&CtxStampMap(ctx), ctx.base);
+    }
+
+    /// [`Self::arm_scene_stamp`] over a lent stamp map. Arming
+    /// while a stamp landing is in flight is safe on its own -
+    /// advancing the epoch records nothing against any bytes -
+    /// because the proof that would record the armed stamp
+    /// validates the landing accounting across its scan and
+    /// declines; see [`StampMap`].
+    pub(super) fn arm_scene_stamp_map(&mut self, map: &dyn StampMap, base: u32) {
         if self.scene_stamp != 0 {
             return;
         }
         // Reclaim the epoch range before spending the last of it, rather than letting the
         // wrap disown every snapshot this cache holds. See `Self::rebase_epoch_if_exhausted`.
-        self.rebase_epoch_if_exhausted(ctx);
-        let Some((stamp, wrapped)) = ctx.bump_dirty_epoch() else {
+        self.rebase_epoch_if_exhausted_map(map);
+        let Some((stamp, wrapped)) = map.bump_epoch() else {
             return;
         };
-        self.stamp_stacks(ctx);
+        self.stamp_stacks_map(map, base);
         // A wrapped epoch zeroed the map, so every stamp taken before it describes a page whose
         // record is gone. They are dropped, and each entry pays one compare to earn a new one.
         // BOTH sets of stamps, because both rest on the same map.
@@ -2109,7 +2210,7 @@ impl TextureSnapshots {
     /// Not attempted when there is little to reclaim: renumbering costs a pass over the map,
     /// and doing it for a handful of values would just repeat next scene. Below the threshold
     /// the wrap happens exactly as it always did.
-    pub(super) fn rebase_epoch_if_exhausted(&mut self, ctx: &GuestCtx) {
+    pub(super) fn rebase_epoch_if_exhausted_map(&mut self, map: &dyn StampMap) {
         /// How close to the ceiling the epoch has to be before renumbering is worth a pass
         /// over the map. `bump_dirty_epoch` wraps at 255.
         const NEAR_CEILING: u8 = 250;
@@ -2119,7 +2220,7 @@ impl TextureSnapshots {
         /// working set, which is what a wrap costs. Everything below the floor is what the
         /// renumbering hands back.
         const RETAIN: u8 = 128;
-        let Some(epoch) = ctx.dirty_epoch() else {
+        let Some(epoch) = map.epoch() else {
             return;
         };
         if epoch < NEAR_CEILING {
@@ -2156,7 +2257,7 @@ impl TextureSnapshots {
             .sum();
         self.window_entries.retain(|_, (_, st)| *st >= floor);
         self.window_bytes = self.window_entries.values().map(|(b, _)| b.len()).sum();
-        let Some(_new_epoch) = ctx.rebase_dirty_epoch(floor) else {
+        let Some(_new_epoch) = map.rebase_epoch(floor) else {
             return;
         };
         // Every stamp owes the same subtraction the map just took. `floor` is the minimum, so
@@ -2683,6 +2784,95 @@ impl TextureSnapshots {
         if let Some(e) = self.snapshot_sets.get_mut(&key) {
             e.deps = Some(std::mem::take(&mut deps));
             e.valid_scene = self.scene_seq;
+        }
+        Some(list)
+    }
+
+    /// [`Self::set_validated`] from stamps alone, over a lent
+    /// map: the proving worker's form. A set stamps cannot prove
+    /// DECLINES with its entry kept - deps restored, nothing
+    /// removed - because the guest thread's full ladder is what
+    /// decides it next; removing it here would turn a
+    /// written-but-unchanged texture into a rebuild. Kept is not
+    /// untouched, though: the attempt may have armed the epoch
+    /// (stamping the stacks, and on a wrap or rebase clearing or
+    /// renumbering the cache's stamps and bumping the stamp
+    /// generation) and refreshed the stamps and recency of the
+    /// dependencies it proved before the one that declined.
+    /// Every one of those is a state the ladder already answers
+    /// from - a renumbered generation declines there too, a
+    /// refreshed stamp is one a clean scan earned - so the
+    /// decline costs the ladder nothing it would not have paid.
+    ///
+    /// A key collision declines with the entry kept, exactly as
+    /// `set_validated` declines it; an unprovable (per-scene,
+    /// `deps: None`) entry declines kept here where
+    /// `set_validated` would drop it and let the caller rebuild.
+    ///
+    /// The entry's `valid_scene` is neither read nor written:
+    /// it names the guest thread's live scene, and this proof is
+    /// for a deferred one. Reading it would answer a deferred
+    /// draw with a list proven for the live scene without a
+    /// dirty check; writing it would let the live scene skip
+    /// its own check on this proof's strength. Every call
+    /// therefore runs the dependency scans, and the guest
+    /// thread's next `set_validated` re-proves once more -
+    /// cheaply, from the stamps this proof refreshed.
+    pub(super) fn set_validated_stamp_only(
+        &mut self,
+        map: &dyn StampMap,
+        base: u32,
+        key: u64,
+        tag: u64,
+        bindings: &[TextureBinding],
+    ) -> Option<Arc<[crate::capture::BoundTexture]>> {
+        let entry = self.snapshot_sets.get(&key)?;
+        if entry.tag != tag
+            || entry.bindings.len() != bindings.len()
+            || !entry
+                .bindings
+                .iter()
+                .zip(bindings)
+                .all(|(&(u, a, w), b)| u == b.unit && a == b.addr && w == b.words)
+        {
+            report_set_key_collision();
+            return None;
+        }
+        let _reproof = crate::perf::scope(crate::perf::Phase::DrawTexBindReproof);
+        // Borrowed out and put back on every exit, as in
+        // `set_validated` - here including the decline. A
+        // `deps: None` entry declines here with the entry kept.
+        let mut deps = self.snapshot_sets.get_mut(&key).and_then(|e| e.deps.take())?;
+        let (list, null_drops) = {
+            let e = self.snapshot_sets.get(&key)?;
+            (e.list.clone(), e.null_drops)
+        };
+        let mut proven = true;
+        for dep in deps.iter_mut() {
+            match self.prove_stamp_clean_map(
+                map,
+                base,
+                dep.snap,
+                dep.stamp,
+                &mut dep.used_frame,
+                &dep.pixels,
+                false,
+            ) {
+                Some(stamp) => dep.stamp = Some(stamp),
+                None => {
+                    proven = false;
+                    break;
+                }
+            }
+        }
+        if let Some(e) = self.snapshot_sets.get_mut(&key) {
+            e.deps = Some(deps);
+        }
+        if !proven {
+            return None;
+        }
+        for _ in 0..null_drops {
+            note_texture_drop(0);
         }
         Some(list)
     }

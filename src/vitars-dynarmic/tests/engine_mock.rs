@@ -2408,4 +2408,36 @@ fn inline_handler_leaves_genuine_svc_an_error() {
     }
 }
 
-
+/// The stamp map lent without guest memory: a worker thread
+/// answers dirty questions and advances the epoch over the same
+/// tracker host writes stamp, holding no guest-memory lock.
+#[test]
+fn stamp_map_is_lent_without_guest_memory() {
+    let host = Arc::new(Mutex::new(Mock::default()));
+    let engine =
+        DynarmicEngine::with_defaults(&[0u8; 16], BASE, 0x4_0000, &[], &[], host).expect("engine");
+    let stamps = engine.stamp_handle();
+    assert_eq!(stamps.base(), BASE, "map paired with the region base");
+    let map = stamps.map();
+    let (stamp, wrapped) = map.bump_epoch().expect("epoch");
+    assert!(!wrapped);
+    assert_eq!(map.dirty_since(0x8000, 0x1000, stamp), Some(false));
+    // A host write stamps its page at the current epoch, and
+    // its landing is accounted complete once it returns.
+    let before = map.stamp_activity();
+    engine.write_guest(BASE + 0x8000, &[1, 2, 3, 4]);
+    assert_eq!(map.dirty_since(0x8000, 0x1000, stamp), Some(true));
+    let after = map.stamp_activity();
+    assert!(after.quiescent());
+    assert_eq!(after.completed, before.completed + 1);
+    // From another thread, as a proving worker would: arm the
+    // next epoch and the page reads clean against it.
+    let worker = std::thread::spawn(move || {
+        let map = stamps.map();
+        let (next, wrapped) = map.bump_epoch().expect("epoch");
+        assert!(!wrapped);
+        assert_eq!(map.epoch(), Some(next));
+        map.dirty_since(0x8000, 0x1000, next)
+    });
+    assert_eq!(worker.join().expect("worker"), Some(false));
+}

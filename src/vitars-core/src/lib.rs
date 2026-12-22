@@ -94,6 +94,7 @@ pub use audio::{AudioFormat, AudioSink, NullSink};
 pub use census::{CensusRow, CensusWindow};
 pub use host_calls::{
     GuestCall, GuestCallResult, GuestCtx, GuestMemory, ImportDispatch, Ptr, Reentry, SliceMemory,
+    StampActivity, StampHandle, StampMap,
     SvcDispatch, VFP_ARG_COUNT, VitaEnv, VitaState,
 };
 pub use sched::{
