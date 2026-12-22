@@ -147,8 +147,8 @@ impl TexelSeam {
             // F11F11F10, U2F10F10F10, F16F16F16F16.
             0x0b | 0x11 | 0x12 | 0x13 | 0x19 | 0x1a | 0x9a | 0x1b => TexelSeam::Rgba16Float,
             // S8, S5S5U6, S8S8, S16, S8S8S8S8, S16S16,
-            // S32, S16S16S16S16, S8S8S8.
-            0x01 | 0x06 | 0x08 | 0x0a | 0x0d | 0x10 | 0x18 | 0x1d | 0x99 => {
+            // S32, S16S16S16S16, S8S8S8, SBC4, SBC5.
+            0x01 | 0x06 | 0x08 | 0x0a | 0x0d | 0x10 | 0x18 | 0x1d | 0x99 | 0x89 | 0x8b => {
                 TexelSeam::Rgba16Float
             }
             0x1e => TexelSeam::Rg32Float,
@@ -165,7 +165,7 @@ pub fn wide_base_format(base_format: u32) -> bool {
     matches!(
         base_format,
         0x0b | 0x11 | 0x12 | 0x13 | 0x19 | 0x1a | 0x9a
-            | 0x01 | 0x06 | 0x08 | 0x0a | 0x0d | 0x10 | 0x18 | 0x1d | 0x99
+            | 0x01 | 0x06 | 0x08 | 0x0a | 0x0d | 0x10 | 0x18 | 0x1d | 0x99 | 0x89 | 0x8b
     )
 }
 
@@ -229,7 +229,9 @@ pub fn f32_to_half(v: f32) -> u16 {
 /// sign. The one decoder the ordinary texture decode,
 /// the target overlay and the conversion shader mirror,
 /// so the three spellings of a sample cannot drift.
-/// `None` for a base that does not widen.
+/// `None` for a base that does not widen, and for the
+/// signed block formats: a block texel has no guest
+/// bytes of its own, so only the block decoder spells it.
 pub fn decode_wide_texel(base_format: u32, sel: u32, guest: &[u8]) -> Option<[f32; 4]> {
     let byte = |i: usize| guest.get(i).copied().unwrap_or(0);
     let word16 = |i: usize| u16::from_le_bytes([byte(i * 2), byte(i * 2 + 1)]);
@@ -2185,14 +2187,14 @@ mod tests {
         for base in [0x0b, 0x11, 0x12, 0x13, 0x19, 0x1a, 0x9a, 0x1b] {
             assert_eq!(TexelSeam::for_base_format(base), TexelSeam::Rgba16Float, "{base:#x}");
         }
-        for base in [0x01, 0x06, 0x08, 0x0a, 0x0d, 0x10, 0x18, 0x1d, 0x99] {
+        for base in [0x01, 0x06, 0x08, 0x0a, 0x0d, 0x10, 0x18, 0x1d, 0x99, 0x89, 0x8b] {
             assert_eq!(TexelSeam::for_base_format(base), TexelSeam::Rgba16Float, "{base:#x}");
             assert!(wide_base_format(base), "{base:#x}");
         }
         assert_eq!(TexelSeam::for_base_format(0x1e), TexelSeam::Rg32Float);
-        // Unsigned, byte, depth and block formats keep
-        // the byte seam and its gamma spelling.
-        for base in [0x00, 0x0c, 0x0e, 0x0f, 0x15, 0x17, 0x1c, 0x1f, 0x88, 0x98] {
+        // Unsigned, byte, depth and unsigned block formats
+        // keep the byte seam and its gamma spelling.
+        for base in [0x00, 0x0c, 0x0e, 0x0f, 0x15, 0x17, 0x1c, 0x1f, 0x88, 0x8a, 0x98] {
             assert_eq!(TexelSeam::for_base_format(base), TexelSeam::Rgba8, "{base:#x}");
             assert!(!wide_base_format(base), "{base:#x}");
         }

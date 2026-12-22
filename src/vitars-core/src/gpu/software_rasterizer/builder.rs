@@ -726,7 +726,8 @@ pub fn take_build_work() -> BuildWork {
     std::mem::take(&mut *g)
 }
 
-/// Decoded RGBA8 output bytes per guest `base_format`, for the whole run.
+/// Decoded output bytes per guest `base_format`, for the whole run: RGBA8 on the
+/// byte seam, RGBA16F/RG32F (eight bytes a texel) on the wide seams.
 ///
 /// # Why the format, and not just the total
 /// The decode volume is the browser's largest single cost, and the obvious next move -
@@ -780,7 +781,9 @@ pub(super) fn format_family(base_format: u32) -> &'static str {
         return "PVRTC(no WebGPU format)";
     }
     match base_format {
-        // CPU-decoded to RGBA8: no passthrough or transcode claims these.
+        // CPU-decoded, no passthrough or transcode claims these: ETC1 and the
+        // unsigned BC4/BC5 to RGBA8, the signed BC4/BC5 to RGBA16F, whose
+        // -1..1 lanes the byte seam cannot hold.
         0x84 => return "ETC1(CPU decode)",
         0x88..=0x8b => return "BC4/BC5(CPU decode)",
         _ => {}

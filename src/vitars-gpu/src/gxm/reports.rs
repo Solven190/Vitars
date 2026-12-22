@@ -342,6 +342,7 @@ pub(super) fn format_note(base_format: u32, resident: Residency) -> &'static str
     match base_format {
         0x80..=0x83 => "PVRTC/PVRTC2 -> RGBA8, ~8x EXPANDED",
         0x84 => "ETC1 -> RGBA8, ~8x EXPANDED",
+        0x89 | 0x8b => "signed BC -> RGBA16F, ~8-16x EXPANDED (no passthrough)",
         0x85..=0x8b => "BC -> RGBA8, ~4-8x EXPANDED (no passthrough - see the report above)",
         _ => "raw",
     }

@@ -2276,6 +2276,138 @@ mod texture_tests {
         assert_eq!(&face[..4], &[200, 200, 200, 0], "whole-face UBC5_GRRR");
     }
 
+    /// Signed BC4/BC5 widen to the half seam, negatives intact.
+    ///
+    /// A signed sample runs -1..1, the way S8/S8S8 already widen; on the byte
+    /// seam every negative clamped to zero and the positive half stretched
+    /// over 0..255, so a normal map's negative lanes read as black. The
+    /// unsigned forms keep the byte seam, where their values are exact.
+    #[test]
+    fn signed_bc4_and_bc5_widen_to_half_lanes() {
+        // One channel block whose texel `t` carries code `t % 8`.
+        let block = |e0: i8, e1: i8| {
+            let mut b = [0u8; 8];
+            b[0] = e0 as u8;
+            b[1] = e1 as u8;
+            for t in 0..16usize {
+                let bit = t * 3;
+                let packed = ((t % 8) as u32) << (bit % 8);
+                b[2 + bit / 8] |= packed as u8;
+                if bit % 8 > 5 {
+                    b[3 + bit / 8] |= (packed >> 8) as u8;
+                }
+            }
+            b
+        };
+        let lanes = |data: &[u8], texel: usize| -> [f32; 4] {
+            std::array::from_fn(|i| {
+                let at = texel * 8 + i * 2;
+                half_to_f32(u16::from_le_bytes([data[at], data[at + 1]]))
+            })
+        };
+        let want = |v: i32| vitars_platform::gpu::f32_to_half(v as f32 / 127.0);
+        let got = |data: &[u8], texel: usize, lane: usize| {
+            let at = texel * 8 + lane * 2;
+            u16::from_le_bytes([data[at], data[at + 1]])
+        };
+
+        // SBC4, e0 > e1: 127, -127, 90, 54, 18, -18, -54, -90 over 127,
+        // routed SWIZZLE1 selector 0 as [r, 0, 0, 1].
+        let t = tex(0x89, 0, 4, 4, 8, block(127, -127).to_vec());
+        let (w, h, data, seam) = decode_texture_seam(&t);
+        assert_eq!((w, h, seam), (4, 4, vitars_platform::gpu::TexelSeam::Rgba16Float));
+        assert_eq!(data.len(), 4 * 4 * 8);
+        for (texel, v) in [127, -127, 90, 54, 18, -18, -54, -90].iter().enumerate() {
+            assert_eq!(got(&data, texel, 0), want(*v), "SBC4 texel {texel}");
+            assert_eq!(lanes(&data, texel)[1..], [0.0, 0.0, 1.0]);
+        }
+        // Selector 5 (1RRR) is opaque greyscale, sign included.
+        let t = tex(0x89, 5, 4, 4, 8, block(127, -127).to_vec());
+        let (_, _, data, _) = decode_texture_seam(&t);
+        assert_eq!(lanes(&data, 1), [-1.0, -1.0, -1.0, 1.0]);
+
+        // SBC5: red 127/-127, green -64/64 (fifths, ends pinned), selector 0.
+        let mut b5 = [0u8; 16];
+        b5[..8].copy_from_slice(&block(127, -127));
+        b5[8..].copy_from_slice(&block(-64, 64));
+        let t = tex(0x8b, 0, 4, 4, 16, b5.to_vec());
+        let (_, _, data, seam) = decode_texture_seam(&t);
+        assert_eq!(seam, vitars_platform::gpu::TexelSeam::Rgba16Float);
+        for (texel, r, g) in [
+            (0usize, 127, -64),
+            (1, -127, 64),
+            (6, -54, -127),
+            (7, -90, 127),
+        ] {
+            assert_eq!(got(&data, texel, 0), want(r), "SBC5 red texel {texel}");
+            assert_eq!(got(&data, texel, 1), want(g), "SBC5 green texel {texel}");
+            assert_eq!(lanes(&data, texel)[2..], [0.0, 1.0]);
+        }
+        // Selector 2 (GRRR): luminance from red, coverage from green.
+        let t = tex(0x8b, 2, 4, 4, 16, b5.to_vec());
+        let (_, _, data, _) = decode_texture_seam(&t);
+        assert_eq!(got(&data, 1, 3), want(64));
+        assert_eq!(lanes(&data, 1)[..3], [-1.0, -1.0, -1.0]);
+
+        // A width past one block clips the trailing block, and the second
+        // block's own endpoints decide its texels.
+        let mut wide = block(127, -127).to_vec();
+        wide.extend_from_slice(&block(-127, 127));
+        let t = tex(0x89, 0, 6, 4, 16, wide);
+        let (_, _, data, _) = decode_texture_seam(&t);
+        assert_eq!(data.len(), 6 * 4 * 8);
+        assert_eq!(lanes(&data, 4)[0], -1.0, "second block, code 0");
+        assert_eq!(got(&data, 5, 0), want(127), "second block, code 1");
+
+        // Cube faces stack in order: face 5's block is its own.
+        let mut cube = Vec::new();
+        for f in 0..6i8 {
+            cube.extend_from_slice(&block(-127 + f * 10, 127));
+        }
+        let mut t = tex(0x89, 0, 4, 4, 8, cube);
+        t.faces = 6;
+        t.face_bytes = 8;
+        let (_, _, data, _) = decode_texture_seam(&t);
+        assert_eq!(data.len(), 6 * 4 * 4 * 8);
+        assert_eq!(got(&data, 5 * 16, 0), want(-77), "face 5, code 0");
+
+        // A swizzled image addresses blocks in Morton order, as the
+        // byte block walk does: y's bit is the low one, so block (0, 1)
+        // is the second block stored and block (1, 0) the third.
+        let mut swz = Vec::new();
+        for e in [127i8, -127, 64, -64] {
+            swz.extend_from_slice(&block(e, -e));
+        }
+        let mut t = tex(0x89, 0, 8, 8, 16, swz);
+        t.tex_type = 0;
+        let (_, _, data, _) = decode_texture_seam(&t);
+        assert_eq!(lanes(&data, 0)[0], 1.0, "block (0, 0)");
+        assert_eq!(got(&data, 4, 0), want(64), "block (1, 0)");
+        assert_eq!(lanes(&data, 4 * 8)[0], -1.0, "block (0, 1)");
+
+        // Guest mip levels decode on the same seam: an 8x8 SBC5 with a
+        // declared second level carries half texels below level 0.
+        let mut chain = vec![0u8; 64];
+        let mut level1 = [0u8; 16];
+        level1[..8].copy_from_slice(&block(-127, 127));
+        level1[8..].copy_from_slice(&block(127, -127));
+        chain.extend_from_slice(&level1);
+        let mut t = tex(0x8b, 0, 8, 8, 32, chain);
+        t.levels = 2;
+        t.declared_levels = 2;
+        t.face_bytes = 80;
+        let mips = guest_mips(&t).expect("the declared chain is held");
+        assert_eq!(mips.levels, 2);
+        let bytes = &mips.texels[..];
+        assert_eq!(bytes.len(), 4 * 4 * 8);
+        assert_eq!(lanes(bytes, 0), [-1.0, 1.0, 0.0, 1.0]);
+
+        // The unsigned forms stay on the byte seam.
+        for fmt in [0x88, 0x8a] {
+            assert_eq!(seam_for_format(fmt), vitars_platform::gpu::TexelSeam::Rgba8, "{fmt:#x}");
+        }
+    }
+
     /// ETC1 (`0x84`) decodes as opaque RGB in both the per-texel and whole-face paths.
     ///
     /// The vectors are worked from the published ETC1 layout: individual mode stores two
@@ -2813,11 +2945,26 @@ mod texture_tests {
                                 slow.extend_from_slice(&texel_rgba_face(&t, 0, x, y));
                             }
                         }
-                        assert_eq!(
-                            fast, slow,
-                            "block-wise decode differs from per-texel for format {fmt:#x} \
-                             {w}x{h} tex_type {tex_type} swizzle {chan_swizzle}"
-                        );
+                        if matches!(fmt, 0x89 | 0x8b) {
+                            // Signed forms decode onto the half seam and this
+                            // byte view narrows it back: a lane can land one
+                            // step from the byte oracle's rounding. The half
+                            // lanes themselves are exact, pinned separately.
+                            assert!(
+                                fast.iter()
+                                    .zip(&slow)
+                                    .all(|(a, b)| a.abs_diff(*b) <= 1),
+                                "signed block-wise decode differs from per-texel by \
+                                 more than the narrowing step for format {fmt:#x} \
+                                 {w}x{h} tex_type {tex_type} swizzle {chan_swizzle}"
+                            );
+                        } else {
+                            assert_eq!(
+                                fast, slow,
+                                "block-wise decode differs from per-texel for format {fmt:#x} \
+                                 {w}x{h} tex_type {tex_type} swizzle {chan_swizzle}"
+                            );
+                        }
                     }
                 }
             }

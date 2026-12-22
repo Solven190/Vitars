@@ -1968,32 +1968,7 @@ pub(super) fn bc3_alpha(block: &[u8], t: usize) -> u8 {
 fn bc4_palette(block: &[u8], off: usize, signed: bool) -> [u8; 8] {
     let g = |i: usize| -> u8 { *block.get(off + i).unwrap_or(&0) };
     if signed {
-        let (e0, e1) = (g(0) as i8, g(1) as i8);
-        let (a, b) = (e0.max(-127) as i32, e1.max(-127) as i32);
-        let ramp: [i32; 8] = if e0 > e1 {
-            [
-                a,
-                b,
-                (6 * a + b) / 7,
-                (5 * a + 2 * b) / 7,
-                (4 * a + 3 * b) / 7,
-                (3 * a + 4 * b) / 7,
-                (2 * a + 5 * b) / 7,
-                (a + 6 * b) / 7,
-            ]
-        } else {
-            [
-                a,
-                b,
-                (4 * a + b) / 5,
-                (3 * a + 2 * b) / 5,
-                (2 * a + 3 * b) / 5,
-                (a + 4 * b) / 5,
-                -127,
-                127,
-            ]
-        };
-        ramp.map(|v| {
+        bc4_signed_ramp(block, off).map(|v| {
             if v <= 0 {
                 0
             } else {
@@ -2029,6 +2004,56 @@ fn bc4_palette(block: &[u8], off: usize, signed: bool) -> [u8; 8] {
     }
 }
 
+/// The signed ramp itself, in `i8` units: the one interpolation both the
+/// byte reduction above and the half seam below read, so the two spellings
+/// of a signed sample cannot drift. An endpoint of -128 reads as -127.
+fn bc4_signed_ramp(block: &[u8], off: usize) -> [i32; 8] {
+    let g = |i: usize| -> i8 { *block.get(off + i).unwrap_or(&0) as i8 };
+    let (e0, e1) = (g(0), g(1));
+    let (a, b) = (e0.max(-127) as i32, e1.max(-127) as i32);
+    if e0 > e1 {
+        [
+            a,
+            b,
+            (6 * a + b) / 7,
+            (5 * a + 2 * b) / 7,
+            (4 * a + 3 * b) / 7,
+            (3 * a + 4 * b) / 7,
+            (2 * a + 5 * b) / 7,
+            (a + 6 * b) / 7,
+        ]
+    } else {
+        [
+            a,
+            b,
+            (4 * a + b) / 5,
+            (3 * a + 2 * b) / 5,
+            (2 * a + 3 * b) / 5,
+            (a + 4 * b) / 5,
+            -127,
+            127,
+        ]
+    }
+}
+
+/// The signed ramp as sample values: -127 is -1.0, as the format spells it.
+fn bc4_signed_palette(block: &[u8], off: usize) -> [f32; 8] {
+    bc4_signed_ramp(block, off).map(|v| v as f32 / 127.0)
+}
+
+/// One signed BC4/BC5 block's sixteen texels, lanes pre-swizzle as
+/// [`decode_bc_block`] spells them, values unclamped.
+fn decode_bc_block_signed(block: &[u8], base_format: u32) -> [[f32; 4]; 16] {
+    let red = bc4_signed_palette(block, 0);
+    let green = (base_format >= 0x8a).then(|| bc4_signed_palette(block, 8));
+    let mut out = [[0.0; 4]; 16];
+    for (t, texel) in out.iter_mut().enumerate() {
+        let g = green.map_or(0.0, |p| p[bc4_code(block, 8, t)]);
+        *texel = [red[bc4_code(block, 0, t)], g, 0.0, 1.0];
+    }
+    out
+}
+
 /// Texel `t`'s 3-bit code in the BC4 channel block at byte `off`: sixteen codes
 /// packed little-endian across bytes 2..8, the BC3 alpha layout.
 fn bc4_code(block: &[u8], off: usize, t: usize) -> usize {
@@ -2047,6 +2072,34 @@ fn bc_swizzle(base_format: u32, c: [u8; 4], swizzle: u32) -> [u8; 4] {
         0x88 | 0x89 => swizzle1(c[0], swizzle),
         0x8a | 0x8b => swizzle2(c[0], c[1], swizzle),
         _ => swizzle4(c[0], c[1], c[2], c[3], swizzle),
+    }
+}
+
+/// [`bc_swizzle`] for the signed forms on the half seam: SWIZZLE1 for
+/// BC4S, SWIZZLE2 for BC5S, fills at 0.0/1.0 where the byte form fills
+/// 0/255. The selector tables mirror [`swizzle1`] / [`swizzle2`].
+fn bc_swizzle_f32(base_format: u32, c: [f32; 4], swizzle: u32) -> [f32; 4] {
+    let (r, g) = (c[0], c[1]);
+    if base_format == 0x89 {
+        match swizzle {
+            1 => [r, 0.0, 0.0, 0.0],
+            2 => [r, 1.0, 1.0, 1.0],
+            3 => [r, r, r, r],
+            4 => [r, r, r, 0.0],
+            5 => [r, r, r, 1.0],
+            6 => [0.0, 0.0, 0.0, r],
+            7 => [1.0, 1.0, 1.0, r],
+            _ => [r, 0.0, 0.0, 1.0],
+        }
+    } else {
+        match swizzle {
+            1 => [r, g, 0.0, 0.0],
+            2 => [r, r, r, g],
+            3 => [g, g, g, r],
+            4 => [r, g, r, g],
+            5 => [g, r, 0.0, 0.0],
+            _ => [r, g, 0.0, 1.0],
+        }
     }
 }
 
@@ -2592,7 +2645,8 @@ pub(super) fn report_yuv_profile(base_format: u32, swizzle: u32, profile: usize)
 ///
 /// A straight copy of the guest's own halves through the channel swizzle - bit-exact, which is
 /// the whole reason for the wider seam; every other wide
-/// format decodes through the shared unclamped decoder.
+/// format decodes through the shared unclamped decoder,
+/// signed BC blocks through the block decoder.
 pub(super) fn decode_texture_rgba16f(
     t: &BoundTexture,
     work: &mut BuildWork,
@@ -2608,6 +2662,49 @@ pub(super) fn decode_texture_rgba16f(
         let face_len = (t.width * t.height * 8) as u64;
         DECODE_BY_FORMAT.lock().unwrap()[(t.base_format & 0xff) as usize] += face_len;
         work.tex_out_per_texel += face_len;
+        // Signed BC blocks decode a block at a time, addressed as
+        // `decode_face_fast` addresses them; a block texel has no
+        // per-texel guest bytes for the shared decoder below.
+        if matches!(t.base_format, 0x89 | 0x8b) {
+            let block_bytes = if t.base_format == 0x89 { 8usize } else { 16 };
+            let face_base = (f * t.face_bytes) as usize;
+            let swizzled = swizzled_type(t.tex_type);
+            let (pw, ph) = if swizzled {
+                (
+                    t.width.div_ceil(4).next_power_of_two(),
+                    t.height.div_ceil(4).next_power_of_two(),
+                )
+            } else {
+                (0, 0)
+            };
+            for by in 0..t.height.div_ceil(4) {
+                for bx in 0..t.width.div_ceil(4) {
+                    let block_index = if swizzled {
+                        morton_index(bx, by, pw, ph)
+                    } else {
+                        by * (t.stride / block_bytes as u32) + bx
+                    };
+                    let off = face_base + (block_index as usize) * block_bytes;
+                    let block = t.pixels.get(off..off + block_bytes).unwrap_or(&[]);
+                    let texels = decode_bc_block_signed(block, t.base_format);
+                    for py in 0..4.min(t.height - by * 4) {
+                        for px in 0..4.min(t.width - bx * 4) {
+                            let c = texels[(py * 4 + px) as usize];
+                            let lanes = bc_swizzle_f32(t.base_format, c, swizzle)
+                                .map(vitars_platform::gpu::f32_to_half);
+                            let o = ((f * t.height + by * 4 + py) * t.width + bx * 4 + px)
+                                as usize
+                                * 8;
+                            for (i, l) in lanes.iter().enumerate() {
+                                out[o + i * 2..o + i * 2 + 2]
+                                    .copy_from_slice(&l.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         let mut o = (f * t.width * t.height * 8) as usize;
         for y in 0..t.height {
             for x in 0..t.width {
