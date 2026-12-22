@@ -1915,15 +1915,22 @@ fn decode_guest_rows(
         return Some(guest_rows);
     }
     let sel = selector(texture);
-    if descriptor_is_wide(texture.base_format) && texture.texel == TexelSeam::Rgba8 {
+    // A wide descriptor spells half texels on either
+    // seam: the byte seam substitutes them, the half
+    // seam already holds them.
+    if descriptor_is_wide(texture.base_format)
+        && matches!(texture.texel, TexelSeam::Rgba8 | TexelSeam::Rgba16Float)
+    {
         let mut out = zeroed(texture.width as usize * texture.height as usize * 8)?;
-        for (texel, dst) in guest_rows
-            .chunks_exact(desc_bpp)
-            .zip(out.chunks_exact_mut(8))
-        {
-            let lanes = decode_wide_descriptor_texel(texture.base_format, sel, texel);
-            for (lane, dst) in lanes.iter().zip(dst.chunks_exact_mut(2)) {
-                dst.copy_from_slice(&lane.to_le_bytes());
+        if !decode_snorm8_rows(texture.base_format, sel, &guest_rows, desc_bpp, &mut out) {
+            for (texel, dst) in guest_rows
+                .chunks_exact(desc_bpp)
+                .zip(out.chunks_exact_mut(8))
+            {
+                let lanes = decode_wide_descriptor_texel(texture.base_format, sel, texel);
+                for (lane, dst) in lanes.iter().zip(dst.chunks_exact_mut(2)) {
+                    dst.copy_from_slice(&lane.to_le_bytes());
+                }
             }
         }
         return Some(out);
@@ -2106,13 +2113,117 @@ fn decode_float_texel(base_format: u32, sel: u32, guest: &[u8]) -> Option<[u16; 
     })
 }
 
+/// Every S8 byte as the half lane a sample reads: the
+/// shared decoder's signed-normalised value,
+/// `((b as i8) as f32 / 127.0).max(-1.0)`, rounded to
+/// half by the same encoder, so a table lane is the
+/// float lane bit for bit - -128 clamping to -1 whole.
+fn snorm8_half_table() -> &'static [u16; 256] {
+    static TABLE: std::sync::OnceLock<[u16; 256]> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = [0u16; 256];
+        for (byte, lane) in table.iter_mut().enumerate() {
+            *lane =
+                vitars_platform::gpu::f32_to_half(((byte as u8 as i8) as f32 / 127.0).max(-1.0));
+        }
+        table
+    })
+}
+
+/// One guest texel of an S8 descriptor format - S8,
+/// S8S8, S8S8S8S8, S8S8S8 - as half lanes from
+/// `table`, routed by the selector exactly as the
+/// shared decoder routes them, fills included. `None`
+/// for a base whose lanes are not S8 bytes.
+fn decode_snorm8_texel(
+    table: &[u16; 256],
+    base_format: u32,
+    sel: u32,
+    guest: &[u8],
+) -> Option<[u16; 4]> {
+    let lane = |i: usize| table[guest.get(i).copied().unwrap_or(0) as usize];
+    let (zero, one) = (table[0], table[0x7f]);
+    Some(match base_format {
+        // S8 under SWIZZLE1.
+        0x01 => {
+            let r = lane(0);
+            match sel {
+                0 => [r, zero, zero, one],
+                1 => [r, zero, zero, zero],
+                2 => [r, one, one, one],
+                3 => [r, r, r, r],
+                4 => [r, r, r, zero],
+                5 => [r, r, r, one],
+                6 => [zero, zero, zero, r],
+                _ => [one, one, one, r],
+            }
+        }
+        // S8S8 under SWIZZLE2.
+        0x08 => {
+            let (r, g) = (lane(0), lane(1));
+            match sel {
+                1 => [r, g, zero, zero],
+                2 => [r, r, r, g],
+                3 => [g, g, g, r],
+                4 => [r, g, r, g],
+                5 => [g, r, zero, zero],
+                _ => [r, g, zero, one],
+            }
+        }
+        // S8S8S8S8 under SWIZZLE4.
+        0x0d => swizzle4_u16(lane(0), lane(1), lane(2), lane(3), sel),
+        // S8S8S8: opaque, selector 1 swaps the outer lanes.
+        0x99 => {
+            if sel == 1 {
+                [lane(2), lane(1), lane(0), one]
+            } else {
+                [lane(0), lane(1), lane(2), one]
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// Guest rows of an S8 descriptor decoded to half
+/// texels in `out`, the table fetched once a row set
+/// rather than a texel. False where the base is not
+/// S8, leaving `out` for the float decode.
+fn decode_snorm8_rows(
+    base_format: u32,
+    sel: u32,
+    guest_rows: &[u8],
+    desc_bpp: usize,
+    out: &mut [u8],
+) -> bool {
+    if !matches!(base_format, 0x01 | 0x08 | 0x0d | 0x99) {
+        return false;
+    }
+    let table = snorm8_half_table();
+    for (texel, dst) in guest_rows
+        .chunks_exact(desc_bpp)
+        .zip(out.chunks_exact_mut(8))
+    {
+        let lanes =
+            decode_snorm8_texel(table, base_format, sel, texel).expect("S8 base checked above");
+        for (lane, dst) in lanes.iter().zip(dst.chunks_exact_mut(2)) {
+            dst.copy_from_slice(&lane.to_le_bytes());
+        }
+    }
+    true
+}
+
 /// One guest texel of a wide descriptor format as the
 /// half lanes a sample reads, through the shared
 /// unclamped decoder: the same routing and fills the
 /// ordinary texture decode uses, signed lanes keeping
 /// their sign. A lane past the half range rounds to
 /// infinity, as the float attachment spelling does.
+/// The S8 bases take the table above instead: every
+/// lane they spell is one of its 256 halves.
 fn decode_wide_descriptor_texel(base_format: u32, sel: u32, guest: &[u8]) -> [u16; 4] {
+    if let Some(lanes) = decode_snorm8_texel(snorm8_half_table(), base_format, sel, guest) {
+        return lanes;
+    }
     vitars_platform::gpu::decode_wide_texel(base_format, sel, guest)
         .unwrap_or([0.0; 4])
         .map(vitars_platform::gpu::f32_to_half)
@@ -3273,5 +3384,100 @@ mod tests {
         assert_eq!(out, [4, 5, 2, 3, 0, 1, 6, 7]);
         decode_texel(0x1e, 0, TexelSeam::Rg32Float, &px, &mut out);
         assert_eq!(out, px[..]);
+    }
+
+    /// The S8 table is the float decode bit for bit:
+    /// every byte in every lane of every S8 base, at
+    /// every selector, against the shared decoder
+    /// rounded to half - the path the table replaces.
+    #[test]
+    fn snorm8_table_matches_float_decode_for_every_byte() {
+        let table = snorm8_half_table();
+        for byte in 0..=255u8 {
+            assert_eq!(
+                table[byte as usize],
+                vitars_platform::gpu::f32_to_half(((byte as i8) as f32 / 127.0).max(-1.0)),
+                "byte {byte:#04x}"
+            );
+        }
+        for base_format in [0x01, 0x08, 0x0d, 0x99] {
+            for sel in 0..=7 {
+                for byte in 0..=255u8 {
+                    // Each lane sweeps all 256 bytes as
+                    // `byte` does, at its own phase.
+                    let guest = [byte, 255 - byte, byte ^ 0xa5, byte ^ 0x3c];
+                    let guest = &guest[..descriptor_bytes(base_format).expect("sized")];
+                    let want = vitars_platform::gpu::decode_wide_texel(base_format, sel, guest)
+                        .expect("wide base")
+                        .map(vitars_platform::gpu::f32_to_half);
+                    assert_eq!(
+                        decode_wide_descriptor_texel(base_format, sel, guest),
+                        want,
+                        "base {base_format:#04x} sel {sel} guest {guest:02x?}"
+                    );
+                }
+                // A guest shorter than the texel reads
+                // zeroes past its end, as the float
+                // decode does.
+                for len in 0..descriptor_bytes(base_format).expect("sized") {
+                    let guest = [0x80u8, 0x7f, 0xc0, 0x01];
+                    let want =
+                        vitars_platform::gpu::decode_wide_texel(base_format, sel, &guest[..len])
+                            .expect("wide base")
+                            .map(vitars_platform::gpu::f32_to_half);
+                    assert_eq!(
+                        decode_wide_descriptor_texel(base_format, sel, &guest[..len]),
+                        want,
+                        "base {base_format:#04x} sel {sel} len {len}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Synthetic bench: the logged 1440x408 S8S8S8S8
+    /// shape decoded to half texels, the float decode
+    /// a texel against the table rows, median a round.
+    /// Ignored: run explicitly, in the profile named.
+    #[test]
+    #[ignore = "bench: run explicitly with --ignored"]
+    fn bench_snorm8_rows_1440x408() {
+        let (width, height) = (1440usize, 408usize);
+        let guest: Vec<u8> = (0..width * height * 4)
+            .map(|i| (i.wrapping_mul(37).wrapping_add(11) >> 3) as u8)
+            .collect();
+        let rounds = 30;
+        let mut old_out = vec![0u8; width * height * 8];
+        let mut new_out = vec![0u8; width * height * 8];
+        let mut times = [Vec::new(), Vec::new()];
+        for round in 0..rounds + 3 {
+            let started = std::time::Instant::now();
+            for (texel, dst) in guest.chunks_exact(4).zip(old_out.chunks_exact_mut(8)) {
+                let lanes = vitars_platform::gpu::decode_wide_texel(0x0d, 0, texel)
+                    .unwrap_or([0.0; 4])
+                    .map(vitars_platform::gpu::f32_to_half);
+                for (lane, dst) in lanes.iter().zip(dst.chunks_exact_mut(2)) {
+                    dst.copy_from_slice(&lane.to_le_bytes());
+                }
+            }
+            std::hint::black_box(&old_out);
+            if round >= 3 {
+                times[0].push(started.elapsed());
+            }
+            let started = std::time::Instant::now();
+            assert!(decode_snorm8_rows(0x0d, 0, &guest, 4, &mut new_out));
+            std::hint::black_box(&new_out);
+            if round >= 3 {
+                times[1].push(started.elapsed());
+            }
+        }
+        assert_eq!(new_out, old_out);
+        for (name, times) in ["float", "table"].into_iter().zip(times.iter_mut()) {
+            times.sort();
+            eprintln!(
+                "bench snorm8 {name} decode 1440x408: median {:.3}ms",
+                times[rounds / 2].as_secs_f64() * 1000.0
+            );
+        }
     }
 }
