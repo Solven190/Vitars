@@ -518,6 +518,14 @@ struct ChainTiming {
     // a steady chain creates none, so any of these
     // standing up names the cache that is churning.
     pipelines_created: u64,
+    // Guest pipeline lookups and miss costs, differenced
+    // per chain from `PipeStats`.
+    pipe_hits: u64,
+    pipe_misses: u64,
+    spirv_hits: u64,
+    spirv_new: u64,
+    pipe_naga: std::time::Duration,
+    pipe_driver_create: std::time::Duration,
     samplers_created: u64,
     passes_created: u64,
     resources_created: u64,

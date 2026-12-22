@@ -31,6 +31,8 @@ impl GxmSceneRenderer {
                 texture_misses: 0,
                 texture_upload_bytes: 0,
                 plan_split: PlanSplit::default(),
+                pipe_stats: PipeStats::default(),
+                spirv_cache: Vec::new(),
                 render_passes: Vec::new(),
                 seed_pipelines: Vec::new(),
                 alpha_fix: None,
@@ -925,6 +927,7 @@ impl GxmSceneRenderer {
         );
         let plan_before = self.plan_time;
         let plan_split_before = self.state.plan_split;
+        let pipe_before = self.state.pipe_stats;
         let submit_before = self.submit_time;
         let record_started = std::time::Instant::now();
         // The record split for the timing line: the two
@@ -1380,6 +1383,13 @@ impl GxmSceneRenderer {
                 retained_held: self.state.retained.images.len() as u64,
                 submit: self.submit_time - submit_before,
                 pipelines_created: self.state.pipelines_created - created_before.0,
+                pipe_hits: self.state.pipe_stats.hits - pipe_before.hits,
+                pipe_misses: self.state.pipe_stats.misses - pipe_before.misses,
+                spirv_hits: self.state.pipe_stats.spirv_hits - pipe_before.spirv_hits,
+                spirv_new: self.state.pipe_stats.spirv_new - pipe_before.spirv_new,
+                pipe_naga: self.state.pipe_stats.naga - pipe_before.naga,
+                pipe_driver_create: self.state.pipe_stats.driver_create
+                    - pipe_before.driver_create,
                 samplers_created: self.state.samplers_created - created_before.1,
                 passes_created: self.state.passes_created - created_before.2,
                 resources_created: self.state.resources_created - created_before.3,

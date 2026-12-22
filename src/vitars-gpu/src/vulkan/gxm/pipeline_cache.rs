@@ -24,35 +24,75 @@ pub(super) fn descriptor_layout(
     Ok(unsafe { device.create_descriptor_set_layout(&info, None) }?)
 }
 
-impl GxmSceneRenderer {
-    /// The cached pipeline for `key`, creating it from the linked
-    /// module on a miss. Creation failure frees exactly what was made.
-    pub(super) fn pipeline(
-        &mut self,
-        device: &Device,
-        key: PipelineKey,
-        linked: &vitars_shader::LinkedProgram,
-        gxp: &GxpRecompile,
-        render_pass: vk::RenderPass,
-    ) -> PlanResult<usize> {
-        let hash = key.index_hash();
-        if let Some(index) = self.state.pipeline_index.get(&hash).and_then(|bucket| {
-            bucket
-                .iter()
-                .copied()
-                .find(|&index| self.state.pipelines[index].key == key)
-        }) {
-            self.state.cache_tick += 1;
-            self.state.pipelines[index].last_used = self.state.cache_tick;
-            self.state.spares.absorb_key(key);
-            return Ok(index);
+/// How a pipeline's words spell the destination read:
+/// no input-attachment rewrite, or the rewrite at a
+/// single-sample or multisampled pass. The rewrite is
+/// the only sample-count spelling in the words, and it
+/// runs exactly where a destination reader's scene
+/// serves the read in place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DestInput {
+    None,
+    Single,
+    Multisample,
+}
+
+impl DestInput {
+    fn of(key: &PipelineKey) -> Self {
+        if key.needs_dest && key.dest_input {
+            if key.samples > 1 {
+                Self::Multisample
+            } else {
+                Self::Single
+            }
+        } else {
+            Self::None
         }
-        // Past the soft cap the cache grows until the next
-        // chain begin evicts its coldest; only the hard
-        // cap refuses.
-        if self.state.pipelines.len() >= PIPELINE_CACHE_HARD_CAP {
-            self.state.spares.absorb_key(key);
-            return refuse(IneligibleReason::ResourceLimit);
+    }
+}
+
+/// One shared SPIR-V translation. The words are a pure
+/// function of the linked program, the depth-clamp
+/// spelling and the destination-input shape - blend,
+/// depth, stencil, cull and every other pipeline-state
+/// variant of the program spells the same words - so
+/// variants share this entry and each still creates its
+/// own shader module, layouts and pipeline. The held
+/// `Arc` is the identity proof and keeps the allocation
+/// from recycling under a different program.
+pub(super) struct CachedSpirv {
+    linked: Arc<vitars_shader::LinkedProgram>,
+    depth_clamp: bool,
+    dest: DestInput,
+    words: Arc<[u32]>,
+    last_used: u64,
+}
+
+/// Shared translations held before the coldest quarter
+/// evicts at an insert. Words alone are held, no driver
+/// object, so eviction is safe mid-chain: a pipeline
+/// being built holds its own `Arc` of the words.
+pub(super) const SPIRV_CACHE_CAP: usize = 256;
+
+impl GxmState {
+    /// The shared words for one program spelling,
+    /// translating on a miss. A refused translation
+    /// caches nothing, so the refusal repeats by name.
+    pub(super) fn spirv_words(
+        &mut self,
+        linked: &Arc<vitars_shader::LinkedProgram>,
+        depth_clamp: bool,
+        dest: DestInput,
+    ) -> PlanResult<Arc<[u32]>> {
+        if let Some(index) = self.spirv_cache.iter().position(|entry| {
+            Arc::ptr_eq(&entry.linked, linked)
+                && entry.depth_clamp == depth_clamp
+                && entry.dest == dest
+        }) {
+            self.cache_tick += 1;
+            self.spirv_cache[index].last_used = self.cache_tick;
+            self.pipe_stats.spirv_hits += 1;
+            return Ok(self.spirv_cache[index].words.clone());
         }
         // The clip fixup, spelled for Vulkan: the guest viewport depth
         // mapping, and clip Y negated against the positive-height
@@ -65,30 +105,92 @@ impl GxmSceneRenderer {
         // is the guest hardware's own behaviour. Without the
         // feature the shader clamp stays, forced here so the
         // wgpu path's unclipped-depth answer cannot leak in.
-        let wgsl = inject_clip_fixup(
-            &linked.wgsl,
-            ZFix::Viewport,
-            true,
-            false,
-            None,
-            true,
-            Some(!key.depth_clamp),
-        )
+        let naga_started = std::time::Instant::now();
+        let words = (|| -> PlanResult<Vec<u32>> {
+            let wgsl = inject_clip_fixup(
+                &linked.wgsl,
+                ZFix::Viewport,
+                true,
+                false,
+                None,
+                true,
+                Some(!depth_clamp),
+            )
             .ok_or_else(|| refuse_err(IneligibleReason::ClipFixup))?;
-        let wgsl = vitars_shader::wgsl::hoist_diagnostics(&wgsl);
-        let words = wgsl_to_spirv(&wgsl).map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
-        // A destination reader in an input-attachment scene
-        // reads the colour attachment in place: its sampled
-        // destination declaration becomes a subpass input.
-        // A module the rewrite does not recognise refuses
-        // whole rather than binding a guessed shader.
-        let words = if key.needs_dest && key.dest_input {
-            dest_input_spirv(&words, key.samples > 1).ok_or_else(|| {
-                refuse_err(IneligibleReason::LinkFailed)
-            })?
-        } else {
-            words
-        };
+            let wgsl = vitars_shader::wgsl::hoist_diagnostics(&wgsl);
+            let words =
+                wgsl_to_spirv(&wgsl).map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+            // A destination reader in an input-attachment scene
+            // reads the colour attachment in place: its sampled
+            // destination declaration becomes a subpass input.
+            // A module the rewrite does not recognise refuses
+            // whole rather than binding a guessed shader.
+            match dest {
+                DestInput::None => Ok(words),
+                DestInput::Single | DestInput::Multisample => {
+                    Ok(dest_input_spirv(&words, dest == DestInput::Multisample)
+                        .ok_or_else(|| refuse_err(IneligibleReason::LinkFailed))?)
+                }
+            }
+        })();
+        self.pipe_stats.naga += naga_started.elapsed();
+        let words: Arc<[u32]> = words?.into();
+        self.pipe_stats.spirv_new += 1;
+        let evict = eviction_count(self.spirv_cache.len(), SPIRV_CACHE_CAP);
+        if evict > 0 {
+            self.spirv_cache.sort_by_key(|entry| entry.last_used);
+            self.spirv_cache.drain(..evict);
+        }
+        self.cache_tick += 1;
+        self.spirv_cache.push(CachedSpirv {
+            linked: linked.clone(),
+            depth_clamp,
+            dest,
+            words: words.clone(),
+            last_used: self.cache_tick,
+        });
+        Ok(words)
+    }
+}
+
+impl GxmSceneRenderer {
+    /// The cached pipeline for `key`, creating it from the linked
+    /// module on a miss. Creation failure frees exactly what was made.
+    pub(super) fn pipeline(
+        &mut self,
+        device: &Device,
+        key: PipelineKey,
+        linked: &Arc<vitars_shader::LinkedProgram>,
+        gxp: &GxpRecompile,
+        render_pass: vk::RenderPass,
+    ) -> PlanResult<usize> {
+        let hash = key.index_hash();
+        if let Some(index) = self.state.pipeline_index.get(&hash).and_then(|bucket| {
+            bucket
+                .iter()
+                .copied()
+                .find(|&index| self.state.pipelines[index].key == key)
+        }) {
+            self.state.cache_tick += 1;
+            self.state.pipelines[index].last_used = self.state.cache_tick;
+            self.state.pipe_stats.hits += 1;
+            self.state.spares.absorb_key(key);
+            return Ok(index);
+        }
+        self.state.pipe_stats.misses += 1;
+        // Past the soft cap the cache grows until the next
+        // chain begin evicts its coldest; only the hard
+        // cap refuses.
+        if self.state.pipelines.len() >= PIPELINE_CACHE_HARD_CAP {
+            self.state.spares.absorb_key(key);
+            return refuse(IneligibleReason::ResourceLimit);
+        }
+        // The words are shared across this program's
+        // pipeline-state variants; only the depth-clamp
+        // and destination-input spellings divide them.
+        let words = self
+            .state
+            .spirv_words(linked, key.depth_clamp, DestInput::of(&key))?;
         let d = device.handle().clone();
 
         // Dynamic buffer descriptors where the device
@@ -101,6 +203,7 @@ impl GxmSceneRenderer {
         let mut layouts = [vk::DescriptorSetLayout::null(); 4];
         let mut module = vk::ShaderModule::null();
         let mut layout = vk::PipelineLayout::null();
+        let driver_started = std::time::Instant::now();
         let built = (|| -> PlanResult<vk::Pipeline> {
             let uniform = if dynamic {
                 vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
@@ -409,6 +512,7 @@ impl GxmSceneRenderer {
             .map_err(|(_, e)| VulkanError::from(e))?;
             Ok(pipelines[0])
         })();
+        self.state.pipe_stats.driver_create += driver_started.elapsed();
         match built {
             Ok(pipeline) => {
                 self.state.cache_tick += 1;

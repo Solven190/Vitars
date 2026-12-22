@@ -3301,6 +3301,25 @@ pub(super) struct PlanSplit {
     pub(super) texture: std::time::Duration,
 }
 
+/// Guest pipeline lookups split by outcome and by where a
+/// miss spent its time: pipeline-cache hits against
+/// misses, SPIR-V words served from the shared cache
+/// against fresh translations, and the translation
+/// (clip fixup, hoist, naga, destination rewrite) against
+/// the driver's own layout, module and pipeline creation.
+/// Cumulative and differenced per chain for the timing
+/// line, so a chain whose pipe time stands up names
+/// whether it is lookup churn, translation or the driver.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PipeStats {
+    pub(super) hits: u64,
+    pub(super) misses: u64,
+    pub(super) spirv_hits: u64,
+    pub(super) spirv_new: u64,
+    pub(super) naga: std::time::Duration,
+    pub(super) driver_create: std::time::Duration,
+}
+
 /// Pipeline, sampler and clip-verdict state kept across scenes. The
 /// render passes are cached with them, one set per depth format
 /// and sample count a scene has named: pipelines are created
@@ -3340,6 +3359,12 @@ pub(super) struct GxmState {
     /// differenced per chain for the timing line. The
     /// scene-level rest is plan minus these three.
     pub(super) plan_split: PlanSplit,
+    /// Guest pipeline lookup outcomes and miss costs, see
+    /// [`PipeStats`].
+    pub(super) pipe_stats: PipeStats,
+    /// Shared SPIR-V words by program spelling, see
+    /// [`CachedSpirv`].
+    pub(super) spirv_cache: Vec<CachedSpirv>,
     pub(super) render_passes: Vec<RenderPasses>,
     pub(super) seed_pipelines: Vec<CachedSeed>,
     pub(super) alpha_fix: Option<CachedAlphaFix>,

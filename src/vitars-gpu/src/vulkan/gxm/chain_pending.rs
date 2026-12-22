@@ -134,6 +134,12 @@ pub(super) struct PendingTiming {
     pub(super) retained_held: u64,
     pub(super) submit: std::time::Duration,
     pub(super) pipelines_created: u64,
+    pub(super) pipe_hits: u64,
+    pub(super) pipe_misses: u64,
+    pub(super) spirv_hits: u64,
+    pub(super) spirv_new: u64,
+    pub(super) pipe_naga: std::time::Duration,
+    pub(super) pipe_driver_create: std::time::Duration,
     pub(super) samplers_created: u64,
     pub(super) passes_created: u64,
     pub(super) resources_created: u64,
@@ -435,6 +441,12 @@ impl GxmSceneRenderer {
         timing.retained_held += pending.timing.retained_held;
         timing.submit += pending.timing.submit;
         timing.pipelines_created += pending.timing.pipelines_created;
+        timing.pipe_hits += pending.timing.pipe_hits;
+        timing.pipe_misses += pending.timing.pipe_misses;
+        timing.spirv_hits += pending.timing.spirv_hits;
+        timing.spirv_new += pending.timing.spirv_new;
+        timing.pipe_naga += pending.timing.pipe_naga;
+        timing.pipe_driver_create += pending.timing.pipe_driver_create;
         timing.samplers_created += pending.timing.samplers_created;
         timing.passes_created += pending.timing.passes_created;
         timing.resources_created += pending.timing.resources_created;
@@ -494,7 +506,7 @@ impl GxmSceneRenderer {
             let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} sa-dedup/chain {:.0}KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {:.0} forced-decodes {:.0} tex-hits {:.0} tex-misses {:.0} tex-uploadKB {:.0} tex-promotions/chain, {} pipelines {} samplers held, {} resident geometry KB, substitute {:.1}ms plan {:.1}ms (pipe {:.1} geom {:.1} tex {:.1} rest {:.1}) retained {:.0} held {:.0} scans/chain submit {:.1}ms, pipe-new {:.1} sampler-new {:.1} pass-new {:.1} res-new {:.1}/chain mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms (shape {:.1}ms, {:.0} claimed bindings {:.0} distinct) post {:.1}ms commit {:.1}ms, {:.0} tex-evictions/chain tex-cacheKB {} tex-miss-reasons evicted {:.0} content {:.0} key {:.0} new {:.0}, identity/chain restored snapshot {:.1} palette {:.1} minted no-history {:.1} history-miss {:.1} replaced {:.1} palette {:.1} hashedKB {:.0}",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} sa-dedup/chain {:.0}KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {:.0} forced-decodes {:.0} tex-hits {:.0} tex-misses {:.0} tex-uploadKB {:.0} tex-promotions/chain, {} pipelines {} samplers held, {} resident geometry KB, substitute {:.1}ms plan {:.1}ms (pipe {:.1} geom {:.1} tex {:.1} rest {:.1}) retained {:.0} held {:.0} scans/chain submit {:.1}ms, pipe-new {:.1} pipe-hit {:.1} pipe-miss {:.1} spirv-hit {:.1} spirv-new {:.1} naga {:.2}ms driver-create {:.2}ms sampler-new {:.1} pass-new {:.1} res-new {:.1}/chain mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms (shape {:.1}ms, {:.0} claimed bindings {:.0} distinct) post {:.1}ms commit {:.1}ms, {:.0} tex-evictions/chain tex-cacheKB {} tex-miss-reasons evicted {:.0} content {:.0} key {:.0} new {:.0}, identity/chain restored snapshot {:.1} palette {:.1} minted no-history {:.1} history-miss {:.1} replaced {:.1} palette {:.1} hashedKB {:.0}",
                 timing.count,
                 timing.record.as_secs_f64() * 1000.0 / count,
                 timing.drain.as_secs_f64() * 1000.0 / count,
@@ -540,6 +552,12 @@ impl GxmSceneRenderer {
                 timing.retained_scans as f64 / count,
                 timing.submit.as_secs_f64() * 1000.0 / count,
                 timing.pipelines_created as f64 / count,
+                timing.pipe_hits as f64 / count,
+                timing.pipe_misses as f64 / count,
+                timing.spirv_hits as f64 / count,
+                timing.spirv_new as f64 / count,
+                timing.pipe_naga.as_secs_f64() * 1000.0 / count,
+                timing.pipe_driver_create.as_secs_f64() * 1000.0 / count,
                 timing.samplers_created as f64 / count,
                 timing.passes_created as f64 / count,
                 timing.resources_created as f64 / count,

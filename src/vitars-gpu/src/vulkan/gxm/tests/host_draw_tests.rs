@@ -2302,3 +2302,127 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
     );
     assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
 }
+
+/// Pipeline variants of one linked program - blend state,
+/// then depth write - are separate pipelines over one
+/// SPIR-V translation: the words depend on the program,
+/// the depth-clamp spelling and the destination-input
+/// shape alone, never on blend or depth state. The split
+/// counters name each outcome. Hosts without Vulkan skip.
+#[test]
+fn pipeline_variants_share_one_spirv_translation() {
+    let _knob = msaa_knob_read_lock();
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+
+    // Base and blend variants in one scene: two pipelines,
+    // one translation, the blended pixel exact.
+    let mut blended = draw([0.0, 1.0, 0.0, 0.5]);
+    blended.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 4, 5, 4, 5];
+    let pixels = drawn(
+        renderer
+            .draw_scene(
+                &device,
+                &scene(vec![draw([1.0, 0.0, 0.0, 1.0]), blended]),
+                clear,
+            )
+            .expect("blend variant scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [127, 128, 0, 191]);
+    let stats = renderer.state.pipe_stats;
+    assert_eq!((stats.hits, stats.misses), (0, 2));
+    assert_eq!((stats.spirv_hits, stats.spirv_new), (1, 1));
+    assert!(!stats.naga.is_zero() && !stats.driver_create.is_zero());
+
+    // A depth variant is a third pipeline over the same
+    // words; its picture is the base picture exact.
+    let mut depth_variant = draw([1.0, 0.0, 0.0, 1.0]);
+    depth_variant.gxp.as_mut().expect("gxp").depth_write = false;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![depth_variant]), clear)
+            .expect("depth variant scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    let stats = renderer.state.pipe_stats;
+    assert_eq!((stats.hits, stats.misses), (0, 3));
+    assert_eq!((stats.spirv_hits, stats.spirv_new), (2, 1));
+
+    // The base variant again is a pipeline hit whole: no
+    // miss, no translation.
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), clear)
+            .expect("base variant again"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    let stats = renderer.state.pipe_stats;
+    assert_eq!((stats.hits, stats.misses), (1, 3));
+    assert_eq!((stats.spirv_hits, stats.spirv_new), (2, 1));
+
+    // The spellings that do divide the words each
+    // translate once: destination input none, single and
+    // multisample, and the depth-clamp spelling over the
+    // single destination shape. A repeat of a spelling
+    // is a hit serving the identical words.
+    let vprog: Arc<[u8]> = vertex_program().into();
+    let fprog: Arc<[u8]> = dest_fragment().into();
+    let dest_linked = vitars_shader::link_programs_memo_arc(
+        &vprog,
+        &fprog,
+        vitars_shader::LinkOptions {
+            dual_source: false,
+            raw_units: 0,
+            raw64_output: false,
+            dest_multisampled: false,
+            guest_attrs: Vec::new(),
+            colour_output_masked_off: false,
+            alpha_to_red: false,
+            patched_against: None,
+        },
+    )
+    .expect("destination pair links");
+    let before = renderer.state.pipe_stats;
+    let plain = renderer
+        .state
+        .spirv_words(&dest_linked, false, DestInput::None)
+        .expect("plain words");
+    let single = renderer
+        .state
+        .spirv_words(&dest_linked, false, DestInput::Single)
+        .expect("single destination words");
+    let multi = renderer
+        .state
+        .spirv_words(&dest_linked, false, DestInput::Multisample)
+        .expect("multisample destination words");
+    let clamped = renderer
+        .state
+        .spirv_words(&dest_linked, true, DestInput::Single)
+        .expect("depth-clamp words");
+    let stats = renderer.state.pipe_stats;
+    assert_eq!(stats.spirv_new, before.spirv_new + 4);
+    assert_eq!(stats.spirv_hits, before.spirv_hits);
+    assert_ne!(&*plain, &*single);
+    assert_ne!(&*single, &*multi);
+    assert_ne!(&*single, &*clamped);
+    let again = renderer
+        .state
+        .spirv_words(&dest_linked, false, DestInput::Single)
+        .expect("single destination words again");
+    assert!(Arc::ptr_eq(&single, &again));
+    let stats = renderer.state.pipe_stats;
+    assert_eq!(stats.spirv_new, before.spirv_new + 4);
+    assert_eq!(stats.spirv_hits, before.spirv_hits + 1);
+}
