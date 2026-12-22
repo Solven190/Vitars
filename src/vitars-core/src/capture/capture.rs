@@ -1047,21 +1047,25 @@ pub struct Capture {
     pub unimplemented: Vec<(u32, u32, String)>,
     /// Total host calls serviced, for sanity.
     pub call_count: u64,
-    /// Ordered trace of recently serviced calls' function NIDs, for debugging.
-    /// Bounded to the most recent [`TRACE_CAP`] entries (see [`Capture::record_call`]):
-    /// a 3D title makes tens of millions of host calls during boot, and every
-    /// consumer of this trace (the exit dump, the probe's trace.txt and per-thread
-    /// tails) only reads the recent window.
-    pub trace: Vec<u32>,
-    /// The guest thread id that made each serviced call, parallel to [`trace`](Self::trace)
-    /// (0 outside the preemptive scheduler). Lets a trace be split by thread - e.g. to
-    /// see what the main thread did versus a worker.
-    pub trace_thid: Vec<i32>,
-    /// The most recent serviced calls with arguments and return value,
-    /// bounded to [`LAST_CALLS_CAP`]. The NID-only trace cannot say
-    /// whether a call returned what the guest expected; this ring is
-    /// what an abort report prints so the deciding call is visible.
-    pub last_calls: Vec<CallRecord>,
+    /// Ordered trace of recently serviced calls, for debugging: one packed
+    /// word per call, function NID in the low half and the calling guest
+    /// thread id (0 outside the preemptive scheduler) in the high half, so
+    /// recording a call is one push into one tail instead of two pushes
+    /// into two. Bounded to the most recent [`TRACE_CAP`] entries (see
+    /// [`Capture::record_call`]): a 3D title makes tens of millions of host
+    /// calls during boot, and every consumer of this trace (the exit dump,
+    /// the probe's trace.txt and per-thread tails) only reads the recent
+    /// window. Read it through [`Capture::trace_len`],
+    /// [`Capture::trace_at`] and [`Capture::trace_iter`], oldest first.
+    trace: Vec<u64>,
+    /// The most recent serviced calls with arguments and return value, as
+    /// a fixed ring bounded to [`LAST_CALLS_CAP`]: recording writes one
+    /// slot in place, never shifting the retained records the
+    /// way a front-drain of a `Vec` did on every wrap. The NID-only trace
+    /// cannot say whether a call returned what the guest expected; this
+    /// ring is what an abort report prints so the deciding call is
+    /// visible. Read it through [`Capture::last_calls`], oldest first.
+    last_calls: CallRing,
     /// Bytes the guest wrote to the debug console (sceClibPrintf and friends), in
     /// order. This is the blob-free "it printed" signal for the hello corpus: the
     /// Vita has no framebuffer console for these, so the host is the sink. Also fed
@@ -1146,7 +1150,7 @@ pub const TRACE_CAP: usize = 4 << 20;
 /// One serviced host call as the guest made it: function, thread,
 /// r0..r3 arguments, return address, and the r0 the handler left
 /// (`None` while the handler is still running or parked).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CallRecord {
     pub func_nid: u32,
     pub thid: i32,
@@ -1158,6 +1162,27 @@ pub struct CallRecord {
 /// Upper bound on retained [`CallRecord`]s; the oldest half drops at
 /// the cap, like the NID trace.
 pub const LAST_CALLS_CAP: usize = 128;
+
+/// The last-calls ring storage: fixed slots, the oldest retained
+/// record at `head`, `len` records retained (`0..=LAST_CALLS_CAP`).
+/// The retained window is exactly the one the old drain-half `Vec`
+/// held: at the cap the oldest half drops before the next record
+/// lands, so the count oscillates between half the cap and the cap.
+struct CallRing {
+    records: [CallRecord; LAST_CALLS_CAP],
+    head: usize,
+    len: usize,
+}
+
+impl Default for CallRing {
+    fn default() -> Self {
+        CallRing {
+            records: [CallRecord::default(); LAST_CALLS_CAP],
+            head: 0,
+            len: 0,
+        }
+    }
+}
 
 /// The FNV-1a offset basis, the seed of the determinism signature fold.
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -1933,33 +1958,88 @@ impl Capture {
         self.retired_scenes + self.scenes.len() as u64
     }
 
-    /// Record one serviced call in the bounded debug trace (hot path: a push, plus
-    /// an amortized front-drain every [`TRACE_CAP`]/2 calls once the cap is hit).
+    /// Record one serviced call in the bounded debug trace (hot path: one
+    /// packed push, plus an amortized front-drain every [`TRACE_CAP`]/2
+    /// calls once the cap is hit).
     #[inline]
     pub fn record_call(&mut self, func_nid: u32, thid: i32) {
         self.call_count += 1;
         if self.trace.len() >= TRACE_CAP {
             self.trace.drain(..TRACE_CAP / 2);
-            self.trace_thid.drain(..TRACE_CAP / 2);
         }
-        self.trace.push(func_nid);
-        self.trace_thid.push(thid);
+        self.trace
+            .push(u64::from(func_nid) | (u64::from(thid as u32) << 32));
+    }
+
+    /// Entries retained in the trace, oldest first through
+    /// [`Capture::trace_at`] / [`Capture::trace_iter`].
+    pub fn trace_len(&self) -> usize {
+        self.trace.len()
+    }
+
+    /// The `(func_nid, thid)` recorded at `index` (0 is the oldest
+    /// retained call), or `None` past the end.
+    pub fn trace_at(&self, index: usize) -> Option<(u32, i32)> {
+        self.trace
+            .get(index)
+            .map(|&packed| (packed as u32, (packed >> 32) as u32 as i32))
+    }
+
+    /// Every retained `(func_nid, thid)`, oldest first.
+    pub fn trace_iter(&self) -> impl Iterator<Item = (u32, i32)> + '_ {
+        self.trace
+            .iter()
+            .map(|&packed| (packed as u32, (packed >> 32) as u32 as i32))
+    }
+
+    /// Drop the retained trace (a frontend that has taken the frame it
+    /// describes); the capacity stays for the next window.
+    pub fn clear_trace(&mut self) {
+        self.trace.clear();
+    }
+
+    /// Ring slot holding the record `age` places behind the newest
+    /// (`age` 0), for `age` below the retained count. The cap is a power of two,
+    /// so the wrap is a mask, not a division.
+    #[inline]
+    fn last_call_slot(&self, age: usize) -> usize {
+        debug_assert!(LAST_CALLS_CAP.is_power_of_two());
+        (self.last_calls.head + self.last_calls.len - 1 - age) & (LAST_CALLS_CAP - 1)
+    }
+
+    /// Records retained in the last-calls ring.
+    pub fn last_calls_len(&self) -> usize {
+        self.last_calls.len
+    }
+
+    /// Every retained [`CallRecord`], oldest first - the order the abort
+    /// dump prints.
+    pub fn last_calls(&self) -> impl Iterator<Item = &CallRecord> + '_ {
+        let head = self.last_calls.head;
+        (0..self.last_calls.len)
+            .map(move |i| &self.last_calls.records[(head + i) & (LAST_CALLS_CAP - 1)])
     }
 
     /// Record one serviced call's arguments before its handler runs;
     /// [`Capture::finish_last_call`] fills the return value after.
     #[inline]
     pub fn record_last_call(&mut self, func_nid: u32, thid: i32, args: [u32; 4], lr: u32) {
-        if self.last_calls.len() >= LAST_CALLS_CAP {
-            self.last_calls.drain(..LAST_CALLS_CAP / 2);
+        if self.last_calls.len >= LAST_CALLS_CAP {
+            // The oldest half drops, as the drain-half `Vec` dropped it:
+            // advancing the head is the whole cost, no record moves.
+            self.last_calls.head =
+                (self.last_calls.head + LAST_CALLS_CAP / 2) & (LAST_CALLS_CAP - 1);
+            self.last_calls.len -= LAST_CALLS_CAP / 2;
         }
-        self.last_calls.push(CallRecord {
+        let slot = (self.last_calls.head + self.last_calls.len) & (LAST_CALLS_CAP - 1);
+        self.last_calls.records[slot] = CallRecord {
             func_nid,
             thid,
             args,
             lr,
             ret: None,
-        });
+        };
+        self.last_calls.len += 1;
     }
 
     /// Fill the return value of the most recent [`CallRecord`] for
@@ -1967,13 +2047,13 @@ impl Capture {
     /// leaves it `None`: the call has not returned to the guest yet.
     #[inline]
     pub fn finish_last_call(&mut self, func_nid: u32, thid: i32, ret: u32) {
-        if let Some(record) = self
-            .last_calls
-            .iter_mut()
-            .rev()
-            .find(|r| r.func_nid == func_nid && r.thid == thid && r.ret.is_none())
-        {
-            record.ret = Some(ret);
+        for age in 0..self.last_calls.len {
+            let slot = self.last_call_slot(age);
+            let record = &mut self.last_calls.records[slot];
+            if record.func_nid == func_nid && record.thid == thid && record.ret.is_none() {
+                record.ret = Some(ret);
+                return;
+            }
         }
     }
 
@@ -1983,13 +2063,13 @@ impl Capture {
     /// time, where handlers preset a placeholder.
     #[inline]
     pub fn finish_resumed_call(&mut self, thid: i32, ret: u32) {
-        if let Some(record) = self
-            .last_calls
-            .iter_mut()
-            .rev()
-            .find(|r| r.thid == thid && r.ret.is_none())
-        {
-            record.ret = Some(ret);
+        for age in 0..self.last_calls.len {
+            let slot = self.last_call_slot(age);
+            let record = &mut self.last_calls.records[slot];
+            if record.thid == thid && record.ret.is_none() {
+                record.ret = Some(ret);
+                return;
+            }
         }
     }
 
@@ -1999,12 +2079,29 @@ impl Capture {
     /// would strand identical phantom entries in the ring.
     #[inline]
     pub fn pop_last_call(&mut self, func_nid: u32, thid: i32) {
-        if let Some(pos) = self
-            .last_calls
-            .iter()
-            .rposition(|r| r.func_nid == func_nid && r.thid == thid && r.ret.is_none())
-        {
-            self.last_calls.remove(pos);
+        for age in 0..self.last_calls.len {
+            let slot = self.last_call_slot(age);
+            let record = self.last_calls.records[slot];
+            if record.func_nid == func_nid && record.thid == thid && record.ret.is_none() {
+                // Close the gap from the nearer end: the replayed call is
+                // normally the newest (`age` 0), so nothing moves at all.
+                if age <= self.last_calls.len / 2 {
+                    for a in (0..age).rev() {
+                        let from = self.last_call_slot(a);
+                        let to = self.last_call_slot(a + 1);
+                        self.last_calls.records[to] = self.last_calls.records[from];
+                    }
+                } else {
+                    for a in age + 1..self.last_calls.len {
+                        let from = self.last_call_slot(a);
+                        let to = self.last_call_slot(a - 1);
+                        self.last_calls.records[to] = self.last_calls.records[from];
+                    }
+                    self.last_calls.head = (self.last_calls.head + 1) & (LAST_CALLS_CAP - 1);
+                }
+                self.last_calls.len -= 1;
+                return;
+            }
         }
     }
 
@@ -2031,20 +2128,125 @@ mod display_frame_tests {
         capture.record_last_call(0x1111, 0x40, [1, 2, 3, 4], 0x8100_0001);
         capture.record_last_call(0x2222, 0x40, [5, 6, 7, 8], 0x8100_0003);
         capture.finish_last_call(0x1111, 0x40, 0xdead);
-        assert_eq!(capture.last_calls[0].args, [1, 2, 3, 4]);
-        assert_eq!(capture.last_calls[0].ret, Some(0xdead));
-        assert_eq!(capture.last_calls[1].ret, None);
+        let calls: Vec<CallRecord> = capture.last_calls().copied().collect();
+        assert_eq!(calls[0].args, [1, 2, 3, 4]);
+        assert_eq!(calls[0].ret, Some(0xdead));
+        assert_eq!(calls[1].ret, None);
         // A blocked wait finishes through the resume code, and a
         // guest-call replay pops its record instead of duplicating.
         capture.finish_resumed_call(0x40, 0x8002_0000);
-        assert_eq!(capture.last_calls[1].ret, Some(0x8002_0000));
+        assert_eq!(capture.last_calls().nth(1).unwrap().ret, Some(0x8002_0000));
         capture.record_last_call(0x3333, 0x40, [9; 4], 0x8100_0005);
         capture.pop_last_call(0x3333, 0x40);
-        assert_eq!(capture.last_calls.len(), 2);
+        assert_eq!(capture.last_calls_len(), 2);
         for i in 0..(LAST_CALLS_CAP * 2) {
             capture.record_last_call(i as u32, 0x40, [0; 4], 0);
         }
-        assert!(capture.last_calls.len() <= LAST_CALLS_CAP);
+        assert!(capture.last_calls_len() <= LAST_CALLS_CAP);
+    }
+
+    /// The ring and the packed trace must retain exactly what the old
+    /// drain-half `Vec`s retained, record for record and in order, over
+    /// interleaved records, finishes, resumes and pops that wrap the
+    /// ring many times - the abort and exit dumps read this window.
+    #[test]
+    fn ring_and_packed_trace_match_the_drain_half_vecs() {
+        // Model of the old last-calls `Vec`, verbatim semantics.
+        let mut model: Vec<CallRecord> = Vec::new();
+        let mut capture = Capture::default();
+        let mut state = 0x9e37_79b9u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for step in 0..20_000u32 {
+            let func = next() % 7;
+            let thid = (next() % 3) as i32 - 1;
+            match next() % 10 {
+                0..=5 => {
+                    let args = [step, func, thid as u32, step ^ 0x5555];
+                    if model.len() >= LAST_CALLS_CAP {
+                        model.drain(..LAST_CALLS_CAP / 2);
+                    }
+                    model.push(CallRecord {
+                        func_nid: func,
+                        thid,
+                        args,
+                        lr: step,
+                        ret: None,
+                    });
+                    capture.record_last_call(func, thid, args, step);
+                }
+                6..=7 => {
+                    if let Some(r) = model
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.func_nid == func && r.thid == thid && r.ret.is_none())
+                    {
+                        r.ret = Some(step);
+                    }
+                    capture.finish_last_call(func, thid, step);
+                }
+                8 => {
+                    if let Some(r) = model
+                        .iter_mut()
+                        .rev()
+                        .find(|r| r.thid == thid && r.ret.is_none())
+                    {
+                        r.ret = Some(step);
+                    }
+                    capture.finish_resumed_call(thid, step);
+                }
+                _ => {
+                    if let Some(pos) = model
+                        .iter()
+                        .rposition(|r| r.func_nid == func && r.thid == thid && r.ret.is_none())
+                    {
+                        model.remove(pos);
+                    }
+                    capture.pop_last_call(func, thid);
+                }
+            }
+            if step % 97 == 0 || step >= 19_990 {
+                assert_eq!(
+                    capture.last_calls().copied().collect::<Vec<_>>(),
+                    model,
+                    "step {step}"
+                );
+            }
+        }
+
+        // Packed trace across the cap: the retained window is the same
+        // drain-half window, NID and thread id intact (negative thids
+        // included), oldest first.
+        let mut capture = Capture::default();
+        let total = TRACE_CAP + 5;
+        for i in 0..total {
+            capture.record_call(i as u32, (i % 7) as i32 - 3);
+        }
+        assert_eq!(capture.call_count, total as u64);
+        // One drain of the oldest half happened, at the cap.
+        let first = TRACE_CAP / 2;
+        assert_eq!(capture.trace_len(), total - first);
+        for (offset, (nid, thid)) in capture.trace_iter().enumerate() {
+            let i = first + offset;
+            assert_eq!(
+                (nid, thid),
+                (i as u32, (i % 7) as i32 - 3),
+                "offset {offset}"
+            );
+        }
+        assert_eq!(
+            capture.trace_at(0),
+            Some((first as u32, (first % 7) as i32 - 3))
+        );
+        assert_eq!(capture.trace_at(capture.trace_len()), None);
+        capture.clear_trace();
+        assert_eq!(capture.trace_len(), 0);
+        capture.record_call(0xabcd, -1);
+        assert_eq!(capture.trace_at(0), Some((0xabcd, -1)));
     }
 
     #[test]

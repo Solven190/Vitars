@@ -42,23 +42,21 @@ pub(super) fn trace_exit(ctx: &mut GuestCtx, st: &VitaState) {
     }
     // The last serviced calls, tagged by thread, so the exiting (main) thread's final
     // decisions are legible apart from any worker's interleaved calls.
-    let trace = &st.capture.trace;
-    let thids = &st.capture.trace_thid;
+    let trace_len = st.capture.trace_len();
     // Optionally write the WHOLE thread-tagged trace to a file (VITARS_TRACE_FILE) so
     // the pre-exit decision region can be examined, not just the exit-machinery tail.
     if let Ok(path) = std::env::var("VITARS_TRACE_FILE") {
         let mut out = String::new();
-        for i in 0..trace.len() {
-            let thid = thids.get(i).copied().unwrap_or(0);
-            out.push_str(&format!("{i} t{thid:#x} {}\n", crate::nid::name(trace[i])));
+        for (i, (nid, thid)) in st.capture.trace_iter().enumerate() {
+            out.push_str(&format!("{i} t{thid:#x} {}\n", crate::nid::name(nid)));
         }
         let _ = std::fs::write(&path, out);
     }
-    let start = trace.len().saturating_sub(30);
-    exit_log!("last {} calls (idx thid name):", trace.len() - start);
-    for i in start..trace.len() {
-        let thid = thids.get(i).copied().unwrap_or(0);
-        exit_log!("  {i} t{thid:#x} {}", crate::nid::name(trace[i]));
+    let start = trace_len.saturating_sub(30);
+    exit_log!("last {} calls (idx thid name):", trace_len - start);
+    for i in start..trace_len {
+        let (nid, thid) = st.capture.trace_at(i).unwrap_or((0, 0));
+        exit_log!("  {i} t{thid:#x} {}", crate::nid::name(nid));
     }
     let r0 = ctx.regs[0];
     let lr = ctx.regs[14];

@@ -45,6 +45,38 @@ pub struct VitaEnv {
     /// The cross-engine host-call digest for the frame in progress - see [`NidDigest`].
     /// Inert (and untouched) unless `VITARS_NID_DIGEST` asked for it.
     pub(super) nid_digest: NidDigest,
+    /// The dispatch wrapper's diagnostic gates, resolved once on the
+    /// first dispatch (see [`DispatchGates`]); `None` until then.
+    gates: Option<DispatchGates>,
+}
+
+/// The knob-gated diagnostics the dispatch wrapper checks on every host
+/// call, resolved once instead of through three `OnceLock` loads per
+/// call. Each knob was already process-frozen at its first read; this
+/// only moves that read to the first dispatch and caches the answer
+/// beside the counters the wrapper already touches. The observer gate
+/// is deliberately NOT here: a driver turns it on and off around a run
+/// (`observer::set_enabled`), so it stays a relaxed atomic load.
+#[derive(Clone, Copy)]
+struct DispatchGates {
+    /// `VITARS_NID_DIGEST` window, `None` when the digest is off.
+    nid_digest: Option<(u64, u64)>,
+    /// Whether `VITARS_CALL_TABLE` asked for the call table.
+    call_table: bool,
+    /// `VITARS_THREAD_TRAILS_AT` frame, `None` when trails are off.
+    /// The narrowing `VITARS_THREAD_TRAILS_NID` is still read on the
+    /// cold branch that uses it, at its old freeze point.
+    trails_at: Option<u64>,
+}
+
+impl DispatchGates {
+    fn resolve() -> Self {
+        DispatchGates {
+            nid_digest: nid_digest_spec(),
+            call_table: crate::call_table::spec().is_some(),
+            trails_at: thread_trails_at(),
+        }
+    }
 }
 
 impl VitaEnv {
@@ -130,7 +162,18 @@ impl VitaEnv {
             import_census,
             state: VitaState::new(base, mem_bytes, world),
             nid_digest: NidDigest::default(),
+            gates: None,
         }
+    }
+
+    /// The diagnostic gates, resolving them on first use. Resolving at
+    /// the first dispatch (not at construction) keeps the knobs'
+    /// freeze point where the per-call `OnceLock` reads put it: an
+    /// override applied between construction and the first host call
+    /// is still honoured, exactly as before.
+    #[inline]
+    fn gates(&mut self) -> DispatchGates {
+        *self.gates.get_or_insert_with(DispatchGates::resolve)
     }
 
     /// Convenience constructor with the default deterministic world.
@@ -367,7 +410,14 @@ impl NidDigest {
 
     /// Fold one host call into its thread's digest, and list it when the frame is inside the
     /// requested window.
-    fn record(&mut self, frame: u64, func_nid: u32, thid: i32, regs: &[u32; REG_COUNT]) {
+    fn record(
+        &mut self,
+        spec: Option<(u64, u64)>,
+        frame: u64,
+        func_nid: u32,
+        thid: i32,
+        regs: &[u32; REG_COUNT],
+    ) {
         let entry = self.threads.entry(thid).or_insert((Self::FNV_OFFSET, 0));
         entry.1 += 1;
         Self::fold(&mut entry.0, func_nid);
@@ -376,7 +426,7 @@ impl NidDigest {
         }
         self.frame_calls += 1;
         let n = entry.1;
-        if let Some((from, to)) = nid_digest_spec()
+        if let Some((from, to)) = spec
             && (from, to) != (0, 0)
             && frame >= from
             && frame <= to
@@ -772,12 +822,13 @@ impl ImportDispatch for VitaEnv {
         // The cross-engine divergence instrument, off unless asked for. Placed HERE - after
         // the selector resolves to a NID and before the handler runs - because that is the
         // one point both engines share and the arguments are still the guest's own.
-        if nid_digest_spec().is_some() {
+        let gates = self.gates();
+        if gates.nid_digest.is_some() {
             let frame = self.state.cur_frame();
             self.nid_digest
-                .record(frame, func_nid, self.state.current, regs);
+                .record(gates.nid_digest, frame, func_nid, self.state.current, regs);
         }
-        let call_table_on = crate::call_table::spec().is_some();
+        let call_table_on = gates.call_table;
         if call_table_on {
             crate::call_table::record(
                 self.state.cur_frame(),
@@ -808,7 +859,7 @@ impl ImportDispatch for VitaEnv {
         // no call that differs from a run that does not stall; the trails are what differ.
         // `VITARS_THREAD_TRAILS_NID=<hex>` narrows it to calls of that one function, still once
         // per thread - the chain at the moment a thread does the thing a stalled run never does.
-        if let Some(at) = thread_trails_at() && self.state.cur_frame() >= at {
+        if let Some(at) = gates.trails_at && self.state.cur_frame() >= at {
             let trails_nid = thread_trails_nid();
             if trails_nid.is_none_or(|n| n == func_nid) {
                 let ctx = GuestCtx::new(regs, vfp, mem, base);
@@ -1107,7 +1158,10 @@ impl ImportDispatch for VitaEnv {
     }
 
     fn on_frame_boundary(&mut self, frame: u64) {
-        if nid_digest_spec().is_some() {
+        // Unresolved gates mean no dispatch yet, so the digest has
+        // folded nothing and its frame line would print nothing;
+        // resolving here would only move the knobs' freeze point.
+        if self.gates.is_some_and(|g| g.nid_digest.is_some()) {
             self.nid_digest.end_frame(frame);
         }
         // Re-arm the per-frame texture comparison cadence - see `TextureSnapshots`.
@@ -1513,8 +1567,25 @@ fn gxm_subclass(name: &str) -> u8 {
 
 #[cfg(test)]
 mod import_class_tests {
-    use super::{gxm_subclass, import_class, VitaEnv};
+    use super::{gxm_subclass, import_class, DispatchGates, VitaEnv};
     use std::sync::Mutex;
+
+    // The cached gates are the same answers the per-call `OnceLock`
+    // reads gave, and resolving twice changes nothing.
+    #[test]
+    fn gates_resolve_to_the_per_call_reads() {
+        let gates = DispatchGates::resolve();
+        assert_eq!(gates.nid_digest, super::nid_digest_spec());
+        assert_eq!(gates.call_table, crate::call_table::spec().is_some());
+        assert_eq!(gates.trails_at, super::thread_trails_at());
+        let mut env = VitaEnv::with_default_world(Vec::new(), 0, 0x1000);
+        assert!(env.gates.is_none(), "unresolved before the first dispatch");
+        let first = env.gates();
+        let second = env.gates();
+        assert_eq!(first.nid_digest, second.nid_digest);
+        assert_eq!(first.call_table, second.call_table);
+        assert_eq!(first.trails_at, second.trails_at);
+    }
 
     // The Android shell reads these through a mutex
     // guard before the guest's first chunk: both arrays

@@ -37,7 +37,7 @@ not just the frame you care about.
 | `VITARS_BOOST_DIR` | src/vitars-dynarmic/build.rs | - |
 | `VITARS_BUILD_FASTPATH` | src/vitars-core/src/gpu/software_rasterizer/builder.rs | `VITARS_BUILD_FASTPATH=0`: the NEGATIVE CONTROL arm for what `build` stopped doing. |
 | `VITARS_CALLSITES_WINDOW` | src/vitars-desktop/src/retail.rs | Same reason `VITARS_CALLSITES_WINDOW` exists for the call tally. |
-| `VITARS_CALL_TABLE` | src/vitars-core/src/hle/call_table.rs | The frame window, or `None` when the table is off. |
+| `VITARS_CALL_TABLE` | src/vitars-core/src/host/env.rs | Whether `VITARS_CALL_TABLE` asked for the call table. |
 | `VITARS_CALL_TABLE_REGS` | src/vitars-core/src/hle/call_table.rs | r0..r12 at the FIRST occurrence, printed under `VITARS_CALL_TABLE_REGS=1` - the caller's object pointers, which is what turns "this thread took the other branch" into an address a store watchpoint can be put on. |
 | `VITARS_CAPSULE_DUMP_PROGS` | src/vitars-native/examples/capsule-replay.rs | - |
 | `VITARS_CAPSULE_DUMP_SA` | src/vitars-native/examples/capsule-replay.rs | `VITARS_CAPSULE_DUMP_SA=1`: print this draw's uniform banks - `frag_sa` with the GUEST ADDRESS it was read from, `vert_sa`, and every vertex memory window - as f32 registers. |

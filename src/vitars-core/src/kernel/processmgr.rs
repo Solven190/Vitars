@@ -173,12 +173,11 @@ pub(super) fn call_abort_handler(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcO
     // abort call itself: drop it, then list the calls that decided the abort with
     // the arguments the guest passed and the value each handler returned. A name
     // alone cannot say whether a call answered what the guest expected.
-    let calls = &st.capture.last_calls;
-    let end = calls.len().saturating_sub(1);
+    let end = st.capture.last_calls_len().saturating_sub(1);
     let start = end.saturating_sub(40);
     if end > start {
         message.push_str("\nLast calls before the abort:");
-        for record in &calls[start..end] {
+        for record in st.capture.last_calls().skip(start).take(end - start) {
             let ret = match record.ret {
                 Some(ret) => format!("{ret:#010x}"),
                 None => "parked".to_string(),

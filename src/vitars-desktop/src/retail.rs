@@ -589,8 +589,7 @@ impl RetailGuest {
                 // `GxmRenderer::set_presented`.
                 self.presents = cap.presents.clone();
             }
-            cap.trace.clear();
-            cap.trace_thid.clear();
+            cap.clear_trace();
             cap.presents.clear();
         }
         match report {

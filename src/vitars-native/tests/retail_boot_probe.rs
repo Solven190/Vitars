@@ -982,9 +982,8 @@ fn retail_boot_probe() {
         eprintln!("--- guest stderr ---\n{}", String::from_utf8_lossy(&st.capture.stderr));
     }
     // Histogram of serviced calls by name, most frequent first.
-    let trace = &st.capture.trace;
     let mut hist: std::collections::BTreeMap<&str, u32> = std::collections::BTreeMap::new();
-    for &nid in trace {
+    for (nid, _) in st.capture.trace_iter() {
         *hist.entry(vitars_core::nid::name(nid)).or_default() += 1;
     }
     let mut hist: Vec<_> = hist.into_iter().collect();
@@ -996,7 +995,7 @@ fn retail_boot_probe() {
     // Per-thread call counts (from the thread-id trace) - shows whether the hot
     // spin is one thread or a producer/consumer pair handing off.
     let mut by_thread: std::collections::BTreeMap<i32, u64> = std::collections::BTreeMap::new();
-    for &thid in &st.capture.trace_thid {
+    for (_, thid) in st.capture.trace_iter() {
         *by_thread.entry(thid).or_default() += 1;
     }
     eprintln!("--- calls by thread ---");
@@ -1007,13 +1006,12 @@ fn retail_boot_probe() {
     // shows its final blocking primitive here (what a worker parked on, what the
     // main loop polls) - the ground truth for a livelock on the loading screen.
     {
-        let trace = &st.capture.trace;
-        let thids = &st.capture.trace_thid;
         for thid in by_thread.keys() {
             let mut last: Vec<String> = Vec::new();
-            for i in (0..trace.len()).rev() {
-                if thids.get(i).copied() == Some(*thid) {
-                    let nid = trace[i];
+            for i in (0..st.capture.trace_len()).rev() {
+                if let Some((nid, t)) = st.capture.trace_at(i)
+                    && t == *thid
+                {
                     let nm = vitars_core::nid::name(nid);
                     last.push(if nm == "<unknown>" { format!("nid:{nid:#010x}") } else { nm.to_string() });
                     if last.len() >= 16 {
