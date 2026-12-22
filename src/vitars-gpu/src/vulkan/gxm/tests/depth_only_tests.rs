@@ -822,7 +822,7 @@ fn dead_depth_only_pass_skips_and_live_ones_draw() {
     );
     assert_eq!(targets.len(), 1, "only the drawn pass returns a target");
     assert_eq!(texel(&targets[0].rgba, 0, 0), [255, 0, 0, 255]);
-    assert_eq!(chain_shape(&[dead.clone(), red.clone()]), Ok(()));
+    assert_eq!(chain_verdict(&[dead.clone(), red.clone()]), Ok(()));
     // Storing, the same pass draws and refuses whole.
     let mut storing = dead.clone();
     storing.zls_control |= 0x4;
@@ -860,7 +860,7 @@ fn dead_depth_only_pass_skips_and_live_ones_draw() {
     tex.rgba = Texels::ready([0u8, 255, 0, 255].repeat(8 * 4));
     let retained = depth_only(vec![bound], 0x0006_6000);
     assert_eq!(
-        chain_shape(&[first, retained, plane_reader(0x4000, 0x12, 0, 32)]),
+        chain_verdict(&[first, retained, plane_reader(0x4000, 0x12, 0, 32)]),
         Err(IneligibleReason::Texture),
         "a retained depth-only pass's bindings are judged"
     );

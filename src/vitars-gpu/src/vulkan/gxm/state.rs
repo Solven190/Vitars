@@ -3421,54 +3421,13 @@ pub(super) fn depth_sample_shape(
     })
 }
 
-/// The spec under which `texture` samples `earlier`'s depth or
-/// stencil plane exactly: the plane's own address, the
-/// extent the earlier pass rasterised at, and a descriptor
-/// `depth_sample_shape` accepts for that plane. The earlier
-/// colour target's own address is never a plane sample, even
-/// when a surface puts both there: which image the binding
-/// means is ambiguous, so the chain refuses it whole.
-pub(super) fn exact_depth_sample(
-    texture: &GxmTexture,
-    earlier: &RenderScene,
-) -> Option<DepthSampleSpec> {
-    let spec = depth_sample_shape(texture, false)?;
-    // The descriptor names the plane at its raster
-    // extent or, under multisampling, at the stored
-    // sample grid; both spell the retained surface. A
-    // depth-only pass names no colour target, so its
-    // raster extent is the depth extent it drew at.
-    let (width, height, scale_x, scale_y, colour_addr) = match earlier.target.as_ref() {
-        Some(target) => {
-            let (scale_x, scale_y) = sample_scale_for_count(scene_samples(target));
-            (target.width, target.height, scale_x, scale_y, target.data_addr)
-        }
-        None => {
-            let (width, height) = earlier.depth_extent?;
-            (width, height, 1, 1, 0)
-        }
-    };
-    let raster = texture.width == width && texture.height == height;
-    let stored = texture.width == width.saturating_mul(scale_x)
-        && texture.height == height.saturating_mul(scale_y);
-    if !(raster || stored) || texture.data_addr == colour_addr {
-        return None;
-    }
-    let plane_addr = match spec.plane {
-        DepthPlane::Depth => earlier.depth_addr,
-        DepthPlane::Stencil => earlier.stencil_addr,
-    };
-    (texture.data_addr == plane_addr && plane_addr != 0).then_some(spec)
-}
-
 /// Which passes a later pass samples the depth or
 /// stencil of, by exact descriptor: the writer retains
 /// its surface for the chain even when the guest never
 /// stores it. One reverse pass collects the later
 /// bindings' exact-sample keys; judging every pass
 /// against every later draw again was quadratic in the
-/// chain's scenes for the same verdict
-/// [`exact_depth_sample`] spells per binding. A later
+/// chain's scenes for the same verdict. A later
 /// descriptor crossing from an earlier colour surface
 /// into this pass's planes retains it the same way: the
 /// mixed reconstruction injects its guest bytes where
@@ -3477,7 +3436,7 @@ pub(super) fn exact_depth_sample(
 /// That judgement is deliberately the cheap superset -
 /// a known-format plane, a reconstruction-shaped
 /// descriptor tight-crossing it and overlapping an
-/// earlier colour surface - and the chain shape decides
+/// earlier colour surface - and substitution decides
 /// exactness whole.
 pub(super) fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
     let mut later: std::collections::HashSet<(u32, u32, u32, DepthPlane)> =

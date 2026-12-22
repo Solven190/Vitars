@@ -9,12 +9,13 @@ use super::*;
 /// left-half viewport neither wrote nor covers, so the
 /// self-window judgement runs whole and wins nowhere.
 /// Ignored: a bench, run explicitly in the debug
-/// profile the 561-draw bench runs in, median of the
-/// shape and substitute splits a chain. The counters
-/// pin the shape the timing names.
+/// profile the 561-draw bench runs in, median of
+/// substitution a chain: the one steady-state scan,
+/// there being no shape preflight beside it. The
+/// counters pin the chain the timing names.
 #[test]
 #[ignore = "bench: run explicitly with --ignored"]
-fn bench_measured_chain_shape_and_substitute() {
+fn bench_measured_chain_substitute() {
     let _knob = knob_read_lock();
     const BASE: u32 = 0x8000_0000;
     const FORMAT: u32 = 0x4100_0000;
@@ -100,16 +101,12 @@ fn bench_measured_chain_shape_and_substitute() {
         296
     );
 
-    // One chain: the shape judgement whole, then
-    // substitution a scene over the standing surfaces
-    // before it, GPU-resident as the chain holds them.
-    // Returns (shape, substitute, stats, direct kinds).
+    // One chain: substitution a scene over the standing
+    // surfaces before it, GPU-resident as the chain
+    // holds them, its claimed counters summed.
+    // Returns (substitute, stats, direct kinds).
     let run = |scenes: &[RenderScene]| {
         let mut self_specs = SelfWindowSpecCache::default();
-        let shape_started = std::time::Instant::now();
-        let stats = chain_shape_counted_with_specs(scenes, &[false; 8], &mut self_specs)
-            .expect("bench chain shape");
-        let shape = shape_started.elapsed();
         let mut live: Vec<LiveColour> = scenes
             .iter()
             .map(|scene| {
@@ -125,8 +122,9 @@ fn bench_measured_chain_shape_and_substitute() {
         let mut retained = RetainedTargets::new();
         let substitute_started = std::time::Instant::now();
         let mut kinds = [0u64; 3];
+        let mut stats = ClaimedStats::default();
         for scene_at in 0..scenes.len() {
-            let (scene_out, direct) = substitute_rendered_with_specs(
+            let (scene_out, direct, claimed) = substitute_rendered_with_specs(
                 &scenes[scene_at],
                 &mut live[..scene_at],
                 &mut retained,
@@ -138,10 +136,12 @@ fn bench_measured_chain_shape_and_substitute() {
                     byte: true,
                 },
                 &[],
+                &[],
                 &|_| Ok(None),
                 &mut self_specs,
             )
             .expect("bench substitute");
+            stats.add(claimed);
             assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
             for (_, _, _, bind) in &direct {
                 kinds[match bind {
@@ -151,37 +151,31 @@ fn bench_measured_chain_shape_and_substitute() {
                 }] += 1;
             }
         }
-        (shape, substitute_started.elapsed(), stats, kinds)
+        (substitute_started.elapsed(), stats, kinds)
     };
     for _ in 0..5 {
         std::hint::black_box(run(&scenes));
     }
-    let mut shape_ms = Vec::new();
     let mut substitute_ms = Vec::new();
-    let mut combined_ms = Vec::new();
     for _ in 0..101 {
-        let (shape, substitute, stats, kinds) = run(&scenes);
+        let (substitute, stats, kinds) = run(&scenes);
         assert_eq!(
             stats,
-            ChainShapeStats {
+            ClaimedStats {
                 claimed_bindings: 123,
                 distinct_claimed: 32,
             }
         );
         assert_eq!(kinds, [71, 52, 0], "direct, convert, earlier binds");
-        shape_ms.push(shape.as_secs_f64() * 1000.0);
         substitute_ms.push(substitute.as_secs_f64() * 1000.0);
-        combined_ms.push((shape + substitute).as_secs_f64() * 1000.0);
     }
     let median = |values: &mut Vec<f64>| {
         values.sort_by(f64::total_cmp);
         values[values.len() / 2]
     };
     eprintln!(
-        "bench measured chain: shape median {:.3}ms, substitute median {:.3}ms, combined median {:.3}ms",
-        median(&mut shape_ms),
+        "bench measured chain: substitute median {:.3}ms",
         median(&mut substitute_ms),
-        median(&mut combined_ms),
     );
 }
 
@@ -489,25 +483,6 @@ fn descriptor_row_judgements_match_collected_rows() {
     assert!(descriptor_tight_intersects_range(&tex, 0x10c0, 32));
     assert!(!descriptor_tight_intersects_range(&tex, 0x1020, 32));
     assert!(!descriptor_tight_intersects_range(&tex, 0, 32));
-    assert!(descriptor_range_covered_by_surfaces(
-        &tex,
-        &[surface(0x1000, 16, 4, 16)],
-        0x1000,
-        256,
-    ));
-    assert!(!descriptor_range_covered_by_surfaces(
-        &tex,
-        &[surface(0x1000, 16, 2, 16)],
-        0x1000,
-        256,
-    ));
-    // Nothing of the descriptor in range is covered.
-    assert!(descriptor_range_covered_by_surfaces(
-        &tex,
-        &[],
-        0x2000,
-        256,
-    ));
 }
 
 /// Plan-rest cost of the measured chain shape: eight

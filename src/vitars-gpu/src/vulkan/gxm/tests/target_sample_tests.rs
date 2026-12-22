@@ -1,12 +1,12 @@
 use super::*;
 
 #[test]
-fn chain_shape_and_substitution_are_exact() {
+fn chain_verdict_and_substitution_are_exact() {
     let first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     // A second pass into the exact same target composes onto
     // the first pass's image instead of clearing over it.
     let same = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
-    assert_eq!(chain_shape(&[first.clone(), same]), Ok(()));
+    assert_eq!(chain_verdict(&[first.clone(), same]), Ok(()));
     // A smaller extent at the same address seeds from the
     // standing overlay. A wider pitch names rows the
     // surface never wrote: refused. Under another format
@@ -14,16 +14,16 @@ fn chain_shape_and_substitution_are_exact() {
     // over the same bytes and clears instead of composing.
     let mut smaller = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     smaller.target.as_mut().expect("target").height = 2;
-    assert_eq!(chain_shape(&[first.clone(), smaller]), Ok(()));
+    assert_eq!(chain_verdict(&[first.clone(), smaller]), Ok(()));
     let mut repitched = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     repitched.target.as_mut().expect("target").stride_px = 16;
     assert_eq!(
-        chain_shape(&[first.clone(), repitched]),
+        chain_verdict(&[first.clone(), repitched]),
         Err(IneligibleReason::ChainShape)
     );
     let mut reformatted = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     reformatted.target.as_mut().expect("target").format = 0x1100_0000;
-    assert_eq!(chain_shape(&[first.clone(), reformatted]), Ok(()));
+    assert_eq!(chain_verdict(&[first.clone(), reformatted]), Ok(()));
     // The measured reinterpreted samples: a 720-wide raw64
     // surface read as 1440 RGBA8 texels, and a 720-wide raw64
     // surface at stride 736 read as 720 RGBA16F texels.
@@ -100,7 +100,7 @@ fn chain_shape_and_substitution_are_exact() {
     // clearing it and inventing pixels.
     let mut empty = scene(vec![]);
     empty.target.as_mut().expect("target").data_addr = 0x3000;
-    assert_eq!(chain_shape(&[empty, first.clone()]), Ok(()));
+    assert_eq!(chain_verdict(&[empty, first.clone()]), Ok(()));
     // Sampling the earlier target substitutes an exact
     // spelling of it - the whole surface or a window of it.
     // Written guest bytes do not refuse: the earlier pass
@@ -121,13 +121,13 @@ fn chain_shape_and_substitution_are_exact() {
         scene.target.as_mut().expect("target").data_addr = 0x3000;
         scene
     };
-    assert_eq!(chain_shape(&[first.clone(), composite(2, 1, true)]), Ok(()));
+    assert_eq!(chain_verdict(&[first.clone(), composite(2, 1, true)]), Ok(()));
     assert_eq!(
-        chain_shape(&[first.clone(), composite(8, 4, false)]),
+        chain_verdict(&[first.clone(), composite(8, 4, false)]),
         Ok(())
     );
     let chain = [first.clone(), composite(8, 4, true)];
-    assert_eq!(chain_shape(&chain), Ok(()));
+    assert_eq!(chain_verdict(&chain), Ok(()));
     // Substitution carries the rendered pixels and clears the
     // stale-bytes witness, keeping the binding's gamma mode.
     let rendered = [GxmChainTarget {
@@ -205,19 +205,14 @@ fn chain_shape_and_substitution_are_exact() {
         .tex;
     assert_eq!(&tex.rgba[..], &[0, 255, 0, 255, 9, 9, 9, 9].repeat(16)[..]);
     // A target a later depth store superseded no longer
-    // substitutes: the sample keeps its guest bytes rather
-    // than the image the depth write replaced.
-    let substituted =
+    // substitutes, and no standing answer spells the
+    // sample: substitution refuses rather than binding
+    // the guest bytes its render replaced.
+    assert_eq!(
         substitute_cpu(&chain[1], &rendered, &[false], &mut RetainedTargets::new())
-    .expect("exact");
-    let tex = &substituted.draws[0]
-        .gxp
-        .as_ref()
-        .expect("gxp")
-        .textures[0]
-        .tex;
-    assert!(tex.rgba.iter().all(|byte| *byte == 0));
-    assert!(tex.guest_bytes_unwritten);
+            .map(|_| ()),
+        Err(IneligibleReason::Texture)
+    );
     // Across frames, a sample of a target an earlier frame
     // rendered substitutes its retained image when the guest
     // bytes were never written; written guest bytes stand.
@@ -288,7 +283,7 @@ fn chain_shape_and_substitution_are_exact() {
         textures.push(colour);
         gxp.textures = textures.into();
     }
-    assert_eq!(chain_shape(&[gbuffer, neighbour, reader]), Ok(()));
+    assert_eq!(chain_verdict(&[gbuffer, neighbour, reader]), Ok(()));
     // Sampling an earlier depth plane through a colour
     // descriptor is not the plane sample: refused.
     let mut depth_first = first.clone();
@@ -298,7 +293,7 @@ fn chain_shape_and_substitution_are_exact() {
         .tex
         .data_addr = 0x4000;
     assert_eq!(
-        chain_shape(&[depth_first, depth_sample]),
+        chain_verdict(&[depth_first, depth_sample]),
         Err(IneligibleReason::Texture)
     );
     // A texture offset into the earlier depth plane refuses too.
@@ -309,14 +304,14 @@ fn chain_shape_and_substitution_are_exact() {
     let mut depth_first = first.clone();
     depth_first.depth_addr = 0x4000;
     assert_eq!(
-        chain_shape(&[depth_first, depth_offset]),
+        chain_verdict(&[depth_first, depth_offset]),
         Err(IneligibleReason::Texture)
     );
     // Distinct but overlapping targets compose: refused.
     let mut tile = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     tile.target.as_mut().expect("target").data_addr = 0x1040;
     assert_eq!(
-        chain_shape(&[first.clone(), tile]),
+        chain_verdict(&[first.clone(), tile]),
         Err(IneligibleReason::ChainShape)
     );
     // A swizzled spelling reconstructs through the guest
@@ -329,7 +324,7 @@ fn chain_shape_and_substitution_are_exact() {
             .tex
             .swizzle = swizzle;
         assert_eq!(
-            chain_shape(&[first.clone(), reinterpreted]),
+            chain_verdict(&[first.clone(), reinterpreted]),
             Ok(()),
             "swizzle {swizzle:#x}"
         );
@@ -345,12 +340,12 @@ fn chain_shape_and_substitution_are_exact() {
     Arc::make_mut(&mut narrower.draws[0].gxp.as_mut().expect("gxp").textures)[0]
         .tex
         .base_format = 0x07;
-    assert_eq!(chain_shape(&[first.clone(), narrower]), Ok(()));
+    assert_eq!(chain_verdict(&[first.clone(), narrower]), Ok(()));
     let mut padded = composite(8, 4, true);
     Arc::make_mut(&mut padded.draws[0].gxp.as_mut().expect("gxp").textures)[0]
         .tex
         .row_bytes = 40;
-    assert_eq!(chain_shape(&[first.clone(), padded]), Ok(()));
+    assert_eq!(chain_verdict(&[first.clone(), padded]), Ok(()));
     for mutate in [
         (|tex: &mut GxmTexture| tex.row_bytes = 64) as fn(&mut GxmTexture),
         |tex: &mut GxmTexture| tex.row_bytes = 16,
@@ -358,7 +353,7 @@ fn chain_shape_and_substitution_are_exact() {
         let mut bound = composite(8, 4, true);
         mutate(&mut Arc::make_mut(&mut bound.draws[0].gxp.as_mut().expect("gxp").textures)[0].tex);
         assert_eq!(
-            chain_shape(&[first.clone(), bound]),
+            chain_verdict(&[first.clone(), bound]),
             Err(IneligibleReason::Texture)
         );
     }
@@ -368,7 +363,7 @@ fn chain_shape_and_substitution_are_exact() {
     // it alone is the submit gate's refusal, not the shape's.
     let mut skipped = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     skipped.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
-    assert_eq!(chain_shape(&[skipped]), Ok(()));
+    assert_eq!(chain_verdict(&[skipped]), Ok(()));
     // The live builder leaves the fixed-function count at zero
     // for shader draws; the GXP count is the draw's own.
     assert_eq!(effective_index_count(&first.draws[0]), 3);
@@ -479,13 +474,13 @@ fn a_reformatted_surface_overlays_the_bytes_it_replaced() {
     let mut reader = scene(vec![reader_draw]);
     reader.target.as_mut().expect("target").data_addr = 0x8a1c_0000;
     assert_eq!(
-        chain_shape(&[raw.clone(), reformatted.clone(), reader.clone()]),
+        chain_verdict(&[raw.clone(), reformatted.clone(), reader.clone()]),
         Ok(())
     );
     // Without the raw64 pass under it the descriptor's
     // second half names bytes no surface wrote: refused.
     assert_eq!(
-        chain_shape(&[reformatted.clone(), reader.clone()]),
+        chain_verdict(&[reformatted.clone(), reader.clone()]),
         Err(IneligibleReason::Texture)
     );
     let raw_bytes: Vec<u8> = (0..720 * 408 * 8).map(|i| (i * 7 + 3) as u8).collect();
@@ -1189,7 +1184,7 @@ fn a_plane_shaped_colour_sample_substitutes_its_target() {
     composite.target.as_mut().expect("target").data_addr = 0x3000;
     let mut first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     first.target.as_mut().expect("target").format = 0x8080_0000;
-    assert_eq!(chain_shape(&[first, composite.clone()]), Ok(()));
+    assert_eq!(chain_verdict(&[first, composite.clone()]), Ok(()));
     let rendered = [GxmChainTarget {
         data_addr: 0x1000,
         width: 8,
@@ -1214,24 +1209,19 @@ fn a_plane_shaped_colour_sample_substitutes_its_target() {
     assert!(!tex.guest_bytes_unwritten);
     let expected: Vec<u8> = (0..32).flat_map(|v| [v, 0, 0, 0]).collect();
     assert_eq!(&tex.rgba[..], &expected[..]);
-    // The same descriptor at another address is a plane
-    // sample again: substitution leaves it for the depth
-    // conversion, guest bytes unwritten and all.
+    // The same descriptor at another address tight-touches
+    // the live colour away from its base: it reads those
+    // bytes, not a plane, and substitution refuses rather
+    // than leaving it to a depth conversion that would
+    // bind a surface they replaced.
     let mut plane = composite;
     Arc::make_mut(&mut plane.draws[0].gxp.as_mut().expect("gxp").textures)[0]
         .tex
         .data_addr = 0x1010;
-    let substituted =
-        substitute_cpu(&plane, &rendered, &[true], &mut RetainedTargets::new())
-            .expect("plane");
-    let tex = &substituted.draws[0]
-        .gxp
-        .as_ref()
-        .expect("gxp")
-        .textures[0]
-        .tex;
-    assert!(tex.guest_bytes_unwritten);
-    assert!(tex.rgba.iter().all(|byte| *byte == 0));
+    assert_eq!(
+        substitute_cpu(&plane, &rendered, &[true], &mut RetainedTargets::new()).map(|_| ()),
+        Err(IneligibleReason::Texture)
+    );
 }
 
 #[test]
@@ -1270,7 +1260,7 @@ fn depth_sampling_shape_and_conversion_are_exact() {
         (0x5000, 0x00, 5, 8),
     ] {
         assert_eq!(
-            chain_shape(&[
+            chain_verdict(&[
                 writer.clone(),
                 reader(plane_draw(addr, base, selector, row))
             ]),
@@ -1292,7 +1282,7 @@ fn depth_sampling_shape_and_conversion_are_exact() {
         let mut bound = plane_draw(0x4000, 0x15, 1, 32);
         mutate(&mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex);
         assert_eq!(
-            chain_shape(&[writer.clone(), reader(bound)]),
+            chain_verdict(&[writer.clone(), reader(bound)]),
             Ok(())
         );
     }
@@ -1305,7 +1295,7 @@ fn depth_sampling_shape_and_conversion_are_exact() {
         let mut bound = plane_draw(0x4000, 0x09, 0, 16);
         mutate(&mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex);
         assert_eq!(
-            chain_shape(&[writer.clone(), reader(bound)]),
+            chain_verdict(&[writer.clone(), reader(bound)]),
             Ok(())
         );
     }
@@ -1324,17 +1314,17 @@ fn depth_sampling_shape_and_conversion_are_exact() {
         let mut bound = plane_draw(0x4000, 0x12, 0, 32);
         mutate(&mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex);
         assert_eq!(
-            chain_shape(&[writer.clone(), reader(bound)]),
+            chain_verdict(&[writer.clone(), reader(bound)]),
             Err(IneligibleReason::Texture)
         );
     }
     assert_eq!(
-        chain_shape(&[writer.clone(), reader(plane_draw(0x4000, 0x15, 2, 32))]),
+        chain_verdict(&[writer.clone(), reader(plane_draw(0x4000, 0x15, 2, 32))]),
         Err(IneligibleReason::Texture)
     );
     // A U16 pitch under its tight row is no plane sample.
     assert_eq!(
-        chain_shape(&[writer.clone(), reader(plane_draw(0x4000, 0x09, 0, 8))]),
+        chain_verdict(&[writer.clone(), reader(plane_draw(0x4000, 0x09, 0, 8))]),
         Err(IneligibleReason::Texture)
     );
     // The plane address inside the writer's colour range
@@ -1343,7 +1333,7 @@ fn depth_sampling_shape_and_conversion_are_exact() {
     let mut beside = writer.clone();
     beside.depth_addr = 0x1040;
     assert_eq!(
-        chain_shape(&[beside, reader(plane_draw(0x1040, 0x12, 0, 32))]),
+        chain_verdict(&[beside, reader(plane_draw(0x1040, 0x12, 0, 32))]),
         Ok(())
     );
     // Colour and depth at one address is ambiguous and
@@ -1351,7 +1341,7 @@ fn depth_sampling_shape_and_conversion_are_exact() {
     let mut aliased = writer.clone();
     aliased.depth_addr = 0x1000;
     assert_eq!(
-        chain_shape(&[aliased, reader(plane_draw(0x1000, 0x12, 0, 32))]),
+        chain_verdict(&[aliased, reader(plane_draw(0x1000, 0x12, 0, 32))]),
         Err(IneligibleReason::Texture)
     );
     // The spec table itself: plane, format and selector are
@@ -1837,7 +1827,7 @@ fn colour_conversion_shaders_translate() {
 }
 
 #[test]
-fn chain_shape_memo_counts_claimed_bindings() {
+fn claimed_memo_counts_claimed_bindings() {
     let first = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
     // An exact spelling of the first pass's surface, as the
     // composite above spells it.
@@ -1859,22 +1849,22 @@ fn chain_shape_memo_counts_claimed_bindings() {
         scene
     };
     // Eight draws sharing one textures Arc: eight claimed
-    // bindings, one distinct descriptor judged.
+    // bindings, one distinct binding set served.
     let shared = reader(0x3000, vec![reader_draw.clone(); 8]);
     assert_eq!(
-        chain_shape_counted(&[first.clone(), shared.clone()], &[false; 3]),
-        Ok(ChainShapeStats {
+        chain_verdict_counted(&[first.clone(), shared.clone()]),
+        Ok(ClaimedStats {
             claimed_bindings: 8,
             distinct_claimed: 1,
         })
     );
-    // The same Arc in a later scene is judged against that
-    // scene's earlier surfaces, not served the first
-    // scene's verdict: the scene index keys the memo.
+    // The same Arc in a later scene is served against
+    // that scene's earlier surfaces, not the first
+    // scene's verdict: substitution runs a scene.
     let third = reader(0x5000, vec![reader_draw.clone(); 8]);
     assert_eq!(
-        chain_shape_counted(&[first.clone(), shared, third], &[false; 3]),
-        Ok(ChainShapeStats {
+        chain_verdict_counted(&[first.clone(), shared, third]),
+        Ok(ClaimedStats {
             claimed_bindings: 16,
             distinct_claimed: 2,
         })
@@ -1886,8 +1876,8 @@ fn chain_shape_memo_counts_claimed_bindings() {
     let mut draws = vec![reader_draw.clone(); 4];
     draws.extend(vec![other_draw; 4]);
     assert_eq!(
-        chain_shape_counted(&[first.clone(), reader(0x3000, draws)], &[false; 3]),
-        Ok(ChainShapeStats {
+        chain_verdict_counted(&[first.clone(), reader(0x3000, draws)]),
+        Ok(ClaimedStats {
             claimed_bindings: 8,
             distinct_claimed: 2,
         })
@@ -1895,8 +1885,8 @@ fn chain_shape_memo_counts_claimed_bindings() {
     // A texture no earlier surface claims counts neither.
     let plain = reader(0x3000, vec![textured_draw(2, 0.25, 0.75); 4]);
     assert_eq!(
-        chain_shape_counted(&[first.clone(), plain], &[false; 3]),
-        Ok(ChainShapeStats::default())
+        chain_verdict_counted(&[first.clone(), plain]),
+        Ok(ClaimedStats::default())
     );
     // A claimed descriptor no exact spelling serves still
     // refuses whole, however many draws share it.
@@ -1905,7 +1895,7 @@ fn chain_shape_memo_counts_claimed_bindings() {
         .tex
         .row_bytes = 16;
     assert_eq!(
-        chain_shape_counted(&[first, reader(0x3000, vec![bound_draw; 8])], &[false; 3]),
+        chain_verdict_counted(&[first, reader(0x3000, vec![bound_draw; 8])]),
         Err(IneligibleReason::Texture)
     );
 }
@@ -2022,7 +2012,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
     }
     let mut reader = scene(vec![bound]);
     reader.target.as_mut().expect("target").data_addr = 0x8d00_0000;
-    assert_eq!(chain_shape(&[writer, reader.clone()]), Ok(()));
+    assert_eq!(chain_verdict(&[writer, reader.clone()]), Ok(()));
     let slot = || {
         let mut slot = LiveColour::new(surfaces[8]);
         slot.standing = true;

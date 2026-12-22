@@ -760,26 +760,20 @@ impl GxmSceneRenderer {
                 .collect();
             &filtered
         };
-        let shape_started = std::time::Instant::now();
-        // The shape judgement reads the same retain
-        // verdict the passes below do: a depth-only pass
-        // kept for a later sample draws there, so its
-        // bindings are judged here, not skipped past.
+        // Which passes a later sample or mixed reader
+        // retains the depth of, read by the mixed byte
+        // space a scene below. There is no chain-shape
+        // preflight: substitution, the chain start and
+        // planning judge each pass as it records, and a
+        // refusal drains the flights, invalidates the
+        // chain whole and falls back to software.
         let retain_depth = retain_depth_flags(scenes);
-        // One self-window spelling cache a chain: the
-        // shape judgement fills it and substitution
-        // reuses it a scene.
+        // One self-window spelling cache a chain,
+        // shared by substitution a scene.
         let mut self_specs = SelfWindowSpecCache::default();
-        let shape_stats =
-            match chain_shape_counted_with_specs(scenes, &retain_depth, &mut self_specs) {
-                Ok(stats) => stats,
-                Err(reason) => {
-                    note_dry_run_refusals(scenes, &retain_depth, 0);
-                    self.invalidate_chain(scenes);
-                    return Ok(ChainSubmission::Ineligible(reason));
-                }
-            };
-        let shape_time = shape_started.elapsed();
+        // Claimed bindings substitution serves, summed
+        // over the chain's scenes for the timing line.
+        let mut claimed_stats = ClaimedStats::default();
         // The presented pass in the drawn chain: the last
         // colour pass, with any trailing depth-only pass
         // behind it.
@@ -962,8 +956,8 @@ impl GxmSceneRenderer {
                 ready
             };
             // The mixed byte space the earlier passes
-            // left, as the shape judgement spelled it:
-            // standing colour surfaces by their live slot,
+            // left: standing colour surfaces by their
+            // live slot,
             // every earlier pass drawn (the chain filtered
             // to drawn passes above), planes retained by
             // store or by a later reader. Plane bytes
@@ -983,6 +977,7 @@ impl GxmSceneRenderer {
                 })
                 .collect();
             let drew_flags = vec![true; index];
+            let planes = earlier_planes(&scenes[..index]);
             let (_, writers) = byte_writers(
                 &scenes[..index],
                 &live_flags,
@@ -1003,7 +998,7 @@ impl GxmSceneRenderer {
                     request,
                 )
             };
-            let (substituted, direct) = match substitute_rendered_with_specs(
+            let (substituted, direct, claimed) = match substitute_rendered_with_specs(
                 scene,
                 &mut live,
                 &mut self.state.retained,
@@ -1011,6 +1006,7 @@ impl GxmSceneRenderer {
                 &mut convert_ready,
                 convert_support,
                 &writers,
+                &planes,
                 &plane_bytes,
                 &mut self_specs,
             ) {
@@ -1043,6 +1039,7 @@ impl GxmSceneRenderer {
                 }
             };
             substitute_time += substitute_started.elapsed();
+            claimed_stats.add(claimed);
             // The diagnostic chain names each binding's
             // substitution verdict: direct, converted,
             // CPU-reconstructed, or left to the guest
@@ -1452,9 +1449,8 @@ impl GxmSceneRenderer {
             surface_diag,
             timing: PendingTiming {
                 pre: record_started.duration_since(submit_started),
-                shape: shape_time,
-                claimed_bindings: shape_stats.claimed_bindings,
-                distinct_claimed: shape_stats.distinct_claimed,
+                claimed_bindings: claimed_stats.claimed_bindings,
+                distinct_claimed: claimed_stats.distinct_claimed,
                 post: submit_started.elapsed().saturating_sub(
                     record_started.duration_since(submit_started) + recorded,
                 ),
@@ -1527,11 +1523,9 @@ impl GxmSceneRenderer {
     /// exact target, the retained image an earlier frame
     /// left there, or a clear. A required seed that does
     /// not spell, or an exact image no slot holds,
-    /// refuses the chain: the shape approved the pass
-    /// only because that start would answer, and the
-    /// stale or cleared fallback would render wrong
-    /// pixels whole. The seed flag counts overlay seeds
-    /// in the timing line. GPU images seed on the GPU,
+    /// refuses the chain: the stale or cleared fallback
+    /// would render wrong pixels whole. The seed flag
+    /// counts overlay seeds in the timing line. GPU images seed on the GPU,
     /// an F11F11F10 surface's unstored alpha lane forced
     /// there as the seed lands; a CPU seed's bytes carry
     /// it already.

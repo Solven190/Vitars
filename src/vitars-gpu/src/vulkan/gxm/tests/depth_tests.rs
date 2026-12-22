@@ -42,7 +42,7 @@ fn multisampled_targets_resolve_and_seed_on_vulkan() {
         retained_key(plain.target.as_ref().expect("target")),
         retained_key(sampled.target.as_ref().expect("target"))
     );
-    assert_eq!(chain_shape(&[plain, sampled]), Ok(()));
+    assert_eq!(chain_verdict(&[plain, sampled]), Ok(()));
 
     let Some(device) = open_device() else { return };
     let mut renderer = GxmSceneRenderer::new(&device);
@@ -753,7 +753,7 @@ fn depth_intent_mirrors_the_wgpu_hand_off() {
     // An empty scene produces no pass on the wgpu chain, so
     // neither bit acts; a scene whose draws all skip still
     // begins and ends its pass there and loads and stores
-    // as named. `chain_shape` refuses both in a chain, so
+    // as named. The chain disposition refuses both, so
     // this distinction is `draw_scene`'s contract alone.
     let mut empty = scene.clone();
     empty.draws.clear();

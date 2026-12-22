@@ -108,8 +108,8 @@ fn record_cpu(retained: &mut RetainedTargets, key: RetainedKey, rgba: Arc<[u8]>)
     retained.record(key, None, Some(rgba), bytes, &mut |_| {});
 }
 
-/// Substitution over live surfaces carrying CPU bytes, as
-/// the shape tests spell it: nothing materialises.
+/// Substitution over live surfaces carrying CPU bytes:
+/// nothing materialises, and no earlier plane stands.
 fn substitute_cpu<'a>(
     scene: &'a RenderScene,
     rendered: &[GxmChainTarget],
@@ -139,7 +139,7 @@ fn substitute_cpu<'a>(
         retained,
         &|_| {
             Err(VulkanError::InvalidDraw(
-                "no materialisation in shape tests",
+                "no materialisation in substitution tests",
             ))
         },
         &mut |_| false,
@@ -151,6 +151,136 @@ fn substitute_cpu<'a>(
         Err(PlanError::Ineligible(reason)) => Err(reason),
         Err(PlanError::Vulkan(error)) => panic!("materialisation refused: {error}"),
     }
+}
+
+/// The chain sequencing verdict without a device, as
+/// `draw_chain` reaches it: each pass's disposition,
+/// then substitution and the overlap seed a scene over
+/// the live surfaces the earlier drawn passes left,
+/// GPU-resident with zero bytes behind them. Planning
+/// and the presented-pass gate are not judged here.
+fn chain_verdict(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
+    chain_verdict_counted(scenes).map(|_| ())
+}
+
+/// [`chain_verdict`] with its claimed counters.
+fn chain_verdict_counted(scenes: &[RenderScene]) -> Result<ClaimedStats, IneligibleReason> {
+    let retain = retain_depth_flags(scenes);
+    let colour_read = colour_read_flags(scenes);
+    let final_colour = scenes
+        .iter()
+        .rposition(|scene| scene.target.as_ref().is_some_and(|t| t.data_addr != 0));
+    let mut live: Vec<LiveColour> = Vec::new();
+    let mut ranges: Vec<(u32, u64)> = Vec::new();
+    let mut drew: Vec<bool> = Vec::new();
+    let mut claimed = ClaimedStats::default();
+    let materialize = |colour: ColourRef| {
+        Ok(Arc::from(
+            vec![
+                0u8;
+                (colour.width as usize)
+                    .saturating_mul(colour.height as usize)
+                    .saturating_mul(colour.kind.bytes_per_texel())
+            ]
+            .as_slice(),
+        ))
+    };
+    for (index, scene) in scenes.iter().enumerate() {
+        match chain_pass(scene, retain[index], colour_read[index]) {
+            ChainPass::Skip => {
+                drew.push(false);
+                continue;
+            }
+            ChainPass::Refuse(_) => return Err(IneligibleReason::ChainShape),
+            ChainPass::Draw => {}
+        }
+        let mut slot = 0usize;
+        let live_flags: Vec<bool> = scenes[..index]
+            .iter()
+            .zip(&drew)
+            .map(|(earlier, drew)| {
+                if *drew && earlier.target.is_some() {
+                    let standing = live.get(slot).is_some_and(|held| held.standing);
+                    slot += 1;
+                    standing
+                } else {
+                    false
+                }
+            })
+            .collect();
+        let (_, writers) = byte_writers(&scenes[..index], &live_flags, &drew, &retain[..index]);
+        let planes = earlier_planes(
+            scenes[..index]
+                .iter()
+                .zip(&drew)
+                .filter(|(_, drew)| **drew)
+                .map(|(scene, _)| scene),
+        );
+        let plane_bytes = |request: &PlaneRequest<'_>| {
+            Ok(Some(PlaneBytes {
+                segments: request
+                    .ranges
+                    .iter()
+                    .map(|range| PlaneSegment {
+                        stencil: range.stencil,
+                        offset: range.offset,
+                        bytes: vec![0; range.len],
+                    })
+                    .collect(),
+                copied_bytes: 0,
+            }))
+        };
+        match substitute_rendered_with_specs(
+            scene,
+            &mut live,
+            &mut RetainedTargets::new(),
+            &materialize,
+            &mut |_| true,
+            ConvertSupport {
+                shader: true,
+                float_shader: true,
+                byte: true,
+            },
+            &writers,
+            &planes,
+            &plane_bytes,
+            &mut SelfWindowSpecCache::default(),
+        ) {
+            Ok((_, _, scene_claimed)) => claimed.add(scene_claimed),
+            Err(PlanError::Ineligible(reason)) => return Err(reason),
+            Err(PlanError::Vulkan(error)) => panic!("substitution failed: {error}"),
+        }
+        if let Some(target) = scene.target.as_ref() {
+            match overlap_seed(target, &mut live, &materialize) {
+                Ok(OverlapSeed::Refused) => return Err(IneligibleReason::ChainShape),
+                Ok(_) => {}
+                Err(error) => panic!("seed failed: {error}"),
+            }
+            let surface = TargetSurface::from(target);
+            let mut held = LiveColour::new(surface);
+            let mut gpu = null_colour(surface.width, surface.height);
+            gpu.kind = surface_kind(&surface);
+            held.gpu = Some(gpu.reference(surface.format));
+            live.push(held);
+            ranges.push((target.data_addr, target_bytes(target)));
+        }
+        drew.push(true);
+        let mut standing: Vec<bool> = live.iter().map(|slot| slot.standing).collect();
+        let keep = final_colour
+            .filter(|final_at| index >= *final_at && !live.is_empty())
+            .map(|_| live.len() - 1);
+        mark_depth_store_superseded(
+            &ranges,
+            &mut standing,
+            scene,
+            crate::gpu_state::zls_on(),
+            keep,
+        );
+        for (slot, standing) in live.iter_mut().zip(standing) {
+            slot.standing = standing;
+        }
+    }
+    Ok(claimed)
 }
 
 /// A retained GPU image with null handles: bookkeeping

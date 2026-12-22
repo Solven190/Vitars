@@ -952,59 +952,6 @@ pub(super) fn surface_tight_intersects_descriptor(
     }
 }
 
-/// Whether every descriptor byte inside `[addr, addr +
-/// bytes)` is a tight-row byte of one of `surfaces`: the
-/// colour writes that overwrote a depth plane there, so
-/// the descriptor reads colour and not the plane.
-pub(super) fn descriptor_range_covered_by_surfaces(
-    texture: &GxmTexture,
-    surfaces: &[TargetSurface],
-    addr: u32,
-    bytes: u64,
-) -> bool {
-    let Some((tight, pitch)) = descriptor_row_shape(texture) else {
-        return false;
-    };
-    let (lo, hi) = (addr as u128, addr as u128 + bytes as u128);
-    let clipped = |y: u32| {
-        let (start, end, _) = descriptor_row(texture, tight, pitch, y);
-        let (start, end) = (start.max(lo), end.min(hi));
-        (start < end).then_some((start, end))
-    };
-    if !(0..texture.height).any(|y| clipped(y).is_some()) {
-        return true;
-    }
-    let mut budget = TARGET_SAMPLE_MAX_INTERVALS;
-    let mut covered: Vec<(u128, u128)> = Vec::new();
-    for surface in surfaces {
-        let geometry = SurfaceGeometry::new(*surface);
-        if geometry.is_none() {
-            continue;
-        }
-        let Some(tight) = tight_intervals(surface, geometry.as_ref(), lo, hi, &mut budget) else {
-            return false;
-        };
-        covered.extend(tight.iter().map(|&(start, end, _)| (start, end)));
-    }
-    covered.sort_unstable();
-    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(covered.len());
-    for interval in covered {
-        match merged.last_mut() {
-            Some(last) if interval.0 <= last.1 => last.1 = last.1.max(interval.1),
-            _ => merged.push(interval),
-        }
-    }
-    // Clipped rows start in order, so one merged pointer
-    // walks them whole.
-    let mut at = 0;
-    (0..texture.height).filter_map(clipped).all(|(start, end)| {
-        while at < merged.len() && merged[at].1 <= start {
-            at += 1;
-        }
-        at < merged.len() && merged[at].0 <= start && merged[at].1 >= end
-    })
-}
-
 /// The one overlay judgement every consumer shares: the
 /// descriptor's shape where the overlay of `surfaces`
 /// covers it exactly - slack-anchored with the zero

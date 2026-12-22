@@ -547,10 +547,9 @@ struct ChainTiming {
     // behind the drain. The frame's draw figure held
     // all three uncounted.
     pre: std::time::Duration,
-    // The chain-shape judgement inside `pre`, and its
-    // claimed bindings against distinct claimed
-    // descriptors: the memo's compression.
-    shape: std::time::Duration,
+    // Claimed bindings substitution served from an
+    // earlier surface, against their distinct binding
+    // sets: the memo's compression.
     claimed_bindings: u64,
     distinct_claimed: u64,
     post: std::time::Duration,

@@ -281,6 +281,117 @@ fn a_plane_spelling_at_a_colour_base_refuses_named() {
     ));
 }
 
+/// Substitution carries the chain judgements the shape
+/// preflight used to make: a memory window over an
+/// earlier surface, a plane-shaped descriptor touching
+/// live colour away from its base, and a sample of a
+/// superseded surface each refuse here, where the
+/// captured guest bytes would otherwise stand.
+#[test]
+fn substitution_refuses_window_plane_colour_and_superseded_claims() {
+    let slot = |addr: u32, width: u32, standing: bool| {
+        let mut slot = LiveColour::new(TargetSurface {
+            addr,
+            width,
+            height: 4,
+            stride_px: width,
+            format: 0,
+            gamma: false,
+        });
+        slot.standing = standing;
+        slot.cpu = Some(Arc::from(vec![0u8; (width * 4 * 4) as usize].as_slice()));
+        slot
+    };
+    let window_reader = |addr: u32| {
+        let mut bound = draw([0.0, 1.0, 0.0, 1.0]);
+        bound.gxp.as_mut().expect("gxp").mem_windows =
+            vec![(addr, Arc::from(vec![0u8; 32].as_slice()))];
+        let mut pass = scene(vec![bound]);
+        pass.target.as_mut().expect("target").data_addr = 0x3000;
+        pass
+    };
+    let tex_reader = |addr: u32, base_format: u32, row_bytes: u32| {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = 8;
+        tex.height = 4;
+        tex.base_format = base_format;
+        tex.row_bytes = row_bytes;
+        tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        tex.guest_bytes_unwritten = true;
+        let mut pass = scene(vec![bound]);
+        pass.target.as_mut().expect("target").data_addr = 0x3000;
+        pass
+    };
+    let substitute = |reader: &RenderScene,
+                      live: &mut [LiveColour],
+                      writers: &[ByteWriter],
+                      planes: &[EarlierPlane]| {
+        substitute_rendered_with_specs(
+            reader,
+            live,
+            &mut RetainedTargets::new(),
+            &|_| panic!("refusal must not materialise"),
+            &mut |_| false,
+            ConvertSupport::default(),
+            writers,
+            planes,
+            &|_| Ok(None),
+            &mut SelfWindowSpecCache::default(),
+        )
+        .map(|_| ())
+    };
+    // A window over an earlier non-raw64 colour surface
+    // reads bytes only the GPU holds.
+    assert!(matches!(
+        substitute(&window_reader(0x1000), &mut [slot(0x1000, 8, true)], &[], &[]),
+        Err(PlanError::Ineligible(IneligibleReason::MemoryWindow))
+    ));
+    // The D16 plane ends at 0x4200: a window there reads
+    // no rendered bytes, a window inside it refuses.
+    let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    writer.target.as_mut().expect("target").width = 64;
+    writer.target.as_mut().expect("target").stride_px = 64;
+    writer.depth_addr = 0x4000;
+    writer.stencil_addr = 0x4200;
+    writer.zls_control = 0x0244_4000 | (1 << 3) | 0x4;
+    let (_, writers) = byte_writers(std::slice::from_ref(&writer), &[true], &[true], &[false]);
+    let planes = earlier_planes(std::slice::from_ref(&writer));
+    assert!(
+        substitute(&window_reader(0x4200), &mut [slot(0x1000, 64, true)], &writers, &planes).is_ok(),
+        "window beside the D16 plane end"
+    );
+    assert!(matches!(
+        substitute(&window_reader(0x41c0), &mut [slot(0x1000, 64, true)], &writers, &planes),
+        Err(PlanError::Ineligible(IneligibleReason::MemoryWindow))
+    ));
+    // A U16 descriptor tight-touching live colour away
+    // from its base names the colour bytes, not a plane:
+    // leaving it to the depth conversion would bind a
+    // surface those bytes replaced.
+    assert!(matches!(
+        substitute(&tex_reader(0x1010, 0x09, 16), &mut [slot(0x1000, 8, true)], &[], &[]),
+        Err(PlanError::Ineligible(IneligibleReason::Texture))
+    ));
+    // A plane-shaped descriptor priced-claimed by live
+    // colour whose tight rows sit in its pitch padding
+    // is no exact plane sample either: it refuses
+    // rather than leaving stale guest bytes standing.
+    let mut padded = slot(0x1000, 8, true);
+    padded.surface.stride_px = 64;
+    assert!(matches!(
+        substitute(&tex_reader(0x1040, 0x09, 16), &mut [padded], &[], &[]),
+        Err(PlanError::Ineligible(IneligibleReason::Texture))
+    ));
+    // A sample of a superseded surface has no standing
+    // answer: the guest bytes are not what it rendered.
+    assert!(matches!(
+        substitute(&tex_reader(0x1000, 0x0c, 32), &mut [slot(0x1000, 8, false)], &[], &[]),
+        Err(PlanError::Ineligible(IneligibleReason::Texture))
+    ));
+}
+
 #[test]
 fn a_depth_only_store_does_not_supersede_through_its_stencil_address() {
     // DF32 writes no stencil plane: a stencil address
@@ -346,7 +457,7 @@ fn d16_plane_claim_prices_two_bytes_a_sample() {
     // 0x4200 and the descriptor there is no plane's.
     for store in [0x4, 0] {
         assert_eq!(
-            chain_shape(&[writer(0x0244_4000 | (1 << 3) | store), reader(0x4200)]),
+            chain_verdict(&[writer(0x0244_4000 | (1 << 3) | store), reader(0x4200)]),
             Ok(()),
             "store bit {store:#x}"
         );
@@ -354,11 +465,11 @@ fn d16_plane_claim_prices_two_bytes_a_sample() {
     // Inside the plane still refuses, and a DF32 plane
     // of the same extent really does reach 0x4200.
     assert_eq!(
-        chain_shape(&[writer(0x0244_4000 | (1 << 3) | 0x4), reader(0x41c0)]),
+        chain_verdict(&[writer(0x0244_4000 | (1 << 3) | 0x4), reader(0x41c0)]),
         Err(IneligibleReason::Texture)
     );
     assert_eq!(
-        chain_shape(&[writer(0x0004_4000 | (1 << 3) | 0x4), reader(0x4200)]),
+        chain_verdict(&[writer(0x0004_4000 | (1 << 3) | 0x4), reader(0x4200)]),
         Err(IneligibleReason::Texture)
     );
     // A colour surface standing exactly where the plane
@@ -371,7 +482,7 @@ fn d16_plane_claim_prices_two_bytes_a_sample() {
     depth_only.depth_addr = 0x4000;
     depth_only.depth_extent = Some((64, 4));
     depth_only.zls_control = 0x0244_4000 | (1 << 3) | 0x4;
-    assert_eq!(chain_shape(&[colour, depth_only, reader(0x4200)]), Ok(()));
+    assert_eq!(chain_verdict(&[colour, depth_only, reader(0x4200)]), Ok(()));
 }
 
 #[test]
@@ -407,17 +518,17 @@ fn window_beside_a_plane_prices_the_plane_exactly() {
     // the window.
     for store in [0x4, 0] {
         assert_eq!(
-            chain_shape(&[writer(0x0244_4000 | (1 << 3) | store), reader(0x4200)]),
+            chain_verdict(&[writer(0x0244_4000 | (1 << 3) | store), reader(0x4200)]),
             Ok(()),
             "store bit {store:#x}"
         );
     }
     assert_eq!(
-        chain_shape(&[writer(0x0244_4000 | (1 << 3) | 0x4), reader(0x41c0)]),
+        chain_verdict(&[writer(0x0244_4000 | (1 << 3) | 0x4), reader(0x41c0)]),
         Err(IneligibleReason::MemoryWindow)
     );
     assert_eq!(
-        chain_shape(&[writer(0x0004_4000 | (1 << 3) | 0x4), reader(0x4200)]),
+        chain_verdict(&[writer(0x0004_4000 | (1 << 3) | 0x4), reader(0x4200)]),
         Err(IneligibleReason::MemoryWindow)
     );
     // An S8 surface writes no depth plane, so the
@@ -425,15 +536,15 @@ fn window_beside_a_plane_prices_the_plane_exactly() {
     // bytes; its stencil plane is 256 bytes at 0x4200,
     // ending at 0x4300.
     assert_eq!(
-        chain_shape(&[writer(0x0002_2000 | (1 << 3) | 0x4), reader(0x4000)]),
+        chain_verdict(&[writer(0x0002_2000 | (1 << 3) | 0x4), reader(0x4000)]),
         Ok(())
     );
     assert_eq!(
-        chain_shape(&[writer(0x0002_2000 | (1 << 3) | 0x4), reader(0x4300)]),
+        chain_verdict(&[writer(0x0002_2000 | (1 << 3) | 0x4), reader(0x4300)]),
         Ok(())
     );
     assert_eq!(
-        chain_shape(&[writer(0x0002_2000 | (1 << 3) | 0x4), reader(0x42c0)]),
+        chain_verdict(&[writer(0x0002_2000 | (1 << 3) | 0x4), reader(0x42c0)]),
         Err(IneligibleReason::MemoryWindow)
     );
 }
@@ -495,23 +606,23 @@ fn mixed_colour_depth_tail_is_exact() {
     // D16 at a 32-sample stride, FORCE_STORE: retained
     // in-chain, its guest form known, so the mixed byte
     // space reconstructs exactly and the chain draws.
-    assert_eq!(chain_shape(&chain(0x0244_4000 | 0x4)), Ok(()));
+    assert_eq!(chain_verdict(&chain(0x0244_4000 | 0x4)), Ok(()));
     // The same plane under a format field no guest form
     // spells refuses as it always has.
     assert_eq!(
-        chain_shape(&chain(0x0200_0000 | 0x4)),
+        chain_verdict(&chain(0x0200_0000 | 0x4)),
         Err(IneligibleReason::Texture)
     );
     // Without the store the mixed reader retains the
     // writer for the chain, as an exact plane sample
     // does: skipping it would leave the tail reading the
     // overlay's zero grace instead of the plane's bytes.
-    assert_eq!(chain_shape(&chain(0x0244_4000)), Ok(()));
+    assert_eq!(chain_verdict(&chain(0x0244_4000)), Ok(()));
     // A later colour surface over the tail overwrites
     // the plane byte whole: the overlay alone answers,
     // even where the plane format is unknown.
     assert_eq!(
-        chain_shape(&[
+        chain_verdict(&[
             mixed_colour(0x1000),
             mixed_depth(0x0200_0000 | 0x4),
             mixed_colour(0x1100),
@@ -529,13 +640,13 @@ fn mixed_tiled_depth_tail_is_exact_at_the_origin_only() {
     // plane's first four guest bytes, samples (0,0) and
     // (1,0), so the chain draws; without the store the
     // mixed reader retains the writer the same way.
-    assert_eq!(chain_shape(&chain(0x0244_4000 | 0x0001_1000 | 0x4)), Ok(()));
-    assert_eq!(chain_shape(&chain(0x0244_4000 | 0x0001_1000)), Ok(()));
+    assert_eq!(chain_verdict(&chain(0x0244_4000 | 0x0001_1000 | 0x4)), Ok(()));
+    assert_eq!(chain_verdict(&chain(0x0244_4000 | 0x0001_1000)), Ok(()));
     // A type value neither LINEAR (0) nor TILED
     // (0x11000) has no established spelling and refuses.
     for unknown in [0x0000_1000, 0x0001_0000] {
         assert_eq!(
-            chain_shape(&chain(0x0244_4000 | unknown | 0x4)),
+            chain_verdict(&chain(0x0244_4000 | unknown | 0x4)),
             Err(IneligibleReason::Texture),
             "type {unknown:#x}"
         );
@@ -720,11 +831,13 @@ fn mixed_tiled_depth_tail_is_exact_at_the_origin_only() {
         tex.base_format = 0x09;
         tex.row_bytes = 64;
     }
-    let tex = &bound.gxp.as_ref().expect("gxp").textures[0].tex;
-    let spec = exact_depth_sample(tex, &mixed_depth(0x0244_4000 | 0x0001_1000 | 0x4))
-        .expect("exact U16 sample of a tiled plane");
-    assert_eq!(spec.plane, DepthPlane::Depth);
-    assert_eq!(spec.base_format, 0x09);
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x3000;
+    assert_eq!(
+        chain_verdict(&[mixed_depth(0x0244_4000 | 0x0001_1000 | 0x4), reader]),
+        Ok(()),
+        "exact U16 sample of a tiled plane"
+    );
 }
 
 /// The substituted image is exact texel for texel: the
@@ -1197,7 +1310,7 @@ fn logged_depth_overlap_chain_is_exact() {
         depth_only,
         reader,
     ];
-    assert_eq!(chain_shape(&chain), Ok(()));
+    assert_eq!(chain_verdict(&chain), Ok(()));
 }
 
 /// The shrunk phone chain on the device, in a byte
@@ -3418,7 +3531,7 @@ fn overlap_targets_seed_from_the_standing_overlay() {
     };
     // Same base, smaller extent.
     let smaller = target(0x1000, 4, 2, 8, 0);
-    assert_eq!(chain_shape(&[writer.clone(), pass(smaller)]), Ok(()));
+    assert_eq!(chain_verdict(&[writer.clone(), pass(smaller)]), Ok(()));
     let seed = overlap_seed(
         &smaller,
         &mut [slot(surface(0x1000, 8, 4, 8, 0), Some(pattern.clone()))],
@@ -3430,7 +3543,7 @@ fn overlap_targets_seed_from_the_standing_overlay() {
     assert_eq!(&*seed, texels(&[0, 1, 2, 3, 8, 9, 10, 11]).as_slice());
     // A shifted sub-rectangle: one pitch and two texels in.
     let shifted = target(0x1000 + 40, 4, 2, 8, 0);
-    assert_eq!(chain_shape(&[writer.clone(), pass(shifted)]), Ok(()));
+    assert_eq!(chain_verdict(&[writer.clone(), pass(shifted)]), Ok(()));
     let seed = overlap_seed(
         &shifted,
         &mut [slot(surface(0x1000, 8, 4, 8, 0), Some(pattern.clone()))],
@@ -3449,7 +3562,7 @@ fn overlap_targets_seed_from_the_standing_overlay() {
     let repitched = target(0x1000, 8, 4, 8, 0);
     let mut wide_writer = writer.clone();
     wide_writer.target.as_mut().expect("target").stride_px = 16;
-    assert_eq!(chain_shape(&[wide_writer, pass(repitched)]), Ok(()));
+    assert_eq!(chain_verdict(&[wide_writer, pass(repitched)]), Ok(()));
     let seed = overlap_seed(
         &repitched,
         &mut [slot(surface(0x1000, 8, 4, 16, 0), Some(pattern.clone()))],
@@ -3469,7 +3582,7 @@ fn overlap_targets_seed_from_the_standing_overlay() {
     // reinterpreted, and materialises nothing.
     let float_target = target(0x1000, 8, 4, 8, 0x2100_0000);
     assert_eq!(
-        chain_shape(&[writer.clone(), pass(float_target)]),
+        chain_verdict(&[writer.clone(), pass(float_target)]),
         Ok(())
     );
     for cpu in [Some(pattern.clone()), None] {
@@ -3490,7 +3603,7 @@ fn overlap_targets_seed_from_the_standing_overlay() {
     let mut msaa = target(0x1000, 4, 2, 8, 0);
     msaa.multisample = 1;
     msaa.msaa_downscale = true;
-    assert_eq!(chain_shape(&[writer.clone(), pass(msaa)]), Ok(()));
+    assert_eq!(chain_verdict(&[writer.clone(), pass(msaa)]), Ok(()));
     let seed = overlap_seed(
         &msaa,
         &mut [slot(surface(0x1000, 8, 4, 8, 0), Some(pattern.clone()))],
@@ -3531,7 +3644,7 @@ fn overlap_targets_seed_from_the_standing_overlay() {
     stored.depth_addr = 0x1000;
     stored.zls_control = 0x4;
     assert_eq!(
-        chain_shape(&[writer.clone(), stored, pass(smaller)]),
+        chain_verdict(&[writer.clone(), stored, pass(smaller)]),
         Err(IneligibleReason::ChainShape)
     );
     let mut superseded = slot(surface(0x1000, 8, 4, 8, 0), Some(pattern.clone()));
@@ -3544,7 +3657,7 @@ fn overlap_targets_seed_from_the_standing_overlay() {
     // Rows no standing surface covers refuse.
     let taller = target(0x1000, 8, 8, 8, 0);
     assert_eq!(
-        chain_shape(&[writer.clone(), pass(taller)]),
+        chain_verdict(&[writer.clone(), pass(taller)]),
         Err(IneligibleReason::ChainShape)
     );
     let seed = overlap_seed(
@@ -3645,7 +3758,7 @@ fn dry_run_names_masked_refusal_families() {
     msaa_pass.zls_control = 0x4;
     let chain = [writer, unseedable, store_pass, msaa_pass];
     assert_eq!(
-        chain_shape(&chain),
+        chain_verdict(&chain),
         Err(IneligibleReason::ChainShape),
         "the first refusal is the verdict"
     );
@@ -3760,7 +3873,7 @@ fn far_composite_sample_binds_the_cpu_overlay() {
     let mut reader = scene(vec![bound]);
     reader.target.as_mut().expect("target").data_addr = 0x4_0000;
     assert_eq!(
-        chain_shape(&[top, bottom, reader.clone()]),
+        chain_verdict(&[top, bottom, reader.clone()]),
         Ok(()),
         "the composite is exact under the overlay"
     );
@@ -3871,7 +3984,7 @@ fn padding_overlap_and_held_writers_owe_no_seed() {
     neighbour_pass.target = Some(target(0x1000 + 32, 8, 4, 16));
     let mut pass = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
     pass.target = Some(exact);
-    assert_eq!(chain_shape(&[neighbour_pass, pass]), Ok(()));
+    assert_eq!(chain_verdict(&[neighbour_pass, pass]), Ok(()));
     let seed = overlap_seed(
         &exact,
         &mut [slot(surface(0x1000 + 32, 8, 4, 16), None)],
@@ -4011,7 +4124,7 @@ fn exact_empty_chain_passes_skip_and_inexact_ones_refuse() {
     // The shape judgement itself skips the exact passes:
     // no binding or surface of theirs is judged.
     assert_eq!(
-        chain_shape(&[empty_same.clone(), red.clone(), no_effective_same.clone()]),
+        chain_verdict(&[empty_same.clone(), red.clone(), no_effective_same.clone()]),
         Ok(())
     );
     let mut empty_other = scene(vec![]);
@@ -4311,7 +4424,7 @@ fn non_rasterising_draws_judge_no_binding_or_window() {
         clip_zero(inexact()),
     ] {
         let chain = [writer.clone(), reader(vec![variant, green()])];
-        assert_eq!(chain_shape(&chain), Ok(()), "no binding judged");
+        assert_eq!(chain_verdict(&chain), Ok(()), "no binding judged");
         let targets = chain_drawn(
             renderer
                 .draw_chain(&device, &chain, blue, 32)

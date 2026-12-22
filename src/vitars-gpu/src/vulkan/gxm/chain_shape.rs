@@ -1,5 +1,6 @@
-//! Judging a chain shape and substituting rendered surfaces
-//! a later pass samples or composes onto.
+//! Substituting rendered surfaces a later pass samples
+//! or composes onto, and the chain judgements that
+//! sequencing the passes adds.
 
 use super::*;
 
@@ -317,30 +318,6 @@ pub(super) fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
         .collect()
 }
 
-/// The extent a scene's depth and stencil planes cover:
-/// the depth extent it rasterised at, else its colour
-/// target's.
-pub(super) fn plane_extent(scene: &RenderScene) -> (u32, u32) {
-    // The stored plane extent: a multisampled plane's
-    // guest rows are sample rows, whichever way the
-    // colour surface stores its own samples.
-    let (width, height) = scene
-        .depth_extent
-        .or_else(|| {
-            scene
-                .target
-                .as_ref()
-                .map(|target| (target.width, target.height))
-        })
-        .unwrap_or((1, 1));
-    let samples = scene.target.as_ref().map_or(1, scene_samples);
-    let (scale_x, scale_y) = sample_scale_for_count(samples);
-    (
-        width.saturating_mul(scale_x),
-        height.saturating_mul(scale_y),
-    )
-}
-
 /// The earlier surfaces an overlay judgement weighed, in
 /// pass order with their standing, for a refusal log: the
 /// latest claiming target alone no longer says why a
@@ -367,18 +344,137 @@ pub(super) fn overlay_summary(scenes: &[RenderScene], live: &[bool]) -> String {
     format!("[{}]", surfaces.join(" "))
 }
 
-/// Claimed texture bindings a chain judged, and the
-/// distinct claimed descriptors among them: their ratio is
-/// the memo's compression, named in the chain timing line.
+/// Claimed texture bindings substitution served from an
+/// earlier surface of the chain - a direct or converted
+/// bind, a reconstructed overlay, or an exact depth
+/// sample left to the depth conversion - and the distinct
+/// claimed binding sets among them: their ratio is the
+/// memo's compression, named in the chain timing line.
+/// A self-window bind and a retained surface from an
+/// earlier frame are not claimed here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct ChainShapeStats {
+pub(super) struct ClaimedStats {
     pub(super) claimed_bindings: u64,
     pub(super) distinct_claimed: u64,
 }
 
-#[cfg(test)]
-pub(super) fn chain_shape(scenes: &[RenderScene]) -> Result<(), IneligibleReason> {
-    chain_shape_counted(scenes, &retain_depth_flags(scenes)).map(|_| ())
+impl ClaimedStats {
+    pub(super) fn add(&mut self, other: ClaimedStats) {
+        self.claimed_bindings += other.claimed_bindings;
+        self.distinct_claimed += other.distinct_claimed;
+    }
+}
+
+/// One earlier pass's depth and stencil planes, as
+/// substitution judges them: the guest ranges a window
+/// or descriptor claim prices, the identity an exact
+/// plane sample names, and where the pass sits among
+/// the live colour slots, so a colour surface drawn
+/// after the plane is told from the pass's own.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct EarlierPlane {
+    pub(super) ranges: [(u32, u64); 2],
+    depth_addr: u32,
+    stencil_addr: u32,
+    width: u32,
+    height: u32,
+    scale_x: u32,
+    scale_y: u32,
+    colour_addr: u32,
+    /// Live colour slots from this index drew after the
+    /// plane: the pass's own colour drew before its
+    /// depth store, so it is not among them.
+    live_after: usize,
+}
+
+/// The planes of the drawn passes before a scene, in
+/// pass order. The caller passes drawn passes only, as
+/// `draw_chain` filters them; a pass naming no plane
+/// contributes none.
+pub(super) fn earlier_planes<'a>(
+    earlier: impl IntoIterator<Item = &'a RenderScene>,
+) -> Vec<EarlierPlane> {
+    let mut planes = Vec::new();
+    let mut colour_slots = 0usize;
+    for scene in earlier {
+        if scene.depth_addr != 0 || scene.stencil_addr != 0 {
+            let (width, height, scale_x, scale_y, colour_addr) =
+                match scene.target.as_ref() {
+                    Some(target) => {
+                        let (scale_x, scale_y) =
+                            sample_scale_for_count(scene_samples(target));
+                        (
+                            target.width,
+                            target.height,
+                            scale_x,
+                            scale_y,
+                            target.data_addr,
+                        )
+                    }
+                    None => match scene.depth_extent {
+                        Some((width, height)) => (width, height, 1, 1, 0),
+                        None => (0, 0, 1, 1, 0),
+                    },
+                };
+            planes.push(EarlierPlane {
+                ranges: depth_plane_ranges_or_sample(scene),
+                depth_addr: scene.depth_addr,
+                stencil_addr: scene.stencil_addr,
+                width,
+                height,
+                scale_x,
+                scale_y,
+                colour_addr,
+                live_after: colour_slots + usize::from(scene.target.is_some()),
+            });
+        }
+        if scene.target.is_some() {
+            colour_slots += 1;
+        }
+    }
+    planes
+}
+
+/// Whether `texture` samples an earlier plane exactly,
+/// with no later plane or colour surface writing over
+/// its bytes: the sample the depth conversion answers,
+/// judged before any colour range containing the plane.
+/// The latest plane the descriptor names exactly is the
+/// writer; a later plane claiming its priced range, or
+/// a later colour surface whose tight rows touch it,
+/// replaced what it would read.
+fn exact_depth_claim(
+    texture: &GxmTexture,
+    planes: &[EarlierPlane],
+    live: &[LiveColour],
+) -> bool {
+    let Some(spec) = depth_sample_shape(texture, false) else {
+        return false;
+    };
+    let named = |plane: &EarlierPlane| {
+        let plane_addr = match spec.plane {
+            DepthPlane::Depth => plane.depth_addr,
+            DepthPlane::Stencil => plane.stencil_addr,
+        };
+        plane_addr != 0
+            && texture.data_addr == plane_addr
+            && texture.data_addr != plane.colour_addr
+            && ((texture.width == plane.width && texture.height == plane.height)
+                || (texture.width == plane.width.saturating_mul(plane.scale_x)
+                    && texture.height == plane.height.saturating_mul(plane.scale_y)))
+    };
+    let Some(at) = planes.iter().rposition(named) else {
+        return false;
+    };
+    let range = texture_guest_bytes(texture);
+    planes[at + 1..].iter().all(|later| {
+        !later
+            .ranges
+            .iter()
+            .any(|&(addr, bytes)| ranges_overlap(texture.data_addr, range, addr, bytes))
+    }) && live[planes[at].live_after.min(live.len())..]
+        .iter()
+        .all(|slot| !surface_tight_intersects_descriptor(texture, &slot.surface))
 }
 
 /// One target's shape for a refusal detail: every field
@@ -458,111 +554,6 @@ fn texture_shape_key(texture: &GxmTexture) -> String {
     )
 }
 
-/// How a later target sits over an earlier one, with the
-/// pitch and format changes named: the relation a seed
-/// would have to reinterpret.
-fn overlap_relation(later: &RttTarget, earlier: &RttTarget) -> String {
-    let end = |target: &RttTarget| {
-        u64::from(target.data_addr).saturating_add(surface_bytes(
-            target.stride_px,
-            target.width,
-            target.height,
-            target.format,
-        ))
-    };
-    let base = if later.data_addr == earlier.data_addr
-        && later.width == earlier.width
-        && later.height == earlier.height
-        && later.stride_px == earlier.stride_px
-    {
-        "same-addr-extent-pitch"
-    } else if later.data_addr == earlier.data_addr
-        && later.width <= earlier.width
-        && later.height <= earlier.height
-    {
-        "same-base-smaller"
-    } else if later.data_addr == earlier.data_addr {
-        "same-base-larger"
-    } else if later.data_addr > earlier.data_addr && end(later) <= end(earlier) {
-        "shifted-contained"
-    } else if earlier.data_addr > later.data_addr && end(earlier) <= end(later) {
-        "containing"
-    } else {
-        "partial-overlap"
-    };
-    let mut relation = base.to_string();
-    if later.stride_px != earlier.stride_px {
-        relation.push_str("+pitch-change");
-    }
-    if later.format != earlier.format {
-        relation.push_str("+format-change");
-    }
-    relation
-}
-
-/// The overlap refusal in detail, once per distinct
-/// shape: both targets whole, their relation, and
-/// whether the standing overlay could have seeded the
-/// later surface, so one log names the reinterpretation
-/// no seed serves instead of the site alone.
-fn note_overlap_refusal(
-    scenes: &[RenderScene],
-    index: usize,
-    live: &[bool],
-    earlier_index: usize,
-    seedable: bool,
-) {
-    let (Some(later), Some(earlier)) = (
-        scenes[index].target.as_ref(),
-        scenes[earlier_index].target.as_ref(),
-    ) else {
-        return;
-    };
-    let end = |target: &RttTarget| {
-        u64::from(target.data_addr).saturating_add(surface_bytes(
-            target.stride_px,
-            target.width,
-            target.height,
-            target.format,
-        ))
-    };
-    let lo = u64::from(later.data_addr.max(earlier.data_addr));
-    let hi = end(later).min(end(earlier));
-    let standing = live.get(earlier_index).copied().unwrap_or(false);
-    note_refusal_keyed(
-        IneligibleReason::ChainShape,
-        format!(
-            "chain overlap relation {} delta {} overlap {} standing {} seedable {} later [{}] earlier [{}] overlay {}",
-            overlap_relation(later, earlier),
-            i64::from(later.data_addr) - i64::from(earlier.data_addr),
-            hi.saturating_sub(lo),
-            standing,
-            seedable,
-            target_shape_key(later),
-            target_shape_key(earlier),
-            overlay_key(&scenes[..index], live)
-        ),
-        || {
-            format!(
-                "chain overlap scene {}/{} earlier {} relation {} delta {} overlap {:#x}..{:#x} ({} bytes) standing {} seedable {} later [{}] earlier [{}] overlay {}",
-                index,
-                scenes.len(),
-                earlier_index,
-                overlap_relation(later, earlier),
-                i64::from(later.data_addr) - i64::from(earlier.data_addr),
-                lo,
-                hi,
-                hi.saturating_sub(lo),
-                standing,
-                seedable,
-                target_shape(later),
-                target_shape(earlier),
-                overlay_summary(&scenes[..index], live)
-            )
-        },
-    );
-}
-
 /// A pass the chain cannot skip exactly, in detail, once
 /// per distinct shape: its class, draw and effective-draw
 /// counts, the depth hand-off it names, and its target
@@ -618,431 +609,6 @@ pub(super) fn note_pass_refusal(
             )
         },
     );
-}
-
-fn record_refusal(
-    first: &mut Option<(usize, IneligibleReason)>,
-    families: &mut Vec<IneligibleReason>,
-    index: usize,
-    reason: IneligibleReason,
-) {
-    if first.is_none() {
-        *first = Some((index, reason));
-    }
-    if !families.contains(&reason) {
-        families.push(reason);
-    }
-}
-
-/// Scenes judged past the first refusal in the dry-run
-/// continuation: enough to name the refusals the first
-/// one masks, bounded so a refused chain stays cheap.
-const DRY_RUN_SHAPE_SCENES: usize = 32;
-
-/// Work judged past the first refusal, in draws,
-/// bindings and earlier-surface checks: the scene cap
-/// alone let one huge scene repeat unbounded geometry
-/// beside the software frame the refusal already pays.
-const DRY_RUN_SHAPE_WORK: usize = 65_536;
-
-/// Whether a chain's shape is one `draw_chain` carries exactly.
-/// Per-scene eligibility stays with `plan_scene`; this is only what
-/// sequencing the scenes adds: target identity, composition and
-/// sampling an earlier pass. Counts its claimed bindings. A pass
-/// [`chain_pass`] skips exactly contributes nothing here: no
-/// surface stands, no binding is judged, no window is read.
-/// Which drawn pass the caller presents is `submit_chain`'s gate.
-///
-/// A later target whose tight rows an earlier surface
-/// wrote composes onto the surface contents the tiler
-/// load holds: where the standing overlay spells its
-/// descriptor exactly, the pass seeds from that
-/// overlay; the exact surface and the same-extent
-/// reformat keep their exemptions, and an overlap in
-/// pitch padding alone writes nothing the target
-/// reads. On a refusal the remaining scenes are still
-/// judged, bounded in scenes and in work, under the
-/// standing the guest passes would have left, so one
-/// log names every refusal family the first one masks;
-/// the first refusal is the verdict.
-#[cfg(test)]
-pub(super) fn chain_shape_counted(
-    scenes: &[RenderScene],
-    retain_depth: &[bool],
-) -> Result<ChainShapeStats, IneligibleReason> {
-    chain_shape_counted_with_specs(scenes, retain_depth, &mut SelfWindowSpecCache::default())
-}
-
-/// [`chain_shape_counted`] spelling self windows through
-/// the chain's cache, which substitution then reuses.
-pub(super) fn chain_shape_counted_with_specs(
-    scenes: &[RenderScene],
-    retain_depth: &[bool],
-    self_specs: &mut SelfWindowSpecCache,
-) -> Result<ChainShapeStats, IneligibleReason> {
-    if scenes.is_empty() {
-        return Err(refuse_err(IneligibleReason::NoTarget));
-    }
-    let mut stats = ChainShapeStats::default();
-    // (scene, textures Arc, vertex stage, slot) -> claimed.
-    let mut memo: vitars_platform::fasthash::FxHashMap<(usize, usize, bool, usize), bool> =
-        vitars_platform::fasthash::FxHashMap::default();
-    let mut pins: Vec<Arc<[GxpTex]>> = Vec::new();
-    // Which earlier surfaces still stand as their address's
-    // colour, as `draw_chain` marks them: a depth store
-    // overlapping a surface ends its standing, and a sample
-    // the overlay of the live surfaces cannot cover refuses
-    // here rather than reading bytes a store replaced.
-    let mut live: Vec<bool> = Vec::with_capacity(scenes.len());
-    // Which earlier passes drew into a named target, so a
-    // superseded surface is told from one that wrote
-    // nothing: only the former's bytes were replaced.
-    let mut drew: Vec<bool> = Vec::with_capacity(scenes.len());
-    let mut ranges: Vec<(u32, u64)> = Vec::with_capacity(scenes.len());
-    let mut first: Option<(usize, IneligibleReason)> = None;
-    let mut families: Vec<IneligibleReason> = Vec::new();
-    let mut capped = false;
-    let mut work = 0usize;
-    let final_colour = scenes
-        .iter()
-        .rposition(|scene| scene.target.as_ref().is_some_and(|t| t.data_addr != 0));
-    let colour_read = colour_read_flags(scenes);
-    'chain: for (index, scene) in scenes.iter().enumerate() {
-        if let Some((first_index, _)) = first
-            && (index > first_index + DRY_RUN_SHAPE_SCENES || work > DRY_RUN_SHAPE_WORK)
-        {
-            capped = true;
-            break;
-        }
-        // An exact skip contributes nothing: its surface
-        // stands as it was, its bindings sample nothing,
-        // and no depth store supersedes an earlier surface.
-        // A pass that cannot skip exactly refuses by class
-        // with its values, and its bindings are still
-        // judged below so the dry-run names what else the
-        // chain would refuse.
-        let pass = chain_pass(
-            scene,
-            retain_depth.get(index).copied().unwrap_or(false),
-            colour_read[index],
-        );
-        if pass == ChainPass::Skip {
-            live.push(false);
-            drew.push(false);
-            ranges.push((0, 0));
-            continue;
-        }
-        // A depth-only pass judges its bindings against
-        // the earlier surfaces at its depth extent; the
-        // extent-only target names no colour surface, so
-        // no seed is owed and nothing stands for it below.
-        let depth_only = depth_only_extent(scene);
-        let synth;
-        let target = match scene.target.as_ref() {
-            Some(target) => target,
-            None => match depth_only {
-                Some((width, height)) => {
-                    synth = RttTarget {
-                        data_addr: 0,
-                        width,
-                        height,
-                        format: 0,
-                        gamma: false,
-                        msaa_downscale: false,
-                        multisample: 0,
-                        stride_px: width,
-                    };
-                    &synth
-                }
-                None => {
-                    // `chain_pass` skips every unnamed pass
-                    // it can; one reaching here refused by
-                    // class above.
-                    let class = match pass {
-                        ChainPass::Refuse(class) => class,
-                        _ => "no-target",
-                    };
-                    note_pass_refusal(scenes, index, &live, class);
-                    record_refusal(
-                        &mut first,
-                        &mut families,
-                        index,
-                        IneligibleReason::ChainShape,
-                    );
-                    live.push(false);
-                    drew.push(false);
-                    ranges.push((0, 0));
-                    continue;
-                }
-            },
-        };
-        if let ChainPass::Refuse(class) = pass {
-            note_pass_refusal(scenes, index, &live, class);
-            record_refusal(&mut first, &mut families, index, IneligibleReason::ChainShape);
-        } else {
-            let earlier: Vec<(TargetSurface, bool)> = scenes[..index]
-                .iter()
-                .zip(&live)
-                .zip(&drew)
-                .filter(|(_, drew)| **drew)
-                .filter_map(|((scene, standing), _)| {
-                    scene
-                        .target
-                        .as_ref()
-                        .map(|target| (TargetSurface::from(target), *standing))
-                })
-                .collect();
-            if first.is_some() {
-                work = work.saturating_add(
-                    earlier
-                        .len()
-                        .saturating_mul(target.height.max(1) as usize),
-                );
-                if work > DRY_RUN_SHAPE_WORK {
-                    capped = true;
-                    break 'chain;
-                }
-            }
-            if depth_only.is_none() && seed_need(target, &earlier) == SeedNeed::Required {
-                let standing: Vec<TargetSurface> = earlier
-                    .iter()
-                    .filter(|(_, standing)| *standing)
-                    .map(|(surface, _)| *surface)
-                    .collect();
-                let seedable = target_descriptor(target)
-                    .is_some_and(|descriptor| exact_overlay_sample(&descriptor, &standing));
-                if !seedable {
-                    // The first surface whose tight rows
-                    // wrote into the target's, for the log.
-                    let tight = target_tight_descriptor(target);
-                    let earlier_index = scenes[..index]
-                        .iter()
-                        .zip(&live)
-                        .zip(&drew)
-                        .position(|((scene, standing), drew)| {
-                            *drew
-                                && scene.target.as_ref().is_some_and(|earlier_target| {
-                                    let surface = TargetSurface::from(earlier_target);
-                                    !(*standing && exact_identity(surface, target))
-                                        && surface_tight_intersects_descriptor(&tight, &surface)
-                                })
-                        })
-                        .unwrap_or(index.saturating_sub(1));
-                    note_overlap_refusal(scenes, index, &live, earlier_index, false);
-                    record_refusal(
-                        &mut first,
-                        &mut families,
-                        index,
-                        IneligibleReason::ChainShape,
-                    );
-                }
-            }
-        }
-        // One judgement a distinct claimed descriptor a
-        // scene: the verdict is a pure function of the scene
-        // index and the descriptor, and the capture shares
-        // one textures Arc across a binding set's draws, so
-        // identity (Arc, stage, slot) names the descriptor
-        // exactly. The Arc clone pins the identity for the
-        // chain; a descriptor no draw shares simply misses.
-        let mut drawn = DrawnRects::default();
-        let samples = scene_samples(target);
-        let kind = ColourKind::of(target);
-        for draw in &scene.draws {
-            if first.is_some() {
-                work += 1;
-                if work > DRY_RUN_SHAPE_WORK {
-                    capped = true;
-                    break 'chain;
-                }
-            }
-            if !draw_rasterises_in(draw, target.width, target.height) {
-                continue;
-            }
-            let Some(gxp) = draw.gxp.as_ref() else {
-                drawn.push_draw(draw, target.width, target.height);
-                continue;
-            };
-            for (vertex, bound_textures) in [(false, &gxp.textures), (true, &gxp.vertex_textures)]
-            {
-                if first.is_some() {
-                    work = work.saturating_add(bound_textures.len());
-                }
-                for (slot, bound) in bound_textures.iter().enumerate() {
-                    if first.is_some() && work > DRY_RUN_SHAPE_WORK {
-                        capped = true;
-                        break 'chain;
-                    }
-                    let key = (
-                        index,
-                        Arc::as_ptr(bound_textures) as *const GxpTex as usize,
-                        vertex,
-                        slot,
-                    );
-                    // A window this pass wrote, or reads
-                    // under its own pixels, converts from
-                    // its own attachment: no earlier
-                    // surface claims it, whatever the
-                    // overlay could spell. The verdict
-                    // varies by draw, so it stands outside
-                    // the memo.
-                    if self_specs.wins(
-                        bound_textures,
-                        vertex,
-                        slot,
-                        target,
-                        samples,
-                        kind,
-                        false,
-                        &drawn,
-                        draw,
-                    ) {
-                        continue;
-                    }
-                    let claimed = match memo.get(&key) {
-                        Some(claimed) => *claimed,
-                        None => {
-                            if first.is_some() {
-                                // One judgement walks the
-                                // earlier scenes whole.
-                                work = work.saturating_add(index);
-                            }
-                            let claimed = match judge_claimed_texture(
-                                &bound.tex,
-                                &scenes[..index],
-                                &live,
-                                &drew,
-                                &retain_depth[..index],
-                            ) {
-                                Ok(claimed) => claimed,
-                                Err(reason) => {
-                                    record_refusal(&mut first, &mut families, index, reason);
-                                    false
-                                }
-                            };
-                            pins.push(bound_textures.clone());
-                            memo.insert(key, claimed);
-                            claimed
-                        }
-                    };
-                    if claimed {
-                        stats.claimed_bindings += 1;
-                    }
-                }
-            }
-            drawn.push_draw(draw, target.width, target.height);
-        }
-        // A memory window naming an earlier pass's surface
-        // reads bytes that pass rendered on the GPU, not the
-        // captured guest bytes - the capture may not even have
-        // read the covered range. A raw64 target's readback
-        // fills it byte for byte in `substitute_rendered`, as
-        // on the wgpu chain; any other surface refuses whole
-        // rather than binding stale bytes.
-        'windows: for window in scene
-            .draws
-            .iter()
-            .filter(|draw| draw_rasterises_in(draw, target.width, target.height))
-            .filter_map(|draw| draw.gxp.as_ref())
-            .flat_map(|gxp| gxp.mem_windows.iter().chain(gxp.frag_mem_windows.iter()))
-        {
-            for (earlier, earlier_drew) in scenes[..index].iter().zip(&drew) {
-                if !earlier_drew {
-                    continue;
-                }
-                if first.is_some() {
-                    work += 1;
-                    if work > DRY_RUN_SHAPE_WORK {
-                        capped = true;
-                        break 'chain;
-                    }
-                }
-                // The planes at the ranges their guest
-                // format and stride spell, as the texture
-                // claim prices them: a window beside a
-                // D16 plane, or at an S8 surface's depth
-                // address, reads no rendered bytes.
-                let depth_overlap = depth_plane_ranges_or_sample(earlier)
-                    .into_iter()
-                    .any(|(addr, bytes)| window_overlaps(window, addr, bytes));
-                let colour_overlap = earlier.target.as_ref().is_some_and(|target| {
-                    !vitars_platform::gpu::raw64_color_format(target.format)
-                        && window_overlaps(
-                            window,
-                            target.data_addr,
-                            target_bytes(target),
-                        )
-                });
-                if depth_overlap || colour_overlap {
-                    let class = if depth_overlap { "depth" } else { "colour" };
-                    note_refusal_keyed(
-                        IneligibleReason::MemoryWindow,
-                        format!("chain window overlaps earlier {class} surface"),
-                        || {
-                            format!(
-                                "chain window {:#x}+{} overlaps earlier {} surface depth {:#x} stencil {:#x} target {:#x}",
-                                window.0,
-                                window.1.len(),
-                                class,
-                                earlier.depth_addr,
-                                earlier.stencil_addr,
-                                earlier.target.as_ref().map_or(0, |t| t.data_addr)
-                            )
-                        },
-                    );
-                    record_refusal(
-                        &mut first,
-                        &mut families,
-                        index,
-                        IneligibleReason::MemoryWindow,
-                    );
-                    break 'windows;
-                }
-            }
-        }
-        // A pass that drew stands, refused or not: the
-        // dry-run judges later scenes under the standing
-        // the guest chain would have left. A depth-only
-        // pass drew - a later exact sample claims it -
-        // but no colour surface stands for it.
-        live.push(pass == ChainPass::Draw && depth_only.is_none());
-        drew.push(pass == ChainPass::Draw);
-        ranges.push(if depth_only.is_some() {
-            (0, 0)
-        } else {
-            (target.data_addr, target_bytes(target))
-        });
-        // The presented colour pass keeps standing over
-        // its own store and over a trailing depth-only
-        // store alike.
-        let keep = final_colour.filter(|final_at| index >= *final_at);
-        mark_depth_store_superseded(&ranges, &mut live, scene, crate::gpu_state::zls_on(), keep);
-    }
-    if let Some((_, reason)) = first {
-        if families.len() > 1 || capped {
-            let names: Vec<&str> = families.iter().map(|family| family.as_str()).collect();
-            note_refusal_keyed(
-                reason,
-                format!(
-                    "dry-run chain refusals families [{}] capped {}",
-                    names.join(" "),
-                    capped
-                ),
-                || {
-                    format!(
-                        "dry-run chain refusals families [{}] scenes {} judged {} capped {}",
-                        names.join(" "),
-                        scenes.len(),
-                        live.len(),
-                        capped
-                    )
-                },
-            );
-        }
-        return Err(reason);
-    }
-    stats.distinct_claimed = memo.values().filter(|claimed| **claimed).count() as u64;
-    Ok(stats)
 }
 
 /// Whether `surface` is the exact surface `target`
@@ -1114,8 +680,8 @@ fn target_tight_descriptor(target: &RttTarget) -> GxmTexture {
     }
 }
 
-/// The seed one judgement both the shape and the start
-/// read, over the earlier surfaces that drew, in pass
+/// The seed judgement the chain start reads, over the
+/// earlier surfaces that drew, in pass
 /// order with their standing. Only a tight-row write
 /// counts: a neighbour overlapping in pitch padding
 /// alone wrote nothing the target reads, so the exact
@@ -1179,8 +745,7 @@ fn seed_need(target: &RttTarget, earlier: &[(TargetSurface, bool)]) -> SeedNeed 
 /// What the overlap seed concluded: no seed owed, the
 /// seed's bytes, or a required seed no spelling serves,
 /// which refuses the chain rather than rendering the
-/// stale exact, retained or cleared start the shape
-/// approved only because the seed would answer.
+/// stale exact, retained or cleared start.
 #[derive(Debug)]
 pub(super) enum OverlapSeed {
     NotNeeded,
@@ -1674,8 +1239,6 @@ pub(super) fn note_dry_run_refusals(
 /// store acts, or a later sample or mixed reader
 /// retained it - and its guest form is known; otherwise
 /// it stands by its spans and a byte it wrote last
-/// refuses. The shape judgement and substitution build
-/// the one list, so neither can spell a writer the other
 /// refuses.
 pub(super) fn byte_writers(
     earlier: &[RenderScene],
@@ -1707,230 +1270,8 @@ pub(super) fn byte_writers(
     (surfaces, writers)
 }
 
-/// Judge one texture binding against the earlier scenes:
-/// `Ok(true)` where an earlier surface claims it and the
-/// claim is served exactly, `Ok(false)` where nothing
-/// claims it, and a refusal where a claim no exact
-/// spelling serves would bind stale bytes. Pure in the
-/// descriptor and the earlier scenes with their standing,
-/// which is what the caller's memo keys on.
-fn judge_claimed_texture(
-    texture: &GxmTexture,
-    earlier: &[RenderScene],
-    live: &[bool],
-    drew: &[bool],
-    retain: &[bool],
-) -> Result<bool, IneligibleReason> {
-    // An earlier surface claims this texture when its
-    // priced range overlaps the texture's: the bytes
-    // may be ones the GPU wrote and guest memory
-    // never held, so a claim substitutes exactly or
-    // refuses whole. Colour surfaces claim together,
-    // as the overlay of the live ones in pass order -
-    // a later pass reformatting an address overwrites
-    // its tight rows and leaves the earlier bytes
-    // elsewhere, which is the measured G-buffer
-    // chain. A neighbouring surface the texture
-    // merely sits beside claims it only through that
-    // priced overlap; the overlay covering the
-    // descriptor's tight rows is what answers it,
-    // whichever pass wrote each byte.
-    let texture_bytes = texture_guest_bytes(texture);
-    // A plane claims at the ranges its guest format and
-    // stride spell, stored or merely retained: a D16
-    // plane is two bytes a sample and claims no stencil
-    // plane, so the surface allocated where it ends is
-    // not its to refuse. An extentless plane claims one
-    // widest sample, as it did at the default extent.
-    let plane_ranges = depth_plane_ranges_or_sample;
-    let plane_claim = |scene: &RenderScene| {
-        plane_ranges(scene)
-            .into_iter()
-            .any(|(addr, bytes)| ranges_overlap(texture.data_addr, texture_bytes, addr, bytes))
-    };
-    // An exact depth or stencil plane sample is
-    // served from the retained surface, converted to
-    // the declared format, while no later pass wrote
-    // over the descriptor's bytes: a later plane
-    // claiming them, or a later colour surface whose
-    // tight rows touch them. It is judged before the
-    // colour overlay: a title allocates depth beside
-    // colour, so the plane's address lies inside a
-    // colour surface's range and a range match would
-    // claim it for the colour image.
-    let depth_exact = earlier
-        .iter()
-        .zip(drew)
-        .rposition(|(scene, drew)| *drew && exact_depth_sample(texture, scene).is_some())
-        .is_some_and(|at| {
-            earlier[at + 1..]
-                .iter()
-                .zip(&drew[at + 1..])
-                .all(|(later, drew)| {
-                    !drew
-                        || (!plane_claim(later)
-                            && !later.target.as_ref().is_some_and(|target| {
-                                surface_tight_intersects_descriptor(
-                                    texture,
-                                    &TargetSurface::from(target),
-                                )
-                            }))
-                })
-        });
-    if depth_exact {
-        return Ok(true);
-    }
-    let colour_claim = earlier
-        .iter()
-        .zip(drew)
-        .rev()
-        .filter(|(_, drew)| **drew)
-        .find_map(|(scene, _)| {
-        scene.target.as_ref().filter(|target| {
-            ranges_overlap(
-                texture.data_addr,
-                texture_bytes,
-                target.data_addr,
-                target_bytes(target),
-            )
-        })
-    });
-    let depth_claim = earlier
-        .iter()
-        .zip(drew)
-        .rev()
-        .find(|(scene, drew)| **drew && plane_claim(scene))
-        .map(|(scene, _)| scene);
-    if colour_claim.is_none() && depth_claim.is_none() {
-        return Ok(false);
-    }
-    let (live_surfaces, writers) = byte_writers(earlier, live, drew, retain);
-    // A depth or stencil plane whose bytes the
-    // descriptor reads, and no later colour write
-    // overwrote, is not the colour overlay's to
-    // answer, however exactly it covers the rest. The
-    // mixed byte space answers it instead where the
-    // plane writer was retained in-chain under a known
-    // guest form and the intersection is small: colour
-    // bytes where colour wrote last, plane guest bytes
-    // where the plane did.
-    let plane_unoverwritten = earlier.iter().enumerate().any(|(at, scene)| {
-        if !drew[at] {
-            return false;
-        }
-        plane_ranges(scene).into_iter().any(|(addr, bytes)| {
-            descriptor_tight_intersects_range(texture, addr, bytes)
-                && !descriptor_range_covered_by_surfaces(
-                    texture,
-                    &earlier[at + 1..]
-                        .iter()
-                        .zip(&live[at + 1..])
-                        .filter(|(_, live)| **live)
-                        .filter_map(|(scene, _)| {
-                            scene.target.as_ref().map(TargetSurface::from)
-                        })
-                        .collect::<Vec<_>>(),
-                    addr,
-                    bytes,
-                )
-        })
-    });
-    // A plane-shaped descriptor away from every live
-    // colour base names a plane, and substitution
-    // leaves it to the depth conversion: when its
-    // tight rows touch live colour bytes it reads
-    // those bytes, not a plane, so the chain refuses
-    // rather than converting a surface they replaced.
-    let plane_shaped_colour = depth_sample_shape(texture, false).is_some()
-        && !live_surfaces
-            .iter()
-            .any(|surface| surface.addr == texture.data_addr)
-        && live_surfaces
-            .iter()
-            .any(|surface| surface_tight_intersects_descriptor(texture, surface));
-    let plane_intersects = writers.iter().any(|writer| match writer {
-        ByteWriter::Plane { ranges, .. } => ranges.iter().any(|&(addr, bytes)| {
-            ranges_overlap(texture.data_addr, texture_bytes, addr, bytes)
-                && descriptor_tight_intersects_range(texture, addr, bytes)
-        }),
-        ByteWriter::Colour(_) => false,
-    });
-    let mixed = plane_intersects
-        .then(|| mixed_overlay_plan(texture, &live_surfaces, &writers))
-        .flatten();
-    if !plane_shaped_colour
-        && ((exact_overlay_sample(texture, &live_surfaces) && !plane_unoverwritten)
-            || mixed.is_some())
-    {
-        return Ok(true);
-    }
-    if let Some(scene) =
-        depth_claim.filter(|_| colour_claim.is_none() || plane_unoverwritten)
-    {
-        let (plane_width, plane_height) = plane_extent(scene);
-        note_texture_refusal_keyed(
-            format!(
-                "chain depth overlap tex [{}] plane {}x{}",
-                texture_shape_key(texture),
-                plane_width,
-                plane_height
-            ),
-            || {
-                format!(
-                    "chain depth overlap tex {:#x} {}x{} faces {} levels {} format {:#x} swizzle {:#x} row {} gamma {} unwritten {} texel {:?} earlier depth {:#x} stencil {:#x} target {:#x} {}x{}",
-                    texture.data_addr,
-                    texture.width,
-                    texture.height,
-                    texture.faces,
-                    texture.levels,
-                    texture.base_format,
-                    texture.swizzle,
-                    texture.row_bytes,
-                    texture.gamma,
-                    texture.guest_bytes_unwritten,
-                    texture.texel,
-                    scene.depth_addr,
-                    scene.stencil_addr,
-                    scene.target.as_ref().map_or(0, |t| t.data_addr),
-                    plane_width,
-                    plane_height
-                )
-            },
-        );
-        return Err(IneligibleReason::Texture);
-    }
-    let target = colour_claim.expect("a claim without a plane claim is colour");
-    note_texture_refusal_keyed(
-        format!(
-            "chain target inexact delta {} tex [{}] target [{}] overlay {}",
-            i64::from(texture.data_addr) - i64::from(target.data_addr),
-            texture_shape_key(texture),
-            target_shape_key(target),
-            overlay_key(earlier, live)
-        ),
-        || {
-            format!(
-                "{} overlay {}",
-                exact_target_refusal(
-                    "chain target inexact",
-                    texture,
-                    target.data_addr,
-                    target.width,
-                    target.height,
-                    target.stride_px,
-                    target.format,
-                    target.gamma,
-                ),
-                overlay_summary(earlier, live)
-            )
-        },
-    );
-    Err(IneligibleReason::Texture)
-}
-
-
-/// A surface's guest byte extent, saturating: guest dimensions are
-/// not yet extent-checked when chain shape is judged.
+/// A surface's guest byte extent, saturating: guest
+/// dimensions are not yet extent-checked here.
 pub(super) fn surface_bytes(stride_px: u32, width: u32, height: u32, format: u32) -> u64 {
     let bpp = crate::gpu_state::gxm_color_bytes_per_pixel(format).unwrap_or(4) as u64;
     (stride_px.max(width) as u64)
@@ -2166,9 +1507,12 @@ fn note_materialisation(
 /// crosses through `materialize`; `writers` is the mixed
 /// byte space [`byte_writers`] spelled for the passes
 /// before this scene, its colour indices naming the
-/// standing surfaces in their order. A target a later
-/// depth store superseded no longer stands as the
-/// surface's colour and does not substitute. Sampler
+/// standing surfaces in their order; `earlier_planes`
+/// spells those passes' planes for the window, exact
+/// depth and unanswered-claim judgements. A target a
+/// later depth store superseded no longer stands as the
+/// surface's colour and does not substitute: a claim
+/// only it answers refuses. Sampler
 /// state - filters, address modes, gamma, declared
 /// levels - is the guest binding's own and stays. The
 /// scene clones only where CPU bytes or a window fill
@@ -2193,13 +1537,15 @@ pub(super) fn substitute_rendered<'a>(
         convert_ready,
         support,
         writers,
+        &[],
         plane_bytes,
         &mut SelfWindowSpecCache::default(),
     )
+    .map(|(scene, direct, _)| (scene, direct))
 }
 
 /// [`substitute_rendered`] spelling self windows through
-/// the chain's cache, which the shape judgement filled.
+/// the chain's cache, shared across its scenes.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn substitute_rendered_with_specs<'a>(
     scene: &'a RenderScene,
@@ -2209,9 +1555,10 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
     support: ConvertSupport,
     writers: &[ByteWriter],
+    earlier_planes: &[EarlierPlane],
     plane_bytes: &dyn Fn(&PlaneRequest<'_>) -> Result<Option<PlaneBytes>, VulkanError>,
     self_specs: &mut SelfWindowSpecCache,
-) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds)> {
+) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds, ClaimedStats)> {
     // Standing surfaces in pass order, by live index.
     let standing: Vec<usize> = live
         .iter()
@@ -2219,7 +1566,6 @@ pub(super) fn substitute_rendered_with_specs<'a>(
         .filter(|(_, slot)| slot.standing)
         .map(|(index, _)| index)
         .collect();
-    let surface_of = |slot: &LiveColour| slot.surface;
     let overlaps = |addr: u32, range: u64, surface: &TargetSurface| {
         ranges_overlap(
             addr,
@@ -2242,10 +1588,19 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 .iter()
                 .chain(gxp.frag_mem_windows.iter())
                 .any(|window| {
-                    standing.iter().any(|&index| {
-                        let surface = surface_of(&live[index]);
-                        vitars_platform::gpu::raw64_color_format(surface.format)
-                            && overlaps(window.0, window.1.len() as u64, &surface)
+                    // A window over an earlier plane or a
+                    // non-raw64 colour surface refuses
+                    // below; a window over a standing raw64
+                    // surface fills from it. Either way the
+                    // scene is substitution's to judge.
+                    earlier_planes.iter().any(|plane| {
+                        plane.ranges.iter().any(|&(addr, bytes)| {
+                            window_overlaps(window, addr, bytes)
+                        })
+                    }) || live.iter().any(|slot| {
+                        overlaps(window.0, window.1.len() as u64, &slot.surface)
+                            && (!vitars_platform::gpu::raw64_color_format(slot.surface.format)
+                                || slot.standing)
                     })
                 })
                 || gxp
@@ -2254,9 +1609,8 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     .chain(gxp.vertex_textures.iter())
                     .any(|bound| {
                         let range = texture_guest_bytes(&bound.tex);
-                    standing
-                        .iter()
-                        .any(|&index| overlaps(bound.tex.data_addr, range, &live[index].surface))
+                    live.iter()
+                        .any(|slot| overlaps(bound.tex.data_addr, range, &slot.surface))
                         || writers.iter().any(|writer| match writer {
                             ByteWriter::Plane { ranges, .. } => ranges.iter().any(
                                 |&(addr, bytes)| {
@@ -2277,7 +1631,26 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 })
         });
     if !touches {
-        return Ok((std::borrow::Cow::Borrowed(scene), Vec::new()));
+        return Ok((
+            std::borrow::Cow::Borrowed(scene),
+            Vec::new(),
+            ClaimedStats::default(),
+        ));
+    }
+    // Claimed bindings this scene serves from an earlier
+    // surface, and the binding sets among them.
+    let mut claimed = ClaimedStats::default();
+    // A claimed binding counts whole; its binding set
+    // counts distinct where the scan first memoises it.
+    macro_rules! count_claimed {
+        ($flag:expr, $distinct:expr) => {
+            if $flag {
+                claimed.claimed_bindings += 1;
+                if $distinct {
+                    claimed.distinct_claimed += 1;
+                }
+            }
+        };
     }
     // One binding's verdict from the scan: bind the GPU
     // image, substitute reconstructed bytes, or leave the
@@ -2300,9 +1673,9 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     // binding; a refusal returns whole and is never held.
     #[derive(Clone)]
     enum MemoAction {
-        Direct(SampleBind),
-        Cpu(Texels),
-        Leave,
+        Direct(SampleBind, bool),
+        Cpu(Texels, bool),
+        Leave(bool),
     }
     let mut action_memo: vitars_platform::fasthash::FxHashMap<(usize, bool, usize), MemoAction> =
         vitars_platform::fasthash::FxHashMap::default();
@@ -2422,12 +1795,14 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     binding_index,
                 );
                 match action_memo.get(&action_key) {
-                    Some(MemoAction::Direct(bind)) => {
+                    Some(MemoAction::Direct(bind, claimed_flag)) => {
+                        count_claimed!(*claimed_flag, false);
                         direct.push((draw_index, vertex, bound.unit as u32, bind.clone()));
                         actions.push((draw_index, vertex, binding_index, Action::Direct));
                         continue;
                     }
-                    Some(MemoAction::Cpu(bytes)) => {
+                    Some(MemoAction::Cpu(bytes, claimed_flag)) => {
+                        count_claimed!(*claimed_flag, false);
                         clone_needed = true;
                         direct.push((
                             draw_index,
@@ -2443,7 +1818,8 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         ));
                         continue;
                     }
-                    Some(MemoAction::Leave) => {
+                    Some(MemoAction::Leave(claimed_flag)) => {
+                        count_claimed!(*claimed_flag, false);
                         actions.push((draw_index, vertex, binding_index, Action::Leave));
                         continue;
                     }
@@ -2469,6 +1845,48 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 let at_live_base = standing
                     .iter()
                     .any(|&index| live[index].surface.addr == tex.data_addr);
+                let depth_exact = plane_shaped
+                    && exact_depth_claim(tex, earlier_planes, live);
+                // A plane-shaped descriptor away from every
+                // live colour base whose tight rows touch
+                // live colour reads those bytes, not a
+                // plane, unless it samples an earlier plane
+                // exactly with nothing writing over it:
+                // leaving it to the depth conversion would
+                // bind a retained plane the colour
+                // overwrote.
+                if plane_shaped
+                    && !at_live_base
+                    && !depth_exact
+                    && standing_surfaces
+                        .iter()
+                        .any(|surface| surface_tight_intersects_descriptor(tex, surface))
+                {
+                    note_texture_refusal_keyed(
+                        format!(
+                            "plane-shaped colour tex [{}] overlay [{}]",
+                            texture_shape_key(tex),
+                            standing_surfaces
+                                .iter()
+                                .map(|surface| format!("[{}]", surface_shape_key(surface)))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ),
+                        || {
+                            format!(
+                                "plane-shaped colour tex {:#x} {}x{} format {:#x} swizzle {:#x} row {} unwritten {}",
+                                tex.data_addr,
+                                tex.width,
+                                tex.height,
+                                tex.base_format,
+                                tex.swizzle,
+                                tex.row_bytes,
+                                tex.guest_bytes_unwritten
+                            )
+                        },
+                    );
+                    return refuse(IneligibleReason::Texture);
+                }
                 // A reconstruction this scene already
                 // spelled answers whole, mixed tail
                 // included: the writers do not change
@@ -2476,11 +1894,21 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 // verdict, and a lighting pass binding one
                 // descriptor in many draws pays the mixed
                 // judgement once.
-                if let Some(bytes) = overlay_memo
+                if let Some((bytes, claimed_flag)) = overlay_memo
                     .get(&overlay_key(false, tex))
-                    .or_else(|| overlay_memo.get(&overlay_key(true, tex)))
+                    .map(|bytes| (bytes, true))
+                    .or_else(|| {
+                        overlay_memo
+                            .get(&overlay_key(true, tex))
+                            .map(|bytes| (bytes, false))
+                    })
                 {
+                    count_claimed!(claimed_flag, true);
                     clone_needed = true;
+                    action_memo.insert(
+                        action_key,
+                        MemoAction::Cpu(bytes.clone(), claimed_flag),
+                    );
                     direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
                     actions.push((
                         draw_index,
@@ -2492,8 +1920,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 }
                 // A descriptor crossing into an earlier
                 // plane is judged against the mixed byte
-                // space whole, as the shape judgement
-                // judged it: where a plane byte wrote last
+                // space whole: where a plane byte wrote last
                 // and the plan injects it, no direct bind
                 // or GPU conversion of the colour surfaces
                 // spells those bytes, so the CPU mixed
@@ -2516,6 +1943,30 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 let mixed_cpu = mixed
                     .as_ref()
                     .is_some_and(|plan| !plan.injections.is_empty());
+                // A plane byte in the descriptor's tight
+                // rows that no mixed plan spells refuses
+                // before any colour answer: a direct bind,
+                // conversion or overlay of the colour
+                // surfaces alone would ignore the byte the
+                // plane wrote last.
+                if plane_intersects && mixed.is_none() && (!plane_shaped || at_live_base) {
+                    note_texture_refusal_keyed(
+                        format!("mixed depth overlap tex [{}]", texture_shape_key(tex)),
+                        || {
+                            format!(
+                                "mixed depth overlap tex {:#x} {}x{} format {:#x} row {} unwritten {} writers {}",
+                                tex.data_addr,
+                                tex.width,
+                                tex.height,
+                                tex.base_format,
+                                tex.row_bytes,
+                                tex.guest_bytes_unwritten,
+                                writers.len()
+                            )
+                        },
+                    );
+                    return refuse(IneligibleReason::Texture);
+                }
                 // Direct binding is the first answer, over
                 // every standing surface, not only the
                 // claiming one: a neighbour may claim the
@@ -2537,7 +1988,11 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 if !mixed_cpu
                     && let Some(gpu) = direct_at
                 {
-                    action_memo.insert(action_key, MemoAction::Direct(SampleBind::Direct(gpu)));
+                    count_claimed!(true, true);
+                    action_memo.insert(
+                        action_key,
+                        MemoAction::Direct(SampleBind::Direct(gpu), true),
+                    );
                     direct.push((
                         draw_index,
                         vertex,
@@ -2554,11 +2009,20 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 // identical spelling converted before.
                 if !mixed_cpu
                     && (!plane_shaped || at_live_base)
-                    && let Some(bind) = convert_memo
+                    && let Some((bind, claimed_flag)) = convert_memo
                         .get(&overlay_key(false, tex))
-                        .or_else(|| convert_memo.get(&overlay_key(true, tex)))
+                        .map(|bind| (bind, true))
+                        .or_else(|| {
+                            convert_memo
+                                .get(&overlay_key(true, tex))
+                                .map(|bind| (bind, false))
+                        })
                 {
-                    action_memo.insert(action_key, MemoAction::Direct(bind.clone()));
+                    count_claimed!(claimed_flag, true);
+                    action_memo.insert(
+                        action_key,
+                        MemoAction::Direct(bind.clone(), claimed_flag),
+                    );
                     direct.push((draw_index, vertex, bound.unit as u32, bind.clone()));
                     actions.push((draw_index, vertex, binding_index, Action::Direct));
                     continue;
@@ -2584,18 +2048,31 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     {
                         let bind = SampleBind::Convert(convert);
                         convert_memo.insert(overlay_key(false, tex), bind.clone());
-                        action_memo.insert(action_key, MemoAction::Direct(bind.clone()));
+                        count_claimed!(true, true);
+                        action_memo.insert(
+                            action_key,
+                            MemoAction::Direct(bind.clone(), true),
+                        );
                         direct.push((draw_index, vertex, bound.unit as u32, bind));
                         actions.push((draw_index, vertex, binding_index, Action::Direct));
                         continue;
                     }
                 }
-                if let Some(bytes) = overlay_memo
+                if let Some((bytes, claimed_flag)) = overlay_memo
                     .get(&overlay_key(false, tex))
-                    .or_else(|| overlay_memo.get(&overlay_key(true, tex)))
+                    .map(|bytes| (bytes, true))
+                    .or_else(|| {
+                        overlay_memo
+                            .get(&overlay_key(true, tex))
+                            .map(|bytes| (bytes, false))
+                    })
                 {
+                    count_claimed!(claimed_flag, true);
                     clone_needed = true;
-                    action_memo.insert(action_key, MemoAction::Cpu(bytes.clone()));
+                    action_memo.insert(
+                        action_key,
+                        MemoAction::Cpu(bytes.clone(), claimed_flag),
+                    );
                     direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
                     actions.push((
                         draw_index,
@@ -2760,11 +2237,31 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 } else {
                     None
                 };
+                // Claims no standing answer spelled: a
+                // superseded colour surface, or an earlier
+                // plane at its priced range. Either refuses
+                // below rather than binding the guest bytes
+                // the earlier render replaced, an exact
+                // depth sample alone excepted.
+                let unanswered_claim = overlay.is_none()
+                    && !depth_exact
+                    && ((claiming.is_some() && plane_shaped && !at_live_base)
+                        || (claiming.is_none()
+                        && live.iter().any(|slot| {
+                            !slot.standing && overlaps(tex.data_addr, range, &slot.surface)
+                        }))
+                        || earlier_planes.iter().any(|plane| {
+                            plane.ranges.iter().any(|&(addr, bytes)| {
+                                ranges_overlap(tex.data_addr, range, addr, bytes)
+                            })
+                        }));
                 // The bind a retained direct or conversion
                 // pushes inside the match, for the memo.
                 let mut final_bind: Option<SampleBind> = None;
+                let mut final_claimed = depth_exact;
                 let action = match overlay {
                     Some(bytes) => {
+                        final_claimed = true;
                         let bytes = Texels::ready(bytes);
                         overlay_memo.insert(overlay_key(false, tex), bytes.clone());
                         Action::Cpu(bytes)
@@ -2774,8 +2271,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     // guest form, unretained writer, over
                     // the cap - or whose plane bytes no
                     // retained surface crossed, refuses
-                    // named: the shape judgement refused it
-                    // whole, and leaving the guest bytes
+                    // named: leaving the guest bytes
                     // standing here would bind what the
                     // plane replaced.
                     None if (!plane_shaped || at_live_base)
@@ -2849,6 +2345,30 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                         })
                                         .collect::<Vec<_>>()
                                         .join(" ")
+                                )
+                            },
+                        );
+                        return refuse(IneligibleReason::Texture);
+                    }
+                    None if unanswered_claim => {
+                        note_texture_refusal_keyed(
+                            format!(
+                                "earlier claim inexact tex [{}] standing {} live {} planes {}",
+                                texture_shape_key(tex),
+                                standing.len(),
+                                live.len(),
+                                earlier_planes.len()
+                            ),
+                            || {
+                                format!(
+                                    "earlier claim inexact tex {:#x} {}x{} format {:#x} swizzle {:#x} row {} unwritten {}",
+                                    tex.data_addr,
+                                    tex.width,
+                                    tex.height,
+                                    tex.base_format,
+                                    tex.swizzle,
+                                    tex.row_bytes,
+                                    tex.guest_bytes_unwritten
                                 )
                             },
                         );
@@ -3036,14 +2556,18 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     }
                     None => Action::Leave,
                 };
+                count_claimed!(final_claimed, true);
                 action_memo.insert(
                     action_key,
                     match &action {
                         Action::Direct => MemoAction::Direct(
                             final_bind.expect("a direct verdict pushed its bind"),
+                            final_claimed,
                         ),
-                        Action::Cpu(bytes) => MemoAction::Cpu(bytes.clone()),
-                        Action::Leave => MemoAction::Leave,
+                        Action::Cpu(bytes) => {
+                            MemoAction::Cpu(bytes.clone(), final_claimed)
+                        }
+                        Action::Leave => MemoAction::Leave(final_claimed),
                     },
                 );
                 if matches!(action, Action::Cpu(_)) {
@@ -3057,8 +2581,52 @@ pub(super) fn substitute_rendered_with_specs<'a>(
             drawn.push_draw(draw, target.width, target.height);
         }
     }
+    // A memory window naming an earlier pass's surface
+    // reads bytes that pass rendered on the GPU, not the
+    // captured guest bytes. A standing raw64 target's
+    // readback fills it byte for byte below; a window
+    // over any other earlier colour surface, standing or
+    // superseded, or over an earlier plane at the ranges
+    // its guest format and stride spell, refuses whole
+    // rather than binding stale bytes. Judged after the
+    // bindings, as the shape preflight judged them, so a
+    // texture refusal keeps its name.
+    for window in scene
+        .draws
+        .iter()
+        .filter(|draw| draw_rasterises(scene, draw))
+        .filter_map(|draw| draw.gxp.as_ref())
+        .flat_map(|gxp| gxp.mem_windows.iter().chain(gxp.frag_mem_windows.iter()))
+    {
+        let depth_overlap = earlier_planes.iter().any(|plane| {
+            plane
+                .ranges
+                .iter()
+                .any(|&(addr, bytes)| window_overlaps(window, addr, bytes))
+        });
+        let colour_overlap = live.iter().any(|slot| {
+            !vitars_platform::gpu::raw64_color_format(slot.surface.format)
+                && overlaps(window.0, window.1.len() as u64, &slot.surface)
+        });
+        if depth_overlap || colour_overlap {
+            let class = if depth_overlap { "depth" } else { "colour" };
+            note_refusal_keyed(
+                IneligibleReason::MemoryWindow,
+                format!("chain window overlaps earlier {class} surface"),
+                || {
+                    format!(
+                        "chain window {:#x}+{} overlaps earlier {} surface",
+                        window.0,
+                        window.1.len(),
+                        class
+                    )
+                },
+            );
+            return refuse(IneligibleReason::MemoryWindow);
+        }
+    }
     if !clone_needed {
-        return Ok((std::borrow::Cow::Borrowed(scene), direct));
+        return Ok((std::borrow::Cow::Borrowed(scene), direct, claimed));
     }
     let action_index: std::collections::HashMap<(usize, bool, usize), &Action> = actions
         .iter()
@@ -3085,8 +2653,8 @@ pub(super) fn substitute_rendered_with_specs<'a>(
         };
         // Memory windows over an earlier raw64 target take
         // that target's bytes, in pass order so the latest
-        // live pass wins. `chain_shape` already refused a
-        // window over any other earlier surface.
+        // live pass wins; a window over any other earlier
+        // surface refused above.
         for window in gxp
             .mem_windows
             .iter_mut()
@@ -3183,7 +2751,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
             }
         }
     }
-    Ok((std::borrow::Cow::Owned(scene), direct))
+    Ok((std::borrow::Cow::Owned(scene), direct, claimed))
 }
 
 /// Effective sampler LOD clamp: Vulkan requires `minLod <= maxLod`, so
