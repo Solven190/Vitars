@@ -47,6 +47,30 @@ pub(super) struct TextureSnapshots {
     /// [`crate::capture::BoundTexture::pixels_id`] for why an address will not do. Written
     /// only by [`Self::insert`], which is reached only when a NEW buffer is established.
     pub(super) pixel_ids: FxHashMap<(u32, usize), u64>,
+    /// Contents a range held before, by 128-bit content hash,
+    /// with the identity minted for them: an evicted snapshot
+    /// re-read unchanged, or a streaming pool cycling back to
+    /// earlier contents, reclaims that identity instead of
+    /// minting a new one every cycle. Without it the identity
+    /// is a function of cache residency, not contents, and
+    /// every downstream cache keyed on it (decode, GPU upload)
+    /// re-misses texels it already holds - measured on the
+    /// phone as 94 misses a chain, every one classified new,
+    /// re-uploading 96 MB while evicting 93. Bounded per range
+    /// and in total; forgetting one costs a re-upload, never
+    /// correctness. See [`TextureSnapshots::insert`].
+    pub(super) identity_history: FxHashMap<(u32, usize), Vec<([u64; 2], u64)>>,
+    /// [`Self::identity_history`] entries oldest first, for
+    /// its total bound.
+    pub(super) identity_history_order: std::collections::VecDeque<((u32, usize), [u64; 2])>,
+    /// Palette expansion identities by (range, index
+    /// identity, palette hash), remembered past the
+    /// expansion memo's eviction for the same reason as
+    /// [`Self::identity_history`]: re-expanding the same
+    /// indices through the same palette is the same texels,
+    /// and a fresh identity there re-uploads them.
+    pub(super) palette_identity_history: FxHashMap<(u32, usize, u64, u64), u64>,
+    pub(super) palette_identity_order: std::collections::VecDeque<(u32, usize, u64, u64)>,
     /// The RGBA8 a paletted texture expanded to, and the identity minted for THAT buffer -
     /// see [`Self::expanded_palette`]. Keyed by the index buffer's guest range, so one
     /// paletted texture holds one expansion.
@@ -1178,6 +1202,10 @@ pub(super) mod snapcounts {
     /// forced misses into distinct entries, which is only an improvement while those entries
     /// fit. See `report_set_key_collision`.
     pub static SET_LIVE: AtomicU64 = AtomicU64::new(0);
+    /// Snapshot identities reclaimed by returning contents
+    /// instead of minted fresh - each one is a decode and a
+    /// GPU upload the downstream caches did not repeat.
+    pub static IDENTITY_RESTORED: AtomicU64 = AtomicU64::new(0);
     pub static SET_EVICTED: AtomicU64 = AtomicU64::new(0);
 
     pub fn note_evicted(n: u64, bytes: u64) {
@@ -1203,7 +1231,7 @@ pub fn snapshot_cache_report() -> String {
         "textures {} MB / {} MB budget over {} entries, vertices {} MB by address + {} MB by \
          content over {} entries, indices {} MB \
          (budget {} MB each) | EVICTED: {} passes, {} texture entries, {} MB reclaimed, \
-         {} vertex (+ {} CONTENT-index entries, {} MB - a mesh shed here LOSES ITS IDENTITY,          which costs the renderer a full hash and compare of it, not a re-read), {} index |          binding sets {} live of {} cap ({} shed)",
+         {} vertex (+ {} CONTENT-index entries, {} MB - a mesh shed here LOSES ITS IDENTITY,          which costs the renderer a full hash and compare of it, not a re-read), {} index |          binding sets {} live of {} cap ({} shed); identities restored {}",
         mb(snapcounts::HELD_BYTES.load(Relaxed)),
         texture_snapshot_budget() / (1024 * 1024),
         snapcounts::ENTRIES.load(Relaxed),
@@ -1222,6 +1250,7 @@ pub fn snapshot_cache_report() -> String {
         snapcounts::SET_LIVE.load(Relaxed),
         SET_CAP,
         snapcounts::SET_EVICTED.load(Relaxed),
+        snapcounts::IDENTITY_RESTORED.load(Relaxed),
     )
 }
 

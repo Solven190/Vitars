@@ -845,7 +845,11 @@ pub(super) fn decode_texture_pixels(
                                 // under a different palette are different texels, and inheriting
                                 // would give them one cache entry.
                                 let px: std::sync::Arc<[u8]> = std::sync::Arc::from(px);
-                                pixels_id = crate::capture::next_pixels_id();
+                                // The same indices through the same palette reclaim
+                                // their identity past a memo eviction, as the
+                                // snapshot identity does past its own.
+                                pixels_id =
+                                    cache.palette_identity(t.data_addr, pixels.len(), src_id, pal_key);
                                 cache.remember_palette(
                                     t.data_addr,
                                     pixels.len(),

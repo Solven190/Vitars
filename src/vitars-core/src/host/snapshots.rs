@@ -43,6 +43,35 @@ impl StampMap for CtxStampMap<'_, '_> {
     }
 }
 
+/// A 128-bit hash of a whole snapshot buffer, for
+/// [`TextureSnapshots::record_identity`]: two word-wise
+/// accumulators over alternating words, cross-mixed at the
+/// end, so a return is proven over every byte at memory
+/// bandwidth rather than sampled. Identity restoration is
+/// the one place a collision would serve stale texels, so
+/// it does not rest on a single 64-bit fold.
+fn snapshot_content_hash(bytes: &[u8]) -> [u64; 2] {
+    let mut hash = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
+    let mut words = bytes.chunks_exact(8);
+    for (at, word) in (&mut words).enumerate() {
+        let word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+        let lane = &mut hash[at & 1];
+        *lane = (*lane ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+        *lane = lane.rotate_left(13);
+    }
+    let tail = words.remainder();
+    if !tail.is_empty() {
+        let mut word = bytes.len() as u64;
+        for &byte in tail {
+            word = (word << 8) | byte as u64;
+        }
+        hash[0] = (hash[0] ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash[0] ^= hash[1].rotate_left(29);
+    hash[1] ^= hash[0].rotate_left(31);
+    hash
+}
+
 impl TextureSnapshots {
     /// A cache that knows no stacks - the unit tests' form; the engine builds one with its
     /// stacks ([`Self::with_stacks`]).
@@ -2342,11 +2371,17 @@ impl TextureSnapshots {
             if let Some(old) = self.entries.remove(k) {
                 freed += old.len();
                 self.bytes = self.bytes.saturating_sub(old.len());
+                // The identity is remembered against the contents it
+                // named, so a re-read of those same contents reclaims
+                // it by proof instead of minting a new one by residency.
+                if let Some(&id) = self.pixel_ids.get(k) {
+                    self.record_identity(*k, &old, id);
+                }
             }
             // Everything keyed on this entry goes with it. A stamp or a cadence flag left
             // behind describes a buffer that is no longer here, and `pixel_ids` in particular
-            // is an IDENTITY - a re-read mints a new one, so a stale entry could hand a fresh
-            // buffer its predecessor's id and every cache keyed on that id would hit wrongly.
+            // is an IDENTITY - a stale entry could hand a fresh buffer its predecessor's id
+            // and every cache keyed on that id would hit wrongly.
             self.pixel_ids.remove(k);
             self.stamps.remove(k);
             self.used.remove(k);
@@ -2466,11 +2501,103 @@ impl TextureSnapshots {
         snapcounts::INDEX_EVICTED.fetch_add(victims.len() as u64, Relaxed);
     }
 
+    /// Remember that `range` held `bytes` under identity
+    /// `id`, so the same contents returning to the range
+    /// reclaim `id`. Bounded: the last few contents per
+    /// range, and a total cap shed oldest first. Forgetting
+    /// costs a fresh identity and the re-upload it causes,
+    /// never a wrong one - the hash is 128 bits over the
+    /// whole buffer, and it is only ever compared against
+    /// contents of the same guest range.
+    fn record_identity(&mut self, range: (u32, usize), bytes: &[u8], id: u64) {
+        if id == 0 {
+            return;
+        }
+        self.record_identity_hash(range, snapshot_content_hash(bytes), id);
+    }
+
+    fn record_identity_hash(&mut self, range: (u32, usize), hash: [u64; 2], id: u64) {
+        if id == 0 {
+            return;
+        }
+        let held = self.identity_history.entry(range).or_default();
+        if held.iter().any(|&(known, _)| known == hash) {
+            return;
+        }
+        held.push((hash, id));
+        // A range cycling more contents than this is
+        // streaming, not returning; keep its latest few.
+        if held.len() > 4 {
+            held.remove(0);
+        }
+        self.identity_history_order.push_back((range, hash));
+        const IDENTITY_HISTORY_CAP: usize = 8192;
+        while self.identity_history_order.len() > IDENTITY_HISTORY_CAP {
+            let Some((range, hash)) = self.identity_history_order.pop_front() else {
+                break;
+            };
+            if let Some(held) = self.identity_history.get_mut(&range) {
+                held.retain(|&(known, _)| known != hash);
+                if held.is_empty() {
+                    self.identity_history.remove(&range);
+                }
+            }
+        }
+    }
+
     pub(super) fn insert(&mut self, addr: u32, len: usize, bytes: Arc<[u8]>) {
         if self.bytes + bytes.len() > texture_snapshot_budget() {
             self.evict_textures_to_budget(bytes.len());
         }
-        if let Some(old) = self.entries.insert((addr, len), bytes.clone()) {
+        let range = (addr, len);
+        let old = self.entries.get(&range).cloned();
+        let old_id = self.pixel_ids.get(&range).copied().unwrap_or(0);
+        // THE IDENTITY IS A FUNCTION OF THE CONTENTS, NOT OF
+        // RESIDENCY. `insert` is reached when the bytes were
+        // proven to have CHANGED, were read for the first
+        // time, or were re-read after this cache evicted them
+        // - and the last of those is byte-identical to what
+        // was evicted whenever the guest did not write it.
+        // Minting a fresh identity there made every cache
+        // downstream (decode, GPU upload) treat held texels
+        // as new: on the phone, 94 misses a chain classified
+        // new, 96 MB re-uploaded and 93 evicted a chain, the
+        // GPU cache pinned at its cap, at about a frame a
+        // second. Contents this range held before reclaim
+        // their identity by hash; genuinely new contents
+        // mint, exactly as before. The hash is paid only
+        // where a return is possible - a range with a
+        // history, or one being replaced - never on a first
+        // read, and it runs over bytes this insert has just
+        // copied anyway.
+        let id = if old.as_deref() == Some(&bytes[..]) && old_id != 0 {
+            old_id
+        } else if old.is_some() || self.identity_history.contains_key(&range) {
+            if let Some(old) = &old {
+                self.record_identity(range, old, old_id);
+            }
+            let hash = snapshot_content_hash(&bytes);
+            match self
+                .identity_history
+                .get(&range)
+                .and_then(|held| held.iter().find(|&&(known, _)| known == hash))
+                .map(|&(_, id)| id)
+            {
+                Some(id) => {
+                    snapcounts::IDENTITY_RESTORED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    id
+                }
+                None => {
+                    let id = crate::capture::next_pixels_id();
+                    self.record_identity_hash(range, hash, id);
+                    id
+                }
+            }
+        } else {
+            crate::capture::next_pixels_id()
+        };
+        if let Some(old) = self.entries.insert(range, bytes.clone()) {
             self.bytes -= old.len();
         }
         // ESTABLISHING AN ENTRY IS USING IT, and stamping here rather than only in
@@ -2478,14 +2605,8 @@ impl TextureSnapshots {
         // picture, written by the ENGINE rather than read from the guest - reaches this function
         // without going through the read ladder, so without this line a picture would arrive
         // unstamped and be the FIRST thing the next eviction chose, every frame.
-        self.used.insert((addr, len), self.frame_seq);
-        // A NEW buffer is a new identity, and this is the only place one is established - see
-        // `BoundTexture::pixels_id`. `insert` is reached exactly when the bytes were proven to
-        // have CHANGED (or were read for the first time); the unchanged paths return the
-        // retained `Arc` without coming here, so an unchanged texture keeps its id and every
-        // cache keyed on it keeps hitting.
-        self.pixel_ids
-            .insert((addr, len), crate::capture::next_pixels_id());
+        self.used.insert(range, self.frame_seq);
+        self.pixel_ids.insert(range, id);
         self.bytes += bytes.len();
     }
 
@@ -2508,6 +2629,30 @@ impl TextureSnapshots {
     /// the palette's own bytes (`pal`, hashed; it is at most 1 KB and it can change under a
     /// texture that did not). Same inputs, same buffer, same id, and every cache keyed on that
     /// id keeps hitting.
+    /// The identity for expanding `src` through palette
+    /// `pal` at this range: the one minted last time those
+    /// exact inputs expanded, or a fresh one. Bounded like
+    /// [`Self::identity_history`].
+    pub(super) fn palette_identity(&mut self, addr: u32, len: usize, src: u64, pal: u64) -> u64 {
+        let key = (addr, len, src, pal);
+        if let Some(&id) = self.palette_identity_history.get(&key) {
+            snapcounts::IDENTITY_RESTORED
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return id;
+        }
+        let id = crate::capture::next_pixels_id();
+        self.palette_identity_history.insert(key, id);
+        self.palette_identity_order.push_back(key);
+        const PALETTE_IDENTITY_CAP: usize = 4096;
+        while self.palette_identity_order.len() > PALETTE_IDENTITY_CAP {
+            let Some(old) = self.palette_identity_order.pop_front() else {
+                break;
+            };
+            self.palette_identity_history.remove(&old);
+        }
+        id
+    }
+
     pub(super) fn expanded_palette(
         &self,
         addr: u32,
@@ -3159,5 +3304,72 @@ mod covered_window_tests {
         );
         assert_eq!(gaps(100, &[(0, 60), (60, 200)]), vec![]);
         assert_eq!(gaps(100, &[(20, 200)]), vec![(0, 20)]);
+    }
+}
+
+#[cfg(test)]
+mod identity_history_tests {
+    use super::*;
+
+    fn bytes(byte: u8) -> Arc<[u8]> {
+        Arc::from(vec![byte; 4096].into_boxed_slice())
+    }
+
+    #[test]
+    fn returning_contents_reclaim_their_identity() {
+        // A range whose contents cycle A -> B -> A (a streaming
+        // pool, or an evicted snapshot re-read unchanged) must
+        // hand back A's identity, or every downstream cache
+        // keyed on it treats the same texels as a new texture
+        // and re-decodes and re-uploads them every cycle.
+        let mut cache = TextureSnapshots::new();
+        cache.insert(0x8100_0000, 4096, bytes(1));
+        let first = cache.pixels_id(0x8100_0000, 4096);
+        assert_ne!(first, 0);
+        cache.insert(0x8100_0000, 4096, bytes(2));
+        let second = cache.pixels_id(0x8100_0000, 4096);
+        assert_ne!(second, first, "changed contents keep a new identity");
+        cache.insert(0x8100_0000, 4096, bytes(1));
+        assert_eq!(
+            cache.pixels_id(0x8100_0000, 4096),
+            first,
+            "returning contents reclaim their identity"
+        );
+        cache.insert(0x8100_0000, 4096, bytes(2));
+        assert_eq!(cache.pixels_id(0x8100_0000, 4096), second);
+        // The same bytes at another range are another texture:
+        // identity is per guest range, never content alone.
+        cache.insert(0x8200_0000, 4096, bytes(1));
+        assert_ne!(cache.pixels_id(0x8200_0000, 4096), first);
+    }
+
+    #[test]
+    fn an_evicted_snapshot_re_read_unchanged_reclaims_its_identity() {
+        // The cyclic working set past the snapshot budget:
+        // entries evict, the next frame re-reads the same
+        // guest bytes, and the identity must come back with
+        // them or the GPU cache re-uploads the set whole.
+        let mut cache = TextureSnapshots::new();
+        let mut ids = Vec::new();
+        for at in 0..4u32 {
+            cache.insert(0x8100_0000 + at * 0x10000, 4096, bytes(at as u8 + 1));
+            ids.push(cache.pixels_id(0x8100_0000 + at * 0x10000, 4096));
+        }
+        cache.begin_frame();
+        cache.evict_textures_to_budget(200 << 20);
+        assert!(cache.entries.is_empty(), "the set evicted whole");
+        for (at, id) in ids.iter().enumerate() {
+            cache.insert(
+                0x8100_0000 + at as u32 * 0x10000,
+                4096,
+                bytes(at as u8 + 1),
+            );
+            assert_eq!(cache.pixels_id(0x8100_0000 + at as u32 * 0x10000, 4096), *id);
+        }
+        // Changed contents after eviction mint fresh.
+        cache.begin_frame();
+        cache.evict_textures_to_budget(200 << 20);
+        cache.insert(0x8100_0000, 4096, bytes(99));
+        assert_ne!(cache.pixels_id(0x8100_0000, 4096), ids[0]);
     }
 }

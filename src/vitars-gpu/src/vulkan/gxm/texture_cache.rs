@@ -337,7 +337,26 @@ impl<T> TextureCache<T> {
     /// miss, never on a speculative lookup.
     pub(super) fn note_miss(&mut self, key: TextureCacheKey, source: &Texels) {
         let decode_id = source.decode_id();
-        if decode_id != 0 && self.evicted_unread.contains_key(&(key, decode_id)) {
+        // The same decode evicted under another key: known
+        // contents re-keyed by a sampler or upload-spelling
+        // change, not a never-seen texture. Charged against
+        // that eviction, once, like the exact case below -
+        // reading it as new hides key instability behind
+        // genuine streaming, which is how a chain of 94
+        // misses could read all-new beside 93 evictions.
+        let rekeyed = (decode_id != 0)
+            .then(|| {
+                self.evicted_unread
+                    .keys()
+                    .find(|&&(known, id)| id == decode_id && known != key)
+                    .copied()
+            })
+            .flatten();
+        if let Some(evicted_id) = rekeyed {
+            settle_count(&mut self.evicted_unread, &evicted_id);
+            *self.evicted_read.entry(evicted_id).or_default() += 1;
+            self.miss_reasons.key_changed += 1;
+        } else if decode_id != 0 && self.evicted_unread.contains_key(&(key, decode_id)) {
             // Counted once per eviction: the re-upload
             // retains it again, so a second charge would
             // blame the same eviction twice. The ring
@@ -945,5 +964,29 @@ mod tests {
         }
         assert_eq!(cache.bytes(), 96);
         assert_eq!(cache.evictions(), 0);
+    }
+    #[test]
+    fn a_decode_evicted_under_another_key_reads_as_rekeyed_not_new() {
+        // The same decode retained under one key, evicted, then
+        // asked for under another (a sampler or upload-spelling
+        // change re-keyed it): the miss is a re-keying of known
+        // contents, not a never-seen texture. Reading it as new
+        // hides key instability behind genuine streaming.
+        let mut cache = TextureCache::new(32);
+        let one = Texels::lazy_with_id(1, || vec![1; 16]);
+        let two = Texels::lazy_with_id(2, || vec![2; 16]);
+        let three = Texels::lazy_with_id(3, || vec![3; 16]);
+        cache.insert(key(1), 16, Some(one.clone()), 16, 1);
+        cache.insert(key(2), 16, Some(two), 16, 2);
+        cache.begin_chain();
+        cache.insert(key(3), 16, Some(three), 16, 3);
+        assert_eq!(cache.evictions(), 1);
+        let mut rekeyed = key(1);
+        rekeyed.levels = 3;
+        cache.note_miss(rekeyed, &one);
+        let reasons = cache.miss_reasons();
+        assert_eq!(reasons.key_changed, 1);
+        assert_eq!(reasons.never_seen, 0);
+        assert_eq!(reasons.evicted, 0);
     }
 }
