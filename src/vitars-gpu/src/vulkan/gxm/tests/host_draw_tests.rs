@@ -2289,6 +2289,21 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
     // allocation at the same declared extent.
     assert_eq!(sa_offsets[0].len(), 2);
     assert_eq!(sa_offsets[0][0], sa_offsets[0][1]);
+    // Arena families exact: geometry per draw (packed
+    // 48 + zero vertex 16 + indices 12), one SA bank,
+    // one depth block a draw, no windows, and the five
+    // families sum to the arena whole.
+    let sa_range = planned.draws[0]
+        .uniforms
+        .iter()
+        .find(|(set, binding, ..)| *set == 0 && *binding == 0)
+        .map(|(_, _, _, range, _)| *range)
+        .expect("vertex SA binding");
+    assert_eq!(planned.arena_bytes.geometry, 3 * 76);
+    assert_eq!(planned.arena_bytes.sa, sa_range);
+    assert_eq!(planned.arena_bytes.window, 0);
+    assert_eq!(planned.arena_bytes.depth, 3 * 112);
+    assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
     let shared_arena = planned.arena.len();
     drop(planned);
     // Distinct allocations of the same bytes place per draw:
@@ -2307,6 +2322,9 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
             &Vec::new(),
         )
         .expect("distinct SA scene plans");
+    assert_eq!(planned.arena_bytes.sa, 6 * sa_range);
+    assert_eq!(planned.arena_bytes.depth, 3 * 112);
+    assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
     assert!(
         planned.arena.len() > shared_arena,
         "distinct SA allocations deduped by content: {} vs {shared_arena}",

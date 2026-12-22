@@ -34,6 +34,7 @@ impl GxmSceneRenderer {
                 texture_misses: 0,
                 texture_upload_bytes: 0,
                 plan_split: PlanSplit::default(),
+                submit_split: SubmitSplit::default(),
                 pipe_stats: PipeStats::default(),
                 spirv_cache: Vec::new(),
                 render_passes: Vec::new(),
@@ -1044,6 +1045,7 @@ impl GxmSceneRenderer {
         let plan_split_before = self.state.plan_split;
         let pipe_before = self.state.pipe_stats;
         let submit_before = self.submit_time;
+        let submit_split_before = self.state.submit_split;
         let record_started = std::time::Instant::now();
         // The record split for the timing line: the two
         // buckets cover the loop whole, so their sum is the
@@ -1497,6 +1499,14 @@ impl GxmSceneRenderer {
                 retained_scans: self.state.retained.scans - retained_scans_before,
                 retained_held: self.state.retained.images.len() as u64,
                 submit: self.submit_time - submit_before,
+                submit_set_plan: self.state.submit_split.set_plan
+                    - submit_split_before.set_plan,
+                submit_alloc_update: self.state.submit_split.alloc_update
+                    - submit_split_before.alloc_update,
+                submit_arena_write: self.state.submit_split.arena_write
+                    - submit_split_before.arena_write,
+                submit_record: self.state.submit_split.record
+                    - submit_split_before.record,
                 pipelines_created: self.state.pipelines_created - created_before.0,
                 pipe_hits: self.state.pipe_stats.hits - pipe_before.hits,
                 pipe_misses: self.state.pipe_stats.misses - pipe_before.misses,

@@ -3130,6 +3130,53 @@ pub(super) struct PassIntent {
     pub(super) scale: u32,
 }
 
+/// Which family one arena placement belongs to, for the
+/// chain line's arena split.
+#[derive(Clone, Copy)]
+pub(super) enum ArenaFamily {
+    Geometry,
+    Sa,
+    Window,
+    Depth,
+}
+
+/// Arena bytes by family, alignment padding apart: the
+/// five sum to the arena's length exact, so the chain
+/// line names what the arena upload carries.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct ArenaBytes {
+    pub(super) geometry: u64,
+    pub(super) sa: u64,
+    pub(super) window: u64,
+    pub(super) depth: u64,
+    pub(super) pad: u64,
+}
+
+impl ArenaBytes {
+    pub(super) fn total(self) -> u64 {
+        self.geometry + self.sa + self.window + self.depth + self.pad
+    }
+
+    fn add(&mut self, family: ArenaFamily, bytes: u64) {
+        match family {
+            ArenaFamily::Geometry => self.geometry += bytes,
+            ArenaFamily::Sa => self.sa += bytes,
+            ArenaFamily::Window => self.window += bytes,
+            ArenaFamily::Depth => self.depth += bytes,
+        }
+    }
+}
+
+impl std::ops::AddAssign for ArenaBytes {
+    fn add_assign(&mut self, other: Self) {
+        self.geometry += other.geometry;
+        self.sa += other.sa;
+        self.window += other.window;
+        self.depth += other.depth;
+        self.pad += other.pad;
+    }
+}
+
 pub(super) struct PlannedScene {
     /// The raster extent: the guest extent times `scale`.
     pub(super) width: u32,
@@ -3253,8 +3300,40 @@ pub(super) struct PlannedScene {
     /// they did not write, for the chain timing line.
     pub(super) sa_dedup_hits: u64,
     pub(super) sa_dedup_bytes: u64,
+    /// This scene's arena bytes by family; see
+    /// [`ArenaBytes`]. Every placement counts through
+    /// [`PlannedScene::arena_reserve`], so the total is
+    /// the arena's length.
+    pub(super) arena_bytes: ArenaBytes,
     /// Texture staging bytes.
     pub(super) staging: Vec<u8>,
+}
+
+impl PlannedScene {
+    /// Reserve `len` zeroed arena bytes for `family` at
+    /// `align`, counting the bytes and the alignment
+    /// padding before them.
+    pub(super) fn arena_reserve(
+        &mut self,
+        family: ArenaFamily,
+        len: usize,
+        align: usize,
+    ) -> PlanResult<u64> {
+        let before = self.arena.len() as u64;
+        let offset = arena_reserve(&mut self.arena, len, align)?;
+        self.arena_bytes.pad += offset - before;
+        self.arena_bytes.add(family, len as u64);
+        Ok(offset)
+    }
+
+    /// Append `len` zeroed arena bytes for `family` with
+    /// no alignment gap: the zero vertex after packed
+    /// vertices, which must follow them exact.
+    pub(super) fn arena_append_zero(&mut self, family: ArenaFamily, len: usize) {
+        let tail = self.arena.len() + len;
+        self.arena.resize(tail, 0);
+        self.arena_bytes.add(family, len as u64);
+    }
 }
 
 /// The offscreen render passes for one depth format and sample
@@ -3299,6 +3378,19 @@ pub(super) struct PlanSplit {
     pub(super) pipeline: std::time::Duration,
     pub(super) geometry: std::time::Duration,
     pub(super) texture: std::time::Duration,
+}
+
+/// The four submit families timed inside `submit_scene`:
+/// descriptor set planning, descriptor allocation and
+/// update with their info and write lists, the arena
+/// upload copy, and command recording. Everything else
+/// submit does is the rest.
+#[derive(Clone, Copy, Default)]
+pub(super) struct SubmitSplit {
+    pub(super) set_plan: std::time::Duration,
+    pub(super) alloc_update: std::time::Duration,
+    pub(super) arena_write: std::time::Duration,
+    pub(super) record: std::time::Duration,
 }
 
 /// Guest pipeline lookups split by outcome and by where a
@@ -3359,6 +3451,9 @@ pub(super) struct GxmState {
     /// differenced per chain for the timing line. The
     /// scene-level rest is plan minus these three.
     pub(super) plan_split: PlanSplit,
+    /// Submit time split by family, cumulative and
+    /// differenced per chain for the timing line.
+    pub(super) submit_split: SubmitSplit,
     /// Guest pipeline lookup outcomes and miss costs, see
     /// [`PipeStats`].
     pub(super) pipe_stats: PipeStats,
@@ -3684,10 +3779,49 @@ mod tests {
             sa_banks: HashMap::new(),
             sa_dedup_hits: 0,
             sa_dedup_bytes: 0,
+            arena_bytes: ArenaBytes::default(),
             dynamic_clamped: HashMap::new(),
             staging: Vec::with_capacity(32),
         };
-        planned.arena.extend_from_slice(&[1, 2, 3]);
+        // Family placements count exact, padding apart:
+        // geometry 12 at 0, SA 16 aligned to 16 (pad 4),
+        // a zero tail of 8, window 20 at 40, depth 112
+        // aligned to 64 (pad 4).
+        assert_eq!(
+            planned
+                .arena_reserve(ArenaFamily::Geometry, 12, 4)
+                .expect("geometry"),
+            0
+        );
+        assert_eq!(
+            planned.arena_reserve(ArenaFamily::Sa, 16, 16).expect("sa"),
+            16
+        );
+        planned.arena_append_zero(ArenaFamily::Geometry, 8);
+        assert_eq!(
+            planned
+                .arena_reserve(ArenaFamily::Window, 20, 4)
+                .expect("window"),
+            40
+        );
+        assert_eq!(
+            planned
+                .arena_reserve(ArenaFamily::Depth, 112, 64)
+                .expect("depth"),
+            64
+        );
+        assert_eq!(
+            planned.arena_bytes,
+            ArenaBytes {
+                geometry: 20,
+                sa: 16,
+                window: 20,
+                depth: 112,
+                pad: 8,
+            }
+        );
+        assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
+        assert_eq!(planned.arena.len(), 176);
         planned.staging.extend_from_slice(&[4, 5]);
         planned
             .geometry

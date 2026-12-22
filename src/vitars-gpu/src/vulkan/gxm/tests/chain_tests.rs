@@ -2047,6 +2047,28 @@ fn the_host_draws_memory_windows_and_vertex_samplers() {
         gxp.vprog = mem_vertex_program().into();
         gxp.mem_windows = window([0.0, 1.0, 0.0, 1.0]);
     }
+    // The window block counts exact: header 16 + the
+    // captured 64, beside geometry 140 and depth 112.
+    let planned = renderer
+        .plan_scene(
+            &device,
+            &scene(vec![vertex_window.clone()]),
+            ColourStart::Clear([0.0; 4]),
+            PassIntent {
+                retain_depth_sample: false,
+                readback: true,
+                retain_colour: false,
+                adopt_colour: false,
+                scale: 1,
+            },
+            &Vec::new(),
+        )
+        .expect("vertex window scene plans");
+    assert_eq!(planned.arena_bytes.window, 80);
+    assert_eq!(planned.arena_bytes.geometry, 140);
+    assert_eq!(planned.arena_bytes.depth, 112);
+    assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
+    drop(planned);
     let pixels = drawn(
         renderer
             .draw_scene(&device, &scene(vec![vertex_window]), clear)

@@ -517,6 +517,13 @@ struct ChainTiming {
     retained_scans: u64,
     retained_held: u64,
     submit: std::time::Duration,
+    // The submit split inside `submit`: set planning,
+    // descriptor allocation and update, the arena copy
+    // and command recording.
+    submit_set_plan: std::time::Duration,
+    submit_alloc_update: std::time::Duration,
+    submit_arena_write: std::time::Duration,
+    submit_record: std::time::Duration,
     // Objects created inside the record loop, by family:
     // a steady chain creates none, so any of these
     // standing up names the cache that is churning.
@@ -556,7 +563,7 @@ struct ChainTiming {
     overlay_seeds: u64,
     sets: u64,
     writes: u64,
-    arena_bytes: u64,
+    arena_bytes: ArenaBytes,
     sa_dedup_hits: u64,
     sa_dedup_bytes: u64,
     vertex_hits: u64,

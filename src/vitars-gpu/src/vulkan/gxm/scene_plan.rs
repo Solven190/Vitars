@@ -700,6 +700,7 @@ impl GxmSceneRenderer {
             sa_banks: std::mem::take(&mut self.state.spares.sa_banks),
             sa_dedup_hits: 0,
             sa_dedup_bytes: 0,
+            arena_bytes: ArenaBytes::default(),
             staging: std::mem::take(&mut self.state.spares.staging),
         };
         // Texture images deduplicated by content identity plus every
@@ -1165,9 +1166,11 @@ impl GxmSceneRenderer {
                 {
                     *offset
                 } else {
-                    let offset = arena_push(&mut planned.arena, &packed, 16)?;
-                    let tail = planned.arena.len() + packed_stride as usize;
-                    planned.arena.resize(tail, 0);
+                    let offset =
+                        planned.arena_reserve(ArenaFamily::Geometry, packed.len(), 16)?;
+                    planned.arena[offset as usize..offset as usize + packed.len()]
+                        .copy_from_slice(&packed);
+                    planned.arena_append_zero(ArenaFamily::Geometry, packed_stride as usize);
                     planned.geometry.insert(
                         (packed.as_ptr() as usize, packed.len()),
                         (packed.clone(), offset),
@@ -1211,17 +1214,19 @@ impl GxmSceneRenderer {
                         layout,
                         built,
                     );
-                    let offset = arena_push(&mut planned.arena, &packed, 16)?;
-                    let tail = planned.arena.len() + packed_stride as usize;
-                    planned.arena.resize(tail, 0);
+                    let offset =
+                        planned.arena_reserve(ArenaFamily::Geometry, packed.len(), 16)?;
+                    planned.arena[offset as usize..offset as usize + packed.len()]
+                        .copy_from_slice(&packed);
+                    planned.arena_append_zero(ArenaFamily::Geometry, packed_stride as usize);
                     planned.geometry.insert(
                         (packed.as_ptr() as usize, packed.len()),
                         (packed.clone(), offset),
                     );
                     (None, offset, layout)
                 } else {
-                    let offset = arena_reserve(
-                        &mut planned.arena,
+                    let offset = planned.arena_reserve(
+                        ArenaFamily::Geometry,
                         packed_len + packed_stride as usize,
                         16,
                     )?;
@@ -1295,7 +1300,10 @@ impl GxmSceneRenderer {
                 {
                     *offset
                 } else {
-                    let offset = arena_push(&mut planned.arena, &indices, 4)?;
+                    let offset =
+                        planned.arena_reserve(ArenaFamily::Geometry, indices.len(), 4)?;
+                    planned.arena[offset as usize..offset as usize + indices.len()]
+                        .copy_from_slice(&indices);
                     planned.geometry.insert(
                         (indices.as_ptr() as usize, indices.len()),
                         (indices.clone(), offset),
@@ -1332,7 +1340,10 @@ impl GxmSceneRenderer {
                         built,
                         any_clamped,
                     );
-                    let offset = arena_push(&mut planned.arena, &indices, 4)?;
+                    let offset =
+                        planned.arena_reserve(ArenaFamily::Geometry, indices.len(), 4)?;
+                    planned.arena[offset as usize..offset as usize + indices.len()]
+                        .copy_from_slice(&indices);
                     planned.geometry.insert(
                         (indices.as_ptr() as usize, indices.len()),
                         (indices.clone(), offset),
@@ -1340,7 +1351,7 @@ impl GxmSceneRenderer {
                     (None, offset, any_clamped)
                 } else {
                     let offset =
-                        arena_reserve(&mut planned.arena, gxp.indices.len(), 4)?;
+                        planned.arena_reserve(ArenaFamily::Geometry, gxp.indices.len(), 4)?;
                     let any_clamped = clamp_indices_into(
                         &mut planned.arena
                             [offset as usize..offset as usize + gxp.indices.len()],
@@ -1387,7 +1398,7 @@ impl GxmSceneRenderer {
                     *offset
                 }
                 _ => {
-                    let offset = arena_reserve(&mut planned.arena, len, uniform_align)?;
+                    let offset = planned.arena_reserve(ArenaFamily::Sa, len, uniform_align)?;
                     let take = source.len().min(len);
                     planned.arena[offset as usize..offset as usize + take]
                         .copy_from_slice(&source[..take]);
@@ -1488,7 +1499,7 @@ impl GxmSceneRenderer {
             };
             // Pack straight into the arena reservation: no
             // intermediate block allocated and copied again.
-            let offset = arena_reserve(&mut planned.arena, window_plan.len, align)?;
+            let offset = planned.arena_reserve(ArenaFamily::Window, window_plan.len, align)?;
             pack_windows_into(
                 &window_plan,
                 spec,
@@ -1541,7 +1552,7 @@ impl GxmSceneRenderer {
             window[2],
         ];
         let depth_block_offset =
-            arena_reserve(&mut planned.arena, 28 * 4, uniform_align)?;
+            planned.arena_reserve(ArenaFamily::Depth, 28 * 4, uniform_align)?;
         for (index, word) in depth_words.into_iter().chain(tex_bias).enumerate() {
             let at = depth_block_offset as usize + index * 4;
             planned.arena[at..at + 4].copy_from_slice(&word.to_le_bytes());

@@ -316,7 +316,7 @@ pub(super) struct InFlight {
 pub(super) struct SceneStats {
     pub(super) sets: u64,
     pub(super) writes: u64,
-    pub(super) arena_bytes: u64,
+    pub(super) arena_bytes: ArenaBytes,
     pub(super) sa_dedup_hits: u64,
     pub(super) sa_dedup_bytes: u64,
 }
@@ -433,6 +433,7 @@ impl GxmSceneRenderer {
             device: d.clone(),
             image: None,
         };
+        let set_plan_started = std::time::Instant::now();
         // The scene's descriptor sets planned whole: shared
         // per pipeline where dynamic offsets carry them,
         // texture sets deduplicated, counts exact for the
@@ -456,6 +457,7 @@ impl GxmSceneRenderer {
             })
             .collect();
         let set_plan = plan_scene_sets(&bindings, planned.dest_input, planned.arena.len() as u64);
+        let set_plan_time = set_plan_started.elapsed();
         // The fixed resources come from the pool when a set of
         // this exact shape already drew whole, and are created
         // whole otherwise; either way they are this scene's
@@ -774,9 +776,11 @@ impl GxmSceneRenderer {
             // with the pooled one.
             res.direct_framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
         }
+        let arena_write_started = std::time::Instant::now();
         if !planned.arena.is_empty() {
             write_mapped(res.mapped[0], 0, &planned.arena);
         }
+        let arena_write_time = arena_write_started.elapsed();
         // Texture staging first, then the composition seed: the
         // record step copies it from this offset into the colour
         // target before the load pass begins.
@@ -977,6 +981,8 @@ impl GxmSceneRenderer {
         // one call and written in one update. Layout order:
         // sets 0, 1 and 3 a group, one a deduplicated
         // texture set, one a conversion, one the seed.
+        let mut alloc_update_time = std::time::Duration::ZERO;
+        let alloc_started = std::time::Instant::now();
         let convert_count = planned
             .textures
             .iter()
@@ -1049,8 +1055,10 @@ impl GxmSceneRenderer {
                 ]
             })
             .collect();
+        alloc_update_time += alloc_started.elapsed();
         let mut convert_sets: Vec<Option<(vk::DescriptorSet, vk::Framebuffer)>> =
             Vec::with_capacity(planned.textures.len());
+        let infos_started = std::time::Instant::now();
         // Infos first, whole, so the writes below can borrow
         // them without a reallocation moving what they name;
         // capacities are the plan's own counts, so no vec
@@ -1086,6 +1094,7 @@ impl GxmSceneRenderer {
                 );
             }
         }
+        alloc_update_time += infos_started.elapsed();
         // The destination binding: the copied attachment on
         // the split path, the colour attachment itself in
         // its general layout on the input-attachment path.
@@ -1249,6 +1258,7 @@ impl GxmSceneRenderer {
         let expand_info = vk::DescriptorImageInfo::default()
             .image_view(res.msaa_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let writes_started = std::time::Instant::now();
         let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(
             set_plan.writes as usize
                 + convert_writes.len()
@@ -1336,6 +1346,8 @@ impl GxmSceneRenderer {
             unsafe { d.update_descriptor_sets(&writes, &[]) };
         }
 
+        alloc_update_time += writes_started.elapsed();
+        let record_started = std::time::Instant::now();
         let command_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(res.command_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
@@ -1411,6 +1423,11 @@ impl GxmSceneRenderer {
         );
         // SAFETY: recording continues on the live command buffer.
         unsafe { d.end_command_buffer(command) }?;
+        let record_time = record_started.elapsed();
+        self.state.submit_split.set_plan += set_plan_time;
+        self.state.submit_split.alloc_update += alloc_update_time;
+        self.state.submit_split.arena_write += arena_write_time;
+        self.state.submit_split.record += record_time;
 
         // Recording only: the caller submits through
         // `flush_flights` in pass order, so queue order - and
@@ -1422,10 +1439,11 @@ impl GxmSceneRenderer {
             .as_ref()
             .map(|image| image.reference(planned.guest_format))
             .or(adopted_colour);
+        debug_assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
         let stats = SceneStats {
             sets: sets.len() as u64,
             writes: writes.len() as u64,
-            arena_bytes: planned.arena.len() as u64,
+            arena_bytes: planned.arena_bytes,
             sa_dedup_hits: planned.sa_dedup_hits,
             sa_dedup_bytes: planned.sa_dedup_bytes,
         };
