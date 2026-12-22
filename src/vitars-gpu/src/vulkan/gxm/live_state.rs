@@ -285,6 +285,9 @@ impl GxmSceneRenderer {
                 }
             }
             self.state.pipelines = survivors;
+            // The survivors renumber, so every held draw
+            // state's pipeline index is stale whole.
+            self.state.draw_states.clear();
             self.state.pipeline_index.clear();
             for (index, pipeline) in self.state.pipelines.iter().enumerate() {
                 self.state

@@ -228,12 +228,14 @@ fn draw_state_key_names_every_field_plan_reads() {
     }
 }
 
-/// A repeated draw state in one scene hits the
-/// draw-state cache and selects the same pipeline; a
-/// draw differing in one state field misses, selects
-/// its own pipeline where the field is pipeline state,
-/// and spells its own viewport or scissor where it is
-/// not. The next scene starts cleared. Hosts without
+/// A repeated draw state hits the draw-state cache
+/// and selects the same pipeline, in one scene and
+/// across scenes: the cache holds across frames, so
+/// the next scene's base draw hits the entry the
+/// first scene spelled. A draw differing in one state
+/// field misses, selects its own pipeline where the
+/// field is pipeline state, and spells its own
+/// viewport or scissor where it is not. Hosts without
 /// Vulkan skip, unless the gate requires it.
 #[test]
 fn repeated_draw_state_hits_and_variants_miss() {
@@ -312,8 +314,8 @@ fn repeated_draw_state_hits_and_variants_miss() {
                 renderer.state.draw_state_hits - before.0,
                 renderer.state.draw_state_misses - before.1,
             ),
-            (1, 2),
-            "{name} misses beside the base"
+            (2, 1),
+            "{name} misses beside the held base"
         );
         assert_ne!(
             planned.draws[0].pipeline, planned.draws[1].pipeline,
@@ -338,8 +340,8 @@ fn repeated_draw_state_hits_and_variants_miss() {
             renderer.state.draw_state_hits - before.0,
             renderer.state.draw_state_misses - before.1,
         ),
-        (1, 2),
-        "viewport variant misses"
+        (2, 1),
+        "viewport variant misses beside the held base"
     );
     assert_eq!(planned.draws[0].pipeline, planned.draws[1].pipeline);
     assert_ne!(planned.draws[0].viewport.width, planned.draws[1].viewport.width);
@@ -358,10 +360,53 @@ fn repeated_draw_state_hits_and_variants_miss() {
             renderer.state.draw_state_hits - before.0,
             renderer.state.draw_state_misses - before.1,
         ),
-        (1, 2),
-        "region clip variant misses"
+        (2, 1),
+        "region clip variant misses beside the held base"
     );
     assert_eq!(planned.draws[0].pipeline, planned.draws[1].pipeline);
     assert_ne!(planned.draws[0].scissor.extent.width, planned.draws[1].scissor.extent.width);
     assert_eq!(planned.draws[0].scissor.extent.width, planned.draws[2].scissor.extent.width);
+}
+
+/// Held draw states stand across scenes under the
+/// device and emission epoch they were spelled on,
+/// and drop whole where either moves: an arm flip or
+/// another device must never answer from an entry
+/// planned under the old spelling.
+#[test]
+fn draw_state_cache_restamps_on_device_or_epoch_move() {
+    let base = draw([1.0, 0.0, 0.0, 1.0]);
+    let gxp = base.gxp.as_ref().expect("gxp");
+    let linked = vitars_shader::link_programs_memo_arc(
+        &gxp.vprog,
+        &gxp.fprog,
+        vitars_shader::LinkOptions::default(),
+    )
+    .expect("base pair links");
+    let mut cache = DrawStateCache::default();
+    cache.restamp(11, 3);
+    cache.insert(DrawStateEntry {
+        key: key_of(&base),
+        dual_source: false,
+        dual_possible: false,
+        state: PlannedDrawState {
+            pipeline: 7,
+            linked,
+            guest_attrs: Vec::new(),
+            layout_key: Vec::new(),
+            packed_stride: 16,
+            pair_key: 0,
+            viewport: None,
+            stencil_refs: (0, 0),
+            viewport_enabled: true,
+            needs_dest: false,
+            depth_head: [0; 12],
+        },
+    });
+    cache.restamp(11, 3);
+    assert_eq!(cache.entries.len(), 1, "same device and epoch stands");
+    cache.restamp(11, 4);
+    assert!(cache.entries.is_empty(), "an epoch move drops the entries");
+    cache.restamp(12, 4);
+    assert_eq!((cache.device, cache.epoch), (12, 4));
 }

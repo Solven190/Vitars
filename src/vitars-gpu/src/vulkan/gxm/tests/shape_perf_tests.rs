@@ -515,7 +515,10 @@ fn descriptor_row_judgements_match_collected_rows() {
 /// rotating a scene (solid/textured programs, blend,
 /// depth, stencil, cull, viewport and region clip), a
 /// distinct SA bank and geometry allocation a draw as
-/// the capture hands them. Ignored: a bench, run
+/// the capture hands them. The draw-state cache holds
+/// across scenes and frames, so a warmed chain plans
+/// every state from it and the rest is what a steady
+/// frame still pays per draw. Ignored: a bench, run
 /// explicitly, median of the plan split a chain; the
 /// rest is plan minus pipeline, geometry and texture,
 /// as the chain timing line spells it.
@@ -626,8 +629,8 @@ fn bench_measured_chain_plan_rest() {
                 renderer.state.draw_state_hits - before.6,
                 renderer.state.draw_state_misses - before.7,
             ),
-            (232, 64),
-            "eight states a scene, the rest repeat"
+            (296, 0),
+            "warmed states hit across scenes and frames"
         );
         let (plan, pipe, geom, tex) = (
             renderer.plan_time - before.0,

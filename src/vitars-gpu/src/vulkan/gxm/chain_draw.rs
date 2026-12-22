@@ -36,6 +36,7 @@ impl GxmSceneRenderer {
                 plan_split: PlanSplit::default(),
                 draw_state_hits: 0,
                 draw_state_misses: 0,
+                draw_states: DrawStateCache::default(),
                 submit_split: SubmitSplit::default(),
                 set_plan_spares: SetPlanSpares::default(),
                 submit_spares: SubmitSpares::default(),

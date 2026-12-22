@@ -710,9 +710,6 @@ pub(super) struct PlanSpares {
     /// after planning so their maps refill instead of
     /// reallocating a scene.
     pub(super) dedup: TextureDedup,
-    /// The scene draw-state cache, returned cleared
-    /// after planning with the dedup indexes.
-    pub(super) draw_state: DrawStateCache,
 }
 
 impl PlanSpares {
@@ -1060,10 +1057,14 @@ pub(super) struct DrawStateScene {
 /// proves it false without re-asking, while a planned
 /// fragment's gates are read and compared per draw.
 /// Emission arms and the destination-blend knob are
-/// read inside the link the miss ran; the cache lives
-/// for one `plan_scene` call, under which neither can
-/// move, and the next scene plans against a cleared
-/// cache whatever they then say.
+/// read inside the link the miss ran, so the cache
+/// holds its entries only under the emission epoch
+/// they were spelled in: a host setter moving an arm
+/// bumps the epoch and the next scene drops the
+/// entries whole. The pipeline index an entry names
+/// stands while the pipeline cache only grows; its
+/// chain-begin eviction renumbers the survivors, so
+/// that eviction drops these entries with it.
 pub(super) struct DrawStateKey {
     pub(super) vprog: Arc<[u8]>,
     pub(super) fprog: Arc<[u8]>,
@@ -1119,9 +1120,10 @@ impl DrawStateKey {
 
     /// The bucket this key indexes under: equal keys
     /// share a bucket, and the bucket's candidates still
-    /// prove equality whole. The scene half is constant
-    /// across the cache's one scene, so it is compared
-    /// but not hashed; an empty patched-against program
+    /// prove equality whole. The scene half hashes with
+    /// the rest, so one state's entries under two scene
+    /// shapes bucket apart instead of scanning each
+    /// other a draw; an empty patched-against program
     /// spells no patched link whatever allocation
     /// carries the emptiness, so it hashes and compares
     /// as none. Small fields pack into whole words
@@ -1129,6 +1131,7 @@ impl DrawStateKey {
     /// a field cost more than the lookup it feeds.
     pub(super) fn index_hash(&self) -> u64 {
         draw_state_hash(
+            self.scene,
             (self.vprog.as_ptr() as u64, self.vprog.len()),
             (self.fprog.as_ptr() as u64, self.fprog.len()),
             (self.patched.as_ptr() as u64, self.patched.len()),
@@ -1153,8 +1156,9 @@ impl DrawStateKey {
 
     /// The bucket a draw indexes under, without owning
     /// its key: a hit clones no program allocation.
-    pub(super) fn hash_of(draw: &GxmDraw, gxp: &GxpRecompile) -> u64 {
+    pub(super) fn hash_of(draw: &GxmDraw, gxp: &GxpRecompile, scene: DrawStateScene) -> u64 {
         draw_state_hash(
+            scene,
             (gxp.vprog.as_ptr() as u64, gxp.vprog.len()),
             (gxp.fprog.as_ptr() as u64, gxp.fprog.len()),
             (
@@ -1229,6 +1233,7 @@ impl DrawStateKey {
 /// [`DrawStateKey::index_hash`].
 #[allow(clippy::too_many_arguments)]
 fn draw_state_hash(
+    scene: DrawStateScene,
     vprog: (u64, usize),
     fprog: (u64, usize),
     patched: (u64, usize),
@@ -1291,6 +1296,28 @@ fn draw_state_hash(
         mem_window_counts[0] as u32,
     ));
     mix(mem_window_counts[1] as u64);
+    mix(scene.render_pass);
+    mix(pair(scene.width, scene.height));
+    mix(pair(scene.samples, scene.scale));
+    mix(pair(scene.depth_min_bits, scene.depth_scale_bits));
+    mix(pair(
+        scene.colour as u32,
+        scene.depth_format.as_raw() as u32,
+    ));
+    mix(pair(scene.colour_features, scene.limits[0]));
+    mix(u64::from_le_bytes([
+        u8::from(scene.alpha_single),
+        u8::from(scene.depth_only),
+        u8::from(scene.dest_input),
+        u8::from(scene.dual_src_blend),
+        u8::from(scene.depth_clamp),
+        u8::from(scene.shader_float16),
+        u8::from(scene.sample_rate_shading),
+        0,
+    ]));
+    for words in scene.limits[1..].chunks_exact(2) {
+        mix(pair(words[0], words[1]));
+    }
     hash
 }
 
@@ -1348,7 +1375,7 @@ impl PartialEq for DrawStateKey {
     }
 }
 
-/// What one draw state planned to, held for the scene:
+/// What one draw state planned to, held across scenes:
 /// the pipeline it selected, the linked module its
 /// uniforms and textures bind through, the guest
 /// attribute and layout lists its geometry repacks
@@ -1379,20 +1406,46 @@ pub(super) struct DrawStateEntry {
     pub(super) state: PlannedDrawState,
 }
 
-/// One scene's draw states by key bucket, cleared at
-/// the scene's end and recycled through the plan
-/// spares: a steady scene refills the same maps
-/// instead of allocating its own.
+/// The most draw states held across scenes: past it
+/// the cache clears whole, as the pair-key memo does,
+/// so a title cycling states cannot pin every program
+/// allocation it ever named. A steady chain names far
+/// fewer - its scenes' distinct states, once.
+pub(super) const DRAW_STATE_CAP: usize = 2048;
+
+/// Draw states by key bucket, held across scenes and
+/// frames: a chain's scenes repeat their states every
+/// frame, and re-planning each scene's distinct states
+/// a frame was the largest plan cost left. Entries
+/// stand only under the device and emission epoch
+/// they were spelled on; either moving clears them
+/// whole at the next scene, as does the pipeline
+/// eviction that renumbers the indices they name.
 #[derive(Default)]
 pub(super) struct DrawStateCache {
     pub(super) entries: Vec<DrawStateEntry>,
     pub(super) index: HashMap<u64, Vec<usize>, std::hash::BuildHasherDefault<DrawStateHasher>>,
+    /// The device handle and emission epoch the entries
+    /// were spelled under; zero names none yet.
+    pub(super) device: u64,
+    pub(super) epoch: u64,
 }
 
 impl DrawStateCache {
     pub(super) fn clear(&mut self) {
         self.entries.clear();
         self.index.clear();
+    }
+
+    /// Drop the entries where the device or the
+    /// emission epoch moved since they were spelled,
+    /// and stamp the cache with the standing pair.
+    pub(super) fn restamp(&mut self, device: u64, epoch: u64) {
+        if self.device != device || self.epoch != epoch {
+            self.clear();
+            self.device = device;
+            self.epoch = epoch;
+        }
     }
 
     /// The entries whose bucket `key` names; each still
@@ -1403,6 +1456,9 @@ impl DrawStateCache {
     }
 
     pub(super) fn insert(&mut self, entry: DrawStateEntry) {
+        if self.entries.len() >= DRAW_STATE_CAP {
+            self.clear();
+        }
         let hash = entry.key.index_hash();
         self.index.entry(hash).or_default().push(self.entries.len());
         self.entries.push(entry);
@@ -4128,6 +4184,9 @@ pub(super) struct GxmState {
     /// selection a miss ran whole.
     pub(super) draw_state_hits: u64,
     pub(super) draw_state_misses: u64,
+    /// Planned draw states held across scenes and
+    /// frames, see [`DrawStateCache`].
+    pub(super) draw_states: DrawStateCache,
     /// Submit time split by family, cumulative and
     /// differenced per chain for the timing line.
     pub(super) submit_split: SubmitSplit,

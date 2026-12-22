@@ -2452,7 +2452,14 @@ pub fn set_arm(name: &str, value: &str) {
         return;
     }
     let v: &'static str = Box::leak(value.trim().to_string().into_boxed_str());
-    arms().lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), v);
+    let moved = arms()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(name.to_string(), v)
+        != Some(v);
+    if moved {
+        crate::bump_emission_epoch();
+    }
 }
 
 /// WHICH EMISSION ARMS THIS RUN IS ON, FOR THE DIAGNOSTIC TO SAY OUT LOUD.

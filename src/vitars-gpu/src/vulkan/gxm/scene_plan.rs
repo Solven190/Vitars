@@ -878,14 +878,23 @@ impl GxmSceneRenderer {
                 limits.max_descriptor_set_uniform_buffers,
             ],
         };
-        let mut draw_state = std::mem::take(&mut self.state.spares.draw_state);
-
+        // Held across scenes and frames: the states this
+        // scene repeats from the last frame answer whole
+        // instead of re-running the link, layout and
+        // pipeline selection a scene. A moved device or
+        // emission epoch drops the entries first.
+        let mut draw_state = std::mem::take(&mut self.state.draw_states);
+        draw_state.restamp(
+            device.handle().handle().as_raw(),
+            vitars_shader::emission_epoch(),
+        );
         let mut drawn = DrawnRects::default();
+        let mut planned_result = Ok(());
         for (draw_index, draw) in scene.draws.iter().enumerate() {
             if skipped(draw) {
                 continue;
             }
-            let Some(planned_draw) = self.plan_draw(
+            match self.plan_draw(
                 device,
                 scene,
                 target,
@@ -902,15 +911,25 @@ impl GxmSceneRenderer {
                 &drawn,
                 state_scene,
                 &mut draw_state,
-            )?
-            else {
+            ) {
+                Ok(Some(planned_draw)) => {
+                    planned.draws.push(planned_draw);
+                    drawn.push_draw(draw, target.width, target.height);
+                }
                 // No whole primitive: the draw paints
                 // nothing and marks no drawn rect.
-                continue;
-            };
-            planned.draws.push(planned_draw);
-            drawn.push_draw(draw, target.width, target.height);
+                Ok(None) => {}
+                Err(error) => {
+                    planned_result = Err(error);
+                    break;
+                }
+            }
         }
+        // The entries spelled before a refusal are whole
+        // successes and stand for the next scene either
+        // way; only the scene's plan is refused.
+        self.state.draw_states = draw_state;
+        planned_result?;
         // The clip verdict is measured only once the whole scene has
         // planned, so a refused scene neither measures nor settles a
         // verdict. Each draw's depth block was laid out with the
@@ -934,8 +953,6 @@ impl GxmSceneRenderer {
         }
         dedup.clear();
         self.state.spares.dedup = dedup;
-        draw_state.clear();
-        self.state.spares.draw_state = draw_state;
         Ok(planned)
     }
 
@@ -1000,7 +1017,7 @@ impl GxmSceneRenderer {
         // plan and read from the gate bytes otherwise.
         let mut dual_source = None;
         let mut hit = None;
-        for &candidate in draw_state.candidates(DrawStateKey::hash_of(draw, gxp)) {
+        for &candidate in draw_state.candidates(DrawStateKey::hash_of(draw, gxp, state_scene)) {
             let entry = &draw_state.entries[candidate];
             if !entry.key.matches(draw, gxp, state_scene) {
                 continue;
@@ -1717,8 +1734,9 @@ impl GxmSceneRenderer {
     /// Plan one draw state whole, on a cache miss:
     /// every gate, the link, the attribute and sampler
     /// lists and pipeline selection, in the order they
-    /// always ran, then hold the result in the scene's
-    /// draw-state cache for the next draw of the state.
+    /// always ran, then hold the result in the
+    /// draw-state cache for the next draw of the state,
+    /// in this scene or a later frame's.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn plan_draw_state(
         &mut self,

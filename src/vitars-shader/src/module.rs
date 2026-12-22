@@ -809,7 +809,9 @@ pub fn index_register_scale() -> i32 {
 
 /// Set by the renderer from `VITARS_GXP_DEST_BLEND`. See [`DEST_BLEND_LOWERING`].
 pub fn set_dest_blend_lowering(forms: u32) {
-    DEST_BLEND_LOWERING.store(forms, core::sync::atomic::Ordering::Relaxed);
+    if DEST_BLEND_LOWERING.swap(forms, core::sync::atomic::Ordering::Relaxed) != forms {
+        crate::bump_emission_epoch();
+    }
 }
 
 fn form_enabled(bit: u32) -> bool {
@@ -829,7 +831,9 @@ static DEST_COLOR_READ: core::sync::atomic::AtomicBool = core::sync::atomic::Ato
 
 /// Set by the renderer from `VITARS_GXP_DEST`. See [`DEST_COLOR_READ`].
 pub fn set_dest_color_read(on: bool) {
-    DEST_COLOR_READ.store(on, core::sync::atomic::Ordering::Relaxed);
+    if DEST_COLOR_READ.swap(on, core::sync::atomic::Ordering::Relaxed) != on {
+        crate::bump_emission_epoch();
+    }
 }
 
 /// Whether a destination-reading program that is LINEAR in the destination may be lowered to a
@@ -840,7 +844,9 @@ static DUAL_SOURCE_BLEND: core::sync::atomic::AtomicBool = core::sync::atomic::A
 
 /// Set by the renderer once it knows the device. See [`DUAL_SOURCE_BLEND`].
 pub fn set_dual_source_blend(on: bool) {
-    DUAL_SOURCE_BLEND.store(on, core::sync::atomic::Ordering::Relaxed);
+    if DUAL_SOURCE_BLEND.swap(on, core::sync::atomic::Ordering::Relaxed) != on {
+        crate::bump_emission_epoch();
+    }
 }
 
 /// One coefficient that GATES a cross-channel destination term: a 2- or 4-byte value the

@@ -975,7 +975,9 @@ pub(super) static NATIVE_F16: core::sync::atomic::AtomicBool = core::sync::atomi
 
 /// Set by the renderer once it knows the device. See [`NATIVE_F16`].
 pub fn set_native_f16(on: bool) {
-    NATIVE_F16.store(on, core::sync::atomic::Ordering::Relaxed);
+    if NATIVE_F16.swap(on, core::sync::atomic::Ordering::Relaxed) != on {
+        crate::bump_emission_epoch();
+    }
 }
 
 /// Whether the preamble will use the native narrowing. See [`NATIVE_F16`].

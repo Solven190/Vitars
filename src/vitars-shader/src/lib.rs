@@ -40,6 +40,30 @@ pub use module::{
     VertexBindingPlan, VertexModule,
 };
 
+/// The emission epoch: bumped whenever a host setter
+/// moves an emission arm - [`link::set_arm`], the
+/// destination-blend and destination-read lowerings,
+/// dual-source blending, native f16 - so a cache of
+/// linked or planned state can tell its entries were
+/// spelled under arms that no longer stand and drop
+/// them whole instead of answering from them. Arms
+/// read from the environment are remembered at first
+/// read and never move under a running process, so
+/// they need no bump.
+static EMISSION_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The current [`EMISSION_EPOCH`].
+pub fn emission_epoch() -> u64 {
+    EMISSION_EPOCH.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Move the emission epoch: an arm setter changed its
+/// value, so state planned under the old spelling is
+/// stale whole.
+pub(crate) fn bump_emission_epoch() {
+    EMISSION_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// The maximum number of `@location` varying outputs a recompiled vertex module may declare.
 /// WebGPU guarantees at least 16 inter-stage variables; a vertex program that needs more than
 /// this is rejected (hard-fail) rather than emitting a module that would fail pipeline creation.
