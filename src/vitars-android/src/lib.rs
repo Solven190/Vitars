@@ -236,7 +236,8 @@ enum PresentMode {
     /// is on the panel, and a job in flight must not be joined.
     MidFrame,
     /// One eligible-scene flip on the Vulkan backend: join the
-    /// previous job, finish and plan at the head, enqueue.
+    /// previous job, land owed and plan at the head, enqueue;
+    /// the job finishes the held chain at its start.
     Pipeline,
     /// Everything else drains the job first and presents here:
     /// knob off, wgpu, CPU frame, retained flip, a flip backlog
@@ -1839,7 +1840,8 @@ fn sync_present_tail(
 /// Why a pipeline head aborted into the synchronous path.
 enum HeadAbort {
     /// Present the taken frame through wgpu: the previous job
-    /// failed, its held finish failed, or the backend is broken.
+    /// failed - its held finish included - or the backend is
+    /// broken.
     Fallback { taken: TakenFrame, why: String },
     /// Present the taken frame synchronously on Vulkan: it turned
     /// out retained (a flip whose scenes are still pending).
@@ -1849,9 +1851,12 @@ enum HeadAbort {
 }
 
 /// The head's serial preparation, guest stopped: note the join,
-/// land held and owed writebacks, take the frame and fingerprint
-/// its writeback baselines. Timed by the caller as `head`: this
-/// work never overlaps the guest, so the frame timing charges it
+/// land the owed writebacks, take the frame and fingerprint its
+/// writeback baselines. The held chain is not finished here -
+/// the job finishes it at its start, overlapped with the guest
+/// frame this head releases, so its fence drain leaves the
+/// serial head. Timed by the caller as `head`: this work never
+/// overlaps the guest, so the frame timing charges it
 /// separately from the job it enqueues.
 fn prepare_head(
     ret: &mut Returned,
@@ -1882,22 +1887,25 @@ fn prepare_head(
             .unwrap_or_else(|e| e.into_inner())
             .write_guest(addr, bytes)
     };
-    // Held and owed writebacks land first, at the same
-    // guest time the synchronous present lands them, even
-    // when the job that held them failed its picture.
-    let finish = gfx.finish_held_result(&mut read_guest, &mut write_guest);
+    // Owed writebacks land first, even when the job that
+    // stashed them failed its picture; the held chain stays
+    // held for the next job to finish at its start. Landing
+    // refreshes the held chain's baselines where a landing
+    // covers their rows, so its own writeback is not dropped at
+    // the head after for our landing under it.
+    let landed = gfx.land_owed_result(&mut read_guest, &mut write_guest);
     if let Some(JobOutcome::Failed(why)) = outcome {
-        if let Err(finish_why) = finish {
+        if let Err(land_why) = landed {
             tracing::warn!(
                 target: "vitars::android",
-                "held chain finish failed after a failed pipelined \
-                 present ({finish_why})"
+                "owed writeback landing failed after a failed \
+                 pipelined present ({land_why})"
             );
         }
         log_job_outcome(Some(JobOutcome::Failed(why.clone())));
         return HeadStep::Abort(HeadAbort::Fallback { taken, why });
     }
-    if let Err(why) = finish {
+    if let Err(why) = landed {
         return HeadStep::Abort(HeadAbort::Fallback { taken, why });
     }
     if let Some(why) = gfx.pipe_broken() {
@@ -1907,17 +1915,21 @@ fn prepare_head(
         return HeadStep::Abort(HeadAbort::Sync { taken });
     }
     // Baselines fingerprint before the guest resumes, after
-    // the held writebacks landed: the order the synchronous
-    // present plans in.
+    // the owed writebacks landed. The held chain's pixels
+    // have not landed yet - they land at the next head,
+    // refreshing this plan's baselines where it covers them
+    // there - so a same-address probe keeps landing frame
+    // after frame instead of dropping its own predecessor.
     let plans = gfx.plan_held_writebacks(&taken.scenes, &mut read_guest);
     gfx.note_pipeline_enqueue();
     HeadStep::Enqueue((taken, plans))
 }
 
 /// One pipelined present head, guest stopped: join the previous
-/// job, land its held and owed writebacks, fingerprint this
-/// frame's writeback baselines, enqueue the job and return so the
-/// guest resumes while it builds, records, submits and presents.
+/// job, land its owed writebacks, fingerprint this frame's
+/// writeback baselines, enqueue the job and return so the guest
+/// resumes while it finishes the held chain, builds, records,
+/// submits and presents.
 #[allow(clippy::too_many_arguments)]
 fn present_pipelined_head(
     mut pipe: PresentPipe<Returned>,
@@ -1930,7 +1942,7 @@ fn present_pipelined_head(
     height: u32,
 ) -> jboolean {
     let prepare_sched = sched.clone();
-    // A panic in preparation (the held finish, the take) loses
+    // A panic in preparation (the owed landing, the take) loses
     // the backend with the state; contain it here so the meta
     // clears and the next present rebuilds, as a job panic does.
     let result = catch_unwind(AssertUnwindSafe(|| {

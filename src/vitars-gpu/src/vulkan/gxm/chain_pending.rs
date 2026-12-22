@@ -6,7 +6,10 @@
 //! the commit that records the standing images. Holding
 //! that tail until the next present lets the GPU run this
 //! chain while the guest builds the next frame, instead of
-//! the CPU waiting the drain serially after recording. The
+//! the CPU waiting the drain serially after recording.
+//! Pipelined, the caller finishes it at the next present
+//! job's start, overlapped with the guest frame after that,
+//! so the drain leaves the serial present head too. The
 //! present quad samples the predicted final image queued
 //! behind the chain on the same queue, so the picture is
 //! exact before the fence is ever waited.
@@ -18,10 +21,11 @@
 //! already queued in the pass that painted it, so the
 //! bytes harvest at the deferred finish with no extra
 //! fence, and the caller writes them back to guest memory
-//! then - one frame late, so a guest reading the target
-//! during the intervening frame sees the previous frame's
-//! bytes, as it would from a GPU write it never
-//! synchronised with. The writeback's own ownership
+//! then - synchronously at that finish, or pipelined at
+//! the present head after it, two heads after submission,
+//! so a guest reading the target during the intervening
+//! frames sees an earlier frame's bytes, as it would from
+//! a GPU write it never synchronised with. The writeback's own ownership
 //! guards drop the write if the guest recycled the
 //! memory meanwhile. A depth writeback still refuses:
 //! its copy is not queued at submission, so deferring it

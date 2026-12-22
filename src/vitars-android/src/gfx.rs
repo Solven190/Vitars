@@ -892,11 +892,13 @@ impl Gfx {
         }
     }
 
-    /// The pipeline head's guest-touching work, first half: finish
-    /// the held chain and land every owed writeback, at the same
-    /// guest time the synchronous present lands them. The present
-    /// wait the finish owes the next submit is remembered for the
-    /// job, which waits after building.
+    /// Finish the held chain and land every owed writeback with
+    /// guest access at hand: the drain, LoadExec and window-change
+    /// paths, where no job follows to finish it. The pipeline head
+    /// no longer runs this - the job finishes the held chain at
+    /// its start, overlapped with the guest, and the head lands
+    /// only what that finish stashed owed. The present wait the
+    /// finish owes the next submit is remembered for it.
     pub fn finish_held_result(
         &mut self,
         read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
@@ -909,15 +911,36 @@ impl Gfx {
         Ok(())
     }
 
+    /// The pipeline head's guest-touching work, first half: land
+    /// the writebacks the previous job stashed owed when it
+    /// finished the held chain at its start, guest stopped, and
+    /// refresh the still-held chain's baselines where a
+    /// landing covers their fingerprinted rows. The held
+    /// chain itself is not finished here: its fence drain
+    /// runs at the next job's
+    /// start, overlapped with the guest frame this head
+    /// releases, instead of serially in the head. Its writebacks
+    /// therefore land two heads after its submission.
+    pub fn land_owed_result(
+        &mut self,
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+        write_guest: &mut impl FnMut(u32, &[u8]),
+    ) -> Result<(), String> {
+        if let Gfx::Vulkan(gfx) = self {
+            gfx.land_owed(read_guest, write_guest);
+        }
+        Ok(())
+    }
+
     /// The pipeline head's guest-touching work, second half: plan
     /// this frame's colour and depth writebacks and fingerprint
     /// their guest regions before the guest resumes, so a
     /// writeback the job stashes drops instead of overwriting a
     /// fresher guest write. Depth is guarded exactly as colour:
-    /// the deferral gate refuses to hold a chain owing depth
-    /// precisely so it lands before the guest resumes, and the
-    /// pipeline must not defeat that by landing it a frame late
-    /// over whatever the guest did meanwhile.
+    /// the deferral gate refuses to hold a chain owing depth, so
+    /// a depth writeback only ever rides a chain the job finishes
+    /// at once and stashes, landing at the next head - never two
+    /// heads late over whatever the guest did meanwhile.
     pub fn plan_held_writebacks(
         &self,
         scenes: &[Scene],
@@ -933,13 +956,16 @@ impl Gfx {
     }
 
     /// Present one eligible-scene frame on the present worker: the
-    /// head already finished the held chain and planned the
-    /// writebacks, so this builds, waits the previous present,
-    /// submits, presents the quad and holds or stashes what it
-    /// owes. No guest access: a non-deferrable chain's writebacks
-    /// stash owed and land at the next head, one frame late.
-    /// `Err` surfaces at that head, which falls back to wgpu for
-    /// its own frame; this frame's picture may skip.
+    /// head landed the owed writebacks and planned this frame's,
+    /// so this finishes the held chain, builds, waits the
+    /// previous present, submits, presents the quad and holds or
+    /// stashes what it owes. No guest access: the held chain's
+    /// writebacks stash owed and land at the next head, two heads
+    /// after its submission, as a non-deferrable chain's do one
+    /// head after its own. `Err` - the held finish included,
+    /// before anything submits - surfaces at that head, which
+    /// falls back to wgpu for its own frame; this frame's picture
+    /// may skip.
     pub fn present_pipelined(
         &mut self,
         scenes: &[Scene],
@@ -1217,21 +1243,24 @@ pub(crate) struct VulkanGfx {
     /// loop that presents nothing new.
     pending_since: Option<Instant>,
     /// The colour writebacks the held chain owes guest
-    /// memory, planned from its frame's scenes at
-    /// submission and landed at its deferred finish, one
-    /// frame late.
+    /// memory, planned from its frame's scenes at its
+    /// head. Pipelined, they stash owed at the next job's
+    /// start and land at the head after, two heads after
+    /// submission; a synchronous finish lands them at once.
     pending_writebacks: HeldWritebacks,
     /// Writebacks harvested where no guest access was at
     /// hand - a resize finishing the held chain, a
-    /// pipelined job finishing a non-deferrable one -
-    /// owed to the next present that has it, oldest first.
+    /// pipelined job finishing the held or a
+    /// non-deferrable chain - owed to the next present
+    /// that has it, oldest first.
     owed_writebacks: Vec<OwedWriteback>,
     /// Depth planes owed the same way, each with the head's
     /// baseline fingerprints of its planes: they stash whole
-    /// and land at the next head, one frame late, only where
-    /// the guest left the planes exactly as the head found them.
+    /// and land at the next head, only where the guest left
+    /// the planes exactly as the head found them.
     owed_depth_writebacks: Vec<OwedDepthWriteback>,
-    /// The head finished a held chain, so the next chain
+    /// A held chain was finished ahead of the next submit -
+    /// at a job's start, a drain, a window change - so that
     /// submit owes the previous present's fence wait even
     /// though the finish itself already happened.
     wait_owed: bool,
@@ -1870,12 +1899,16 @@ impl VulkanGfx {
     }
 
     /// One eligible-scene frame on the present worker. The head
-    /// finished the held chain and planned the writebacks with the
-    /// guest stopped; this builds, waits the previous present,
-    /// submits, presents the quad and holds or stashes what it
-    /// owes, touching no guest memory. A chain the renderer
-    /// refuses software-renders whole here, from the snapshot, as
-    /// the synchronous eligible path does.
+    /// landed the owed writebacks and planned this frame's with
+    /// the guest stopped; this finishes the held chain first -
+    /// its fence drain overlapped with the guest frame the head
+    /// released, in the job's slack, instead of serially in the
+    /// head - then builds, waits the previous present, submits,
+    /// presents the quad and holds or stashes what it owes,
+    /// touching no guest memory. A held-finish error returns
+    /// before anything submits. A chain the renderer refuses
+    /// software-renders whole here, from the snapshot, as the
+    /// synchronous eligible path does.
     fn present_pipelined(
         &mut self,
         scenes: &[Scene],
@@ -1887,24 +1920,42 @@ impl VulkanGfx {
             return Err(why);
         }
         self.note_scenes_logged();
+        // The held chain finishes at the job's start: the guest
+        // is already running its next frame, so the fence drain
+        // the head used to pay serially overlaps it. Its
+        // writebacks stash owed for the next head, and the
+        // present wait the finish owes this submit is carried
+        // into the draw, which waits after building.
+        let finish_started = Instant::now();
+        let finished = match self.finish_pending_quiet() {
+            Ok(finished) => finished,
+            Err(why) => {
+                self.presented = None;
+                return Err(why);
+            }
+        };
+        self.wait_owed |= finished;
+        let finish_elapsed = finish_started.elapsed();
         self.scene_builder.begin_frame();
         self.log_present_shape(scenes, display, FramePath::EligibleScenes, false);
         self.last_build = std::time::Duration::ZERO;
         self.last_draw = std::time::Duration::ZERO;
-        // The finish ran at the head, guest stopped; it is charged
-        // in `head` below, so the job's own finish split is zero
-        // and says so, instead of the head's work counted nowhere.
         self.last_finish = std::time::Duration::ZERO;
         self.last_wait = std::time::Duration::ZERO;
         let picture_started = Instant::now();
-        self.last_picture =
-            match self.draw_eligible_scenes(scenes, display, None, Some(plans)) {
-                Ok(picture) => picture,
-                Err(why) => {
-                    self.presented = None;
-                    return Err(why);
-                }
-            };
+        let drawn = self.draw_eligible_scenes(scenes, display, None, Some(plans));
+        // The draw zeroes `last_finish` for its own guest-less
+        // finish split; the held finish above accumulates after
+        // it, so the timing line charges the drain to `finish`
+        // and not to the serial head it left.
+        self.last_finish += finish_elapsed;
+        self.last_picture = match drawn {
+            Ok(picture) => picture,
+            Err(why) => {
+                self.presented = None;
+                return Err(why);
+            }
+        };
         if self.last_picture.is_some() {
             self.last_image = None;
         }
@@ -2007,13 +2058,16 @@ impl VulkanGfx {
     }
 
     /// Finish the held chain and write back what it owed:
-    /// the colour writebacks planned at its submission,
-    /// landed one frame late through the shared apply,
-    /// and any depth planes the gate let through (none
+    /// the colour writebacks planned at its head, landed
+    /// here through the shared apply, and any depth
+    /// planes the gate let through (none
     /// today - depth still refuses the hold). Writebacks
     /// stashed owed - a quiet finish, a pipelined job's
-    /// non-deferrable chain - land first, so guest memory
-    /// sees them in frame order.
+    /// held or non-deferrable chain - land first, so guest
+    /// memory sees them in frame order, refreshing the held
+    /// plans where a landing covers them: the held baselines
+    /// predate the owed landing, and unrefreshed they would
+    /// read it as a guest write and drop the held pixels.
     fn finish_pending(
         &mut self,
         read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
@@ -2021,45 +2075,69 @@ impl VulkanGfx {
     ) -> Result<bool, String> {
         let owed = std::mem::take(&mut self.owed_writebacks);
         let owed_depth = std::mem::take(&mut self.owed_depth_writebacks);
-        land_owed_writebacks(owed, owed_depth, read_guest, write_guest);
-        let plans = std::mem::take(&mut self.pending_writebacks);
-        let Some(targets) = self.take_finished_pending()? else {
-            return Ok(false);
-        };
-        // Held depth lands through the same baseline guard as
-        // stashed depth: the gate keeps it out of a held chain
-        // today, but if it ever rides one, the guest ran a frame
-        // since the plan and unguarded landing is not an option.
+        let mut plans = std::mem::take(&mut self.pending_writebacks);
+        drain_owed_and_held(
+            owed,
+            owed_depth,
+            &mut plans,
+            || self.take_finished_pending(),
+            read_guest,
+            write_guest,
+        )
+    }
+
+    /// Land what the last job stashed owed, at the pipeline
+    /// head with the guest stopped, refreshing the held
+    /// chain's baselines where a landing covers their
+    /// fingerprinted rows: those plans fingerprinted their
+    /// regions before the owed pixels wrote them, so
+    /// unrefreshed they would read our own landing as a guest
+    /// write and drop the held chain's writeback at the head
+    /// after. The landing is sequential, so a non-deferrable
+    /// chain's writebacks stashed behind the held chain's in
+    /// the same job refresh the same way. Only a landing
+    /// whose guard passed and whose rows cover the whole
+    /// fingerprinted region refreshes - anything less proves
+    /// nothing about the uncovered bytes, and absorbing a
+    /// guest write there into the baseline would defeat the
+    /// held guard. The held chain itself stays held for the
+    /// job to finish.
+    fn land_owed(
+        &mut self,
+        read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+        write_guest: &mut impl FnMut(u32, &[u8]),
+    ) {
+        let owed = std::mem::take(&mut self.owed_writebacks);
+        let owed_depth = std::mem::take(&mut self.owed_depth_writebacks);
         land_owed_writebacks(
-            held_writebacks(&targets, &plans.colour),
-            held_depth_writebacks(&targets, &plans.depth),
+            owed,
+            owed_depth,
+            &mut self.pending_writebacks,
             read_guest,
             write_guest,
         );
-        Ok(true)
     }
 
     /// Finish the held chain where no guest access is at
-    /// hand - resize, release. Its colour and depth
-    /// writebacks are harvested and owed to the next
-    /// present with guest access instead of dropped.
+    /// hand - a pipelined job's start, resize, release. Its
+    /// colour and depth writebacks stash owed to the next
+    /// present with guest access instead of dropped, counted
+    /// as owed-deferred like a non-deferrable chain's.
     fn finish_pending_quiet(&mut self) -> Result<bool, String> {
         let plans = std::mem::take(&mut self.pending_writebacks);
         let Some(targets) = self.take_finished_pending()? else {
             return Ok(false);
         };
-        self.owed_writebacks
-            .extend(held_writebacks(&targets, &plans.colour));
-        self.owed_depth_writebacks
-            .extend(held_depth_writebacks(&targets, &plans.depth));
+        self.stash_owed_writebacks(&targets, &plans);
         Ok(true)
     }
 
     /// Stash a finished chain's writebacks owed to the next
-    /// head: the pipelined job has no guest access, so a
-    /// non-deferrable chain's colour and depth writebacks
-    /// harvest through the head's plans, baseline-guarded both,
-    /// and land one frame late. Counted, and logged once.
+    /// head: the pipelined job has no guest access, so the
+    /// held chain's and a non-deferrable chain's colour and
+    /// depth writebacks harvest through the head's plans,
+    /// baseline-guarded both, and land at that head. Counted,
+    /// and logged once.
     fn stash_owed_writebacks(&mut self, targets: &[GxmChainTarget], plans: &HeldWritebacks) {
         let count = stash_owed_writebacks(
             targets,
@@ -2074,9 +2152,9 @@ impl VulkanGfx {
             self.owed_logged = true;
             tracing::info!(
                 target: "vitars::gxm",
-                "pipelined present: a non-deferrable chain's writebacks \
-                 land at the next present head, one frame late, \
-                 dropped where the guest rewrote the region meanwhile"
+                "pipelined present: writebacks harvested without guest \
+                 access land at the next present head, dropped where \
+                 the guest rewrote the region meanwhile"
             );
         }
         self.timing.note_owed(count as u32);
@@ -2095,9 +2173,10 @@ impl VulkanGfx {
     /// `plans`) finishes the held chain after building and lands a
     /// finished chain's writebacks at once, as before. Pipelined
     /// (no `guest`, the head's `plans` in hand) already finished
-    /// the held chain at the head; a deferrable chain holds with
-    /// those plans, and a non-deferrable one stashes its writebacks
-    /// owed to the next head instead of touching guest memory.
+    /// the held chain at the job's start; a deferrable chain holds
+    /// with those plans, and a non-deferrable one stashes its
+    /// writebacks owed to the next head instead of touching guest
+    /// memory.
     fn draw_eligible_scenes(
         &mut self,
         scenes: &[Scene],
@@ -2113,7 +2192,7 @@ impl VulkanGfx {
             // here; anything else keeps the whole-frame software
             // picture rather than drawing a part of the frame on
             // Vulkan. A held chain still finishes first, where guest
-            // access is at hand; the pipeline head already did.
+            // access is at hand; the pipelined job already did.
             if let Some((read_guest, write_guest)) = guest.as_mut() {
                 self.finish_pending(read_guest, write_guest)?;
             }
@@ -2137,8 +2216,8 @@ impl VulkanGfx {
         // signal. Its writebacks land before this frame's scenes
         // submit, and a finish error falls back whole for this
         // frame - the held frame already presented and is never
-        // presented again. Pipelined, the head finished it before
-        // enqueueing and `wait_owed` carries the wait.
+        // presented again. Pipelined, the job finished it at its
+        // start and `wait_owed` carries the wait.
         let draw_started = Instant::now();
         let finish_started = Instant::now();
         let finished_pending = match guest.as_mut() {
@@ -2650,12 +2729,15 @@ pub(crate) struct HeldWriteback {
     height: u32,
     region: (u32, u32, u32, u32, u32),
     surface: vitars_core::capture::ColorSurface,
-    /// Fingerprint of the exact guest region at hold
-    /// time. The guest runs a whole frame before these
-    /// pixels land; if it wrote into the region meanwhile
-    /// the fingerprint breaks and the held write drops,
-    /// so a recycled block or a fresher guest write is
-    /// never overwritten by stale pixels.
+    /// Fingerprint of the exact guest region at plan
+    /// time. The guest runs before these pixels land -
+    /// pipelined, two heads pass first; if it wrote into
+    /// the region meanwhile the fingerprint breaks and
+    /// the held write drops, so a recycled block or a
+    /// fresher guest write is never overwritten by stale
+    /// pixels. The one landing allowed to move it is our
+    /// own owed writeback covering the whole region,
+    /// refreshed at the head it lands.
     baseline: Option<(u64, usize)>,
 }
 
@@ -2780,7 +2862,7 @@ fn plan_writebacks(
 /// targets: the latest pass at each planned address,
 /// extent matching the plan, cropped by the shared rule.
 /// The same bytes `select_writebacks` would have chosen
-/// synchronously, one frame late.
+/// synchronously, landed at a later head.
 fn held_writebacks(targets: &[GxmChainTarget], plans: &[HeldWriteback]) -> Vec<OwedWriteback> {
     let mut out = Vec::new();
     for (index, target) in targets.iter().enumerate() {
@@ -3011,56 +3093,391 @@ fn stash_owed_writebacks(
     count
 }
 
-/// Land owed writebacks, colour then depth, in frame order:
-/// the finish every head, drain and synchronous present runs
-/// with guest access at hand.
-fn land_owed_writebacks(
-    owed: Vec<OwedWriteback>,
-    owed_depth: Vec<OwedDepthWriteback>,
-    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
-    write_guest: &mut impl FnMut(u32, &[u8]),
-) {
-    apply_owed_writebacks(owed, read_guest, write_guest);
-    if !vitars_core::rtt_writeback::writeback_skips_write() {
-        apply_owed_depth_writebacks(owed_depth, read_guest, write_guest);
+/// The geometry one guarded colour landing actually wrote:
+/// the region address, the rows and columns the shared
+/// apply wrote at its effective stride, and the surface
+/// format. A later baseline may absorb this landing only
+/// where these rows cover every row it fingerprinted -
+/// address alone proves nothing about a smaller extent, a
+/// changed stride or an offset overlap, whose uncovered
+/// bytes the owed guard never checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LandedWriteback {
+    addr: u32,
+    width: u32,
+    height: u32,
+    stride_pixels: u32,
+    format: u32,
+}
+
+impl LandedWriteback {
+    /// Whether the landed rows cover every row a baseline
+    /// fingerprinted for `surface` at `addr`: same address
+    /// and format, and each fingerprinted row inside the
+    /// union of the landed rows, in pixel units - the
+    /// shared format makes the byte rows scale alike.
+    fn covers(&self, addr: u32, surface: &vitars_core::capture::ColorSurface) -> bool {
+        self.addr == addr
+            && self.format == surface.format
+            && rows_cover(
+                u64::from(self.height),
+                u64::from(self.stride_pixels),
+                u64::from(self.width),
+                u64::from(surface.height),
+                u64::from(surface.stride_pixels.max(surface.width)),
+                u64::from(surface.width),
+            )
     }
 }
 
-/// Land harvested writebacks in guest memory through the
-/// shared apply, whose ownership guards drop a write the
-/// guest has recycled the memory under meanwhile.
-fn apply_owed_writebacks(
+/// The geometry one guarded depth plane landing actually
+/// wrote, in bytes: the plane address and its rows at
+/// their stride. The depth counterpart of
+/// [`LandedWriteback`], for the same coverage rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LandedPlane {
+    addr: u32,
+    height: u32,
+    stride_bytes: usize,
+    row_bytes: usize,
+}
+
+impl LandedPlane {
+    fn covers(&self, addr: u32, height: u32, stride_bytes: usize, row_bytes: usize) -> bool {
+        self.addr == addr
+            && rows_cover(
+                u64::from(self.height),
+                self.stride_bytes as u64,
+                self.row_bytes as u64,
+                u64::from(height),
+                stride_bytes as u64,
+                row_bytes as u64,
+            )
+    }
+}
+
+/// Whether the landed rows - `landed_rows` rows of
+/// `landed_row_len` at `landed_stride` pitch from a shared
+/// origin - cover every held row of `held_row_len` at
+/// `held_stride`. Both row sets start at the origin and
+/// ascend, so one pass with a landed-row cursor decides
+/// it; a gap anywhere is partial overlap and covers
+/// nothing, however much else overlaps.
+fn rows_cover(
+    landed_rows: u64,
+    landed_stride: u64,
+    landed_row_len: u64,
+    held_rows: u64,
+    held_stride: u64,
+    held_row_len: u64,
+) -> bool {
+    if landed_rows == 0 || landed_row_len == 0 || held_rows == 0 || held_row_len == 0 {
+        return false;
+    }
+    let (landed_stride, landed_row_len) = (u128::from(landed_stride), u128::from(landed_row_len));
+    let (held_stride, held_row_len) = (u128::from(held_stride), u128::from(held_row_len));
+    let mut landed_row = 0u64;
+    for held_row in 0..held_rows {
+        let start = u128::from(held_row) * held_stride;
+        let end = start + held_row_len;
+        let mut covered_to = start;
+        while covered_to < end {
+            while landed_row < landed_rows
+                && u128::from(landed_row) * landed_stride + landed_row_len <= covered_to
+            {
+                landed_row += 1;
+            }
+            if landed_row >= landed_rows {
+                return false;
+            }
+            let landed_start = u128::from(landed_row) * landed_stride;
+            if landed_start > covered_to {
+                return false;
+            }
+            covered_to = landed_start + landed_row_len;
+        }
+    }
+    true
+}
+
+/// Land the owed writebacks, then finish and land the held
+/// chain: the synchronous drain every drain, LoadExec,
+/// window-change and synchronous present runs with guest
+/// access at hand. The owed landing refreshes the held
+/// plans before the held chain is harvested, so its
+/// baselines - taken before the owed pixels landed - do
+/// not read that landing as a guest write. A finish error
+/// still leaves the owed writebacks landed, as before.
+fn drain_owed_and_held(
     owed: Vec<OwedWriteback>,
+    owed_depth: Vec<OwedDepthWriteback>,
+    plans: &mut HeldWritebacks,
+    finish_held: impl FnOnce() -> Result<Option<Vec<GxmChainTarget>>, String>,
     read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
     write_guest: &mut impl FnMut(u32, &[u8]),
-) {
-    for (addr, width, height, rgba, surface, baseline) in &owed {
-        // The guest ran since the hold: a region it wrote
-        // into meanwhile is its own, and the held pixels
-        // drop rather than overwrite fresher bytes. No
-        // baseline (an unreadable region at hold time)
-        // leaves the shared apply's guards to judge.
-        if let Some(baseline) = baseline
-            && !vitars_core::rtt_writeback::region_matches(*addr, surface, *baseline, read_guest)
-        {
-            if vitars_core::rtt_writeback::report_once(0x7200_0000_0000_0000 ^ *addr as u64) {
-                tracing::warn!(
-                    target: "vitars::gxm",
-                    "dropping held colour writeback at {addr:#x}: guest wrote into the region while the chain was held"
-                );
-            }
+) -> Result<bool, String> {
+    land_owed_writebacks(owed, owed_depth, plans, read_guest, write_guest);
+    let Some(targets) = finish_held()? else {
+        return Ok(false);
+    };
+    // Held depth lands through the same baseline guard as
+    // stashed depth: the gate keeps it out of a held chain
+    // today, but if it ever rides one, the guest ran a frame
+    // since the plan and unguarded landing is not an option.
+    land_owed_writebacks(
+        held_writebacks(&targets, &plans.colour),
+        held_depth_writebacks(&targets, &plans.depth),
+        &mut HeldWritebacks::default(),
+        read_guest,
+        write_guest,
+    );
+    Ok(true)
+}
+
+/// Land owed writebacks, colour then depth, one at a time
+/// in frame order: the finish every head, drain and
+/// synchronous present runs with guest access at hand.
+/// After each landing, the baselines still waiting - the
+/// owed writebacks behind it and the held chain's plans in
+/// `pending` - refresh where the landed rows cover their
+/// fingerprinted rows. Those baselines predate the
+/// landing: a non-deferrable chain stashed behind the held
+/// chain in the same job planned before the held pixels
+/// landed, exactly as the held plan did, and unrefreshed
+/// either would read our own landing as a guest write and
+/// drop. Returns the colour landings that landed under a
+/// passing baseline guard; a dropped owed writeback is
+/// never among them and refreshes nothing.
+fn land_owed_writebacks(
+    mut owed: Vec<OwedWriteback>,
+    mut owed_depth: Vec<OwedDepthWriteback>,
+    pending: &mut HeldWritebacks,
+    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+    write_guest: &mut impl FnMut(u32, &[u8]),
+) -> Vec<LandedWriteback> {
+    let mut landed_all = Vec::new();
+    for index in 0..owed.len() {
+        let Some(landed) = apply_owed_writeback(&owed[index], read_guest, write_guest) else {
             continue;
+        };
+        for remaining in &mut owed[index + 1..] {
+            let (addr, surface) = (remaining.0, remaining.4);
+            refresh_colour_baseline(&mut remaining.5, addr, &surface, &landed, read_guest);
         }
-        vitars_core::rtt_writeback::apply_one(
-            *addr,
-            *width,
-            *height,
-            rgba,
-            surface,
+        refresh_pending_baselines(&mut pending.colour, &landed, read_guest);
+        landed_all.push(landed);
+    }
+    if !vitars_core::rtt_writeback::writeback_skips_write() {
+        for index in 0..owed_depth.len() {
+            for landed in apply_owed_depth_writeback(&owed_depth[index], read_guest, write_guest)
+            {
+                for remaining in &mut owed_depth[index + 1..] {
+                    refresh_owed_depth_baselines(remaining, &landed, read_guest);
+                }
+                refresh_pending_depth_baselines(&mut pending.depth, &landed, read_guest);
+            }
+        }
+    }
+    landed_all
+}
+
+/// Re-fingerprint one colour baseline after a landing
+/// whose rows cover its whole fingerprinted region,
+/// mirroring `plan_writebacks`' fingerprint of the region
+/// surface. The owed guard passing proves the guest left
+/// the covered rows alone since the owed plan - before
+/// this baseline was taken - so the only bytes that
+/// changed under it are our own landing, and refreshing
+/// absorbs exactly those. Partial coverage, a different
+/// address or format, and a baseline that was never taken
+/// all keep the baseline whole: nothing proved the rest
+/// untouched, and the writeback drops rather than absorb
+/// a guest write no guard saw.
+fn refresh_colour_baseline(
+    baseline: &mut Option<(u64, usize)>,
+    addr: u32,
+    surface: &vitars_core::capture::ColorSurface,
+    landed: &LandedWriteback,
+    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+) {
+    if baseline.is_some()
+        && landed.covers(addr, surface)
+        && let Some(fresh) =
+            vitars_core::rtt_writeback::region_fingerprint(addr, surface, read_guest)
+    {
+        *baseline = Some(fresh);
+    }
+}
+
+/// Refresh the held chain's colour plans after one owed
+/// landing, each under the coverage rule above.
+fn refresh_pending_baselines(
+    plans: &mut [HeldWriteback],
+    landed: &LandedWriteback,
+    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+) {
+    for plan in plans {
+        refresh_colour_baseline(
+            &mut plan.baseline,
+            plan.region.4,
+            &plan.surface,
+            landed,
             read_guest,
-            write_guest,
         );
     }
+}
+
+/// Re-fingerprint one depth plane baseline after a landing
+/// whose rows cover its whole fingerprinted plane, under
+/// the same rule as colour.
+fn refresh_plane_baseline(
+    baseline: &mut Option<(u64, usize)>,
+    addr: u32,
+    height: u32,
+    stride_bytes: usize,
+    row_bytes: usize,
+    landed: &LandedPlane,
+    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+) {
+    if baseline.is_some()
+        && landed.covers(addr, height, stride_bytes, row_bytes)
+        && let Some(fresh) = vitars_core::rtt_writeback::plane_fingerprint(
+            addr,
+            height as usize,
+            stride_bytes,
+            row_bytes,
+            read_guest,
+        )
+    {
+        *baseline = Some(fresh);
+    }
+}
+
+/// Refresh one waiting owed depth writeback's plane
+/// baselines after a depth landing.
+fn refresh_owed_depth_baselines(
+    remaining: &mut OwedDepthWriteback,
+    landed: &LandedPlane,
+    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+) {
+    let (depth_addr, stencil_addr, width, height, stride_samples, sample_bytes) = (
+        remaining.0.depth_addr,
+        remaining.0.stencil_addr,
+        remaining.0.width,
+        remaining.0.height,
+        remaining.0.stride_samples as usize,
+        remaining.0.depth_sample_bytes as usize,
+    );
+    refresh_plane_baseline(
+        &mut remaining.1,
+        depth_addr,
+        height,
+        stride_samples * sample_bytes,
+        width as usize * sample_bytes,
+        landed,
+        read_guest,
+    );
+    refresh_plane_baseline(
+        &mut remaining.2,
+        stencil_addr,
+        height,
+        stride_samples,
+        width as usize,
+        landed,
+        read_guest,
+    );
+}
+
+/// Refresh the held chain's depth plans after one depth
+/// landing, each plane under the coverage rule above.
+fn refresh_pending_depth_baselines(
+    plans: &mut [HeldDepthWriteback],
+    landed: &LandedPlane,
+    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+) {
+    for plan in plans {
+        let stride_samples = plan.stride_samples as usize;
+        let sample_bytes = plan.depth_sample_bytes as usize;
+        refresh_plane_baseline(
+            &mut plan.depth_baseline,
+            plan.depth_addr,
+            plan.height,
+            stride_samples * sample_bytes,
+            plan.width as usize * sample_bytes,
+            landed,
+            read_guest,
+        );
+        refresh_plane_baseline(
+            &mut plan.stencil_baseline,
+            plan.stencil_addr,
+            plan.height,
+            stride_samples,
+            plan.width as usize,
+            landed,
+            read_guest,
+        );
+    }
+}
+
+/// Land one harvested writeback in guest memory through
+/// the shared apply, whose ownership guards drop a write
+/// the guest has recycled the memory under meanwhile.
+/// Returns the geometry landed under a baseline guard
+/// that passed and a write the shared apply accepted: no
+/// baseline, no proof the guest left the region alone, so
+/// the landing is never reported for a baseline refresh.
+/// The reported rows are the apply's own - extent capped
+/// at the surface, at its effective stride - and only
+/// where they lie inside the fingerprinted rows: past the
+/// first row a stride the fingerprint did not use writes
+/// bytes its guard never checked, so such a landing
+/// refreshes nothing.
+fn apply_owed_writeback(
+    owed: &OwedWriteback,
+    read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
+    write_guest: &mut impl FnMut(u32, &[u8]),
+) -> Option<LandedWriteback> {
+    let (addr, width, height, rgba, surface, baseline) = owed;
+    // The guest ran since the hold: a region it wrote
+    // into meanwhile is its own, and the held pixels
+    // drop rather than overwrite fresher bytes. No
+    // baseline (an unreadable region at hold time)
+    // leaves the shared apply's guards to judge.
+    if let Some(baseline) = baseline
+        && !vitars_core::rtt_writeback::region_matches(*addr, surface, *baseline, read_guest)
+    {
+        if vitars_core::rtt_writeback::report_once(0x7200_0000_0000_0000 ^ *addr as u64) {
+            tracing::warn!(
+                target: "vitars::gxm",
+                "dropping held colour writeback at {addr:#x}: guest wrote into the region while the chain was held"
+            );
+        }
+        return None;
+    }
+    if !vitars_core::rtt_writeback::apply_one(
+        *addr,
+        *width,
+        *height,
+        rgba,
+        surface,
+        read_guest,
+        write_guest,
+    ) {
+        return None;
+    }
+    let landed = LandedWriteback {
+        addr: *addr,
+        width: (*width).min(surface.width),
+        height: (*height).min(surface.height),
+        stride_pixels: surface.stride_pixels.max(*width),
+        format: surface.format,
+    };
+    let fingerprinted_stride = surface.stride_pixels.max(surface.width);
+    (baseline.is_some()
+        && landed.width > 0
+        && landed.height > 0
+        && (landed.height == 1 || landed.stride_pixels == fingerprinted_stride))
+        .then_some(landed)
 }
 
 /// Write each drawn pass's read-back depth-stencil planes
@@ -3080,67 +3497,76 @@ fn apply_depth_writebacks(
     apply_depth_writeback_refs(&writebacks, write_guest);
 }
 
-/// Land depth planes stashed owed by a pipelined job or a quiet
-/// finish, one frame late, through the same whole-plane rule -
-/// but only where each plane still matches the baseline the
-/// head fingerprinted before the guest resumed. The guest ran
-/// a whole frame since: a plane it CPU-wrote, recycled or
-/// handed to another surface is its own, and the owed depth
-/// drops whole rather than overwriting fresher bytes. A plane
-/// with bytes and no baseline drops too: unproven is unlanded.
-fn apply_owed_depth_writebacks(
-    owed: Vec<OwedDepthWriteback>,
+/// Land one depth writeback stashed owed by a pipelined
+/// job or a quiet finish, at the next head, through the
+/// same whole-plane rule - but only where each plane
+/// still matches the baseline the head fingerprinted
+/// before the guest resumed. The guest ran a whole frame
+/// since: a plane it CPU-wrote, recycled or handed to
+/// another surface is its own, and the owed depth drops
+/// whole rather than overwriting fresher bytes. A plane
+/// with bytes and no baseline drops too: unproven is
+/// unlanded. Returns the planes actually written, for
+/// the sequential baseline refresh; a dropped or
+/// malformed writeback reports none.
+fn apply_owed_depth_writeback(
+    owed: &OwedDepthWriteback,
     read_guest: &mut impl FnMut(u32, usize) -> Vec<u8>,
     write_guest: &mut impl FnMut(u32, &[u8]),
-) {
-    for (writeback, depth_baseline, stencil_baseline) in &owed {
-        let planes = [
-            (
-                writeback.depth_addr,
-                writeback.depth.is_empty(),
-                writeback.depth_sample_bytes,
-                *depth_baseline,
-            ),
-            (
-                writeback.stencil_addr,
-                writeback.stencil.is_empty(),
-                1,
-                *stencil_baseline,
-            ),
-        ];
-        let untouched = planes.iter().all(|&(addr, empty, sample_bytes, baseline)| {
-            empty
-                || baseline.is_some_and(|baseline| {
-                    vitars_core::rtt_writeback::plane_matches(
-                        addr,
-                        writeback.height as usize,
-                        writeback.stride_samples as usize * sample_bytes as usize,
-                        writeback.width as usize * sample_bytes as usize,
-                        baseline,
-                        read_guest,
-                    )
-                })
-        });
-        if !untouched {
-            if vitars_core::rtt_writeback::report_once(
-                0x7400_0000_0000_0000 ^ u64::from(writeback.depth_addr),
-            ) {
-                tracing::warn!(
-                    target: "vitars::gxm",
-                    "dropping owed depth writeback at {:#x}: guest wrote into                      the plane while the present was pipelined",
-                    writeback.depth_addr
-                );
-            }
-            continue;
+) -> Vec<LandedPlane> {
+    let (writeback, depth_baseline, stencil_baseline) = owed;
+    let planes = [
+        (
+            writeback.depth_addr,
+            writeback.depth.is_empty(),
+            writeback.depth_sample_bytes,
+            *depth_baseline,
+        ),
+        (
+            writeback.stencil_addr,
+            writeback.stencil.is_empty(),
+            1,
+            *stencil_baseline,
+        ),
+    ];
+    let untouched = planes.iter().all(|&(addr, empty, sample_bytes, baseline)| {
+        empty
+            || baseline.is_some_and(|baseline| {
+                vitars_core::rtt_writeback::plane_matches(
+                    addr,
+                    writeback.height as usize,
+                    writeback.stride_samples as usize * sample_bytes as usize,
+                    writeback.width as usize * sample_bytes as usize,
+                    baseline,
+                    read_guest,
+                )
+            })
+    });
+    if !untouched {
+        if vitars_core::rtt_writeback::report_once(
+            0x7400_0000_0000_0000 ^ u64::from(writeback.depth_addr),
+        ) {
+            tracing::warn!(
+                target: "vitars::gxm",
+                "dropping owed depth writeback at {:#x}: guest wrote into                      the plane while the present was pipelined",
+                writeback.depth_addr
+            );
         }
-        apply_depth_writeback_refs(&[writeback], write_guest);
+        return Vec::new();
     }
+    apply_depth_writeback_refs(&[writeback], write_guest)
 }
 
+/// Write each depth writeback's planes row by row at the
+/// guest stride, returning the planes written whole: a
+/// plane whose rows run past the guest address space is
+/// written only as far as they reach and never reported,
+/// so no baseline refresh absorbs a partial landing.
 fn apply_depth_writeback_refs(
     writebacks: &[&GxmDepthWriteback],
     write_guest: &mut impl FnMut(u32, &[u8]),
-) {
+) -> Vec<LandedPlane> {
+    let mut landed = Vec::new();
     for writeback in writebacks {
         let (width, height) = (writeback.width as usize, writeback.height as usize);
         if width == 0 || height == 0 || writeback.stride_samples < writeback.width {
@@ -3161,6 +3587,10 @@ fn apply_depth_writeback_refs(
         if !depth_whole || !stencil_whole {
             continue;
         }
+        let plane_fits = |addr: u32, stride_bytes: usize, row_bytes: usize| {
+            u64::from(addr) + (height as u64 - 1) * stride_bytes as u64 + row_bytes as u64
+                <= u64::from(u32::MAX) + 1
+        };
         if !writeback.depth.is_empty() {
             for row in 0..height {
                 let Some(addr) = writeback
@@ -3174,6 +3604,16 @@ fn apply_depth_writeback_refs(
                     &writeback.depth[row * width * sample..(row + 1) * width * sample],
                 );
             }
+            let stride_bytes = writeback.stride_samples as usize * sample;
+            let row_bytes = width * sample;
+            if plane_fits(writeback.depth_addr, stride_bytes, row_bytes) {
+                landed.push(LandedPlane {
+                    addr: writeback.depth_addr,
+                    height: writeback.height,
+                    stride_bytes,
+                    row_bytes,
+                });
+            }
         }
         if !writeback.stencil.is_empty() {
             for row in 0..height {
@@ -3185,8 +3625,18 @@ fn apply_depth_writeback_refs(
                 };
                 write_guest(addr, &writeback.stencil[row * width..(row + 1) * width]);
             }
+            let stride_bytes = writeback.stride_samples as usize;
+            if plane_fits(writeback.stencil_addr, stride_bytes, width) {
+                landed.push(LandedPlane {
+                    addr: writeback.stencil_addr,
+                    height: writeback.height,
+                    stride_bytes,
+                    row_bytes: width,
+                });
+            }
         }
     }
+    landed
 }
 
 /// The picture one Vulkan present shows off the eligible-scene path.
@@ -3928,19 +4378,611 @@ mod tests {
         // the stale pixels drop and its bytes survive.
         guest.borrow_mut()[3 * 16] = 9;
         let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
-        apply_owed_writebacks(owed, &mut read(&guest), &mut |addr, bytes| {
-            writes.push((addr, bytes.to_vec()))
-        });
+        land_owed_writebacks(
+            owed,
+            Vec::new(),
+            &mut HeldWritebacks::default(),
+            &mut read(&guest),
+            &mut |addr, bytes| writes.push((addr, bytes.to_vec())),
+        );
         assert!(writes.is_empty(), "held pixels overwrote a fresher guest write");
         // Unchanged since the hold, the same writeback lands.
         guest.borrow_mut()[3 * 16] = 0;
         let plans = plan_writebacks(&scenes, &mut read(&guest));
         let owed = held_writebacks(&[target], &plans);
-        apply_owed_writebacks(owed, &mut read(&guest), &mut |addr, bytes| {
-            writes.push((addr, bytes.to_vec()))
-        });
+        land_owed_writebacks(
+            owed,
+            Vec::new(),
+            &mut HeldWritebacks::default(),
+            &mut read(&guest),
+            &mut |addr, bytes| writes.push((addr, bytes.to_vec())),
+        );
         assert_eq!(writes.len(), 4, "one write a row");
         assert!(writes.iter().all(|(_, bytes)| bytes == &vec![7; 16]));
+    }
+
+#[test]
+    fn a_same_address_probe_lands_every_frame_through_the_refresh() {
+        use vitars_core::capture::ColorSurface;
+        // The pipelined cadence in miniature, through the real
+        // plan, stash, land and refresh: each head lands the
+        // owed writeback from two submissions ago, plans this
+        // frame, and each job finishes the held chain at its
+        // start and stashes it owed. The probe is the same
+        // 2x2 address every frame, so the held plan's baseline
+        // predates the owed landing under it.
+        fn run(addr: u32, refresh: bool) -> (Vec<Vec<u32>>, Vec<u8>) {
+            let mut scene = Scene::default();
+            scene.color = Some(ColorSurface {
+                format: 0,
+                surface_type: 0,
+                width: 2,
+                height: 2,
+                stride_pixels: 2,
+                data_addr: addr,
+                scale_mode: 0,
+                gamma: 0,
+            });
+            let scenes = [scene];
+            let guest = std::rc::Rc::new(std::cell::RefCell::new(vec![0u8; 0x40000]));
+            let mut read = {
+                let guest = guest.clone();
+                move |at: u32, len: usize| {
+                    let guest = guest.borrow();
+                    let at = at as usize;
+                    guest[at..(at + len).min(guest.len())].to_vec()
+                }
+            };
+            let mut write = {
+                let guest = guest.clone();
+                move |at: u32, bytes: &[u8]| {
+                    guest.borrow_mut()[at as usize..at as usize + bytes.len()]
+                        .copy_from_slice(bytes);
+                }
+            };
+            let target = |value: u8| GxmChainTarget {
+                data_addr: addr,
+                width: 2,
+                height: 2,
+                stride_px: 0,
+                format: 0,
+                gamma: false,
+                raw_msaa: false,
+                rgba: vec![value; 16].into(),
+                depth_writeback: Vec::new(),
+                final_image: None,
+            };
+            let mut owed: Vec<OwedWriteback> = Vec::new();
+            let mut owed_depth: Vec<OwedDepthWriteback> = Vec::new();
+            let mut pending: Option<(HeldWritebacks, u8)> = None;
+            let mut landings = Vec::new();
+            for value in [7u8, 11, 13, 17, 19] {
+                // Head: land owed, refreshing the held plan
+                // where the landing covers it, then plan. The
+                // fail-before arm lands with no held plan to
+                // refresh, as the head once did.
+                let owed_now = std::mem::take(&mut owed);
+                let owed_depth_now = std::mem::take(&mut owed_depth);
+                let landed = match (refresh, pending.as_mut()) {
+                    (true, Some((plans, _))) => land_owed_writebacks(
+                        owed_now,
+                        owed_depth_now,
+                        plans,
+                        &mut read,
+                        &mut write,
+                    ),
+                    _ => land_owed_writebacks(
+                        owed_now,
+                        owed_depth_now,
+                        &mut HeldWritebacks::default(),
+                        &mut read,
+                        &mut write,
+                    ),
+                };
+                landings.push(landed.iter().map(|landed| landed.addr).collect());
+                let plans = HeldWritebacks {
+                    colour: plan_writebacks(&scenes, &mut read),
+                    depth: Vec::new(),
+                };
+                // Job start: finish the held chain, stash owed,
+                // then hold this frame's chain with its plans.
+                if let Some((held_plans, held_value)) = pending.take() {
+                    stash_owed_writebacks(
+                        &[target(held_value)],
+                        &held_plans,
+                        &mut owed,
+                        &mut owed_depth,
+                    );
+                }
+                pending = Some((plans, value));
+            }
+            let at = addr as usize;
+            (landings, guest.borrow()[at..at + 16].to_vec())
+        }
+        // With the refresh the probe lands at every head from
+        // the third on, each time the frame from two
+        // submissions ago, and guest memory ends holding it.
+        let (landings, guest) = run(0x31000, true);
+        assert_eq!(
+            landings,
+            vec![
+                vec![],
+                vec![],
+                vec![0x31000],
+                vec![0x31000],
+                vec![0x31000]
+            ]
+        );
+        assert_eq!(guest, vec![13; 16]);
+        // Without it - the fail-before arm - the probe lands
+        // only every other frame: a held baseline taken before
+        // our own landing reads that landing as a guest write
+        // and drops, and the next plan, taken after it, lands
+        // again over the stale bytes.
+        let (landings, guest) = run(0x31100, false);
+        assert_eq!(
+            landings,
+            vec![
+                vec![],
+                vec![],
+                vec![0x31100],
+                vec![],
+                vec![0x31100]
+            ]
+        );
+        assert_eq!(guest, vec![13; 16]);
+    }
+
+    #[test]
+    fn a_dropped_owed_writeback_refreshes_no_baseline() {
+        use vitars_core::capture::ColorSurface;
+        // The guest writes into the probe while the owed
+        // writeback waits: it drops, reports no landing, and
+        // the held plan's baseline stays exactly as planned -
+        // refreshing it would absorb the guest's write and let
+        // the held pixels overwrite it at the next head.
+        let addr = 0x31200;
+        let mut scene = Scene::default();
+        scene.color = Some(ColorSurface {
+            format: 0,
+            surface_type: 0,
+            width: 2,
+            height: 2,
+            stride_pixels: 2,
+            data_addr: addr,
+            scale_mode: 0,
+            gamma: 0,
+        });
+        let scenes = [scene];
+        let guest = std::rc::Rc::new(std::cell::RefCell::new(vec![0u8; 0x40000]));
+        let mut read = {
+            let guest = guest.clone();
+            move |at: u32, len: usize| {
+                let guest = guest.borrow();
+                let at = at as usize;
+                guest[at..(at + len).min(guest.len())].to_vec()
+            }
+        };
+        let mut write = {
+            let guest = guest.clone();
+            move |at: u32, bytes: &[u8]| {
+                guest.borrow_mut()[at as usize..at as usize + bytes.len()]
+                    .copy_from_slice(bytes);
+            }
+        };
+        let target = |value: u8| GxmChainTarget {
+            data_addr: addr,
+            width: 2,
+            height: 2,
+            stride_px: 0,
+            format: 0,
+            gamma: false,
+            raw_msaa: false,
+            rgba: vec![value; 16].into(),
+            depth_writeback: Vec::new(),
+            final_image: None,
+        };
+        // Head one plans the first chain; head two plans the
+        // held chain before the first chain's pixels land.
+        let first = HeldWritebacks {
+            colour: plan_writebacks(&scenes, &mut read),
+            depth: Vec::new(),
+        };
+        let mut held = HeldWritebacks {
+            colour: plan_writebacks(&scenes, &mut read),
+            depth: Vec::new(),
+        };
+        let planned_baseline = held.colour[0].baseline;
+        assert!(planned_baseline.is_some());
+        // The job stashes the first chain owed; the guest
+        // writes into the region before the next head.
+        let (mut owed, mut owed_depth) = (Vec::new(), Vec::new());
+        stash_owed_writebacks(&[target(7)], &first, &mut owed, &mut owed_depth);
+        guest.borrow_mut()[addr as usize + 5] = 9;
+        let landed = land_owed_writebacks(owed, owed_depth, &mut held, &mut read, &mut write);
+        assert!(landed.is_empty(), "the guest's write dropped the owed pixels");
+        assert_eq!(held.colour[0].baseline, planned_baseline);
+        // And the held chain's own writeback drops at the head
+        // after, leaving the guest's byte standing.
+        let (mut owed, mut owed_depth) = (Vec::new(), Vec::new());
+        stash_owed_writebacks(&[target(11)], &held, &mut owed, &mut owed_depth);
+        let landed = land_owed_writebacks(
+            owed,
+            owed_depth,
+            &mut HeldWritebacks::default(),
+            &mut read,
+            &mut write,
+        );
+        assert!(landed.is_empty());
+        assert_eq!(guest.borrow()[addr as usize + 5], 9);
+    }
+
+    #[test]
+    fn the_refresh_leaves_a_different_address_untouched() {
+        use vitars_core::capture::ColorSurface;
+        // Two probes planned together; only the landed one's
+        // baseline moves. The other region changed after its
+        // plan with no guard proving the guest left it alone,
+        // so its baseline must keep judging that change.
+        let scene_at = |addr: u32| {
+            let mut scene = Scene::default();
+            scene.color = Some(ColorSurface {
+                format: 0,
+                surface_type: 0,
+                width: 2,
+                height: 2,
+                stride_pixels: 2,
+                data_addr: addr,
+                scale_mode: 0,
+                gamma: 0,
+            });
+            scene
+        };
+        let scenes = [scene_at(0x31300), scene_at(0x31400)];
+        let guest = std::rc::Rc::new(std::cell::RefCell::new(vec![0u8; 0x40000]));
+        let mut read = {
+            let guest = guest.clone();
+            move |at: u32, len: usize| {
+                let guest = guest.borrow();
+                let at = at as usize;
+                guest[at..(at + len).min(guest.len())].to_vec()
+            }
+        };
+        let mut plans = plan_writebacks(&scenes, &mut read);
+        assert_eq!(plans.len(), 2);
+        let untouched_baseline = plans[1].baseline;
+        // Our owed landing wrote the first probe; the second
+        // region's bytes moved for a reason no guard saw.
+        guest.borrow_mut()[0x31300..0x31310].fill(7);
+        guest.borrow_mut()[0x31400] = 9;
+        refresh_pending_baselines(
+            &mut plans,
+            &LandedWriteback {
+                addr: 0x31300,
+                width: 2,
+                height: 2,
+                stride_pixels: 2,
+                format: 0,
+            },
+            &mut read,
+        );
+        assert_eq!(
+            plans[0].baseline,
+            vitars_core::rtt_writeback::region_fingerprint(
+                0x31300,
+                &plans[0].surface,
+                &mut read
+            )
+        );
+        assert_eq!(plans[1].baseline, untouched_baseline);
+    }
+
+    #[test]
+    fn a_non_deferrable_chain_behind_a_held_one_lands_both() {
+        use vitars_core::capture::ColorSurface;
+        // A deferrable frame holds its chain; the next frame
+        // is non-deferrable. Its head plans the same probe
+        // before the held pixels land, so both baselines
+        // fingerprint the zeroed region, and its job stashes
+        // the held writeback owed, then its own behind it.
+        // The next head must land both in order, refreshing
+        // the second baseline after the first landing -
+        // batch-landing them dropped the second as if the
+        // guest had written under it.
+        let addr = 0x31500;
+        let mut scene = Scene::default();
+        scene.color = Some(ColorSurface {
+            format: 0,
+            surface_type: 0,
+            width: 2,
+            height: 2,
+            stride_pixels: 2,
+            data_addr: addr,
+            scale_mode: 0,
+            gamma: 0,
+        });
+        let scenes = [scene];
+        let guest = std::rc::Rc::new(std::cell::RefCell::new(vec![0u8; 0x40000]));
+        let mut read = {
+            let guest = guest.clone();
+            move |at: u32, len: usize| {
+                let guest = guest.borrow();
+                let at = at as usize;
+                guest[at..(at + len).min(guest.len())].to_vec()
+            }
+        };
+        let mut write = {
+            let guest = guest.clone();
+            move |at: u32, bytes: &[u8]| {
+                guest.borrow_mut()[at as usize..at as usize + bytes.len()]
+                    .copy_from_slice(bytes);
+            }
+        };
+        let target = |value: u8| GxmChainTarget {
+            data_addr: addr,
+            width: 2,
+            height: 2,
+            stride_px: 0,
+            format: 0,
+            gamma: false,
+            raw_msaa: false,
+            rgba: vec![value; 16].into(),
+            depth_writeback: Vec::new(),
+            final_image: None,
+        };
+        let held = HeldWritebacks {
+            colour: plan_writebacks(&scenes, &mut read),
+            depth: Vec::new(),
+        };
+        let current = HeldWritebacks {
+            colour: plan_writebacks(&scenes, &mut read),
+            depth: Vec::new(),
+        };
+        let (mut owed, mut owed_depth) = (Vec::new(), Vec::new());
+        stash_owed_writebacks(&[target(7)], &held, &mut owed, &mut owed_depth);
+        stash_owed_writebacks(&[target(11)], &current, &mut owed, &mut owed_depth);
+        assert_eq!(owed.len(), 2, "held then non-deferrable, owed together");
+        let landed = land_owed_writebacks(
+            owed,
+            owed_depth,
+            &mut HeldWritebacks::default(),
+            &mut read,
+            &mut write,
+        );
+        assert_eq!(
+            landed.iter().map(|landed| landed.addr).collect::<Vec<_>>(),
+            vec![addr, addr],
+            "both generations land at the one head"
+        );
+        assert_eq!(
+            guest.borrow()[addr as usize..addr as usize + 16].to_vec(),
+            vec![11; 16],
+            "guest memory ends holding the newer frame"
+        );
+    }
+
+    #[test]
+    fn a_synchronous_drain_lands_owed_then_held() {
+        use vitars_core::capture::ColorSurface;
+        // The drain path: owed writebacks land while a chain
+        // is still held, then the held chain finishes and
+        // lands in the same call. The held baseline predates
+        // the owed landing, so the drain must refresh it
+        // before harvesting - landing owed first and held
+        // under its pre-landing baseline dropped the held
+        // pixels as a guest write.
+        let addr = 0x31600;
+        let mut scene = Scene::default();
+        scene.color = Some(ColorSurface {
+            format: 0,
+            surface_type: 0,
+            width: 2,
+            height: 2,
+            stride_pixels: 2,
+            data_addr: addr,
+            scale_mode: 0,
+            gamma: 0,
+        });
+        let scenes = [scene];
+        let guest = std::rc::Rc::new(std::cell::RefCell::new(vec![0u8; 0x40000]));
+        let mut read = {
+            let guest = guest.clone();
+            move |at: u32, len: usize| {
+                let guest = guest.borrow();
+                let at = at as usize;
+                guest[at..(at + len).min(guest.len())].to_vec()
+            }
+        };
+        let mut write = {
+            let guest = guest.clone();
+            move |at: u32, bytes: &[u8]| {
+                guest.borrow_mut()[at as usize..at as usize + bytes.len()]
+                    .copy_from_slice(bytes);
+            }
+        };
+        let target = |value: u8| GxmChainTarget {
+            data_addr: addr,
+            width: 2,
+            height: 2,
+            stride_px: 0,
+            format: 0,
+            gamma: false,
+            raw_msaa: false,
+            rgba: vec![value; 16].into(),
+            depth_writeback: Vec::new(),
+            final_image: None,
+        };
+        let first = HeldWritebacks {
+            colour: plan_writebacks(&scenes, &mut read),
+            depth: Vec::new(),
+        };
+        let mut held = HeldWritebacks {
+            colour: plan_writebacks(&scenes, &mut read),
+            depth: Vec::new(),
+        };
+        let (mut owed, mut owed_depth) = (Vec::new(), Vec::new());
+        stash_owed_writebacks(&[target(7)], &first, &mut owed, &mut owed_depth);
+        let finished_guest = guest.clone();
+        let drained = drain_owed_and_held(
+            owed,
+            owed_depth,
+            &mut held,
+            move || {
+                assert_eq!(
+                    finished_guest.borrow()[addr as usize..addr as usize + 16].to_vec(),
+                    vec![7; 16],
+                    "the owed pixels land before the held chain finishes"
+                );
+                Ok(Some(vec![target(11)]))
+            },
+            &mut read,
+            &mut write,
+        );
+        assert_eq!(drained, Ok(true));
+        assert_eq!(
+            guest.borrow()[addr as usize..addr as usize + 16].to_vec(),
+            vec![11; 16],
+            "the held pixels land over the owed ones"
+        );
+    }
+
+    #[test]
+    fn a_partial_overlap_refreshes_no_baseline() {
+        use vitars_core::capture::ColorSurface;
+        // Geometry is `(addr, width, height, stride)`. The
+        // owed writeback lands first, the held plan was
+        // fingerprinted before it, and the held writeback
+        // then tries to land: it may only do so where the
+        // landed rows covered every fingerprinted row.
+        // Anything partial keeps its baseline whole and
+        // drops, rather than absorb bytes no guard checked.
+        fn run(
+            owed_geom: (u32, u32, u32, u32),
+            held_geom: (u32, u32, u32, u32),
+        ) -> (bool, bool, Vec<u8>) {
+            let scene = |(addr, width, height, stride_pixels)| {
+                let mut scene = Scene::default();
+                scene.color = Some(ColorSurface {
+                    format: 0,
+                    surface_type: 0,
+                    width,
+                    height,
+                    stride_pixels,
+                    data_addr: addr,
+                    scale_mode: 0,
+                    gamma: 0,
+                });
+                scene
+            };
+            let target = |(addr, width, height, _stride), value: u8| GxmChainTarget {
+                data_addr: addr,
+                width,
+                height,
+                stride_px: 0,
+                format: 0,
+                gamma: false,
+                raw_msaa: false,
+                rgba: vec![value; (width * height * 4) as usize].into(),
+                depth_writeback: Vec::new(),
+                final_image: None,
+            };
+            let guest = std::rc::Rc::new(std::cell::RefCell::new(vec![0u8; 0x40000]));
+            let mut read = {
+                let guest = guest.clone();
+                move |at: u32, len: usize| {
+                    let guest = guest.borrow();
+                    let at = at as usize;
+                    guest[at..(at + len).min(guest.len())].to_vec()
+                }
+            };
+            let mut write = {
+                let guest = guest.clone();
+                move |at: u32, bytes: &[u8]| {
+                    guest.borrow_mut()[at as usize..at as usize + bytes.len()]
+                        .copy_from_slice(bytes);
+                }
+            };
+            let owed_plans = HeldWritebacks {
+                colour: plan_writebacks(&[scene(owed_geom)], &mut read),
+                depth: Vec::new(),
+            };
+            let mut held = HeldWritebacks {
+                colour: plan_writebacks(&[scene(held_geom)], &mut read),
+                depth: Vec::new(),
+            };
+            let planned_baseline = held.colour[0].baseline;
+            assert!(planned_baseline.is_some());
+            let (mut owed, mut owed_depth) = (Vec::new(), Vec::new());
+            stash_owed_writebacks(&[target(owed_geom, 7)], &owed_plans, &mut owed, &mut owed_depth);
+            let landed = land_owed_writebacks(owed, owed_depth, &mut held, &mut read, &mut write);
+            assert_eq!(landed.len(), 1, "the owed writeback itself lands");
+            let baseline_moved = held.colour[0].baseline != planned_baseline;
+            let (mut owed, mut owed_depth) = (Vec::new(), Vec::new());
+            stash_owed_writebacks(&[target(held_geom, 11)], &held, &mut owed, &mut owed_depth);
+            let landed = land_owed_writebacks(
+                owed,
+                owed_depth,
+                &mut HeldWritebacks::default(),
+                &mut read,
+                &mut write,
+            );
+            let at = held_geom.0 as usize;
+            (
+                baseline_moved,
+                !landed.is_empty(),
+                guest.borrow()[at..at + 128].to_vec(),
+            )
+        }
+        // A smaller extent at the same address covers only
+        // the first rows of the held region.
+        let (moved, landed, guest) = run((0x31700, 2, 2, 2), (0x31700, 4, 4, 4));
+        assert!(!moved && !landed, "smaller extent absorbs nothing");
+        assert_eq!(guest[..16], [7; 16]);
+        assert!(guest[16..].iter().all(|byte| *byte == 0));
+        // The same extent at a wider stride writes different
+        // rows: the held rows between them are uncovered.
+        let (moved, landed, guest) = run((0x31800, 4, 4, 8), (0x31800, 4, 4, 4));
+        assert!(!moved && !landed, "a stride change absorbs nothing");
+        assert_eq!(guest[..16], [7; 16]);
+        assert!(guest[16..32].iter().all(|byte| *byte == 0));
+        assert_eq!(guest[32..48], [7; 16]);
+        // An offset overlap covers the held rows below the
+        // first and leaves the first uncovered.
+        let (moved, landed, guest) = run((0x31910, 4, 4, 4), (0x31900, 4, 4, 4));
+        assert!(!moved && !landed, "an offset overlap absorbs nothing");
+        assert!(guest[..16].iter().all(|byte| *byte == 0));
+        assert!(guest[16..80].iter().all(|byte| *byte == 7));
+        // The covering control: a taller extent at the held
+        // width and stride covers every fingerprinted row,
+        // refreshes, and the held writeback lands.
+        let (moved, landed, guest) = run((0x31a00, 4, 4, 4), (0x31a00, 4, 2, 4));
+        assert!(moved && landed, "full row coverage refreshes");
+        assert_eq!(guest[..32], [11; 32]);
+        assert_eq!(guest[32..64], [7; 32]);
+        // Format must match too, even where the rows would
+        // cover: the landed bytes are not the held surface's
+        // pixels, and nothing proved its region untouched
+        // in its own layout.
+        let landed = LandedWriteback {
+            addr: 0x31b00,
+            width: 4,
+            height: 4,
+            stride_pixels: 4,
+            format: 0,
+        };
+        let mut surface = ColorSurface {
+            format: 0x6080_0000,
+            surface_type: 0,
+            width: 4,
+            height: 4,
+            stride_pixels: 4,
+            data_addr: 0x31b00,
+            scale_mode: 0,
+            gamma: 0,
+        };
+        assert!(!landed.covers(0x31b00, &surface));
+        surface.format = 0;
+        assert!(landed.covers(0x31b00, &surface));
     }
 
     #[test]
@@ -4017,9 +5059,13 @@ mod tests {
             let (mut owed, mut owed_depth) = (Vec::new(), Vec::new());
             let stashed = stash_owed_writebacks(&targets, &plans, &mut owed, &mut owed_depth);
             let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
-            land_owed_writebacks(owed, owed_depth, &mut read, &mut |addr, bytes| {
-                writes.push((addr, bytes.to_vec()))
-            });
+            land_owed_writebacks(
+                owed,
+                owed_depth,
+                &mut HeldWritebacks::default(),
+                &mut read,
+                &mut |addr, bytes| writes.push((addr, bytes.to_vec())),
+            );
             (stashed, writes)
         }
         let colour = |addr: u32| vec![(addr, vec![7; 8]), (addr + 8, vec![7; 8])];
@@ -4129,9 +5175,13 @@ mod tests {
             let owed = held_depth_writebacks(&targets, &plans);
             assert_eq!(owed.len(), 1, "grid writeback paired");
             let mut writes: Vec<(u32, Vec<u8>)> = Vec::new();
-            apply_owed_depth_writebacks(owed, &mut read, &mut |addr, bytes| {
-                writes.push((addr, bytes.to_vec()))
-            });
+            land_owed_writebacks(
+                Vec::new(),
+                owed,
+                &mut HeldWritebacks::default(),
+                &mut read,
+                &mut |addr, bytes| writes.push((addr, bytes.to_vec())),
+            );
             writes
         };
         let writes = run_case(|_| {});
