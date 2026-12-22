@@ -440,12 +440,44 @@ pub(super) struct DecodedEntry {
     /// `(epoch, generation)` the snapshot was last proven at, copied
     /// out of [`TextureSnapshots::stamps`] so a later scene can
     /// re-prove from the dirty map alone - see
-    /// [`TextureSnapshots::prove_stamp_clean`]. `None` where no stamp
+    /// [`TextureSnapshots::prove_inputs_clean`]. `None` where no stamp
     /// was recorded (no dirty tracking, or a dropped binding).
     pub(super) stamp: Option<(u8, u64)>,
     /// Frame the snapshot's recency was last recorded in, so the
     /// stamp proof records it once per frame, not once per scene.
     pub(super) used_frame: u64,
+    /// The colour table behind a PALETTED decode - see [`PaletteDep`].
+    /// `None` for every other format, whose pixels are the snapshot itself.
+    pub(super) palette: Option<PaletteDep>,
+}
+
+/// The second guest range a paletted decode is a function of.
+///
+/// The expansion a kept decode or set holds is host-built, so it is the
+/// snapshot entry of NEITHER range it came from: proving it against the
+/// index range alone compared the expansion's buffer with the indices'
+/// and declined every scene, and the palette range was never snapshotted
+/// or stamped at all - the re-decode that followed re-read and hashed it,
+/// which is the only reason a rewritten palette was ever seen. Recording
+/// both input buffers with the palette range's own stamp makes the proof
+/// say what it means: the expansion stands exactly while both ranges do.
+#[derive(Clone)]
+pub(super) struct PaletteDep {
+    /// The `(addr, len)` snapshot the colour table came from.
+    pub(super) snap: (u32, usize),
+    /// `(epoch, generation)` the table was last proven at - see
+    /// [`DecodedEntry::stamp`].
+    pub(super) stamp: Option<(u8, u64)>,
+    /// Frame the table's recency was last recorded in - see
+    /// [`DecodedEntry::used_frame`].
+    pub(super) used_frame: u64,
+    /// The index buffer that was expanded: the snapshot entry behind the
+    /// owning entry's `snap`, kept so the proof can pointer-compare the
+    /// range's entry with the buffer actually expanded, not with the
+    /// expansion.
+    pub(super) indices: Arc<[u8]>,
+    /// The colour-table buffer that was expanded through.
+    pub(super) palette: Arc<[u8]>,
 }
 
 /// One dependency of a kept set - see [`SetEntry::deps`].
@@ -460,6 +492,8 @@ pub(super) struct SetDep {
     pub(super) stamp: Option<(u8, u64)>,
     /// Frame recency was last recorded in - see [`DecodedEntry::used_frame`].
     pub(super) used_frame: u64,
+    /// The colour table behind a paletted unit - see [`PaletteDep`].
+    pub(super) palette: Option<PaletteDep>,
 }
 
 /// A whole draw's finished texture list, kept across scenes. See

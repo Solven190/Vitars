@@ -226,7 +226,7 @@ pub(super) static RESOLVER_ATTACHED: std::sync::atomic::AtomicBool = std::sync::
 ///
 /// The stamp edge of that cycle is gone: re-proving a kept texture
 /// set needs only the dirty-stamp map and the retained buffers, no
-/// guest bytes and no re-arming (`prove_stamp_clean`), and the map
+/// guest bytes and no re-arming (`prove_inputs_clean_map`), and the map
 /// is now lendable without the guest-memory lock ([`StampMap`],
 /// [`prove_deferred_textures`]). A worker proving stamps alone
 /// holds snaps and never waits for guest memory, so it closes no

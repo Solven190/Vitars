@@ -475,9 +475,10 @@ impl TextureSnapshots {
     /// when the epoch renumbered since the stamp was copied
     /// (generation mismatch), when the snapshot entry itself was
     /// evicted (its bytes and identity are the cache's to account)
-    /// or is not the very buffer the memo holds (a paletted
-    /// expansion is built from the snapshot, not it, and its
-    /// palette is a second input this scan does not cover), when
+    /// or is not the very buffer the memo holds (for a paletted
+    /// expansion that buffer is the INDEX buffer it was built
+    /// from, and its palette is proved beside it - see
+    /// [`Self::prove_inputs_clean_map`]), when
     /// the map says written or will not answer, and when a stamp
     /// landing overlapped the scan (see [`StampMap`]'s landing
     /// accounting - the guest-thread form never sees one, the
@@ -489,29 +490,7 @@ impl TextureSnapshots {
     /// `set_resolver_attached` for the edges that remain.
     ///
     /// Returns the stamp to store in place of `stamp`.
-    pub(super) fn prove_stamp_clean(
-        &mut self,
-        ctx: &GuestCtx,
-        snap: (u32, usize),
-        stamp: Option<(u8, u64)>,
-        used_frame: &mut u64,
-        held: &Arc<[u8]>,
-    ) -> Option<(u8, u64)> {
-        match self.prove_stamp_clean_map(
-            &CtxStampMap(ctx),
-            ctx.base,
-            snap,
-            stamp,
-            used_frame,
-            held,
-            true,
-        ) {
-            StampProof::Proven(stamp) => Some(stamp),
-            StampProof::Declined | StampProof::Activity => None,
-        }
-    }
-
-    /// [`Self::prove_stamp_clean`] over a lent stamp map: no
+    /// Over a lent stamp map: no
     /// guest bytes, no guest-memory lock - the form a proving
     /// worker off the guest thread runs. See [`StampMap`] for
     /// the landing accounting this validates before recording.
@@ -592,6 +571,87 @@ impl TextureSnapshots {
             self.checked_this_scene.insert(snap);
         }
         StampProof::Proven((self.scene_stamp, generation))
+    }
+
+    /// [`Self::prove_stamp_clean_map`] for a decode's whole input: the
+    /// snapshot range, and - for a paletted texture - the colour table
+    /// beside it ([`PaletteDep`]). The buffer the memo holds for a
+    /// paletted unit is the host-built expansion, which no snapshot entry
+    /// can pointer-match, so the index range is proved against the index
+    /// buffer that was expanded and the palette range against the table
+    /// that was expanded through. Both must prove; a stamp refreshed on
+    /// the first range before the second declines is one a clean scan
+    /// earned, exactly as in the set proof. Returns the stamp to store
+    /// for the snapshot range; the palette's is written back into `palette`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prove_inputs_clean_map(
+        &mut self,
+        map: &dyn StampMap,
+        base: u32,
+        snap: (u32, usize),
+        stamp: Option<(u8, u64)>,
+        used_frame: &mut u64,
+        held: &Arc<[u8]>,
+        palette: Option<&mut PaletteDep>,
+        scene_scoped: bool,
+    ) -> StampProof {
+        let index_held = match &palette {
+            Some(p) => p.indices.clone(),
+            None => held.clone(),
+        };
+        let stamp = match self.prove_stamp_clean_map(
+            map,
+            base,
+            snap,
+            stamp,
+            used_frame,
+            &index_held,
+            scene_scoped,
+        ) {
+            StampProof::Proven(stamp) => stamp,
+            declined => return declined,
+        };
+        if let Some(p) = palette {
+            match self.prove_stamp_clean_map(
+                map,
+                base,
+                p.snap,
+                p.stamp,
+                &mut p.used_frame,
+                &p.palette,
+                scene_scoped,
+            ) {
+                StampProof::Proven(stamp) => p.stamp = Some(stamp),
+                declined => return declined,
+            }
+        }
+        StampProof::Proven(stamp)
+    }
+
+    /// [`Self::prove_inputs_clean_map`] on the guest thread.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prove_inputs_clean(
+        &mut self,
+        ctx: &GuestCtx,
+        snap: (u32, usize),
+        stamp: Option<(u8, u64)>,
+        used_frame: &mut u64,
+        held: &Arc<[u8]>,
+        palette: Option<&mut PaletteDep>,
+    ) -> Option<(u8, u64)> {
+        match self.prove_inputs_clean_map(
+            &CtxStampMap(ctx),
+            ctx.base,
+            snap,
+            stamp,
+            used_frame,
+            held,
+            palette,
+            true,
+        ) {
+            StampProof::Proven(stamp) => Some(stamp),
+            StampProof::Declined | StampProof::Activity => None,
+        }
     }
 
     /// THE HOST JUST WROTE THIS TEXTURE, SO NOBODY HAS TO FIND OUT WHETHER IT CHANGED.
@@ -2811,12 +2871,14 @@ impl TextureSnapshots {
         // answer ("proven earlier in this scene") paid two hashes and a refcount pair it had no
         // use for. It is called once per dependency of every set re-proven in a scene, which is
         // ~1,150 times a frame on a race.
-        let (snap, degraded, stamp, mut used_frame) = match self.decoded.get(&key) {
+        let (snap, degraded, stamp, mut used_frame, mut palette) = match self.decoded.get(&key) {
             None => return None,
             Some(e) if e.valid_scene == self.scene_seq => return Some(e.res.clone()),
-            Some(e) => (e.snap, e.degraded, e.stamp, e.used_frame),
+            Some(e) => (e.snap, e.degraded, e.stamp, e.used_frame, e.palette.clone()),
         };
-        // Clean stamps answer alone - see `prove_stamp_clean`.
+        // Clean stamps answer alone - see `prove_inputs_clean`. A paletted
+        // decode proves its index range and its colour table, the two
+        // ranges the expansion is a function of.
         let held_pixels = self
             .decoded
             .get(&key)
@@ -2825,12 +2887,19 @@ impl TextureSnapshots {
         if !degraded
             && let Some(snap) = snap
             && let Some(held) = &held_pixels
-            && let Some(stamp) =
-                self.prove_stamp_clean(ctx, snap, stamp, &mut used_frame, held)
+            && let Some(stamp) = self.prove_inputs_clean(
+                ctx,
+                snap,
+                stamp,
+                &mut used_frame,
+                held,
+                palette.as_mut(),
+            )
             && let Some(e) = self.decoded.get_mut(&key)
         {
             e.stamp = Some(stamp);
             e.used_frame = used_frame;
+            e.palette = palette;
             e.valid_scene = self.scene_seq;
             return Some(e.res.clone());
         }
@@ -2843,16 +2912,34 @@ impl TextureSnapshots {
             return None;
         };
         let (addr, len) = snap.expect("an Ok entry always records its snapshot key");
+        // The ladder, over the same inputs the stamp proof names: the
+        // snapshot buffer itself, or - paletted - the index buffer and the
+        // colour table the expansion was built from. Either range handing
+        // back a different buffer is a different texture, and the entry
+        // dies for the rebuild; a range written with identical bytes hands
+        // back the same buffer and the expansion stands.
         let current = self.get_or_read(ctx, addr, len);
-        if Arc::ptr_eq(&current, &held) {
+        let proven = match &palette {
+            None => Arc::ptr_eq(&current, &held),
+            Some(p) => {
+                Arc::ptr_eq(&current, &p.indices)
+                    && Arc::ptr_eq(&self.get_or_read(ctx, p.snap.0, p.snap.1), &p.palette)
+            }
+        };
+        if proven {
             // Re-fetched rather than held across the `get_or_read`: that call can clear
             // this very map (its insert enforces the snapshot budget), and then there is
             // nothing left to stamp - which falls through to the rebuild, correctly.
             let stamp = self.proof_stamp((addr, len));
+            if let Some(p) = &mut palette {
+                p.stamp = self.proof_stamp(p.snap);
+                p.used_frame = self.frame_seq;
+            }
             if let Some(e) = self.decoded.get_mut(&key) {
                 e.valid_scene = self.scene_seq;
                 e.stamp = stamp;
                 e.used_frame = self.frame_seq;
+                e.palette = palette;
                 return Some(e.res.clone());
             }
         }
@@ -2905,13 +2992,20 @@ impl TextureSnapshots {
         let e = self.snapshot_sets.get(&key)?;
         let (list, null_drops) = (e.list.clone(), e.null_drops);
         // Clean stamps on every dependency answer alone, without the
-        // per-binding ladder below - see `prove_stamp_clean`. A
+        // per-binding ladder below - see `prove_inputs_clean`. A
         // dependency that declines (written, renumbered, evicted)
         // falls through to that ladder, which decides as before;
         // stamps refreshed on the way stay refreshed either way.
         let mut stamp_proven = true;
         for dep in deps.iter_mut() {
-            match self.prove_stamp_clean(ctx, dep.snap, dep.stamp, &mut dep.used_frame, &dep.pixels) {
+            match self.prove_inputs_clean(
+                ctx,
+                dep.snap,
+                dep.stamp,
+                &mut dep.used_frame,
+                &dep.pixels,
+                dep.palette.as_mut(),
+            ) {
                 Some(stamp) => dep.stamp = Some(stamp),
                 None => {
                     stamp_proven = false;
@@ -2933,10 +3027,15 @@ impl TextureSnapshots {
             }
             if proven {
                 // Recapture the stamps the ladder just re-established,
-                // so the next scene can take the stamp proof.
+                // so the next scene can take the stamp proof - the
+                // colour table's beside the indices'.
                 for dep in deps.iter_mut() {
                     dep.stamp = self.proof_stamp(dep.snap);
                     dep.used_frame = self.frame_seq;
+                    if let Some(p) = &mut dep.palette {
+                        p.stamp = self.proof_stamp(p.snap);
+                        p.used_frame = self.frame_seq;
+                    }
                 }
             }
         }
@@ -3057,13 +3156,14 @@ impl TextureSnapshots {
         // list instead of rebuilding it.
         let proved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for dep in deps.iter_mut() {
-                match self.prove_stamp_clean_map(
+                match self.prove_inputs_clean_map(
                     map,
                     base,
                     dep.snap,
                     dep.stamp,
                     &mut dep.used_frame,
                     &dep.pixels,
+                    dep.palette.as_mut(),
                     false,
                 ) {
                     StampProof::Proven(stamp) => dep.stamp = Some(stamp),
@@ -3238,6 +3338,7 @@ impl TextureSnapshots {
                     snap,
                     stamp: e.stamp,
                     used_frame: e.used_frame,
+                    palette: e.palette.clone(),
                 }),
                 _ => None,
             });

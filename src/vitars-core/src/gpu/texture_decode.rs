@@ -718,16 +718,17 @@ pub(super) fn decode_texture_pixels(
     };
     let scene = cache.scene_seq;
     let frame = cache.frame_seq;
-    let entry = move |res, snap, degraded, stamp| DecodedEntry {
+    let entry = move |res, snap, degraded, stamp, palette| DecodedEntry {
         res,
         snap,
         degraded,
         valid_scene: scene,
         stamp,
         used_frame: frame,
+        palette,
     };
     let Some(t) = template else {
-        return entry(Err(1), None, false, None);
+        return entry(Err(1), None, false, None, None);
     };
     let mut levels = t.snapshot_levels;
     let mut face_bytes = t.face_bytes;
@@ -766,7 +767,7 @@ pub(super) fn decode_texture_pixels(
             t.width,
             t.height,
         );
-        return entry(Err(2), None, false, None);
+        return entry(Err(2), None, false, None, None);
     }
     let snap = Some((t.data_addr, snap_len));
     // A PALETTED TEXTURE IS EXPANDED HERE, ONCE, RATHER THAN AT EVERY TEXEL FETCH.
@@ -778,15 +779,21 @@ pub(super) fn decode_texture_pixels(
     // the hottest loop in the engine. Turning the indices into their colours right here means
     // everything downstream sees an ordinary 32-bit texture and cannot tell the difference -
     // which is also exactly what the hardware's sampler presents.
-    let (base_format, stride, face_bytes, levels, pixels) =
+    let (base_format, stride, face_bytes, levels, pixels, palette_dep) =
         match crate::software_rasterizer::palette_entries(t.base_format) {
-            None => (t.base_format, t.stride, face_bytes, levels, pixels),
+            None => (t.base_format, t.stride, face_bytes, levels, pixels, None),
             Some(entries) => {
                 let pal_len = entries as usize * 4;
-                let palette = if t.palette_addr == 0 {
-                    Vec::new()
+                // THROUGH THE SNAPSHOT LAYER, like the indices: the table is
+                // a second guest range the expansion is a function of, so it
+                // is snapshotted, stamped and armed beside them and the kept
+                // decode records both ranges ([`PaletteDep`]). Read raw, it
+                // was never stamped, and only this re-decode re-reading and
+                // hashing it ever saw a rewritten palette.
+                let palette: std::sync::Arc<[u8]> = if t.palette_addr == 0 {
+                    std::sync::Arc::from(Vec::new())
                 } else {
-                    ctx.read_bytes(t.palette_addr, pal_len)
+                    cache.get_or_read(ctx, t.palette_addr, pal_len)
                 };
                 if palette.len() < pal_len {
                     report_missing_palette(
@@ -796,7 +803,7 @@ pub(super) fn decode_texture_pixels(
                         palette.len(),
                         pal_len,
                     );
-                    return entry(Err(4), None, false, None);
+                    return entry(Err(4), None, false, None, None);
                 }
                 // THE EXPANSION IS REMEMBERED AGAINST ITS INPUTS, and the identity with
                 // it. See `TextureSnapshots::expanded_palette` for the measurement: minting a
@@ -808,7 +815,7 @@ pub(super) fn decode_texture_pixels(
                         h ^= v;
                         h = h.wrapping_mul(0x0000_0100_0000_01b3);
                     };
-                    for b in &palette {
+                    for b in palette.iter() {
                         mix(*b as u64);
                     }
                     // THE SHAPE TOO, because the expansion is a function of it and the entry is
@@ -827,6 +834,14 @@ pub(super) fn decode_texture_pixels(
                     }
                     h
                 };
+                // The two input ranges, for the kept decode's re-proof.
+                let palette_dep = Some(PaletteDep {
+                    snap: (t.palette_addr, pal_len),
+                    stamp: cache.proof_stamp((t.palette_addr, pal_len)),
+                    used_frame: frame,
+                    indices: pixels.clone(),
+                    palette: palette.clone(),
+                });
                 let src_id = pixels_id;
                 let held = cache
                     .expanded_palette(t.data_addr, pixels.len(), src_id, pal_key)
@@ -834,7 +849,7 @@ pub(super) fn decode_texture_pixels(
                 match held {
                     Some((px, id, stride, fb)) => {
                         pixels_id = id;
-                        (crate::software_rasterizer::U8U8U8U8, stride, fb, levels, px)
+                        (crate::software_rasterizer::U8U8U8U8, stride, fb, levels, px, palette_dep)
                     }
                     None => {
                         match expand_paletted_texture(&t, &pixels, &palette, levels, face_bytes) {
@@ -862,7 +877,7 @@ pub(super) fn decode_texture_pixels(
                                         face_bytes: fb,
                                     },
                                 );
-                                (crate::software_rasterizer::U8U8U8U8, stride, fb, levels, px)
+                                (crate::software_rasterizer::U8U8U8U8, stride, fb, levels, px, palette_dep)
                             }
                             None => {
                                 report_unexpandable_palette(
@@ -872,7 +887,7 @@ pub(super) fn decode_texture_pixels(
                                     t.width,
                                     t.height,
                                 );
-                                return entry(Err(5), None, false, None);
+                                return entry(Err(5), None, false, None, None);
                             }
                         }
                     }
@@ -913,6 +928,7 @@ pub(super) fn decode_texture_pixels(
         snap,
         degraded,
         snap.and_then(|snap| cache.proof_stamp(snap)),
+        palette_dep,
     )
 }
 

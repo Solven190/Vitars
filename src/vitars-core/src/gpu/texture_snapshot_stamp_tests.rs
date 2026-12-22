@@ -1549,6 +1549,125 @@ fn an_unchanged_paletted_texture_keeps_its_expansion() {
     );
 }
 
+/// A PALETTED TEXTURE RE-PROVES FROM BOTH ITS RANGES, OR NOT AT ALL.
+///
+/// The expansion is a function of two guest ranges - the indices and the
+/// colour table - but the kept decode and the kept set used to record only
+/// the index range's stamp, and the buffer they hold is the host-built
+/// expansion, which is in neither range's snapshot entry. The stamp proof
+/// therefore always declined on the pointer compare and the ladder always
+/// re-decoded: correct only because the re-decode re-read the palette and
+/// hashed it. The palette range is now snapshotted and stamped beside the
+/// indices, so an unchanged pair re-proves from the stamps alone - no byte
+/// compare, no re-arming, no re-decode - and a palette-only store kills the
+/// proof and produces the new colour.
+#[test]
+fn a_paletted_texture_reproves_from_both_stamps() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let (tex, pal) = (12 * PAGE as u32, 13 * PAGE as u32);
+    for i in 0..16usize {
+        mem.guest_store(tex as usize + i, (i % 4) as u8);
+    }
+    for e in 0..4usize {
+        for (b, v) in [(0u8, 10u8), (1, 20), (2, 30), (3, 255)] {
+            mem.guest_store(pal as usize + e * 4 + b as usize, v.wrapping_add(e as u8));
+        }
+    }
+    let words = [0u32, (3 << 29) | (3 << 12) | 3, tex, pal >> 6];
+    let binding = TextureBinding {
+        unit: 0,
+        addr: 0x1000,
+        words,
+        from_precomputed: false,
+    };
+    let fmt = Some(crate::software_rasterizer::P8 << 24);
+    let decode = |snaps: &mut TextureSnapshots,
+                  mem: &mut StampedMemory,
+                  regs: &mut [u32; REG_COUNT],
+                  vfp: &mut [u32; VFP_ARG_COUNT]| {
+        let ctx = ctx_over(regs, vfp, mem);
+        snaps.begin_scene();
+        decode_texture(&ctx, snaps, &binding, fmt, None, 0).expect("a P8 texture decodes")
+    };
+
+    let first = decode(&mut snaps, &mut mem, &mut regs, &mut vfp);
+    assert_eq!(&first.pixels[..4], &[10, 20, 30, 255], "texel 0 is entry 0");
+    let list: Arc<[crate::capture::BoundTexture]> = vec![first.clone()].into();
+    snaps.set_insert(42, 9, std::slice::from_ref(&binding), list.clone());
+
+    // Nothing stored: the kept set re-proves from the two stamps alone.
+    c.protects.set(0);
+    c.borrows.set(0);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        let got = snaps
+            .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+            .expect("both stamps clean re-prove the kept set");
+        assert!(Arc::ptr_eq(&got, &list));
+    }
+    assert_eq!(c.protects.get(), 0, "no re-arming on a clean proof");
+    assert_eq!(c.borrows.get(), 0, "no byte compare on a clean proof");
+
+    // And the kept decode does, in the next scene, without re-decoding.
+    c.protects.set(0);
+    c.borrows.set(0);
+    let again = decode(&mut snaps, &mut mem, &mut regs, &mut vfp);
+    assert!(Arc::ptr_eq(&first.pixels, &again.pixels), "same expansion");
+    assert_eq!(first.pixels_id, again.pixels_id);
+    assert_eq!(c.protects.get(), 0, "no re-arming on a clean proof");
+    assert_eq!(c.borrows.get(), 0, "no byte compare on a clean proof");
+
+    // The lent stamp map proves the same set for a worker, palette included.
+    let lent = mem.lent();
+    snaps.begin_scene();
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_some(),
+        "the worker proof covers the palette range too"
+    );
+
+    // A palette-only store: the set dies, the worker declines but keeps its
+    // entry, and the re-decode carries the new colour.
+    mem.guest_store(pal as usize + 1, 99);
+    snaps.begin_scene();
+    assert!(
+        snaps
+            .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
+            .is_none(),
+        "a written palette declines the worker proof"
+    );
+    assert!(snaps.snapshot_sets.contains_key(&42), "entry kept");
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        assert!(
+            snaps
+                .set_validated(&ctx, 42, 9, std::slice::from_ref(&binding))
+                .is_none(),
+            "a written palette kills the kept set"
+        );
+    }
+    let repalette = decode(&mut snaps, &mut mem, &mut regs, &mut vfp);
+    assert_eq!(
+        &repalette.pixels[..4],
+        &[10, 99, 30, 255],
+        "the new palette entry is the texel"
+    );
+    assert_ne!(first.pixels_id, repalette.pixels_id);
+
+    // Written with the SAME bytes, the palette is the same table: the ladder
+    // compares and the expansion - buffer and identity - survives.
+    mem.guest_store(pal as usize + 1, 99);
+    let same = decode(&mut snaps, &mut mem, &mut regs, &mut vfp);
+    assert!(Arc::ptr_eq(&repalette.pixels, &same.pixels));
+    assert_eq!(repalette.pixels_id, same.pixels_id);
+}
+
 /// Freed guest memory must not keep serving its old geometry.
 #[test]
 fn a_freed_range_drops_its_vertex_snapshot() {
@@ -1700,6 +1819,7 @@ fn a_clean_stamp_reproves_a_kept_set_without_rearming() {
                 valid_scene: snaps.scene_seq,
                 stamp: snaps.proof_stamp((addr, len)),
                 used_frame: snaps.frame_seq,
+                palette: None,
             },
         );
         let list: Arc<[crate::capture::BoundTexture]> = vec![tex].into();
@@ -1836,6 +1956,7 @@ fn a_lent_stamp_map_proves_a_kept_set_and_declines_without_dropping_it() {
                 valid_scene: snaps.scene_seq,
                 stamp: snaps.proof_stamp((addr, len)),
                 used_frame: snaps.frame_seq,
+                palette: None,
             },
         );
         let list: Arc<[crate::capture::BoundTexture]> = vec![tex].into();
@@ -1953,6 +2074,7 @@ fn kept_set(
             valid_scene: snaps.scene_seq,
             stamp: snaps.proof_stamp((addr, len)),
             used_frame: snaps.frame_seq,
+            palette: None,
         },
     );
     let list: Arc<[crate::capture::BoundTexture]> = vec![tex].into();
