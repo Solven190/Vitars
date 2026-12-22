@@ -86,6 +86,89 @@ pub struct AsyncResolve {
     pub(super) cv: std::sync::Condvar,
     /// The stamp prover's counters - see [`StampStats`].
     pub(super) stamp_stats: std::sync::Arc<StampStats>,
+    /// The flip settle's counters - see [`SettleStats`].
+    pub(super) settle_stats: std::sync::Arc<SettleStats>,
+}
+
+/// The flip settle's counters, cumulative for the run: where
+/// the guest thread's settle time went - waiting for the
+/// stamp prover, reading geometry itself, applying posted
+/// jobs - and how much stamp work was still outstanding when
+/// it started. With [`StampStats`]' hits, misses and
+/// backpressure beside them, one log line says whether the
+/// prover is ahead of the flip, behind it, or declining the
+/// scenes the guest ladder then pays for.
+#[derive(Default)]
+pub struct SettleStats {
+    pub(super) settles: std::sync::atomic::AtomicU64,
+    pub(super) draws: std::sync::atomic::AtomicU64,
+    pub(super) stamp_outstanding: std::sync::atomic::AtomicU64,
+    pub(super) wait_us: std::sync::atomic::AtomicU64,
+    pub(super) geometry_us: std::sync::atomic::AtomicU64,
+    pub(super) apply_us: std::sync::atomic::AtomicU64,
+}
+
+/// One read of [`SettleStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettleStatsSnapshot {
+    pub settles: u64,
+    pub draws: u64,
+    pub stamp_outstanding: u64,
+    pub wait_us: u64,
+    pub geometry_us: u64,
+    pub apply_us: u64,
+}
+
+impl SettleStats {
+    pub(super) fn snapshot(&self) -> SettleStatsSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        SettleStatsSnapshot {
+            settles: self.settles.load(Relaxed),
+            draws: self.draws.load(Relaxed),
+            stamp_outstanding: self.stamp_outstanding.load(Relaxed),
+            wait_us: self.wait_us.load(Relaxed),
+            geometry_us: self.geometry_us.load(Relaxed),
+            apply_us: self.apply_us.load(Relaxed),
+        }
+    }
+
+    pub(super) fn note(counter: &std::sync::atomic::AtomicU64, by: u64) {
+        counter.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl SettleStatsSnapshot {
+    /// The one-line form the run log carries, per settle.
+    pub fn report(&self, stamp: &StampStatsSnapshot) -> String {
+        let per = |us: u64| {
+            if self.settles == 0 {
+                0.0
+            } else {
+                us as f64 / self.settles as f64 / 1000.0
+            }
+        };
+        format!(
+            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms geometry {:.2}ms apply {:.2}ms | stamp hits {} misses {} backpressure {} failed {}",
+            self.settles,
+            if self.settles == 0 {
+                0.0
+            } else {
+                self.draws as f64 / self.settles as f64
+            },
+            if self.settles == 0 {
+                0.0
+            } else {
+                self.stamp_outstanding as f64 / self.settles as f64
+            },
+            per(self.wait_us),
+            per(self.geometry_us),
+            per(self.apply_us),
+            stamp.hits,
+            stamp.misses,
+            stamp.backpressure,
+            stamp.failed
+        )
+    }
 }
 
 /// The stamp prover's counters, cumulative for the run. They
@@ -169,6 +252,10 @@ pub(super) struct AsyncResolveSlot {
     pub(super) stamp_queue: std::collections::VecDeque<StampJob>,
     /// Stamp jobs proven (or failed) and not yet applied.
     pub(super) stamp_done: Vec<StampJob>,
+    /// Stamp jobs the prover has picked and not yet posted,
+    /// by deferred id: a geometry apply that lands while one
+    /// is proving keeps that scene's id for it to find.
+    pub(super) stamp_proving: Vec<u64>,
     /// Stamp jobs queued or proving, not yet posted.
     pub(super) stamp_in_flight: u32,
     /// The resolver's and stamp prover's loops end.
@@ -188,6 +275,11 @@ impl AsyncResolve {
     /// The stamp prover's counters so far.
     pub fn stamp_stats(&self) -> StampStatsSnapshot {
         self.stamp_stats.snapshot()
+    }
+
+    /// The flip settle's counters so far.
+    pub fn settle_stats(&self) -> SettleStatsSnapshot {
+        self.settle_stats.snapshot()
     }
 
     /// End [`run_resolver`]'s and [`run_stamp_prover`]'s loops.
@@ -282,12 +374,38 @@ pub(super) fn stamp_prover_attached() -> bool {
     STAMP_PROVER_ATTACHED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// `VITARS_FLIP_SETTLE_OVERLAP=0` - the arm back to the
+/// settle that waits for the stamp prover first and queues
+/// only two scenes to it. See [`stamp_queue_cap`] and
+/// `VitaState::resolve_deferred_geometry`.
+pub(super) fn flip_settle_overlap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::knobs::var("VITARS_FLIP_SETTLE_OVERLAP")
+            .as_deref()
+            .map(str::trim)
+            != Ok("0")
+    })
+}
+
 /// Stamp jobs outstanding (queued plus proving) before
 /// `sceGxmEndScene` declines to queue and leaves the scene's
-/// textures to the guest settle: two scenes of lookahead is
-/// the overlap the prover can use, and past it the queue is
-/// only latency and retained descriptions.
-pub(super) const STAMP_QUEUE_CAP: u32 = 2;
+/// textures to the guest settle.
+///
+/// A whole frame's scenes, not two: the prover proves while
+/// the guest records the frame, and a two-scene cap declines
+/// every scene ended while two proofs are outstanding to the
+/// guest ladder at the flip - the settle cost this worker
+/// exists to move. The queue is still bounded, so a prover
+/// that cannot keep up declines past the cap exactly as
+/// before, counted as backpressure, and the retained
+/// descriptions are one frame's sampler spans. The settle
+/// reads its geometry before it waits for the queue, so a
+/// prover still behind at the flip overlaps that read
+/// instead of idling the guest thread ahead of it.
+pub(super) fn stamp_queue_cap() -> u32 {
+    if flip_settle_overlap() { 32 } else { 2 }
+}
 
 /// Attempts a stamp proof gets against an activity decline
 /// before it is a miss for the guest ladder. A landing is
@@ -429,6 +547,7 @@ pub fn run_stamp_prover(h: ResolverHandles, stamps: StampHandle) {
                     return;
                 }
                 if let Some(j) = slot.stamp_queue.pop_front() {
+                    slot.stamp_proving.push(j.id);
                     break j;
                 }
                 slot = h.post.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
@@ -452,6 +571,7 @@ pub fn run_stamp_prover(h: ResolverHandles, stamps: StampHandle) {
             StampStats::note(&h.post.stamp_stats.failed);
         }
         let mut slot = h.post.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.stamp_proving.retain(|id| *id != job.id);
         slot.stamp_done.push(job);
         slot.stamp_in_flight -= 1;
         h.post.cv.notify_all();

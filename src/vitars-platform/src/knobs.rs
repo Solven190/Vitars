@@ -149,6 +149,7 @@ pub const OVERRIDABLE: &[&str] = &[
     // `1`: a fiber's backing thread runs at its runner's priority and mask (default: priority 0xA0, any core).
     "VITARS_FIBER_RUNNER_PRIORITY",
     "VITARS_FLAGS_WIDE_C",
+    "VITARS_FLIP_SETTLE_OVERLAP",
     // The one frame whose per-SCENE digests are printed, so a cross-engine difference lands on
     // a PASS instead of on a whole frame.
     "VITARS_FRAME_CAPSULE",

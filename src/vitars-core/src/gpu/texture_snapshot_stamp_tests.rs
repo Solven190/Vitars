@@ -2659,26 +2659,27 @@ fn end_scene_queues_stamp_job_and_settle_reads_geometry() {
     worker.join().expect("stamp worker stops");
 }
 
-/// Backpressure at the cap: two jobs outstanding, the third
-/// scene's textures stay with its geometry for the guest
-/// settle's full ladder - counted, never queued unboundedly,
-/// and the settle still lands every scene.
+/// Backpressure at the cap: a whole frame's scenes queue for
+/// the prover, the scene past the cap keeps its textures with
+/// its geometry for the guest settle's full ladder - counted,
+/// never queued unboundedly, and the settle still lands
+/// every scene.
 #[test]
-fn stamp_queue_backpressure_leaves_third_scene_to_the_guest() {
+fn stamp_queue_backpressure_leaves_scene_past_cap_to_the_guest() {
     let _guard = attach_stamp_prover();
     let binding = stamp_binding();
     let mut mem = stamped_mem_with_geometry();
     let (mut st, list) = state_with_kept_set(&mut mem, &binding);
     // No worker running yet: the queue fills at the cap.
-    for _ in 0..3 {
+    for _ in 0..33 {
         end_scene_with_deferred_draw(&mut st, &binding);
     }
     let s = st.async_resolve.stamp_stats();
-    assert_eq!((s.queued, s.backpressure), (2, 1));
+    assert_eq!((s.queued, s.backpressure), (32, 1));
     assert!(st.pending_geometry[0].1[0].tex.is_none());
-    assert!(st.pending_geometry[1].1[0].tex.is_none());
+    assert!(st.pending_geometry[31].1[0].tex.is_none());
     assert!(
-        st.pending_geometry[2].1[0].tex.is_some(),
+        st.pending_geometry[32].1[0].tex.is_some(),
         "the declined scene keeps its descriptions"
     );
     let lent = mem.lent();
@@ -2692,11 +2693,79 @@ fn stamp_queue_backpressure_leaves_third_scene_to_the_guest() {
         let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
         st.resolve_deferred_geometry(&ctx);
     }
-    assert_eq!(st.capture.scenes.len(), 3);
+    assert_eq!(st.capture.scenes.len(), 33);
     for scene in &st.capture.scenes {
         assert!(Arc::ptr_eq(&scene.draws[0].textures, &list));
         assert_eq!(scene.draws[0].vertices.len(), 12);
     }
+    st.async_resolve.stop();
+    worker.join().expect("stamp worker stops");
+}
+
+/// The overlap settle, counted: geometry is read before the
+/// guest waits for the prover, in chunks past one chunk of
+/// draws, and the settle counters name the split - one
+/// settle, every draw, the one stamp job outstanding at its
+/// start - while every draw lands its geometry and its
+/// stamp-proven textures and the scene's deferred id clears.
+#[test]
+fn overlap_settle_chunks_geometry_and_counts_the_split() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    let handles = ResolverHandles {
+        post: st.async_resolve.clone(),
+        snaps: st.texture_snapshots.clone(),
+    };
+    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+    // One scene of forty draws: past two resolve chunks.
+    let mut draws = Vec::new();
+    let mut geos = Vec::new();
+    for _ in 0..40 {
+        draws.push(empty_draw());
+        let mut geo = deferred_draw(Some(Box::new(DeferredTextures {
+            span: Some(sampler_span(&binding)),
+            fheader: 9,
+            want: 0,
+            albedo: None,
+            vert: None,
+        })));
+        geo.index_addr = (40 * PAGE) as u32;
+        geo.index_len = 6;
+        geo.index_elem = 2;
+        geo.bound_streams[0] = (41 * PAGE) as u32;
+        geo.stride = 4;
+        geo.single_stream = true;
+        geos.push(geo);
+    }
+    st.scene = Some(crate::capture::Scene {
+        draws,
+        ..Default::default()
+    });
+    st.deferred_geometry = geos;
+    st.end_scene();
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    let scene = &st.capture.scenes[0];
+    assert_eq!(scene.deferred_id, 0, "geometry and stamp both applied");
+    for draw in &scene.draws {
+        assert!(Arc::ptr_eq(&draw.textures, &list));
+        assert_eq!(&*draw.indices, &[0, 0, 1, 0, 2, 0]);
+        assert_eq!(draw.vertices.len(), 12);
+    }
+    let settle = st.async_resolve.settle_stats();
+    assert_eq!(
+        (settle.settles, settle.draws, settle.stamp_outstanding),
+        (1, 40, 1)
+    );
+    let report = settle.report(&st.async_resolve.stamp_stats());
+    assert!(report.contains("flip settle: 1 settles 40 draws/settle"), "{report}");
+    assert!(report.contains("stamp hits 40 misses 0 backpressure 0"), "{report}");
     st.async_resolve.stop();
     worker.join().expect("stamp worker stops");
 }

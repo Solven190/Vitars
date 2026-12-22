@@ -102,29 +102,123 @@ impl VitaState {
     /// later ones (the next frame's, already ended) stay pending for their own flip - a
     /// kinematics job may still be filling their buffers (see the crowd note below).
     pub(super) fn resolve_deferred_geometry_upto(&mut self, ctx: &GuestCtx, upto: u64) {
-        self.settle_async_resolve(ctx);
+        let outstanding = self.stamp_outstanding();
+        if self.settle_overlaps() {
+            let draws = self.read_geometry_upto(ctx, upto);
+            self.settle_async_resolve(ctx);
+            self.note_settle(draws, outstanding);
+        } else {
+            self.settle_async_resolve(ctx);
+            let draws = self.read_geometry_upto(ctx, upto);
+            self.note_settle(draws, outstanding);
+        }
+    }
+
+    /// Whether this settle reads geometry before waiting for
+    /// the stamp prover: only where a prover is actually
+    /// proving (the full resolver proves with the geometry,
+    /// and its jobs must land first), and not under the
+    /// opt-out knob.
+    fn settle_overlaps(&self) -> bool {
+        flip_settle_overlap() && stamp_prover_attached() && !resolver_attached()
+    }
+
+    /// Stamp jobs queued or proving right now.
+    fn stamp_outstanding(&self) -> u64 {
+        self.async_resolve
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stamp_in_flight as u64
+    }
+
+    /// Count one settle that had work, and log the split at a
+    /// cadence that costs a run a handful of lines.
+    fn note_settle(&self, draws: u64, outstanding: u64) {
+        if draws == 0 && outstanding == 0 {
+            return;
+        }
+        let stats = &self.async_resolve.settle_stats;
+        SettleStats::note(&stats.draws, draws);
+        SettleStats::note(&stats.stamp_outstanding, outstanding);
+        SettleStats::note(&stats.settles, 1);
+        let settles = stats
+            .settles
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if settles.is_multiple_of(120) {
+            tracing::info!(
+                target: "vitars::status",
+                "{}",
+                self.async_resolve
+                    .settle_stats()
+                    .report(&self.async_resolve.stamp_stats())
+            );
+        }
+    }
+
+    /// Take and read the pending geometry up to `upto`, and
+    /// apply it. Returns the draws read. Under the overlap
+    /// arm the read is chunked, releasing the snapshot lock
+    /// between chunks so the stamp prover's chunks interleave
+    /// with it instead of queueing behind the whole job; the
+    /// outputs are the whole job's, in draw order (see
+    /// [`compute_resolve_job_chunked`]).
+    fn read_geometry_upto(&mut self, ctx: &GuestCtx, upto: u64) -> u64 {
+        let started = std::time::Instant::now();
         let _all = crate::perf::scope(crate::perf::Phase::DrawTotal);
         let _x = crate::perf::exclude_scope();
         let mut job = self.take_resolve_job(upto);
+        let draws: u64 = job.scenes.iter().map(|sc| sc.geo.len() as u64).sum();
         if job.scenes.is_empty() {
-            return;
+            return 0;
         }
-        {
-            let mut snaps = snaps!(self);
-            compute_resolve_job(&mut snaps, ctx, &mut job);
+        match resolve_chunk() {
+            chunk if chunk > 0 && self.settle_overlaps() => {
+                let snaps = self.texture_snapshots.clone();
+                compute_resolve_job_chunked(&mut job, &snaps, ctx, chunk);
+            }
+            _ => {
+                let mut snaps = snaps!(self);
+                compute_resolve_job(&mut snaps, ctx, &mut job);
+            }
         }
         self.apply_resolve_job(ctx, job);
+        SettleStats::note(
+            &self.async_resolve.settle_stats.geometry_us,
+            started.elapsed().as_micros() as u64,
+        );
+        draws
     }
 
     pub fn resolve_deferred_geometry(&mut self, ctx: &GuestCtx) {
         // Everything pending is read now, so no flip boundary is owed any more.
         self.flip_resolve_upto = None;
+        let outstanding = self.stamp_outstanding();
+        if self.settle_overlaps() {
+            // Geometry first, in chunks: the stamp prover keeps
+            // proving between them, and the wait below is only
+            // for whatever it has not finished by then. The
+            // contract is unchanged - everything is applied
+            // before this returns, so a sync point still sees
+            // every ended scene's bytes and textures.
+            let draws = self.read_pending_geometry(ctx);
+            self.settle_async_resolve(ctx);
+            self.note_settle(draws, outstanding);
+            return;
+        }
         // A job the presenting worker took at a flip boundary and is still reading holds
         // scenes older than anything pending here: wait for it and apply it first, so every
         // scene ended so far has its bytes when this returns - the contract of a sync point.
         self.settle_async_resolve(ctx);
+        let draws = self.read_pending_geometry(ctx);
+        self.note_settle(draws, outstanding);
+    }
+
+    /// [`Self::read_geometry_upto`] for everything pending,
+    /// with the seam census at its cadence.
+    fn read_pending_geometry(&mut self, ctx: &GuestCtx) -> u64 {
         if self.pending_geometry.is_empty() {
-            return;
+            return 0;
         }
         // The seam census, at a cadence that costs a run a handful of lines - see
         // [`report_window_reread_census`].
@@ -136,14 +230,7 @@ impl VitaState {
         }
         // Under the SAME phase the draw-time read was under, so the two arms' phase tables
         // compare - a fix that moved the work out of `DrawTotal` would read as a free frame.
-        let _all = crate::perf::scope(crate::perf::Phase::DrawTotal);
-        let _x = crate::perf::exclude_scope();
-        let mut job = self.take_resolve_job(u64::MAX);
-        {
-            let mut snaps = snaps!(self);
-            compute_resolve_job(&mut snaps, ctx, &mut job);
-        }
-        self.apply_resolve_job(ctx, job);
+        self.read_geometry_upto(ctx, u64::MAX)
     }
 
     /// THE FLIP'S RESOLVE, READ OFF THE HOST LOCK: take the job (under the lock, cheap).
@@ -203,6 +290,7 @@ impl VitaState {
     /// descriptions out of the pending geometry, and their proven lists are applied before
     /// the geometry job is taken.
     pub(super) fn settle_async_resolve(&mut self, ctx: &GuestCtx) {
+        let started = std::time::Instant::now();
         {
             let mut slot = self
                 .async_resolve
@@ -217,13 +305,22 @@ impl VitaState {
                     .unwrap_or_else(|e| e.into_inner());
             }
         }
+        SettleStats::note(
+            &self.async_resolve.settle_stats.wait_us,
+            started.elapsed().as_micros() as u64,
+        );
+        let started = std::time::Instant::now();
         self.apply_posted_resolve(ctx);
+        SettleStats::note(
+            &self.async_resolve.settle_stats.apply_us,
+            started.elapsed().as_micros() as u64,
+        );
     }
 
     /// Queue an ended scene's texture descriptions to the stamp
     /// prover, at `sceGxmEndScene`. The descriptions move out of
     /// the pending geometry, so the guest settle's job for this
-    /// scene is geometry only. Past [`STAMP_QUEUE_CAP`]
+    /// scene is geometry only. Past [`stamp_queue_cap`]
     /// outstanding jobs the scene is declined - counted as
     /// backpressure - and its descriptions stay put for the
     /// settle's full ladder, which is the pre-worker path
@@ -246,7 +343,7 @@ impl VitaState {
             .slot
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if slot.stamp_in_flight >= STAMP_QUEUE_CAP {
+        if slot.stamp_in_flight >= stamp_queue_cap() {
             StampStats::note(&self.async_resolve.stamp_stats.backpressure);
             return;
         }
@@ -339,6 +436,14 @@ impl VitaState {
                 d.textures = frag;
                 d.vertex_textures = vert;
             }
+        }
+        // The overlap settle reads geometry before this apply,
+        // and that apply kept the scene's deferred id for this
+        // job to find it by. Geometry already taken means this
+        // was the last piece owed: clear the id here. Where the
+        // geometry is still pending, its apply clears it.
+        if !self.pending_geometry.iter().any(|(pid, _)| *pid == job.id) {
+            scene.deferred_id = 0;
         }
     }
 
@@ -472,6 +577,23 @@ impl VitaState {
 
     /// Put a computed job's bytes into the draws it was taken from.
     pub(super) fn apply_resolve_job(&mut self, ctx: &GuestCtx, job: ResolveJob) {
+        // Scenes a stamp job still owes textures to keep their
+        // deferred id, so that job can find them when it posts:
+        // the overlap settle applies geometry first. Host ->
+        // slot, released before anything else is taken.
+        let stamp_owed: Vec<u64> = {
+            let slot = self
+                .async_resolve
+                .slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.stamp_queue
+                .iter()
+                .chain(slot.stamp_done.iter())
+                .map(|j| j.id)
+                .chain(slot.stamp_proving.iter().copied())
+                .collect()
+        };
         for mut rs in job.scenes {
             // Retired while its bytes were being read (`Capture::retire_oldest_untaken_frame`):
             // a newer frame renders its target again, so neither its bytes nor its textures are
@@ -506,7 +628,9 @@ impl VitaState {
                 );
                 continue;
             };
-            scene.deferred_id = 0;
+            if !stamp_owed.contains(&rs.id) {
+                scene.deferred_id = 0;
+            }
             for (d, ((indices, vertices), (mw, fw))) in scene
                 .draws
                 .iter_mut()

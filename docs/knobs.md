@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-496 knobs.
+497 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -110,6 +110,7 @@ during boot.
 | `VITARS_FAST_IMPORTS` | src/vitars-dynarmic/src/engine.rs | Whether trivial imports are answered in the engine, without the host lock (`VITARS_FAST_IMPORTS=0` is the arm back to dispatching every import through the host). |
 | `VITARS_FIBER_RUNNER_PRIORITY` | src/vitars-core/src/host/host_calls.rs | OFF by default; `VITARS_FIBER_RUNNER_PRIORITY=1` turns it on. |
 | `VITARS_FIND_WORD` | src/vitars-native/tests/retail_boot_probe.rs | The span `VITARS_FIND_WORD` searches: from the image base up through the guest heap. |
+| `VITARS_FLIP_SETTLE_OVERLAP` | src/vitars-core/src/host/resolve.rs | `VITARS_FLIP_SETTLE_OVERLAP=0` - the arm back to the settle that waits for the stamp prover first and queues only two scenes to it. |
 | `VITARS_FORCE_READY` | src/vitars-native/tests/retail_boot_probe.rs | - |
 | `VITARS_FORCE_READY_V2` | src/vitars-native/tests/retail_boot_probe.rs | - |
 | `VITARS_FRAME_CAPSULE` | src/vitars-core/src/capture/capsule.rs | `VITARS_FRAME_CAPSULE=<dir>`: write every frame a headless run renders for a SHOT to `<dir>/f<frame>.frame`. |
