@@ -469,6 +469,11 @@ impl GxmSceneRenderer {
             pending.timing.texture_miss_reasons.key_changed;
         timing.texture_miss_reasons.never_seen +=
             pending.timing.texture_miss_reasons.never_seen;
+        let identity = vitars_platform::gpu::texture_identity_counts();
+        timing
+            .texture_identity
+            .add(identity.since(self.identity_seen));
+        self.identity_seen = identity;
         if deferred {
             timing.deferred += 1;
             if pending.readback_owed {
@@ -485,7 +490,7 @@ impl GxmSceneRenderer {
             let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {:.0} forced-decodes {:.0} tex-hits {:.0} tex-misses {:.0} tex-uploadKB {:.0} tex-promotions/chain, {} pipelines {} samplers held, {} resident geometry KB, substitute {:.1}ms plan {:.1}ms (pipe {:.1} geom {:.1} tex {:.1} rest {:.1}) retained {:.0} held {:.0} scans/chain submit {:.1}ms, pipe-new {:.1} sampler-new {:.1} pass-new {:.1} res-new {:.1}/chain mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms (shape {:.1}ms, {:.0} claimed bindings {:.0} distinct) post {:.1}ms commit {:.1}ms, {:.0} tex-evictions/chain tex-cacheKB {} tex-miss-reasons evicted {:.0} content {:.0} key {:.0} new {:.0}",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.0} sets/chain, {:.0} writes/chain, {:.0} arena KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {:.0} forced-decodes {:.0} tex-hits {:.0} tex-misses {:.0} tex-uploadKB {:.0} tex-promotions/chain, {} pipelines {} samplers held, {} resident geometry KB, substitute {:.1}ms plan {:.1}ms (pipe {:.1} geom {:.1} tex {:.1} rest {:.1}) retained {:.0} held {:.0} scans/chain submit {:.1}ms, pipe-new {:.1} sampler-new {:.1} pass-new {:.1} res-new {:.1}/chain mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms (shape {:.1}ms, {:.0} claimed bindings {:.0} distinct) post {:.1}ms commit {:.1}ms, {:.0} tex-evictions/chain tex-cacheKB {} tex-miss-reasons evicted {:.0} content {:.0} key {:.0} new {:.0}, identity/chain restored snapshot {:.1} palette {:.1} minted no-history {:.1} history-miss {:.1} replaced {:.1} palette {:.1} hashedKB {:.0}",
                 timing.count,
                 timing.record.as_secs_f64() * 1000.0 / count,
                 timing.drain.as_secs_f64() * 1000.0 / count,
@@ -552,6 +557,13 @@ impl GxmSceneRenderer {
                 timing.texture_miss_reasons.content_changed as f64 / count,
                 timing.texture_miss_reasons.key_changed as f64 / count,
                 timing.texture_miss_reasons.never_seen as f64 / count,
+                timing.texture_identity.snapshot_restored as f64 / count,
+                timing.texture_identity.palette_restored as f64 / count,
+                timing.texture_identity.minted_no_history as f64 / count,
+                timing.texture_identity.minted_history_miss as f64 / count,
+                timing.texture_identity.minted_replaced as f64 / count,
+                timing.texture_identity.palette_minted as f64 / count,
+                timing.texture_identity.hashed_bytes as f64 / count / 1024.0,
             );
         }
     }

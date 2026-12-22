@@ -561,6 +561,144 @@ pub fn forced_decodes_total() -> u64 {
     FORCED_DECODES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How one texture identity was settled by the snapshot
+/// layer: reclaimed from remembered contents, or minted
+/// fresh, and why a mint was needed. The runtime notes
+/// these here, on the seam both sides already share, so
+/// the renderer's chain line can difference them per
+/// chain; neither side depends on the other for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureIdentityEvent {
+    /// An evicted or cycled snapshot's contents returned
+    /// and reclaimed their identity by content hash.
+    SnapshotRestored,
+    /// A paletted expansion's exact inputs returned and
+    /// reclaimed their identity.
+    PaletteRestored,
+    /// Minted for a range with no remembered contents:
+    /// a first read, or a history already shed.
+    MintedNoHistory,
+    /// Minted for new contents at a range whose earlier
+    /// contents are remembered but did not match.
+    MintedHistoryMiss,
+    /// Minted over a resident snapshot whose contents
+    /// changed to something never held at that range.
+    MintedReplaced,
+    /// Minted for a paletted expansion whose exact inputs
+    /// are not remembered.
+    PaletteMinted,
+}
+
+/// Cumulative [`TextureIdentityEvent`] counts, plus the
+/// snapshot bytes hashed to settle them. A restored
+/// identity is a decode and an upload downstream caches
+/// did not repeat; a mint is one they may have to. Split
+/// this way, a chain whose texture misses are all new
+/// says whether identities are being reclaimed at all,
+/// and which mint reason is defeating the reclaim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextureIdentityCounts {
+    pub snapshot_restored: u64,
+    pub palette_restored: u64,
+    pub minted_no_history: u64,
+    pub minted_history_miss: u64,
+    pub minted_replaced: u64,
+    pub palette_minted: u64,
+    /// Bytes run through the snapshot content hash, for
+    /// recording a departing identity and for proving a
+    /// returning one alike.
+    pub hashed_bytes: u64,
+}
+
+impl TextureIdentityCounts {
+    pub fn note(&mut self, event: TextureIdentityEvent) {
+        let count = match event {
+            TextureIdentityEvent::SnapshotRestored => &mut self.snapshot_restored,
+            TextureIdentityEvent::PaletteRestored => &mut self.palette_restored,
+            TextureIdentityEvent::MintedNoHistory => &mut self.minted_no_history,
+            TextureIdentityEvent::MintedHistoryMiss => &mut self.minted_history_miss,
+            TextureIdentityEvent::MintedReplaced => &mut self.minted_replaced,
+            TextureIdentityEvent::PaletteMinted => &mut self.palette_minted,
+        };
+        *count += 1;
+    }
+
+    /// The counts since `earlier`, saturating: a baseline
+    /// from a previous session must not underflow.
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            snapshot_restored: self.snapshot_restored.saturating_sub(earlier.snapshot_restored),
+            palette_restored: self.palette_restored.saturating_sub(earlier.palette_restored),
+            minted_no_history: self.minted_no_history.saturating_sub(earlier.minted_no_history),
+            minted_history_miss: self
+                .minted_history_miss
+                .saturating_sub(earlier.minted_history_miss),
+            minted_replaced: self.minted_replaced.saturating_sub(earlier.minted_replaced),
+            palette_minted: self.palette_minted.saturating_sub(earlier.palette_minted),
+            hashed_bytes: self.hashed_bytes.saturating_sub(earlier.hashed_bytes),
+        }
+    }
+
+    pub fn add(&mut self, other: Self) {
+        self.snapshot_restored += other.snapshot_restored;
+        self.palette_restored += other.palette_restored;
+        self.minted_no_history += other.minted_no_history;
+        self.minted_history_miss += other.minted_history_miss;
+        self.minted_replaced += other.minted_replaced;
+        self.palette_minted += other.palette_minted;
+        self.hashed_bytes += other.hashed_bytes;
+    }
+}
+
+static IDENTITY_SNAPSHOT_RESTORED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static IDENTITY_PALETTE_RESTORED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static IDENTITY_MINTED_NO_HISTORY: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static IDENTITY_MINTED_HISTORY_MISS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static IDENTITY_MINTED_REPLACED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static IDENTITY_PALETTE_MINTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static IDENTITY_HASHED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Note one settled texture identity; see
+/// [`TextureIdentityCounts`].
+pub fn note_texture_identity(event: TextureIdentityEvent) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let count = match event {
+        TextureIdentityEvent::SnapshotRestored => &IDENTITY_SNAPSHOT_RESTORED,
+        TextureIdentityEvent::PaletteRestored => &IDENTITY_PALETTE_RESTORED,
+        TextureIdentityEvent::MintedNoHistory => &IDENTITY_MINTED_NO_HISTORY,
+        TextureIdentityEvent::MintedHistoryMiss => &IDENTITY_MINTED_HISTORY_MISS,
+        TextureIdentityEvent::MintedReplaced => &IDENTITY_MINTED_REPLACED,
+        TextureIdentityEvent::PaletteMinted => &IDENTITY_PALETTE_MINTED,
+    };
+    count.fetch_add(1, Relaxed);
+}
+
+/// Note snapshot bytes hashed to settle an identity.
+pub fn note_texture_identity_hashed(bytes: usize) {
+    IDENTITY_HASHED_BYTES.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The cumulative identity counts so far.
+pub fn texture_identity_counts() -> TextureIdentityCounts {
+    use std::sync::atomic::Ordering::Relaxed;
+    TextureIdentityCounts {
+        snapshot_restored: IDENTITY_SNAPSHOT_RESTORED.load(Relaxed),
+        palette_restored: IDENTITY_PALETTE_RESTORED.load(Relaxed),
+        minted_no_history: IDENTITY_MINTED_NO_HISTORY.load(Relaxed),
+        minted_history_miss: IDENTITY_MINTED_HISTORY_MISS.load(Relaxed),
+        minted_replaced: IDENTITY_MINTED_REPLACED.load(Relaxed),
+        palette_minted: IDENTITY_PALETTE_MINTED.load(Relaxed),
+        hashed_bytes: IDENTITY_HASHED_BYTES.load(Relaxed),
+    }
+}
+
 
 struct TexelsInner {
     ready: std::sync::OnceLock<Vec<u8>>,
@@ -2180,7 +2318,41 @@ pub const GXM_BASE_FORMAT_YUV422: u32 = 0x92;
 
 #[cfg(test)]
 mod tests {
-    use super::{TexelSeam, color_format_to_texture_format, decode_wide_texel, wide_base_format};
+    use super::{
+        TexelSeam, TextureIdentityCounts, TextureIdentityEvent, color_format_to_texture_format,
+        decode_wide_texel, wide_base_format,
+    };
+
+    #[test]
+    fn identity_counts_difference_and_saturate() {
+        let mut counts = TextureIdentityCounts::default();
+        counts.note(TextureIdentityEvent::SnapshotRestored);
+        counts.note(TextureIdentityEvent::SnapshotRestored);
+        counts.note(TextureIdentityEvent::PaletteRestored);
+        counts.note(TextureIdentityEvent::MintedHistoryMiss);
+        counts.hashed_bytes = 8192;
+        let earlier = TextureIdentityCounts {
+            snapshot_restored: 1,
+            palette_minted: 5,
+            hashed_bytes: 4096,
+            ..TextureIdentityCounts::default()
+        };
+        assert_eq!(
+            counts.since(earlier),
+            TextureIdentityCounts {
+                snapshot_restored: 1,
+                palette_restored: 1,
+                minted_history_miss: 1,
+                hashed_bytes: 4096,
+                ..TextureIdentityCounts::default()
+            }
+        );
+        let mut total = earlier;
+        total.add(counts.since(earlier));
+        assert_eq!(total.snapshot_restored, 2);
+        assert_eq!(total.palette_minted, 5);
+        assert_eq!(total.hashed_bytes, 8192);
+    }
 
     #[test]
     fn seam_table_widens_float_and_signed_only() {

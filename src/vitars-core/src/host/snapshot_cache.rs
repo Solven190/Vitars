@@ -71,6 +71,11 @@ pub(super) struct TextureSnapshots {
     /// and a fresh identity there re-uploads them.
     pub(super) palette_identity_history: FxHashMap<(u32, usize, u64, u64), u64>,
     pub(super) palette_identity_order: std::collections::VecDeque<(u32, usize, u64, u64)>,
+    /// This cache's identity outcomes, mirrored for exact
+    /// tests; the process-wide counts the log reads live
+    /// on the platform seam.
+    #[cfg(test)]
+    pub(super) identity_counts: vitars_platform::gpu::TextureIdentityCounts,
     /// The RGBA8 a paletted texture expanded to, and the identity minted for THAT buffer -
     /// see [`Self::expanded_palette`]. Keyed by the index buffer's guest range, so one
     /// paletted texture holds one expansion.
@@ -1236,10 +1241,6 @@ pub(super) mod snapcounts {
     /// forced misses into distinct entries, which is only an improvement while those entries
     /// fit. See `report_set_key_collision`.
     pub static SET_LIVE: AtomicU64 = AtomicU64::new(0);
-    /// Snapshot identities reclaimed by returning contents
-    /// instead of minted fresh - each one is a decode and a
-    /// GPU upload the downstream caches did not repeat.
-    pub static IDENTITY_RESTORED: AtomicU64 = AtomicU64::new(0);
     pub static SET_EVICTED: AtomicU64 = AtomicU64::new(0);
 
     pub fn note_evicted(n: u64, bytes: u64) {
@@ -1261,11 +1262,14 @@ pub(super) mod snapcounts {
 pub fn snapshot_cache_report() -> String {
     use std::sync::atomic::Ordering::Relaxed;
     let mb = |b: u64| b / (1024 * 1024);
+    let identity = vitars_platform::gpu::texture_identity_counts();
     format!(
         "textures {} MB / {} MB budget over {} entries, vertices {} MB by address + {} MB by \
          content over {} entries, indices {} MB \
          (budget {} MB each) | EVICTED: {} passes, {} texture entries, {} MB reclaimed, \
-         {} vertex (+ {} CONTENT-index entries, {} MB - a mesh shed here LOSES ITS IDENTITY,          which costs the renderer a full hash and compare of it, not a re-read), {} index |          binding sets {} live of {} cap ({} shed); identities restored {}",
+         {} vertex (+ {} CONTENT-index entries, {} MB - a mesh shed here LOSES ITS IDENTITY,          which costs the renderer a full hash and compare of it, not a re-read), {} index |          binding sets {} live of {} cap ({} shed); identities restored {} snapshot + {} palette \
+         ({} total), minted {} no-history {} history-miss {} replaced {} palette, \
+         identity hash {} MB",
         mb(snapcounts::HELD_BYTES.load(Relaxed)),
         texture_snapshot_budget() / (1024 * 1024),
         snapcounts::ENTRIES.load(Relaxed),
@@ -1284,7 +1288,14 @@ pub fn snapshot_cache_report() -> String {
         snapcounts::SET_LIVE.load(Relaxed),
         SET_CAP,
         snapcounts::SET_EVICTED.load(Relaxed),
-        snapcounts::IDENTITY_RESTORED.load(Relaxed),
+        identity.snapshot_restored,
+        identity.palette_restored,
+        identity.snapshot_restored + identity.palette_restored,
+        identity.minted_no_history,
+        identity.minted_history_miss,
+        identity.minted_replaced,
+        identity.palette_minted,
+        mb(identity.hashed_bytes),
     )
 }
 

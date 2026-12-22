@@ -2588,6 +2588,24 @@ impl TextureSnapshots {
         snapcounts::INDEX_EVICTED.fetch_add(victims.len() as u64, Relaxed);
     }
 
+    /// Note one settled identity in the process-wide
+    /// counts the chain line differences.
+    fn note_identity(&mut self, event: vitars_platform::gpu::TextureIdentityEvent) {
+        vitars_platform::gpu::note_texture_identity(event);
+        #[cfg(test)]
+        self.identity_counts.note(event);
+    }
+
+    /// Hash snapshot contents, counting the bytes hashed.
+    fn hash_identity_bytes(&mut self, bytes: &[u8]) -> [u64; 2] {
+        vitars_platform::gpu::note_texture_identity_hashed(bytes.len());
+        #[cfg(test)]
+        {
+            self.identity_counts.hashed_bytes += bytes.len() as u64;
+        }
+        snapshot_content_hash(bytes)
+    }
+
     /// Remember that `range` held `bytes` under identity
     /// `id`, so the same contents returning to the range
     /// reclaim `id`. Bounded: the last few contents per
@@ -2600,7 +2618,8 @@ impl TextureSnapshots {
         if id == 0 {
             return;
         }
-        self.record_identity_hash(range, snapshot_content_hash(bytes), id);
+        let hash = self.hash_identity_bytes(bytes);
+        self.record_identity_hash(range, hash, id);
     }
 
     fn record_identity_hash(&mut self, range: (u32, usize), hash: [u64; 2], id: u64) {
@@ -2660,10 +2679,11 @@ impl TextureSnapshots {
         let id = if old.as_deref() == Some(&bytes[..]) && old_id != 0 {
             old_id
         } else if old.is_some() || self.identity_history.contains_key(&range) {
+            let replaced = old.is_some();
             if let Some(old) = &old {
                 self.record_identity(range, old, old_id);
             }
-            let hash = snapshot_content_hash(&bytes);
+            let hash = self.hash_identity_bytes(&bytes);
             match self
                 .identity_history
                 .get(&range)
@@ -2671,17 +2691,29 @@ impl TextureSnapshots {
                 .map(|&(_, id)| id)
             {
                 Some(id) => {
-                    snapcounts::IDENTITY_RESTORED
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.note_identity(
+                        vitars_platform::gpu::TextureIdentityEvent::SnapshotRestored,
+                    );
                     id
                 }
                 None => {
+                    // A resident entry changed to contents
+                    // never held here, or a remembered range
+                    // returned with new contents: the two
+                    // mints a returning-contents reclaim
+                    // cannot save, named apart.
+                    self.note_identity(if replaced {
+                        vitars_platform::gpu::TextureIdentityEvent::MintedReplaced
+                    } else {
+                        vitars_platform::gpu::TextureIdentityEvent::MintedHistoryMiss
+                    });
                     let id = crate::capture::next_pixels_id();
                     self.record_identity_hash(range, hash, id);
                     id
                 }
             }
         } else {
+            self.note_identity(vitars_platform::gpu::TextureIdentityEvent::MintedNoHistory);
             crate::capture::next_pixels_id()
         };
         if let Some(old) = self.entries.insert(range, bytes.clone()) {
@@ -2723,10 +2755,10 @@ impl TextureSnapshots {
     pub(super) fn palette_identity(&mut self, addr: u32, len: usize, src: u64, pal: u64) -> u64 {
         let key = (addr, len, src, pal);
         if let Some(&id) = self.palette_identity_history.get(&key) {
-            snapcounts::IDENTITY_RESTORED
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.note_identity(vitars_platform::gpu::TextureIdentityEvent::PaletteRestored);
             return id;
         }
+        self.note_identity(vitars_platform::gpu::TextureIdentityEvent::PaletteMinted);
         let id = crate::capture::next_pixels_id();
         self.palette_identity_history.insert(key, id);
         self.palette_identity_order.push_back(key);
@@ -3542,5 +3574,76 @@ mod identity_history_tests {
         cache.evict_textures_to_budget(200 << 20);
         cache.insert(0x8100_0000, 4096, bytes(99));
         assert_ne!(cache.pixels_id(0x8100_0000, 4096), ids[0]);
+    }
+
+    #[test]
+    fn identity_counts_classify_every_settlement_exactly() {
+        use vitars_platform::gpu::TextureIdentityCounts;
+        let mut cache = TextureSnapshots::new();
+        let at = 0x8100_0000;
+        // First read: no history to reclaim from, no hash.
+        cache.insert(at, 4096, bytes(1));
+        // Resident and unchanged: the identity simply
+        // stands, neither restored nor minted.
+        cache.insert(at, 4096, bytes(1));
+        // Resident contents replaced by never-held ones:
+        // the departing and arriving buffers both hash.
+        cache.insert(at, 4096, bytes(2));
+        // The first contents return over the resident
+        // entry and reclaim by hash.
+        cache.insert(at, 4096, bytes(1));
+        // Evicted whole, then re-read unchanged: restored
+        // again, the eviction's recording hash included.
+        cache.begin_frame();
+        cache.evict_textures_to_budget(200 << 20);
+        cache.insert(at, 4096, bytes(1));
+        // Evicted again and returning with contents the
+        // remembered range never held: a history miss.
+        cache.begin_frame();
+        cache.evict_textures_to_budget(200 << 20);
+        cache.insert(at, 4096, bytes(3));
+        assert_eq!(
+            cache.identity_counts,
+            TextureIdentityCounts {
+                snapshot_restored: 2,
+                palette_restored: 0,
+                minted_no_history: 1,
+                minted_history_miss: 1,
+                minted_replaced: 1,
+                palette_minted: 0,
+                // Eight 4 KiB hashes: departing + arriving
+                // on each replacement and return, one
+                // recording per eviction, one proving each
+                // post-eviction arrival.
+                hashed_bytes: 8 * 4096,
+            }
+        );
+    }
+
+    #[test]
+    fn palette_identity_counts_stay_separate_from_snapshots() {
+        use vitars_platform::gpu::TextureIdentityCounts;
+        let mut cache = TextureSnapshots::new();
+        let first = cache.palette_identity(0x8100_0000, 4096, 11, 22);
+        // The exact inputs return: palette-restored, and
+        // no snapshot counter moves for it.
+        assert_eq!(cache.palette_identity(0x8100_0000, 4096, 11, 22), first);
+        // A different palette over the same indices is a
+        // different expansion and mints, as does the same
+        // palette over different indices.
+        assert_ne!(cache.palette_identity(0x8100_0000, 4096, 11, 33), first);
+        assert_ne!(cache.palette_identity(0x8100_0000, 4096, 44, 22), first);
+        assert_eq!(
+            cache.identity_counts,
+            TextureIdentityCounts {
+                snapshot_restored: 0,
+                palette_restored: 1,
+                minted_no_history: 0,
+                minted_history_miss: 0,
+                minted_replaced: 0,
+                palette_minted: 3,
+                hashed_bytes: 0,
+            }
+        );
     }
 }

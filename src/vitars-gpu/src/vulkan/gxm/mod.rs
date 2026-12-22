@@ -71,7 +71,7 @@ use std::sync::Arc;
 use ash::vk;
 use vitars_platform::gpu::{
     DrawSpace, GxmDraw, GxmTexture, GxpAttr, GxpRecompile, GxpTex, RenderScene, RttTarget,
-    SCE_GXM_VIEWPORT_DISABLED, TexelSeam, Texels, TexelsWeak,
+    SCE_GXM_VIEWPORT_DISABLED, TexelSeam, Texels, TexelsWeak, TextureIdentityCounts,
 };
 
 use crate::gpu_state::{self_window_sampling, self_window_scene_start};
@@ -555,6 +555,10 @@ struct ChainTiming {
     texture_promotions: u64,
     texture_evictions: u64,
     texture_miss_reasons: TextureMissReasons,
+    // Identity settlements differenced per chain from
+    // the platform counts: restored against minted by
+    // reason, beside the miss reasons they explain.
+    texture_identity: TextureIdentityCounts,
 }
 
 /// Draws eligible GXM scenes on direct Vulkan pipelines, keeping the
@@ -592,6 +596,12 @@ pub struct GxmSceneRenderer {
     /// is CPU recording or GPU execution, and what the
     /// recording spent on sets, writes and arena bytes.
     chain_timing: ChainTiming,
+    /// Identity counts at the last finished chain. The
+    /// snapshot layer settles identities while the guest
+    /// frame is captured, before its chain records, so
+    /// the per-chain delta is taken chain to chain here
+    /// rather than around recording.
+    identity_seen: TextureIdentityCounts,
     /// Cumulative plan and submit-recording time across
     /// every scene, differenced per chain for the timing
     /// line's split.

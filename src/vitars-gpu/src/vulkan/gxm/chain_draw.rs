@@ -60,6 +60,7 @@ impl GxmSceneRenderer {
                 support
             },
             chain_timing: ChainTiming::default(),
+            identity_seen: vitars_platform::gpu::texture_identity_counts(),
             plan_time: std::time::Duration::ZERO,
             submit_time: std::time::Duration::ZERO,
             chain_pending: false,
