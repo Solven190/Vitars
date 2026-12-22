@@ -101,6 +101,7 @@ fn null_colour(width: u32, height: u32) -> ColourImage {
     }
 }
 
+mod bind_tests;
 mod chain_tests;
 mod depth_tests;
 mod driver_cache_tests;

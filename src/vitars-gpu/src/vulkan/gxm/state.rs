@@ -1824,6 +1824,10 @@ pub(super) struct PlannedDraw {
     /// beside it, a resident buffer binds at offset zero.
     pub(super) vertex_buffer: Option<vk::Buffer>,
     pub(super) vertex_offset: u64,
+    /// The repacked row stride the pipeline binds, so
+    /// recording can spell the vertex offset as a bound
+    /// remainder plus a `vertexOffset` whole rows in.
+    pub(super) packed_stride: u32,
     pub(super) index_buffer: Option<vk::Buffer>,
     pub(super) index_offset: u64,
     pub(super) index_count: u32,

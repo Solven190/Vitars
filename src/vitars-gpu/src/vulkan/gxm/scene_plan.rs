@@ -1120,6 +1120,10 @@ impl GxmSceneRenderer {
             return refuse(IneligibleReason::Attribute);
         }
         let vertex_count = gxp.vertices.len() / guest_stride;
+        // Arena placements align to the row stride, so
+        // recording binds the arena base and spells the
+        // placement as a whole-row `vertexOffset` instead
+        // of rebinding per draw; the pad is under one row.
         let packed_stride = (guest_attrs.len() as u32 * 16).max(16);
         if packed_stride > limits.max_vertex_input_binding_stride
             || packed_stride - 16 > limits.max_vertex_input_attribute_offset
@@ -1175,7 +1179,11 @@ impl GxmSceneRenderer {
                     *offset
                 } else {
                     let offset =
-                        planned.arena_reserve(ArenaFamily::Geometry, packed.len(), 16)?;
+                        planned.arena_reserve(
+                            ArenaFamily::Geometry,
+                            packed.len(),
+                            packed_stride as usize,
+                        )?;
                     planned.arena[offset as usize..offset as usize + packed.len()]
                         .copy_from_slice(&packed);
                     planned.arena_append_zero(ArenaFamily::Geometry, packed_stride as usize);
@@ -1223,7 +1231,11 @@ impl GxmSceneRenderer {
                         built,
                     );
                     let offset =
-                        planned.arena_reserve(ArenaFamily::Geometry, packed.len(), 16)?;
+                        planned.arena_reserve(
+                            ArenaFamily::Geometry,
+                            packed.len(),
+                            packed_stride as usize,
+                        )?;
                     planned.arena[offset as usize..offset as usize + packed.len()]
                         .copy_from_slice(&packed);
                     planned.arena_append_zero(ArenaFamily::Geometry, packed_stride as usize);
@@ -1236,7 +1248,7 @@ impl GxmSceneRenderer {
                     let offset = planned.arena_reserve(
                         ArenaFamily::Geometry,
                         packed_len + packed_stride as usize,
-                        16,
+                        packed_stride as usize,
                     )?;
                     repack_vertices_into(
                         &mut planned.arena[offset as usize..offset as usize + packed_len],
@@ -1796,6 +1808,7 @@ impl GxmSceneRenderer {
             pipeline,
             vertex_buffer,
             vertex_offset,
+            packed_stride,
             index_buffer,
             index_offset,
             index_count,

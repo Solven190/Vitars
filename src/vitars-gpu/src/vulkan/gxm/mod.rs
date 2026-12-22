@@ -570,6 +570,7 @@ struct ChainTiming {
     window_dedup_bytes: u64,
     depth_dedup_hits: u64,
     depth_dedup_bytes: u64,
+    binds: BindCounts,
     vertex_hits: u64,
     vertex_misses: u64,
     forced_decodes: u64,

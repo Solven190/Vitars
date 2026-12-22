@@ -331,6 +331,82 @@ pub(super) struct InFlight {
     pub(super) stats: SceneStats,
 }
 
+/// Command binds one recording issued for guest draws,
+/// by family: the record split's bind ledger, so a chain
+/// log proves whether recording still rebinds per draw.
+/// Seed, conversion and expansion binds are not guest
+/// draws and stay uncounted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct BindCounts {
+    pub(super) descriptor_full: u64,
+    pub(super) descriptor_texture: u64,
+    pub(super) vertex: u64,
+    pub(super) index: u64,
+    pub(super) pipeline: u64,
+    pub(super) viewport: u64,
+    pub(super) scissor: u64,
+    pub(super) stencil: u64,
+}
+
+impl BindCounts {
+    pub(super) fn add(&mut self, other: BindCounts) {
+        self.descriptor_full += other.descriptor_full;
+        self.descriptor_texture += other.descriptor_texture;
+        self.vertex += other.vertex;
+        self.index += other.index;
+        self.pipeline += other.pipeline;
+        self.viewport += other.viewport;
+        self.scissor += other.scissor;
+        self.stencil += other.stencil;
+    }
+}
+
+/// How a vertex placement binds: the offset remainder
+/// under one row, and the whole rows before it as the
+/// draw's `vertexOffset`. A placement on a row boundary
+/// binds the buffer base; one between boundaries binds
+/// its remainder, so arena placements at one stride
+/// share a handful of bound offsets instead of rebinding
+/// per draw. The clamped zero vertex keeps its slot:
+/// bound remainder plus `(vertex_count + vertexOffset)`
+/// rows is the zero row after the packed vertices,
+/// exactly where binding the placement whole fetched it.
+/// A stride of zero, or a row count past `i32`, binds
+/// the placement whole as before.
+pub(super) fn vertex_bind(offset: u64, packed_stride: u32) -> (u64, i32) {
+    if packed_stride == 0 {
+        return (offset, 0);
+    }
+    let stride = u64::from(packed_stride);
+    match i32::try_from(offset / stride) {
+        Ok(rows) => (offset % stride, rows),
+        Err(_) => (offset, 0),
+    }
+}
+
+/// How an index placement binds: the buffer base, and
+/// the placement in elements as the draw's `firstIndex`,
+/// so arena placements share one index bind per element
+/// width instead of rebinding per draw. Arena geometry
+/// reserves four-aligned and a resident buffer binds at
+/// zero, so the division is exact; a placement it cannot
+/// spell - misaligned, or past `u32` elements - binds
+/// whole as before.
+pub(super) fn index_bind(offset: u64, index_type: vk::IndexType) -> (u64, u32) {
+    let bytes = match index_type {
+        vk::IndexType::UINT16 => 2,
+        vk::IndexType::UINT32 => 4,
+        _ => return (offset, 0),
+    };
+    if !offset.is_multiple_of(bytes) {
+        return (offset, 0);
+    }
+    match u32::try_from(offset / bytes) {
+        Ok(first) => (0, first),
+        Err(_) => (offset, 0),
+    }
+}
+
 /// What one scene's recording spent, counted exact.
 #[derive(Clone, Copy, Default)]
 pub(super) struct SceneStats {
@@ -343,6 +419,7 @@ pub(super) struct SceneStats {
     pub(super) window_dedup_bytes: u64,
     pub(super) depth_dedup_hits: u64,
     pub(super) depth_dedup_bytes: u64,
+    pub(super) binds: BindCounts,
 }
 
 /// Submit every recorded-but-unsubmitted flight in pass order
@@ -1443,7 +1520,7 @@ impl GxmSceneRenderer {
         } else {
             res.framebuffer
         };
-        self.record(
+        let binds = self.record(
             device,
             &planned,
             &res,
@@ -1492,6 +1569,7 @@ impl GxmSceneRenderer {
             window_dedup_bytes: planned.window_dedup_bytes,
             depth_dedup_hits: planned.depth_dedup_hits,
             depth_dedup_bytes: planned.depth_dedup_bytes,
+            binds,
         };
         // The submit lists are dead once recording ends:
         // they return cleared for the next scene, with
@@ -1804,8 +1882,9 @@ impl GxmSceneRenderer {
         resume_pass: Option<vk::RenderPass>,
         alpha_fix: Option<(vk::RenderPass, vk::Pipeline, vk::Framebuffer)>,
         expand_set: Option<(usize, vk::DescriptorSet, vk::Framebuffer)>,
-    ) {
+    ) -> BindCounts {
         let d = device.handle();
+        let mut binds = BindCounts::default();
         // SAFETY: recording on the live command buffer; every
         // resource named outlives the submission through its
         // owner: `res` and the staged and adopted colour guards
@@ -3045,7 +3124,16 @@ impl GxmSceneRenderer {
             // only its descriptor sets and buffers.
             let mut bound_pipeline: Option<usize> = None;
             let mut bound_sets: Option<(usize, [vk::DescriptorSet; 4], [u32; 5], usize)> = None;
-            let mut bound_buffers: Option<(vk::Buffer, u64, vk::Buffer, u64, vk::IndexType)> = None;
+            // Vertex and index binds judge apart: an index
+            // placement moves `firstIndex`, not the bind,
+            // and a vertex placement moves `vertexOffset`
+            // past its bound remainder. Both stand across
+            // a destination copy, which binds nothing, and
+            // a self refill, whose conversion binds only
+            // the pipeline, sets, viewport and scissor
+            // reset below; stencil stands with them.
+            let mut bound_vertex: Option<(vk::Buffer, u64)> = None;
+            let mut bound_index: Option<(vk::Buffer, u64, vk::IndexType)> = None;
             let mut bound_viewport: Option<[u32; 6]> = None;
             let mut bound_scissor: Option<vk::Rect2D> = None;
             let mut bound_stencil: Option<(u32, u32)> = None;
@@ -3252,6 +3340,7 @@ impl GxmSceneRenderer {
                         cached.pipeline
                     );
                     bound_pipeline = Some(draw.pipeline);
+                    binds.pipeline += 1;
                 }
                 // Shared sets rebind only where a handle or
                 // a dynamic offset moved; a lone texture-set
@@ -3275,6 +3364,7 @@ impl GxmSceneRenderer {
                             &sets[2..3],
                             &[],
                         );
+                        binds.descriptor_texture += 1;
                     } else {
                         d.cmd_bind_descriptor_sets(
                             command,
@@ -3284,6 +3374,7 @@ impl GxmSceneRenderer {
                             sets,
                             &offsets.0[..offsets.1],
                         );
+                        binds.descriptor_full += 1;
                     }
                     bound_sets = Some(bound);
                 }
@@ -3298,10 +3389,12 @@ impl GxmSceneRenderer {
                 if bound_viewport != Some(viewport) {
                     d.cmd_set_viewport(command, 0, &[draw.viewport]);
                     bound_viewport = Some(viewport);
+                    binds.viewport += 1;
                 }
                 if bound_scissor != Some(draw.scissor) {
                     d.cmd_set_scissor(command, 0, &[draw.scissor]);
                     bound_scissor = Some(draw.scissor);
+                    binds.scissor += 1;
                 }
                 if bound_stencil != Some(draw.stencil_refs) {
                     d.cmd_set_stencil_reference(
@@ -3315,20 +3408,37 @@ impl GxmSceneRenderer {
                         draw.stencil_refs.1,
                     );
                     bound_stencil = Some(draw.stencil_refs);
+                    binds.stencil += 1;
                 }
-                let buffers = (
-                    draw.vertex_buffer.unwrap_or(res.arena_buffer),
-                    draw.vertex_offset,
-                    draw.index_buffer.unwrap_or(res.arena_buffer),
-                    draw.index_offset,
-                    draw.index_type,
+                let vertex_buffer = draw.vertex_buffer.unwrap_or(res.arena_buffer);
+                let (vertex_bound, vertex_offset) =
+                    vertex_bind(draw.vertex_offset, draw.packed_stride);
+                if bound_vertex != Some((vertex_buffer, vertex_bound)) {
+                    d.cmd_bind_vertex_buffers(command, 0, &[vertex_buffer], &[vertex_bound]);
+                    bound_vertex = Some((vertex_buffer, vertex_bound));
+                    binds.vertex += 1;
+                }
+                let index_buffer = draw.index_buffer.unwrap_or(res.arena_buffer);
+                let (index_bound, first_index) =
+                    index_bind(draw.index_offset, draw.index_type);
+                if bound_index != Some((index_buffer, index_bound, draw.index_type)) {
+                    d.cmd_bind_index_buffer(
+                        command,
+                        index_buffer,
+                        index_bound,
+                        draw.index_type,
+                    );
+                    bound_index = Some((index_buffer, index_bound, draw.index_type));
+                    binds.index += 1;
+                }
+                d.cmd_draw_indexed(
+                    command,
+                    draw.index_count,
+                    1,
+                    first_index,
+                    vertex_offset,
+                    0,
                 );
-                if bound_buffers != Some(buffers) {
-                    d.cmd_bind_vertex_buffers(command, 0, &[buffers.0], &[buffers.1]);
-                    d.cmd_bind_index_buffer(command, buffers.2, buffers.3, buffers.4);
-                    bound_buffers = Some(buffers);
-                }
-                d.cmd_draw_indexed(command, draw.index_count, 1, 0, 0, 0);
                 dest_dirty = true;
             }
             d.cmd_end_render_pass(command);
@@ -3633,6 +3743,7 @@ impl GxmSceneRenderer {
                 }
             }
         }
+        binds
     }
 }
 
