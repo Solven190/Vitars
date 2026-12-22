@@ -1020,6 +1020,95 @@ pub(super) fn overlap_seed(
     Ok(OverlapSeed::Bytes(bytes.into()))
 }
 
+/// The store-window refusal in detail, as a dedup key
+/// without addresses and the detail itself: the captured
+/// and linked counts, each captured window's address,
+/// length and word alignment, the linked lengths, and
+/// the captured union span a mirror would cover. The
+/// class is the validation a mirror would run first -
+/// count, address, alignment, length, in that order - or
+/// `valid-no-mirror` where every check passes and only
+/// the mirror itself is missing here. Every class still
+/// refuses: no mirror is faked. Listings cap at eight
+/// windows; counts and the union stay whole.
+pub(super) fn store_window_detail(
+    captured: &[(u32, Arc<[u8]>)],
+    linked: &[vitars_shader::module::MemWindow],
+) -> (String, String) {
+    let class = if captured.len() != linked.len() {
+        "count-mismatch"
+    } else if captured.iter().any(|(addr, _)| *addr == 0) {
+        "addr-zero"
+    } else if captured
+        .iter()
+        .any(|(addr, bytes)| addr % 4 != 0 || bytes.len() % 4 != 0)
+    {
+        "unaligned"
+    } else if captured
+        .iter()
+        .zip(linked)
+        .any(|((_, bytes), spec)| bytes.len() != spec.bytes as usize)
+    {
+        "length-mismatch"
+    } else {
+        "valid-no-mirror"
+    };
+    let (union, span) = if captured.is_empty() {
+        ("none".to_string(), 0)
+    } else {
+        let lo = captured.iter().map(|(addr, _)| u64::from(*addr)).min().unwrap_or(0);
+        let hi = captured
+            .iter()
+            .map(|(addr, bytes)| u64::from(*addr) + bytes.len() as u64)
+            .max()
+            .unwrap_or(0);
+        (format!("{lo:#x}..{hi:#x}"), hi - lo)
+    };
+    let lens: Vec<String> = captured
+        .iter()
+        .take(8)
+        .map(|(_, bytes)| bytes.len().to_string())
+        .collect();
+    let mods: Vec<String> = captured
+        .iter()
+        .take(8)
+        .map(|(addr, bytes)| format!("({},{})", addr % 4, bytes.len() % 4))
+        .collect();
+    let linked_bytes: Vec<String> = linked
+        .iter()
+        .take(8)
+        .map(|spec| spec.bytes.to_string())
+        .collect();
+    let windows: Vec<String> = captured
+        .iter()
+        .take(8)
+        .map(|(addr, bytes)| {
+            format!("{addr:#x}+{} a4 {} l4 {}", bytes.len(), addr % 4, bytes.len() % 4)
+        })
+        .collect();
+    let key = format!(
+        "store windows class {} captured {} linked {} lens [{}] mods [{}] linked_bytes [{}] span {}",
+        class,
+        captured.len(),
+        linked.len(),
+        lens.join(" "),
+        mods.join(" "),
+        linked_bytes.join(" "),
+        span
+    );
+    let detail = format!(
+        "store windows class {} captured {} linked {} union {} span {} windows [{}] linked_bytes [{}]",
+        class,
+        captured.len(),
+        linked.len(),
+        union,
+        span,
+        windows.join(" "),
+        linked_bytes.join(" ")
+    );
+    (key, detail)
+}
+
 /// Scenes, draws and bindings the refusal dry-run
 /// scans: bounded in work, not scenes alone, so naming
 /// masked refusals stays cheap beside the software
@@ -1041,7 +1130,11 @@ const DRY_RUN_MAX_BINDINGS: usize = 32_768;
 /// chain that already refused, so one log names the
 /// refusals the first one masks; it plans nothing on
 /// the device and judges no shader, texture-content or
-/// attribute gate, and it changes no verdict. Sampler
+/// attribute gate, and it changes no verdict. A store
+/// window's linked spec resolves from the fragment blob
+/// alone - the resolution the capture and the link both
+/// run, memoised per program - so its counts and values
+/// name without linking. Sampler
 /// modes are judged on the bound units: which units the
 /// linked module declares is the link's to say, and
 /// linking here would compile beside the software
@@ -1070,6 +1163,11 @@ pub(super) fn dry_run_refusals(
     };
     let mut draws_seen = 0usize;
     let mut bindings_seen = 0usize;
+    // Linked store specs by fragment program identity:
+    // the capture shares one Arc per program, and the
+    // scenes outlive the scan, so identity names it.
+    let mut store_specs: HashMap<(usize, usize), Vec<vitars_shader::module::MemWindow>> =
+        HashMap::new();
     'scenes: for (at, scene) in scenes.iter().take(DRY_RUN_MAX_SCENES).enumerate() {
         let index = scene_offset + at;
         // An exact skip refuses nothing and judges no
@@ -1187,14 +1285,21 @@ pub(super) fn dry_run_refusals(
                     ),
                 );
             }
-            if !gxp.frag_store_windows.is_empty() {
+            let linked_store = store_specs
+                .entry((
+                    Arc::as_ptr(&gxp.fprog) as *const u8 as usize,
+                    gxp.fprog.len(),
+                ))
+                .or_insert_with(|| {
+                    vitars_shader::store_windows_for_fragment_blob(&gxp.fprog)
+                });
+            if !gxp.frag_store_windows.is_empty() || !linked_store.is_empty() {
+                let (key, detail) =
+                    store_window_detail(&gxp.frag_store_windows, linked_store);
                 push(
                     IneligibleReason::StoreWindow,
-                    format!("windows {}", gxp.frag_store_windows.len()),
-                    format!(
-                        "scene {index} draw {draw_index} windows {}",
-                        gxp.frag_store_windows.len()
-                    ),
+                    key,
+                    format!("scene {index} draw {draw_index} {detail}"),
                 );
             }
             if !matches!(gxp.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000)

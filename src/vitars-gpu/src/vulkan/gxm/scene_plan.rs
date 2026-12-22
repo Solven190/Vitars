@@ -802,10 +802,15 @@ impl GxmSceneRenderer {
             return Ok(None);
         }
         if !gxp.frag_store_windows.is_empty() {
-            return refuse_detail(
-                IneligibleReason::StoreWindow,
-                format!("{} captured store window(s)", gxp.frag_store_windows.len()),
-            );
+            // The linked spec resolves from the fragment
+            // blob alone, as the capture resolved it, so
+            // the refusal names both counts and the values
+            // a mirror would validate without linking first
+            // and changing which family refuses. No mirror
+            // exists on this path yet; every class refuses.
+            let linked = vitars_shader::store_windows_for_fragment_blob(&gxp.fprog);
+            let (key, detail) = store_window_detail(&gxp.frag_store_windows, &linked);
+            return refuse_detail_keyed(IneligibleReason::StoreWindow, key, || detail);
         }
         if !matches!(gxp.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000)
             && cull_flags(effective_cull_mode(&draw.space, gxp.cull_mode)).is_none()
@@ -929,11 +934,14 @@ impl GxmSceneRenderer {
                 ),
             );
         }
-        if !linked.fragment_bindings.store_windows.is_empty() {
-            return refuse_detail(IneligibleReason::StoreWindow, format!(
-                    "{} linked store window(s)",
-                    linked.fragment_bindings.store_windows.len()
-                ));
+        if !gxp.frag_store_windows.is_empty()
+            || !linked.fragment_bindings.store_windows.is_empty()
+        {
+            let (key, detail) = store_window_detail(
+                &gxp.frag_store_windows,
+                &linked.fragment_bindings.store_windows,
+            );
+            return refuse_detail_keyed(IneligibleReason::StoreWindow, key, || detail);
         }
         // Memory windows bind below, once the pipeline key
         // names them; a capture/link count disagreement or a

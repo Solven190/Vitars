@@ -2756,8 +2756,12 @@ fn dry_run_names_masked_refusal_families() {
         families
             .iter()
             .any(|(reason, _, detail)| *reason == IneligibleReason::StoreWindow
-                && detail.contains("scene 2")),
-        "store window named: {families:?}"
+                && detail.contains("scene 2")
+                && detail.contains("class count-mismatch")
+                && detail.contains("captured 1 linked 0")
+                && detail.contains("union 0x9000..0x9000 span 0")
+                && detail.contains("windows [0x9000+0 a4 0 l4 0]")),
+        "store window named with values: {families:?}"
     );
     assert!(
         families
@@ -3242,4 +3246,61 @@ fn partial_primitive_draws_skip_instead_of_refusing() {
             .all(|(reason, _, _)| *reason != IneligibleReason::StoreWindow),
         "partial draw names no store window: {families:?}"
     );
+}
+
+/// The store-window refusal names the validation a mirror
+/// would run first, with the captured and linked counts,
+/// window addresses, lengths, alignment and union span;
+/// the dedup key carries the shape without addresses.
+/// Every class still refuses - no mirror is faked here.
+#[test]
+fn store_window_detail_classifies_and_names_values() {
+    use vitars_shader::module::MemWindow;
+    let spec = |bytes: u32| MemWindow {
+        buffer_index: 0,
+        bytes,
+        base_sa: 0,
+        base_offset: 0,
+        per_draw: false,
+    };
+    let captured = |windows: &[(u32, usize)]| -> Vec<(u32, Arc<[u8]>)> {
+        windows
+            .iter()
+            .map(|(addr, len)| (*addr, Arc::from(vec![0u8; *len])))
+            .collect()
+    };
+    let (key, detail) = store_window_detail(
+        &captured(&[(0x9000, 16), (0x9010, 32)]),
+        &[spec(16), spec(32)],
+    );
+    assert!(detail.contains("class valid-no-mirror"), "{detail}");
+    assert!(detail.contains("captured 2 linked 2"), "{detail}");
+    assert!(detail.contains("union 0x9000..0x9030 span 48"), "{detail}");
+    assert!(
+        detail.contains("windows [0x9000+16 a4 0 l4 0 0x9010+32 a4 0 l4 0]"),
+        "{detail}"
+    );
+    assert!(detail.contains("linked_bytes [16 32]"), "{detail}");
+    assert!(!key.contains("0x9000"), "key drops addresses: {key}");
+    for (windows, linked, class) in [
+        (vec![(0x9000, 16)], vec![spec(16), spec(32)], "count-mismatch"),
+        (vec![(0, 16)], vec![spec(16)], "addr-zero"),
+        (vec![(0x9002, 16)], vec![spec(16)], "unaligned"),
+        (vec![(0x9000, 14)], vec![spec(14)], "unaligned"),
+        (vec![(0x9000, 16)], vec![spec(32)], "length-mismatch"),
+        // Count wins over alignment: the pairing a length
+        // or alignment judgement reads does not exist.
+        (vec![(0x9002, 16)], vec![], "count-mismatch"),
+        (vec![], vec![spec(16)], "count-mismatch"),
+    ] {
+        let (_, detail) = store_window_detail(&captured(&windows), &linked);
+        assert!(
+            detail.contains(&format!("class {class}")),
+            "{class}: {detail}"
+        );
+    }
+    let (_, detail) = store_window_detail(&captured(&[(0x9002, 14)]), &[spec(14)]);
+    assert!(detail.contains("windows [0x9002+14 a4 2 l4 2]"), "{detail}");
+    let (_, detail) = store_window_detail(&[], &[spec(16)]);
+    assert!(detail.contains("union none span 0"), "{detail}");
 }
