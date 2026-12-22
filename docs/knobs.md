@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-495 knobs.
+496 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -384,6 +384,7 @@ during boot.
 | `VITARS_PEEK` | src/vitars-desktop/src/retail.rs | `VITARS_PEEK=<hex addr>[/<dec off>]*:<len>[,...]`: hex-dump guest memory at the END of a headless run, as words with their addresses. |
 | `VITARS_PERF` | src/vitars-core/src/capture/perf.rs | Is phase timing on (`VITARS_PERF`)? |
 | `VITARS_PERF_FROM` | src/vitars-desktop/src/retail.rs | `VITARS_PERF_FROM=<frame>`: reset the profilers when the guest reaches this frame, so the exit report covers gameplay and not the boot. |
+| `VITARS_PIPELINE_CACHE` | src/vitars-gpu/src/vulkan/gxm/driver_cache.rs | Create the renderer's driver pipeline cache, loading the persisted data in `cache_dir` where one is given and the knob allows it. |
 | `VITARS_PIPE_LOG` | src/vitars-gpu/src/gxm/gxp_types.rs | `VITARS_PIPE_LOG=1`: one status line per pipeline built - the frame, the pair, and the baked state it was built under (format, samples, cull, vertex layout, raster = depth, stencil, blend). |
 | `VITARS_PIXEL_TRACE` | src/vitars-core/src/gpu/software_rasterizer/scene.rs | Draw one scene onto an EXISTING framebuffer and depth buffer, composing with whatever is already there. |
 | `VITARS_PKG` | src/vitars-package/src/stream.rs | A pkg's item table, read over a source that only ever hands out RANGES (`VITARS_PKG=<file>`): every item name resolves, and the names come out of the one batched read the same as they do one at a time. |

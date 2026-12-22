@@ -696,11 +696,14 @@ impl Gfx {
     /// `VITARS_VULKAN_PRESENT=0` (the Settings toggle, off) keeps the
     /// wgpu path; unset is on, matching the Settings default, so a
     /// surface created before the run knobs land still gets Vulkan.
+    /// `cache_dir` is the app cache directory the driver pipeline
+    /// cache persists in across launches; empty keeps it in memory.
     pub fn from_window(
         window: *mut c_void,
         width: u32,
         height: u32,
         renderer: Arc<Mutex<Option<GeneralRenderer>>>,
+        cache_dir: &std::path::Path,
     ) -> Result<Gfx, String> {
         let (width, height) = (width.max(1), height.max(1));
         let knob_on = vitars_platform::knobs::flag_or("VITARS_VULKAN_PRESENT", true);
@@ -728,7 +731,11 @@ impl Gfx {
                 vitars_platform::gpu::set_block_family(
                     vitars_platform::gpu::BlockFamily::None,
                 );
-                let scene_renderer = GxmSceneRenderer::new(presentation.device());
+                let scene_renderer = if cache_dir.as_os_str().is_empty() {
+                    GxmSceneRenderer::new(presentation.device())
+                } else {
+                    GxmSceneRenderer::with_cache_dir(presentation.device(), cache_dir)
+                };
                 // A renderer bound to a previous wgpu device must not
                 // survive into a backend that has no wgpu device.
                 *renderer.lock().unwrap_or_else(|e| e.into_inner()) = None;

@@ -3390,6 +3390,9 @@ pub(super) struct GxmState {
     /// Pipeline compilation cache shared by every pipeline
     /// this state creates; null when its creation failed.
     pub(super) pipeline_cache: vk::PipelineCache,
+    /// Persistence for that cache where a cache directory
+    /// was given; `None` keeps it in memory only.
+    pub(super) driver_cache: Option<DriverCacheStore>,
 }
 
 impl Drop for GxmState {
@@ -3432,6 +3435,9 @@ impl Drop for GxmState {
             texture.destroy(device);
         }
         self.vertices.destroy_all(device);
+        if let Some(store) = &mut self.driver_cache {
+            store.save_final(device, self.pipeline_cache, self.pipelines_created);
+        }
         if self.pipeline_cache != vk::PipelineCache::null() {
             // SAFETY: created on this device and idled above.
             unsafe { device.destroy_pipeline_cache(self.pipeline_cache, None) };

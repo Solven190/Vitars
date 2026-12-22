@@ -722,6 +722,19 @@ impl Device {
         &self.device
     }
 
+    /// Vendor, device and pipeline-cache UUID naming this
+    /// physical device in a persisted pipeline cache header.
+    pub(crate) fn pipeline_cache_identity(&self) -> (u32, u32, [u8; vk::UUID_SIZE]) {
+        // SAFETY: the physical device came from this
+        // device's instance and outlives the call.
+        let props = unsafe {
+            self.instance
+                .instance
+                .get_physical_device_properties(self.physical)
+        };
+        (props.vendor_id, props.device_id, props.pipeline_cache_uuid)
+    }
+
     /// The one graphics queue, family `candidate().graphics_family`.
     /// Submitting or presenting on it requires holding `lock_queue`.
     pub fn graphics_queue(&self) -> vk::Queue {

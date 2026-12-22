@@ -645,6 +645,9 @@ pub const OVERRIDABLE: &[&str] = &[
     // unset reports a frame rate and no breakdown, which is the sixth instance of this
     // omission and cost a run to find.
     "VITARS_PERF_CONSOLE",
+    // `0`: the driver pipeline cache stays in memory only instead of
+    // persisting in the cache directory (driver_cache.rs).
+    "VITARS_PIPELINE_CACHE",
     "VITARS_PIPELINE_DEFER",
     // How long declined presents may run before the present waits for its compiles.
     "VITARS_PIPELINE_DEFER_MAX_MS",

@@ -5,17 +5,20 @@ use super::*;
 
 impl GxmSceneRenderer {
     pub fn new(device: &Device) -> Self {
-        // A failed creation keeps the null cache pipelines
-        // were created with before; it only costs compile
-        // time, never correctness.
-        // SAFETY: the create info outlives the call and the
-        // device is the one this renderer is created for.
-        let pipeline_cache = unsafe {
-            device
-                .handle()
-                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
-        }
-        .unwrap_or(vk::PipelineCache::null());
+        Self::build(device, None)
+    }
+
+    /// A renderer whose driver pipeline cache persists in
+    /// `cache_dir` across launches: loaded as initial data
+    /// here, written back as pipelines accumulate and at
+    /// drop. See `driver_cache` for the header validation
+    /// and atomic save.
+    pub fn with_cache_dir(device: &Device, cache_dir: &std::path::Path) -> Self {
+        Self::build(device, Some(cache_dir))
+    }
+
+    fn build(device: &Device, cache_dir: Option<&std::path::Path>) -> Self {
+        let (pipeline_cache, driver_cache) = create_driver_cache(device, cache_dir);
         Self {
             state: GxmState {
                 device: device.handle().clone(),
@@ -48,6 +51,7 @@ impl GxmSceneRenderer {
                 vertices: VertexCache::new(),
                 spares: PlanSpares::default(),
                 pipeline_cache,
+                driver_cache,
             },
             pooled: Vec::new(),
             colour_pool: Vec::new(),
@@ -74,6 +78,17 @@ impl GxmSceneRenderer {
     /// same pairs must not grow it.
     pub fn cached_pipelines(&self) -> usize {
         self.state.pipelines.len()
+    }
+
+    /// Persisted driver-cache bytes loaded at creation;
+    /// zero where no cache directory, no file, or a file
+    /// whose header named another device.
+    #[cfg(test)]
+    pub(crate) fn driver_cache_loaded_bytes(&self) -> usize {
+        self.state
+            .driver_cache
+            .as_ref()
+            .map_or(0, DriverCacheStore::loaded_bytes)
     }
 
     /// Draw one scene into an offscreen target at its own extent,
@@ -118,6 +133,7 @@ impl GxmSceneRenderer {
             self.invalidate_chain(std::slice::from_ref(scene));
             return Err(error);
         }
+        self.state.save_driver_cache_if_due();
         self.begin_depth_frame();
         match self.draw_scene_from(
             device,
@@ -747,6 +763,7 @@ impl GxmSceneRenderer {
             self.invalidate_chain(scenes);
             return Err(error);
         }
+        self.state.save_driver_cache_if_due();
         {
             let device_handle = self.state.device.clone();
             let mut destroy_colour =

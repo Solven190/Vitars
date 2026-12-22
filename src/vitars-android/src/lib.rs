@@ -2137,7 +2137,7 @@ fn present_pipelined_head(
 }
 
 fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: jint) -> jboolean {
-    let (sched, renderer, scaling, epoch, meta, presented_scaling) = {
+    let (sched, renderer, scaling, epoch, meta, presented_scaling, cache_dir) = {
         let mut state = lock_bridge();
         match state.sched.clone() {
             Some(sched) => (
@@ -2147,6 +2147,7 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
                 state.boot_epoch,
                 state.pipe_meta.clone(),
                 state.presented_scaling,
+                std::path::PathBuf::from(state.cache_dir.clone()),
             ),
             None => {
                 set_error(&mut state, "present: no title running".to_string());
@@ -2281,7 +2282,7 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
                 },
             );
             old.release();
-            match Gfx::from_window(window, width, height, renderer.clone()) {
+            match Gfx::from_window(window, width, height, renderer.clone(), &cache_dir) {
                 Ok(gfx) => gfx,
                 Err(message) => {
                     let _ = store_pipe(pipe, None, epoch);
@@ -2290,7 +2291,7 @@ fn native_present(mut env: EnvUnowned, surface: JObject, width: jint, height: ji
                 }
             }
         }
-        None => match Gfx::from_window(window, width, height, renderer.clone()) {
+        None => match Gfx::from_window(window, width, height, renderer.clone(), &cache_dir) {
             Ok(gfx) => gfx,
             Err(message) => {
                 let _ = store_pipe(pipe, None, epoch);
