@@ -370,6 +370,7 @@ fun PlayerScreen(
     val activeTouch = remember { mutableMapOf<Int, TouchPoint>() }
     var settings by remember { mutableStateOf(settingsStore.loadGlobal()) }
     val frozenScaling = remember(title.titleId) { settings.scaling }
+    val frozenFrameRateLimit = remember(title.titleId) { settings.frameRateLimit }
     var uiPrefs by remember { mutableStateOf(uiPrefsStore.load()) }
     val touchCtrlRef = remember { AtomicReference(CtrlState()) }
     val physicalKeysRef = remember { AtomicReference<Map<Int, Set<Int>>>(emptyMap()) }
@@ -569,8 +570,15 @@ fun PlayerScreen(
                 var trackPaused = false
                 var appliedFocusGain = -1f
                 var lastPresentTime = 0L
+                // Frame rate limit: frozen at start, 0 is Auto.
+                val frameIntervalNs = if (frozenFrameRateLimit in 10..60) {
+                    1_000_000_000L / frozenFrameRateLimit
+                } else {
+                    0L
+                }
                 presentFailuresRef.set(0)
                 while (isActive && running.get()) {
+                    val iterationStartNs = System.nanoTime()
                     val gain = focusGain.get()
                     if (gain != appliedFocusGain) {
                         track.setVolume(gain)
@@ -660,12 +668,24 @@ fun PlayerScreen(
                         frames = 0
                         last = now
                     }
+                    // Frame rate limit: wait out the rest of the
+                    // interval anchored at this iteration's start,
+                    // only after a completed frame. A slow frame
+                    // waits nothing, so there is no catch-up burst.
+                    var throttled = false
+                    if (result == 0 && frameIntervalNs > 0L) {
+                        val remainingNs = frameIntervalNs - (System.nanoTime() - iterationStartNs)
+                        if (remainingNs > 0L) {
+                            delay((remainingNs + 999_999L) / 1_000_000L)
+                            throttled = true
+                        }
+                    }
                     // Pace only a loop that presented nothing
                     // (no surface, a failed present): after a
                     // presented frame the delay is pure wall
                     // time between frames. Paused already
                     // delays above.
-                    if (!presented) delay(1)
+                    if (!presented && !throttled) delay(1)
                 }
             } catch (e: Throwable) {
                 error = e.message ?: ""

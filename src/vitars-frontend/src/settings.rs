@@ -151,6 +151,10 @@ pub struct Settings {
     pub texture_anisotropy: u32,
     /// Match presentation to the screen refresh. On, as the device does.
     pub vsync: bool,
+    /// Frame rate cap in completed frames per second: 0 is Auto, the
+    /// current pacing with no added wait, and 10..=60 caps the frame
+    /// loop. The Android player loop enforces it; no run knob is set.
+    pub frame_rate_limit: u32,
     /// Internal resolution, native by default like the device.
     pub internal_resolution: InternalResolution,
     /// Present filter, sharp bilinear by default.
@@ -194,6 +198,7 @@ impl Default for Settings {
             anti_aliasing: AntiAliasing::Native,
             texture_anisotropy: 1,
             vsync: true,
+            frame_rate_limit: 0,
             internal_resolution: InternalResolution::Native,
             present_filter: PresentFilter::SharpBilinear,
             fullscreen_on_start: FullscreenStart::Auto,
@@ -505,6 +510,20 @@ mod tests {
             "knobs": { "VITARS_VSYNC": "1" }
         }));
         assert_eq!(arm.run_knobs()["VITARS_VSYNC"], "1");
+    }
+
+    #[test]
+    fn frame_rate_limit_defaults_to_auto() {
+        // A record stored before the setting existed gets Auto, as
+        // does the default record itself.
+        assert_eq!(Settings::default().frame_rate_limit, 0);
+        assert_eq!(
+            Settings::from_value(&json!({ "showFps": true })).frame_rate_limit,
+            0
+        );
+        let capped = Settings::from_value(&json!({ "frameRateLimit": 30 }));
+        assert_eq!(capped.frame_rate_limit, 30);
+        assert_eq!(capped.to_value()["frameRateLimit"], 30);
     }
 
     #[test]

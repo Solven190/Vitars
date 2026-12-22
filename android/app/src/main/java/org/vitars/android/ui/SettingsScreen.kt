@@ -70,6 +70,7 @@ import org.vitars.android.ui.theme.GlassDialogPanel
 import org.vitars.android.ui.theme.GlassSurface
 import org.vitars.android.ui.theme.LocalGlassColors
 import java.util.Locale
+import kotlin.math.roundToInt
 
 // Settings row: searchable label + content.
 private data class SettingRowDef(val search: String, val content: @Composable () -> Unit)
@@ -248,6 +249,29 @@ fun SettingsScreen(
                     description = stringResource(R.string.vsync_desc),
                     checked = current.vsync,
                     onChange = { update(current.copy(vsync = it)) }
+                )
+            },
+            SettingRowDef(stringResource(R.string.frame_rate_limit)) {
+                // Slider 9 is Auto, stored as 0; 10..60 is the cap.
+                SliderRow(
+                    label = stringResource(R.string.frame_rate_limit),
+                    description = stringResource(R.string.frame_rate_limit_desc),
+                    value = if (current.frameRateLimit == 0) 9f else current.frameRateLimit.toFloat(),
+                    valueRange = 9f..60f,
+                    steps = 50,
+                    valueText = if (current.frameRateLimit == 0) {
+                        stringResource(R.string.frame_rate_limit_auto)
+                    } else {
+                        stringResource(R.string.frame_rate_limit_value, current.frameRateLimit)
+                    },
+                    onChange = {
+                        val slider = it.roundToInt()
+                        current = current.copy(frameRateLimit = if (slider <= 9) 0 else slider.coerceIn(10, 60))
+                    },
+                    onFinish = {
+                        val slider = it.roundToInt()
+                        update(current.copy(frameRateLimit = if (slider <= 9) 0 else slider.coerceIn(10, 60)))
+                    }
                 )
             },
             SettingRowDef(stringResource(R.string.vulkan_present)) {
@@ -624,7 +648,7 @@ private fun SelectionRow(label: String, description: String? = null, valueLabel:
 
 // Slider row with a custom thumb
 @Composable
-private fun SliderRow(label: String, value: Float, valueRange: ClosedFloatingPointRange<Float>, valueText: String, onChange: (Float) -> Unit, onFinish: (Float) -> Unit = {}) {
+private fun SliderRow(label: String, description: String? = null, value: Float, valueRange: ClosedFloatingPointRange<Float>, steps: Int = 0, valueText: String, onChange: (Float) -> Unit, onFinish: (Float) -> Unit = {}) {
     val scheme = MaterialTheme.colorScheme
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -637,7 +661,10 @@ private fun SliderRow(label: String, value: Float, valueRange: ClosedFloatingPoi
             )
             Text(valueText, style = MaterialTheme.typography.bodyMedium, color = scheme.primary)
         }
-        val sliderState = rememberSliderState(value, trackRange = valueRange)
+        if (description != null) {
+            Text(description, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant, modifier = Modifier.padding(top = 4.dp))
+        }
+        val sliderState = rememberSliderState(value, steps = steps, trackRange = valueRange)
         LaunchedEffect(value) { sliderState.value = value }
         Slider(
             state = sliderState,

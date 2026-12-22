@@ -35,6 +35,10 @@
     <string name="texture_filtering_aniso_16">Anisotropic 16x</string>
     <string name="vsync">VSync</string>
     <string name="vsync_desc">Matches frame presentation to the screen refresh. Applies when the game restarts.</string>
+    <string name="frame_rate_limit">Frame rate limit</string>
+    <string name="frame_rate_limit_desc">Auto keeps the current pacing. A limit caps completed frames each second and can save power, at the cost of smoothness. Applies when the game restarts.</string>
+    <string name="frame_rate_limit_auto">Auto</string>
+    <string name="frame_rate_limit_value">%1$d FPS</string>
     <string name="internal_resolution">Internal resolution</string>
     <string name="internal_resolution_desc">Native renders at the resolution each game requests. 2x is full screen supersampling (FSAA): the final pass renders at twice the resolution and resolves back, for sharper edges at a performance cost. Applies when the game restarts.</string>
     <string name="internal_resolution_double">2x</string>

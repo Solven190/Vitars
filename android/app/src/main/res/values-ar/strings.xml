@@ -35,6 +35,10 @@
     <string name="texture_filtering_aniso_16">متباينة الخواص 16x</string>
     <string name="vsync">المزامنة العمودية (VSync)</string>
     <string name="vsync_desc">يطابق عرض الإطارات مع معدل تحديث الشاشة. يطبق عند إعادة تشغيل اللعبة.</string>
+    <string name="frame_rate_limit">حد معدل الإطارات</string>
+    <string name="frame_rate_limit_desc">يبقي الوضع التلقائي الإيقاع الحالي. يحد الحد من الإطارات المكتملة كل ثانية وقد يوفر الطاقة، مقابل سلاسة أقل. يطبق عند إعادة تشغيل اللعبة.</string>
+    <string name="frame_rate_limit_auto">تلقائي</string>
+    <string name="frame_rate_limit_value">%1$d إطار/ث</string>
     <string name="internal_resolution">الدقة الداخلية</string>
     <string name="internal_resolution_desc">يرسم الوضع الأصلي بالدقة التي تطلبها كل لعبة. وضع 2x هو تنعيم فائق للشاشة الكاملة (FSAA): يرسم المرحلة الأخيرة بضعف الدقة ثم يدمجها رجوعا، لحواف أوضح مقابل تكلفة في الأداء. يطبق عند إعادة تشغيل اللعبة.</string>
     <string name="internal_resolution_double">2x</string>
