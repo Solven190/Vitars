@@ -330,3 +330,97 @@ fn trailing_depth_only_draws_and_extentless_refuses() {
         "an extentless depth-only pass refuses rather than guessing"
     );
 }
+
+/// An empty depth-only pass whose depth a later pass
+/// samples exactly clears that depth on the wgpu chain,
+/// so skipping it here would sample guest bytes instead:
+/// the chain refuses whole. Unsampled, empty passes store
+/// nothing on either chain and still skip exact.
+#[test]
+fn empty_depth_only_sampled_refuses_and_unsampled_skips() {
+    let Some(device) = device_or_skip() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let empty = depth_only(vec![], 0x0006_6000 | 0x4);
+    assert_eq!(
+        renderer
+            .draw_chain(
+                &device,
+                &[empty.clone(), plane_reader(0x4000, 0x12, 0, 32)],
+                blue,
+                32
+            )
+            .expect("empty depth-only sampled chain"),
+        GxmChainOutcome::Ineligible(IneligibleReason::ChainShape),
+        "an empty depth-only pass sampled later refuses rather than sampling guest bytes"
+    );
+    // Unsampled, the same empty pass and an empty named
+    // FORCE_STORE pass leave every surface alone.
+    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let mut empty_named = scene(vec![]);
+    empty_named.depth_addr = 0x4000;
+    empty_named.zls_control = 0x0006_6000 | 0x4;
+    for chain in [vec![empty, red.clone()], vec![empty_named, red]] {
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &chain, blue, 32)
+                .expect("empty unsampled chain"),
+        );
+        assert_eq!(targets.len(), 1, "only the drawn pass returns a target");
+        assert_eq!(texel(&targets[0].rgba, 0, 0), [255, 0, 0, 255]);
+    }
+}
+
+/// A pass whose draws assemble nothing still clears its
+/// colour target on the wgpu chain, so a later pass
+/// sampling that target reads transparent black, not the
+/// guest bytes under it. The clear draws here when a
+/// later pass reads the surface; unsampled, the pass
+/// still skips.
+#[test]
+fn no_effective_colour_clear_draws_when_sampled() {
+    let Some(device) = device_or_skip() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let mut partial = draw([0.0, 1.0, 0.0, 1.0]);
+    partial.gxp.as_mut().expect("gxp").index_count = 0;
+    let mut writer = scene(vec![partial]);
+    writer.target.as_mut().expect("target").data_addr = 0x2000;
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x2000;
+    tex.width = 8;
+    tex.height = 4;
+    tex.rgba = Texels::ready([0u8, 255, 0, 255].repeat(8 * 4));
+    tex.row_bytes = 32;
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x3000;
+    for _ in 0..2 {
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[writer.clone(), reader.clone()], blue, 32)
+                .expect("no-effective sampled chain"),
+        );
+        assert_eq!(targets.len(), 2, "the clear pass returns its target");
+        let sampled = texel(&targets[1].rgba, 0, 0);
+        assert_eq!(
+            &sampled[..3],
+            [0, 0, 0],
+            "the sampler reads the clear, not guest green: {sampled:?}"
+        );
+    }
+    // Unsampled, the same pass skips and only the drawn
+    // pass returns a target.
+    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[writer, red], blue, 32)
+            .expect("no-effective unsampled chain"),
+    );
+    assert_eq!(targets.len(), 1, "unsampled clear pass still skips");
+    assert_eq!(texel(&targets[0].rgba, 0, 0), [255, 0, 0, 255]);
+}

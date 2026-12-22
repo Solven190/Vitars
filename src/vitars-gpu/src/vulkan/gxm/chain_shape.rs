@@ -57,12 +57,18 @@ pub(super) fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32)
 /// What one pass contributes to a chain. A pass with no
 /// draws produces no pass at all, as on the wgpu chain:
 /// neither colour nor depth is loaded, cleared or stored,
-/// so skipping it is exact whatever surface it names. A
+/// so skipping it is exact whatever surface it names,
+/// unless it names no colour target and a later pass
+/// samples its depth exactly: the wgpu chain encodes
+/// that pass and clears the depth, so the skip would
+/// sample guest bytes and the chain refuses by class. A
 /// pass whose draws all skip (no whole primitive, or a region clip
 /// with no area) likewise paints and samples nothing, and
 /// skipping it is exact while no depth store or later
 /// depth sample would have read the attachment it cleared
-/// or loaded. A pass that draws into no named surface -
+/// or loaded; where a later pass reads its colour
+/// surface, its clear is the picture that read sees, so
+/// the pass draws its clear instead of skipping. A pass that draws into no named surface -
 /// no target, or address zero - paints a surface nothing
 /// can sample, compose onto or write back, so skipping it
 /// is exact while it stores no depth, writes no guest
@@ -126,9 +132,13 @@ pub(super) fn depth_only_extent(scene: &RenderScene) -> Option<(u32, u32)> {
 }
 
 /// [`ChainPass`] for one scene, given whether a later pass
-/// samples its depth or stencil plane exactly.
-pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool) -> ChainPass {
+/// samples its depth or stencil plane exactly and whether
+/// a later pass reads its colour surface.
+pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool, colour_read: bool) -> ChainPass {
     if scene.draws.is_empty() {
+        if retain_depth && depth_only_extent(scene).is_some() {
+            return ChainPass::Refuse("empty-depth-sampled");
+        }
         return ChainPass::Skip;
     }
     let draws_anything = scene_has_effective_draw(scene);
@@ -138,6 +148,14 @@ pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool) -> ChainPass {
         }
         if retain_depth {
             return ChainPass::Refuse("no-effective-draw-depth-sampled");
+        }
+        if colour_read
+            && scene
+                .target
+                .as_ref()
+                .is_some_and(|target| target.data_addr != 0)
+        {
+            return ChainPass::Draw;
         }
         return ChainPass::Skip;
     }
@@ -172,6 +190,49 @@ pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool) -> ChainPass {
             }
         }
     }
+}
+
+/// Which passes a later effective draw reads the colour
+/// surface of, by texture binding or memory window
+/// overlapping the target's guest range. Only a pass
+/// whose draws all skip needs the verdict: it draws its
+/// clear where the read stands, and skips exact where
+/// nothing reads the surface it would have cleared.
+pub(super) fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
+    scenes
+        .iter()
+        .enumerate()
+        .map(|(index, scene)| {
+            let Some(target) = scene.target.as_ref().filter(|t| t.data_addr != 0) else {
+                return false;
+            };
+            if scene.draws.is_empty() || scene_has_effective_draw(scene) {
+                return false;
+            }
+            let bytes = target_bytes(target);
+            scenes[index + 1..].iter().any(|later| {
+                later.draws.iter().filter(|draw| draw_is_effective(draw)).any(|draw| {
+                    let Some(gxp) = draw.gxp.as_ref() else {
+                        return false;
+                    };
+                    gxp.textures.iter().any(|bound| {
+                        let tex = &bound.tex;
+                        ranges_overlap(
+                            tex.data_addr,
+                            (tex.row_bytes.max(tex.width.saturating_mul(4)) as u64)
+                                .saturating_mul(tex.height as u64),
+                            target.data_addr,
+                            bytes,
+                        )
+                    }) || gxp
+                        .mem_windows
+                        .iter()
+                        .chain(gxp.frag_mem_windows.iter())
+                        .any(|window| window_overlaps(window, target.data_addr, bytes))
+                })
+            })
+        })
+        .collect()
 }
 
 /// The extent a scene's depth and stencil planes cover:
@@ -550,6 +611,7 @@ pub(super) fn chain_shape_counted(
     let final_colour = scenes
         .iter()
         .rposition(|scene| scene.target.as_ref().is_some_and(|t| t.data_addr != 0));
+    let colour_read = colour_read_flags(scenes);
     'chain: for (index, scene) in scenes.iter().enumerate() {
         if let Some((first_index, _)) = first
             && (index > first_index + DRY_RUN_SHAPE_SCENES || work > DRY_RUN_SHAPE_WORK)
@@ -564,7 +626,7 @@ pub(super) fn chain_shape_counted(
         // with its values, and its bindings are still
         // judged below so the dry-run names what else the
         // chain would refuse.
-        let pass = chain_pass(scene, false);
+        let pass = chain_pass(scene, false, colour_read[index]);
         if pass == ChainPass::Skip {
             live.push(false);
             drew.push(false);
@@ -1248,6 +1310,7 @@ pub(super) fn dry_run_refusals(
             }
         }
     };
+    let colour_read = colour_read_flags(scenes);
     let mut draws_seen = 0usize;
     let mut bindings_seen = 0usize;
     // Linked store specs by fragment program identity:
@@ -1261,7 +1324,11 @@ pub(super) fn dry_run_refusals(
         // binding; a pass no exact skip serves names its
         // class and values, and its draws are still judged
         // below where a target lets them be.
-        match chain_pass(scene, retain_depth.get(at).copied().unwrap_or(false)) {
+        match chain_pass(
+            scene,
+            retain_depth.get(at).copied().unwrap_or(false),
+            colour_read.get(at).copied().unwrap_or(false),
+        ) {
             ChainPass::Skip => continue,
             ChainPass::Refuse(class) => {
                 let effective = scene

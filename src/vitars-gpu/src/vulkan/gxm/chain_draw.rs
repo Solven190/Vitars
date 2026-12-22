@@ -792,24 +792,26 @@ impl GxmSceneRenderer {
         // pass. A pass no exact skip serves refuses whole
         // by class with its values, wherever it sits.
         let named = scenes;
-        // The depth-sample judgement scans every binding,
-        // so it runs only where a skipped pass with draws
-        // could flip to a refusal under it; the steady
-        // all-drawn chain pays the disposition scan alone.
+        // The depth-sample and colour-read judgements scan
+        // every binding, so they run only where a skipped
+        // pass could flip under them; the steady all-drawn
+        // chain pays the disposition scan alone.
         let mut passes: Vec<ChainPass> = named
             .iter()
-            .map(|scene| chain_pass(scene, false))
+            .map(|scene| chain_pass(scene, false, false))
             .collect();
         let mut retain_named: Option<Vec<bool>> = None;
-        if passes
-            .iter()
-            .zip(named)
-            .any(|(pass, scene)| *pass == ChainPass::Skip && !scene.draws.is_empty())
-        {
+        if passes.iter().zip(named).any(|(pass, scene)| {
+            *pass == ChainPass::Skip
+                && (!scene.draws.is_empty() || depth_only_extent(scene).is_some())
+        }) {
             let retain = retain_depth_flags(named);
-            for ((scene, pass), retain) in named.iter().zip(&mut passes).zip(&retain) {
+            let colour_read = colour_read_flags(named);
+            for (((scene, pass), retain), colour_read) in
+                named.iter().zip(&mut passes).zip(&retain).zip(&colour_read)
+            {
                 if *pass == ChainPass::Skip {
-                    *pass = chain_pass(scene, *retain);
+                    *pass = chain_pass(scene, *retain, *colour_read);
                 }
             }
             retain_named = Some(retain);
