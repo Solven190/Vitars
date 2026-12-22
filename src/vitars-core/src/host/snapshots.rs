@@ -72,6 +72,23 @@ fn snapshot_content_hash(bytes: &[u8]) -> [u64; 2] {
     hash
 }
 
+/// What a stamp-only proof made of a set: proven, declined for
+/// the guest ladder, or declined because a stamp landing
+/// overlapped the scan - the one decline a bounded retry can
+/// turn into a proof, since the landing itself is brief.
+pub(super) enum StampSetOutcome {
+    Hit(Arc<[crate::capture::BoundTexture]>),
+    Miss,
+    Activity,
+}
+
+/// One dependency's stamp proof, in the same three forms.
+pub(super) enum StampProof {
+    Proven((u8, u64)),
+    Declined,
+    Activity,
+}
+
 impl TextureSnapshots {
     /// A cache that knows no stacks - the unit tests' form; the engine builds one with its
     /// stacks ([`Self::with_stacks`]).
@@ -480,7 +497,7 @@ impl TextureSnapshots {
         used_frame: &mut u64,
         held: &Arc<[u8]>,
     ) -> Option<(u8, u64)> {
-        self.prove_stamp_clean_map(
+        match self.prove_stamp_clean_map(
             &CtxStampMap(ctx),
             ctx.base,
             snap,
@@ -488,7 +505,10 @@ impl TextureSnapshots {
             used_frame,
             held,
             true,
-        )
+        ) {
+            StampProof::Proven(stamp) => Some(stamp),
+            StampProof::Declined | StampProof::Activity => None,
+        }
     }
 
     /// [`Self::prove_stamp_clean`] over a lent stamp map: no
@@ -514,25 +534,29 @@ impl TextureSnapshots {
         used_frame: &mut u64,
         held: &Arc<[u8]>,
         scene_scoped: bool,
-    ) -> Option<(u8, u64)> {
+    ) -> StampProof {
         if texture_check() == TextureCheck::Bytes || stamp_verify() {
-            return None;
+            return StampProof::Declined;
         }
-        let (recorded, generation) = stamp?;
+        let Some((recorded, generation)) = stamp else {
+            return StampProof::Declined;
+        };
         // Arming first: a wrap or rebase here renumbers the epoch,
         // and the generation check below then declines honestly.
         self.arm_scene_stamp_map(map, base);
         if generation != self.stamp_generation || self.scene_stamp == 0 {
-            return None;
+            return StampProof::Declined;
         }
         if !self
             .entries
             .get(&snap)
             .is_some_and(|entry| Arc::ptr_eq(entry, held))
         {
-            return None;
+            return StampProof::Declined;
         }
-        let off = snap.0.checked_sub(base)?;
+        let Some(off) = snap.0.checked_sub(base) else {
+            return StampProof::Declined;
+        };
         // The landing accounting, read either side of the scan:
         // a stamper overlapping it - still in flight, or
         // completed during it - declines the proof instead of
@@ -547,8 +571,11 @@ impl TextureSnapshots {
             let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
             map.dirty_since(off as usize, snap.1, recorded) == Some(false)
         };
-        if !clean || !activity.quiescent() || map.stamp_activity() != activity {
-            return None;
+        if !activity.quiescent() || map.stamp_activity() != activity {
+            return StampProof::Activity;
+        }
+        if !clean {
+            return StampProof::Declined;
         }
         if *used_frame != self.frame_seq {
             self.used.insert(snap, self.frame_seq);
@@ -564,7 +591,7 @@ impl TextureSnapshots {
         if scene_scoped {
             self.checked_this_scene.insert(snap);
         }
-        Some((self.scene_stamp, generation))
+        StampProof::Proven((self.scene_stamp, generation))
     }
 
     /// THE HOST JUST WROTE THIS TEXTURE, SO NOBODY HAS TO FIND OUT WHETHER IT CHANGED.
@@ -2963,6 +2990,12 @@ impl TextureSnapshots {
     /// therefore runs the dependency scans, and the guest
     /// thread's next `set_validated` re-proves once more -
     /// cheaply, from the stamps this proof refreshed.
+    ///
+    /// The production caller is [`Self::set_validated_stamp_outcome`],
+    /// which keeps the decline's reason for the bounded retry;
+    /// this reasonless form remains for the tests that pin the
+    /// proof itself.
+    #[cfg(test)]
     pub(super) fn set_validated_stamp_only(
         &mut self,
         map: &dyn StampMap,
@@ -2971,7 +3004,27 @@ impl TextureSnapshots {
         tag: u64,
         bindings: &[TextureBinding],
     ) -> Option<Arc<[crate::capture::BoundTexture]>> {
-        let entry = self.snapshot_sets.get(&key)?;
+        match self.set_validated_stamp_outcome(map, base, key, tag, bindings) {
+            StampSetOutcome::Hit(list) => Some(list),
+            StampSetOutcome::Miss | StampSetOutcome::Activity => None,
+        }
+    }
+
+    /// [`Self::set_validated_stamp_only`] with the decline's
+    /// reason kept: an activity decline is the stamp worker's
+    /// to retry (bounded), every other decline is the guest
+    /// ladder's.
+    pub(super) fn set_validated_stamp_outcome(
+        &mut self,
+        map: &dyn StampMap,
+        base: u32,
+        key: u64,
+        tag: u64,
+        bindings: &[TextureBinding],
+    ) -> StampSetOutcome {
+        let Some(entry) = self.snapshot_sets.get(&key) else {
+            return StampSetOutcome::Miss;
+        };
         if entry.tag != tag
             || entry.bindings.len() != bindings.len()
             || !entry
@@ -2981,45 +3034,62 @@ impl TextureSnapshots {
                 .all(|(&(u, a, w), b)| u == b.unit && a == b.addr && w == b.words)
         {
             report_set_key_collision();
-            return None;
+            return StampSetOutcome::Miss;
         }
         let _reproof = crate::perf::scope(crate::perf::Phase::DrawTexBindReproof);
         // Borrowed out and put back on every exit, as in
         // `set_validated` - here including the decline. A
         // `deps: None` entry declines here with the entry kept.
-        let mut deps = self.snapshot_sets.get_mut(&key).and_then(|e| e.deps.take())?;
+        let Some(mut deps) = self.snapshot_sets.get_mut(&key).and_then(|e| e.deps.take()) else {
+            return StampSetOutcome::Miss;
+        };
         let (list, null_drops) = {
-            let e = self.snapshot_sets.get(&key)?;
+            let Some(e) = self.snapshot_sets.get(&key) else {
+                return StampSetOutcome::Miss;
+            };
             (e.list.clone(), e.null_drops)
         };
-        let mut proven = true;
-        for dep in deps.iter_mut() {
-            match self.prove_stamp_clean_map(
-                map,
-                base,
-                dep.snap,
-                dep.stamp,
-                &mut dep.used_frame,
-                &dep.pixels,
-                false,
-            ) {
-                Some(stamp) => dep.stamp = Some(stamp),
-                None => {
-                    proven = false;
-                    break;
+        let mut outcome = StampSetOutcome::Hit(list);
+        // A panic inside the scan (the stamp worker's tex-failed
+        // post) must not strand the borrowed deps: put them back
+        // before resuming, so the guest ladder that recovers the
+        // scene finds the entry whole and can re-prove the same
+        // list instead of rebuilding it.
+        let proved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for dep in deps.iter_mut() {
+                match self.prove_stamp_clean_map(
+                    map,
+                    base,
+                    dep.snap,
+                    dep.stamp,
+                    &mut dep.used_frame,
+                    &dep.pixels,
+                    false,
+                ) {
+                    StampProof::Proven(stamp) => dep.stamp = Some(stamp),
+                    StampProof::Declined => {
+                        outcome = StampSetOutcome::Miss;
+                        break;
+                    }
+                    StampProof::Activity => {
+                        outcome = StampSetOutcome::Activity;
+                        break;
+                    }
                 }
             }
-        }
+        }));
         if let Some(e) = self.snapshot_sets.get_mut(&key) {
             e.deps = Some(deps);
         }
-        if !proven {
-            return None;
+        if let Err(payload) = proved {
+            std::panic::resume_unwind(payload);
         }
-        for _ in 0..null_drops {
-            note_texture_drop(0);
+        if matches!(outcome, StampSetOutcome::Hit(_)) {
+            for _ in 0..null_drops {
+                note_texture_drop(0);
+            }
         }
-        Some(list)
+        outcome
     }
 
     /// Just the PIXELS of a memoised decode, proven current for this scene.

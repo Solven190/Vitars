@@ -14,7 +14,7 @@ until a chosen display frame with `VITARS_ARM_AT_FRAME`, which is what
 makes a first-hit watchpoint usable deep inside a game instead of firing
 during boot.
 
-494 knobs.
+495 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -439,7 +439,7 @@ during boot.
 | `VITARS_SLOW_PAIRS` | src/vitars-shader/tests/corpus/profile.rs | ```text VITARS_SLOW_PAIRS=<dir> VITARS_LINK_PROFILE=1 \ cargo test --release -p vitars-shader --test corpus -- --ignored --nocapture profile_slow_pairs ``` |
 | `VITARS_SMP` | src/vitars-core/src/gpu/rtt_writeback.rs | Under `VITARS_SMP` other guest threads keep running while a readback is in flight, and MEASURED (a football title, `bis25a`/`bis25b`, 4 of 5 runs trapped at frame ~1255): the guest reused a 128x64 target's memory from row 8 on as a structure, the first row still held our pixels, and the next write-back painted `0xff353535` over a saved return address - the render thread then jumped to it. |
 | `VITARS_SMP_ASYNC_RESOLVE` | src/vitars-core/src/host/state_resolve.rs | Called by the presenting worker (`VITARS_SMP_ASYNC_RESOLVE`) with the boundary the guest's flip left (see [`Self::resolve_at_flip`]). |
-| `VITARS_SMP_DEFER_TEXTURES` | src/vitars-core/src/host/resolve.rs | ON whenever a resolver is attached (`VITARS_SMP_DEFER_TEXTURES=0` is the arm back), and only on the recompiled path (the fixed-function material reads the list at the draw). |
+| `VITARS_SMP_DEFER_TEXTURES` | src/vitars-core/src/host/resolve.rs | ON whenever a resolver or a stamp prover is attached (`VITARS_SMP_DEFER_TEXTURES=0` is the arm back), and only on the recompiled path (the fixed-function material reads the list at the draw). |
 | `VITARS_SMP_FORWARD` | src/vitars-core/src/hle/dispatch.rs | `VITARS_SMP_FORWARD` still wins - it is the bisection override. |
 | `VITARS_SMP_GUEST_SLOW` | src/vitars-core/src/capture/perf.rs | The SMP guest workers' `VITARS_SMP_GUEST_SLOW` spin scales each guest slice; with this set, the time a slice spent in the GXM capture (`record_draw`, the deferred-geometry resolve) is left out of what is scaled - it runs at desktop speed while the guest runs phone-slow, which is what moving that work OFF the guest thread would buy the chain. |
 | `VITARS_SMP_SLOW_EXCLUDE_GXM` | src/vitars-core/src/capture/perf.rs | `VITARS_SMP_SLOW_EXCLUDE_GXM=1` - a MEASUREMENT RIG for the phone proxy only. |
@@ -451,6 +451,7 @@ during boot.
 | `VITARS_STALL_WAKE` | src/vitars-native/tests/retail_boot_probe.rs | - |
 | `VITARS_STALL_WATCHDOG` | src/vitars-native/src/watchdog.rs | The configured stall budget in seconds, from `VITARS_STALL_WATCHDOG`. |
 | `VITARS_STALL_WAVES` | src/vitars-native/tests/retail_boot_probe.rs | - |
+| `VITARS_STAMP_PROVER` | src/vitars-android/src/lib.rs | Spawn the stamp prover for a scheduler about to be installed, unless `VITARS_STAMP_PROVER=0`. |
 | `VITARS_STAMP_VERIFY` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_STAMP_VERIFY=1` - see the check in `TextureSnapshots::get_or_read`. |
 | `VITARS_STRICT_DRAWS` | src/vitars-core/src/gpu/software_rasterizer/builder.rs | `VITARS_STRICT_DRAWS`: turn any dropped draw into a hard failure instead of a report. |
 | `VITARS_SUBRECT_POOL` | src/vitars-gpu/src/gpu_state.rs | The 2026-09-28 memory bounds, each with its arm back (`=0`): `VITARS_SUBRECT_POOL` (reuse sub-rectangle copy textures), `VITARS_RESIDENT_COMPACT_EARLY` (compact a resident heap below its budget instead of doubling), `VITARS_ARENA_TRIM` (drop idle trailing pass arenas), `VITARS_STAGING_TRIM` (destroy surplus free staging chunks). |

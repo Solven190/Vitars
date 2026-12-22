@@ -106,6 +106,11 @@ struct BridgeState {
     input: Arc<SharedInput>,
     audio_ring: Arc<AudioRing>,
     sched: Option<Arc<Mutex<ThreadedScheduler<VitaEnv>>>>,
+    /// The running title's stamp prover worker, when spawned.
+    /// Stopped wherever the scheduler it serves is dropped or
+    /// the guest ends, so the process-wide attach flag never
+    /// outlives its worker.
+    stamp_worker: Option<StampWorker>,
     save: Option<SaveStore>,
     /// The present state, idle or in flight on the present worker.
     /// Taken out whole for a present, so joining a job never holds
@@ -150,6 +155,7 @@ impl Default for BridgeState {
             input: Arc::new(SharedInput::default()),
             audio_ring: shared_audio_ring().clone(),
             sched: None,
+            stamp_worker: None,
             save: None,
             pipe: PresentPipe::new(),
             pipe_meta: None,
@@ -320,6 +326,89 @@ fn guest_worker_id() -> &'static OnceLock<std::thread::ThreadId> {
     &ID
 }
 
+/// One title's stamp prover worker: proves each ended scene's
+/// deferred texture sets from the engine's dirty stamps, off
+/// the guest thread, while the guest settles geometry itself.
+/// See `vitars_core::host_calls::run_stamp_prover` for the lock
+/// order that makes this safe where the full resolver was not.
+struct StampWorker {
+    post: Arc<vitars_core::host_calls::AsyncResolve>,
+    join: std::thread::JoinHandle<()>,
+}
+
+impl StampWorker {
+    /// Detach, stop and join. The attach flag goes first, so no
+    /// new scene queues to a worker that is leaving; scenes
+    /// already queued post back tex-failed and the guest settle
+    /// proves them inline, so stopping mid-run loses nothing.
+    fn stop(self) {
+        vitars_core::host_calls::set_stamp_prover_attached(false);
+        self.post.stop();
+        if self.join.join().is_err() {
+            tracing::warn!(
+                target: "vitars::android",
+                "stamp prover worker panicked outside a proof"
+            );
+        }
+        tracing::info!(
+            target: "vitars::status",
+            "{}",
+            self.post.stamp_stats().report()
+        );
+    }
+}
+
+/// Spawn the stamp prover for a scheduler about to be installed,
+/// unless `VITARS_STAMP_PROVER=0`. Default on: the split-flag
+/// design is proven by the core tests (queue cap, panic post,
+/// bounded activity retry, slot released before the snapshot
+/// lock, guest `begin_scene` preserved), and a set stamps cannot
+/// prove still falls to the guest ladder at settle. The attach
+/// flag is set only once the worker is up - set before a failed
+/// spawn, it would queue scenes to nobody and hang the settle.
+/// Either way the log names the arm this title ran.
+fn spawn_stamp_prover(sched: &ThreadedScheduler<VitaEnv>) -> Option<StampWorker> {
+    if !vitars_platform::knobs::flag_or("VITARS_STAMP_PROVER", true) {
+        tracing::info!(
+            target: "vitars::status",
+            "stamp prover off (VITARS_STAMP_PROVER=0); deferred textures proven on the guest thread at settle"
+        );
+        return None;
+    }
+    let handles = sched.host().stamp_prover_handles();
+    let post = handles.post();
+    let stamps = sched.stamp_handle();
+    match std::thread::Builder::new()
+        .name("vitars-stamp".to_string())
+        .stack_size(4 * 1024 * 1024)
+        .spawn(move || vitars_core::host_calls::run_stamp_prover(handles, stamps))
+    {
+        Ok(join) => {
+            vitars_core::host_calls::set_stamp_prover_attached(true);
+            tracing::info!(
+                target: "vitars::status",
+                "stamp prover on (VITARS_STAMP_PROVER unset or on); {}",
+                vitars_core::host_calls::deferral_report()
+            );
+            Some(StampWorker { post, join })
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "vitars::status",
+                "stamp prover spawn failed ({error}); deferred textures proven on the guest thread at settle"
+            );
+            None
+        }
+    }
+}
+
+/// Stop the bridge's stamp prover, if one is running.
+fn stop_stamp_worker(state: &mut BridgeState) {
+    if let Some(worker) = state.stamp_worker.take() {
+        worker.stop();
+    }
+}
+
 /// Run `work` on the guest worker and block for its result, so the
 /// caller's blocking, pause/stop and return semantics are unchanged.
 /// A panic on the worker resumes on the caller, where the JNI guard
@@ -373,6 +462,12 @@ fn apply_run_knobs(settings: &vitars_frontend::settings::Settings) {
     if !knobs.contains_key("VITARS_PRESENT_PIPELINE") {
         let reset = pipeline_knob_reset(std::env::var("VITARS_PRESENT_PIPELINE").ok());
         apply_knob("VITARS_PRESENT_PIPELINE", &reset);
+    }
+    // Same sticky-override reset for the stamp prover: an unnamed
+    // title gets the environment's value, else the default on.
+    if !knobs.contains_key("VITARS_STAMP_PROVER") {
+        let reset = pipeline_knob_reset(std::env::var("VITARS_STAMP_PROVER").ok());
+        apply_knob("VITARS_STAMP_PROVER", &reset);
     }
 }
 
@@ -798,6 +893,10 @@ fn native_boot(
             set_error(&mut state, "nativeBoot: invalid boot token".to_string());
             return jboolean::from(false);
         }
+        // No scheduler is installed, so no stamp prover may be
+        // either: stop a leftover rather than let its attach
+        // flag queue this title's scenes to the old worker.
+        stop_stamp_worker(&mut state);
         // A previous title's backend without a shutdown (its job
         // may still present): drain and release it under the lock,
         // so no writeback or picture crosses into this title.
@@ -928,6 +1027,10 @@ fn native_boot_inner(
         return jboolean::from(false);
     }
     state.save = Some(save);
+    // Spawned under the bridge lock, before the scheduler is
+    // reachable by a run: the attach flag and the worker come up
+    // together, and no EndScene can queue before either.
+    state.stamp_worker = spawn_stamp_prover(&sched);
     state.sched = Some(Arc::new(Mutex::new(sched)));
     state.game_dir = game_dir;
     state.save_root = save_root;
@@ -1156,6 +1259,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         match report {
             RunReport::Error(message) => {
                 set_error(&mut state, format!("guest error: {message}"));
+                stop_stamp_worker(&mut state);
                 let mut guard = sched.lock().unwrap_or_else(|e| e.into_inner());
                 flush_save(&mut state.save, &mut guard, true);
                 emit_fault_summary(&mut state, &guard);
@@ -1163,6 +1267,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             }
             RunReport::Deadlock(threads) => {
                 set_error(&mut state, format!("guest deadlock: {threads:?}"));
+                stop_stamp_worker(&mut state);
                 let mut guard = sched.lock().unwrap_or_else(|e| e.into_inner());
                 flush_save(&mut state.save, &mut guard, true);
                 emit_fault_summary(&mut state, &guard);
@@ -1185,6 +1290,9 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
                 RunReport::RoundLimit => (4, false),
                 RunReport::Error(_) | RunReport::Deadlock(_) => unreachable!(),
             };
+            if code == 1 {
+                stop_stamp_worker(&mut state);
+            }
             let mut guard = sched.lock().unwrap_or_else(|e| e.into_inner());
             flush_save(&mut state.save, &mut guard, force);
             if code == 1 {
@@ -1193,7 +1301,10 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             return code;
         };
         // The title exec'd into another executable: flush saves, drop the
-        // old scheduler and boot the new title in place.
+        // old scheduler and boot the new title in place. The old
+        // title's stamp prover stops first, so its attach flag
+        // cannot queue the new title's scenes to the old worker.
+        stop_stamp_worker(&mut state);
         if let Some(old) = state.sched.take() {
             {
                 let mut guard = old.lock().unwrap_or_else(|e| e.into_inner());
@@ -1305,6 +1416,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         return 2;
     }
     state.save = Some(save);
+    state.stamp_worker = spawn_stamp_prover(&next);
     state.sched = Some(Arc::new(Mutex::new(next)));
     state.scaling = scaling;
     tracing::info!(target: "vitars::android", "sceAppMgrLoadExec booted {path}");
@@ -2948,6 +3060,11 @@ fn native_shutdown(epoch: jlong) {
     state.input.clear();
     state.audio_ring.clear();
     clear_error(&mut state);
+    // Before the scheduler lock: a guest chunk settling a stamp
+    // job posts through the stop (queued jobs tex-failed, the
+    // proving one normally), so the chunk can end and free the
+    // lock this shutdown then takes.
+    stop_stamp_worker(&mut state);
     if let Some(sched) = state.sched.take() {
         let mut sched = sched.lock().unwrap_or_else(|e| e.into_inner());
         // User quit mid-run: the run never reached a terminal report, so the

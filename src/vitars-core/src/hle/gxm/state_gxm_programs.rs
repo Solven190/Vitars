@@ -455,8 +455,10 @@ impl VitaState {
     ) {
         // Texture snapshots deliberately SURVIVE the scene - see `TextureSnapshots`
         // for what invalidates them instead. Only the verifier is re-armed here - unless the
-        // resolver proves the textures, which then re-arms it per scene it reads.
-        if !defer_textures() {
+        // resolver proves the textures, which then re-arms it per scene it reads. The stamp
+        // prover does not: it proves a deferred scene off-thread and the live scene's marks
+        // stay this thread's, so the guest begins the cache scene as before.
+        if !defer_textures_via_resolver() {
             snaps!(self).begin_scene();
         }
         self.tex_scene_seq += 1;
@@ -566,7 +568,7 @@ impl VitaState {
         if let Some(d) = depth.as_mut() {
             d.zls_control |= ZLS_FORCE_LOAD;
         }
-        if !defer_textures() {
+        if !defer_textures_via_resolver() {
             snaps!(self).begin_scene();
         }
         self.tex_scene_seq += 1;

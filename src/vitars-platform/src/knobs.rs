@@ -832,6 +832,10 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_SNAPSHOT_BUDGET_MB",
     // `0`: surplus free staging-belt chunks are never destroyed (the old unbounded free list).
     "VITARS_STAGING_TRIM",
+    // `0`: no stamp prover worker on Android; deferred texture sets are
+    // proven on the guest thread at settle, as before the worker. On by
+    // default - see `spawn_stamp_prover` in the Android host.
+    "VITARS_STAMP_PROVER",
     // `1`: re-read every snapshot the dirty stamps call clean and warn when its bytes changed.
     "VITARS_STAMP_VERIFY",
     // `0`: the transpiler keeps every function on the `br_table` dispatch loop instead of

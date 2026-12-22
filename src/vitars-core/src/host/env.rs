@@ -77,6 +77,19 @@ impl VitaEnv {
         }
     }
 
+    /// Handles for a stamp prover worker's [`run_stamp_prover`]:
+    /// the same hand-off and snapshot cache, lent with the
+    /// engine's stamp handle. The prover never takes this host
+    /// or guest memory - see [`set_stamp_prover_attached`].
+    pub fn stamp_prover_handles(&self) -> ResolverHandles {
+        self.resolver_handles()
+    }
+
+    /// The stamp prover's counters, for the run log.
+    pub fn stamp_stats(&self) -> StampStatsSnapshot {
+        self.state.async_resolve.stamp_stats()
+    }
+
     /// Build an environment for a module whose imports are `(library_nid,
     /// func_nid)` in dense index order, over guest memory `[base, base+mem_bytes)`.
     pub fn new(

@@ -499,6 +499,14 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         self.inner.engine().guest_region()
     }
 
+    /// The engine's dirty-stamp map as a lendable handle, for a
+    /// stamp prover worker proving deferred texture sets off the
+    /// guest thread - see `vitars_core::host_calls::run_stamp_prover`.
+    /// The handle carries no guest-memory access.
+    pub fn stamp_handle(&self) -> vitars_core::StampHandle {
+        self.inner.engine().stamp_handle()
+    }
+
     /// Display frame boundaries (flips) observed so far.
     pub fn frames(&self) -> u64 {
         self.inner.frames()

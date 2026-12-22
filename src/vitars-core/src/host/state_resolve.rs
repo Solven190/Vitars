@@ -181,6 +181,7 @@ impl VitaState {
     /// [`Self::take_flip_resolve_job`]) to the scenes it came from. Under the host lock; cheap -
     /// it moves `Arc`s into draws.
     pub fn apply_posted_resolve(&mut self, ctx: &GuestCtx) {
+        self.apply_stamp_done(ctx);
         let done = std::mem::take(
             &mut self
                 .async_resolve
@@ -195,7 +196,12 @@ impl VitaState {
     }
 
     /// Wait for every in-flight job and apply it. The computing side takes only the snapshot
-    /// lock, never the host lock this caller holds, so the wait cannot deadlock.
+    /// lock, never the host lock this caller holds, so the wait cannot deadlock. The stamp
+    /// prover is under the same bar - slot, then snaps, never guest memory or the host - so
+    /// settling it here, under guest memory -> host, closes no cycle either. What the guest
+    /// thread then reads itself is geometry only: the stamp jobs took the texture
+    /// descriptions out of the pending geometry, and their proven lists are applied before
+    /// the geometry job is taken.
     pub(super) fn settle_async_resolve(&mut self, ctx: &GuestCtx) {
         {
             let mut slot = self
@@ -203,7 +209,7 @@ impl VitaState {
                 .slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            while slot.in_flight > 0 {
+            while slot.in_flight > 0 || slot.stamp_in_flight > 0 {
                 slot = self
                     .async_resolve
                     .cv
@@ -212,6 +218,128 @@ impl VitaState {
             }
         }
         self.apply_posted_resolve(ctx);
+    }
+
+    /// Queue an ended scene's texture descriptions to the stamp
+    /// prover, at `sceGxmEndScene`. The descriptions move out of
+    /// the pending geometry, so the guest settle's job for this
+    /// scene is geometry only. Past [`STAMP_QUEUE_CAP`]
+    /// outstanding jobs the scene is declined - counted as
+    /// backpressure - and its descriptions stay put for the
+    /// settle's full ladder, which is the pre-worker path
+    /// exactly. No-op without a stamp prover, and under the
+    /// full resolver, which proves textures with the geometry.
+    pub(super) fn queue_stamp_job(&mut self, id: u64) {
+        if !stamp_prover_attached() || resolver_attached() {
+            return;
+        }
+        let Some((_, geo)) = self.pending_geometry.iter_mut().find(|(pid, _)| *pid == id) else {
+            return;
+        };
+        if geo.iter().all(|g| g.tex.is_none()) {
+            return;
+        }
+        // Host -> slot, and nothing else is taken inside: the
+        // worker takes slot, releases it, then takes snaps.
+        let mut slot = self
+            .async_resolve
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if slot.stamp_in_flight >= STAMP_QUEUE_CAP {
+            StampStats::note(&self.async_resolve.stamp_stats.backpressure);
+            return;
+        }
+        let tex = geo.iter_mut().map(|g| g.tex.take()).collect();
+        slot.stamp_in_flight += 1;
+        slot.stamp_queue.push_back(StampJob {
+            id,
+            frame: self.cur_frame,
+            tex,
+            out: Vec::new(),
+            failed: false,
+        });
+        StampStats::note(&self.async_resolve.stamp_stats.queued);
+        self.async_resolve.cv.notify_all();
+    }
+
+    /// Apply every stamp job the prover has posted. A tex-failed
+    /// job (the proof panicked, or the worker stopped first) is
+    /// proven inline here through the full ladder, on the same
+    /// terms [`compute_resolve_job`] would have proven it.
+    pub(super) fn apply_stamp_done(&mut self, ctx: &GuestCtx) {
+        let done = std::mem::take(
+            &mut self
+                .async_resolve
+                .slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .stamp_done,
+        );
+        for job in done {
+            self.apply_stamp_job(ctx, job);
+        }
+    }
+
+    fn apply_stamp_job(&mut self, ctx: &GuestCtx, mut job: StampJob) {
+        StampStats::note(&self.async_resolve.stamp_stats.applied);
+        let applied = self
+            .async_resolve
+            .stamp_stats
+            .applied
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if applied.is_multiple_of(600) {
+            tracing::info!(
+                target: "vitars::status",
+                "{}",
+                self.async_resolve.stamp_stats().report()
+            );
+        }
+        if !self.capture.scenes.iter().any(|s| s.deferred_id == job.id) {
+            // Retired while proving, or already applied through a
+            // geometry job: nothing is owed to it, and a miss or a
+            // failed job must not spend the guest ladder - or a
+            // `begin_scene` - on a scene nobody will render.
+            return;
+        }
+        if job.failed {
+            let (mut prev, mut prev_vert, mut raw) = (None, None, Vec::new());
+            let tex: Vec<Option<&DeferredTextures>> =
+                job.tex.iter().map(|t| t.as_deref()).collect();
+            let mut snaps = snaps!(self);
+            snaps.begin_scene();
+            job.out = prove_scene_draws(
+                &mut snaps,
+                tex,
+                &mut prev,
+                &mut prev_vert,
+                &mut raw,
+                &mut |snaps, key, tag, binds| snaps.set_validated(ctx, key, tag, binds),
+            );
+        }
+        let tex: Vec<
+            Option<(
+                Arc<[crate::capture::BoundTexture]>,
+                Arc<[crate::capture::BoundTexture]>,
+            )>,
+        > = std::mem::take(&mut job.out)
+            .into_iter()
+            .map(|t| t.map(|t| self.finish_textures(ctx, t)))
+            .collect();
+        let Some(scene) = self
+            .capture
+            .scenes
+            .iter_mut()
+            .find(|s| s.deferred_id == job.id)
+        else {
+            return;
+        };
+        for (d, t) in scene.draws.iter_mut().zip(tex) {
+            if let Some((frag, vert)) = t {
+                d.textures = frag;
+                d.vertex_textures = vert;
+            }
+        }
     }
 
     /// A resolved draw's `(fragment, vertex)` texture lists, building any set the resolver
@@ -1058,6 +1186,14 @@ impl VitaState {
                     self.deferred_serial,
                     std::mem::take(&mut self.deferred_geometry),
                 ));
+                // The scene is submitted: its texture sets may be
+                // proven from stamps now, off this thread, while
+                // the geometry bytes still wait for the flip or
+                // sync point - see `queue_stamp_job`. A rewrite
+                // of a submitted scene's textures before its
+                // settle is a race on the device too, and every
+                // sync point settles first.
+                self.queue_stamp_job(scene.deferred_id);
             }
             // Diagnostic (`RUST_LOG=vitars::display=trace`): which buffer this scene drew
             // into and how many draws it holds, in submission order, beside the flip trace.

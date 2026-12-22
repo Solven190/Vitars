@@ -1,7 +1,7 @@
 use super::*;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 const PAGE: usize = 1 << 12;
@@ -40,7 +40,14 @@ struct LentStampMap {
     map: Arc<Vec<AtomicU8>>,
     epoch: Arc<AtomicU8>,
     activity: Arc<Mutex<StampActivity>>,
-    complete_on_scan: Arc<AtomicBool>,
+    /// Stamp landings still to complete during a scan, one per
+    /// scan - the activity-retry fixture.
+    complete_on_scan: Arc<AtomicU32>,
+    /// Panic inside the next scan: the worker-panic fixture.
+    panic_on_scan: Arc<AtomicBool>,
+    /// Block inside the next scan until released, signalling
+    /// entry first: the lock-order fixture.
+    block_on_scan: Option<Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>>,
     /// A backing that cannot renumber: the arm falls back to
     /// the wrap, as `rebase_epoch_if_exhausted` allows.
     rebase_refused: Arc<AtomicBool>,
@@ -55,7 +62,20 @@ impl LentStampMap {
 
 impl StampMap for LentStampMap {
     fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
-        if self.complete_on_scan.swap(false, Ordering::SeqCst) {
+        if self.panic_on_scan.swap(false, Ordering::SeqCst) {
+            panic!("stamp scan panic fixture");
+        }
+        if let Some(block) = &self.block_on_scan
+            && let Some((entered, release)) = block.lock().unwrap().take()
+        {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
+        if self
+            .complete_on_scan
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
             // A stamper completing during the scan.
             self.activity.lock().unwrap().completed += 1;
         }
@@ -133,7 +153,9 @@ impl StampedMemory {
             map: self.map.clone(),
             epoch: self.epoch.clone(),
             activity: Arc::new(Mutex::new(StampActivity::default())),
-            complete_on_scan: Arc::new(AtomicBool::new(false)),
+            complete_on_scan: Arc::new(AtomicU32::new(0)),
+            panic_on_scan: Arc::new(AtomicBool::new(false)),
+            block_on_scan: None,
             rebase_refused: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1980,7 +2002,7 @@ fn a_stamp_landing_overlapping_the_proof_declines_it() {
     );
     // A stamper completing during the scan.
     lent.activity.lock().unwrap().in_flight = 0;
-    lent.complete_on_scan.store(true, Ordering::SeqCst);
+    lent.complete_on_scan.store(1, Ordering::SeqCst);
     assert!(
         snaps
             .set_validated_stamp_only(&lent, 0, 42, 9, std::slice::from_ref(&binding))
@@ -2244,7 +2266,7 @@ fn prove_deferred_textures_chunks_without_touching_the_live_scene() {
             tex_out: Vec::new(),
         }],
     };
-    prove_deferred_textures(&snaps, &lent.handle(base), &mut job);
+    prove_deferred_textures(&snaps, &lent.handle(base), &mut job, &StampStats::default());
     let tex_out = &job.scenes[0].tex_out;
     assert_eq!(tex_out.len(), 40, "every draw positional");
     for (i, out) in tex_out.iter().enumerate() {
@@ -2273,4 +2295,367 @@ fn prove_deferred_textures_chunks_without_touching_the_live_scene() {
         snaps.checked_this_scene.is_empty(),
         "no snapshot marked checked in the live scene"
     );
+}
+
+// ---- The stamp prover worker attach ----
+
+/// Serialises the tests that flip the process-wide attach
+/// flags, and restores them on drop however the test ends.
+struct AttachGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+fn attach_stamp_prover() -> AttachGuard {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_resolver_attached(false);
+    set_stamp_prover_attached(true);
+    AttachGuard(guard)
+}
+
+impl Drop for AttachGuard {
+    fn drop(&mut self) {
+        set_stamp_prover_attached(false);
+        set_resolver_attached(false);
+    }
+}
+
+/// A capture draw with nothing in it yet: the settle fills its
+/// indices, vertices and textures.
+fn empty_draw() -> crate::capture::Draw {
+    crate::capture::Draw {
+        primitive: 0,
+        index_format: 0,
+        index_count: 3,
+        vertices: crate::capture::no_bytes(),
+        vertex_stride: 4,
+        attributes: Arc::from([]),
+        indices: crate::capture::no_bytes(),
+        uniforms: Vec::new(),
+        textures: crate::capture::no_textures(),
+        vertex_textures: crate::capture::no_textures(),
+        render_state: Arc::new(crate::capture::RenderState::default()),
+        blend: crate::capture::BlendState::default(),
+        fragment_program_header: 9,
+        exposure: 1.0,
+        material: crate::capture::FragmentMaterial::default(),
+        world: [0.0; 16],
+        vprog: crate::capture::no_bytes(),
+        fprog: crate::capture::no_bytes(),
+        fprog_patched_vprog: crate::capture::no_bytes(),
+        vert_sa: crate::capture::no_bytes(),
+        frag_sa: crate::capture::no_bytes(),
+        frag_sa_addr: 0,
+        mem_windows: Vec::new(),
+        frag_mem_windows: Vec::new(),
+        frag_store_windows: Vec::new(),
+        shader_expanded: false,
+    }
+}
+
+/// A state whose snapshot cache already holds the kept set for
+/// `binding` (key folded as the prover folds it, program 9),
+/// over `mem`. Returns the state and the kept list.
+fn state_with_kept_set(
+    mem: &mut StampedMemory,
+    binding: &TextureBinding,
+) -> (VitaState, Arc<[crate::capture::BoundTexture]>) {
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let key = fold_set_key(9, std::slice::from_ref(binding));
+    let (_, list) = kept_set(
+        mem,
+        &mut snaps,
+        &mut regs,
+        &mut vfp,
+        0,
+        binding.addr,
+        2 * PAGE,
+        key,
+        9,
+    );
+    let mut st = VitaState::new(0, (64 * PAGE) as u32, Box::new(DeterministicWorld::default()));
+    st.texture_snapshots = Arc::new(Mutex::new(snaps));
+    (st, list)
+}
+
+/// One ended scene in `st`: a draw whose geometry description
+/// reads real index/vertex bytes from `mem` and whose textures
+/// are deferred under `binding`.
+fn end_scene_with_deferred_draw(st: &mut VitaState, binding: &TextureBinding) {
+    let mut geo = deferred_draw(Some(Box::new(DeferredTextures {
+        span: Some(sampler_span(binding)),
+        fheader: 9,
+        want: 0,
+        albedo: None,
+        vert: None,
+    })));
+    geo.index_addr = (40 * PAGE) as u32;
+    geo.index_len = 6;
+    geo.index_elem = 2;
+    geo.bound_streams[0] = (41 * PAGE) as u32;
+    geo.stride = 4;
+    geo.single_stream = true;
+    st.scene = Some(crate::capture::Scene {
+        draws: vec![empty_draw()],
+        ..Default::default()
+    });
+    st.deferred_geometry = vec![geo];
+    st.end_scene();
+}
+
+fn stamp_binding() -> TextureBinding {
+    TextureBinding {
+        unit: 0,
+        addr: (8 * PAGE) as u32,
+        words: [0x1111_2222, 0x3333_4444, 0, 0],
+        from_precomputed: false,
+    }
+}
+
+fn stamped_mem_with_geometry() -> StampedMemory {
+    let mut mem = StampedMemory::new(64 * PAGE, Counters::default());
+    mem.bytes[8 * PAGE..10 * PAGE].fill(3);
+    mem.bytes[40 * PAGE..40 * PAGE + 6].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+    mem.bytes[41 * PAGE..41 * PAGE + 12].fill(7);
+    mem
+}
+
+/// An activity decline is retried on the worker, bounded: a
+/// landing completing during the first two scans still proves
+/// on the third attempt, and the counters say so. A landing
+/// that never quiesces declines after the bound, as a miss.
+#[test]
+fn stamp_worker_retries_activity_declines_bounded() {
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    lent.complete_on_scan.store(2, Ordering::SeqCst);
+    let mut job = StampJob::for_test(
+        1,
+        vec![Some(Box::new(DeferredTextures {
+            span: Some(sampler_span(&binding)),
+            fheader: 9,
+            want: 0,
+            albedo: None,
+            vert: None,
+        }))],
+    );
+    let stats = StampStats::default();
+    prove_stamp_job(&st.texture_snapshots, &lent.handle(0), &mut job, &stats);
+    match job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag) {
+        Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, &list)),
+        _ => panic!("the third attempt must prove from stamps"),
+    }
+    let s = stats.snapshot();
+    assert_eq!((s.hits, s.misses, s.activity_declines, s.retries), (1, 0, 2, 2));
+
+    // Never quiescent: four attempts, then a miss for the ladder.
+    lent.complete_on_scan.store(100, Ordering::SeqCst);
+    let mut job = StampJob::for_test(
+        2,
+        vec![Some(Box::new(DeferredTextures {
+            span: Some(sampler_span(&binding)),
+            fheader: 9,
+            want: 0,
+            albedo: None,
+            vert: None,
+        }))],
+    );
+    prove_stamp_job(&st.texture_snapshots, &lent.handle(0), &mut job, &stats);
+    assert!(matches!(
+        job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag),
+        Some(TexSet::Miss(..))
+    ));
+    let s = stats.snapshot();
+    assert_eq!((s.hits, s.misses), (1, 1));
+    assert_eq!(s.activity_declines, 2 + 4, "bounded at four attempts");
+    assert_eq!(s.retries, 2 + 3);
+}
+
+/// The split flag: a stamp prover defers textures without
+/// taking the guest thread's scene marks over. `begin_scene`
+/// on the guest thread still begins a scene on the shared
+/// cache - the worker never does - and the full resolver flag
+/// stays off, so nothing queues geometry to a worker that
+/// would wait on guest memory.
+#[test]
+fn stamp_attach_keeps_guest_begin_scene_and_resolver_off() {
+    let _guard = attach_stamp_prover();
+    assert!(stamp_prover_attached());
+    assert!(!resolver_attached(), "stamp attach is not resolver attach");
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, _) = state_with_kept_set(&mut mem, &stamp_binding());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let before = st.texture_snapshots.lock().unwrap().scene_seq;
+    {
+        let mut ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.begin_scene(&mut ctx, None, None, 0, None);
+    }
+    assert_eq!(
+        st.texture_snapshots.lock().unwrap().scene_seq,
+        before + 1,
+        "the guest thread still begins the cache scene"
+    );
+}
+
+/// EndScene queues the scene's texture proving to the worker;
+/// the guest settle waits for it, applies the proven list, and
+/// reads the geometry itself - indices and vertices land
+/// non-empty, from the guest thread's geometry-only settle.
+#[test]
+fn end_scene_queues_stamp_job_and_settle_reads_geometry() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    let handles = ResolverHandles {
+        post: st.async_resolve.clone(),
+        snaps: st.texture_snapshots.clone(),
+    };
+    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+    end_scene_with_deferred_draw(&mut st, &binding);
+    assert_eq!(st.async_resolve.stamp_stats().queued, 1, "queued at EndScene");
+    assert!(
+        st.pending_geometry[0].1[0].tex.is_none(),
+        "texture descriptions moved to the stamp job"
+    );
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    let scene = &st.capture.scenes[0];
+    assert_eq!(scene.deferred_id, 0);
+    assert!(Arc::ptr_eq(&scene.draws[0].textures, &list), "stamp-proven list applied");
+    assert_eq!(&*scene.draws[0].indices, &[0, 0, 1, 0, 2, 0]);
+    assert_eq!(scene.draws[0].vertices.len(), 12);
+    assert!(scene.draws[0].vertices.iter().all(|&b| b == 7));
+    let s = st.async_resolve.stamp_stats();
+    assert_eq!((s.hits, s.misses, s.failed), (1, 0, 0));
+    st.async_resolve.stop();
+    worker.join().expect("stamp worker stops");
+}
+
+/// Backpressure at the cap: two jobs outstanding, the third
+/// scene's textures stay with its geometry for the guest
+/// settle's full ladder - counted, never queued unboundedly,
+/// and the settle still lands every scene.
+#[test]
+fn stamp_queue_backpressure_leaves_third_scene_to_the_guest() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    // No worker running yet: the queue fills at the cap.
+    for _ in 0..3 {
+        end_scene_with_deferred_draw(&mut st, &binding);
+    }
+    let s = st.async_resolve.stamp_stats();
+    assert_eq!((s.queued, s.backpressure), (2, 1));
+    assert!(st.pending_geometry[0].1[0].tex.is_none());
+    assert!(st.pending_geometry[1].1[0].tex.is_none());
+    assert!(
+        st.pending_geometry[2].1[0].tex.is_some(),
+        "the declined scene keeps its descriptions"
+    );
+    let lent = mem.lent();
+    let handles = ResolverHandles {
+        post: st.async_resolve.clone(),
+        snaps: st.texture_snapshots.clone(),
+    };
+    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    assert_eq!(st.capture.scenes.len(), 3);
+    for scene in &st.capture.scenes {
+        assert!(Arc::ptr_eq(&scene.draws[0].textures, &list));
+        assert_eq!(scene.draws[0].vertices.len(), 12);
+    }
+    st.async_resolve.stop();
+    worker.join().expect("stamp worker stops");
+}
+
+/// A panicking proof posts its job back tex-failed instead of
+/// hanging the settle: the guest thread proves that scene
+/// inline, geometry still lands, and the worker lives to take
+/// the next job and to stop.
+#[test]
+fn stamp_worker_panic_posts_tex_failed_and_settle_recovers() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    lent.panic_on_scan.store(true, Ordering::SeqCst);
+    let handles = ResolverHandles {
+        post: st.async_resolve.clone(),
+        snaps: st.texture_snapshots.clone(),
+    };
+    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+    end_scene_with_deferred_draw(&mut st, &binding);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    let scene = &st.capture.scenes[0];
+    assert!(Arc::ptr_eq(&scene.draws[0].textures, &list), "inline ladder recovered the set");
+    assert_eq!(scene.draws[0].vertices.len(), 12, "geometry still read");
+    assert_eq!(st.async_resolve.stamp_stats().failed, 1);
+    st.async_resolve.stop();
+    worker.join().expect("worker survives the panic and stops");
+}
+
+/// Lock order, observed: while the worker is inside a proof
+/// (holding the snapshot lock), the hand-off slot is free -
+/// it was released before the snapshot lock was taken - so a
+/// guest thread holding guest memory and the host lock can
+/// queue and settle without the worker ever waiting on either.
+#[test]
+fn stamp_worker_releases_slot_before_snapshot_lock() {
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (st, _) = state_with_kept_set(&mut mem, &binding);
+    let mut lent = mem.lent();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    lent.block_on_scan = Some(Arc::new(Mutex::new(Some((entered_tx, release_rx)))));
+    let handles = ResolverHandles {
+        post: st.async_resolve.clone(),
+        snaps: st.texture_snapshots.clone(),
+    };
+    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+    {
+        let mut slot = st.async_resolve.slot.lock().unwrap();
+        slot.stamp_in_flight += 1;
+        slot.stamp_queue.push_back(StampJob::for_test(
+            1,
+            vec![Some(Box::new(DeferredTextures {
+                span: Some(sampler_span(&binding)),
+                fheader: 9,
+                want: 0,
+                albedo: None,
+                vert: None,
+            }))],
+        ));
+        st.async_resolve.cv.notify_all();
+    }
+    entered_rx.recv().expect("worker entered the proof");
+    assert!(
+        st.async_resolve.slot.try_lock().is_ok(),
+        "slot released before the snapshot lock"
+    );
+    assert!(
+        st.texture_snapshots.try_lock().is_err(),
+        "worker holds the snapshot lock inside the proof"
+    );
+    release_tx.send(()).unwrap();
+    st.async_resolve.wait_idle();
+    assert_eq!(st.async_resolve.stamp_stats().hits, 1);
+    st.async_resolve.stop();
+    worker.join().expect("stamp worker stops");
 }

@@ -1,3 +1,4 @@
+use super::snapshots::StampSetOutcome;
 use super::*;
 
 /// [`dump_stream_bytes`] only: the (address, length, checksum) of every vertex-stream
@@ -83,6 +84,76 @@ pub struct ResolveJob {
 pub struct AsyncResolve {
     pub(super) slot: std::sync::Mutex<AsyncResolveSlot>,
     pub(super) cv: std::sync::Condvar,
+    /// The stamp prover's counters - see [`StampStats`].
+    pub(super) stamp_stats: std::sync::Arc<StampStats>,
+}
+
+/// The stamp prover's counters, cumulative for the run. They
+/// are the A/B evidence: hits are sets proven off the guest
+/// thread, misses are sets the guest ladder still decided at
+/// settle, and backpressure is scenes the bounded queue
+/// declined - a run where misses plus backpressure dominate
+/// is a run the worker is not paying for.
+#[derive(Default)]
+pub struct StampStats {
+    pub(super) hits: std::sync::atomic::AtomicU64,
+    pub(super) misses: std::sync::atomic::AtomicU64,
+    pub(super) activity_declines: std::sync::atomic::AtomicU64,
+    pub(super) retries: std::sync::atomic::AtomicU64,
+    pub(super) queued: std::sync::atomic::AtomicU64,
+    pub(super) backpressure: std::sync::atomic::AtomicU64,
+    pub(super) failed: std::sync::atomic::AtomicU64,
+    pub(super) applied: std::sync::atomic::AtomicU64,
+}
+
+/// One read of [`StampStats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StampStatsSnapshot {
+    pub hits: u64,
+    pub misses: u64,
+    pub activity_declines: u64,
+    pub retries: u64,
+    pub queued: u64,
+    pub backpressure: u64,
+    pub failed: u64,
+    pub applied: u64,
+}
+
+impl StampStats {
+    pub(super) fn snapshot(&self) -> StampStatsSnapshot {
+        use std::sync::atomic::Ordering::Relaxed;
+        StampStatsSnapshot {
+            hits: self.hits.load(Relaxed),
+            misses: self.misses.load(Relaxed),
+            activity_declines: self.activity_declines.load(Relaxed),
+            retries: self.retries.load(Relaxed),
+            queued: self.queued.load(Relaxed),
+            backpressure: self.backpressure.load(Relaxed),
+            failed: self.failed.load(Relaxed),
+            applied: self.applied.load(Relaxed),
+        }
+    }
+
+    pub(super) fn note(counter: &std::sync::atomic::AtomicU64) {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl StampStatsSnapshot {
+    /// The one-line form the run log carries.
+    pub fn report(&self) -> String {
+        format!(
+            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {}",
+            self.queued,
+            self.applied,
+            self.hits,
+            self.misses,
+            self.activity_declines,
+            self.retries,
+            self.backpressure,
+            self.failed
+        )
+    }
 }
 
 #[derive(Default)]
@@ -93,7 +164,14 @@ pub(super) struct AsyncResolveSlot {
     pub(super) done: Vec<ResolveJob>,
     /// Jobs a flip queued for the RESOLVER worker (see [`run_resolver`]) and it has not picked.
     pub(super) queue: std::collections::VecDeque<ResolveJob>,
-    /// The resolver's loop ends.
+    /// Stamp jobs queued at `sceGxmEndScene` and not yet picked
+    /// by the stamp prover (see [`run_stamp_prover`]).
+    pub(super) stamp_queue: std::collections::VecDeque<StampJob>,
+    /// Stamp jobs proven (or failed) and not yet applied.
+    pub(super) stamp_done: Vec<StampJob>,
+    /// Stamp jobs queued or proving, not yet posted.
+    pub(super) stamp_in_flight: u32,
+    /// The resolver's and stamp prover's loops end.
     pub(super) stop: bool,
 }
 
@@ -102,12 +180,19 @@ impl AsyncResolve {
     /// because computing a job needs only the snapshot cache's lock.
     pub fn wait_idle(&self) {
         let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        while slot.in_flight > 0 {
+        while slot.in_flight > 0 || slot.stamp_in_flight > 0 {
             slot = self.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    /// End [`run_resolver`]'s loop.
+    /// The stamp prover's counters so far.
+    pub fn stamp_stats(&self) -> StampStatsSnapshot {
+        self.stamp_stats.snapshot()
+    }
+
+    /// End [`run_resolver`]'s and [`run_stamp_prover`]'s loops.
+    /// Queued stamp jobs are posted back tex-failed, so a settle
+    /// racing the stop still lands its scenes inline.
     pub fn stop(&self) {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
         self.cv.notify_all();
@@ -160,6 +245,83 @@ pub fn set_resolver_attached(on: bool) {
     RESOLVER_ATTACHED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether a STAMP PROVER worker is running [`run_stamp_prover`]
+/// - see [`set_stamp_prover_attached`]. Deliberately a separate
+/// flag from [`RESOLVER_ATTACHED`]: the two workers may do
+/// different work, and every site that hands work out must name
+/// which one it means.
+pub(super) static STAMP_PROVER_ATTACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Tell the host a stamp prover is looping in
+/// [`run_stamp_prover`]: from now on a draw defers its texture
+/// descriptions (as under the resolver), `sceGxmEndScene`
+/// queues each ended scene's descriptions to the prover, and
+/// the guest thread's settle applies the proven lists and
+/// reads the geometry itself. Set only once the worker is up.
+///
+/// This is NOT [`set_resolver_attached`], and setting that
+/// instead would deadlock Android: the resolver reads geometry
+/// and windows from guest memory under the snapshot lock,
+/// closing guest-memory -> host -> snaps against snaps ->
+/// guest-memory. The stamp prover holds only the snapshot
+/// lock (in chunks), takes the hand-off slot only to pop and
+/// post - releasing it before the snapshot lock - and never
+/// waits for guest memory or the host lock, so no cycle
+/// exists for it to close. The guest thread keeps
+/// `begin_scene` on the shared cache, because the prover's
+/// scene is a deferred one and the scene-scoped marks are the
+/// live scene's (see `set_validated_stamp_only`); a set stamps
+/// cannot prove is a miss the settle's full ladder decides,
+/// exactly as a resolver miss was.
+pub fn set_stamp_prover_attached(on: bool) {
+    STAMP_PROVER_ATTACHED.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(super) fn stamp_prover_attached() -> bool {
+    STAMP_PROVER_ATTACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Stamp jobs outstanding (queued plus proving) before
+/// `sceGxmEndScene` declines to queue and leaves the scene's
+/// textures to the guest settle: two scenes of lookahead is
+/// the overlap the prover can use, and past it the queue is
+/// only latency and retained descriptions.
+pub(super) const STAMP_QUEUE_CAP: u32 = 2;
+
+/// Attempts a stamp proof gets against an activity decline
+/// before it is a miss for the guest ladder. A landing is
+/// brief; four scans bound the snapshot-lock hold a writer
+/// storm can stretch.
+pub(super) const STAMP_MAX_ATTEMPTS: u32 = 4;
+
+/// One ended scene's texture descriptions, queued to the stamp
+/// prover at `sceGxmEndScene` and posted back with each draw's
+/// proven list or miss. Geometry and windows never enter it:
+/// they read guest bytes and stay with the guest thread.
+pub struct StampJob {
+    pub(super) id: u64,
+    pub(super) frame: u64,
+    pub(super) tex: Vec<Option<Box<DeferredTextures>>>,
+    pub(super) out: Vec<Option<ResolvedTextures>>,
+    /// The proof panicked or the worker stopped first: `out`
+    /// is empty and the settle proves `tex` inline.
+    pub(super) failed: bool,
+}
+
+impl StampJob {
+    #[cfg(test)]
+    pub(super) fn for_test(id: u64, tex: Vec<Option<Box<DeferredTextures>>>) -> Self {
+        StampJob {
+            id,
+            frame: 0,
+            tex,
+            out: Vec::new(),
+            failed: false,
+        }
+    }
+}
+
 /// `VITARS_SYNC_RESOLVE_ASYNC=0` - the arm back to reading a sync point's geometry inline under
 /// the host lock. See [`VitaState::queue_sync_resolve`].
 pub(super) fn sync_resolve_async() -> bool {
@@ -191,7 +353,12 @@ impl ResolverHandles {
     /// see [`prove_deferred_textures`]. The worker form: holds
     /// only the snapshot lock, never guest memory.
     pub fn prove_textures(&self, stamps: &StampHandle, job: &mut ResolveJob) {
-        prove_deferred_textures(&self.snaps, stamps, job);
+        prove_deferred_textures(&self.snaps, stamps, job, &self.post.stamp_stats);
+    }
+
+    /// The stamp prover's counters so far.
+    pub fn stamp_stats(&self) -> StampStatsSnapshot {
+        self.post.stamp_stats()
     }
 }
 
@@ -223,6 +390,74 @@ pub fn run_resolver(h: ResolverHandles, mem: &mut dyn GuestMemory, base: u32) {
     }
 }
 
+/// THE STAMP PROVER'S LOOP: prove each ended scene's deferred
+/// texture sets from the lent stamp map, off the guest thread.
+/// The guest thread queues a scene at `sceGxmEndScene`
+/// ([`VitaState::queue_stamp_job`]) and settles the posted
+/// lists at its flip or sync point, reading the geometry
+/// itself there.
+///
+/// Lock order is the whole design: the hand-off slot is taken
+/// only to pop a job and to post it back, and is released
+/// before the snapshot lock is taken for the proof; guest
+/// memory and the host lock are never taken at all. A guest
+/// thread holding guest memory -> host -> {slot, snaps} can
+/// therefore queue and settle while this worker proves, and
+/// the worker never waits on anything that thread holds.
+///
+/// A panicking proof does not take the worker or the settle
+/// with it: the job is posted back tex-failed and the settle
+/// proves that scene inline. Returns when
+/// [`AsyncResolve::stop`] is called, posting any queued jobs
+/// back tex-failed first. Blocks; run it on a worker of its
+/// own.
+pub fn run_stamp_prover(h: ResolverHandles, stamps: StampHandle) {
+    loop {
+        let job = {
+            let mut slot = h.post.slot.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if slot.stop {
+                    let drained: Vec<StampJob> = slot.stamp_queue.drain(..).collect();
+                    slot.stamp_in_flight -= drained.len() as u32;
+                    for mut job in drained {
+                        job.failed = true;
+                        job.out.clear();
+                        StampStats::note(&h.post.stamp_stats.failed);
+                        slot.stamp_done.push(job);
+                    }
+                    h.post.cv.notify_all();
+                    return;
+                }
+                if let Some(j) = slot.stamp_queue.pop_front() {
+                    break j;
+                }
+                slot = h.post.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        // The slot is released here, before the snapshot lock:
+        // see the lock-order note above.
+        let mut job = job;
+        let proven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            prove_stamp_job(&h.snaps, &stamps, &mut job, &h.post.stamp_stats);
+        }));
+        if proven.is_err() {
+            tracing::warn!(
+                target: "vitars::gxm",
+                deferred_id = job.id,
+                frame = job.frame,
+                "stamp prover panicked proving a scene; posting it tex-failed for the guest settle"
+            );
+            job.failed = true;
+            job.out.clear();
+            StampStats::note(&h.post.stamp_stats.failed);
+        }
+        let mut slot = h.post.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.stamp_done.push(job);
+        slot.stamp_in_flight -= 1;
+        h.post.cv.notify_all();
+    }
+}
+
 /// A [`ResolveJob`] with the two handles its computation needs - see
 /// [`VitaEnv::take_flip_resolve_job`].
 pub struct FlipResolveJob {
@@ -237,7 +472,7 @@ impl FlipResolveJob {
     /// [`compute_flip_resolve_job`]. See
     /// [`prove_deferred_textures`].
     pub fn prove_textures(&mut self, stamps: &StampHandle) {
-        prove_deferred_textures(&self.snaps, stamps, &mut self.job);
+        prove_deferred_textures(&self.snaps, stamps, &mut self.job, &self.post.stamp_stats);
     }
 }
 
@@ -381,9 +616,9 @@ pub(super) fn compute_resolve_job_chunked(
 /// [`prove_deferred_textures`]. `prev`/`prev_vert` carry the
 /// previous draw's answer across calls, so a caller may chunk a
 /// scene across snapshot-lock holds without changing an answer.
-fn prove_scene_draws(
+pub(super) fn prove_scene_draws<'a>(
     snaps: &mut TextureSnapshots,
-    geo: &[DeferredGeometry],
+    texs: impl IntoIterator<Item = Option<&'a DeferredTextures>>,
     prev: &mut Option<TexSet>,
     prev_vert: &mut Option<(u64, TexSet)>,
     raw: &mut Vec<(u32, crate::vita::gxmctx::TexBinding)>,
@@ -394,9 +629,9 @@ fn prove_scene_draws(
         &[TextureBinding],
     ) -> Option<Arc<[crate::capture::BoundTexture]>>,
 ) -> Vec<Option<ResolvedTextures>> {
-    let mut tex_out = Vec::with_capacity(geo.len());
-    for g in geo.iter() {
-        let Some(t) = &g.tex else {
+    let mut tex_out = Vec::new();
+    for t in texs {
+        let Some(t) = t else {
             tex_out.push(None);
             continue;
         };
@@ -486,31 +721,93 @@ pub(super) fn prove_deferred_textures(
     snaps: &std::sync::Mutex<TextureSnapshots>,
     stamps: &StampHandle,
     job: &mut ResolveJob,
+    stats: &StampStats,
 ) {
-    let chunk = resolve_chunk().max(1);
     for rs in job.scenes.iter_mut() {
         if rs.geo.iter().all(|g| g.tex.is_none()) {
             continue;
         }
-        let _t = crate::perf::scope(crate::perf::Phase::DrawTextureBind);
-        let (mut prev, mut prev_vert, mut raw) = (None, None, Vec::new());
-        let mut tex_out = Vec::with_capacity(rs.geo.len());
-        for draws in rs.geo.chunks(chunk) {
-            let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
-            crate::perf::snaps_taken(crate::site!());
-            tex_out.extend(prove_scene_draws(
-                &mut s,
-                draws,
-                &mut prev,
-                &mut prev_vert,
-                &mut raw,
-                &mut |snaps, key, tag, binds| {
-                    snaps.set_validated_stamp_only(stamps.map(), stamps.base(), key, tag, binds)
-                },
-            ));
-        }
-        rs.tex_out = tex_out;
+        let tex: Vec<Option<&DeferredTextures>> =
+            rs.geo.iter().map(|g| g.tex.as_deref()).collect();
+        rs.tex_out = prove_tex_chunks(snaps, stamps, &tex, stats);
     }
+}
+
+/// Prove one stamp job's scene - [`prove_deferred_textures`]
+/// for the tex-only job the EndScene queue carries.
+pub(super) fn prove_stamp_job(
+    snaps: &std::sync::Mutex<TextureSnapshots>,
+    stamps: &StampHandle,
+    job: &mut StampJob,
+    stats: &StampStats,
+) {
+    let tex: Vec<Option<&DeferredTextures>> = job.tex.iter().map(|t| t.as_deref()).collect();
+    job.out = prove_tex_chunks(snaps, stamps, &tex, stats);
+}
+
+/// The chunked stamp proof both job forms share: snapshot
+/// lock held for [`resolve_chunk`] draws at a time, released
+/// between chunks so a guest draw waits for at most one.
+fn prove_tex_chunks(
+    snaps: &std::sync::Mutex<TextureSnapshots>,
+    stamps: &StampHandle,
+    tex: &[Option<&DeferredTextures>],
+    stats: &StampStats,
+) -> Vec<Option<ResolvedTextures>> {
+    let chunk = resolve_chunk().max(1);
+    let _t = crate::perf::scope(crate::perf::Phase::DrawTextureBind);
+    let (mut prev, mut prev_vert, mut raw) = (None, None, Vec::new());
+    let mut tex_out = Vec::with_capacity(tex.len());
+    for draws in tex.chunks(chunk) {
+        let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
+        crate::perf::snaps_taken(crate::site!());
+        tex_out.extend(prove_scene_draws(
+            &mut s,
+            draws.iter().copied(),
+            &mut prev,
+            &mut prev_vert,
+            &mut raw,
+            &mut |snaps, key, tag, binds| stamp_validate(snaps, stamps, stats, key, tag, binds),
+        ));
+    }
+    tex_out
+}
+
+/// One set from stamps alone, with the activity decline
+/// retried boundedly: a stamp landing overlapping the scan
+/// declines the proof, but the landing is brief and the next
+/// scan usually answers - where declining straight to a miss
+/// would hand the guest ladder a compare of the whole set for
+/// a writer that was gone microseconds later. Every other
+/// decline is a miss at once. Counted either way.
+fn stamp_validate(
+    snaps: &mut TextureSnapshots,
+    stamps: &StampHandle,
+    stats: &StampStats,
+    key: u64,
+    tag: u64,
+    binds: &[TextureBinding],
+) -> Option<Arc<[crate::capture::BoundTexture]>> {
+    for attempt in 1..=STAMP_MAX_ATTEMPTS {
+        match snaps.set_validated_stamp_outcome(stamps.map(), stamps.base(), key, tag, binds) {
+            StampSetOutcome::Hit(list) => {
+                StampStats::note(&stats.hits);
+                return Some(list);
+            }
+            StampSetOutcome::Miss => {
+                StampStats::note(&stats.misses);
+                return None;
+            }
+            StampSetOutcome::Activity => {
+                StampStats::note(&stats.activity_declines);
+                if attempt < STAMP_MAX_ATTEMPTS {
+                    StampStats::note(&stats.retries);
+                }
+            }
+        }
+    }
+    StampStats::note(&stats.misses);
+    None
 }
 
 /// Read every draw of `job`: its index bytes, the vertex rows they reach, and any uniform
@@ -548,7 +845,7 @@ pub(super) fn compute_resolve_job(snaps: &mut TextureSnapshots, ctx: &GuestCtx, 
         let (mut prev, mut prev_vert, mut raw) = (None, None, Vec::new());
         rs.tex_out = prove_scene_draws(
             snaps,
-            &rs.geo,
+            rs.geo.iter().map(|g| g.tex.as_deref()),
             &mut prev,
             &mut prev_vert,
             &mut raw,
@@ -947,10 +1244,13 @@ pub(super) fn fold_set_key(first: u64, binds: &[TextureBinding]) -> u64 {
     h
 }
 
-/// Prove each draw's texture set in the resolver - see [`DeferredTextures`]. ON whenever a
-/// resolver is attached (`VITARS_SMP_DEFER_TEXTURES=0` is the arm back), and only on the
-/// recompiled path (the fixed-function material reads the list at the draw). Proxy: render
-/// thread 17.6 -> 16.0 ms/f (px27c -> px27k), picture correct.
+/// Prove each draw's texture set off the draw - see
+/// [`DeferredTextures`]. ON whenever a resolver or a stamp
+/// prover is attached (`VITARS_SMP_DEFER_TEXTURES=0` is the
+/// arm back), and only on the recompiled path (the
+/// fixed-function material reads the list at the draw).
+/// Proxy: render thread 17.6 -> 16.0 ms/f (px27c -> px27k),
+/// picture correct.
 pub(super) fn defer_textures() -> bool {
     static KNOB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *KNOB.get_or_init(|| {
@@ -958,9 +1258,19 @@ pub(super) fn defer_textures() -> bool {
             .as_deref()
             .map(str::trim)
             != Ok("0")
-    }) && resolver_attached()
+    }) && (resolver_attached() || stamp_prover_attached())
         && gxp_live_capture()
         && !fixed_function_wanted()
+}
+
+/// Whether the RESOLVER is the worker proving deferred
+/// textures, so it - not the guest thread - begins each
+/// scene on the shared cache in [`compute_resolve_job`].
+/// Under the stamp prover alone the guest thread keeps
+/// `begin_scene`: the prover proves a deferred scene and
+/// must not touch the live scene's marks.
+pub(super) fn defer_textures_via_resolver() -> bool {
+    defer_textures() && resolver_attached()
 }
 
 /// Whether a draw's VERTEX AND INDEX BYTES are read at `sceGxmEndScene` rather than at the
@@ -1012,10 +1322,11 @@ pub(super) fn async_flip_resolve() -> bool {
 /// it is a resolver nobody hands texture work to.
 pub fn deferral_report() -> String {
     format!(
-        "deferral: geometry {}, textures {} (resolver attached {}, flip resolve async {}, gxp live {}, fixed-function wanted {})",
+        "deferral: geometry {}, textures {} (resolver attached {}, stamp prover attached {}, flip resolve async {}, gxp live {}, fixed-function wanted {})",
         defer_geometry(),
         defer_textures(),
         resolver_attached(),
+        stamp_prover_attached(),
         async_flip_resolve(),
         gxp_live_capture(),
         fixed_function_wanted()
