@@ -717,7 +717,7 @@ impl GxmSceneRenderer {
             if skipped(draw) {
                 continue;
             }
-            let planned_draw = self.plan_draw(
+            let Some(planned_draw) = self.plan_draw(
                 device,
                 scene,
                 draw,
@@ -731,7 +731,12 @@ impl GxmSceneRenderer {
                 &mut planned,
                 &mut dedup,
                 &drawn,
-            )?;
+            )?
+            else {
+                // No whole primitive: the draw paints
+                // nothing and marks no drawn rect.
+                continue;
+            };
             planned.draws.push(planned_draw);
             drawn.push_draw(draw, target.width, target.height);
         }
@@ -777,7 +782,7 @@ impl GxmSceneRenderer {
         planned: &mut PlannedScene,
         dedup: &mut TextureDedup,
         drawn: &DrawnRects,
-    ) -> PlanResult<PlannedDraw> {
+    ) -> PlanResult<Option<PlannedDraw>> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return refuse(IneligibleReason::DrawWithoutGxp);
         };
@@ -789,6 +794,12 @@ impl GxmSceneRenderer {
                 IneligibleReason::Primitive,
                 format!("primitive {:#x}", gxp.primitive),
             );
+        }
+        // A draw assembling no whole primitive rasterises,
+        // samples and stores nothing, whatever its state:
+        // skip it before every gate below can refuse it.
+        if whole_index_count(draw) == Some(0) {
+            return Ok(None);
         }
         if !gxp.frag_store_windows.is_empty() {
             return refuse_detail(
@@ -1232,19 +1243,14 @@ impl GxmSceneRenderer {
             self.state.spares.guest_attrs = guest_attrs;
         }
 
-        // Indices: whole triangles, exact bytes, every index in range
-        // (robust buffer access is not enabled on this device).
-        let index_multiple = match gxp.primitive {
-            0x0400_0000 | 0x1400_0000 => 2,
-            0x0800_0000 => 1,
-            _ => 3,
-        };
-        // A trailing partial primitive assembles nothing on
-        // hardware; draw the whole primitives and ignore it.
-        let index_count = gxp.index_count - gxp.index_count % index_multiple;
-        if index_count == 0 {
-            return refuse(IneligibleReason::Index);
-        }
+        // Indices: whole primitives, exact bytes, every index in
+        // range (robust buffer access is not enabled on this
+        // device). A trailing partial primitive assembles
+        // nothing on hardware; draw the whole primitives and
+        // ignore it. A draw with no whole primitive skipped
+        // above, before any gate could refuse it.
+        let index_count = whole_index_count(draw).expect("known primitive gated above");
+        debug_assert!(index_count > 0);
         let index_bytes = if gxp.index_u32 { 4 } else { 2 };
         if gxp.indices.len() != gxp.index_count as usize * index_bytes {
             return refuse(IneligibleReason::Index);
@@ -1696,7 +1702,7 @@ impl GxmSceneRenderer {
             },
         };
 
-        Ok(PlannedDraw {
+        Ok(Some(PlannedDraw {
             pipeline,
             vertex_buffer,
             vertex_offset,
@@ -1725,7 +1731,7 @@ impl GxmSceneRenderer {
             viewport_enabled: gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED,
             needs_dest: linked.reads_dest_color,
             self_refills,
-        })
+        }))
     }
 
     pub(super) fn plan_texture(

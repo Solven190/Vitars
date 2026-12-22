@@ -3152,3 +3152,94 @@ fn exact_empty_chain_passes_skip_and_inexact_ones_refuse() {
         );
     }
 }
+
+/// A draw whose indices assemble no whole primitive - a
+/// two-index triangle, a one-index line - rasterises
+/// nothing on hardware, so planning skips it instead of
+/// refusing the chain whole; a trailing partial primitive
+/// past a whole one still draws the whole one.
+#[test]
+fn partial_primitive_draws_skip_instead_of_refusing() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let red = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let partial = |primitive: u32, index_count: u32| {
+        let mut green = draw([0.0, 1.0, 0.0, 1.0]);
+        let gxp = green.gxp.as_mut().expect("gxp");
+        gxp.primitive = primitive;
+        gxp.index_count = index_count;
+        scene(vec![green])
+    };
+    for chain in [
+        vec![red.clone(), partial(0, 2)],
+        vec![red.clone(), partial(0x0400_0000, 1)],
+    ] {
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &chain, clear, 16)
+                .expect("partial-primitive chain"),
+        );
+        let last = targets.last().expect("targets");
+        assert!(
+            last.rgba
+                .chunks_exact(4)
+                .all(|texel| texel == [255, 0, 0, 255]),
+            "the partial draw paints nothing: {:?}",
+            &last.rgba[..16]
+        );
+    }
+    // Four indices are one whole triangle and a trailing
+    // partial: the whole one draws.
+    let mut green = draw([0.0, 1.0, 0.0, 1.0]);
+    {
+        let gxp = green.gxp.as_mut().expect("gxp");
+        gxp.indices = [0u32, 1, 2, 0]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect::<Vec<_>>()
+            .into();
+        gxp.index_count = 4;
+    }
+    let mut green_scene = scene(vec![green]);
+    green_scene.target.as_mut().expect("target").data_addr = 0x2000;
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(&device, &[green_scene], clear, 16)
+            .expect("whole-plus-partial chain"),
+    );
+    assert!(
+        targets[0]
+            .rgba
+            .chunks_exact(4)
+            .all(|texel| texel == [0, 255, 0, 255]),
+        "the whole triangle draws: {:?}",
+        &targets[0].rgba[..16]
+    );
+    // The dry-run names no refusal for a draw that skips:
+    // its store window never stores.
+    let mut storing_partial = partial(0, 2);
+    storing_partial.draws[0]
+        .gxp
+        .as_mut()
+        .expect("gxp")
+        .frag_store_windows = vec![(0x9000, Arc::from(&[0u8; 16][..]))];
+    let families = dry_run_refusals(&[storing_partial], &[false], 0);
+    assert!(
+        families
+            .iter()
+            .all(|(reason, _, _)| *reason != IneligibleReason::StoreWindow),
+        "partial draw names no store window: {families:?}"
+    );
+}

@@ -12,6 +12,24 @@ pub(super) fn effective_index_count(draw: &GxmDraw) -> u32 {
         .map_or(draw.index_count, |gxp| gxp.index_count)
 }
 
+/// A draw's index count in whole primitives: a trailing
+/// partial primitive assembles nothing on hardware, so
+/// the count truncates to the primitive's multiple, and
+/// a draw truncating to zero rasterises, samples and
+/// stores nothing. `None` where the primitive encoding
+/// is unknown or no shader pair names one: assembly
+/// there is not this judgement's to guess.
+pub(super) fn whole_index_count(draw: &GxmDraw) -> Option<u32> {
+    let gxp = draw.gxp.as_ref()?;
+    let multiple = match gxp.primitive {
+        0x0400_0000 | 0x1400_0000 => 2,
+        0x0800_0000 => 1,
+        0x0000_0000 | 0x0C00_0000 | 0x1000_0000 => 3,
+        _ => return None,
+    };
+    Some(gxp.index_count - gxp.index_count % multiple)
+}
+
 /// Whether any draw in `scene` rasterises into a `width` x `height`
 /// target: a scene with none is exactly its clear, which this
 /// renderer never presents or writes back as a drawn target.
@@ -1116,6 +1134,7 @@ pub(super) fn dry_run_refusals(
         }
         let skipped = |draw: &GxmDraw| {
             effective_index_count(draw) == 0
+                || whole_index_count(draw) == Some(0)
                 || draw
                     .region_clip
                     .rect_in(target.width, target.height)
