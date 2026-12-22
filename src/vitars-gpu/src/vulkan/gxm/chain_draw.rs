@@ -1659,7 +1659,11 @@ impl GxmSceneRenderer {
                     .invalidate_range(target.data_addr, range, &mut destroy);
             }
             // The depth surfaces at the target's extent, or the
-            // extent a depth-only pass rasterised at.
+            // extent a depth-only pass rasterised at, priced
+            // widest: the meta spells no guest format, and
+            // over-wide invalidation only retires a retained
+            // surface early, where a claim priced this way
+            // would refuse a neighbour whole.
             let (width, height) = scene
                 .target
                 .as_ref()

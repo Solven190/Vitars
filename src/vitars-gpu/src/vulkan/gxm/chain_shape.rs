@@ -957,10 +957,14 @@ pub(super) fn chain_shape_counted_with_specs(
                         break 'chain;
                     }
                 }
-                let (plane_width, plane_height) = plane_extent(earlier);
-                let texels = (plane_width as u64).saturating_mul(plane_height as u64);
-                let depth_overlap = window_overlaps(window, earlier.depth_addr, texels * 4)
-                    || window_overlaps(window, earlier.stencil_addr, texels);
+                // The planes at the ranges their guest
+                // format and stride spell, as the texture
+                // claim prices them: a window beside a
+                // D16 plane, or at an S8 surface's depth
+                // address, reads no rendered bytes.
+                let depth_overlap = depth_plane_ranges_or_sample(earlier)
+                    .into_iter()
+                    .any(|(addr, bytes)| window_overlaps(window, addr, bytes));
                 let colour_overlap = earlier.target.as_ref().is_some_and(|target| {
                     !vitars_platform::gpu::raw64_color_format(target.format)
                         && window_overlaps(
@@ -1691,8 +1695,7 @@ pub(super) fn byte_writers(
             writers.push(ByteWriter::Colour(surfaces.len()));
             surfaces.push(TargetSurface::from(target));
         }
-        let ranges =
-            depth_plane_ranges(scene).unwrap_or([(scene.depth_addr, 4), (scene.stencil_addr, 1)]);
+        let ranges = depth_plane_ranges_or_sample(scene);
         if ranges.iter().any(|&(addr, bytes)| addr != 0 && bytes > 0) {
             let writer = (depth_store_acts(scene)
                 || retain.get(at).copied().unwrap_or(false))
@@ -1739,9 +1742,7 @@ fn judge_claimed_texture(
     // plane, so the surface allocated where it ends is
     // not its to refuse. An extentless plane claims one
     // widest sample, as it did at the default extent.
-    let plane_ranges = |scene: &RenderScene| {
-        depth_plane_ranges(scene).unwrap_or([(scene.depth_addr, 4), (scene.stencil_addr, 1)])
-    };
+    let plane_ranges = depth_plane_ranges_or_sample;
     let plane_claim = |scene: &RenderScene| {
         plane_ranges(scene)
             .into_iter()

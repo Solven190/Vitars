@@ -2427,7 +2427,11 @@ pub(super) struct DepthEntry<T> {
 }
 
 /// A retained surface's guest byte extent, for overlap: the depth
-/// plane at four bytes a texel.
+/// plane at four bytes a texel. Invalidation alone prices a
+/// surface this way - the key spells no guest format or stride
+/// to price exact, and over-wide there only retires a retained
+/// surface early, never refuses or binds stale bytes. A claim
+/// judgement prices [`depth_plane_ranges_or_sample`] instead.
 pub(super) fn depth_guest_bytes(key: DepthKey) -> u64 {
     (key.1 as u64)
         .saturating_mul(key.2 as u64)
@@ -2991,6 +2995,16 @@ pub(super) fn depth_plane_ranges(scene: &RenderScene) -> Option<[(u32, u64); 2]>
             if stencil { rows(1) } else { 0 },
         ),
     ])
+}
+
+/// [`depth_plane_ranges`] for a claim judgement, where
+/// an extentless plane claims one widest sample at each
+/// address it names, as it did at the default extent:
+/// every refusal pricing a plane spells it this way, so
+/// no site prices four bytes a texel plus a stencil
+/// texel the format never wrote.
+pub(super) fn depth_plane_ranges_or_sample(scene: &RenderScene) -> [(u32, u64); 2] {
+    depth_plane_ranges(scene).unwrap_or([(scene.depth_addr, 4), (scene.stencil_addr, 1)])
 }
 
 /// The injectable plane writer one scene spells, where

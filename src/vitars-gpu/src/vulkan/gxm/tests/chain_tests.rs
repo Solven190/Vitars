@@ -374,6 +374,70 @@ fn d16_plane_claim_prices_two_bytes_a_sample() {
     assert_eq!(chain_shape(&[colour, depth_only, reader(0x4200)]), Ok(()));
 }
 
+#[test]
+fn window_beside_a_plane_prices_the_plane_exactly() {
+    // The claim test's writer, read through a memory
+    // window instead of a descriptor: a D16 plane at
+    // 0x4000, 64x4 at a 64-sample stride, ends at
+    // 0x4200, where its stencil address also stands.
+    // Pricing the planes at four bytes a texel plus a
+    // stencil texel claimed the window there and
+    // refused the chain whole.
+    let writer = |zls: u32| {
+        let mut pass = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        let target = pass.target.as_mut().expect("target");
+        target.width = 64;
+        target.stride_px = 64;
+        pass.depth_addr = 0x4000;
+        pass.stencil_addr = 0x4200;
+        pass.zls_control = zls;
+        pass
+    };
+    let reader = |addr: u32| {
+        let mut bound = draw([0.0, 1.0, 0.0, 1.0]);
+        bound.gxp.as_mut().expect("gxp").mem_windows =
+            vec![(addr, Arc::from(vec![0u8; 32].as_slice()))];
+        let mut pass = scene(vec![bound]);
+        pass.target.as_mut().expect("target").data_addr = 0x3000;
+        pass
+    };
+    // Exactly at the D16 plane's end passes, stored or
+    // merely retained; inside it still refuses, and a
+    // DF32 plane of the same extent really does reach
+    // the window.
+    for store in [0x4, 0] {
+        assert_eq!(
+            chain_shape(&[writer(0x0244_4000 | (1 << 3) | store), reader(0x4200)]),
+            Ok(()),
+            "store bit {store:#x}"
+        );
+    }
+    assert_eq!(
+        chain_shape(&[writer(0x0244_4000 | (1 << 3) | 0x4), reader(0x41c0)]),
+        Err(IneligibleReason::MemoryWindow)
+    );
+    assert_eq!(
+        chain_shape(&[writer(0x0004_4000 | (1 << 3) | 0x4), reader(0x4200)]),
+        Err(IneligibleReason::MemoryWindow)
+    );
+    // An S8 surface writes no depth plane, so the
+    // window at its depth address reads no rendered
+    // bytes; its stencil plane is 256 bytes at 0x4200,
+    // ending at 0x4300.
+    assert_eq!(
+        chain_shape(&[writer(0x0002_2000 | (1 << 3) | 0x4), reader(0x4000)]),
+        Ok(())
+    );
+    assert_eq!(
+        chain_shape(&[writer(0x0002_2000 | (1 << 3) | 0x4), reader(0x4300)]),
+        Ok(())
+    );
+    assert_eq!(
+        chain_shape(&[writer(0x0002_2000 | (1 << 3) | 0x4), reader(0x42c0)]),
+        Err(IneligibleReason::MemoryWindow)
+    );
+}
+
 /// The phone chain, shrunk with its arithmetic exact: a
 /// raw64 colour surface 8x4 at 0x1000 (64-byte rows,
 /// ending at 0x1100), a D16 depth-only pass at 0x1100,

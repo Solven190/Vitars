@@ -1390,21 +1390,15 @@ impl GxmSceneRenderer {
             // A window over this scene's own colour or depth
             // surface reads pixels the GPU holds, not the
             // captured guest bytes; no fill can supply a pass
-            // still in flight, so it refuses whole.
+            // still in flight, so it refuses whole. The
+            // planes price at their guest format and stride,
+            // as every claim judgement prices them: beside
+            // a D16 plane the window reads guest bytes.
             for window in captured {
-                let overlaps = window_overlaps(
-                    window,
-                    target.data_addr,
-                    target_bytes(target),
-                ) || window_overlaps(
-                    window,
-                    scene.depth_addr,
-                    target.width as u64 * target.height as u64 * 4,
-                ) || window_overlaps(
-                    window,
-                    scene.stencil_addr,
-                    target.width as u64 * target.height as u64,
-                );
+                let overlaps = window_overlaps(window, target.data_addr, target_bytes(target))
+                    || depth_plane_ranges_or_sample(scene)
+                        .into_iter()
+                        .any(|(addr, bytes)| window_overlaps(window, addr, bytes));
                 if overlaps {
                     return refuse_detail(
                         IneligibleReason::MemoryWindow,
