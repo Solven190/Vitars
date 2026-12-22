@@ -2182,7 +2182,7 @@ pub(super) fn substitute_rendered<'a>(
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
     support: ConvertSupport,
     writers: &[ByteWriter],
-    plane_bytes: &dyn Fn(&PlaneWriter) -> Result<Option<PlaneBytes>, VulkanError>,
+    plane_bytes: &dyn Fn(&PlaneRequest<'_>) -> Result<Option<PlaneBytes>, VulkanError>,
 ) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds)> {
     substitute_rendered_with_specs(
         scene,
@@ -2208,7 +2208,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
     support: ConvertSupport,
     writers: &[ByteWriter],
-    plane_bytes: &dyn Fn(&PlaneWriter) -> Result<Option<PlaneBytes>, VulkanError>,
+    plane_bytes: &dyn Fn(&PlaneRequest<'_>) -> Result<Option<PlaneBytes>, VulkanError>,
     self_specs: &mut SelfWindowSpecCache,
 ) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds)> {
     // Standing surfaces in pass order, by live index.
@@ -2318,8 +2318,10 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     let mut overlay_memo: vitars_platform::fasthash::FxHashMap<OverlayKey, Texels> =
         vitars_platform::fasthash::FxHashMap::default();
     // Plane guest bytes crossed for this scene's mixed
-    // reconstructions, by writer: a plane crosses at
-    // most once a scene, however many bindings inject it.
+    // reconstructions, by writer: only the ranges each
+    // plan injects cross, and a later binding injecting
+    // the same writer crosses only what the cache does
+    // not already hold.
     let mut plane_cache: Vec<(PlaneWriter, PlaneBytes)> = Vec::new();
     // Conversions memoise the same way: one spelling a
     // scene converts once however many draws bind it, and
@@ -2697,19 +2699,57 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         })
                         .collect();
                     if mixed_cpu {
-                        // Cross each injection writer's
-                        // plane bytes once; a writer no
-                        // retained surface answers leaves
-                        // the reconstruction unspelled and
+                        // Cross only the tight ranges
+                        // this plan injects from each
+                        // writer, less what an earlier
+                        // binding already crossed; a
+                        // writer no retained surface
+                        // answers leaves the
+                        // reconstruction unspelled and
                         // the refusal below names it.
                         let plan = mixed.as_ref().expect("mixed_cpu judged");
+                        let mut writers: Vec<PlaneWriter> = Vec::new();
                         for injection in &plan.injections {
-                            if !plane_cache
+                            if !writers.contains(&injection.writer) {
+                                writers.push(injection.writer);
+                            }
+                        }
+                        for writer in writers {
+                            let wanted: Vec<PlaneRange> = plan
+                                .injections
                                 .iter()
-                                .any(|(held, _)| *held == injection.writer)
-                                && let Some(bytes) = plane_bytes(&injection.writer)?
+                                .filter(|injection| injection.writer == writer)
+                                .flat_map(|injection| {
+                                    injection.segments.iter().map(move |&(_, src, len)| {
+                                        PlaneRange {
+                                            stencil: injection.stencil,
+                                            offset: src,
+                                            len,
+                                        }
+                                    })
+                                })
+                                .collect();
+                            let missing = match plane_cache.iter().find(|(held, _)| *held == writer)
                             {
-                                plane_cache.push((injection.writer, bytes));
+                                Some((_, held)) => held.missing_ranges(&wanted),
+                                None => coalesce_plane_ranges(&wanted),
+                            };
+                            if missing.is_empty() {
+                                continue;
+                            }
+                            let Some(crossed) = plane_bytes(&PlaneRequest {
+                                writer: &writer,
+                                ranges: &missing,
+                            })?
+                            else {
+                                continue;
+                            };
+                            match plane_cache.iter_mut().find(|(held, _)| *held == writer) {
+                                Some((_, held)) => {
+                                    held.segments.extend(crossed.segments);
+                                    held.copied_bytes += crossed.copied_bytes;
+                                }
+                                None => plane_cache.push((writer, crossed)),
                             }
                         }
                         mixed_overlay_sample_bytes(tex, &surfaces, plan, &plane_cache)

@@ -485,10 +485,25 @@ fn mixed_tail_substitutes_plane_bytes_exactly() {
         );
         slot
     };
-    let plane = |_: &PlaneWriter| {
+    // The crossing asks for the injected range alone -
+    // the plane's first four tight bytes - not the
+    // whole 32x4 plane behind it.
+    let plane = |request: &PlaneRequest<'_>| {
+        assert_eq!(
+            request.ranges,
+            [PlaneRange {
+                stencil: false,
+                offset: 0,
+                len: 4,
+            }]
+        );
         Ok(Some(PlaneBytes {
-            depth: vec![0xff; 32 * 4 * 2],
-            stencil: Vec::new(),
+            segments: vec![PlaneSegment {
+                stencil: false,
+                offset: 0,
+                bytes: vec![0xff; 4],
+            }],
+            copied_bytes: 8,
         }))
     };
     let earlier = [mixed_colour(0x1000), mixed_depth(0x0244_4000 | 0x4)];
@@ -575,12 +590,22 @@ fn mixed_tail_substitutes_plane_bytes_exactly() {
         &mut |_| false,
         ConvertSupport::default(),
         &writers,
-        &|_| {
-            let mut stencil = vec![0u8; 32 * 4];
-            stencil[..4].copy_from_slice(&[64, 65, 66, 67]);
+        &|request: &PlaneRequest<'_>| {
+            assert_eq!(
+                request.ranges,
+                [PlaneRange {
+                    stencil: true,
+                    offset: 0,
+                    len: 4,
+                }]
+            );
             Ok(Some(PlaneBytes {
-                depth: vec![0; 32 * 4 * 4],
-                stencil,
+                segments: vec![PlaneSegment {
+                    stencil: true,
+                    offset: 0,
+                    bytes: vec![64, 65, 66, 67],
+                }],
+                copied_bytes: 4,
             }))
         },
     )
@@ -630,6 +655,143 @@ fn mixed_tail_substitutes_plane_bytes_exactly() {
         },
     ];
     assert!(mixed_overlay_plan(tex, &[surface], &writers).is_none());
+}
+
+/// A four-byte intersection in the middle of a
+/// 1024x1024 D16 plane - row 512, samples 100..102,
+/// where a later colour pass repainted the descriptor
+/// row over the plane except its last texel - injects
+/// exactly those bytes, and the copy covering them is
+/// the two texels named: 8 aspect bytes at the
+/// preferred D32 device format, against the 4 MiB
+/// whole-plane copy (2 MiB of guest bytes) the
+/// crossing used to move for the same sliver.
+#[test]
+fn mixed_mid_plane_intersection_copies_only_its_texels() {
+    let writer = PlaneWriter {
+        depth_addr: 0x1_0000,
+        stencil_addr: 0,
+        width: 1024,
+        height: 1024,
+        stride_samples: 2048,
+        guest_format: 0x0244_4000,
+    };
+    // Row 512's tight bytes start at
+    // 0x10000 + 512 * 4096 = 0x210000; sample 100 sits
+    // 200 bytes in, and the descriptor's last texel
+    // lands there.
+    let mut reader = mixed_reader();
+    {
+        let tex = &mut Arc::make_mut(&mut reader.draws[0].gxp.as_mut().expect("gxp").textures)[0]
+            .tex;
+        tex.data_addr = 0x21_008c;
+        tex.height = 1;
+    }
+    let tex = &reader.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
+    let surface = TargetSurface {
+        addr: 0x21_0088,
+        width: 8,
+        height: 1,
+        stride_px: 8,
+        format: 0x0100_0000,
+        gamma: false,
+    };
+    let writers = [
+        ByteWriter::Plane {
+            ranges: writer.ranges(),
+            writer: Some(writer),
+        },
+        ByteWriter::Colour(0),
+    ];
+    let plan = mixed_overlay_plan(tex, &[surface], &writers).expect("mixed plan");
+    assert_eq!(plan.injections.len(), 1);
+    assert_eq!(
+        plan.injections[0].segments,
+        [(60, (512 * 1024 + 100) * 2, 4)],
+        "the last texel alone, from mid-plane"
+    );
+    // The request the plan spells copies two texels.
+    let ranges: Vec<PlaneRange> = plan.injections[0]
+        .segments
+        .iter()
+        .map(|&(_, src, len)| PlaneRange {
+            stencil: false,
+            offset: src,
+            len,
+        })
+        .collect();
+    let rects = plane_copy_rects(&writer, &ranges).expect("rects");
+    assert_eq!(
+        rects,
+        [PlaneRect {
+            stencil: false,
+            x: 100,
+            y: 512,
+            width: 2,
+            height: 1,
+        }]
+    );
+    let copied_bytes: u64 = rects
+        .iter()
+        .map(|rect| rect.width as u64 * rect.height as u64 * 4)
+        .sum();
+    assert_eq!(copied_bytes, 8, "two D32 aspect texels");
+    assert_eq!(
+        1024u64 * 1024 * 4,
+        4_194_304,
+        "the whole-plane copy this replaces"
+    );
+    // The injected bytes are the plane's own at that
+    // offset, exact beside the colour overlay's.
+    let colour: Vec<u8> = (0..64u32).map(|at| at as u8).collect();
+    let crossed = PlaneBytes {
+        segments: vec![PlaneSegment {
+            stencil: false,
+            offset: (512 * 1024 + 100) * 2,
+            bytes: vec![10, 20, 30, 40],
+        }],
+        copied_bytes,
+    };
+    assert!(crossed.missing_ranges(&ranges).is_empty());
+    let bytes = mixed_overlay_sample_bytes(tex, &[(surface, &colour)], &plan, &[(writer, crossed)])
+        .expect("mixed bytes");
+    let lanes = |at: usize| -> [u16; 4] {
+        bytes[at * 8..at * 8 + 8]
+            .chunks_exact(2)
+            .map(|half| u16::from_le_bytes(half.try_into().expect("half")))
+            .collect::<Vec<u16>>()
+            .try_into()
+            .expect("lanes")
+    };
+    assert_eq!(
+        lanes(14),
+        [60.0, 61.0, 62.0, 63.0].map(|lane| crate::gxm::f32_to_half(lane / 127.0))
+    );
+    assert_eq!(
+        lanes(15),
+        [10.0, 20.0, 30.0, 40.0].map(|lane| crate::gxm::f32_to_half(lane / 127.0))
+    );
+    // A range past the tight plane, or naming the
+    // stencil plane this writer does not write, refuses
+    // instead of copying outside the retained image.
+    assert!(plane_copy_rects(
+        &writer,
+        &[PlaneRange {
+            stencil: false,
+            offset: 1024 * 1024 * 2 - 2,
+            len: 4,
+        }]
+    )
+    .is_none());
+    assert!(plane_copy_rects(
+        &writer,
+        &[PlaneRange {
+            stencil: true,
+            offset: 0,
+            len: 4,
+        }]
+    )
+    .is_none());
 }
 
 /// The shrunk phone chain on the device, in a byte
