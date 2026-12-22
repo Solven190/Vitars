@@ -126,8 +126,8 @@ pub(super) struct TextureSnapshots {
     pub(super) bytes: usize,
     /// FRAMES SINCE THE RUN STARTED, and the recency every eviction here orders by.
     ///
-    /// Bumped by [`Self::begin_frame`]. An entry stamped with the current value is one THIS
-    /// frame has already used and is never an eviction candidate - see [`lru_victims`].
+    /// Bumped by [`Self::begin_frame`]. An entry stamped with the current or previous
+    /// value is in the working set and is never an eviction candidate - see [`lru_victims`].
     pub(super) frame_seq: u64,
     /// The frame each TEXTURE snapshot entry was last used in.
     pub(super) used: FxHashMap<(u32, usize), u64>,
@@ -1349,9 +1349,13 @@ pub(super) fn report_snapshot_working_set_over_budget(held_mb: usize, entries: u
 
 /// WHICH ENTRIES TO SHED TO GET A BYTE-BUDGETED CACHE BACK UNDER ITS BUDGET.
 ///
-/// Least recently used first, and NEVER an entry the current frame has already used - that one
-/// is exactly what the rest of the frame is about to ask for again, so evicting it would be the
-/// disease as the cure.
+/// Least recently used first, and NEVER an entry used this frame or last. Recency is
+/// stamped when a snapshot is PROVEN, and deferred proving happens at the flip in scene
+/// order - so a texture a later scene of this frame binds still reads as used last
+/// frame while earlier scenes' inserts enforce the budget. Evicting it there makes the
+/// same flip re-read, re-hash and re-decode it (on the phone: 57.6 identities restored
+/// and 99 MB hashed a chain, inside a 65 ms flip). Last frame's set is this frame's
+/// working set until proven otherwise.
 ///
 /// # Why this exists, and why it is worth more than any amount of tuning the budgets
 /// Every cache in this file used to `clear()` at its cap. That is not "a rebuild" once: it is a
@@ -1368,8 +1372,8 @@ pub(super) fn report_snapshot_working_set_over_budget(held_mb: usize, entries: u
 /// lifted here rather than reinvented, because the argument for it is the same one.
 ///
 /// # It can return too few, deliberately
-/// If everything in the cache belongs to the current frame there is nothing to shed and the
-/// caller goes over budget for that frame. That is bounded by ONE FRAME's working set rather than
+/// If everything in the cache belongs to the last two frames there is nothing to shed and
+/// the caller goes over budget. That is bounded by two frames' working sets rather than
 /// by the run, which is the property that matters, and the caller reports it.
 /// The COUNT-bounded twin of [`lru_victims`], for the memos whose bound is a number of entries
 /// rather than a number of bytes: which keys to shed to get back to `keep`, oldest use first.
@@ -1410,7 +1414,7 @@ pub(super) fn lru_victims<K: Copy + Eq + std::hash::Hash, V>(
     let mut stale: Vec<(K, u64)> = entries
         .keys()
         .map(|k| (*k, used.get(k).copied().unwrap_or(0)))
-        .filter(|(_, u)| *u != frame)
+        .filter(|(_, u)| *u + 1 < frame)
         .collect();
     stale.sort_by_key(|(_, u)| *u);
     let mut freed = 0usize;

@@ -2483,22 +2483,6 @@ impl TextureSnapshots {
     /// merely getting back under the line and immediately crossing it again.
     pub(super) fn evict_textures_to_budget(&mut self, want: usize) {
         let budget = texture_snapshot_budget();
-        // THE MEMO SWEEP IS ONCE PER FRAME, NOT ONCE PER INSERT.
-        //
-        // A title sitting hard against its budget - which is exactly what the device reported,
-        // `held_mb=191` of 192 - calls this on EVERY changed texture. Both maps are bounded at
-        // 16,384 entries, so a `retain` over them per insert would be tens of thousands of
-        // visits per frame: a cost that grows with cache size, imposed by the code that exists
-        // to stop costs growing with cache size. Once a frame is enough, because that is the
-        // cadence at which `valid_scene` can have changed for anything.
-        if self.memo_swept_frame != self.frame_seq {
-            self.memo_swept_frame = self.frame_seq;
-            // The memos pin the very buffers `entries` holds, so sweeping them BEFORE weighing
-            // anything is what makes the eviction below reclaim memory rather than accounting.
-            let scene = self.scene_seq;
-            self.snapshot_sets.retain(|_, e| e.valid_scene == scene);
-            self.decoded.retain(|_, e| e.valid_scene == scene);
-        }
         // EVICTED BELOW THE LINE, NOT TO IT. Freeing exactly enough for the incoming buffer
         // means the next insert is over budget again, so every insert would pay a sort of the
         // whole cache. An eighth of the budget of headroom turns that into one eviction pass per
@@ -2512,6 +2496,26 @@ impl TextureSnapshots {
             self.frame_seq,
             |b: &Arc<[u8]>| b.len(),
         );
+        // THE MEMO SWEEP IS ONCE PER FRAME, NOT ONCE PER INSERT.
+        //
+        // A title sitting hard against its budget - which is exactly what the device reported,
+        // `held_mb=191` of 192 - calls this on EVERY changed texture. Both maps are bounded at
+        // 16,384 entries, so a `retain` over them per insert would be tens of thousands of
+        // visits per frame: a cost that grows with cache size, imposed by the code that exists
+        // to stop costs growing with cache size. Once a frame is enough, because that is the
+        // cadence at which `valid_scene` can have changed for anything.
+        // No victims, no sweep: with last frame's set protected
+        // an over-budget insert often sheds nothing, and sweeping
+        // then only destroys the set proofs later scenes of this
+        // frame re-validate from, freeing no entry buffer at all.
+        if !victims.is_empty() && self.memo_swept_frame != self.frame_seq {
+            self.memo_swept_frame = self.frame_seq;
+            // The memos pin the very buffers `entries` holds, so sweeping them before
+            // evicting the victims is what makes it reclaim memory rather than accounting.
+            let scene = self.scene_seq;
+            self.snapshot_sets.retain(|_, e| e.valid_scene == scene);
+            self.decoded.retain(|_, e| e.valid_scene == scene);
+        }
         let mut freed = 0usize;
         for k in &victims {
             if let Some(old) = self.entries.remove(k) {
@@ -2548,7 +2552,7 @@ impl TextureSnapshots {
         }
         snapcounts::note_evicted(victims.len() as u64, freed as u64);
         if victims.is_empty() && self.bytes + want > budget {
-            // Nothing was evictable: every retained buffer belongs to the frame being built,
+            // Nothing was evictable: every retained buffer belongs to the last two frames,
             // so the working set genuinely does not fit and the frame has to finish anyway.
             // REPORTED rather than silently done - this is the state the budget is wrong for,
             // and on a phone it is also how a worker gets killed with no error at all.
@@ -3605,6 +3609,47 @@ mod identity_history_tests {
     }
 
     #[test]
+    fn last_frames_working_set_survives_budget_eviction() {
+        // Deferred texture proving stamps recency at the
+        // flip, in scene order: a texture a later scene of
+        // this frame binds still reads as used LAST frame
+        // while earlier scenes' inserts enforce the budget.
+        // Evicting it there forces the same flip to re-read,
+        // re-hash and re-decode it. Last frame's set is
+        // therefore protected; one more idle frame sheds it.
+        let mut cache = TextureSnapshots::new();
+        cache.insert(0x8100_0000, 4096, bytes(1));
+        // A set memo proven in an earlier scene: the proof a
+        // later scene of this frame re-validates from.
+        cache.snapshot_sets.insert(
+            7,
+            SetEntry {
+                list: Arc::from(&[][..]),
+                tag: 0,
+                bindings: Vec::new(),
+                deps: None,
+                null_drops: 0,
+                valid_scene: 0,
+            },
+        );
+        cache.begin_scene();
+        cache.begin_frame();
+        cache.evict_textures_to_budget(200 << 20);
+        assert!(
+            cache.entries.contains_key(&(0x8100_0000, 4096)),
+            "used last frame: this frame's working set, not a victim"
+        );
+        assert!(
+            cache.snapshot_sets.contains_key(&7),
+            "no victims: the memo sweep must not destroy later scenes' proofs"
+        );
+        cache.begin_frame();
+        cache.evict_textures_to_budget(200 << 20);
+        assert!(cache.entries.is_empty(), "idle two frames: shed");
+        assert!(!cache.snapshot_sets.contains_key(&7));
+    }
+
+    #[test]
     fn returning_contents_reclaim_their_identity() {
         // A range whose contents cycle A -> B -> A (a streaming
         // pool, or an evicted snapshot re-read unchanged) must
@@ -3645,6 +3690,7 @@ mod identity_history_tests {
             ids.push(cache.pixels_id(0x8100_0000 + at * 0x10000, 4096));
         }
         cache.begin_frame();
+        cache.begin_frame();
         cache.evict_textures_to_budget(200 << 20);
         assert!(cache.entries.is_empty(), "the set evicted whole");
         for (at, id) in ids.iter().enumerate() {
@@ -3656,6 +3702,7 @@ mod identity_history_tests {
             assert_eq!(cache.pixels_id(0x8100_0000 + at as u32 * 0x10000, 4096), *id);
         }
         // Changed contents after eviction mint fresh.
+        cache.begin_frame();
         cache.begin_frame();
         cache.evict_textures_to_budget(200 << 20);
         cache.insert(0x8100_0000, 4096, bytes(99));
@@ -3685,10 +3732,12 @@ mod identity_history_tests {
         // again, the eviction recording the stored hash
         // without hashing and the arrival proving itself.
         cache.begin_frame();
+        cache.begin_frame();
         cache.evict_textures_to_budget(200 << 20);
         cache.insert(at, 4096, bytes(1));
         // Evicted again and returning with contents the
         // remembered range never held: a history miss.
+        cache.begin_frame();
         cache.begin_frame();
         cache.evict_textures_to_budget(200 << 20);
         cache.insert(at, 4096, bytes(3));
@@ -3739,6 +3788,7 @@ mod identity_history_tests {
         assert_eq!(cache.identity_counts.hashed_bytes, 4 * 4096);
         // D departs by eviction, not replacement: its known
         // hash is recorded as-is, so nothing is hashed.
+        cache.begin_frame();
         cache.begin_frame();
         cache.evict_textures_to_budget(200 << 20);
         assert!(cache.entries.is_empty(), "the entry evicted whole");
