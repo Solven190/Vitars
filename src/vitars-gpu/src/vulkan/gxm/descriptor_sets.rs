@@ -68,6 +68,68 @@ pub(super) struct SceneSetPlan {
     pub(super) arena_pad: u64,
 }
 
+/// Set-plan buffers kept for reuse: the plan's lists and
+/// the planning maps return cleared, so a steady scene
+/// allocates none of them. Bucket and binding lists
+/// pool beside their owners.
+#[derive(Default)]
+pub(super) struct SetPlanSpares {
+    texture_buckets: HashMap<u64, Vec<usize>>,
+    bucket_pool: Vec<Vec<usize>>,
+    group_index: HashMap<usize, usize>,
+    ordered: Vec<([Binding; 5], usize)>,
+    groups: Vec<SetGroup>,
+    binding_pool: Vec<Vec<Binding>>,
+    draw_group: Vec<usize>,
+    texture_sets: Vec<usize>,
+    draw_texture_set: Vec<usize>,
+    offsets: Vec<([u32; 5], usize)>,
+}
+
+impl SetPlanSpares {
+    /// Take back a submitted scene's set plan, cleared
+    /// for the next scene. The larger allocation stands
+    /// where a spare already holds one.
+    pub(super) fn absorb(&mut self, plan: SceneSetPlan) {
+        let SceneSetPlan {
+            mut groups,
+            draw_group,
+            texture_sets,
+            draw_texture_set,
+            offsets,
+            ..
+        } = plan;
+        for group in &mut groups {
+            let mut bindings = std::mem::take(&mut group.bindings);
+            bindings.clear();
+            self.binding_pool.push(bindings);
+        }
+        groups.clear();
+        if groups.capacity() >= self.groups.capacity() {
+            self.groups = groups;
+        }
+        recycle(&mut self.draw_group, draw_group);
+        recycle(&mut self.texture_sets, texture_sets);
+        recycle(&mut self.draw_texture_set, draw_texture_set);
+        recycle(&mut self.offsets, offsets);
+    }
+
+    fn bindings(&mut self) -> Vec<Binding> {
+        let mut bindings = self.binding_pool.pop().unwrap_or_default();
+        bindings.clear();
+        bindings
+    }
+}
+
+/// Clear `list` into `spare`, keeping the larger
+/// allocation.
+pub(super) fn recycle<T>(spare: &mut Vec<T>, mut list: Vec<T>) {
+    list.clear();
+    if list.capacity() >= spare.capacity() {
+        *spare = list;
+    }
+}
+
 fn dynamic_type(ty: vk::DescriptorType, dynamic: bool) -> vk::DescriptorType {
     match (ty, dynamic) {
         (vk::DescriptorType::UNIFORM_BUFFER, true) => vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
@@ -121,6 +183,7 @@ pub(super) fn plan_scene_sets(
     draws: &[DrawBinding],
     dest_input: bool,
     arena_len: u64,
+    spares: &mut SetPlanSpares,
 ) -> SceneSetPlan {
     // Texture sets deduplicate by sampler split and exact
     // contents: an identically defined layout is what makes
@@ -128,9 +191,13 @@ pub(super) fn plan_scene_sets(
     // a hash of exactly those fields, representatives in
     // insertion order, so the first exact match is the one
     // the linear scan found and a collision only compares.
-    let mut texture_sets: Vec<usize> = Vec::new();
-    let mut texture_buckets: HashMap<u64, Vec<usize>> = HashMap::new();
-    let mut draw_texture_set: Vec<usize> = Vec::with_capacity(draws.len());
+    let mut texture_sets = std::mem::take(&mut spares.texture_sets);
+    texture_sets.clear();
+    let mut texture_buckets = std::mem::take(&mut spares.texture_buckets);
+    texture_buckets.clear();
+    let mut draw_texture_set = std::mem::take(&mut spares.draw_texture_set);
+    draw_texture_set.clear();
+    draw_texture_set.reserve(draws.len());
     for (index, draw) in draws.iter().enumerate() {
         let hash = texture_set_hash(draw);
         let found = texture_buckets.get(&hash).and_then(|bucket| {
@@ -144,7 +211,16 @@ pub(super) fn plan_scene_sets(
             None => {
                 texture_sets.push(index);
                 let slot = texture_sets.len() - 1;
-                texture_buckets.entry(hash).or_default().push(slot);
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    texture_buckets.entry(hash)
+                {
+                    let bucket = spares.bucket_pool.pop().unwrap_or_default();
+                    entry.insert(bucket);
+                }
+                texture_buckets
+                    .get_mut(&hash)
+                    .expect("bucket inserted")
+                    .push(slot);
                 slot
             }
         });
@@ -153,8 +229,9 @@ pub(super) fn plan_scene_sets(
     // Each draw's bindings in dynamic-offset order, once:
     // the shared grouping, the pad, the offsets and the
     // fallback all read the same ordering.
-    let ordered_draws: Vec<([Binding; 5], usize)> =
-        draws.iter().map(ordered).collect();
+    let mut ordered_draws = std::mem::take(&mut spares.ordered);
+    ordered_draws.clear();
+    ordered_draws.extend(draws.iter().map(ordered));
 
     // Shared groups, where every pipeline is dynamic and
     // every draw of a pipeline spells the same bindings.
@@ -162,26 +239,33 @@ pub(super) fn plan_scene_sets(
         && draws
             .iter()
             .all(|draw| draw.dynamic && draw.uniforms.len() <= 5);
-    let mut groups: Vec<SetGroup> = Vec::new();
-    let mut draw_group: Vec<usize> = Vec::with_capacity(draws.len());
+    let mut groups = std::mem::take(&mut spares.groups);
+    groups.clear();
+    let mut draw_group = std::mem::take(&mut spares.draw_group);
+    draw_group.clear();
+    draw_group.reserve(draws.len());
     let mut arena_pad = 0u64;
+    let mut group_index = std::mem::take(&mut spares.group_index);
+    group_index.clear();
     if shared {
         // One group a pipeline, indexed instead of rescanned
         // for every draw; group order is first-appearance,
         // as the scan left it.
-        let mut group_index: HashMap<usize, usize> = HashMap::new();
         for (draw, (bindings, count)) in draws.iter().zip(&ordered_draws) {
             let bindings = &bindings[..*count];
             let slot = match group_index.get(&draw.pipeline) {
                 Some(&slot) => slot,
                 None => {
+                    let mut held = spares.bindings();
+                    held.extend(
+                        bindings
+                            .iter()
+                            .map(|&(set, binding, _, range, ty)| (set, binding, 0, range, ty)),
+                    );
                     groups.push(SetGroup {
                         pipeline: draw.pipeline,
                         needs_dest: draw.needs_dest,
-                        bindings: bindings
-                            .iter()
-                            .map(|&(set, binding, _, range, ty)| (set, binding, 0, range, ty))
-                            .collect(),
+                        bindings: held,
                     });
                     let slot = groups.len() - 1;
                     group_index.insert(draw.pipeline, slot);
@@ -206,6 +290,8 @@ pub(super) fn plan_scene_sets(
             draw_group.push(slot);
         }
     }
+    group_index.clear();
+    spares.group_index = group_index;
     if shared {
         // The shared range at a draw's offset must stay in
         // the buffer; the tail pad is the worst overhang.
@@ -223,36 +309,58 @@ pub(super) fn plan_scene_sets(
             shared = false;
         }
     }
-    let offsets: Vec<([u32; 5], usize)> = if shared {
-        ordered_draws
-            .iter()
-            .map(|(bindings, count)| {
-                let mut offsets = [0u32; 5];
-                for (slot, &(_, _, offset, _, _)) in
-                    offsets.iter_mut().zip(&bindings[..*count])
-                {
-                    *slot = offset as u32;
-                }
-                (offsets, *count)
-            })
-            .collect()
+    let mut offsets = std::mem::take(&mut spares.offsets);
+    offsets.clear();
+    if shared {
+        offsets.extend(ordered_draws.iter().map(|(bindings, count)| {
+            let mut offsets = [0u32; 5];
+            for (slot, &(_, _, offset, _, _)) in offsets.iter_mut().zip(&bindings[..*count]) {
+                *slot = offset as u32;
+            }
+            (offsets, *count)
+        }));
     } else {
         arena_pad = 0;
-        groups = draws
-            .iter()
-            .zip(&ordered_draws)
-            .map(|(draw, (bindings, count))| SetGroup {
+        // The shared attempt's groups return their
+        // binding lists to the pool before the fallback
+        // refills the same group list per draw.
+        for group in &mut groups {
+            let mut bindings = std::mem::take(&mut group.bindings);
+            bindings.clear();
+            spares.binding_pool.push(bindings);
+        }
+        groups.clear();
+        for (draw, (bindings, count)) in draws.iter().zip(&ordered_draws) {
+            let mut held = spares.bindings();
+            held.extend_from_slice(&bindings[..*count]);
+            groups.push(SetGroup {
                 pipeline: draw.pipeline,
                 needs_dest: draw.needs_dest,
-                bindings: bindings[..*count].to_vec(),
-            })
-            .collect();
-        draw_group = (0..draws.len()).collect();
-        draws
-            .iter()
-            .map(|draw| ([0; 5], if draw.dynamic { draw.uniforms.len().min(5) } else { 0 }))
-            .collect()
-    };
+                bindings: held,
+            });
+        }
+        draw_group.clear();
+        draw_group.extend(0..draws.len());
+        offsets.extend(draws.iter().map(|draw| {
+            (
+                [0; 5],
+                if draw.dynamic {
+                    draw.uniforms.len().min(5)
+                } else {
+                    0
+                },
+            )
+        }));
+    }
+    // Planning maps and the ordered list return cleared
+    // with their capacities; bucket lists pool.
+    for (_, mut bucket) in texture_buckets.drain() {
+        bucket.clear();
+        spares.bucket_pool.push(bucket);
+    }
+    spares.texture_buckets = texture_buckets;
+    ordered_draws.clear();
+    spares.ordered = ordered_draws;
 
     let mut descriptors = [0u32; 7];
     let mut writes = 0u32;
@@ -330,7 +438,7 @@ mod tests {
             draw(3, true, &second, &textures),
             draw(3, true, &second, &[]),
         ];
-        let plan = plan_scene_sets(&draws, false, 8200);
+        let plan = plan_scene_sets(&draws, false, 8200, &mut SetPlanSpares::default());
         assert_eq!(plan.groups.len(), 1);
         // Scene-max window range, descriptor at zero.
         assert_eq!(plan.groups[0].bindings[2].2, 0);
@@ -363,6 +471,7 @@ mod tests {
             &[draw(1, true, &huge, &[]), draw(1, true, &small, &[])],
             false,
             arena,
+            &mut SetPlanSpares::default(),
         );
         // The small block at the arena end, bound at the
         // huge shared range, overhangs past the pad cap.
@@ -371,7 +480,7 @@ mod tests {
         assert_eq!(plan.offsets[0].1, 2);
         assert_eq!(plan.descriptors[5], 4);
 
-        let plan = plan_scene_sets(&[draw(1, false, &small, &[])], false, arena);
+        let plan = plan_scene_sets(&[draw(1, false, &small, &[])], false, arena, &mut SetPlanSpares::default());
         assert_eq!(plan.offsets[0].1, 0);
         assert_eq!(plan.descriptors, [2, 0, 0, 0, 0, 0, 0]);
     }
@@ -390,7 +499,7 @@ mod tests {
         b.needs_dest = true;
         // Same contents, different stage split: two sets.
         // Destination input attachments count per group.
-        let plan = plan_scene_sets(&[a, b], true, 4096);
+        let plan = plan_scene_sets(&[a, b], true, 4096, &mut SetPlanSpares::default());
         assert_eq!(plan.texture_sets.len(), 2);
         assert_eq!(plan.descriptors[4], 2);
         assert_eq!(plan.sets, 2 * 3 + 2);
@@ -416,7 +525,7 @@ mod tests {
             draw(20, true, &uniforms, &b),
             draw(10, true, &uniforms, &a),
         ];
-        let plan = plan_scene_sets(&draws, false, 4096);
+        let plan = plan_scene_sets(&draws, false, 4096, &mut SetPlanSpares::default());
         assert_eq!(
             plan.groups.iter().map(|g| g.pipeline).collect::<Vec<_>>(),
             [10, 20, 30]
@@ -424,5 +533,36 @@ mod tests {
         assert_eq!(plan.draw_group, [0, 1, 0, 2, 1, 0]);
         assert_eq!(plan.texture_sets, [0, 1, 2]);
         assert_eq!(plan.draw_texture_set, [0, 1, 2, 0, 1, 0]);
+    }
+
+    #[test]
+    fn spares_recycle_the_plan_buffers_cleared() {
+        // A submitted plan hands its lists back cleared
+        // in their own allocations, and the planning maps
+        // keep their capacities, so the next scene
+        // refills instead of allocating.
+        let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+        let uniforms = [(3, 0, 0, 112, uniform)];
+        let sampler = vk::Sampler::null();
+        let textures = [(0, 1, sampler)];
+        let draws = [
+            draw(10, true, &uniforms, &textures),
+            draw(20, true, &uniforms, &[]),
+        ];
+        let mut spares = SetPlanSpares::default();
+        let plan = plan_scene_sets(&draws, false, 4096, &mut spares);
+        assert_eq!(plan.sets, 2 * 3 + 2);
+        let offsets_ptr = plan.offsets.as_ptr();
+        let groups_ptr = plan.groups.as_ptr();
+        assert!(spares.texture_buckets.capacity() > 0);
+        assert!(spares.group_index.capacity() > 0);
+        spares.absorb(plan);
+        assert!(spares.offsets.is_empty() && spares.groups.is_empty());
+        assert_eq!(spares.binding_pool.len(), 2);
+        let plan = plan_scene_sets(&draws, false, 4096, &mut spares);
+        assert_eq!(plan.sets, 2 * 3 + 2);
+        assert_eq!(plan.offsets.as_ptr(), offsets_ptr);
+        assert_eq!(plan.groups.as_ptr(), groups_ptr);
+        assert_eq!(plan.draw_group, [0, 1]);
     }
 }

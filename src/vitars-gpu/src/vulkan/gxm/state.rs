@@ -700,6 +700,12 @@ pub(super) struct PlanSpares {
     /// The scene SA-bank arena dedup map, returned cleared
     /// with the geometry map.
     pub(super) sa_banks: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
+    /// The scene window and depth dedup maps, returned
+    /// cleared with the geometry map; the window bucket
+    /// lists pool beside their map.
+    pub(super) window_blocks: HashMap<u64, Vec<WindowPlacement>>,
+    pub(super) window_buckets: Vec<Vec<WindowPlacement>>,
+    pub(super) depth_blocks: HashMap<DepthBlockKey, u64>,
     /// The scene texture dedup indexes, returned cleared
     /// after planning so their maps refill instead of
     /// reallocating a scene.
@@ -775,6 +781,21 @@ impl PlanSpares {
         sa_banks.clear();
         if sa_banks.capacity() >= self.sa_banks.capacity() {
             self.sa_banks = sa_banks;
+        }
+        let mut window_blocks = std::mem::take(&mut planned.window_blocks);
+        for (_, mut bucket) in window_blocks.drain() {
+            bucket.clear();
+            self.window_buckets.push(bucket);
+        }
+        if window_blocks.capacity() >= self.window_blocks.capacity() {
+            self.window_blocks = window_blocks;
+        }
+        let mut window_buckets = std::mem::take(&mut planned.window_buckets);
+        self.window_buckets.append(&mut window_buckets);
+        let mut depth_blocks = std::mem::take(&mut planned.depth_blocks);
+        depth_blocks.clear();
+        if depth_blocks.capacity() >= self.depth_blocks.capacity() {
+            self.depth_blocks = depth_blocks;
         }
     }
 }
@@ -3177,6 +3198,18 @@ impl std::ops::AddAssign for ArenaBytes {
     }
 }
 
+/// What one depth block's final bytes are a function
+/// of: its 28 words, and the pair and viewport verdict
+/// the clip patch rewrites the sign from. Identical
+/// words under a different pair place apart, because
+/// the patch may rewrite one sign and not the other.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct DepthBlockKey {
+    pub(super) words: [u32; 28],
+    pub(super) pair_key: u64,
+    pub(super) viewport_enabled: bool,
+}
+
 pub(super) struct PlannedScene {
     /// The raster extent: the guest extent times `scale`.
     pub(super) width: u32,
@@ -3300,6 +3333,19 @@ pub(super) struct PlannedScene {
     /// they did not write, for the chain timing line.
     pub(super) sa_dedup_hits: u64,
     pub(super) sa_dedup_bytes: u64,
+    /// Packed window blocks already placed this scene,
+    /// bucketed by identity hash: draws sharing one
+    /// captured allocation under one spec pack once.
+    /// Bucket lists come from the spares pool.
+    pub(super) window_blocks: HashMap<u64, Vec<WindowPlacement>>,
+    pub(super) window_buckets: Vec<Vec<WindowPlacement>>,
+    pub(super) window_dedup_hits: u64,
+    pub(super) window_dedup_bytes: u64,
+    /// Depth blocks already placed this scene, by exact
+    /// key: identical blocks bind one offset.
+    pub(super) depth_blocks: HashMap<DepthBlockKey, u64>,
+    pub(super) depth_dedup_hits: u64,
+    pub(super) depth_dedup_bytes: u64,
     /// This scene's arena bytes by family; see
     /// [`ArenaBytes`]. Every placement counts through
     /// [`PlannedScene::arena_reserve`], so the total is
@@ -3454,6 +3500,11 @@ pub(super) struct GxmState {
     /// Submit time split by family, cumulative and
     /// differenced per chain for the timing line.
     pub(super) submit_split: SubmitSplit,
+    /// Recycled descriptor set-plan buffers, see
+    /// [`SetPlanSpares`].
+    pub(super) set_plan_spares: SetPlanSpares,
+    /// Recycled submit lists, see [`SubmitSpares`].
+    pub(super) submit_spares: SubmitSpares,
     /// Guest pipeline lookup outcomes and miss costs, see
     /// [`PipeStats`].
     pub(super) pipe_stats: PipeStats,
@@ -3779,6 +3830,13 @@ mod tests {
             sa_banks: HashMap::new(),
             sa_dedup_hits: 0,
             sa_dedup_bytes: 0,
+            window_blocks: HashMap::new(),
+            window_buckets: Vec::new(),
+            window_dedup_hits: 0,
+            window_dedup_bytes: 0,
+            depth_blocks: HashMap::new(),
+            depth_dedup_hits: 0,
+            depth_dedup_bytes: 0,
             arena_bytes: ArenaBytes::default(),
             dynamic_clamped: HashMap::new(),
             staging: Vec::with_capacity(32),

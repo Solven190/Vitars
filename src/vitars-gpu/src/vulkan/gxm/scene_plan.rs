@@ -700,6 +700,13 @@ impl GxmSceneRenderer {
             sa_banks: std::mem::take(&mut self.state.spares.sa_banks),
             sa_dedup_hits: 0,
             sa_dedup_bytes: 0,
+            window_blocks: std::mem::take(&mut self.state.spares.window_blocks),
+            window_buckets: std::mem::take(&mut self.state.spares.window_buckets),
+            window_dedup_hits: 0,
+            window_dedup_bytes: 0,
+            depth_blocks: std::mem::take(&mut self.state.spares.depth_blocks),
+            depth_dedup_hits: 0,
+            depth_dedup_bytes: 0,
             arena_bytes: ArenaBytes::default(),
             staging: std::mem::take(&mut self.state.spares.staging),
         };
@@ -1499,14 +1506,53 @@ impl GxmSceneRenderer {
             };
             // Pack straight into the arena reservation: no
             // intermediate block allocated and copied again.
-            let offset = planned.arena_reserve(ArenaFamily::Window, window_plan.len, align)?;
-            pack_windows_into(
-                &window_plan,
-                spec,
-                captured,
-                extents.as_deref(),
-                &mut planned.arena[offset as usize..offset as usize + window_plan.len],
-            );
+            // A block this scene already placed for the
+            // same captured allocations under the same
+            // spec binds its offset instead, as an SA bank
+            // does; identity is the proof, never content.
+            let hash = window_block_hash(spec, captured, extents.as_deref(), align);
+            let placed = planned.window_blocks.get(&hash).and_then(|bucket| {
+                bucket
+                    .iter()
+                    .find(|held| held.matches(spec, captured, extents.as_deref(), align))
+                    .map(|held| held.offset)
+            });
+            let offset = match placed {
+                Some(offset) => {
+                    planned.window_dedup_hits += 1;
+                    planned.window_dedup_bytes += window_plan.len as u64;
+                    offset
+                }
+                None => {
+                    let offset =
+                        planned.arena_reserve(ArenaFamily::Window, window_plan.len, align)?;
+                    pack_windows_into(
+                        &window_plan,
+                        spec,
+                        captured,
+                        extents.as_deref(),
+                        &mut planned.arena[offset as usize..offset as usize + window_plan.len],
+                    );
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        planned.window_blocks.entry(hash)
+                    {
+                        let bucket = planned.window_buckets.pop().unwrap_or_default();
+                        entry.insert(bucket);
+                    }
+                    planned
+                        .window_blocks
+                        .get_mut(&hash)
+                        .expect("bucket inserted")
+                        .push(WindowPlacement {
+                            spec: spec.to_vec(),
+                            captured: captured.to_vec(),
+                            extents: extents.clone(),
+                            align,
+                            offset,
+                        });
+                    offset
+                }
+            };
             uniforms.push((
                 set,
                 1,
@@ -1551,12 +1597,36 @@ impl GxmSceneRenderer {
             window[1],
             window[2],
         ];
-        let depth_block_offset =
-            planned.arena_reserve(ArenaFamily::Depth, 28 * 4, uniform_align)?;
-        for (index, word) in depth_words.into_iter().chain(tex_bias).enumerate() {
-            let at = depth_block_offset as usize + index * 4;
-            planned.arena[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        // Identical depth blocks bind one placement, as
+        // SA banks do; the key carries the pair and
+        // viewport verdict the clip patch reads, so a
+        // shared block patches to one sign exact.
+        let mut words = [0u32; 28];
+        for (slot, word) in words.iter_mut().zip(depth_words.into_iter().chain(tex_bias)) {
+            *slot = word.to_bits();
         }
+        let depth_key = DepthBlockKey {
+            words,
+            pair_key,
+            viewport_enabled: gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED,
+        };
+        let depth_block_offset = match planned.depth_blocks.get(&depth_key) {
+            Some(offset) => {
+                planned.depth_dedup_hits += 1;
+                planned.depth_dedup_bytes += 28 * 4;
+                *offset
+            }
+            None => {
+                let offset =
+                    planned.arena_reserve(ArenaFamily::Depth, 28 * 4, uniform_align)?;
+                for (index, word) in words.into_iter().enumerate() {
+                    let at = offset as usize + index * 4;
+                    planned.arena[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                planned.depth_blocks.insert(depth_key, offset);
+                offset
+            }
+        };
         uniforms.push((3, 0, depth_block_offset, 28 * 4,
             vk::DescriptorType::UNIFORM_BUFFER));
 

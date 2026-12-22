@@ -35,6 +35,8 @@ impl GxmSceneRenderer {
                 texture_upload_bytes: 0,
                 plan_split: PlanSplit::default(),
                 submit_split: SubmitSplit::default(),
+                set_plan_spares: SetPlanSpares::default(),
+                submit_spares: SubmitSpares::default(),
                 pipe_stats: PipeStats::default(),
                 spirv_cache: Vec::new(),
                 render_passes: Vec::new(),
@@ -1328,6 +1330,10 @@ impl GxmSceneRenderer {
                     stats.arena_bytes += flight.stats.arena_bytes;
                     stats.sa_dedup_hits += flight.stats.sa_dedup_hits;
                     stats.sa_dedup_bytes += flight.stats.sa_dedup_bytes;
+                    stats.window_dedup_hits += flight.stats.window_dedup_hits;
+                    stats.window_dedup_bytes += flight.stats.window_dedup_bytes;
+                    stats.depth_dedup_hits += flight.stats.depth_dedup_hits;
+                    stats.depth_dedup_bytes += flight.stats.depth_dedup_bytes;
                     scene_stats.set(stats);
                     let mut slot = LiveColour::new(TargetSurface::from(target));
                     slot.gpu = flight.colour_ref;
@@ -1530,6 +1536,10 @@ impl GxmSceneRenderer {
                 arena_bytes: stats.arena_bytes,
                 sa_dedup_hits: stats.sa_dedup_hits,
                 sa_dedup_bytes: stats.sa_dedup_bytes,
+                window_dedup_hits: stats.window_dedup_hits,
+                window_dedup_bytes: stats.window_dedup_bytes,
+                depth_dedup_hits: stats.depth_dedup_hits,
+                depth_dedup_bytes: stats.depth_dedup_bytes,
                 vertex_hits: vertex_after.0 - vertex_before.0,
                 vertex_misses: vertex_after.1 - vertex_before.1,
                 forced_decodes: vitars_platform::gpu::forced_decodes_total()

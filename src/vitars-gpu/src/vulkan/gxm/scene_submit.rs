@@ -286,6 +286,26 @@ pub(super) fn write_mapped(mapped: usize, offset: usize, bytes: &[u8]) {
     }
 }
 
+/// Submit lists kept for reuse: a scene's descriptor
+/// layouts, set lists, infos and writes return cleared,
+/// so a steady scene allocates none of them. The
+/// binding list borrows the plan and the write list
+/// borrows the infos, so neither pools; the allocated
+/// set list is the driver's own return.
+#[derive(Default)]
+pub(super) struct SubmitSpares {
+    attach_views: Vec<Option<vk::ImageView>>,
+    layouts: Vec<vk::DescriptorSetLayout>,
+    group_sets: Vec<[vk::DescriptorSet; 3]>,
+    texture_sets: Vec<vk::DescriptorSet>,
+    draw_sets: Vec<[vk::DescriptorSet; 4]>,
+    convert_sets: Vec<Option<(vk::DescriptorSet, vk::Framebuffer)>>,
+    buffer_infos: Vec<vk::DescriptorBufferInfo>,
+    image_infos: Vec<vk::DescriptorImageInfo>,
+    convert_infos: Vec<vk::DescriptorImageInfo>,
+    convert_writes: Vec<(vk::DescriptorSet, u32, usize)>,
+}
+
 /// One submitted scene whose fence has not been waited yet:
 /// its plan, resources and staged colour stay alive until
 /// `finish_scene` proves the submission done. Its surface
@@ -319,6 +339,10 @@ pub(super) struct SceneStats {
     pub(super) arena_bytes: ArenaBytes,
     pub(super) sa_dedup_hits: u64,
     pub(super) sa_dedup_bytes: u64,
+    pub(super) window_dedup_hits: u64,
+    pub(super) window_dedup_bytes: u64,
+    pub(super) depth_dedup_hits: u64,
+    pub(super) depth_dedup_bytes: u64,
 }
 
 /// Submit every recorded-but-unsubmitted flight in pass order
@@ -373,6 +397,7 @@ impl GxmSceneRenderer {
         device: &Device,
         planned: PlannedScene,
     ) -> Result<InFlight, VulkanError> {
+        let mut spares = std::mem::take(&mut self.state.submit_spares);
         // A multisampled composition load clears its samples
         // and seeds them inside the pass, so it takes the clear
         // variant; only a single-sample load loads its image.
@@ -456,7 +481,13 @@ impl GxmSceneRenderer {
                 }
             })
             .collect();
-        let set_plan = plan_scene_sets(&bindings, planned.dest_input, planned.arena.len() as u64);
+        let mut set_spares = std::mem::take(&mut self.state.set_plan_spares);
+        let set_plan = plan_scene_sets(
+            &bindings,
+            planned.dest_input,
+            planned.arena.len() as u64,
+            &mut set_spares,
+        );
         let set_plan_time = set_plan_started.elapsed();
         // The fixed resources come from the pool when a set of
         // this exact shape already drew whole, and are created
@@ -758,14 +789,18 @@ impl GxmSceneRenderer {
         if direct_colour.is_some() || direct_depth.is_some() {
             let colour_view = direct_colour.unwrap_or(res.colour_view);
             let depth_view = direct_depth.unwrap_or(res.depth_view);
-            let views: Vec<vk::ImageView> = if planned.samples > 1 {
-                vec![res.msaa_view, depth_view, colour_view]
-            } else {
-                vec![colour_view, depth_view]
-            };
+            let views = [
+                if planned.samples > 1 {
+                    res.msaa_view
+                } else {
+                    colour_view
+                },
+                depth_view,
+                colour_view,
+            ];
             let framebuffer_info = vk::FramebufferCreateInfo::default()
                 .render_pass(render_pass)
-                .attachments(&views)
+                .attachments(&views[..if planned.samples > 1 { 3 } else { 2 }])
                 .width(planned.width)
                 .height(planned.height)
                 .layers(1);
@@ -816,8 +851,9 @@ impl GxmSceneRenderer {
         // aligned with `planned.textures`: the sample view
         // in `res.textures` is sRGB, the framebuffer names
         // the UNORM view the conversion writes through.
-        let mut attach_views: Vec<Option<vk::ImageView>> =
-            Vec::with_capacity(planned.textures.len());
+        let mut attach_views = std::mem::take(&mut spares.attach_views);
+        attach_views.clear();
+        attach_views.reserve(planned.textures.len());
         res.textures.reserve(planned.textures.len());
         res.cached_textures.reserve(planned.textures.len());
         res.converted_at.reserve(planned.textures.len());
@@ -997,8 +1033,9 @@ impl GxmSceneRenderer {
                     )
             })
             .count();
-        let mut layouts: Vec<vk::DescriptorSetLayout> =
-            Vec::with_capacity(set_plan.sets as usize + convert_count + 1);
+        let mut layouts = std::mem::take(&mut spares.layouts);
+        layouts.clear();
+        layouts.reserve(set_plan.sets as usize + convert_count + 1);
         for group in &set_plan.groups {
             let held = &self.state.pipelines[group.pipeline].layouts;
             layouts.extend_from_slice(&[held[0], held[1], held[3]]);
@@ -1033,31 +1070,32 @@ impl GxmSceneRenderer {
             // at least these sets and descriptors.
             unsafe { d.allocate_descriptor_sets(&set_info) }?
         };
-        let group_sets: Vec<[vk::DescriptorSet; 3]> = sets
-            .chunks_exact(3)
-            .take(set_plan.groups.len())
-            .map(|sets| [sets[0], sets[1], sets[2]])
-            .collect();
-        let texture_sets: Vec<vk::DescriptorSet> = sets
-            [set_plan.groups.len() * 3..set_plan.sets as usize]
-            .to_vec();
-        let draw_sets: Vec<[vk::DescriptorSet; 4]> = planned
-            .draws
-            .iter()
-            .enumerate()
-            .map(|(index, _)| {
-                let group = group_sets[set_plan.draw_group[index]];
-                [
-                    group[0],
-                    group[1],
-                    texture_sets[set_plan.draw_texture_set[index]],
-                    group[2],
-                ]
-            })
-            .collect();
+        let mut group_sets = std::mem::take(&mut spares.group_sets);
+        group_sets.clear();
+        group_sets.extend(
+            sets.chunks_exact(3)
+                .take(set_plan.groups.len())
+                .map(|sets| [sets[0], sets[1], sets[2]]),
+        );
+        let mut texture_sets = std::mem::take(&mut spares.texture_sets);
+        texture_sets.clear();
+        texture_sets
+            .extend_from_slice(&sets[set_plan.groups.len() * 3..set_plan.sets as usize]);
+        let mut draw_sets = std::mem::take(&mut spares.draw_sets);
+        draw_sets.clear();
+        draw_sets.extend(planned.draws.iter().enumerate().map(|(index, _)| {
+            let group = group_sets[set_plan.draw_group[index]];
+            [
+                group[0],
+                group[1],
+                texture_sets[set_plan.draw_texture_set[index]],
+                group[2],
+            ]
+        }));
         alloc_update_time += alloc_started.elapsed();
-        let mut convert_sets: Vec<Option<(vk::DescriptorSet, vk::Framebuffer)>> =
-            Vec::with_capacity(planned.textures.len());
+        let mut convert_sets = std::mem::take(&mut spares.convert_sets);
+        convert_sets.clear();
+        convert_sets.reserve(planned.textures.len());
         let infos_started = std::time::Instant::now();
         // Infos first, whole, so the writes below can borrow
         // them without a reallocation moving what they name;
@@ -1070,10 +1108,12 @@ impl GxmSceneRenderer {
             .iter()
             .map(|&rep| planned.draws[rep].textures.len())
             .sum();
-        let mut buffer_infos: Vec<vk::DescriptorBufferInfo> =
-            Vec::with_capacity(uniform_count);
-        let mut image_infos: Vec<vk::DescriptorImageInfo> =
-            Vec::with_capacity(bound_count);
+        let mut buffer_infos = std::mem::take(&mut spares.buffer_infos);
+        buffer_infos.clear();
+        buffer_infos.reserve(uniform_count);
+        let mut image_infos = std::mem::take(&mut spares.image_infos);
+        image_infos.clear();
+        image_infos.reserve(bound_count);
         for group in &set_plan.groups {
             for (_, _, offset, range, _) in &group.bindings {
                 buffer_infos.push(
@@ -1111,10 +1151,12 @@ impl GxmSceneRenderer {
         // with `planned.textures`; their infos join the batch.
         // A depth conversion binds two source views, a
         // colour conversion one.
-        let mut convert_infos: Vec<vk::DescriptorImageInfo> =
-            Vec::with_capacity(convert_count * 2);
-        let mut convert_writes: Vec<(vk::DescriptorSet, u32, usize)> =
-            Vec::with_capacity(convert_count * 2);
+        let mut convert_infos = std::mem::take(&mut spares.convert_infos);
+        convert_infos.clear();
+        convert_infos.reserve(convert_count * 2);
+        let mut convert_writes = std::mem::take(&mut spares.convert_writes);
+        convert_writes.clear();
+        convert_writes.reserve(convert_count * 2);
         let mut next_set = set_plan.sets as usize;
         for (index, texture) in planned.textures.iter().enumerate() {
             if let Some(
@@ -1446,7 +1488,27 @@ impl GxmSceneRenderer {
             arena_bytes: planned.arena_bytes,
             sa_dedup_hits: planned.sa_dedup_hits,
             sa_dedup_bytes: planned.sa_dedup_bytes,
+            window_dedup_hits: planned.window_dedup_hits,
+            window_dedup_bytes: planned.window_dedup_bytes,
+            depth_dedup_hits: planned.depth_dedup_hits,
+            depth_dedup_bytes: planned.depth_dedup_bytes,
         };
+        // The submit lists are dead once recording ends:
+        // they return cleared for the next scene, with
+        // the set plan's own buffers.
+        set_spares.absorb(set_plan);
+        self.state.set_plan_spares = set_spares;
+        recycle(&mut spares.attach_views, attach_views);
+        recycle(&mut spares.layouts, layouts);
+        recycle(&mut spares.group_sets, group_sets);
+        recycle(&mut spares.texture_sets, texture_sets);
+        recycle(&mut spares.draw_sets, draw_sets);
+        recycle(&mut spares.convert_sets, convert_sets);
+        recycle(&mut spares.buffer_infos, buffer_infos);
+        recycle(&mut spares.image_infos, image_infos);
+        recycle(&mut spares.convert_infos, convert_infos);
+        recycle(&mut spares.convert_writes, convert_writes);
+        self.state.submit_spares = spares;
         // Register the pass in the surface stores now, at
         // submission, in the order its finish used to: the
         // depth store stages where the next pass's load or

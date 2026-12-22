@@ -2291,7 +2291,7 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
     assert_eq!(sa_offsets[0][0], sa_offsets[0][1]);
     // Arena families exact: geometry per draw (packed
     // 48 + zero vertex 16 + indices 12), one SA bank,
-    // one depth block a draw, no windows, and the five
+    // one shared depth block, no windows, and the five
     // families sum to the arena whole.
     let sa_range = planned.draws[0]
         .uniforms
@@ -2302,7 +2302,7 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
     assert_eq!(planned.arena_bytes.geometry, 3 * 76);
     assert_eq!(planned.arena_bytes.sa, sa_range);
     assert_eq!(planned.arena_bytes.window, 0);
-    assert_eq!(planned.arena_bytes.depth, 3 * 112);
+    assert_eq!(planned.arena_bytes.depth, 112);
     assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
     let shared_arena = planned.arena.len();
     drop(planned);
@@ -2323,7 +2323,7 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
         )
         .expect("distinct SA scene plans");
     assert_eq!(planned.arena_bytes.sa, 6 * sa_range);
-    assert_eq!(planned.arena_bytes.depth, 3 * 112);
+    assert_eq!(planned.arena_bytes.depth, 112);
     assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
     assert!(
         planned.arena.len() > shared_arena,
@@ -2338,6 +2338,172 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
             .expect("shared SA scene draws"),
     );
     assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
+}
+
+/// Draws sharing one captured memory-window allocation
+/// under one spec place its packed block once, and draws
+/// whose depth blocks are identical place that block
+/// once: every draw binds the same offset, the arena
+/// carries one copy, and the picture is exact. Distinct
+/// window allocations, a different guest address, a
+/// different depth word and a different program pair
+/// (whose clip patch may rewrite the sign) still place
+/// apart. Hosts without Vulkan skip.
+#[test]
+fn shared_windows_and_depth_blocks_place_once_in_the_scene_arena() {
+    let _knob = msaa_knob_read_lock();
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(_)) | Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("no usable Vulkan on this host - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let intent = PassIntent {
+        retain_depth_sample: false,
+        readback: true,
+        retain_colour: false,
+        adopt_colour: false,
+        scale: 1,
+    };
+    let plan = |renderer: &mut GxmSceneRenderer, draws: Vec<GxmDraw>| {
+        renderer
+            .plan_scene(
+                &device,
+                &scene(draws),
+                ColourStart::Clear([0.0; 4]),
+                intent,
+                &Vec::new(),
+            )
+            .expect("scene plans")
+    };
+    let window_offsets = |planned: &PlannedScene| -> Vec<u64> {
+        planned
+            .draws
+            .iter()
+            .filter_map(|d| {
+                d.uniforms
+                    .iter()
+                    .find(|(_, binding, ..)| *binding == 1)
+                    .map(|(_, _, offset, ..)| *offset)
+            })
+            .collect()
+    };
+    let mut bytes = vec![0u8; 64];
+    for (i, value) in [0.0f32, 1.0, 0.0, 1.0].into_iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let shared: Arc<[u8]> = bytes.clone().into();
+    let window_draw = |captured: Arc<[u8]>| {
+        let mut d = draw([1.0, 0.0, 0.0, 1.0]);
+        let gxp = d.gxp.as_mut().expect("gxp");
+        gxp.vprog = mem_vertex_program().into();
+        gxp.mem_windows = vec![(0x8000, captured)];
+        d
+    };
+    let shared_scene = scene(vec![
+        window_draw(shared.clone()),
+        window_draw(shared.clone()),
+        window_draw(shared.clone()),
+    ]);
+    let planned = plan(&mut renderer, shared_scene.draws.clone());
+    let offsets = window_offsets(&planned);
+    assert_eq!(offsets.len(), 3);
+    assert!(
+        offsets.iter().all(|o| *o == offsets[0]),
+        "shared window placed per draw: {offsets:?}"
+    );
+    assert_eq!(planned.arena_bytes.window, 80);
+    assert_eq!(planned.window_dedup_hits, 2);
+    assert_eq!(planned.window_dedup_bytes, 2 * 80);
+    assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
+    drop(planned);
+    // Distinct allocations of the same bytes place apart.
+    let planned = plan(
+        &mut renderer,
+        vec![
+            window_draw(bytes.clone().into()),
+            window_draw(bytes.clone().into()),
+            window_draw(bytes.clone().into()),
+        ],
+    );
+    let offsets = window_offsets(&planned);
+    assert!(offsets[0] != offsets[1] && offsets[1] != offsets[2]);
+    assert_eq!(planned.arena_bytes.window, 3 * 80);
+    drop(planned);
+    // The same allocation at a different guest address
+    // packs a different header: placed apart.
+    let mut fragment_window = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = fragment_window.gxp.as_mut().expect("gxp");
+        gxp.fprog = mem_fragment_program().into();
+        gxp.frag_mem_windows = vec![(0x9000, shared.clone())];
+    }
+    let planned = plan(
+        &mut renderer,
+        vec![window_draw(shared.clone()), fragment_window],
+    );
+    let offsets = window_offsets(&planned);
+    assert_eq!(offsets.len(), 2);
+    assert_ne!(offsets[0], offsets[1]);
+    assert_eq!(planned.arena_bytes.window, 2 * 80);
+    drop(planned);
+    // And the shared placement draws the window's colour.
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &shared_scene, [0.0, 0.0, 0.0, 1.0])
+            .expect("shared window scene draws"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [0, 255, 0, 255]);
+
+    // Identical depth blocks place once.
+    let red = draw([1.0, 0.0, 0.0, 1.0]);
+    let depth_scene = scene(vec![red.clone(), red.clone(), red.clone()]);
+    let planned = plan(&mut renderer, depth_scene.draws.clone());
+    let offsets: Vec<u64> = planned.draws.iter().map(|d| d.depth_block_offset).collect();
+    assert!(
+        offsets.iter().all(|o| *o == offsets[0]),
+        "identical depth block placed per draw: {offsets:?}"
+    );
+    assert_eq!(planned.arena_bytes.depth, 112);
+    assert_eq!(planned.depth_dedup_hits, 2);
+    assert_eq!(planned.depth_dedup_bytes, 2 * 112);
+    assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
+    drop(planned);
+    // A different depth word places apart.
+    let mut shifted = red.clone();
+    shifted.gxp.as_mut().expect("gxp").viewport[4] = 0.25;
+    let planned = plan(&mut renderer, vec![red.clone(), shifted]);
+    assert_ne!(
+        planned.draws[0].depth_block_offset,
+        planned.draws[1].depth_block_offset
+    );
+    assert_eq!(planned.arena_bytes.depth, 2 * 112);
+    drop(planned);
+    // Identical words under a different program pair
+    // place apart: the clip patch may rewrite one sign.
+    let (vprog, fprog) = uniform_pair();
+    let mut other_pair = red.clone();
+    {
+        let gxp = other_pair.gxp.as_mut().expect("gxp");
+        gxp.vprog = vprog.into();
+        gxp.fprog = fprog.into();
+    }
+    let planned = plan(&mut renderer, vec![red.clone(), other_pair]);
+    assert_ne!(
+        planned.draws[0].depth_block_offset,
+        planned.draws[1].depth_block_offset
+    );
+    assert_eq!(planned.arena_bytes.depth, 2 * 112);
+    drop(planned);
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &depth_scene, [0.0, 0.0, 0.0, 1.0])
+            .expect("shared depth scene draws"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
 }
 
 /// Pipeline variants of one linked program - blend state,

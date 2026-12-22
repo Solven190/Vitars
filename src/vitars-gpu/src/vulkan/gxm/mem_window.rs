@@ -145,6 +145,73 @@ pub(super) fn pack_windows(
     })
 }
 
+/// One packed window block already placed in a scene
+/// arena: everything the packed bytes are a function of
+/// besides the arena itself. The captured allocations
+/// are held, so their identities cannot recycle while
+/// the scene plans; content is never compared.
+pub(super) struct WindowPlacement {
+    pub(super) spec: Vec<MemWindow>,
+    pub(super) captured: Vec<(u32, Arc<[u8]>)>,
+    pub(super) extents: Option<Vec<u32>>,
+    pub(super) align: usize,
+    pub(super) offset: u64,
+}
+
+impl WindowPlacement {
+    /// Whether a draw's window set packs to this block:
+    /// same spec, same captured allocations at the same
+    /// guest addresses, same per-draw extents and the
+    /// same placement alignment.
+    pub(super) fn matches(
+        &self,
+        spec: &[MemWindow],
+        captured: &[(u32, Arc<[u8]>)],
+        extents: Option<&[u32]>,
+        align: usize,
+    ) -> bool {
+        self.align == align
+            && self.spec == spec
+            && self.extents.as_deref() == extents
+            && self.captured.len() == captured.len()
+            && self
+                .captured
+                .iter()
+                .zip(captured)
+                .all(|(held, new)| held.0 == new.0 && Arc::ptr_eq(&held.1, &new.1))
+    }
+}
+
+/// A hash of exactly what window dedup compares, so a
+/// hit allocates nothing and a collision only compares.
+pub(super) fn window_block_hash(
+    spec: &[MemWindow],
+    captured: &[(u32, Arc<[u8]>)],
+    extents: Option<&[u32]>,
+    align: usize,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    align.hash(&mut hasher);
+    spec.len().hash(&mut hasher);
+    for window in spec {
+        (
+            window.buffer_index,
+            window.bytes,
+            window.base_sa,
+            window.base_offset,
+            window.per_draw,
+        )
+            .hash(&mut hasher);
+    }
+    captured.len().hash(&mut hasher);
+    for (addr, bytes) in captured {
+        (addr, bytes.as_ptr() as usize, bytes.len()).hash(&mut hasher);
+    }
+    extents.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Whether a window's captured range touches `[addr, addr+bytes)`.
 pub(super) fn window_overlaps(window: &(u32, Arc<[u8]>), addr: u32, bytes: u64) -> bool {
     super::ranges_overlap(window.0, window.1.len() as u64, addr, bytes)
