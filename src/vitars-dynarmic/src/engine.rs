@@ -16,9 +16,11 @@
 //! indices are not limited by any immediate width. A redirect trap
 //! jumps to its target with every register (lr and r12 included)
 //! preserved; an extern trap dispatches the import and returns
-//! through lr. A Continue import dispatches inside the SVC
-//! callback and execution resumes in the same run
-//! (`VITARS_INLINE_IMPORTS=0` restores an exit per import); a
+//! through lr. A Continue import dispatches and a redirect jumps
+//! inside the SVC callback, so execution resumes in the same run
+//! (`VITARS_INLINE_IMPORTS=0` restores an exit per import and
+//! redirect; a redirect after guest code writes still halts for
+//! invalidation); a
 //! non-Continue outcome dispatches there too and halts with the
 //! outcome recorded for the resume to apply. Entry return uses a
 //! sentinel address outside guest memory with the same dual-mode
@@ -617,10 +619,10 @@ struct Shared<H> {
     /// import NIDs; empty when `VITARS_FAST_IMPORTS=0` or the caller
     /// supplied no NIDs, which is the host path for everything.
     fast_imports: Vec<Option<FastImport>>,
-    /// Dispatch Continue imports inside the SVC callback
-    /// (`VITARS_INLINE_IMPORTS=0` is the arm back to an exit per
-    /// import). Atomic so a front-end can arm it back between
-    /// resumes; read once per run.
+    /// Dispatch Continue imports and jump redirects inside the
+    /// SVC callback (`VITARS_INLINE_IMPORTS=0` is the arm back to
+    /// an exit per import and redirect). Atomic so a front-end can
+    /// arm it back between resumes; read once per run.
     inline_imports: AtomicBool,
     thumb_entries: bool,
     handles: Mutex<Vec<JitHandle>>,
@@ -1167,9 +1169,10 @@ impl<H> DynarmicEngine<H> {
         ]
     }
 
-    /// Arm inline import dispatch on or off between resumes.
-    /// The initial value is `VITARS_INLINE_IMPORTS` (on unless
-    /// `=0`); off is an exit per import, the old path whole.
+    /// Arm inline import dispatch and redirect jumps on or off
+    /// between resumes. The initial value is
+    /// `VITARS_INLINE_IMPORTS` (on unless `=0`); off is an exit
+    /// per import and redirect, the old path whole.
     pub fn set_inline_imports(&self, enabled: bool) {
         self.shared.inline_imports.store(enabled, Ordering::Relaxed);
     }
@@ -1270,9 +1273,10 @@ fn fast_imports_enabled() -> bool {
     vitars_core::knobs::flag_or("VITARS_FAST_IMPORTS", true)
 }
 
-/// Whether Continue imports dispatch inside the SVC callback,
-/// without a JIT exit per import (`VITARS_INLINE_IMPORTS=0` is
-/// the arm back to exiting on every import). Read once at engine
+/// Whether Continue imports dispatch and redirects jump inside
+/// the SVC callback, without a JIT exit per import or redirect
+/// (`VITARS_INLINE_IMPORTS=0` is the arm back to exiting on
+/// every import and redirect). Read once at engine
 /// construction, so set it before the run starts.
 fn inline_imports_enabled() -> bool {
     vitars_core::knobs::flag_or("VITARS_INLINE_IMPORTS", true)
@@ -1753,6 +1757,20 @@ fn return_to_caller_state(state: &mut CpuState) {
     }
 }
 
+/// Jump to a redirect target as a plain branch would: pc and the
+/// Thumb bit change, IT predication does not leak into the callee,
+/// and every other register (lr, r12, arguments, flags) is the
+/// caller's own.
+fn jump_to_redirect_state(state: &mut CpuState, target: u32, thumb: bool) {
+    state.regs[15] = target;
+    state.cpsr &= !CPSR_IT_MASK;
+    if thumb {
+        state.cpsr |= 1 << 5;
+    } else {
+        state.cpsr &= !(1 << 5);
+    }
+}
+
 /// The thread fields one import dispatch touches, borrowed
 /// apart from the backend: the inline SVC handler dispatches
 /// while the backend is mid-run, so dispatch takes the guest
@@ -2071,10 +2089,11 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                 shared.stats.run_exits.fetch_add(1, Ordering::Relaxed);
                 let backend = self.backend.as_mut().expect("backend present");
                 let exit = if shared.inline_imports.load(Ordering::Relaxed) {
-                    // Dispatch Continue imports inside the SVC
-                    // callback: one JIT exit per quantum or
-                    // non-Continue outcome, not per import. The
-                    // dispatcher borrows thread fields apart from
+                    // Dispatch Continue imports and jump redirects
+                    // inside the SVC callback: one JIT exit per
+                    // quantum or non-Continue outcome, not per
+                    // import or redirect. The dispatcher borrows
+                    // thread fields apart from
                     // the backend, which is mid-run.
                     let mut dispatcher = ImportDispatcher {
                         shared: &shared,
@@ -2098,11 +2117,22 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                             &dispatcher.shared.externs,
                             &dispatcher.shared.redirects,
                         );
-                        // Redirect, return and genuine SVCs halt
-                        // exactly as without a handler; only an
-                        // extern import dispatches here.
-                        let Some(SvcTrap::Extern(index)) = trap else {
-                            return SvcAction::Halt;
+                        // Return and genuine SVCs halt exactly as
+                        // without a handler. A redirect jumps here,
+                        // unless guest stores this run wrote over
+                        // fetched code: then it halts untouched, so
+                        // the resume invalidates the stale blocks
+                        // and classifies the stub again before
+                        // applying the jump.
+                        let index = match trap {
+                            Some(SvcTrap::Redirect(target, target_thumb))
+                                if !mem.code_written() =>
+                            {
+                                jump_to_redirect_state(state, target, target_thumb);
+                                return SvcAction::Continue;
+                            }
+                            Some(SvcTrap::Extern(index)) => index,
+                            _ => return SvcAction::Halt,
                         };
                         let code_written = mem.code_written();
                         let Some(bytes) = mem.bytes_mut() else {
@@ -2354,24 +2384,14 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     }
                 }
                 Exit::Svc { .. } if matches!(trap, Some(SvcTrap::Redirect(..))) => {
-                    // Jump to the target as a plain branch would:
-                    // pc and the Thumb bit change, IT predication
-                    // does not leak into the callee, and every other
-                    // register (lr, r12, arguments, flags) is the
-                    // caller's own. The target may itself be a stub;
-                    // the next run traps again. Quantum accounting
-                    // spans the jump, so a redirect cycle preempts.
+                    // The target may itself be a stub; the next run
+                    // traps again. Quantum accounting spans the
+                    // jump, so a redirect cycle preempts.
                     let Some(SvcTrap::Redirect(target, thumb)) = trap else {
                         unreachable!("guard classified")
                     };
                     let state = self.backend.as_mut().expect("backend present").state_mut();
-                    state.regs[15] = target;
-                    state.cpsr &= !CPSR_IT_MASK;
-                    if thumb {
-                        state.cpsr |= 1 << 5;
-                    } else {
-                        state.cpsr &= !(1 << 5);
-                    }
+                    jump_to_redirect_state(state, target, thumb);
                     continue;
                 }
                 other => {

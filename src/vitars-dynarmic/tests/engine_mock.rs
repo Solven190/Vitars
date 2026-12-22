@@ -2387,6 +2387,76 @@ fn inline_imports_still_preempt_at_the_quantum() {
 }
 
 #[test]
+fn inline_redirects_collapse_backend_runs() {
+    // 1000 redirect calls in one quantum: inline, the whole loop
+    // is one backend run; an exit per redirect would be 1001 (one
+    // run to each redirect, plus the run that returns).
+    let mut code = vec![0u8; 0x400];
+    arm(&mut code, 0x00, 0xE92D_4000); // push {lr}
+    arm(&mut code, 0x04, 0xE59F_1010); // ldr r1, [pc, #16] -> 0x1C
+    arm(&mut code, 0x08, 0xE3A0_0000); // mov r0, #0
+    arm(&mut code, 0x0C, bl(BASE + 0x0C, STUB)); // redirect stub
+    arm(&mut code, 0x10, 0xE251_1001); // subs r1, r1, #1
+    arm(&mut code, 0x14, 0x1AFF_FFFC); // bne 0x0C
+    arm(&mut code, 0x18, 0xE8BD_8000); // pop {pc}
+    arm(&mut code, 0x1C, 1000);
+    arm(&mut code, 0x100, 0xE280_0001); // target: add r0, r0, #1
+    arm(&mut code, 0x104, 0xE12F_FF1E); // bx lr
+    let (report, calls, stats) =
+        run_inline_scenario(true, &code, BASE, &[], &[(STUB, GUEST_FN, false)]);
+    assert_eq!(report, RunReport::Finished(1000));
+    assert!(calls.is_empty(), "no import dispatched");
+    assert_eq!(stats[11], 1, "1000 redirects in one backend run");
+}
+
+#[test]
+fn inline_redirect_halts_after_guest_code_write() {
+    // The guest patches the already-executed target, then calls it
+    // through a redirect stub: the jump must halt so the stale
+    // block is invalidated before the target runs again, exactly
+    // as an exit-per-redirect would. Two backend runs prove the
+    // halt; the result proves the patched word ran.
+    let code = patching_code(bl(BASE + 0x14, STUB), false);
+    let (report, calls, stats) =
+        run_inline_scenario(true, &code, BASE, &[], &[(STUB, GUEST_FN, false)]);
+    assert_eq!(report, RunReport::Finished(2), "patched code executes");
+    assert!(calls.is_empty(), "no import dispatched");
+    assert_eq!(stats[11], 2, "redirect halted for invalidation");
+}
+
+#[test]
+fn inline_self_redirect_still_preempts_at_the_quantum() {
+    // A stub redirecting to itself forever: the inline jump must
+    // not defeat the quantum, and the whole bounded spin is one
+    // backend run.
+    let mut code = vec![0u8; 0x200];
+    arm(&mut code, 0x00, bl(BASE, STUB));
+    let host = Arc::new(Mutex::new(InlineMock::default()));
+    let engine = DynarmicEngine::new(
+        &code,
+        BASE,
+        0x4_0000,
+        &[],
+        &[(STUB, STUB, false)],
+        &[],
+        false,
+        host,
+        1_000,
+        DEFAULT_CODE_CACHE,
+        16,
+    )
+    .expect("engine");
+    let mut main = engine
+        .spawn_main(BASE, STACK_TOP, 0x40, 0xA0)
+        .expect("main");
+    assert!(
+        matches!(main.resume(), ThreadStep::Suspended(_)),
+        "quantum suspends the self-redirect"
+    );
+    assert_eq!(engine.guest_stats()[11], 1, "one backend run");
+}
+
+#[test]
 fn inline_handler_leaves_genuine_svc_an_error() {
     // A genuine guest SVC, even with a trap marker immediate, is
     // not dispatched by the inline handler.
