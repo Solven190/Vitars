@@ -171,13 +171,30 @@ impl VitaEnv {
     /// accounting for the crossings it removed. Read under
     /// the same host guard as [`Self::import_class_stats`].
     pub fn import_census(&self) -> Vec<(u32, u64, u64)> {
-        self.imports
+        // Imports are per module with no dedup, so one func
+        // NID can stand at several indices; aggregate by NID
+        // here or a by-NID map downstream overwrites the
+        // duplicates and undercounts the heaviest service.
+        let mut by_nid: std::collections::HashMap<u32, (u64, u64)> =
+            std::collections::HashMap::new();
+        for ((&(_, func_nid), &class), &(count, ns)) in self
+            .imports
             .iter()
             .zip(&self.import_classes)
             .zip(&self.import_census)
-            .filter(|&((_, &class), &(count, _))| count > 0 && (class == 0 || class == 4))
-            .map(|((&(_, func_nid), _), &(count, ns))| (func_nid, count, ns))
-            .collect()
+        {
+            if count > 0 && (class == 0 || class == 4) {
+                let entry = by_nid.entry(func_nid).or_insert((0, 0));
+                entry.0 += count;
+                entry.1 += ns;
+            }
+        }
+        let mut census: Vec<(u32, u64, u64)> = by_nid
+            .into_iter()
+            .map(|(func_nid, (count, ns))| (func_nid, count, ns))
+            .collect();
+        census.sort_unstable_by_key(|&(func_nid, _, _)| func_nid);
+        census
     }
 
     /// The `(library_nid, func_nid)` pair a dense import index dispatches to, or
@@ -1526,12 +1543,15 @@ mod import_class_tests {
                 (0, gxm::SET_USER_MARKER),
                 (0, libkernel::GET_TLS_ADDR),
                 (0, libkernel::GET_PROCESS_TIME_WIDE),
+                // The same service imported by a second
+                // module: one census entry, counts summed.
+                (1, libkernel::GET_TLS_ADDR),
             ],
             0x1000_0000,
             0x1_0000,
         );
         let mut mem = vec![0u8; 0x1_0000];
-        for index in [0, 0, 1, 2] {
+        for index in [0, 0, 1, 2, 3] {
             let mut regs = [0u32; crate::REG_COUNT];
             regs[0] = 3;
             let mut vfp = [0u32; crate::VFP_ARG_COUNT];
@@ -1540,16 +1560,15 @@ mod import_class_tests {
         }
         let census = env.import_census();
         assert_eq!(census.len(), 2, "{census:?}");
-        assert_eq!(census[0].0, gxm::SET_USER_MARKER);
-        assert_eq!(census[0].1, 2);
-        assert_eq!(census[1].0, libkernel::GET_TLS_ADDR);
-        assert_eq!(census[1].1, 1);
+        let entry = |nid| census.iter().find(|&&(n, _, _)| n == nid).copied().unwrap();
+        assert_eq!(entry(gxm::SET_USER_MARKER).1, 2);
+        assert_eq!(entry(libkernel::GET_TLS_ADDR).1, 2);
         // Nanoseconds accumulate; the class microseconds are
         // their quotient, not a per-call truncation.
         let (counts, micros, _, _) = env.import_class_stats();
-        assert_eq!(counts, [2, 0, 0, 1, 1]);
-        assert_eq!(micros[0], census[0].2 / 1000);
-        assert_eq!(micros[4], census[1].2 / 1000);
+        assert_eq!(counts, [2, 0, 0, 1, 2]);
+        assert_eq!(micros[0], entry(gxm::SET_USER_MARKER).2 / 1000);
+        assert_eq!(micros[4], entry(libkernel::GET_TLS_ADDR).2 / 1000);
     }
 
     #[test]

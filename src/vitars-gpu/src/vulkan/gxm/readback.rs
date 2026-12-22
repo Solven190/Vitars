@@ -246,18 +246,20 @@ impl ReadbackPool {
             let commands = [self.command];
             let submit = vk::SubmitInfo::default().command_buffers(&commands);
             self.submissions += 1;
+            // The queue lock covers the submit only: holding
+            // it across the fence wait stalls present
+            // submission CPU-side for the whole drain, and a
+            // fence wait needs no queue synchronisation.
             let submitted = {
                 let _queue = device.lock_queue();
                 // SAFETY: submit outlives the call and the
                 // queue lock is held.
-                match unsafe { d.queue_submit(device.graphics_queue(), &[submit], self.fence) }
-                {
-                    Ok(()) => {
-                        // SAFETY: the fence was submitted above.
-                        unsafe { d.wait_for_fences(&[self.fence], true, u64::MAX) }
-                    }
-                    Err(error) => Err(error),
-                }
+                unsafe { d.queue_submit(device.graphics_queue(), &[submit], self.fence) }
+            };
+            let submitted = match submitted {
+                // SAFETY: the fence was submitted above.
+                Ok(()) => unsafe { d.wait_for_fences(&[self.fence], true, u64::MAX) },
+                Err(error) => Err(error),
             };
             submitted?;
             Ok(())
