@@ -20,20 +20,26 @@
 //! names; measured on the phone, the cache sat at its
 //! 256 MiB cap while 79 misses, 79 promotions and 79
 //! evictions a chain re-uploaded 85 MB of the same set.
-//! The source is no longer pinned here either: the entry
-//! keeps the decode identity and a weak handle, so the
-//! decode cache's own budget bounds the CPU copy and a
-//! rebuilt decode still hits by identity after that copy
-//! is gone. Eviction is least-recently-used among entries
-//! the current chain has not touched - a cyclic working
-//! set past the cap otherwise evicts, at insert time, the
+//! A source with a decode identity is not pinned here
+//! either: the entry keeps the identity and a weak
+//! handle, so the decode cache's own budget bounds the
+//! CPU copy and a rebuilt decode still hits by identity
+//! after that copy is gone. A source with no identity
+//! pins its bytes instead, the only proof a later hit
+//! can check. Eviction is least-recently-used among
+//! entries the current chain has not touched - a cyclic
+//! working set past the cap otherwise evicts, at insert
+//! time, the
 //! very entries the chain just used and the next chain
-//! asks for first - so the bound is honoured eventually
-//! and one chain's set may sit above it, as in every
-//! other bounded cache here. The caller destroys evicted
-//! images only after the drain that proves no submission
-//! still names them, holding them in the graveyard until
-//! then.
+//! asks for first - so one chain's set may sit above the
+//! cap, but only to a hard ceiling of half the cap again:
+//! past it the current chain's own least recently used
+//! entries evict too, because a cyclic set larger than
+//! that is not a working set to protect whole on unified
+//! memory, it is an unbounded retention. The caller
+//! destroys evicted images only after the drain that
+//! proves no submission still names them, holding them
+//! in the graveyard until then.
 
 use super::*;
 
@@ -76,6 +82,22 @@ impl TextureMissReasons {
 /// nothing else.
 const EVICTED_RING_CAP: usize = 4096;
 
+/// Drop one from a counted map, removing the key at
+/// zero so presence alone stays the fact. A missing key
+/// settles nothing: the counts are bookkeeping, and a
+/// drifted one must not take the cache down with it.
+fn settle_count<K: std::hash::Hash + Eq>(
+    counts: &mut std::collections::HashMap<K, usize>,
+    key: &K,
+) {
+    if let Some(count) = counts.get_mut(key) {
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(key);
+        }
+    }
+}
+
 /// One retained texture's identity and upload shape.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct TextureCacheKey {
@@ -107,20 +129,41 @@ impl CachedTextureImage {
     }
 }
 
+/// How an entry names the decode it uploaded. A decode
+/// with an identity needs no pin: the identity proves a
+/// rebuilt decode is the same texture after the decode
+/// cache sheds the CPU copy, and the weak handle answers
+/// the content compare a different decode owes for as
+/// long as that copy lives. A decode with no identity
+/// (zero) proves nothing once its bytes are gone, so its
+/// entry either pins them or could never hit again while
+/// still charging the cap: it pins.
+enum SourceHandle {
+    Weak(TexelsWeak),
+    Strong(Texels),
+}
+
+impl SourceHandle {
+    fn held(&self) -> Option<Texels> {
+        match self {
+            SourceHandle::Weak(weak) => weak.upgrade(),
+            SourceHandle::Strong(held) => Some(held.clone()),
+        }
+    }
+}
+
 struct Entry<T> {
     key: TextureCacheKey,
     source_len: usize,
-    /// The decode this image uploaded, named without
-    /// pinning it: its identity proves a rebuilt decode
-    /// is the same texture, and the weak handle answers
-    /// the content compare a different decode owes for
-    /// as long as the decode cache holds the bytes.
+    /// The decode this image uploaded; see
+    /// [`SourceHandle`] for when it is pinned.
     decode_id: u64,
-    source: Option<TexelsWeak>,
+    source: SourceHandle,
     bytes: u64,
     last_used: u64,
     /// The chain epoch this entry was last used or
-    /// inserted in; the current epoch is never evicted.
+    /// inserted in; the current epoch is protected from
+    /// eviction up to the ceiling, never past it.
     epoch: u64,
     payload: T,
 }
@@ -130,16 +173,12 @@ impl<T> Entry<T> {
         (self.decode_id != 0 && self.decode_id == source.decode_id())
             || self
                 .source
-                .as_ref()
-                .and_then(TexelsWeak::upgrade)
+                .held()
                 .is_some_and(|held| held.same_decode(source))
     }
 
     fn resident_bytes(&self) -> Option<Texels> {
-        self.source
-            .as_ref()
-            .and_then(TexelsWeak::upgrade)
-            .filter(|held| held.resident())
+        self.source.held().filter(|held| held.resident())
     }
 }
 
@@ -153,6 +192,10 @@ pub(super) struct TextureCache<T> {
     /// every retained texture (1444 hits a chain against
     /// hundreds of entries was plan time).
     index: std::collections::HashMap<TextureCacheKey, Vec<usize>>,
+    /// Entries retained per texture identity, so a miss
+    /// can tell a re-keyed identity from a new one
+    /// without scanning every entry.
+    identities: std::collections::HashMap<u64, usize>,
     bytes: u64,
     cap: u64,
     clock: u64,
@@ -169,8 +212,22 @@ pub(super) struct TextureCache<T> {
     /// The two read identically in the miss count alone.
     evictions: u64,
     /// `(key, decode identity)` the cap evicted lately,
-    /// for [`TextureMissReasons::evicted`].
+    /// for [`TextureMissReasons::evicted`], oldest first.
     evicted_ring: std::collections::VecDeque<(TextureCacheKey, u64)>,
+    /// Evictions in the ring not yet charged to a miss,
+    /// counted per `(key, decode identity)` so charging
+    /// one is a map probe, not a ring scan. The same
+    /// pair can be evicted twice before either is
+    /// charged, so the count, not presence, is the fact.
+    evicted_unread: std::collections::HashMap<(TextureCacheKey, u64), usize>,
+    /// Ring entries a miss already charged, counted the
+    /// same way: the charge leaves the ring entry in
+    /// place, and when the ring later drops it this
+    /// count, not `evicted_unread`, is what the drop
+    /// settles. Which duplicate was charged is
+    /// indistinguishable and does not matter; the two
+    /// counts together always split the ring whole.
+    evicted_read: std::collections::HashMap<(TextureCacheKey, u64), usize>,
     miss_reasons: TextureMissReasons,
 }
 
@@ -179,6 +236,7 @@ impl<T> TextureCache<T> {
         Self {
             entries: Vec::new(),
             index: std::collections::HashMap::new(),
+            identities: std::collections::HashMap::new(),
             bytes: 0,
             cap,
             clock: 0,
@@ -186,6 +244,8 @@ impl<T> TextureCache<T> {
             promotions: 0,
             evictions: 0,
             evicted_ring: std::collections::VecDeque::new(),
+            evicted_unread: std::collections::HashMap::new(),
+            evicted_read: std::collections::HashMap::new(),
             miss_reasons: TextureMissReasons::default(),
         }
     }
@@ -195,6 +255,19 @@ impl<T> TextureCache<T> {
     /// candidates until a later chain passes them by.
     pub(super) fn begin_chain(&mut self) {
         self.epoch += 1;
+    }
+
+    /// The hard bound on retained bytes: the cap plus
+    /// half of it again. The measured cyclic set that
+    /// motivated protecting the current chain sat about
+    /// a third past the 256 MiB cap, so half again
+    /// retains it whole with headroom; twice the cap
+    /// would hold 512 MiB of GPU images on unified
+    /// memory beside everything else the title keeps,
+    /// which is the retention the ceiling exists to
+    /// refuse.
+    fn ceiling(&self) -> u64 {
+        self.cap + self.cap / 2
     }
 
     /// The entry for `key` holding `source`'s decode:
@@ -226,6 +299,7 @@ impl<T> TextureCache<T> {
     /// exact as later entries shift down.
     fn remove_entry(&mut self, index: usize) -> Entry<T> {
         let old = self.entries.remove(index);
+        settle_count(&mut self.identities, &old.key.identity);
         if let Some(slots) = self.index.get_mut(&old.key) {
             slots.retain(|&slot| slot != index);
             if slots.is_empty() {
@@ -263,24 +337,19 @@ impl<T> TextureCache<T> {
     /// miss, never on a speculative lookup.
     pub(super) fn note_miss(&mut self, key: TextureCacheKey, source: &Texels) {
         let decode_id = source.decode_id();
-        if decode_id != 0
-            && let Some(at) = self
-                .evicted_ring
-                .iter()
-                .position(|&(held_key, held_id)| held_key == key && held_id == decode_id)
-        {
+        if decode_id != 0 && self.evicted_unread.contains_key(&(key, decode_id)) {
             // Counted once per eviction: the re-upload
             // retains it again, so a second charge would
-            // blame the same eviction twice.
-            self.evicted_ring.remove(at);
+            // blame the same eviction twice. The ring
+            // entry stays for the ring's own bound; the
+            // read count is what its eventual drop
+            // settles.
+            settle_count(&mut self.evicted_unread, &(key, decode_id));
+            *self.evicted_read.entry((key, decode_id)).or_default() += 1;
             self.miss_reasons.evicted += 1;
         } else if self.index.contains_key(&key) {
             self.miss_reasons.content_changed += 1;
-        } else if self
-            .entries
-            .iter()
-            .any(|entry| entry.key.identity == key.identity)
-        {
+        } else if self.identities.contains_key(&key.identity) {
             self.miss_reasons.key_changed += 1;
         } else {
             self.miss_reasons.never_seen += 1;
@@ -313,10 +382,17 @@ impl<T> TextureCache<T> {
     /// back in that list unretained. A different texture
     /// under the same key is kept beside the old one, so a
     /// title flipping between two contents hits both.
-    /// Entries the current chain touched are never the
-    /// eviction, so a chain whose own set passes the cap
+    /// Entries the current chain touched are not the
+    /// eviction while the cache sits at or under its
+    /// ceiling, so a chain whose own set passes the cap
     /// leaves the cache above it until a later chain's
-    /// inserts shed what that chain passed by.
+    /// inserts shed what that chain passed by; past the
+    /// ceiling the chain's own least recently used
+    /// entries evict too, and retained bytes never pass
+    /// it. An upload with no source decode to verify a
+    /// later hit against comes back unretained, as an
+    /// oversized one does: it could never hit, and
+    /// retaining it would only charge the cap.
     pub(super) fn insert(
         &mut self,
         key: TextureCacheKey,
@@ -325,7 +401,7 @@ impl<T> TextureCache<T> {
         upload_bytes: u64,
         payload: T,
     ) -> Vec<T> {
-        if upload_bytes > self.cap {
+        if upload_bytes > self.cap || source_id.is_none() {
             return vec![payload];
         }
         let mut evicted = Vec::new();
@@ -356,11 +432,18 @@ impl<T> TextureCache<T> {
         self.promotions += 1;
         self.bytes += upload_bytes;
         self.index.entry(key).or_default().push(self.entries.len());
+        *self.identities.entry(key.identity).or_default() += 1;
+        let source = source_id.expect("a source-less upload returned above");
+        let decode_id = source.decode_id();
         self.entries.push(Entry {
             key,
             source_len,
-            decode_id: source_id.as_ref().map_or(0, Texels::decode_id),
-            source: source_id.as_ref().map(Texels::downgrade),
+            decode_id,
+            source: if decode_id != 0 {
+                SourceHandle::Weak(source.downgrade())
+            } else {
+                SourceHandle::Strong(source)
+            },
             bytes: upload_bytes,
             last_used: self.clock,
             epoch: self.epoch,
@@ -368,15 +451,19 @@ impl<T> TextureCache<T> {
         });
         while self.bytes > self.cap {
             // Least recently used among the entries this
-            // chain has not touched. None left means the
-            // chain's own set passes the cap: it stays,
-            // bounded by that set, and a later chain
-            // sheds it.
+            // chain has not touched; past the ceiling the
+            // chain's own entries are candidates too, so
+            // the overshoot protection cannot retain a
+            // cyclic set whole however large it cycles.
+            // None left means the chain's own set passes
+            // the cap but not the ceiling: it stays, and
+            // a later chain sheds it.
+            let over_ceiling = self.bytes > self.ceiling();
             let Some(index) = self
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| entry.epoch != self.epoch)
+                .filter(|(_, entry)| over_ceiling || entry.epoch != self.epoch)
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(index, _)| index)
             else {
@@ -386,9 +473,22 @@ impl<T> TextureCache<T> {
             self.bytes -= old.bytes;
             self.evictions += 1;
             if old.decode_id != 0 {
-                self.evicted_ring.push_back((old.key, old.decode_id));
+                let evicted_id = (old.key, old.decode_id);
+                self.evicted_ring.push_back(evicted_id);
+                *self.evicted_unread.entry(evicted_id).or_default() += 1;
                 while self.evicted_ring.len() > EVICTED_RING_CAP {
-                    self.evicted_ring.pop_front();
+                    let dropped = self
+                        .evicted_ring
+                        .pop_front()
+                        .expect("the ring is over its cap, so not empty");
+                    // A charged entry's drop settles the
+                    // read count; an uncharged one is
+                    // forgotten and settles the unread.
+                    if self.evicted_read.contains_key(&dropped) {
+                        settle_count(&mut self.evicted_read, &dropped);
+                    } else {
+                        settle_count(&mut self.evicted_unread, &dropped);
+                    }
                 }
             }
             evicted.push(old.payload);
@@ -400,7 +500,10 @@ impl<T> TextureCache<T> {
     pub(super) fn drain(&mut self) -> Vec<T> {
         self.bytes = 0;
         self.index.clear();
+        self.identities.clear();
         self.evicted_ring.clear();
+        self.evicted_unread.clear();
+        self.evicted_read.clear();
         self.entries.drain(..).map(|entry| entry.payload).collect()
     }
 }
@@ -612,6 +715,134 @@ mod tests {
         }
         assert!(cache.bytes() <= 48, "held {} past the cap", cache.bytes());
         assert!(cache.evictions() >= 4);
+    }
+
+    #[test]
+    fn a_cyclic_set_past_the_ceiling_is_bounded_by_it() {
+        // Six 16-byte textures cycle through a 48-byte
+        // cap: the set is 96 bytes, past the 72-byte
+        // ceiling, so protecting the current chain whole
+        // would retain all of it however often it cycles.
+        // Past the ceiling the chain's own least recently
+        // used entries evict, retained bytes stay at or
+        // under the ceiling every cycle, and the overflow
+        // re-misses - the price of the bound, paid in
+        // uploads instead of unified memory. The four-
+        // texture set in the test above sits within the
+        // ceiling and is retained whole.
+        let mut cache = TextureCache::new(48);
+        let sources: Vec<Texels> = (1..=6u64)
+            .map(|id| Texels::lazy_with_id(id, move || vec![id as u8; 16]))
+            .collect();
+        let mut misses = 0;
+        for _ in 0..3 {
+            cache.begin_chain();
+            let mut planned_misses = Vec::new();
+            for (at, source) in sources.iter().enumerate() {
+                if cache.lookup(key(at as u64 + 1), source).is_none() {
+                    misses += 1;
+                    planned_misses.push(at);
+                }
+            }
+            for at in planned_misses {
+                cache.insert(
+                    key(at as u64 + 1),
+                    16,
+                    Some(sources[at].clone()),
+                    16,
+                    at as u64 + 1,
+                );
+                assert!(
+                    cache.bytes() <= 72,
+                    "retained {} past the ceiling",
+                    cache.bytes()
+                );
+            }
+        }
+        // The first cycle misses all six; each later
+        // cycle re-misses only the two the ceiling shed.
+        assert_eq!(misses, 10);
+        assert!(cache.evictions() > 0, "the ceiling evicted");
+        assert_eq!(cache.bytes(), 64);
+    }
+
+    #[test]
+    fn an_identity_less_source_is_pinned_and_a_missing_one_refused() {
+        let mut cache = TextureCache::new(1024);
+        // No decode identity: the entry pins the bytes,
+        // so dropping every other handle still leaves a
+        // content hit instead of a retained image nothing
+        // can ever prove.
+        assert!(
+            cache
+                .insert(key(1), 16, Some(Texels::ready(vec![7; 16])), 16, "a")
+                .is_empty()
+        );
+        assert_eq!(
+            cache.lookup(key(1), &Texels::ready(vec![7; 16])),
+            Some((&"a", 16))
+        );
+        assert_eq!(cache.lookup(key(1), &Texels::ready(vec![8; 16])), None);
+        // No source at all: returned unretained, charging
+        // neither the cap nor a promotion.
+        assert_eq!(cache.insert(key(2), 16, None, 16, "b"), vec!["b"]);
+        assert_eq!(cache.bytes(), 16);
+        assert_eq!(cache.promotions(), 1);
+    }
+
+    #[test]
+    fn an_eviction_charges_once_however_often_it_repeats() {
+        // The same decode evicted twice before either
+        // miss is charged: each eviction charges once,
+        // and a third miss is new again, not a third
+        // charge against two evictions.
+        let mut cache = TextureCache::new(32);
+        let source = |id: u64| Texels::lazy_with_id(id, move || vec![id as u8; 16]);
+        cache.insert(key(1), 16, Some(source(1)), 16, 1);
+        cache.insert(key(2), 16, Some(source(2)), 16, 2);
+        cache.begin_chain();
+        cache.insert(key(3), 16, Some(source(3)), 16, 3);
+        // Key 1 evicted once. Reinsert it uncharged, then
+        // cycle the others out until it evicts again.
+        cache.begin_chain();
+        cache.insert(key(1), 16, Some(source(1)), 16, 1);
+        cache.begin_chain();
+        cache.insert(key(4), 16, Some(source(4)), 16, 4);
+        cache.begin_chain();
+        cache.insert(key(5), 16, Some(source(5)), 16, 5);
+        assert_eq!(cache.lookup(key(1), &source(1)), None);
+        cache.note_miss(key(1), &source(1));
+        cache.note_miss(key(1), &source(1));
+        cache.note_miss(key(1), &source(1));
+        let reasons = cache.miss_reasons();
+        assert_eq!(reasons.evicted, 2, "one charge per eviction");
+        assert_eq!(reasons.never_seen, 1);
+    }
+
+    #[test]
+    fn the_evicted_ring_forgets_past_its_bound() {
+        // More evictions than the ring holds: the oldest
+        // is forgotten and its miss reads as new, the
+        // newest still charges as evicted, and charging
+        // it does not resurrect the forgotten one when
+        // the ring drops further entries.
+        let mut cache = TextureCache::new(16);
+        let total = EVICTED_RING_CAP as u64 + 2;
+        for id in 1..=total {
+            cache.begin_chain();
+            let source = Texels::lazy_with_id(id, move || vec![id as u8; 16]);
+            cache.insert(key(id), 16, Some(source), 16, id);
+        }
+        let forgotten = Texels::lazy_with_id(1, || vec![1; 16]);
+        cache.note_miss(key(1), &forgotten);
+        assert_eq!(cache.miss_reasons().never_seen, 1);
+        assert_eq!(cache.miss_reasons().evicted, 0);
+        let newest = total - 1;
+        let source = Texels::lazy_with_id(newest, move || vec![newest as u8; 16]);
+        cache.note_miss(key(newest), &source);
+        assert_eq!(cache.miss_reasons().evicted, 1);
+        cache.note_miss(key(newest), &source);
+        assert_eq!(cache.miss_reasons().evicted, 1, "charged once");
     }
 
     #[test]
