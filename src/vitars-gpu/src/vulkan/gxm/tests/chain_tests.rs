@@ -1066,6 +1066,140 @@ fn mixed_mid_plane_intersection_copies_only_its_texels() {
     .is_none());
 }
 
+#[test]
+fn logged_depth_overlap_chain_is_exact() {
+    // The logged chain at its own addresses and extents,
+    // not shrunk: the raw64 surface at 0x8ac5fec0 ends
+    // where the tiled D16 plane at 0x8ae9dac0 begins
+    // (720x408 at eight bytes, zls 0x025550fd: D16,
+    // tiled, 1024-sample stride, FORCE_STORE), and the
+    // plane's two bytes a sample end at 0x8b09dac0. The
+    // reader binds all four descriptors the refusal
+    // named: the word view four bytes into the raw64
+    // surface, whose last texel is the plane's first two
+    // samples; the U8 view of the 0x8b2108c0 surface
+    // past the plane's end; the U16 view of the plane
+    // whole; and the view standing exactly where the
+    // plane ends. Priced at four bytes a sample the
+    // plane claimed the last three, and with no mixed
+    // reconstruction the first refused the chain whole.
+    let colour = |addr: u32,
+                  width: u32,
+                  height: u32,
+                  stride_px: u32,
+                  format: u32,
+                  gamma: bool,
+                  depth_addr: u32,
+                  zls_control: u32| {
+        let mut pass = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        let target = pass.target.as_mut().expect("target");
+        target.data_addr = addr;
+        target.width = width;
+        target.height = height;
+        target.stride_px = stride_px;
+        target.format = format;
+        target.gamma = gamma;
+        pass.depth_addr = depth_addr;
+        pass.stencil_addr = 0;
+        pass.zls_control = zls_control;
+        pass
+    };
+    let mut depth_only = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    depth_only.target = None;
+    depth_only.depth_addr = 0x8ae9_dac0;
+    depth_only.stencil_addr = 0;
+    depth_only.depth_extent = Some((1024, 1024));
+    depth_only.zls_control = 0x0255_50fd;
+    let bound = |addr: u32,
+                 width: u32,
+                 height: u32,
+                 base_format: u32,
+                 swizzle: u32,
+                 row_bytes: u32,
+                 texel: TexelSeam| {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = width;
+        tex.height = height;
+        tex.faces = 1;
+        tex.levels = 1;
+        tex.base_format = base_format;
+        tex.swizzle = swizzle;
+        tex.row_bytes = row_bytes;
+        tex.texel = texel;
+        tex.gamma = false;
+        tex.guest_bytes_unwritten = true;
+        tex.mip_filter = 0;
+        tex.compressed = None;
+        tex.planar_yuv = None;
+        tex.raw = None;
+        tex.rgba = Texels::ready(vec![
+            0;
+            width as usize * height as usize * texel.bytes_per_texel()
+        ]);
+        bound
+    };
+    let mut reader = scene(vec![
+        bound(
+            0x8ac5_fec4,
+            1440,
+            408,
+            0x0d,
+            0,
+            5760,
+            TexelSeam::Rgba16Float,
+        ),
+        bound(0x8b21_08c0, 360, 204, 0x00, 0x1000, 360, TexelSeam::Rgba8),
+        bound(
+            0x8ae9_dac0,
+            1024,
+            1024,
+            0x09,
+            0,
+            2048,
+            TexelSeam::Rgba8,
+        ),
+        bound(
+            0x8b09_dac0,
+            720,
+            408,
+            0x12,
+            0x1000,
+            2880,
+            TexelSeam::Rgba16Float,
+        ),
+    ]);
+    {
+        let target = reader.target.as_mut().expect("target");
+        target.data_addr = 0x8a7c_0000;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+        target.format = 0x4100_0000;
+    }
+    reader.depth_addr = 0x8a8d_ee00;
+    reader.stencil_addr = 0;
+    reader.zls_control = 0x0136_60b7;
+    let chain = [
+        colour(
+            0x8ac5_fec0,
+            720,
+            408,
+            720,
+            0x1100_0000,
+            true,
+            0x8a8d_ee00,
+            0x0136_60b5,
+        ),
+        colour(0x8aa0_9e00, 720, 408, 736, 0x0100_0000, false, 0, 0),
+        colour(0x8b21_08c0, 360, 204, 360, 0x8080_0000, false, 0, 0),
+        depth_only,
+        reader,
+    ];
+    assert_eq!(chain_shape(&chain), Ok(()));
+}
+
 /// The shrunk phone chain on the device, in a byte
 /// spelling whose pixels name their source: a green
 /// colour surface 16x4 at 0x1000 (64-byte rows, ending
