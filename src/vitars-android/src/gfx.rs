@@ -754,7 +754,7 @@ impl Gfx {
                     scene_builder: RenderSceneBuilder::new(),
                     ineligible_logged: HashSet::new(),
                     scenes_logged: false,
-                    present_shape_logged: None,
+                    present_shape_log: PresentShapeLog::default(),
                     drawn_logged: false,
                     malformed_logged: false,
                     pending_error: None,
@@ -1162,6 +1162,34 @@ impl Gfx {
     }
 }
 
+/// Present-shape signatures kept silent after logging.
+const PRESENT_SHAPE_LOG_CAPACITY: usize = 16;
+
+/// Bounded ring of recently logged present-shape signatures.
+/// Remembering only the last shape re-logged every frame when
+/// two shapes alternated; a signature in the ring stays silent
+/// until newer distinct shapes evict it, then it logs again.
+#[derive(Default)]
+struct PresentShapeLog {
+    signatures: [Option<u64>; PRESENT_SHAPE_LOG_CAPACITY],
+    next: usize,
+}
+
+impl PresentShapeLog {
+    /// True when `signature` is new to the ring and its shape
+    /// should log; recording it evicts the oldest signature
+    /// once the ring is full. A repeat records nothing, so
+    /// eviction stays oldest-logged first.
+    fn record_if_new(&mut self, signature: u64) -> bool {
+        if self.signatures.contains(&Some(signature)) {
+            return false;
+        }
+        self.signatures[self.next] = Some(signature);
+        self.next = (self.next + 1) % PRESENT_SHAPE_LOG_CAPACITY;
+        true
+    }
+}
+
 /// The direct Vulkan backend in the frame loop. A CPU frame and a fresh
 /// guest GXM frame both present as a textured quad at the scaling rect.
 /// A fresh frame draws on Vulkan pipelines when every scene is
@@ -1237,9 +1265,10 @@ pub(crate) struct VulkanGfx {
     /// a title that never qualifies cannot fill the log per frame.
     ineligible_logged: HashSet<IneligibleReason>,
     scenes_logged: bool,
-    /// Last present shape logged, so a black frame names
-    /// its path and targets once per distinct shape.
-    present_shape_logged: Option<u64>,
+    /// Recent present shapes logged, so alternating shapes
+    /// do not re-log every frame and a black frame names
+    /// its path and targets once per recent shape.
+    present_shape_log: PresentShapeLog,
     drawn_logged: bool,
     malformed_logged: bool,
     pending_error: Option<String>,
@@ -1549,8 +1578,8 @@ impl VulkanGfx {
         Ok(true)
     }
 
-    /// One line per distinct present shape, shared by the
-    /// synchronous and pipelined presents.
+    /// One line per present shape not recently logged,
+    /// shared by the synchronous and pipelined presents.
     fn log_present_shape(
         &mut self,
         scenes: &[Scene],
@@ -1558,7 +1587,7 @@ impl VulkanGfx {
         path: FramePath,
         cpu_arrived: bool,
     ) {
-        // One line per distinct present shape: which
+        // One line per shape outside the recent ring: which
         // path presents, at what display extent, and
         // every scene target it draws - the readings
         // that separate a black intermediate presented
@@ -1572,7 +1601,7 @@ impl VulkanGfx {
         // surface, which the target list alone cannot.
         // Cheap signature first: formatting the shape
         // every fresh present cost unaccounted present
-        // time; only a changed signature formats it.
+        // time; only a signature new to the ring formats it.
         let mut sig = 0xcbf29ce484222325u64;
         let mut mix = |v: u64| {
             sig ^= v;
@@ -1638,7 +1667,7 @@ impl VulkanGfx {
                 }
             }
         }
-        if self.present_shape_logged != Some(sig) {
+        if self.present_shape_log.record_if_new(sig) {
         let final_detail = scenes.last().map(|scene| {
             let mut blends: Vec<String> = Vec::new();
             let mut bindings: Vec<String> = Vec::new();
@@ -1760,7 +1789,6 @@ impl VulkanGfx {
             final_detail.unwrap_or_default()
         );
         tracing::info!(target: "vitars::gxm", "{shape}");
-        self.present_shape_logged = Some(sig);
         }
     }
 
@@ -3343,6 +3371,44 @@ mod tests {
             backend_choice(true, Some(false)), BackendChoice::WgpuFallback
         );
         assert_eq!(backend_choice(true, None), BackendChoice::Wgpu);
+    }
+
+    #[test]
+    fn alternating_present_shapes_log_once_each() {
+        // A B A B: remembering only the last shape logged
+        // all four presents; the ring logs the first two.
+        let mut log = PresentShapeLog::default();
+        let logged: Vec<bool> = [1, 2, 1, 2]
+            .into_iter()
+            .map(|signature| log.record_if_new(signature))
+            .collect();
+        assert_eq!(logged, [true, true, false, false]);
+    }
+
+    #[test]
+    fn a_new_present_shape_after_alternation_still_logs() {
+        let mut log = PresentShapeLog::default();
+        let logged: Vec<bool> = [1, 2, 1, 3, 2, 3]
+            .into_iter()
+            .map(|signature| log.record_if_new(signature))
+            .collect();
+        assert_eq!(logged, [true, true, false, true, false, false]);
+    }
+
+    #[test]
+    fn oldest_present_shape_relogs_after_sixteen_newer_shapes() {
+        // Fill the ring, then one newer shape evicts the
+        // oldest: it logs again, while the shape that
+        // evicted it stays silent. Signature zero is a
+        // real signature, not an empty slot.
+        let mut log = PresentShapeLog::default();
+        for signature in 0..PRESENT_SHAPE_LOG_CAPACITY as u64 {
+            assert!(log.record_if_new(signature), "signature {signature}");
+        }
+        assert!(!log.record_if_new(0));
+        assert!(log.record_if_new(PRESENT_SHAPE_LOG_CAPACITY as u64));
+        assert!(!log.record_if_new(PRESENT_SHAPE_LOG_CAPACITY as u64));
+        assert!(log.record_if_new(0));
     }
 
     #[test]
