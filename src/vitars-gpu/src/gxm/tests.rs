@@ -4,6 +4,36 @@
 
 use super::*;
 
+/// Every `SceGxmTextureAddrMode` as a wgpu address mode. Mode 3,
+/// MIRROR_CLAMP, is the one wgpu cannot spell - WebGPU has no
+/// mirror-clamp, where the Vulkan chain uses `MIRROR_CLAMP_TO_EDGE`
+/// exactly - so it takes MirrorRepeat, which agrees with mirror-clamp
+/// over the whole first mirrored band [-1, 2] and diverges only past
+/// it. Pinning the whole table keeps that substitution a decision on
+/// record rather than a shared match arm nobody can tell from MIRROR.
+#[cfg(test)]
+mod addr_mode_mapping_tests {
+    use super::gxm_addr_mode;
+    use wgpu::AddressMode as A;
+
+    #[test]
+    fn the_addr_modes_are_the_guest_order_with_mirror_clamp_substituted() {
+        let table = [
+            (0, A::Repeat),       // REPEAT
+            (1, A::MirrorRepeat), // MIRROR
+            (2, A::ClampToEdge),  // CLAMP
+            (3, A::MirrorRepeat), // MIRROR_CLAMP, substituted - see above
+            (4, A::Repeat),       // REPEAT_IGNORE_BORDER
+            (5, A::ClampToEdge),  // border clamps
+            (6, A::ClampToEdge),
+            (7, A::ClampToEdge),
+        ];
+        for (mode, want) in table {
+            assert_eq!(gxm_addr_mode(mode), want, "mode {mode}");
+        }
+    }
+}
+
 /// The guest's stencil enums reach the pipeline unchanged in meaning. A HUD's whole shape
 /// is a `NEVER` quad whose FAIL op REPLACEs a bit and an `EQUAL` fill that tests it; a
 /// misplaced func field or op table draws every masked quad whole.

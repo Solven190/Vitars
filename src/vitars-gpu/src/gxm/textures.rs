@@ -129,9 +129,21 @@ impl SamplerDim {
 /// (a border colour we do not model); their EDGE behaviour is the clamp, which is what
 /// matters for the coordinates a shader actually produces. Mapping them to clamp is the
 /// closest available behaviour, and far closer than the repeat they used to get.
+///
+/// MIRROR_CLAMP (3) has no wgpu spelling at all: `wgpu::AddressMode` is
+/// WebGPU's four - clamp, repeat, mirror-repeat, clamp-to-border - where
+/// the Vulkan chain spells the same guest mode exactly as
+/// `MIRROR_CLAMP_TO_EDGE` (mirror once, then clamp). MirrorRepeat is the
+/// closest available: it agrees with mirror-clamp for every coordinate in
+/// [-1, 2], the whole first mirrored band either side, and diverges only
+/// past it, where mirror-clamp pins the edge texel and mirror-repeat
+/// keeps mirroring. ClampToEdge would instead be wrong throughout that
+/// first band, which is where a slightly-outside coordinate actually lands.
 pub(super) fn gxm_addr_mode(mode: u32) -> wgpu::AddressMode {
     match mode {
-        1 | 3 => wgpu::AddressMode::MirrorRepeat, // MIRROR, MIRROR_CLAMP
+        1 => wgpu::AddressMode::MirrorRepeat, // MIRROR
+        // MIRROR_CLAMP: no wgpu spelling - see above.
+        3 => wgpu::AddressMode::MirrorRepeat,
         2 | 5..=7 => wgpu::AddressMode::ClampToEdge, // CLAMP + the three border clamps
         _ => wgpu::AddressMode::Repeat,          // REPEAT, REPEAT_IGNORE_BORDER
     }
