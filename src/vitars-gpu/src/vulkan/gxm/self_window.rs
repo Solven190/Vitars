@@ -174,12 +174,7 @@ pub(super) struct DrawnRects {
 
 impl DrawnRects {
     pub(super) fn push_draw(&mut self, draw: &GxmDraw, width: u32, height: u32) {
-        if draw_is_effective(draw)
-            && !draw
-                .region_clip
-                .rect_in(width, height)
-                .is_some_and(|(_, _, w, h)| w == 0 || h == 0)
-        {
+        if draw_rasterises_in(draw, width, height) {
             self.rects.push(viewport_pixel_rect(draw, width, height));
         }
     }

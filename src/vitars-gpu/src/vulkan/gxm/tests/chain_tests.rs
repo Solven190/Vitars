@@ -3416,3 +3416,333 @@ fn store_window_detail_classifies_and_names_values() {
     let (_, detail) = store_window_detail(&[], &[spec(16)]);
     assert!(detail.contains("union none span 0"), "{detail}");
 }
+
+/// A draw assembling or clipping to nothing samples,
+/// reads and stores nothing, so no sibling judgement may
+/// refuse the chain for its binding or window: the shape
+/// judgement, substitution and the memory-window overlap
+/// all skip it exactly as planning does. The same binding
+/// or window on a draw that rasterises still refuses, and
+/// an unknown primitive stays effective, judged whole.
+#[test]
+fn non_rasterising_draws_judge_no_binding_or_window() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    writer.target.as_mut().expect("target").data_addr = 0x2000;
+    // A descriptor claiming the writer at a pitch no
+    // spelling covers: judged, it refuses whole.
+    let inexact = || {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x2000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.row_bytes = 64;
+        tex.rgba = Texels::ready([0u8, 255, 0, 255].repeat(8 * 4));
+        bound
+    };
+    let partial = |mut d: GxmDraw| {
+        d.gxp.as_mut().expect("gxp").index_count = 2;
+        d
+    };
+    let clip_all = |mut d: GxmDraw| {
+        d.region_clip = RegionClip {
+            mode: RegionClip::ALL,
+            rect: [0; 4],
+        };
+        d
+    };
+    let clip_zero = |mut d: GxmDraw| {
+        d.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [8, 0, 7, 3],
+        };
+        d
+    };
+    let reader = |draws: Vec<GxmDraw>| {
+        let mut reader = scene(draws);
+        reader.target.as_mut().expect("target").data_addr = 0x3000;
+        reader
+    };
+    let green = || draw([0.0, 1.0, 0.0, 1.0]);
+    for variant in [
+        partial(inexact()),
+        clip_all(inexact()),
+        clip_zero(inexact()),
+    ] {
+        let chain = [writer.clone(), reader(vec![variant, green()])];
+        assert_eq!(chain_shape(&chain), Ok(()), "no binding judged");
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &chain, blue, 32)
+                .expect("non-rasterising binding chain"),
+        );
+        assert_eq!(targets.len(), 2);
+        assert!(
+            targets[1]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 255, 0, 255]),
+            "the rasterising draw paints green whole"
+        );
+    }
+    // A memory window over the writer in a draw that
+    // rasterises nothing reads no rendered bytes.
+    let windowed = || {
+        let mut d = draw([0.0, 1.0, 0.0, 1.0]);
+        d.gxp.as_mut().expect("gxp").mem_windows =
+            vec![(0x2000, Arc::from(vec![0u8; 32].as_slice()))];
+        d
+    };
+    for variant in [
+        partial(windowed()),
+        clip_all(windowed()),
+        clip_zero(windowed()),
+    ] {
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(
+                    &device,
+                    &[writer.clone(), reader(vec![variant, green()])],
+                    blue,
+                    32,
+                )
+                .expect("non-rasterising window chain"),
+        );
+        assert!(
+            targets[1]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [0, 255, 0, 255]),
+            "the rasterising draw paints green whole"
+        );
+    }
+    // Guards: the same binding and window on a draw that
+    // rasterises refuse whole, as does an unknown
+    // primitive, whose assembly is not guessed away.
+    let mut unknown = inexact();
+    unknown.gxp.as_mut().expect("gxp").primitive = 0x2000_0000;
+    unknown.gxp.as_mut().expect("gxp").index_count = 2;
+    for (draws, reason) in [
+        (vec![inexact(), green()], IneligibleReason::Texture),
+        (vec![windowed(), green()], IneligibleReason::MemoryWindow),
+        (vec![unknown, green()], IneligibleReason::Texture),
+    ] {
+        assert_eq!(
+            renderer
+                .draw_chain(&device, &[writer.clone(), reader(draws)], blue, 32)
+                .expect("guard chain"),
+            GxmChainOutcome::Ineligible(reason),
+            "a rasterising draw is judged whole"
+        );
+    }
+    // Substitution alone: a non-rasterising binding is
+    // not touched, and a non-rasterising window over a
+    // raw64 surface is not filled where a rasterising
+    // window in the same scene is.
+    let mut slot = LiveColour::new(TargetSurface {
+        addr: 0x2000,
+        width: 8,
+        height: 4,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
+    });
+    slot.cpu = Some(Arc::from([255u8, 0, 0, 255].repeat(8 * 4).as_slice()));
+    let skipped_scene = reader(vec![partial(inexact()), green()]);
+    let (scene_out, direct) = substitute_rendered(
+        &skipped_scene,
+        &mut [slot],
+        &mut RetainedTargets::new(),
+        &|_| panic!("no materialisation for a skipped binding"),
+        &mut |_| false,
+        ConvertSupport::default(),
+    )
+    .expect("substitution skips the binding");
+    assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
+    assert!(direct.is_empty());
+    let mut raw_slot = LiveColour::new(TargetSurface {
+        addr: 0x2000,
+        width: 8,
+        height: 4,
+        stride_px: 8,
+        format: 0x1100_0000,
+        gamma: false,
+    });
+    raw_slot.cpu = Some(Arc::from(vec![0x5au8; 8 * 4 * 8].as_slice()));
+    let window_scene = reader(vec![windowed(), partial(windowed())]);
+    let (scene_out, _) = substitute_rendered(
+        &window_scene,
+        &mut [raw_slot],
+        &mut RetainedTargets::new(),
+        &|_| panic!("cpu bytes already stand"),
+        &mut |_| false,
+        ConvertSupport::default(),
+    )
+    .expect("window fill substitution");
+    let windows: Vec<&[u8]> = scene_out
+        .draws
+        .iter()
+        .map(|d| &*d.gxp.as_ref().expect("gxp").mem_windows[0].1)
+        .collect();
+    assert!(
+        windows[0].iter().all(|byte| *byte == 0x5a),
+        "the rasterising window fills from the surface"
+    );
+    assert!(
+        windows[1].iter().all(|byte| *byte == 0),
+        "the non-rasterising window keeps its captured bytes"
+    );
+}
+
+/// A later draw that rasterises nothing retains no depth
+/// and reads no colour clear: a dead depth-only writer
+/// whose only plane reader is such a draw skips exact,
+/// and a no-effective colour pass whose only reader is
+/// clipped away skips instead of drawing its clear. A
+/// rasterising reader still retains and reads whole.
+#[test]
+fn non_rasterising_readers_retain_and_read_nothing() {
+    let device = match Device::open() {
+        Ok(device) => device,
+        Err(VulkanError::LoaderUnavailable(why)) => {
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+            return;
+        }
+        Err(VulkanError::NoGraphicsDevice) => {
+            eprintln!("Vulkan present but no graphics device - skipping");
+            return;
+        }
+        Err(other) => panic!("Vulkan device open failed: {other}"),
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    // Dead depth-only writer: no store, and a draw
+    // planning refuses, so retaining it refuses whole.
+    let mut writer = scene(vec![textured_draw(99, 0.0, 1.0)]);
+    writer.target = None;
+    writer.depth_addr = 0x4000;
+    writer.stencil_addr = 0x5000;
+    writer.depth_extent = Some((8, 4));
+    writer.zls_control = 0x0006_6000;
+    let plane = || {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x4000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        tex.guest_bytes_unwritten = true;
+        tex.base_format = 0x12;
+        tex.row_bytes = 32;
+        bound
+    };
+    let partial = |mut d: GxmDraw| {
+        d.gxp.as_mut().expect("gxp").index_count = 2;
+        d
+    };
+    let clip_all = |mut d: GxmDraw| {
+        d.region_clip = RegionClip {
+            mode: RegionClip::ALL,
+            rect: [0; 4],
+        };
+        d
+    };
+    let clip_zero = |mut d: GxmDraw| {
+        d.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [8, 0, 7, 3],
+        };
+        d
+    };
+    let reader = |draws: Vec<GxmDraw>| {
+        let mut reader = scene(draws);
+        reader.target.as_mut().expect("target").data_addr = 0x3000;
+        reader
+    };
+    let red = || draw([1.0, 0.0, 0.0, 1.0]);
+    for variant in [partial(plane()), clip_all(plane()), clip_zero(plane())] {
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(
+                    &device,
+                    &[writer.clone(), reader(vec![variant, red()])],
+                    blue,
+                    32,
+                )
+                .expect("dead writer, non-rasterising plane reader"),
+        );
+        assert_eq!(targets.len(), 1, "only the colour pass returns a target");
+        assert!(
+            targets[0]
+                .rgba
+                .chunks_exact(4)
+                .all(|t| t == [255, 0, 0, 255]),
+            "the rasterising draw paints red whole"
+        );
+    }
+    // Guard: a rasterising plane reader retains the
+    // writer, and its refusal stands.
+    assert_eq!(
+        renderer
+            .draw_chain(&device, &[writer, reader(vec![plane(), red()])], blue, 32)
+            .expect("retained writer chain"),
+        GxmChainOutcome::Ineligible(IneligibleReason::SamplerState),
+        "a rasterising plane reader retains the writer"
+    );
+    // The colour clear a no-effective pass owes is read
+    // only by a draw that rasterises.
+    let mut clear_writer = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    clear_writer.draws[0].gxp.as_mut().expect("gxp").index_count = 0;
+    clear_writer.target.as_mut().expect("target").data_addr = 0x2000;
+    let exact = || {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x2000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.rgba = Texels::ready([0u8, 255, 0, 255].repeat(8 * 4));
+        tex.row_bytes = 32;
+        bound
+    };
+    for variant in [partial(exact()), clip_all(exact()), clip_zero(exact())] {
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(
+                    &device,
+                    &[clear_writer.clone(), reader(vec![variant, red()])],
+                    blue,
+                    32,
+                )
+                .expect("clear writer, non-rasterising reader"),
+        );
+        assert_eq!(targets.len(), 1, "the unread clear pass skips");
+        assert_eq!(texel(&targets[0].rgba, 0, 0), [255, 0, 0, 255]);
+    }
+    // Guard: a rasterising reader draws the clear pass.
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(
+                &device,
+                &[clear_writer, reader(vec![exact(), red()])],
+                blue,
+                32,
+            )
+            .expect("clear writer, rasterising reader"),
+    );
+    assert_eq!(targets.len(), 2, "the read clear pass draws");
+    assert_eq!(texel(&targets[1].rgba, 0, 0), [255, 0, 0, 255]);
+}

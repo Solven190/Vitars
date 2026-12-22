@@ -248,13 +248,8 @@ impl GxmSceneRenderer {
         // The fixed-function count is zero for every shader draw in
         // the live builder, so the GXP count is the draw's own when
         // a shader pair is present.
-        let skipped = |draw: &GxmDraw| {
-            !draw_is_effective(draw)
-                || draw
-                    .region_clip
-                    .rect_in(target.width, target.height)
-                    .is_some_and(|(_, _, w, h)| w == 0 || h == 0)
-        };
+        let skipped =
+            |draw: &GxmDraw| !draw_rasterises_in(draw, target.width, target.height);
         let draws_anything = !scene.draws.iter().all(&skipped);
         // The attachments' sample count. A scene that draws
         // nothing is exactly its clear at any count, so it

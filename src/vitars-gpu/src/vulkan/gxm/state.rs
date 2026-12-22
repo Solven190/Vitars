@@ -2961,6 +2961,7 @@ pub(super) fn retain_depth_flags(scenes: &[RenderScene]) -> Vec<bool> {
         for bound in scene
             .draws
             .iter()
+            .filter(|draw| draw_rasterises(scene, draw))
             .filter_map(|draw| draw.gxp.as_ref())
             .flat_map(|gxp| gxp.textures.iter().chain(gxp.vertex_textures.iter()))
         {

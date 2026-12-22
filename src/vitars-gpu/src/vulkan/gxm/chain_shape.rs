@@ -41,17 +41,54 @@ pub(super) fn draw_is_effective(draw: &GxmDraw) -> bool {
     effective_index_count(draw) != 0 && whole_index_count(draw) != Some(0)
 }
 
+/// Whether `draw` rasterises into a `width` x `height`
+/// target: a whole primitive to assemble and a region
+/// clip with area there. A draw that does not samples,
+/// reads and stores nothing, so no judgement may refuse
+/// a chain for its bindings or windows; an unknown
+/// primitive or a draw with no shader pair stays
+/// effective, as [`draw_is_effective`] spells it.
+pub(super) fn draw_rasterises_in(draw: &GxmDraw, width: u32, height: u32) -> bool {
+    draw_is_effective(draw)
+        && !draw
+            .region_clip
+            .rect_in(width, height)
+            .is_some_and(|(_, _, w, h)| w == 0 || h == 0)
+}
+
+/// The extent `scene` rasterises at: its colour
+/// target's, else a depth-only pass's stated depth
+/// extent. `None` where neither states one.
+pub(super) fn raster_extent(scene: &RenderScene) -> Option<(u32, u32)> {
+    match scene.target.as_ref() {
+        Some(target) => Some((target.width, target.height)),
+        None => depth_only_extent(scene),
+    }
+}
+
+/// Whether `draw` rasterises in `scene`, at the extent
+/// the scene states. An extentless unnamed scene states
+/// no clip area to judge, so only a partial primitive
+/// or a clip-all draw rasterises nothing there.
+pub(super) fn draw_rasterises(scene: &RenderScene, draw: &GxmDraw) -> bool {
+    match raster_extent(scene) {
+        Some((width, height)) => draw_rasterises_in(draw, width, height),
+        None => {
+            draw_is_effective(draw)
+                && draw.region_clip.mode & 0xC000_0000
+                    != vitars_platform::gpu::RegionClip::ALL
+        }
+    }
+}
+
 /// Whether any draw in `scene` rasterises into a `width` x `height`
 /// target: a scene with none is exactly its clear, which this
 /// renderer never presents or writes back as a drawn target.
 pub(super) fn scene_draws_anything(scene: &RenderScene, width: u32, height: u32) -> bool {
-    scene.draws.iter().any(|draw| {
-        draw_is_effective(draw)
-            && !draw
-                .region_clip
-                .rect_in(width, height)
-                .is_some_and(|(_, _, w, h)| w == 0 || h == 0)
-    })
+    scene
+        .draws
+        .iter()
+        .any(|draw| draw_rasterises_in(draw, width, height))
 }
 
 /// What one pass contributes to a chain. A pass with no
@@ -102,18 +139,12 @@ fn depth_store_acts(scene: &RenderScene) -> bool {
         && crate::gpu_state::zls_on()
 }
 
-/// Whether any draw in `scene` would rasterise: a whole
-/// primitive to assemble and a region clip with area in the target
-/// it names, or any clip but clip-all where it names none.
+/// Whether any draw in `scene` would rasterise, at the
+/// extent the scene states: a whole primitive to
+/// assemble and a region clip with area there, or any
+/// clip but clip-all where it states none.
 pub(super) fn scene_has_effective_draw(scene: &RenderScene) -> bool {
-    match scene.target.as_ref() {
-        Some(target) => scene_draws_anything(scene, target.width, target.height),
-        None => scene.draws.iter().any(|draw| {
-            draw_is_effective(draw)
-                && draw.region_clip.mode & 0xC000_0000
-                    != vitars_platform::gpu::RegionClip::ALL
-        }),
-    }
+    scene.draws.iter().any(|draw| draw_rasterises(scene, draw))
 }
 
 /// The depth extent a depth-only pass rasterises at,
@@ -170,7 +201,7 @@ pub(super) fn chain_pass(scene: &RenderScene, retain_depth: bool, colour_read: b
                 // windows: a capture that missed the
                 // window does not make the guest write
                 // skippable.
-                draw_is_effective(draw)
+                draw_rasterises(scene, draw)
                     && draw.gxp.as_ref().is_some_and(|gxp| {
                         !gxp.frag_store_windows.is_empty()
                             || !vitars_shader::store_windows_for_fragment_blob(&gxp.fprog)
@@ -239,7 +270,7 @@ pub(super) fn colour_read_flags(scenes: &[RenderScene]) -> Vec<bool> {
                     || later
                         .draws
                         .iter()
-                        .filter(|draw| draw_is_effective(draw))
+                        .filter(|draw| draw_rasterises(later, draw))
                         .any(|draw| {
                             let Some(gxp) = draw.gxp.as_ref() else {
                                 return false;
@@ -795,6 +826,9 @@ pub(super) fn chain_shape_counted(
                     break 'chain;
                 }
             }
+            if !draw_rasterises_in(draw, target.width, target.height) {
+                continue;
+            }
             let Some(gxp) = draw.gxp.as_ref() else {
                 drawn.push_draw(draw, target.width, target.height);
                 continue;
@@ -875,6 +909,7 @@ pub(super) fn chain_shape_counted(
         'windows: for window in scene
             .draws
             .iter()
+            .filter(|draw| draw_rasterises_in(draw, target.width, target.height))
             .filter_map(|draw| draw.gxp.as_ref())
             .flat_map(|gxp| gxp.mem_windows.iter().chain(gxp.frag_mem_windows.iter()))
         {
@@ -1374,7 +1409,7 @@ pub(super) fn dry_run_refusals(
                 let effective = scene
                     .draws
                     .iter()
-                    .filter(|draw| draw_is_effective(draw))
+                    .filter(|draw| draw_rasterises(scene, draw))
                     .count();
                 let target_key = scene
                     .target
@@ -1424,13 +1459,8 @@ pub(super) fn dry_run_refusals(
                 format!("scene {index} target [{}]", target_shape(target)),
             );
         }
-        let skipped = |draw: &GxmDraw| {
-            !draw_is_effective(draw)
-                || draw
-                    .region_clip
-                    .rect_in(target.width, target.height)
-                    .is_some_and(|(_, _, w, h)| w == 0 || h == 0)
-        };
+        let skipped =
+            |draw: &GxmDraw| !draw_rasterises_in(draw, target.width, target.height);
         if scene_draws_anything(scene, target.width, target.height) {
             let samples = if vitars_platform::gpu::raw64_color_format(target.format) {
                 Some(1)
@@ -2079,7 +2109,12 @@ pub(super) fn substitute_rendered<'a>(
     // take a substitution (or the inexact-overlay refusal):
     // a pass sampling nothing this frame rendered and no
     // retained surface is the scene as captured.
-    let touches = scene.draws.iter().filter_map(|draw| draw.gxp.as_ref()).any(|gxp| {
+    let touches = scene
+        .draws
+        .iter()
+        .filter(|draw| draw_rasterises(scene, draw))
+        .filter_map(|draw| draw.gxp.as_ref())
+        .any(|gxp| {
             gxp.mem_windows
                 .iter()
                 .chain(gxp.frag_mem_windows.iter())
@@ -2109,7 +2144,7 @@ pub(super) fn substitute_rendered<'a>(
                                 )
                             }))
                 })
-    });
+        });
     if !touches {
         return Ok((std::borrow::Cow::Borrowed(scene), Vec::new()));
     }
@@ -2169,6 +2204,9 @@ pub(super) fn substitute_rendered<'a>(
     let mut clone_needed = false;
     let mut drawn = DrawnRects::default();
     for (draw_index, draw) in scene.draws.iter().enumerate() {
+        if !draw_rasterises(scene, draw) {
+            continue;
+        }
         let Some(gxp) = draw.gxp.as_ref() else {
             if let Some(target) = scene.target.as_ref() {
                 drawn.push_draw(draw, target.width, target.height);
@@ -2674,8 +2712,20 @@ pub(super) fn substitute_rendered<'a>(
             ((*draw_at, *vertex_at, *binding_at), action)
         })
         .collect();
+    let extent = raster_extent(scene);
     let mut scene = scene.clone();
     for (draw_index, draw) in scene.draws.iter_mut().enumerate() {
+        let rasterises = match extent {
+            Some((width, height)) => draw_rasterises_in(draw, width, height),
+            None => {
+                draw_is_effective(draw)
+                    && draw.region_clip.mode & 0xC000_0000
+                        != vitars_platform::gpu::RegionClip::ALL
+            }
+        };
+        if !rasterises {
+            continue;
+        }
         let Some(gxp) = draw.gxp.as_mut() else {
             continue;
         };
