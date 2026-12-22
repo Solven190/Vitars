@@ -170,18 +170,43 @@ pub(super) fn self_window_spec(
 #[derive(Default)]
 pub(super) struct DrawnRects {
     rects: Vec<PixelRect>,
+    /// The union of the rects with area, as
+    /// `(left, top, right, bottom)`: a window it does
+    /// not cover no single rect covers, so the scan
+    /// below is skipped whole. A window it covers is
+    /// judged by the scan exactly as before.
+    union: Option<(f32, f32, f32, f32)>,
 }
 
 impl DrawnRects {
     pub(super) fn push_draw(&mut self, draw: &GxmDraw, width: u32, height: u32) {
         if draw_rasterises_in(draw, width, height) {
-            self.rects.push(viewport_pixel_rect(draw, width, height));
+            let rect = viewport_pixel_rect(draw, width, height);
+            if rect.2 > 0.0 && rect.3 > 0.0 {
+                let (right, bottom) = (rect.0 + rect.2, rect.1 + rect.3);
+                self.union = Some(match self.union {
+                    Some((left, top, held_right, held_bottom)) => (
+                        left.min(rect.0),
+                        top.min(rect.1),
+                        held_right.max(right),
+                        held_bottom.max(bottom),
+                    ),
+                    None => (rect.0, rect.1, right, bottom),
+                });
+            }
+            self.rects.push(rect);
         }
     }
 
     /// Whether any earlier draw's viewport covers part
     /// of the window.
     pub(super) fn wrote(&self, x: u32, y: u32, width: u32, height: u32) -> bool {
+        let Some((left, top, right, bottom)) = self.union else {
+            return false;
+        };
+        if !rect_covers_window((left, top, right - left, bottom - top), x, y, width, height) {
+            return false;
+        }
         self.rects
             .iter()
             .any(|rect| rect_covers_window(*rect, x, y, width, height))
@@ -221,20 +246,18 @@ pub(super) fn judge_self_window(
 }
 
 /// Whether converting the own attachment wins over any
-/// earlier answer for this binding, for the passes that
-/// judge before an earlier answer is known.
-pub(super) fn self_window_wins(
+/// earlier answer for a binding spelling `spec`, for
+/// the passes that judge before an earlier answer is
+/// known: what the pass wrote and what the reader
+/// covers, judged fresh a binding however the spelling
+/// was reached.
+fn spec_wins(
+    spec: ColourConvertSpec,
     texture: &GxmTexture,
     target: &RttTarget,
-    samples: u32,
-    kind: ColourKind,
-    cube_sampler: bool,
     drawn: &DrawnRects,
     reader: &GxmDraw,
 ) -> bool {
-    let Some(spec) = self_window_spec(texture, target, samples, kind, cube_sampler) else {
-        return false;
-    };
     let (x, y) = spec.src_offset;
     let written = drawn.wrote(x, y, texture.width, texture.height);
     let under = rect_covers_window(
@@ -245,4 +268,96 @@ pub(super) fn self_window_wins(
         texture.height,
     );
     self_wins(written, under, self_window_scene_start())
+}
+
+/// One chain's self-window spellings, judged once a
+/// binding set: the shape judgement and substitution
+/// ask every binding, and a set's draws share one
+/// textures Arc, so its identity with the stage and
+/// slot names the descriptor exactly. The target's
+/// address, extent, pitch, format and gamma and the
+/// sample count, kind and cube state name the other
+/// half of the spelling, so one set read against two
+/// targets, or in two stages or slots, is judged a
+/// spelling each. The Arc clone pins the identity for
+/// the chain, as the claimed memo pins its own. Only
+/// the spelling is held: whether it wins is the
+/// reader's own draw and the pass before it, and is
+/// judged fresh a binding.
+#[derive(Default)]
+pub(super) struct SelfWindowSpecCache {
+    // (textures Arc, vertex stage, slot, target address,
+    // width, height, stride, format, gamma, samples,
+    // kind, cube sampler) -> spelling.
+    specs: vitars_platform::fasthash::FxHashMap<
+        (
+            usize,
+            bool,
+            usize,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            bool,
+            u32,
+            u8,
+            bool,
+        ),
+        Option<ColourConvertSpec>,
+    >,
+    pins: Vec<Arc<[GxpTex]>>,
+}
+
+impl SelfWindowSpecCache {
+    /// Spellings judged so far, for the key tests.
+    #[cfg(test)]
+    pub(super) fn judged(&self) -> usize {
+        self.specs.len()
+    }
+
+    /// Whether the own attachment wins for slot `slot`
+    /// of `bound_textures`, spelling through the cache.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn wins(
+        &mut self,
+        bound_textures: &Arc<[GxpTex]>,
+        vertex: bool,
+        slot: usize,
+        target: &RttTarget,
+        samples: u32,
+        kind: ColourKind,
+        cube_sampler: bool,
+        drawn: &DrawnRects,
+        reader: &GxmDraw,
+    ) -> bool {
+        let texture = &bound_textures[slot].tex;
+        let key = (
+            Arc::as_ptr(bound_textures) as *const GxpTex as usize,
+            vertex,
+            slot,
+            target.data_addr,
+            target.width,
+            target.height,
+            target.stride_px,
+            target.format,
+            target.gamma,
+            samples,
+            kind as u8,
+            cube_sampler,
+        );
+        let spec = match self.specs.get(&key) {
+            Some(spec) => *spec,
+            None => {
+                let spec = self_window_spec(texture, target, samples, kind, cube_sampler);
+                self.pins.push(bound_textures.clone());
+                self.specs.insert(key, spec);
+                spec
+            }
+        };
+        let Some(spec) = spec else {
+            return false;
+        };
+        spec_wins(spec, texture, target, drawn, reader)
+    }
 }

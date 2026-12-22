@@ -665,16 +665,28 @@ const DRY_RUN_SHAPE_WORK: usize = 65_536;
 /// standing the guest passes would have left, so one
 /// log names every refusal family the first one masks;
 /// the first refusal is the verdict.
+#[cfg(test)]
 pub(super) fn chain_shape_counted(
     scenes: &[RenderScene],
     retain_depth: &[bool],
+) -> Result<ChainShapeStats, IneligibleReason> {
+    chain_shape_counted_with_specs(scenes, retain_depth, &mut SelfWindowSpecCache::default())
+}
+
+/// [`chain_shape_counted`] spelling self windows through
+/// the chain's cache, which substitution then reuses.
+pub(super) fn chain_shape_counted_with_specs(
+    scenes: &[RenderScene],
+    retain_depth: &[bool],
+    self_specs: &mut SelfWindowSpecCache,
 ) -> Result<ChainShapeStats, IneligibleReason> {
     if scenes.is_empty() {
         return Err(refuse_err(IneligibleReason::NoTarget));
     }
     let mut stats = ChainShapeStats::default();
     // (scene, textures Arc, vertex stage, slot) -> claimed.
-    let mut memo: HashMap<(usize, usize, bool, usize), bool> = HashMap::new();
+    let mut memo: vitars_platform::fasthash::FxHashMap<(usize, usize, bool, usize), bool> =
+        vitars_platform::fasthash::FxHashMap::default();
     let mut pins: Vec<Arc<[GxpTex]>> = Vec::new();
     // Which earlier surfaces still stand as their address's
     // colour, as `draw_chain` marks them: a depth store
@@ -834,6 +846,8 @@ pub(super) fn chain_shape_counted(
         // exactly. The Arc clone pins the identity for the
         // chain; a descriptor no draw shares simply misses.
         let mut drawn = DrawnRects::default();
+        let samples = scene_samples(target);
+        let kind = ColourKind::of(target);
         for draw in &scene.draws {
             if first.is_some() {
                 work += 1;
@@ -872,11 +886,13 @@ pub(super) fn chain_shape_counted(
                     // overlay could spell. The verdict
                     // varies by draw, so it stands outside
                     // the memo.
-                    if self_window_wins(
-                        &bound.tex,
+                    if self_specs.wins(
+                        bound_textures,
+                        vertex,
+                        slot,
                         target,
-                        scene_samples(target),
-                        ColourKind::of(target),
+                        samples,
+                        kind,
                         false,
                         &drawn,
                         draw,
@@ -2157,6 +2173,7 @@ fn note_materialisation(
 /// scene clones only where CPU bytes or a window fill
 /// replace captured state; a direct bind alone borrows it
 /// whole.
+#[cfg(test)]
 pub(super) fn substitute_rendered<'a>(
     scene: &'a RenderScene,
     live: &mut [LiveColour],
@@ -2166,6 +2183,33 @@ pub(super) fn substitute_rendered<'a>(
     support: ConvertSupport,
     writers: &[ByteWriter],
     plane_bytes: &dyn Fn(&PlaneWriter) -> Result<Option<PlaneBytes>, VulkanError>,
+) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds)> {
+    substitute_rendered_with_specs(
+        scene,
+        live,
+        retained,
+        materialize,
+        convert_ready,
+        support,
+        writers,
+        plane_bytes,
+        &mut SelfWindowSpecCache::default(),
+    )
+}
+
+/// [`substitute_rendered`] spelling self windows through
+/// the chain's cache, which the shape judgement filled.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn substitute_rendered_with_specs<'a>(
+    scene: &'a RenderScene,
+    live: &mut [LiveColour],
+    retained: &mut RetainedTargets,
+    materialize: &dyn Fn(ColourRef) -> Result<Arc<[u8]>, VulkanError>,
+    convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
+    support: ConvertSupport,
+    writers: &[ByteWriter],
+    plane_bytes: &dyn Fn(&PlaneWriter) -> Result<Option<PlaneBytes>, VulkanError>,
+    self_specs: &mut SelfWindowSpecCache,
 ) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds)> {
     // Standing surfaces in pass order, by live index.
     let standing: Vec<usize> = live
@@ -2242,6 +2286,26 @@ pub(super) fn substitute_rendered<'a>(
         Cpu(Texels),
         Leave,
     }
+    // The same verdict with the bind it pushes, held a
+    // binding set a scene: the standing and retained
+    // surfaces do not change during the scan (only CPU
+    // bytes fill in, which the first judgement already
+    // materialised), so identity (Arc, stage, slot)
+    // names the verdict exactly, failures included -
+    // the convert and overlay memos below hold successes
+    // alone, so a spelling neither answers was re-judged
+    // a draw. The self-window verdict varies by draw and
+    // stands outside this memo, judged before it a
+    // binding; a refusal returns whole and is never held.
+    #[derive(Clone)]
+    enum MemoAction {
+        Direct(SampleBind),
+        Cpu(Texels),
+        Leave,
+    }
+    let mut action_memo: vitars_platform::fasthash::FxHashMap<(usize, bool, usize), MemoAction> =
+        vitars_platform::fasthash::FxHashMap::default();
+    let mut action_pins: Vec<Arc<[GxpTex]>> = Vec::new();
     // One reconstruction per descriptor spelling a scene:
     // a lighting pass binding the same G-buffer surface in
     // many draws shares the one Texels handle, so neither
@@ -2251,7 +2315,8 @@ pub(super) fn substitute_rendered<'a>(
     // the descriptor fields alone key the result; the tag
     // separates a live overlay from a retained one.
     type OverlayKey = [u64; 11];
-    let mut overlay_memo: HashMap<OverlayKey, Texels> = HashMap::new();
+    let mut overlay_memo: vitars_platform::fasthash::FxHashMap<OverlayKey, Texels> =
+        vitars_platform::fasthash::FxHashMap::default();
     // Plane guest bytes crossed for this scene's mixed
     // reconstructions, by writer: a plane crosses at
     // most once a scene, however many bindings inject it.
@@ -2259,7 +2324,8 @@ pub(super) fn substitute_rendered<'a>(
     // Conversions memoise the same way: one spelling a
     // scene converts once however many draws bind it, and
     // planning dedupes the converted image by its sources.
-    let mut convert_memo: HashMap<OverlayKey, SampleBind> = HashMap::new();
+    let mut convert_memo: vitars_platform::fasthash::FxHashMap<OverlayKey, SampleBind> =
+        vitars_platform::fasthash::FxHashMap::default();
     let overlay_key = |retained: bool, tex: &GxmTexture| -> OverlayKey {
         [
             retained as u64,
@@ -2293,6 +2359,10 @@ pub(super) fn substitute_rendered<'a>(
     let mut actions: Vec<(usize, bool, usize, Action)> = Vec::new();
     let mut clone_needed = false;
     let mut drawn = DrawnRects::default();
+    let own = scene
+        .target
+        .as_ref()
+        .map(|target| (scene_samples(target), ColourKind::of(target)));
     for (draw_index, draw) in scene.draws.iter().enumerate() {
         if !draw_rasterises(scene, draw) {
             continue;
@@ -2326,12 +2396,14 @@ pub(super) fn substitute_rendered<'a>(
                 // no earlier answer substitutes for it,
                 // and the descriptor keeps the window
                 // geometry planning judges by.
-                if let Some(target) = scene.target.as_ref()
-                    && self_window_wins(
-                        tex,
+                if let (Some(target), Some((samples, kind))) = (scene.target.as_ref(), own)
+                    && self_specs.wins(
+                        bound_textures,
+                        vertex,
+                        binding_index,
                         target,
-                        scene_samples(target),
-                        ColourKind::of(target),
+                        samples,
+                        kind,
                         false,
                         &drawn,
                         draw,
@@ -2340,6 +2412,39 @@ pub(super) fn substitute_rendered<'a>(
                     direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
                     actions.push((draw_index, vertex, binding_index, Action::Leave));
                     continue;
+                }
+                let action_key = (
+                    Arc::as_ptr(bound_textures) as *const GxpTex as usize,
+                    vertex,
+                    binding_index,
+                );
+                match action_memo.get(&action_key) {
+                    Some(MemoAction::Direct(bind)) => {
+                        direct.push((draw_index, vertex, bound.unit as u32, bind.clone()));
+                        actions.push((draw_index, vertex, binding_index, Action::Direct));
+                        continue;
+                    }
+                    Some(MemoAction::Cpu(bytes)) => {
+                        clone_needed = true;
+                        direct.push((
+                            draw_index,
+                            vertex,
+                            bound.unit as u32,
+                            SampleBind::Earlier,
+                        ));
+                        actions.push((
+                            draw_index,
+                            vertex,
+                            binding_index,
+                            Action::Cpu(bytes.clone()),
+                        ));
+                        continue;
+                    }
+                    Some(MemoAction::Leave) => {
+                        actions.push((draw_index, vertex, binding_index, Action::Leave));
+                        continue;
+                    }
+                    None => action_pins.push(bound_textures.clone()),
                 }
                 // A depth or stencil plane descriptor is a
                 // colour sample only when it names a colour
@@ -2429,6 +2534,7 @@ pub(super) fn substitute_rendered<'a>(
                 if !mixed_cpu
                     && let Some(gpu) = direct_at
                 {
+                    action_memo.insert(action_key, MemoAction::Direct(SampleBind::Direct(gpu)));
                     direct.push((
                         draw_index,
                         vertex,
@@ -2449,6 +2555,7 @@ pub(super) fn substitute_rendered<'a>(
                         .get(&overlay_key(false, tex))
                         .or_else(|| convert_memo.get(&overlay_key(true, tex)))
                 {
+                    action_memo.insert(action_key, MemoAction::Direct(bind.clone()));
                     direct.push((draw_index, vertex, bound.unit as u32, bind.clone()));
                     actions.push((draw_index, vertex, binding_index, Action::Direct));
                     continue;
@@ -2474,10 +2581,26 @@ pub(super) fn substitute_rendered<'a>(
                     {
                         let bind = SampleBind::Convert(convert);
                         convert_memo.insert(overlay_key(false, tex), bind.clone());
+                        action_memo.insert(action_key, MemoAction::Direct(bind.clone()));
                         direct.push((draw_index, vertex, bound.unit as u32, bind));
                         actions.push((draw_index, vertex, binding_index, Action::Direct));
                         continue;
                     }
+                }
+                if let Some(bytes) = overlay_memo
+                    .get(&overlay_key(false, tex))
+                    .or_else(|| overlay_memo.get(&overlay_key(true, tex)))
+                {
+                    clone_needed = true;
+                    action_memo.insert(action_key, MemoAction::Cpu(bytes.clone()));
+                    direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
+                    actions.push((
+                        draw_index,
+                        vertex,
+                        binding_index,
+                        Action::Cpu(bytes.clone()),
+                    ));
+                    continue;
                 }
                 // The live surfaces overlay in pass order: a
                 // later pass overwrites its tight rows and
@@ -2596,6 +2719,9 @@ pub(super) fn substitute_rendered<'a>(
                 } else {
                     None
                 };
+                // The bind a retained direct or conversion
+                // pushes inside the match, for the memo.
+                let mut final_bind: Option<SampleBind> = None;
                 let action = match overlay {
                     Some(bytes) => {
                         let bytes = Texels::ready(bytes);
@@ -2727,6 +2853,7 @@ pub(super) fn substitute_rendered<'a>(
                                 .then_some(gpu)
                             })
                         {
+                            final_bind = Some(SampleBind::Direct(gpu));
                             direct.push((
                                 draw_index,
                                 vertex,
@@ -2769,6 +2896,7 @@ pub(super) fn substitute_rendered<'a>(
                             ) {
                                 let bind = SampleBind::Convert(convert);
                                 convert_memo.insert(overlay_key(true, tex), bind.clone());
+                                final_bind = Some(bind.clone());
                                 direct.push((draw_index, vertex, bound.unit as u32, bind));
                                 Action::Direct
                             } else {
@@ -2867,6 +2995,16 @@ pub(super) fn substitute_rendered<'a>(
                     }
                     None => Action::Leave,
                 };
+                action_memo.insert(
+                    action_key,
+                    match &action {
+                        Action::Direct => MemoAction::Direct(
+                            final_bind.expect("a direct verdict pushed its bind"),
+                        ),
+                        Action::Cpu(bytes) => MemoAction::Cpu(bytes.clone()),
+                        Action::Leave => MemoAction::Leave,
+                    },
+                );
                 if matches!(action, Action::Cpu(_)) {
                     clone_needed = true;
                     direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));

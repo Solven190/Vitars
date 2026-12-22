@@ -571,11 +571,15 @@ fn overlay_covers(
     })
 }
 
-/// The descriptor's tight rows, when its format is a byte
-/// space at all; a format reconstruction cannot honour is
-/// priced at its seam width, so a claim on its bytes is
-/// never understated.
-fn descriptor_rows(texture: &GxmTexture) -> Option<Vec<(u128, u128, u32)>> {
+/// The descriptor's tight-row shape - tight width and
+/// pitch - when its format is a byte space at all; a
+/// format reconstruction cannot honour is priced at its
+/// seam width, so a claim on its bytes is never
+/// understated. Rows are spelled a row at a time by
+/// [`descriptor_row`]: collecting them allocated a
+/// vector sized by the descriptor's height a judgement,
+/// and the judgements below walk them in order anyway.
+fn descriptor_row_shape(texture: &GxmTexture) -> Option<(u128, u128)> {
     if texture.width == 0
         || texture.height == 0
         || texture.height as usize > TARGET_SAMPLE_MAX_INTERVALS
@@ -588,15 +592,14 @@ fn descriptor_rows(texture: &GxmTexture) -> Option<Vec<(u128, u128, u32)>> {
     // The rows sit at the descriptor's own pitch, even a
     // pitch under the tight row: those are the bytes it
     // reads, overlapping or not.
-    let pitch = texture.row_bytes as u128;
-    Some(
-        (0..texture.height)
-            .map(|y| {
-                let start = texture.data_addr as u128 + y as u128 * pitch;
-                (start, start + tight, y)
-            })
-            .collect(),
-    )
+    Some((tight, texture.row_bytes as u128))
+}
+
+/// Row `y` of the descriptor's tight rows, as
+/// `(start, end, y)`.
+fn descriptor_row(texture: &GxmTexture, tight: u128, pitch: u128, y: u32) -> (u128, u128, u32) {
+    let start = texture.data_addr as u128 + y as u128 * pitch;
+    (start, start + tight, y)
 }
 
 /// Whether the descriptor's tight rows share a byte with
@@ -610,29 +613,95 @@ pub(super) fn descriptor_tight_intersects_range(
     if addr == 0 || bytes == 0 {
         return false;
     }
-    let Some(rows) = descriptor_rows(texture) else {
+    let Some((tight, pitch)) = descriptor_row_shape(texture) else {
         return texture.width > 0 && texture.height > 0;
     };
     let (lo, hi) = (addr as u128, addr as u128 + bytes as u128);
-    rows.iter().any(|&(start, end, _)| start < hi && lo < end)
+    (0..texture.height).any(|y| {
+        let (start, end, _) = descriptor_row(texture, tight, pitch, y);
+        start < hi && lo < end
+    })
 }
 
 /// Whether a surface's tight rows share a byte with the
-/// descriptor's tight rows.
+/// descriptor's tight rows. Both row lists are spelled
+/// in order and merged a row at a time, as
+/// [`intervals_intersect`] merges the collected lists:
+/// neither side allocates a vector sized by its height.
 pub(super) fn surface_tight_intersects_descriptor(
     texture: &GxmTexture,
     surface: &TargetSurface,
 ) -> bool {
-    let Some(rows) = descriptor_rows(texture) else {
+    let Some((tight, pitch)) = descriptor_row_shape(texture) else {
         return texture.width > 0 && texture.height > 0;
     };
-    let lo = rows.first().map_or(0, |row| row.0);
-    let hi = rows.last().map_or(0, |row| row.1);
+    let lo = descriptor_row(texture, tight, pitch, 0).0;
+    let hi = descriptor_row(texture, tight, pitch, texture.height - 1).1;
     let geometry = SurfaceGeometry::new(*surface);
-    let mut budget = TARGET_SAMPLE_MAX_INTERVALS;
-    match tight_intervals(surface, geometry.as_ref(), lo, hi, &mut budget) {
-        Some(tight) => intervals_intersect(&tight, &rows),
-        None => true,
+    // The surface's tight rows over the descriptor's
+    // span, priced as `tight_intervals` prices them: a
+    // surface with no established layout at four bytes a
+    // pixel, and the same interval budget, past which
+    // the answer is yes rather than a walk.
+    let (surface_pitch, surface_tight) = match &geometry {
+        Some(geometry) => (geometry.pitch, geometry.tight),
+        None => {
+            let bpp = guest_bytes_per_pixel(surface.format).unwrap_or(4) as u128;
+            (
+                surface.stride_px.max(surface.width) as u128 * bpp,
+                surface.width as u128 * bpp,
+            )
+        }
+    };
+    let base = surface.addr as u128;
+    if surface_tight == 0 || surface_pitch == 0 || surface.height == 0 || hi <= base {
+        return false;
+    }
+    let first = lo.saturating_sub(base + surface_tight - 1) / surface_pitch;
+    let end = (((hi - 1 - base) / surface_pitch) + 1).min(surface.height as u128);
+    if end <= first {
+        return false;
+    }
+    if end - first > TARGET_SAMPLE_MAX_INTERVALS as u128 {
+        return true;
+    }
+    // The next surface row the span can touch, as
+    // `row_intervals` filters them.
+    let mut surface_y = first;
+    let mut surface_row = loop {
+        if surface_y >= end {
+            return false;
+        }
+        let start = base + surface_y * surface_pitch;
+        if start < hi && start + surface_tight > lo {
+            break (start, start + surface_tight);
+        }
+        surface_y += 1;
+    };
+    let mut y = 0;
+    loop {
+        let (start, end_row, _) = descriptor_row(texture, tight, pitch, y);
+        if surface_row.0 < end_row && start < surface_row.1 {
+            return true;
+        }
+        if surface_row.1 <= end_row {
+            surface_y += 1;
+            surface_row = loop {
+                if surface_y >= end {
+                    return false;
+                }
+                let start = base + surface_y * surface_pitch;
+                if start < hi && start + surface_tight > lo {
+                    break (start, start + surface_tight);
+                }
+                surface_y += 1;
+            };
+        } else {
+            y += 1;
+            if y >= texture.height {
+                return false;
+            }
+        }
     }
 }
 
@@ -646,18 +715,16 @@ pub(super) fn descriptor_range_covered_by_surfaces(
     addr: u32,
     bytes: u64,
 ) -> bool {
-    let Some(rows) = descriptor_rows(texture) else {
+    let Some((tight, pitch)) = descriptor_row_shape(texture) else {
         return false;
     };
     let (lo, hi) = (addr as u128, addr as u128 + bytes as u128);
-    let clipped: Vec<(u128, u128)> = rows
-        .iter()
-        .filter_map(|&(start, end, _)| {
-            let (start, end) = (start.max(lo), end.min(hi));
-            (start < end).then_some((start, end))
-        })
-        .collect();
-    if clipped.is_empty() {
+    let clipped = |y: u32| {
+        let (start, end, _) = descriptor_row(texture, tight, pitch, y);
+        let (start, end) = (start.max(lo), end.min(hi));
+        (start < end).then_some((start, end))
+    };
+    if !(0..texture.height).any(|y| clipped(y).is_some()) {
         return true;
     }
     let mut budget = TARGET_SAMPLE_MAX_INTERVALS;
@@ -680,8 +747,10 @@ pub(super) fn descriptor_range_covered_by_surfaces(
             _ => merged.push(interval),
         }
     }
+    // Clipped rows start in order, so one merged pointer
+    // walks them whole.
     let mut at = 0;
-    clipped.iter().all(|&(start, end)| {
+    (0..texture.height).filter_map(clipped).all(|(start, end)| {
         while at < merged.len() && merged[at].1 <= start {
             at += 1;
         }

@@ -763,14 +763,19 @@ impl GxmSceneRenderer {
         // kept for a later sample draws there, so its
         // bindings are judged here, not skipped past.
         let retain_depth = retain_depth_flags(scenes);
-        let shape_stats = match chain_shape_counted(scenes, &retain_depth) {
-            Ok(stats) => stats,
-            Err(reason) => {
-                note_dry_run_refusals(scenes, &retain_depth, 0);
-                self.invalidate_chain(scenes);
-                return Ok(ChainSubmission::Ineligible(reason));
-            }
-        };
+        // One self-window spelling cache a chain: the
+        // shape judgement fills it and substitution
+        // reuses it a scene.
+        let mut self_specs = SelfWindowSpecCache::default();
+        let shape_stats =
+            match chain_shape_counted_with_specs(scenes, &retain_depth, &mut self_specs) {
+                Ok(stats) => stats,
+                Err(reason) => {
+                    note_dry_run_refusals(scenes, &retain_depth, 0);
+                    self.invalidate_chain(scenes);
+                    return Ok(ChainSubmission::Ineligible(reason));
+                }
+            };
         let shape_time = shape_started.elapsed();
         // The presented pass in the drawn chain: the last
         // colour pass, with any trailing depth-only pass
@@ -995,7 +1000,7 @@ impl GxmSceneRenderer {
                     writer,
                 )
             };
-            let (substituted, direct) = match substitute_rendered(
+            let (substituted, direct) = match substitute_rendered_with_specs(
                 scene,
                 &mut live,
                 &mut self.state.retained,
@@ -1004,6 +1009,7 @@ impl GxmSceneRenderer {
                 convert_support,
                 &writers,
                 &plane_bytes,
+                &mut self_specs,
             ) {
                 Ok(pair) => pair,
                 Err(PlanError::Ineligible(reason)) => {

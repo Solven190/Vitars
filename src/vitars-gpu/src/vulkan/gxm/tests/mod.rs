@@ -178,6 +178,7 @@ mod driver_cache_tests;
 mod gamma_stencil_pin_tests;
 mod host_draw_tests;
 mod self_msaa_tests;
+mod shape_perf_tests;
 mod target_sample_tests;
 
 fn vertex_program() -> Vec<u8> {
