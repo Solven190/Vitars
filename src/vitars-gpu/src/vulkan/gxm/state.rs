@@ -2533,16 +2533,21 @@ pub(super) fn depth_writeback_plan_mode(
     })
 }
 
-/// The guest ranges one scene's depth store writes, depth
-/// plane then stencil plane, each at its own stride and
-/// sample width: a strided row lands far past the tight
-/// extent, and an unknown format is taken at the widest
-/// sample so an overlap is never missed. A packed surface
-/// writes no separate stencil plane; a stencil-only surface
-/// no depth plane.
-pub(super) fn depth_store_ranges(scene: &RenderScene, zls_on: bool) -> Option<[(u32, u64); 2]> {
-    depth_store_range(scene, zls_on)?;
-    // A depth-only store lands at its depth extent, one
+/// The guest ranges one scene's depth planes occupy,
+/// depth plane then stencil plane, each at its own stride
+/// and sample width: a strided row lands far past the
+/// tight extent, and an unknown format is taken at the
+/// widest sample so an overlap is never missed. A packed
+/// surface holds no separate stencil plane; a
+/// stencil-only surface no depth plane; a D16 plane two
+/// bytes a sample, ending where the next surface begins
+/// rather than claiming it at four. The planes occupy
+/// their ranges whether or not the pass stores them: a
+/// retained surface a later pass samples is the same
+/// guest allocation. `None` where no extent states the
+/// plane's size.
+pub(super) fn depth_plane_ranges(scene: &RenderScene) -> Option<[(u32, u64); 2]> {
+    // A depth-only plane lands at its depth extent, one
     // sample, as it rasterised.
     let (extent, samples) = match scene.target.as_ref() {
         Some(target) => ((target.width, target.height), scene_samples(target)),
@@ -2551,7 +2556,7 @@ pub(super) fn depth_store_ranges(scene: &RenderScene, zls_on: bool) -> Option<[(
     // Rows land at the stored height: a multisampled
     // plane's rows are sample rows. A stride spelling
     // under the stored width never shrinks the range
-    // below the tight extent the store wrote.
+    // below the tight extent the plane holds.
     let (scale_x, scale_y) = sample_scale_for_count(samples);
     let stride =
         ((((scene.zls_control >> 3) & 0xff) + 1) * 32).max(extent.0.saturating_mul(scale_x));
@@ -2574,6 +2579,13 @@ pub(super) fn depth_store_ranges(scene: &RenderScene, zls_on: bool) -> Option<[(
             if stencil { rows(1) } else { 0 },
         ),
     ])
+}
+
+/// The guest ranges one scene's depth store writes: its
+/// planes' ranges, where it stores at all.
+pub(super) fn depth_store_ranges(scene: &RenderScene, zls_on: bool) -> Option<[(u32, u64); 2]> {
+    depth_store_range(scene, zls_on)?;
+    depth_plane_ranges(scene)
 }
 
 /// Whether a later pass writes over either plane of a planned

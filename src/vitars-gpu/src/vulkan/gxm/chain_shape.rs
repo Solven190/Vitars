@@ -1672,15 +1672,19 @@ fn judge_claimed_texture(
     // descriptor's tight rows is what answers it,
     // whichever pass wrote each byte.
     let texture_bytes = texture_guest_bytes(texture);
+    // A plane claims at the ranges its guest format and
+    // stride spell, stored or merely retained: a D16
+    // plane is two bytes a sample and claims no stencil
+    // plane, so the surface allocated where it ends is
+    // not its to refuse. An extentless plane claims one
+    // widest sample, as it did at the default extent.
+    let plane_ranges = |scene: &RenderScene| {
+        depth_plane_ranges(scene).unwrap_or([(scene.depth_addr, 4), (scene.stencil_addr, 1)])
+    };
     let plane_claim = |scene: &RenderScene| {
-        let (plane_width, plane_height) = plane_extent(scene);
-        let texels = (plane_width as u64).saturating_mul(plane_height as u64);
-        ranges_overlap(
-            texture.data_addr,
-            texture_bytes,
-            scene.depth_addr,
-            texels.saturating_mul(4),
-        ) || ranges_overlap(texture.data_addr, texture_bytes, scene.stencil_addr, texels)
+        plane_ranges(scene)
+            .into_iter()
+            .any(|(addr, bytes)| ranges_overlap(texture.data_addr, texture_bytes, addr, bytes))
     };
     // An exact depth or stencil plane sample is
     // served from the retained surface, converted to
@@ -1752,14 +1756,7 @@ fn judge_claimed_texture(
         if !drew[at] {
             return false;
         }
-        let (plane_width, plane_height) = plane_extent(scene);
-        let texels = (plane_width as u64).saturating_mul(plane_height as u64);
-        [
-            (scene.depth_addr, texels.saturating_mul(4)),
-            (scene.stencil_addr, texels),
-        ]
-        .into_iter()
-        .any(|(addr, bytes)| {
+        plane_ranges(scene).into_iter().any(|(addr, bytes)| {
             descriptor_tight_intersects_range(texture, addr, bytes)
                 && !descriptor_range_covered_by_surfaces(
                     texture,

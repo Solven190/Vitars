@@ -307,6 +307,70 @@ fn a_depth_only_store_does_not_supersede_through_its_stencil_address() {
 }
 
 #[test]
+fn d16_plane_claim_prices_two_bytes_a_sample() {
+    // The phone shape, shrunk: a D16 plane at 0x4000,
+    // 64x4 at a 64-sample stride, is 512 bytes and ends
+    // exactly where the next surface begins. Pricing it
+    // at four bytes a sample claimed that surface whole
+    // and refused the chain; its stencil address names
+    // no plane a D16 surface writes, either.
+    let writer = |zls: u32| {
+        let mut pass = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+        let target = pass.target.as_mut().expect("target");
+        target.width = 64;
+        target.stride_px = 64;
+        pass.depth_addr = 0x4000;
+        pass.stencil_addr = 0x4200;
+        pass.zls_control = zls;
+        pass
+    };
+    let reader = |addr: u32| {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = 8;
+        tex.height = 4;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 32;
+        tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        tex.guest_bytes_unwritten = true;
+        let mut pass = scene(vec![bound]);
+        pass.target.as_mut().expect("target").data_addr = 0x3000;
+        pass
+    };
+    // Stored or merely retained, the plane ends at
+    // 0x4200 and the descriptor there is no plane's.
+    for store in [0x4, 0] {
+        assert_eq!(
+            chain_shape(&[writer(0x0244_4000 | (1 << 3) | store), reader(0x4200)]),
+            Ok(()),
+            "store bit {store:#x}"
+        );
+    }
+    // Inside the plane still refuses, and a DF32 plane
+    // of the same extent really does reach 0x4200.
+    assert_eq!(
+        chain_shape(&[writer(0x0244_4000 | (1 << 3) | 0x4), reader(0x41c0)]),
+        Err(IneligibleReason::Texture)
+    );
+    assert_eq!(
+        chain_shape(&[writer(0x0004_4000 | (1 << 3) | 0x4), reader(0x4200)]),
+        Err(IneligibleReason::Texture)
+    );
+    // A colour surface standing exactly where the plane
+    // ends samples through the overlay: the plane never
+    // wrote its bytes, so nothing is unoverwritten.
+    let mut colour = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    colour.target.as_mut().expect("target").data_addr = 0x4200;
+    let mut depth_only = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    depth_only.target = None;
+    depth_only.depth_addr = 0x4000;
+    depth_only.depth_extent = Some((64, 4));
+    depth_only.zls_control = 0x0244_4000 | (1 << 3) | 0x4;
+    assert_eq!(chain_shape(&[colour, depth_only, reader(0x4200)]), Ok(()));
+}
+
+#[test]
 fn cull_and_sampler_follow_the_software_and_wide_rules() {
     // Only MVP-space draws cull, as the software
     // rasteriser spells it; a fullscreen/2D draw keeps
