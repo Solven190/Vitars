@@ -37,9 +37,9 @@ impl StampMap for CtxStampMap<'_, '_> {
     fn rebase_epoch(&self, floor: u8) -> Option<u8> {
         self.0.rebase_dirty_epoch(floor)
     }
-    fn stamp_pages(&self, off: usize, len: usize) {
+    fn note_stack_range(&self, off: usize, len: usize) {
         self.0
-            .stamp_dirty_pages(self.0.base.wrapping_add(off as u32), len);
+            .note_stack_range(self.0.base.wrapping_add(off as u32), len);
     }
 }
 
@@ -158,6 +158,30 @@ pub(super) enum StampProof {
     Activity,
 }
 
+/// Epoch arms that offered the stacks, and stack pages offered
+/// across them, cumulative: their ratio is the stack span each
+/// arm used to restamp, read off the stamp-prover line instead
+/// of inferred from thread counts.
+static STACK_ARMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STACK_PAGES_OFFERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Memo sweeps run, and sets they deleted, cumulative: the
+/// no-entry decline's suspected source, counted instead of
+/// inferred from the miss total.
+static MEMO_SWEEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SETS_SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// [`STACK_ARMS`] and [`STACK_PAGES_OFFERED`] so far.
+pub(super) fn stack_offer_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (STACK_ARMS.load(Relaxed), STACK_PAGES_OFFERED.load(Relaxed))
+}
+
+/// [`MEMO_SWEEPS`] and [`SETS_SWEPT`] so far.
+pub(super) fn memo_sweep_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (MEMO_SWEEPS.load(Relaxed), SETS_SWEPT.load(Relaxed))
+}
+
 impl TextureSnapshots {
     /// A cache that knows no stacks - the unit tests' form; the engine builds one with its
     /// stacks ([`Self::with_stacks`]).
@@ -166,7 +190,7 @@ impl TextureSnapshots {
         Self::default()
     }
 
-    /// A cache that stamps `stacks` - the engine's own list, shared with [`VitaState`].
+    /// A cache that registers `stacks` - the engine's own list, shared with [`VitaState`].
     pub(super) fn with_stacks(stacks: GuestStacks) -> Self {
         TextureSnapshots {
             stacks,
@@ -174,21 +198,31 @@ impl TextureSnapshots {
         }
     }
 
-    /// Stamp every known stack with the epoch just handed out, so a stack page reads as
-    /// stored-into for every stamp held - see [`GuestMemory::stamp_dirty_pages`]. Called after
-    /// EVERY successful [`GuestCtx::bump_dirty_epoch`] in this cache, wrapped or not: a wrap
-    /// zeroed the map, and these pages must not read as clean against the new stamps either.
-    pub(super) fn stamp_stacks(&self, ctx: &GuestCtx) {
-        self.stamp_stacks_map(&CtxStampMap(ctx), ctx.base);
+    /// Offer every known stack to the map, so a stack page reads as stored-into for every
+    /// stamp held - see [`GuestMemory::note_stack_range`]. Called after EVERY successful
+    /// [`GuestCtx::bump_dirty_epoch`] in this cache, wrapped or not: registration is
+    /// permanent and idempotent, so a repeat offer costs a range check, and a stack noted
+    /// since the last arm is registered before any proof this arm records.
+    pub(super) fn register_stacks(&self, ctx: &GuestCtx) {
+        self.register_stacks_map(&CtxStampMap(ctx), ctx.base);
     }
 
-    /// [`Self::stamp_stacks`] over a lent stamp map - see
-    /// [`StampMap`]. A stack below the region base stamps
+    /// [`Self::register_stacks`] over a lent stamp map - see
+    /// [`StampMap`]. A stack below the region base registers
     /// nothing, as the ctx form's offset check did.
-    pub(super) fn stamp_stacks_map(&self, map: &dyn StampMap, base: u32) {
-        for (lo, hi) in self.stacks.snapshot() {
+    pub(super) fn register_stacks_map(&self, map: &dyn StampMap, base: u32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let stacks = self.stacks.snapshot();
+        STACK_ARMS.fetch_add(1, Relaxed);
+        for (lo, hi) in stacks {
             if let Some(off) = lo.checked_sub(base) {
-                map.stamp_pages(off as usize, (hi - lo) as usize);
+                // Pages offered, for the stamp-prover line: the
+                // span each arm used to restamp whole.
+                STACK_PAGES_OFFERED.fetch_add(
+                    ((hi - lo) as u64).div_ceil(1 << DIRTY_SHIFT),
+                    Relaxed,
+                );
+                map.note_stack_range(off as usize, (hi - lo) as usize);
             }
         }
     }
@@ -632,7 +666,7 @@ impl TextureSnapshots {
         // outside the window on purpose: a stamper that
         // completed before the first read has landed its stamp
         // where the scan sees it, and the arm's own stack
-        // stamping is not a writer racing the proof.
+        // registration is not a writer racing the proof.
         let activity = map.stamp_activity();
         if !activity.quiescent() {
             // A landing in flight declines whatever the scan
@@ -815,7 +849,7 @@ impl TextureSnapshots {
         // `None` is an engine that tracks no stores: it has no fast path to arm, the entry is
         // still the right bytes, and the ordinary compare will confirm it and cost one pass.
         if let Some((stamp, wrapped)) = ctx.bump_dirty_epoch() {
-            self.stamp_stacks(ctx);
+            self.register_stacks(ctx);
             if wrapped {
                 crate::perf::note_epoch_wrap();
                 self.stamps.clear();
@@ -2468,7 +2502,7 @@ impl TextureSnapshots {
         let Some((stamp, wrapped)) = map.bump_epoch() else {
             return;
         };
-        self.stamp_stacks_map(map, base);
+        self.register_stacks_map(map, base);
         // A wrapped epoch zeroed the map, so every stamp taken before it describes a page whose
         // record is gone. They are dropped, and each entry pays one compare to earn a new one.
         // BOTH sets of stamps, because both rest on the same map.
@@ -2652,8 +2686,24 @@ impl TextureSnapshots {
             // The memos pin the very buffers `entries` holds, so sweeping them before
             // evicting the victims is what makes it reclaim memory rather than accounting.
             let scene = self.scene_seq;
-            self.snapshot_sets.retain(|_, e| e.valid_scene == scene);
-            self.decoded.retain(|_, e| e.valid_scene == scene);
+            // Last frame's working set survives, as its entries
+            // do: a set the stamp prover proved last frame has a
+            // stale `valid_scene` - the prover may not move it -
+            // and sweeping by scene alone deleted every such set
+            // once a frame, turning the next frame's proofs into
+            // no-entry misses and guest rebuilds. Per-scene sets
+            // and degraded decodes keep the scene cadence.
+            let recent = self.frame_seq.saturating_sub(1);
+            let sets_before = self.snapshot_sets.len();
+            self.snapshot_sets.retain(|_, e| {
+                e.valid_scene == scene || (e.deps.is_some() && e.proven_frame >= recent)
+            });
+            self.decoded.retain(|_, e| {
+                e.valid_scene == scene || (!e.degraded && e.used_frame >= recent)
+            });
+            use std::sync::atomic::Ordering::Relaxed;
+            MEMO_SWEEPS.fetch_add(1, Relaxed);
+            SETS_SWEPT.fetch_add((sets_before - self.snapshot_sets.len()) as u64, Relaxed);
         }
         let mut freed = 0usize;
         for k in &victims {
@@ -3417,6 +3467,7 @@ impl TextureSnapshots {
         if let Some(e) = self.snapshot_sets.get_mut(&key) {
             e.deps = Some(std::mem::take(&mut deps));
             e.valid_scene = self.scene_seq;
+            e.proven_frame = self.frame_seq;
         }
         Some(list)
     }
@@ -3428,7 +3479,7 @@ impl TextureSnapshots {
     /// decides it next; removing it here would turn a
     /// written-but-unchanged texture into a rebuild. Kept is not
     /// untouched, though: the attempt may have armed the epoch
-    /// (stamping the stacks, and on a wrap or rebase clearing or
+    /// (registering the stacks, and on a wrap or rebase clearing or
     /// renumbering the cache's stamps and bumping the stamp
     /// generation) and refreshed the stamps and recency of the
     /// dependencies it proved before the one that declined.
@@ -3540,8 +3591,20 @@ impl TextureSnapshots {
                 }
             }
         }));
+        if matches!(outcome, StampSetOutcome::Hit(_)) {
+            for dep in &deps {
+                if let Some(e) = self.decoded.get_mut(&dep.key) {
+                    e.used_frame = self.frame_seq;
+                }
+            }
+        }
         if let Some(e) = self.snapshot_sets.get_mut(&key) {
             e.deps = Some(deps);
+            // Recency only: `valid_scene` stays the guest
+            // thread's, as the note above requires.
+            if matches!(outcome, StampSetOutcome::Hit(_)) {
+                e.proven_frame = self.frame_seq;
+            }
         }
         if let Err(payload) = proved {
             std::panic::resume_unwind(payload);
@@ -3714,9 +3777,9 @@ impl TextureSnapshots {
         // entries re-prove themselves from live guest state - so it sheds the ones proven
         // LONGEST AGO, which each entry already records, rather than all of them.
         if self.snapshot_sets.len() >= SET_CAP {
-            let scene = self.scene_seq;
-            for k in count_victims(&self.snapshot_sets, SET_CAP - SET_CAP / 4, scene, |e| {
-                e.valid_scene
+            let frame = self.frame_seq;
+            for k in count_victims(&self.snapshot_sets, SET_CAP - SET_CAP / 4, frame, |e| {
+                e.proven_frame
             }) {
                 self.snapshot_sets.remove(&k);
                 snapcounts::SET_EVICTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3731,6 +3794,7 @@ impl TextureSnapshots {
                 deps,
                 null_drops,
                 valid_scene: self.scene_seq,
+                proven_frame: self.frame_seq,
             },
         );
         // A GAUGE, not a tally: published here because this is the only place the map grows.
@@ -3870,6 +3934,7 @@ mod identity_history_tests {
                 deps: None,
                 null_drops: 0,
                 valid_scene: 0,
+                proven_frame: 0,
             },
         );
         cache.begin_scene();
@@ -3887,6 +3952,40 @@ mod identity_history_tests {
         cache.evict_textures_to_budget(200 << 20);
         assert!(cache.entries.is_empty(), "idle two frames: shed");
         assert!(!cache.snapshot_sets.contains_key(&7));
+    }
+
+    #[test]
+    fn a_stamp_proven_set_survives_the_memo_sweep() {
+        // A set the stamp prover keeps hitting never moves
+        // `valid_scene`, so a sweep ordered by scene deleted it
+        // once a frame and the next proof declined no-entry.
+        // Proven last frame, it is this frame's working set.
+        let mut cache = TextureSnapshots::new();
+        cache.insert(0x8100_0000, 4096, bytes(1));
+        cache.begin_scene();
+        cache.begin_frame();
+        cache.begin_frame();
+        let set = |proven_frame| SetEntry {
+            list: Arc::from(&[][..]),
+            tag: 0,
+            bindings: Vec::new(),
+            deps: Some(Vec::new()),
+            null_drops: 0,
+            valid_scene: 0,
+            proven_frame,
+        };
+        cache.snapshot_sets.insert(7, set(cache.frame_seq));
+        cache.snapshot_sets.insert(8, set(0));
+        cache.begin_frame();
+        cache.evict_textures_to_budget(200 << 20);
+        assert!(
+            cache.snapshot_sets.contains_key(&7),
+            "proven last frame: kept for this frame's proofs"
+        );
+        assert!(
+            !cache.snapshot_sets.contains_key(&8),
+            "proven long ago: swept"
+        );
     }
 
     #[test]

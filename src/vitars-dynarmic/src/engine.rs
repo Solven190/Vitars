@@ -364,10 +364,17 @@ enum InvalWriter {
 /// flags stay `Relaxed`: only the guest thread sets them
 /// (`protect_range`, inside a resume) and only the guest thread
 /// reads them (`note_access`), and the proving worker never
-/// reads them at all.
+/// reads them at all. Registered stack pages are a flag array
+/// beside the stamps, set once per page and never cleared - not
+/// a stamp, so no epoch advance, wrap, rebase, host write or
+/// access trap can renumber or overwrite them away.
 struct DirtyTracker {
     stamps: Vec<AtomicU8>,
     protected: Vec<AtomicBool>,
+    // Stack pages
+    stack_pages: Vec<AtomicBool>,
+    // Registered stack page ranges, sorted and coalesced
+    stack_ranges: Mutex<Vec<(usize, usize)>>,
     epoch: AtomicU8,
     /// Stamp landings registered and not yet completed.
     in_flight: AtomicU64,
@@ -394,6 +401,8 @@ impl DirtyTracker {
         Self {
             stamps: (0..pages).map(|_| AtomicU8::new(0)).collect(),
             protected: (0..pages).map(|_| AtomicBool::new(false)).collect(),
+            stack_pages: (0..pages).map(|_| AtomicBool::new(false)).collect(),
+            stack_ranges: Mutex::new(Vec::new()),
             epoch: AtomicU8::new(1),
             in_flight: AtomicU64::new(0),
             completed: AtomicU64::new(0),
@@ -435,17 +444,63 @@ impl DirtyTracker {
         self.epoch.load(Ordering::SeqCst)
     }
 
-    /// Stamp `[off, off + len)` at the current epoch, as one
-    /// self-contained landing with no bytes of its own - the
-    /// stack stamping an arm does. A writer with bytes takes
-    /// [`Self::begin_stamp`] itself and stamps under it.
-    fn stamp_range(&self, off: usize, len: usize) {
-        let guard = self.begin_stamp();
-        self.stamp_range_held(&guard, off, len);
+    /// Register `[off, off + len)` as guest stack - see
+    /// `GuestMemory::note_stack_range` in the core. Only pages
+    /// no earlier registration covered are flagged, under a
+    /// landing guard, so a proof a new stack overlaps declines
+    /// on the accounting; a covered range is no landing at
+    /// all, which is what stops every epoch arm declining the
+    /// proofs it overlaps.
+    fn note_stack_range(&self, off: usize, len: usize) {
+        let Some((first, last)) = self.page_range(off, len) else {
+            return;
+        };
+        let mut ranges = self.stack_ranges.lock().unwrap_or_else(|e| e.into_inner());
+        // Uncovered subranges
+        let mut fresh: Vec<(usize, usize)> = Vec::new();
+        let mut at = first;
+        for &(a, b) in ranges.iter() {
+            if b < at {
+                continue;
+            }
+            if a > last {
+                break;
+            }
+            if a > at {
+                fresh.push((at, (a - 1).min(last)));
+            }
+            at = at.max(b + 1);
+            if at > last {
+                break;
+            }
+        }
+        if at <= last {
+            fresh.push((at, last));
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        let _guard = self.begin_stamp();
+        for &(a, b) in &fresh {
+            for page in a..=b {
+                self.stack_pages[page].store(true, Ordering::SeqCst);
+            }
+        }
+        // Coalesce
+        ranges.push((first, last));
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (a, b) in ranges.drain(..) {
+            match merged.last_mut() {
+                Some((_, end)) if a <= *end + 1 => *end = (*end).max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        *ranges = merged;
     }
 
-    /// [`Self::stamp_range`] under a guard the caller holds
-    /// across its byte write as well.
+    /// Stamp `[off, off + len)` at the current epoch, under a
+    /// guard the caller holds across its byte write as well.
     fn stamp_range_held(&self, _guard: &StampGuard<'_>, off: usize, len: usize) {
         let epoch = self.epoch();
         if let Some((first, last)) = self.page_range(off, len) {
@@ -466,7 +521,10 @@ impl DirtyTracker {
         Some(
             self.stamps[first..=last]
                 .iter()
-                .any(|s| s.load(Ordering::SeqCst) >= stamp),
+                .zip(&self.stack_pages[first..=last])
+                .any(|(s, stack)| {
+                    stack.load(Ordering::SeqCst) || s.load(Ordering::SeqCst) >= stamp
+                }),
         )
     }
 
@@ -488,9 +546,17 @@ impl DirtyTracker {
             len,
             stamp,
             |page| {
-                self.stamps
+                if self
+                    .stack_pages
                     .get(page)
-                    .map_or(0, |s| s.load(Ordering::SeqCst))
+                    .is_some_and(|f| f.load(Ordering::SeqCst))
+                {
+                    u8::MAX
+                } else {
+                    self.stamps
+                        .get(page)
+                        .map_or(0, |s| s.load(Ordering::SeqCst))
+                }
             },
             out,
         );
@@ -544,8 +610,8 @@ impl StampMap for EngineStampMap {
     fn rebase_epoch(&self, floor: u8) -> Option<u8> {
         self.0.rebase_epoch(floor)
     }
-    fn stamp_pages(&self, off: usize, len: usize) {
-        self.0.stamp_range(off, len);
+    fn note_stack_range(&self, off: usize, len: usize) {
+        self.0.note_stack_range(off, len);
     }
     fn stamp_activity(&self) -> StampActivity {
         self.0.activity()
@@ -952,8 +1018,8 @@ impl RuntimeMemory for HostMem<'_> {
     fn borrow(&self, off: usize, len: usize) -> Option<&[u8]> {
         self.inner.borrow(off, len)
     }
-    fn stamp_dirty_pages(&self, off: usize, len: usize) {
-        self.tracker.stamp_range(off, len);
+    fn note_stack_range(&self, off: usize, len: usize) {
+        self.tracker.note_stack_range(off, len);
     }
     fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
         self.tracker.dirty_since(off, len, stamp)
@@ -2803,7 +2869,10 @@ mod coherence_tests {
         // armed epoch itself.
         let before = tracker.activity();
         assert!(before.quiescent());
-        tracker.stamp_range(0x9000, 0x1000);
+        {
+            let guard = tracker.begin_stamp();
+            tracker.stamp_range_held(&guard, 0x9000, 0x1000);
+        }
         assert_eq!(tracker.dirty_since(0x9000, 0x1000, armed), Some(true));
     }
 
@@ -2839,6 +2908,50 @@ mod coherence_tests {
         drop(guard);
         assert_eq!(tracker.dirty_since(0x8000, 0x1000, 76), Some(true));
         assert_eq!(tracker.dirty_since(0x8000, 0x1000, rebased), Some(true));
+    }
+
+    /// A registered stack page reads dirty for every stamp,
+    /// across epoch advances, a rebase and a wrap, and offering
+    /// the same range again - as every epoch arm does - is no
+    /// landing, so it cannot decline a proof it overlaps. A
+    /// genuinely new range is one landing.
+    #[test]
+    fn stack_registration_is_permanent_and_repeat_is_no_landing() {
+        let tracker = DirtyTracker::new(0x10_0000);
+        let (stamp, _) = tracker.bump_epoch().expect("epoch");
+        tracker.note_stack_range(0x8_0000, 0x2_0000);
+        let after_first = tracker.activity();
+        assert_eq!(after_first.completed, 1, "new range is one landing");
+        assert_eq!(tracker.dirty_since(0x8_1000, 0x1000, stamp), Some(true));
+        // One page above the stack: the overhang page is stack.
+        assert_eq!(tracker.dirty_since(0xA_0000, 0x1000, stamp), Some(true));
+        assert_eq!(tracker.dirty_since(0xA_1000, 0x1000, stamp), Some(false));
+        // Repeat offers, including a coalesced wider offer that
+        // only extends the tail: one more landing, for the tail.
+        for _ in 0..13 {
+            tracker.note_stack_range(0x8_0000, 0x2_0000);
+        }
+        assert_eq!(tracker.activity(), after_first, "repeat is no landing");
+        tracker.note_stack_range(0x8_0000, 0x2_1000);
+        assert_eq!(tracker.activity().completed, 2, "new tail is one landing");
+        tracker.note_stack_range(0x8_0000, 0x2_1000);
+        assert_eq!(tracker.activity().completed, 2);
+        // Advances, rebase and wrap never clear it.
+        let (stamp, _) = tracker.bump_epoch().expect("epoch");
+        assert_eq!(tracker.dirty_since(0x8_1000, 0x1000, stamp), Some(true));
+        tracker.epoch.store(253, Ordering::SeqCst);
+        let rebased = tracker.rebase_epoch(125).expect("epoch");
+        assert_eq!(tracker.dirty_since(0x8_1000, 0x1000, rebased), Some(true));
+        tracker.epoch.store(254, Ordering::SeqCst);
+        let (wrapped, did_wrap) = tracker.bump_epoch().expect("epoch");
+        assert!(did_wrap);
+        assert_eq!(tracker.dirty_since(0x8_1000, 0x1000, wrapped), Some(true));
+        // The runs form names the stack pages dirty too.
+        let mut runs = Vec::new();
+        tracker
+            .dirty_runs_since(0x7_F000, 0x3_000, wrapped, &mut runs)
+            .expect("runs");
+        assert_eq!(runs, vec![(0x1000, 0x3000)]);
     }
 
     /// The shared pieces one `MemView` borrows, for the exclusive

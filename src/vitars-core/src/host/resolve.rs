@@ -1,4 +1,4 @@
-use super::snapshots::{StampDecline, StampSetOutcome};
+use super::snapshots::{StampDecline, StampSetOutcome, memo_sweep_stats, stack_offer_stats};
 use super::*;
 
 /// [`dump_stream_bytes`] only: the (address, length, checksum) of every vertex-stream
@@ -273,7 +273,7 @@ impl StampStatsSnapshot {
     /// The one-line form the run log carries.
     pub fn report(&self) -> String {
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {}",
+            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {}",
             self.queued,
             self.applied,
             self.hits,
@@ -290,7 +290,11 @@ impl StampStatsSnapshot {
             self.decline_resident_differs,
             self.decline_dirty,
             self.decline_check_mode,
-            self.decline_range
+            self.decline_range,
+            stack_offer_stats().0,
+            stack_offer_stats().1,
+            memo_sweep_stats().0,
+            memo_sweep_stats().1
         )
     }
 }

@@ -125,8 +125,8 @@ struct ThreadRec {
 /// thread's reserve, each thread's stack, each fiber's context, the two host callback stacks.
 ///
 /// Exists for one reader: SP-relative guest stores are not marked in the dirty map, so
-/// [`TextureSnapshots::stamp_stacks`] stamps these pages at every epoch instead (see
-/// [`GuestMemory::stamp_dirty_pages`]). A LEAF lock of its own, never held while anything else
+/// [`TextureSnapshots::register_stacks`] registers these pages with the map instead (see
+/// [`GuestMemory::note_stack_range`]). A LEAF lock of its own, never held while anything else
 /// is taken: a stack is registered under the host lock (thread creation), and read under the
 /// snapshot cache's lock, which a resolving render worker can hold while it waits for the host
 /// lock - one shared lock would order those two both ways.
@@ -139,7 +139,7 @@ impl GuestStacks {
     /// Coalesced because the list only grows: a service callback gets a fresh stack from the
     /// bump allocator every time it is spawned and nothing is ever handed back (see the
     /// thread-creation comment on why stacks are leaked), so a title that fires callbacks
-    /// steadily would otherwise make every epoch's stamping longer. Back-to-back allocations
+    /// steadily would otherwise make every epoch arm's offer longer. Back-to-back allocations
     /// are adjacent and merge, so the cost tracks the address span, not the spawn count.
     pub(crate) fn note(&self, lo: u32, hi: u32) {
         if lo >= hi {
@@ -159,7 +159,7 @@ impl GuestStacks {
         v.insert(at, (lo, hi));
     }
 
-    /// A copy, so the caller holds no lock while it stamps.
+    /// A copy, so the caller holds no lock while it registers.
     fn snapshot(&self) -> Vec<(u32, u32)> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }

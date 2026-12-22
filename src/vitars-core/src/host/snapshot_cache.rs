@@ -198,9 +198,9 @@ pub(super) struct TextureSnapshots {
     /// The guest-store epoch every snapshot taken in the CURRENT scene is stamped with, or 0
     /// before this scene has taken one. See [`Self::restamp`] for why a scene shares one.
     pub(super) scene_stamp: u8,
-    /// Every guest STACK the host has handed out ([`GuestStacks`]), stamped with every epoch
-    /// this cache advances to ([`Self::stamp_stacks`]), because SP-relative stores
-    /// are left unmarked - see [`GuestMemory::stamp_dirty_pages`].
+    /// Every guest STACK the host has handed out ([`GuestStacks`]), offered to the map at
+    /// every epoch this cache advances to ([`Self::register_stacks`]), because SP-relative stores
+    /// are left unmarked - see [`GuestMemory::note_stack_range`].
     pub(super) stacks: GuestStacks,
     /// VERTEX buffer snapshots, by `(guest address, byte length)`.
     ///
@@ -600,6 +600,12 @@ pub(super) struct SetEntry {
     pub(super) null_drops: u32,
     /// Scene this entry was last PROVEN current in.
     pub(super) valid_scene: u64,
+    /// Frame this entry was last proven in, by either proof:
+    /// the guest ladder or the stamp prover. Recency only -
+    /// eviction orders by it, no proof reads it - because a set
+    /// the prover keeps hitting never moves `valid_scene`, and
+    /// ordering by that alone shed exactly the sets in use.
+    pub(super) proven_frame: u64,
 }
 
 /// The stage tag [`SetEntry`] and the vertex-stage set key carry, so a vertex list and a

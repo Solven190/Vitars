@@ -220,7 +220,9 @@ pub trait GuestMemory {
 
     /// A COPY of the whole guest-store dirty map - one stamp byte per page - with the page
     /// shift, when this memory keeps one. Taken once, it answers every `dirty_since` of a
-    /// host call from Rust instead of one crossing each. `None` where there is no map.
+    /// host call from Rust instead of one crossing each. `None` where there is no map. A
+    /// registered stack page copies as `u8::MAX`, above every stamp a caller can hold, so
+    /// the copy answers stack pages dirty exactly as the live map does.
     fn dirty_stamps(&self) -> Option<(Vec<u8>, u32)> {
         None
     }
@@ -307,22 +309,33 @@ pub trait GuestMemory {
         None
     }
 
-    /// Stamp every page of rebased `[off, off + len)` with the CURRENT epoch, as a guest
-    /// store into each of them would. A backing with no map does nothing.
+    /// Register rebased `[off, off + len)` as guest stack: every
+    /// page it touches reads as written-since for every stamp
+    /// anyone holds, for as long as the map lives. Idempotent -
+    /// registering a covered range again does nothing and is not
+    /// a stamp landing - so the caller may offer every known
+    /// stack at every epoch arm ([`TextureSnapshots::register_stacks`])
+    /// and only a genuinely new range costs work, accounted as a
+    /// landing so a proof it overlaps declines. A backing with
+    /// no map does nothing.
     ///
     /// # Why this is the host's job for the STACKS
     /// A store whose base register is SP is not marked: that was three quarters of every
     /// mark a frame paid (a football title's main thread ran +8.6% without them). The pages
     /// it would have marked are the guest thread stacks, so the
-    /// host stamps them instead, at every epoch it hands out ([`TextureSnapshots::stamp_stacks`]),
-    /// and a stack page therefore reads as written-since for every stamp anyone holds. That is
-    /// exactly as conservative as a guest that stored into the page every scene - so a vertex
-    /// array a title builds on its stack and draws is re-read, as it always was.
+    /// host registers them instead, and a stack page therefore reads as written-since for
+    /// every stamp anyone holds. That is exactly as conservative as a guest that stored
+    /// into the page every scene - so a vertex array a title builds on its stack and draws
+    /// is re-read, as it always was. Registration replaces restamping every stack page at
+    /// every epoch arm: the main stack reserve alone is 5 MiB, and leaked thread stacks
+    /// only grow the span, so the restamp rewrote thousands of pages - as a landing that
+    /// declined overlapping proofs - thirteen-odd times a present to say what one
+    /// registration says permanently.
     ///
     /// REQUIRED, with no default: a backing (or a wrapper that forgets to forward) that did
     /// nothing here would silently serve a stale stack buffer. A census of 13 titles found no
     /// GXM snapshot reading guest data on a stack, but the guarantee is this method, not that.
-    fn stamp_dirty_pages(&self, off: usize, len: usize);
+    fn note_stack_range(&self, off: usize, len: usize);
 
     /// Watch rebased `[off, off + len)` for guest stores from now
     /// on: the caller has just proved the bytes current and
@@ -421,8 +434,8 @@ pub trait StampMap {
     /// [`GuestMemory::rebase_dirty_epoch`]. Serialise as
     /// [`Self::bump_epoch`].
     fn rebase_epoch(&self, floor: u8) -> Option<u8>;
-    /// [`GuestMemory::stamp_dirty_pages`].
-    fn stamp_pages(&self, off: usize, len: usize);
+    /// [`GuestMemory::note_stack_range`].
+    fn note_stack_range(&self, off: usize, len: usize);
     /// The stamp-landing accounting the proof code validates
     /// against - see the trait note. The default claims no
     /// stamper can overlap a proof, which is exact only for a
@@ -616,7 +629,7 @@ impl GuestMemory for SliceMemory<'_> {
         true
     }
     /// No map, so nothing to stamp.
-    fn stamp_dirty_pages(&self, _off: usize, _len: usize) {}
+    fn note_stack_range(&self, _off: usize, _len: usize) {}
     fn read(&self, off: usize, buf: &mut [u8]) {
         buf.copy_from_slice(&self.0[off..off + buf.len()]);
     }
@@ -850,10 +863,10 @@ impl GuestMemory for PrefetchedMemory<'_> {
         self.base.bump_dirty_epoch()
     }
     /// Reaches the BASE map only, not this overlay's copy of it. That is sound because the one
-    /// caller arms the scene's epoch - which is where stacks are stamped
+    /// caller arms the scene's epoch - which is where stacks are registered
     /// ([`TextureSnapshots::arm_scene_stamp`]) - BEFORE it takes the copy, and a scene arms once.
-    fn stamp_dirty_pages(&self, off: usize, len: usize) {
-        self.base.stamp_dirty_pages(off, len)
+    fn note_stack_range(&self, off: usize, len: usize) {
+        self.base.note_stack_range(off, len)
     }
     fn dirty_epoch(&self) -> Option<u8> {
         self.base.dirty_epoch()
@@ -893,7 +906,7 @@ mod prefetch_tests {
             buf.copy_from_slice(&self.bytes[off..off + buf.len()]);
         }
         fn write(&mut self, _: usize, _: &[u8]) {}
-        fn stamp_dirty_pages(&self, _: usize, _: usize) {}
+        fn note_stack_range(&self, _: usize, _: usize) {}
         fn read_many(&self, ranges: &[(usize, usize)], out: &mut Vec<u8>) {
             self.crossings.set(self.crossings.get() + 1);
             out.clear();
@@ -1225,10 +1238,10 @@ impl<'a> GuestCtx<'a> {
         self.mem.bump_dirty_epoch()
     }
 
-    /// Stamp `[addr, addr + len)` with the current epoch - see [`GuestMemory::stamp_dirty_pages`].
-    pub fn stamp_dirty_pages(&self, addr: u32, len: usize) {
+    /// Register `[addr, addr + len)` as guest stack - see [`GuestMemory::note_stack_range`].
+    pub fn note_stack_range(&self, addr: u32, len: usize) {
         if let Some(o) = self.offset(addr) {
-            self.mem.stamp_dirty_pages(o, len);
+            self.mem.note_stack_range(o, len);
         }
     }
 

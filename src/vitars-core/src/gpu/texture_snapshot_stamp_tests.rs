@@ -27,6 +27,7 @@ struct StampedMemory {
     // Shared so a lent stamp map can be taken over the same map,
     // as the engine lends its tracker.
     map: Arc<Vec<AtomicU8>>,
+    stack: Arc<Vec<AtomicBool>>,
     epoch: Arc<AtomicU8>,
     c: Counters,
 }
@@ -38,6 +39,7 @@ struct StampedMemory {
 #[derive(Clone)]
 struct LentStampMap {
     map: Arc<Vec<AtomicU8>>,
+    stack: Arc<Vec<AtomicBool>>,
     epoch: Arc<AtomicU8>,
     activity: Arc<Mutex<StampActivity>>,
     /// Stamp landings still to complete during a scan, one per
@@ -87,7 +89,10 @@ impl StampMap for LentStampMap {
         Some(
             self.map[first..=last]
                 .iter()
-                .any(|s| s.load(Ordering::SeqCst) >= stamp),
+                .zip(&self.stack[first..=last])
+                .any(|(s, stack)| {
+                    stack.load(Ordering::SeqCst) || s.load(Ordering::SeqCst) >= stamp
+                }),
         )
     }
     fn bump_epoch(&self) -> Option<(u8, bool)> {
@@ -121,15 +126,18 @@ impl StampMap for LentStampMap {
         self.epoch.store(next, Ordering::SeqCst);
         Some(next)
     }
-    fn stamp_pages(&self, off: usize, len: usize) {
+    fn note_stack_range(&self, off: usize, len: usize) {
         if len == 0 {
             return;
         }
-        let last = ((off + len - 1) >> 12).min(self.map.len().saturating_sub(1));
-        for s in &self.map[(off >> 12).min(last)..=last] {
-            s.store(self.epoch.load(Ordering::SeqCst), Ordering::SeqCst);
+        let last = ((off + len - 1) >> 12).min(self.stack.len().saturating_sub(1));
+        let mut fresh = false;
+        for f in &self.stack[(off >> 12).min(last)..=last] {
+            fresh |= !f.swap(true, Ordering::SeqCst);
         }
-        self.activity.lock().unwrap().completed += 1;
+        if fresh {
+            self.activity.lock().unwrap().completed += 1;
+        }
     }
     fn stamp_activity(&self) -> StampActivity {
         *self.activity.lock().unwrap()
@@ -141,6 +149,11 @@ impl StampedMemory {
         StampedMemory {
             bytes: vec![0u8; len],
             map: Arc::new((0..len.div_ceil(PAGE) + 1).map(|_| AtomicU8::new(0)).collect()),
+            stack: Arc::new(
+                (0..len.div_ceil(PAGE) + 1)
+                    .map(|_| AtomicBool::new(false))
+                    .collect(),
+            ),
             epoch: Arc::new(AtomicU8::new(1)),
             c,
         }
@@ -151,6 +164,7 @@ impl StampedMemory {
     fn lent(&self) -> LentStampMap {
         LentStampMap {
             map: self.map.clone(),
+            stack: self.stack.clone(),
             epoch: self.epoch.clone(),
             activity: Arc::new(Mutex::new(StampActivity::default())),
             complete_on_scan: Arc::new(AtomicU32::new(0)),
@@ -171,14 +185,14 @@ impl GuestMemory for StampedMemory {
     fn len(&self) -> usize {
         self.bytes.len()
     }
-    fn stamp_dirty_pages(&self, off: usize, len: usize) {
+    fn note_stack_range(&self, off: usize, len: usize) {
         if len == 0 {
             return;
         }
         let shift = DIRTY_SHIFT;
-        let last = ((off + len - 1) >> shift).min(self.map.len().saturating_sub(1));
-        for s in &self.map[(off >> shift).min(last)..=last] {
-            s.store(self.epoch.load(Ordering::SeqCst), Ordering::SeqCst);
+        let last = ((off + len - 1) >> shift).min(self.stack.len().saturating_sub(1));
+        for f in &self.stack[(off >> shift).min(last)..=last] {
+            f.store(true, Ordering::SeqCst);
         }
     }
     fn read(&self, off: usize, buf: &mut [u8]) {
@@ -206,10 +220,14 @@ impl GuestMemory for StampedMemory {
         if last >= self.map.len() {
             return None;
         }
-        let overhang = first > 0 && self.map[first - 1].load(Ordering::SeqCst) >= stamp;
+        let overhang = first > 0
+            && (self.stack[first - 1].load(Ordering::SeqCst)
+                || self.map[first - 1].load(Ordering::SeqCst) >= stamp);
         let mut run: Option<(usize, usize)> = None;
         for page in first..=last {
-            let dirty = self.map[page].load(Ordering::SeqCst) >= stamp || (page == first && overhang);
+            let dirty = self.stack[page].load(Ordering::SeqCst)
+                || self.map[page].load(Ordering::SeqCst) >= stamp
+                || (page == first && overhang);
             if !dirty {
                 if let Some(r) = run.take() {
                     out.push(r);
@@ -238,7 +256,10 @@ impl GuestMemory for StampedMemory {
         Some(
             self.map[first..=last]
                 .iter()
-                .any(|s| s.load(Ordering::SeqCst) >= stamp),
+                .zip(&self.stack[first..=last])
+                .any(|(s, stack)| {
+                    stack.load(Ordering::SeqCst) || s.load(Ordering::SeqCst) >= stamp
+                }),
         )
     }
     fn protect_range(&self, _off: usize, _len: usize) {
@@ -498,8 +519,8 @@ fn an_instanced_draw_expands_one_row_per_instance_and_vertex() {
 
 /// A VERTEX BUFFER ON A GUEST STACK IS RE-READ AFTER A STORE THAT CARRIED NO MARK.
 ///
-/// SP-relative stores are left unmarked and the host stamps the stacks at every
-/// epoch instead (`GuestStacks`). So: bytes changed WITHOUT a stamp, as such a store does.
+/// SP-relative stores are left unmarked and the host registers the stacks with
+/// the map instead (`GuestStacks`). So: bytes changed WITHOUT a stamp, as such a store does.
 /// On a registered stack page the next scene's read must carry the new byte; the same
 /// unstamped change on an ordinary page stays served from the snapshot - which is the
 /// control that proves the first half is the stamping and not a cache that never hits.
@@ -542,7 +563,7 @@ fn a_vertex_buffer_on_a_stack_is_reread_after_an_unmarked_store() {
 }
 
 /// The stack list keeps ranges sorted and merges any that overlap or touch, so a title that
-/// spawns a callback (a fresh stack each time) every frame does not grow the stamping.
+/// spawns a callback (a fresh stack each time) every frame does not grow the offer.
 #[test]
 fn guest_stacks_coalesce_touching_ranges() {
     let s = GuestStacks::default();
@@ -553,6 +574,28 @@ fn guest_stacks_coalesce_touching_ranges() {
     s.note(0x8800, 0x8900); // inside
     s.note(0x5000, 0x5000); // empty
     assert_eq!(s.snapshot(), vec![(0x1000, 0x4000), (0x8000, 0x9000)]);
+}
+
+/// Offering the same stacks at every epoch arm is no landing:
+/// only the first registration moves the activity accounting,
+/// so an arm cannot decline a proof it overlaps, and the stack
+/// pages still read dirty at every later epoch.
+#[test]
+fn repeat_stack_offers_are_no_landing() {
+    let mem = StampedMemory::new(64 * PAGE, Counters::default());
+    let lent = mem.lent();
+    let (stamp, _) = lent.bump_epoch().expect("epoch");
+    lent.note_stack_range(20 * PAGE, 4 * PAGE);
+    let after_first = lent.stamp_activity();
+    assert_eq!(after_first.completed, 1);
+    for _ in 0..13 {
+        let (stamp, _) = lent.bump_epoch().expect("epoch");
+        lent.note_stack_range(20 * PAGE, 4 * PAGE);
+        assert_eq!(lent.dirty_since(21 * PAGE, PAGE, stamp), Some(true));
+        assert_eq!(lent.dirty_since(30 * PAGE, PAGE, stamp), Some(false));
+    }
+    assert_eq!(lent.stamp_activity(), after_first);
+    assert_eq!(lent.dirty_since(21 * PAGE, PAGE, stamp), Some(true));
 }
 
 /// THE GATHER MEMO FILES ON THE SECOND SIGHTING, ANSWERS ON THE THIRD, AND A GUEST

@@ -1184,8 +1184,8 @@ mod tests {
             fn write(&mut self, off: usize, bytes: &[u8]) {
                 self.0.write(off, bytes)
             }
-            fn stamp_dirty_pages(&self, off: usize, len: usize) {
-                self.0.stamp_dirty_pages(off, len)
+            fn note_stack_range(&self, off: usize, len: usize) {
+                self.0.note_stack_range(off, len)
             }
             // The whole point: `None`, exactly as the browser's `SharedView` does.
         }
@@ -1288,8 +1288,8 @@ mod tests {
             fn write(&mut self, off: usize, bytes: &[u8]) {
                 self.0.write(off, bytes)
             }
-            fn stamp_dirty_pages(&self, off: usize, len: usize) {
-                self.0.stamp_dirty_pages(off, len)
+            fn note_stack_range(&self, off: usize, len: usize) {
+                self.0.note_stack_range(off, len)
             }
         }
 
