@@ -2520,8 +2520,14 @@ impl TextureSnapshots {
                 // The identity is remembered against the contents it
                 // named, so a re-read of those same contents reclaims
                 // it by proof instead of minting a new one by residency.
-                if let Some(&id) = self.pixel_ids.get(k) {
-                    self.record_identity(*k, &old, id);
+                // A resident whose arrival already paid for its hash
+                // records that hash as-is; only a never-hashed one
+                // (`None` - see [`PixelIdentity`]) is hashed here.
+                if let Some(identity) = self.pixel_ids.get(k).copied() {
+                    match identity.hash {
+                        Some(hash) => self.record_identity_hash(*k, hash, identity.id),
+                        None => self.record_identity(*k, &old, identity.id),
+                    }
                 }
             }
             // Everything keyed on this entry goes with it. A stamp or a cadence flag left
@@ -2716,7 +2722,8 @@ impl TextureSnapshots {
         }
         let range = (addr, len);
         let old = self.entries.get(&range).cloned();
-        let old_id = self.pixel_ids.get(&range).copied().unwrap_or(0);
+        let old_identity = self.pixel_ids.get(&range).copied();
+        let old_id = old_identity.map_or(0, |identity| identity.id);
         // THE IDENTITY IS A FUNCTION OF THE CONTENTS, NOT OF
         // RESIDENCY. `insert` is reached when the bytes were
         // proven to have CHANGED, were read for the first
@@ -2734,16 +2741,27 @@ impl TextureSnapshots {
         // where a return is possible - a range with a
         // history, or one being replaced - never on a first
         // read, and it runs over bytes this insert has just
-        // copied anyway.
-        let id = if old.as_deref() == Some(&bytes[..]) && old_id != 0 {
-            old_id
+        // copied anyway. Where it is paid it is stored
+        // beside the identity it settled ([`PixelIdentity`]),
+        // so the buffer's departure records that hash
+        // instead of hashing the same bytes a second time;
+        // a first read stores `None` and its departure pays
+        // the hash then, once.
+        let identity = if old.as_deref() == Some(&bytes[..]) && old_id != 0 {
+            // The resident buffer stands, hash or `None`
+            // exactly as it was: re-inserting unchanged
+            // contents settles nothing new.
+            old_identity.expect("a nonzero identity is stored")
         } else if old.is_some() || self.identity_history.contains_key(&range) {
             let replaced = old.is_some();
             if let Some(old) = &old {
-                self.record_identity(range, old, old_id);
+                match old_identity.and_then(|identity| identity.hash) {
+                    Some(hash) => self.record_identity_hash(range, hash, old_id),
+                    None => self.record_identity(range, old, old_id),
+                }
             }
             let hash = self.hash_identity_bytes(&bytes);
-            match self
+            let id = match self
                 .identity_history
                 .get(&range)
                 .and_then(|held| held.iter().find(|&&(known, _)| known == hash))
@@ -2770,10 +2788,17 @@ impl TextureSnapshots {
                     self.record_identity_hash(range, hash, id);
                     id
                 }
+            };
+            PixelIdentity {
+                id,
+                hash: Some(hash),
             }
         } else {
             self.note_identity(vitars_platform::gpu::TextureIdentityEvent::MintedNoHistory);
-            crate::capture::next_pixels_id()
+            PixelIdentity {
+                id: crate::capture::next_pixels_id(),
+                hash: None,
+            }
         };
         if let Some(old) = self.entries.insert(range, bytes.clone()) {
             self.bytes -= old.len();
@@ -2784,7 +2809,7 @@ impl TextureSnapshots {
         // without going through the read ladder, so without this line a picture would arrive
         // unstamped and be the FIRST thing the next eviction chose, every frame.
         self.used.insert(range, self.frame_seq);
-        self.pixel_ids.insert(range, id);
+        self.pixel_ids.insert(range, identity);
         self.bytes += bytes.len();
     }
 
@@ -2885,7 +2910,9 @@ impl TextureSnapshots {
     /// same id the shared zero-texel buffer carries and is correct for both: neither names a
     /// distinct snapshot.
     pub(super) fn pixels_id(&self, addr: u32, len: usize) -> u64 {
-        self.pixel_ids.get(&(addr, len)).copied().unwrap_or(0)
+        self.pixel_ids
+            .get(&(addr, len))
+            .map_or(0, |identity| identity.id)
     }
 
     /// Clear the per-scene stamp so the next snapshot takes a fresh epoch, which is what
@@ -3646,13 +3673,17 @@ mod identity_history_tests {
         // stands, neither restored nor minted.
         cache.insert(at, 4096, bytes(1));
         // Resident contents replaced by never-held ones:
-        // the departing and arriving buffers both hash.
+        // the departing buffer was never hashed, so it and
+        // the arriving buffer both hash here.
         cache.insert(at, 4096, bytes(2));
         // The first contents return over the resident
-        // entry and reclaim by hash.
+        // entry and reclaim by hash; the departing
+        // buffer's hash is the stored one, so only the
+        // arrival hashes.
         cache.insert(at, 4096, bytes(1));
         // Evicted whole, then re-read unchanged: restored
-        // again, the eviction's recording hash included.
+        // again, the eviction recording the stored hash
+        // without hashing and the arrival proving itself.
         cache.begin_frame();
         cache.evict_textures_to_budget(200 << 20);
         cache.insert(at, 4096, bytes(1));
@@ -3670,13 +3701,57 @@ mod identity_history_tests {
                 minted_history_miss: 1,
                 minted_replaced: 1,
                 palette_minted: 0,
-                // Eight 4 KiB hashes: departing + arriving
-                // on each replacement and return, one
-                // recording per eviction, one proving each
-                // post-eviction arrival.
-                hashed_bytes: 8 * 4096,
+                // Five 4 KiB hashes: departing + arriving
+                // on the first replacement, then one arrival
+                // hash each for the return and the two
+                // post-eviction arrivals. Departures and
+                // evictions of a resident whose hash is
+                // stored add nothing.
+                hashed_bytes: 5 * 4096,
             }
         );
+    }
+
+    #[test]
+    fn a_resident_identity_hash_is_paid_once_not_per_departure() {
+        // A -> B -> C -> D at one range: A arrives unhashed,
+        // so B's arrival pays for A departing and B arriving.
+        // From there each resident buffer's hash is already
+        // known when it departs, so C and D each pay only
+        // their own arrival: four lengths hashed in total,
+        // not the six that re-hashing every departing buffer
+        // costs. Evicting a resident whose hash is known
+        // adds nothing, and contents returning afterwards
+        // still reclaim their exact identities.
+        let mut cache = TextureSnapshots::new();
+        let at = 0x8100_0000;
+        cache.insert(at, 4096, bytes(1));
+        let id_a = cache.pixels_id(at, 4096);
+        assert_eq!(cache.identity_counts.hashed_bytes, 0);
+        cache.insert(at, 4096, bytes(2));
+        let id_b = cache.pixels_id(at, 4096);
+        assert_ne!(id_b, id_a);
+        assert_eq!(cache.identity_counts.hashed_bytes, 2 * 4096);
+        cache.insert(at, 4096, bytes(3));
+        assert_eq!(cache.identity_counts.hashed_bytes, 3 * 4096);
+        cache.insert(at, 4096, bytes(4));
+        let id_d = cache.pixels_id(at, 4096);
+        assert_eq!(cache.identity_counts.hashed_bytes, 4 * 4096);
+        // D departs by eviction, not replacement: its known
+        // hash is recorded as-is, so nothing is hashed.
+        cache.begin_frame();
+        cache.evict_textures_to_budget(200 << 20);
+        assert!(cache.entries.is_empty(), "the entry evicted whole");
+        assert_eq!(cache.identity_counts.hashed_bytes, 4 * 4096);
+        // D returns and reclaims its exact identity, paying
+        // only its own arrival hash to prove the return.
+        cache.insert(at, 4096, bytes(4));
+        assert_eq!(cache.pixels_id(at, 4096), id_d);
+        assert_eq!(cache.identity_counts.hashed_bytes, 5 * 4096);
+        // B returns over the resident D the same way.
+        cache.insert(at, 4096, bytes(2));
+        assert_eq!(cache.pixels_id(at, 4096), id_b);
+        assert_eq!(cache.identity_counts.hashed_bytes, 6 * 4096);
     }
 
     #[test]

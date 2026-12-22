@@ -3,6 +3,33 @@
 
 use super::*;
 
+/// One resident snapshot's identity, and the content hash
+/// that identity was settled by where one exists.
+///
+/// The hash is stored beside the identity so a buffer is
+/// hashed once, not twice: the arrival that paid for the
+/// hash (proving a return, or recording a mint in
+/// [`TextureSnapshots::identity_history`]) leaves it here,
+/// and the departure that records the buffer in that
+/// history - replacement or eviction - reuses it instead
+/// of hashing the same bytes again.
+///
+/// `None` is a buffer no arrival ever hashed: a first read
+/// at its range, the first authored picture there, or an
+/// unchanged resident re-inserted before any of that. Its
+/// departure pays the hash then, once, to record it -
+/// exactly what every departure used to pay. An authored
+/// picture is no exception beyond that first one: later
+/// pictures reuse the departing picture's stored hash and
+/// pay only their own arrival.
+#[derive(Clone, Copy)]
+pub(super) struct PixelIdentity {
+    /// See [`crate::capture::BoundTexture::pixels_id`] for
+    /// why an address will not do.
+    pub(super) id: u64,
+    pub(super) hash: Option<[u64; 2]>,
+}
+
 /// Snapshots of guest texture bytes, keyed by (guest data address, byte length).
 ///
 /// # The problem
@@ -43,10 +70,11 @@ use super::*;
 #[derive(Default)]
 pub(super) struct TextureSnapshots {
     pub(super) entries: FxHashMap<(u32, usize), Arc<[u8]>>,
-    /// The identity minted for each entry's buffer - see
-    /// [`crate::capture::BoundTexture::pixels_id`] for why an address will not do. Written
-    /// only by [`Self::insert`], which is reached only when a NEW buffer is established.
-    pub(super) pixel_ids: FxHashMap<(u32, usize), u64>,
+    /// The identity minted for each entry's buffer, with its
+    /// content hash where one has been paid for - see
+    /// [`PixelIdentity`]. Written only by [`Self::insert`],
+    /// which is reached only when a NEW buffer is established.
+    pub(super) pixel_ids: FxHashMap<(u32, usize), PixelIdentity>,
     /// Contents a range held before, by 128-bit content hash,
     /// with the identity minted for them: an evicted snapshot
     /// re-read unchanged, or a streaming pool cycling back to
