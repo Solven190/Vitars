@@ -1101,10 +1101,11 @@ fn retail_boot_probe() {
     // Artifacts (call trace + frame PNGs) go to the shot dir only when one was given.
     match &shot_dir {
         Some(dir) => {
-            let trace_txt: String = trace
-                .iter()
+            let trace_txt: String = st
+                .capture
+                .trace_iter()
                 .enumerate()
-                .map(|(i, &nid)| format!("{i} {} {nid:#010x}\n", vitars_core::nid::name(nid)))
+                .map(|(i, (nid, _))| format!("{i} {} {nid:#010x}\n", vitars_core::nid::name(nid)))
                 .collect();
             let _ = std::fs::write(format!("{dir}/trace.txt"), trace_txt);
             // Rendering + PNG-encoding every scene is the dominant per-run cost, but when
