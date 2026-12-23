@@ -23,6 +23,13 @@ pub(super) struct SceneShape {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) colour_format: vk::Format,
+    /// The colour image was created mutable-format, so
+    /// a GPU seed may write an sRGB attachment through
+    /// its UNORM view. Only a seeded sRGB scene needs
+    /// it; every other sRGB scene keeps the plain
+    /// image, and a mutable set may serve it where one
+    /// already stands.
+    pub(super) colour_mutable: bool,
     pub(super) depth_format: vk::Format,
     pub(super) samples: u32,
     pub(super) colour_usage: vk::ImageUsageFlags,
@@ -64,7 +71,16 @@ pub(super) struct ScenePoolMeta {
 
 impl ScenePoolMeta {
     pub(super) fn fits(&self, needs: &SceneNeeds) -> bool {
-        self.shape == needs.shape
+        // Exact shape, save mutable format: a mutable
+        // colour image serves a scene that needs no
+        // second view, never the other way round.
+        (self.shape == needs.shape
+            || (self.shape.colour_mutable
+                && !needs.shape.colour_mutable
+                && SceneShape {
+                    colour_mutable: false,
+                    ..self.shape
+                } == needs.shape))
             && self
                 .buffers
                 .iter()
@@ -444,7 +460,7 @@ pub(super) fn scene_needs(
         ColourStart::LoadCpu(pixels) => {
             (pixels.len() as u64).saturating_mul(u64::from(planned.scale).pow(2))
         }
-        ColourStart::Clear(_) | ColourStart::LoadGpu(_) => 0,
+        ColourStart::Clear(_) | ColourStart::LoadGpu(_) | ColourStart::LoadSeed(_) => 0,
     };
     let convert_count = planned
         .textures
@@ -525,16 +541,38 @@ pub(super) fn scene_needs(
                 .map(|sample| sample.scratch_bytes(texture.width, texture.height))
         })
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        // A GPU seed's decode stages through the same
+        // scratch, in sequence with the conversions.
+        .max(match &planned.start {
+            ColourStart::LoadSeed(plan) => {
+                plan.scratch_bytes(planned.stored_width, planned.stored_height)
+            }
+            _ => 0,
+        });
     // The seed descriptor set exists even where the
     // retained image binds directly and no seed image is
-    // created for it.
+    // created for it. A GPU seed binds one set of its
+    // own: the scratch as storage for its decode, or
+    // the converted surface as a sampled image.
     let seed_sets = (planned.samples > 1 && planned.start.loads()) as u32;
+    let (gpu_seed_storage, gpu_seed_images) = match &planned.start {
+        ColourStart::LoadSeed(SeedPlan::Decode { .. }) => (1, 0),
+        ColourStart::LoadSeed(SeedPlan::Convert { .. }) => (0, 1),
+        _ => (0, 0),
+    };
     SceneNeeds {
         shape: SceneShape {
             width: planned.width,
             height: planned.height,
             colour_format: planned.colour.format(),
+            // Mutable format only where a GPU seed
+            // writes the sRGB attachment through its
+            // UNORM view; the seed judgement never reads
+            // the pool, so eligibility cannot run
+            // backwards from what a pooled set holds.
+            colour_mutable: planned.colour == ColourKind::Srgb8
+                && matches!(planned.start, ColourStart::LoadSeed(_)),
             depth_format: planned.depth_format,
             samples: planned.samples,
             colour_usage,
@@ -570,11 +608,18 @@ pub(super) fn scene_needs(
             // and deduplicated; conversions and the seed
             // add their sampled images here.
             let mut descriptors = set_plan.descriptors;
-            descriptors[1] += patch_storage + decode_sets;
-            descriptors[2] += convert_images + seed_sets + patch_images;
+            descriptors[1] += patch_storage + decode_sets + gpu_seed_storage;
+            descriptors[2] += convert_images + seed_sets + patch_images + gpu_seed_images;
             descriptors
         },
-        sets: (set_plan.sets + convert_count + seed_sets + patch_sets + decode_sets).max(1),
+        sets: (set_plan.sets
+            + convert_count
+            + seed_sets
+            + patch_sets
+            + decode_sets
+            + gpu_seed_storage
+            + gpu_seed_images)
+            .max(1),
     }
 }
 
@@ -594,14 +639,32 @@ pub(super) fn create_scene_resources(
         sets: needs.sets,
     });
     if !planned.depth_only {
-        (res.colour_image, res.colour_memory, res.colour_view) = create_image(
-            device,
-            planned.width,
-            planned.height,
-            planned.colour.format(),
-            needs.shape.colour_usage,
-            vk::ImageAspectFlags::COLOR,
-        )?;
+        // An sRGB attachment a GPU seed writes through
+        // its UNORM view, so its bytes land raw as the
+        // CPU seed's upload spelled them: mutable
+        // format at creation, as a retained sRGB image
+        // already spells it. The shape names it, so a
+        // plain sRGB scene creates the plain image.
+        (res.colour_image, res.colour_memory, res.colour_view) =
+            if needs.shape.colour_mutable {
+                create_image_mutable(
+                    device,
+                    planned.width,
+                    planned.height,
+                    planned.colour.format(),
+                    needs.shape.colour_usage,
+                    vk::ImageAspectFlags::COLOR,
+                )?
+            } else {
+                create_image(
+                    device,
+                    planned.width,
+                    planned.height,
+                    planned.colour.format(),
+                    needs.shape.colour_usage,
+                    vk::ImageAspectFlags::COLOR,
+                )?
+            };
     }
     if planned.samples > 1 {
         (res.msaa_image, res.msaa_memory, res.msaa_view) = create_image_samples(

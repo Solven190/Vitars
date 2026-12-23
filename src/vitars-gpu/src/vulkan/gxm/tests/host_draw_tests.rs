@@ -1462,6 +1462,7 @@ fn pooled_scene_resources_fit_only_their_exact_shape() {
         width: 720,
         height: 408,
         colour_format: vk::Format::R8G8B8A8_UNORM,
+        colour_mutable: false,
         depth_format: vk::Format::D32_SFLOAT_S8_UINT,
         samples: 1,
         colour_usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
@@ -1518,6 +1519,32 @@ fn pooled_scene_resources_fit_only_their_exact_shape() {
     }));
     assert!(!meta.fits(&SceneNeeds {
         shape: SceneShape { dest: true, ..shape },
+        ..needs
+    }));
+    // Mutable format is the one asymmetry: a plain
+    // pooled image never serves a GPU-seeded sRGB
+    // scene, whose UNORM view it cannot spell, while
+    // a mutable set serves a plain scene whole.
+    assert!(!meta.fits(&SceneNeeds {
+        shape: SceneShape {
+            colour_mutable: true,
+            ..shape
+        },
+        ..needs
+    }));
+    let mutable_meta = ScenePoolMeta {
+        shape: SceneShape {
+            colour_mutable: true,
+            ..shape
+        },
+        ..meta
+    };
+    assert!(mutable_meta.fits(&needs));
+    assert!(mutable_meta.fits(&SceneNeeds {
+        shape: SceneShape {
+            colour_mutable: true,
+            ..shape
+        },
         ..needs
     }));
 }

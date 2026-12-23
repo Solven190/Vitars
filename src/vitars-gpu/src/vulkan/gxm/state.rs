@@ -2283,11 +2283,21 @@ pub(super) struct PlannedPlanePatch {
     pub(super) entries_bytes: u64,
 }
 
+/// A scratch byte count rounded up to whole words:
+/// the fill that zeroes the scratch is a
+/// `vkCmdFillBuffer`, whose size must be a multiple
+/// of four, and the buffer the pool sizes from the
+/// same count must hold the rounded fill whole.
+pub(super) fn scratch_fill_bytes(bytes: u64) -> u64 {
+    bytes.div_ceil(4).saturating_mul(4)
+}
+
 impl ColourSamplePlan {
     /// Scratch bytes the byte-view copies stage through, or
     /// zero for a shader conversion: the descriptor's byte
     /// space, or a copy's whole pitched rows where those
-    /// run past it by their last row's padding.
+    /// run past it by their last row's padding, rounded
+    /// up to whole words for the fill that zeroes it.
     pub(super) fn scratch_bytes(&self, width: u32, height: u32) -> u64 {
         match self {
             Self::Shader { .. } | Self::SelfWindow { .. } => 0,
@@ -2306,17 +2316,19 @@ impl ColourSamplePlan {
                     + u64::from(height.saturating_sub(1)) * u64::from(*row_bytes)
                     + u64::from(width) * u64::from(*texel_bytes)
                     + if decode.is_some() { 3 } else { 0 };
-                copies
-                    .iter()
-                    .map(|copy| {
-                        copy.shift
-                            + u64::from(copy.rows)
-                                * u64::from(copy.pitch_px)
-                                * u64::from(copy.guest_bpp)
-                    })
-                    .max()
-                    .unwrap_or(0)
-                    .max(descriptor)
+                scratch_fill_bytes(
+                    copies
+                        .iter()
+                        .map(|copy| {
+                            copy.shift
+                                + u64::from(copy.rows)
+                                    * u64::from(copy.pitch_px)
+                                    * u64::from(copy.guest_bpp)
+                        })
+                        .max()
+                        .unwrap_or(0)
+                        .max(descriptor),
+                )
             }
         }
     }
@@ -2524,6 +2536,71 @@ pub(super) enum ColourStart {
     Clear([f32; 4]),
     LoadGpu(ColourRef),
     LoadCpu(Arc<[u8]>),
+    /// The standing overlay composed on the GPU into
+    /// the attachment itself, where the CPU seed would
+    /// materialise its surfaces, reconstruct its bytes
+    /// and upload them: the same seed, spelled where
+    /// the surfaces already rest.
+    LoadSeed(SeedPlan),
+}
+
+/// One GPU overlap seed, judged whole at chain start:
+/// identity-encoded standing surfaces copied in pass
+/// order into the scratch byte space and decoded per
+/// texel under the target's own descriptor, or the one
+/// surface the descriptor names converted through the
+/// shader that replays its guest encode and the
+/// descriptor's decode. Either writes the attachment
+/// the load pass then reads, byte-identical to the CPU
+/// seed's upload.
+pub(super) enum SeedPlan {
+    Decode {
+        copies: Vec<ByteCopy>,
+        row_bytes: u32,
+        offset: u64,
+        texel_bytes: u32,
+        spec: GuestDecodeSpec,
+    },
+    Convert {
+        spec: ColourConvertSpec,
+        source: ColourRef,
+    },
+}
+
+impl SeedPlan {
+    /// Scratch bytes the decode copies stage through,
+    /// as [`ColourSamplePlan::scratch_bytes`] spells
+    /// them; a conversion stages none.
+    pub(super) fn scratch_bytes(&self, width: u32, height: u32) -> u64 {
+        match self {
+            Self::Convert { .. } => 0,
+            Self::Decode {
+                copies,
+                row_bytes,
+                offset,
+                texel_bytes,
+                ..
+            } => {
+                let descriptor = *offset
+                    + u64::from(height.saturating_sub(1)) * u64::from(*row_bytes)
+                    + u64::from(width) * u64::from(*texel_bytes)
+                    + 3;
+                scratch_fill_bytes(
+                    copies
+                        .iter()
+                        .map(|copy| {
+                            copy.shift
+                                + u64::from(copy.rows)
+                                    * u64::from(copy.pitch_px)
+                                    * u64::from(copy.guest_bpp)
+                        })
+                        .max()
+                        .unwrap_or(0)
+                        .max(descriptor),
+                )
+            }
+        }
+    }
 }
 
 impl ColourStart {
@@ -4936,6 +5013,7 @@ mod tests {
                     float_source: false,
                     src_offset: (0, 0),
                     byte_map: [0; 4],
+                    float_output: false,
                 },
                 false,
                 SelfWindowSource::Start,

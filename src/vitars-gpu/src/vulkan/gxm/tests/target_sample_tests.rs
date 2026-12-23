@@ -1519,6 +1519,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             float_source: true,
             src_offset: (0, 0),
             byte_map: [0; 4],
+            float_output: false,
         })
     );
     let padded = byte_view(0x1000, 8, 4, 0x9a, 0, 40);
@@ -1534,6 +1535,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             float_source: true,
             src_offset: (0, 0),
             byte_map: [0; 4],
+            float_output: false,
         })
     );
     // An offset or pitch that is no translated window
@@ -1591,6 +1593,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             float_source: true,
             src_offset: (0, 0),
             byte_map: [0; 4],
+            float_output: false,
         })
     );
     assert_eq!(
@@ -1603,6 +1606,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             float_source: true,
             src_offset: (0, 0),
             byte_map: [0; 4],
+            float_output: false,
         })
     );
     // A byte-kind surface converts from its byte lanes: a
@@ -1620,6 +1624,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             float_source: false,
             src_offset: (0, 0),
             byte_map: [0; 4],
+            float_output: false,
         })
     );
     let packed = byte_view(0x1000, 8, 4, 0x05, 0, 16);
@@ -1633,6 +1638,7 @@ fn conversion_predicates_are_exact_or_cpu() {
             float_source: false,
             src_offset: (0, 0),
             byte_map: [0; 4],
+            float_output: false,
         })
     );
 
@@ -1897,6 +1903,7 @@ fn colour_conversion_shaders_translate() {
         float_source: true,
         src_offset: (0, 0),
         byte_map: [0; 4],
+        float_output: false,
     };
     let unswapped = colour_convert_wgsl(spec(2, 0));
     assert!(unswapped.contains("packed_word(c.r, 6u) | (packed_word(c.g, 6u) << 11u)"));
@@ -1928,6 +1935,7 @@ fn colour_conversion_shaders_translate() {
                             float_source,
                             src_offset: (0, 0),
                             byte_map: [0; 4],
+                            float_output: false,
                         };
                         assert!(
                             wgsl_to_spirv(&colour_convert_wgsl(spec)).is_ok(),
@@ -1947,6 +1955,7 @@ fn colour_conversion_shaders_translate() {
             let spec = GuestDecodeSpec {
                 base_format,
                 selector,
+                float_texels: false,
             };
             assert!(
                 wgsl_to_spirv(&guest_decode_wgsl(spec)).is_ok(),
@@ -2164,6 +2173,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
             float_source: true,
             src_offset: (128, 384),
             byte_map: [0; 4],
+            float_output: false,
         }
     );
     assert!(colour_convert_wgsl(spec).contains(
@@ -2172,6 +2182,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
     let whole = ColourConvertSpec {
         src_offset: (0, 0),
         byte_map: [0; 4],
+        float_output: false,
         ..spec
     };
     assert!(colour_convert_wgsl(whole)
@@ -2181,6 +2192,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
     let mapped = ColourConvertSpec {
         src_offset: (0, 0),
         byte_map: [360, 384, 360, 204],
+        float_output: false,
         ..spec
     };
     let wgsl = colour_convert_wgsl(mapped);

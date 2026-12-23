@@ -338,6 +338,9 @@ impl GxmSceneRenderer {
                     && colour.height == stored_height
                     && colour.kind == ColourKind::of(target)
             }),
+            // Judged whole against the target at chain
+            // start: its extent is the descriptor's.
+            ColourStart::LoadSeed(_) => scene.target.is_some(),
         };
         if !whole {
             return Err(VulkanError::InvalidDraw(
@@ -1163,6 +1166,9 @@ impl GxmSceneRenderer {
                     if is_final { clear } else { [0.0, 0.0, 0.0, 0.0] },
                     !is_final && crate::gpu_state::rtt_clear_every_frame(),
                     &seed_materialize,
+                    convert_support,
+                    &mut convert_ready,
+                    &mut decode_ready,
                 ),
                 None => Ok((ColourStart::Clear([0.0; 4]), None, false)),
             };
@@ -1539,7 +1545,16 @@ impl GxmSceneRenderer {
         clear: [f32; 4],
         clear_every_frame: bool,
         materialize: &dyn Fn(&[ColourRef]) -> Result<Vec<Arc<[u8]>>, VulkanError>,
+        support: ConvertSupport,
+        convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
+        decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
     ) -> PlanResult<(ColourStart, Option<usize>, bool)> {
+        // The GPU seed first, where it spells the
+        // overlay exact: no fence, no reconstruction, no
+        // upload. A miss leaves the CPU seed whole.
+        if let Some(plan) = gpu_seed(target, live, support, convert_ready, decode_ready) {
+            return Ok((ColourStart::LoadSeed(plan), None, true));
+        }
         match overlap_seed(target, live, materialize)? {
             OverlapSeed::Bytes(bytes) => {
                 return Ok((ColourStart::LoadCpu(bytes), None, true));

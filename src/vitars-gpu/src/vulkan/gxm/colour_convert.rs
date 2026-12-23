@@ -699,7 +699,7 @@ fn colour_decode_wgsl(spec: ColourConvertSpec) -> String {
 /// the sampler reads: half texels where the descriptor
 /// is float, the byte image otherwise.
 pub(super) fn convert_format(spec: ColourConvertSpec) -> vk::Format {
-    if descriptor_is_wide(spec.descriptor_base) {
+    if descriptor_is_wide(spec.descriptor_base) || spec.float_output {
         vk::Format::R16G16B16A16_SFLOAT
     } else {
         vk::Format::R8G8B8A8_UNORM
@@ -909,7 +909,7 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
          }}\n",
         helpers = CONVERT_HELPERS,
         encode = colour_encode_wgsl(spec),
-        decode = if descriptor_is_wide(spec.descriptor_base) {
+        decode = if descriptor_is_wide(spec.descriptor_base) || spec.float_output {
             colour_decode_float_wgsl(spec)
         } else {
             format!("vec4<f32>({}) / 255.0", colour_decode_wgsl(spec))
@@ -998,6 +998,7 @@ pub(super) fn guest_decode_wgsl(spec: GuestDecodeSpec) -> String {
         float_source: false,
         src_offset: (0, 0),
         byte_map: [0; 4],
+        float_output: false,
     };
     let bytes = descriptor_bytes(spec.base_format).unwrap_or(4);
     let mut guest = String::new();

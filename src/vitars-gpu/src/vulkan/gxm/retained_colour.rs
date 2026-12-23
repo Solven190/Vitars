@@ -205,6 +205,13 @@ pub(super) struct ColourConvertSpec {
     /// texel's index in the surface's byte space. Zero
     /// is the plain translated window above.
     pub(super) byte_map: [u32; 4],
+    /// Write half texels where a byte descriptor would
+    /// quantise: a float attachment seeded from this
+    /// conversion holds the descriptor's lanes whole,
+    /// as its CPU seed bytes spell them. Only a seed
+    /// into a float target sets it; a sampled conversion
+    /// writes the seam its descriptor declares.
+    pub(super) float_output: bool,
 }
 
 /// One surface's tight rows copied into a byte-view
@@ -225,16 +232,24 @@ pub(super) struct ColourConvertSpec {
 pub(super) struct GuestDecodeSpec {
     pub(super) base_format: u32,
     pub(super) selector: u32,
+    /// Write half texels for a float attachment seeded
+    /// from this decode, as [`ColourConvertSpec`] spells
+    /// it; a sampled decode leaves it clear and writes
+    /// the seam its descriptor declares.
+    pub(super) float_texels: bool,
 }
 
 impl GuestDecodeSpec {
     /// Whether the decode writes half texels: a wide
-    /// descriptor's lanes whole, or the four-half
-    /// identity spelling. Every other spelling writes
-    /// the byte image the CPU reconstruction uploads,
-    /// gamma sampled through its sRGB view.
+    /// descriptor's lanes whole, the four-half identity
+    /// spelling, or a float seed's lanes whole. Every
+    /// other spelling writes the byte image the CPU
+    /// reconstruction uploads, gamma sampled through
+    /// its sRGB view.
     pub(super) fn float_output(self) -> bool {
-        super::target_sample::descriptor_is_wide(self.base_format) || self.base_format == 0x1b
+        self.float_texels
+            || super::target_sample::descriptor_is_wide(self.base_format)
+            || self.base_format == 0x1b
     }
 }
 

@@ -1077,6 +1077,158 @@ pub(super) fn overlap_seed(
     Ok(OverlapSeed::Bytes(bytes.into()))
 }
 
+/// The GPU spelling of a required overlap seed, where
+/// one serves it exactly: the one touching surface
+/// converted through its guest encode and the target
+/// descriptor's decode, or identity-encoded standing
+/// surfaces copied in pass order into the scratch byte
+/// space and decoded under that descriptor, either
+/// writing the attachment the CPU seed's bytes would
+/// upload into. Judged only where the CPU seed itself
+/// is exact - the same need, descriptor and overlay
+/// coverage - so a miss here leaves [`overlap_seed`]
+/// to answer whole, refusal included, and no shape
+/// seeds on the GPU that the CPU would refuse.
+/// Multisampled and raw64 targets keep the CPU seed:
+/// their load spells per-sample or raw words no
+/// fullscreen decode writes. A signed-wide descriptor
+/// over a byte attachment and a NaN-capable float
+/// descriptor keep it too, for the reasons named at
+/// the gate below. The pipelines are probed here,
+/// where the CPU seed can still answer.
+pub(super) fn gpu_seed(
+    target: &RttTarget,
+    live: &[LiveColour],
+    support: ConvertSupport,
+    convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
+    decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
+) -> Option<SeedPlan> {
+    let earlier: Vec<(TargetSurface, bool)> = live
+        .iter()
+        .map(|slot| (slot.surface, slot.standing))
+        .collect();
+    if seed_need(target, &earlier) != SeedNeed::Required {
+        return None;
+    }
+    let kind = ColourKind::of(target);
+    if kind == ColourKind::Raw64 || scene_samples(target) != 1 || raw_msaa(target) {
+        return None;
+    }
+    let descriptor = target_descriptor(target)?;
+    let standing: Vec<usize> = live
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.standing)
+        .map(|(index, _)| index)
+        .collect();
+    let surfaces: Vec<TargetSurface> = standing.iter().map(|&index| live[index].surface).collect();
+    if !exact_overlay_sample(&descriptor, &surfaces) {
+        return None;
+    }
+    // Every surface the descriptor's tight rows touch
+    // must rest on the GPU: a CPU-only surface's bytes
+    // are the CPU seed's to compose, and a surface with
+    // neither is its refusal to name.
+    let touching: Vec<usize> = standing
+        .iter()
+        .copied()
+        .filter(|&index| surface_tight_intersects_descriptor(&descriptor, &live[index].surface))
+        .collect();
+    if touching.is_empty() || touching.iter().any(|&index| live[index].gpu.is_none()) {
+        return None;
+    }
+    // A float attachment seeds half texels whole, a
+    // byte attachment the quantised byte: the output
+    // spelling must be the attachment's own, or the
+    // CPU seed answers.
+    let float_output = kind == ColourKind::Float16;
+    if float_output
+        != matches!(
+            descriptor.base_format,
+            0x0b | 0x11 | 0x12 | 0x19 | 0x1a | 0x9a
+        )
+    {
+        return None;
+    }
+    // A wide descriptor's conversion and decode
+    // pipelines write half texels whole - that is the
+    // sampled spelling, signed lanes unclamped - so
+    // over a byte attachment they would draw through
+    // a half-texel pass into a byte framebuffer. The
+    // signed-wide descriptors are exactly the wide
+    // ones the float list above lets past on a byte
+    // target; the CPU seed decodes their lanes to the
+    // attachment's bytes exact, so it answers whole.
+    if descriptor_is_wide(descriptor.base_format) && !float_output {
+        return None;
+    }
+    // F16, F16F16 and F32 guest texels can spell a
+    // NaN, whose sign and payload the CPU seed carries
+    // into the half texel whole; a fragment store of
+    // the same NaN canonicalises it, so the GPU seed
+    // would not land the CPU seed's bytes. The packed
+    // float descriptors spell no NaN - every lane is
+    // a finite small float - and keep the GPU seed.
+    if float_output && matches!(descriptor.base_format, 0x0b | 0x11 | 0x12) {
+        return None;
+    }
+    // One touching surface converts whole where its
+    // texel width spells the descriptor's: no scratch,
+    // no copies, the encode and decode replayed per
+    // texel exactly as the overlay paints them.
+    if touching.len() == 1
+        && support.shader
+        && (!float_output || support.float_shader)
+        && let Some(mut spec) = convert_spec(&descriptor, &live[touching[0]].surface)
+    {
+        let source = live[touching[0]].gpu.expect("checked above");
+        if source.sampleable
+            && !(source.kind == ColourKind::Srgb8 && source.present_view == vk::ImageView::null())
+        {
+            spec.float_output = float_output;
+            if convert_ready(spec) {
+                return Some(SeedPlan::Convert { spec, source });
+            }
+        }
+    }
+    // A composite of identity-encoded surfaces copies
+    // into scratch in pass order, latest writer last,
+    // and decodes there; a non-identity writer in the
+    // composite keeps the CPU seed whole.
+    if !support.byte || !support.byte_decode {
+        return None;
+    }
+    let mut spec = guest_decode_spec(&descriptor)?;
+    spec.float_texels = float_output;
+    let parts = guest_decode_parts(&descriptor, &surfaces)?;
+    if !decode_range_fits(&descriptor, &parts, support) {
+        return None;
+    }
+    let (parts, _, offset, texel_bytes) = parts;
+    let mut copies = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let slot = &live[standing[part.index]];
+        let source = slot.gpu.expect("checked above");
+        if source.width != slot.surface.width || part.rows > source.height {
+            return None;
+        }
+        copies.push(ByteCopy {
+            source,
+            guest_bpp: part.guest_bpp,
+            pitch_px: part.pitch_px,
+            rows: part.rows,
+            shift: part.shift,
+        });
+    }
+    decode_ready(spec).then_some(SeedPlan::Decode {
+        copies,
+        row_bytes: descriptor.row_bytes,
+        offset,
+        texel_bytes,
+        spec,
+    })
+}
+
 /// The store-window refusal in detail, as a dedup key
 /// without addresses and the detail itself: the captured
 /// and linked counts, each captured window's address,

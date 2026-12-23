@@ -5781,6 +5781,525 @@ fn overlap_seed_preserves_unpainted_texels() {
     }
 }
 
+/// The overlap seed composes on the GPU: composite
+/// latest-writer, offset, pitch-padding zero grace,
+/// gamma bytes carried raw and the F11 alpha lane all
+/// land byte-identical to the CPU seed, with no
+/// materialisation, seed fence or CPU reconstruction.
+/// A multisampled overlap keeps the CPU seed whole.
+#[test]
+fn overlap_seed_composes_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    // A pass painting its left half green over the seed.
+    let paint_left = |height: u32| {
+        let mut green_draw = draw([0.0, 1.0, 0.0, 1.0]);
+        green_draw.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 3, height - 1],
+        };
+        scene(vec![green_draw])
+    };
+    let run = |chain: &[RenderScene]| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, chain, [0.0, 0.0, 0.0, 1.0], 16)
+                .expect("seeded chain"),
+        );
+        let timing = &renderer.chain_timing;
+        (
+            targets,
+            (
+                timing.materialisations,
+                timing.mat_seed,
+                timing.cpu_distinct,
+                timing.overlay_seeds,
+            ),
+        )
+    };
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    // Composite: the 4x4 blue surface wrote last over
+    // the 8x4 red one's first two rows in byte space.
+    let mut blue = scene(vec![draw([0.0, 0.0, 1.0, 1.0])]);
+    {
+        let target = blue.target.as_mut().expect("target");
+        target.width = 4;
+        target.stride_px = 4;
+    }
+    let (targets, counters) = run(&[scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), blue, paint_left(4)]);
+    assert_eq!(counters, (0, 0, 0, 2), "composite seed counters");
+    for y in 0..4 {
+        for x in 0..8 {
+            let expected = if x < 4 {
+                green
+            } else if y < 2 {
+                [0, 0, 255, 255]
+            } else {
+                red
+            };
+            assert_eq!(texel(&targets[2].rgba, x, y), expected, "composite {x},{y}");
+        }
+    }
+    // Offset: the target names row 1, texel 2 of the
+    // red surface, at its pitch.
+    let mut offset = paint_left(2);
+    {
+        let target = offset.target.as_mut().expect("target");
+        target.data_addr = 0x1000 + 40;
+        target.height = 2;
+    }
+    let (targets, counters) = run(&[scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), offset]);
+    assert_eq!(counters, (0, 0, 0, 1), "offset seed counters");
+    for y in 0..2 {
+        for x in 0..8 {
+            let expected = if x < 4 { green } else { red };
+            assert_eq!(texel(&targets[1].rgba, x, y), expected, "offset {x},{y}");
+        }
+    }
+    // Pitch padding: the writer's rows sit at stride
+    // 16, the target reads at stride 8, so its odd rows
+    // name pitch padding and seed as the zero grace.
+    let mut wide = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    wide.target.as_mut().expect("target").stride_px = 16;
+    let (targets, counters) = run(&[wide, paint_left(4)]);
+    assert_eq!(counters, (0, 0, 0, 1), "padding seed counters");
+    for y in 0..4 {
+        for x in 4..8 {
+            let expected = if y % 2 == 0 { red } else { [0, 0, 0, 0] };
+            assert_eq!(texel(&targets[1].rgba, x, y), expected, "padding {x},{y}");
+        }
+    }
+    // Gamma: the seed carries the sRGB bytes the
+    // writer stored, never re-encoded.
+    let mut gamma_writer = scene(vec![draw([0.5, 0.25, 0.0, 1.0])]);
+    gamma_writer.target.as_mut().expect("target").gamma = true;
+    let mut gamma_final = paint_left(2);
+    {
+        let target = gamma_final.target.as_mut().expect("target");
+        target.height = 2;
+        target.gamma = true;
+    }
+    let (targets, counters) = run(&[gamma_writer, gamma_final]);
+    assert_eq!(counters, (0, 0, 0, 1), "gamma seed counters");
+    for y in 0..2 {
+        for x in 0..8 {
+            let expected = if x < 4 { green } else { [188, 137, 0, 255] };
+            assert_eq!(texel(&targets[1].rgba, x, y), expected, "gamma {x},{y}");
+        }
+    }
+    // F11F11F10: the float lanes survive the seed and
+    // the unstored alpha lane seeds as one, whatever
+    // alpha the writer's fragment left in the
+    // attachment.
+    let mut f11_writer = scene(vec![draw([0.75, 0.5, 0.25, 0.25])]);
+    f11_writer.target.as_mut().expect("target").format = 0x2100_0000;
+    let mut f11_final = paint_left(2);
+    {
+        let target = f11_final.target.as_mut().expect("target");
+        target.height = 2;
+        target.format = 0x2100_0000;
+    }
+    let (targets, counters) = run(&[f11_writer, f11_final]);
+    assert_eq!(counters, (0, 0, 0, 1), "f11 seed counters");
+    let halves = |x: usize, y: usize| -> [u16; 4] {
+        let at = (y * 8 + x) * 8;
+        std::array::from_fn(|lane| {
+            u16::from_le_bytes([
+                targets[1].rgba[at + lane * 2],
+                targets[1].rgba[at + lane * 2 + 1],
+            ])
+        })
+    };
+    for y in 0..2 {
+        assert_eq!(halves(0, y), [0, 0x3c00, 0, 0x3c00], "f11 painted {y}");
+        assert_eq!(
+            halves(4, y),
+            [0x3a00, 0x3800, 0x3400, 0x3c00],
+            "f11 seeded {y}"
+        );
+    }
+    // Multisampled: the CPU seed answers whole, as
+    // before, materialisation and all.
+    let mut msaa = paint_left(2);
+    {
+        let target = msaa.target.as_mut().expect("target");
+        target.height = 2;
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    let (targets, counters) = run(&[scene(vec![draw([1.0, 0.0, 0.0, 1.0])]), msaa]);
+    assert!(
+        counters.0 >= 1 && counters.1 >= 1 && counters.3 == 1,
+        "msaa keeps the CPU seed: {counters:?}"
+    );
+    for y in 0..2 {
+        for x in 0..8 {
+            let expected = if x < 4 { green } else { red };
+            assert_eq!(texel(&targets[1].rgba, x, y), expected, "msaa {x},{y}");
+        }
+    }
+}
+
+/// The GPU seed judgement: one touching surface
+/// converts, an identity composite decodes, and every
+/// shape it cannot spell whole - multisample, raw64,
+/// a non-identity composite, a CPU-only surface, a
+/// device without the support - leaves the CPU seed
+/// to answer, never a refusal of its own.
+#[test]
+fn gpu_seed_judgement_falls_back_whole() {
+    let _knob = knob_read_lock();
+    let target = |width: u32, height: u32, format: u32| RttTarget {
+        data_addr: 0x1000,
+        width,
+        height,
+        format,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: width,
+    };
+    let slot = |width: u32, height: u32, stride_px: u32, format: u32| {
+        let mut slot = LiveColour::new(TargetSurface {
+            addr: 0x1000,
+            width,
+            height,
+            stride_px,
+            format,
+            gamma: false,
+        });
+        slot.gpu = Some(null_colour(width, height).reference(format));
+        slot
+    };
+    let support = ConvertSupport {
+        shader: true,
+        float_shader: true,
+        byte: true,
+        byte_lane: true,
+        byte_word_snorm: true,
+        byte_word_float: true,
+        byte_float32: true,
+        byte_decode: true,
+        byte_decode_range: u64::MAX,
+    };
+    let judge = |target: &RttTarget, live: &[LiveColour], support: ConvertSupport| {
+        gpu_seed(target, live, support, &mut |_| true, &mut |_| true)
+    };
+    // One touching surface converts; an identity
+    // composite decodes.
+    let smaller = target(4, 2, 0);
+    assert!(matches!(
+        judge(&smaller, &[slot(8, 4, 8, 0)], support),
+        Some(SeedPlan::Convert { .. })
+    ));
+    let whole = target(8, 4, 0);
+    assert!(matches!(
+        judge(&whole, &[slot(8, 4, 8, 0), slot(4, 4, 4, 0)], support),
+        Some(SeedPlan::Decode { .. })
+    ));
+    // A non-identity writer in the composite keeps
+    // the CPU seed: its guest bytes are no copy's.
+    assert!(
+        judge(
+            &whole,
+            &[slot(8, 4, 8, 0), slot(4, 4, 8, 0x3000_0000)],
+            support
+        )
+        .is_none()
+    );
+    // Multisampled and raw64 targets keep the CPU seed.
+    let mut msaa = smaller;
+    msaa.multisample = 2;
+    msaa.msaa_downscale = true;
+    assert!(judge(&msaa, &[slot(8, 4, 8, 0)], support).is_none());
+    let raw = target(4, 2, 0x0100_0000);
+    assert!(judge(&raw, &[slot(8, 4, 8, 0x0100_0000)], support).is_none());
+    // A signed-wide descriptor over a byte attachment
+    // keeps the CPU seed whole, single surface and
+    // identity composite alike: the conversion and
+    // decode pipelines a wide descriptor spells write
+    // half texels, and a half-texel pass over a byte
+    // attachment is no seed at all. The CPU seed
+    // decodes the signed lanes to the attachment's
+    // bytes exact.
+    for format in [0xE080_0000, 0x2080_0000] {
+        assert!(
+            judge(&target(4, 2, format), &[slot(8, 4, 8, format)], support).is_none(),
+            "signed-wide single {format:#x} keeps the CPU seed"
+        );
+        assert!(
+            judge(
+                &target(8, 4, format),
+                &[slot(8, 4, 8, 0), slot(4, 4, 4, 0)],
+                support
+            )
+            .is_none(),
+            "signed-wide composite {format:#x} keeps the CPU seed"
+        );
+    }
+    // A float descriptor whose guest texels can spell
+    // a NaN - F16, F16F16, F32 - keeps the CPU seed
+    // whole: the CPU seed carries the NaN's sign and
+    // payload spelling, a fragment store of the same
+    // NaN canonicalises it. The packed float formats
+    // spell no NaN and seed on the GPU as before.
+    for format in [0xF000_0000, 0x0080_0000, 0x1080_0000] {
+        assert!(
+            judge(&target(4, 2, format), &[slot(8, 4, 8, format)], support).is_none(),
+            "nan-capable float {format:#x} keeps the CPU seed"
+        );
+    }
+    // A CPU-only surface and a device without the
+    // support leave the CPU seed whole.
+    let mut cpu_only = slot(8, 4, 8, 0);
+    cpu_only.gpu = None;
+    cpu_only.cpu = Some(vec![0; 128].into());
+    assert!(judge(&smaller, &[cpu_only], support).is_none());
+    assert!(judge(&smaller, &[slot(8, 4, 8, 0)], ConvertSupport::default()).is_none());
+}
+
+/// A signed-wide overlap seed - S8S8S8S8 and S16 over
+/// their byte attachments - keeps the CPU seed whole,
+/// single surface and composite alike: exact pixels
+/// through the CPU decode, materialisation counters
+/// naming the CPU seed the GPU spelling refused.
+#[test]
+fn overlap_seed_signed_wide_keeps_cpu_seed() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let paint_left = |height: u32, format: u32| {
+        let mut green_draw = draw([0.0, 1.0, 0.0, 1.0]);
+        green_draw.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 3, height - 1],
+        };
+        let mut pass = scene(vec![green_draw]);
+        let target = pass.target.as_mut().expect("target");
+        target.height = height;
+        target.format = format;
+        pass
+    };
+    let writer = |colour: [f32; 4], width: u32, format: u32| {
+        let mut pass = scene(vec![draw(colour)]);
+        let target = pass.target.as_mut().expect("target");
+        target.width = width;
+        target.stride_px = width;
+        target.format = format;
+        pass
+    };
+    let run = |chain: &[RenderScene]| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, chain, [0.0, 0.0, 0.0, 1.0], 16)
+                .expect("seeded chain"),
+        );
+        let timing = &renderer.chain_timing;
+        (
+            targets,
+            (
+                timing.materialisations,
+                timing.mat_seed,
+                timing.cpu_distinct,
+                timing.overlay_seeds,
+            ),
+        )
+    };
+    let green = [0, 255, 0, 255];
+    let red = [255, 0, 0, 255];
+    // S8S8S8S8 seeds its raw signed bytes whole; S16
+    // seeds the red lane's signed value decoded back
+    // to the byte, and the blue writer's zero red lane
+    // as black with the fill alpha.
+    for (label, format, composite_top) in [
+        ("s8s8s8s8", 0xE080_0000, [0, 0, 255, 255]),
+        ("s16", 0x2080_0000, [0, 0, 0, 255]),
+    ] {
+        let (targets, counters) = run(&[
+            writer([1.0, 0.0, 0.0, 1.0], 8, format),
+            paint_left(2, format),
+        ]);
+        assert_eq!(counters, (1, 1, 0, 1), "{label} single seed counters");
+        for y in 0..2 {
+            for x in 0..8 {
+                let expected = if x < 4 { green } else { red };
+                assert_eq!(
+                    texel(&targets[1].rgba, x, y),
+                    expected,
+                    "{label} single {x},{y}"
+                );
+            }
+        }
+        let (targets, counters) = run(&[
+            writer([1.0, 0.0, 0.0, 1.0], 8, format),
+            writer([0.0, 0.0, 1.0, 1.0], 4, format),
+            paint_left(4, format),
+        ]);
+        // Two CPU seeds, two materialisations: the
+        // second writer's seed materialises the first
+        // surface, whose CPU bytes the composite seed
+        // then holds already beside the second's.
+        assert_eq!(counters, (2, 2, 0, 2), "{label} composite seed counters");
+        for y in 0..4 {
+            for x in 0..8 {
+                let expected = if x < 4 {
+                    green
+                } else if y < 2 {
+                    composite_top
+                } else {
+                    red
+                };
+                assert_eq!(
+                    texel(&targets[2].rgba, x, y),
+                    expected,
+                    "{label} composite {x},{y}"
+                );
+            }
+        }
+    }
+}
+
+/// The scratch a fill clears is a whole number of
+/// words: `vkCmdFillBuffer` takes a size multiple of
+/// four, so both scratch spellings - the byte
+/// conversion's and the GPU seed decode's - round
+/// their byte space up, descriptor-dominant and
+/// copy-dominant alike, and the buffer the pool sizes
+/// from the same number holds the rounded fill.
+#[test]
+fn scratch_fill_size_is_whole_words() {
+    let copy = |shift: u64| ByteCopy {
+        source: null_colour(3, 1).reference(0),
+        guest_bpp: 1,
+        pitch_px: 3,
+        rows: 1,
+        shift,
+    };
+    let byte = |decode: Option<PlannedGuestDecode>| ColourSamplePlan::Byte {
+        copies: vec![copy(0)],
+        row_bytes: 3,
+        components: 0,
+        offset: 0,
+        texel_bytes: 1,
+        patch: Vec::new(),
+        decode,
+    };
+    // Three tight bytes, no decode word: one word.
+    assert_eq!(byte(None).scratch_bytes(3, 1), 4);
+    // A decode reads the word its last byte names:
+    // three bytes plus the word's tail, two words.
+    assert_eq!(
+        byte(Some(PlannedGuestDecode {
+            spec: GuestDecodeSpec {
+                base_format: 0,
+                selector: 0,
+                float_texels: false,
+            },
+            pipeline: 0,
+        }))
+        .scratch_bytes(3, 1),
+        8
+    );
+    // A copy landing past the descriptor's space at an
+    // unaligned end rounds the same way.
+    let shifted = ColourSamplePlan::Byte {
+        copies: vec![copy(2)],
+        row_bytes: 1,
+        components: 0,
+        offset: 0,
+        texel_bytes: 1,
+        patch: Vec::new(),
+        decode: None,
+    };
+    assert_eq!(shifted.scratch_bytes(1, 1), 8);
+    // The seed decode's spelling: fifteen bytes of
+    // descriptor space and its decode word, four words.
+    let seed = SeedPlan::Decode {
+        copies: vec![copy(0)],
+        row_bytes: 5,
+        offset: 1,
+        texel_bytes: 2,
+        spec: GuestDecodeSpec {
+            base_format: 0,
+            selector: 0,
+            float_texels: false,
+        },
+    };
+    assert_eq!(seed.scratch_bytes(3, 2), 16);
+    assert_eq!(seed.scratch_bytes(3, 2) % 4, 0);
+}
+
+/// A phone-shaped overlap seed: a 720x408 surface
+/// seeding alternating 720x204 and 720x408 passes over
+/// it that draw nothing, so the CPU seed's fence,
+/// reconstruction and upload price against the GPU
+/// seed on the same workload.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_overlap_seed_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut quad = draw([0.5, 0.25, 0.0, 1.0]);
+    quad.viewport = [360.0, 204.0, 2.0, -2.0, 0.5, 0.5];
+    quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+    let mut writer = scene(vec![quad.clone()]);
+    {
+        let target = writer.target.as_mut().expect("target");
+        target.data_addr = 0x10_0000;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+    }
+    let mut chain = vec![writer];
+    for height in [204, 408, 204, 408, 204, 408, 204] {
+        let mut tiny = quad.clone();
+        tiny.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 0, 0],
+        };
+        let mut seeded = scene(vec![tiny]);
+        let target = seeded.target.as_mut().expect("target");
+        target.data_addr = 0x10_0000;
+        target.width = 720;
+        target.height = height;
+        target.stride_px = 720;
+        chain.push(seeded);
+    }
+    let rounds = 30;
+    let mut started = std::time::Instant::now();
+    for round in 0..rounds + 3 {
+        match renderer
+            .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+            .expect("bench chain")
+        {
+            GxmChainOutcome::Drawn(_) => {}
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("bench chain refused: {}", reason.as_str())
+            }
+        }
+        if round == 2 {
+            started = std::time::Instant::now();
+        }
+    }
+    let timing = &renderer.chain_timing;
+    eprintln!(
+        "bench_overlap_seed_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
+         materialisations {}, mat_seed {}, cpu_distinct {}, overlay_seeds {}",
+        rounds,
+        started.elapsed().as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1000.0 / rounds as f64,
+        timing.materialisations,
+        timing.mat_seed,
+        timing.cpu_distinct,
+        timing.overlay_seeds
+    );
+}
+
 /// A far composite two surfaces cover between them -
 /// top half one, bottom half the next, contained in
 /// neither priced range and anchored at neither base -

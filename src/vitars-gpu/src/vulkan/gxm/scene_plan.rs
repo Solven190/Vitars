@@ -718,6 +718,10 @@ impl GxmSceneRenderer {
                 || colour_features.contains(
                     vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST,
                 ))
+            // A GPU seed decodes at the guest extent
+            // into the attachment whole; a scaled pass
+            // would need it upscaled, so it stays native.
+            && !matches!(start, ColourStart::LoadSeed(_))
         {
             2
         } else {

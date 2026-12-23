@@ -715,7 +715,6 @@ impl GxmSceneRenderer {
 
 
 
-
                             vk::ImageAspectFlags::COLOR,
                         )?
                         } else {
@@ -911,7 +910,7 @@ impl GxmSceneRenderer {
                 &seed_upscaled
             }
             ColourStart::LoadCpu(pixels) => pixels,
-            ColourStart::Clear(_) | ColourStart::LoadGpu(_) => &[],
+            ColourStart::Clear(_) | ColourStart::LoadGpu(_) | ColourStart::LoadSeed(_) => &[],
         };
         // Every mapped upload copy in one interval - arena,
         // texture staging and seed - so the split names the
@@ -1161,6 +1160,78 @@ impl GxmSceneRenderer {
         } else {
             None
         };
+        // A GPU overlap seed writes the attachment
+        // through its decode or conversion pipeline,
+        // probed at chain start where the CPU seed could
+        // still answer, so the cached pipeline is held.
+        // An sRGB attachment takes the seed through its
+        // UNORM view: the bytes land raw, as the CPU
+        // seed's upload spelled them, never re-encoded.
+        let gpu_seed = match &planned.start {
+            ColourStart::LoadSeed(plan) => {
+                let (render_pass, pipeline) = match plan {
+                    SeedPlan::Decode { spec, .. } => {
+                        let index = self
+                            .state
+                            .guest_decodes
+                            .iter()
+                            .position(|held| held.spec == *spec)
+                            .expect("seed decode probed at chain start");
+                        (self.state.guest_decodes[index].render_pass, index)
+                    }
+                    SeedPlan::Convert { spec, .. } => {
+                        let index = self
+                            .state
+                            .colour_converts
+                            .iter()
+                            .position(|held| held.spec == *spec)
+                            .expect("seed conversion probed at chain start");
+                        (self.state.colour_converts[index].render_pass, index)
+                    }
+                };
+                let attach_view = if planned.colour == ColourKind::Srgb8 {
+                    match staged_colour.image.as_ref() {
+                        Some(image) if image.present_view != vk::ImageView::null() => {
+                            image.present_view
+                        }
+                        staged => {
+                            let info = vk::ImageViewCreateInfo::default()
+                                .image(staged.map_or(res.colour_image, |image| image.image))
+                                .view_type(vk::ImageViewType::TYPE_2D)
+                                .format(vk::Format::R8G8B8A8_UNORM)
+                                .subresource_range(vk::ImageSubresourceRange {
+                                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                                    base_mip_level: 0,
+                                    level_count: 1,
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                });
+                            // SAFETY: info names the mutable-format
+                            // attachment image, held by the staged
+                            // guard or `res` through the fence.
+                            let view = unsafe { d.create_image_view(&info, None) }?;
+                            res.convert_views.push(view);
+                            view
+                        }
+                    }
+                } else {
+                    direct_colour.unwrap_or(res.colour_view)
+                };
+                let attachments = [attach_view];
+                let framebuffer_info = vk::FramebufferCreateInfo::default()
+                    .render_pass(render_pass)
+                    .attachments(&attachments)
+                    .width(planned.width)
+                    .height(planned.height)
+                    .layers(1);
+                // SAFETY: framebuffer_info outlives the call
+                // and names the live attachment view.
+                let framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
+                res.convert_framebuffers.push(framebuffer);
+                Some((pipeline, framebuffer))
+            }
+            _ => None,
+        };
         // Every descriptor set the scene binds, allocated in
         // one call and written in one update. Layout order:
         // sets 0, 1 and 3 a group, one a deduplicated
@@ -1218,6 +1289,14 @@ impl GxmSceneRenderer {
                     layouts.push(self.state.plane_patches[group.pipeline].set_layout);
                 }
             }
+        }
+        if let Some((index, _)) = gpu_seed {
+            layouts.push(match &planned.start {
+                ColourStart::LoadSeed(SeedPlan::Decode { .. }) => {
+                    self.state.guest_decodes[index].set_layout
+                }
+                _ => self.state.colour_converts[index].set_layout,
+            });
         }
         if let Some(index) = seed_pipeline {
             layouts.push(self.state.seed_pipelines[index].set_layout);
@@ -1538,6 +1617,50 @@ impl GxmSceneRenderer {
             }
             patch_sets.push(held);
         }
+        // The GPU seed's set: the scratch as storage for
+        // its decode, judged at chain start against the
+        // storage range, or the converted surface sampled
+        // through its UNORM view where it is sRGB.
+        let gpu_seed_set = gpu_seed.map(|(pipeline, framebuffer)| {
+            let set = sets[next_set];
+            next_set += 1;
+            match &planned.start {
+                ColourStart::LoadSeed(SeedPlan::Decode {
+                    row_bytes,
+                    offset,
+                    texel_bytes,
+                    ..
+                }) => {
+                    decode_writes.push((set, buffer_infos.len()));
+                    buffer_infos.push(
+                        vk::DescriptorBufferInfo::default()
+                            .buffer(res.readback_buffer)
+                            .offset(0)
+                            .range(
+                                *offset
+                                    + u64::from(planned.stored_height.saturating_sub(1))
+                                        * u64::from(*row_bytes)
+                                    + u64::from(planned.stored_width) * u64::from(*texel_bytes)
+                                    + 3,
+                            ),
+                    );
+                }
+                ColourStart::LoadSeed(SeedPlan::Convert { source, .. }) => {
+                    convert_writes.push((set, 0, convert_infos.len()));
+                    convert_infos.push(
+                        vk::DescriptorImageInfo::default()
+                            .image_view(if source.kind == ColourKind::Srgb8 {
+                                source.present_view
+                            } else {
+                                source.view
+                            })
+                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                    );
+                }
+                _ => {}
+            }
+            (pipeline, set, framebuffer)
+        });
         // A sampleable retained image binds as the seed
         // texture itself; only a CPU seed or an unsampleable
         // image copies into the pooled seed image first.
@@ -1770,6 +1893,7 @@ impl GxmSceneRenderer {
             store_image,
             store_colour,
             seed_set,
+            gpu_seed_set,
             resume_pass,
             alpha_fix,
             expand_set,
@@ -2122,6 +2246,7 @@ impl GxmSceneRenderer {
         store_image: Option<vk::Image>,
         store_colour: Option<(vk::Image, bool)>,
         seed_set: Option<(usize, vk::DescriptorSet)>,
+        gpu_seed_set: Option<(usize, vk::DescriptorSet, vk::Framebuffer)>,
         resume_pass: Option<vk::RenderPass>,
         alpha_fix: Option<(vk::RenderPass, vk::Pipeline, vk::Framebuffer)>,
         expand_set: Option<(usize, vk::DescriptorSet, vk::Framebuffer)>,
@@ -2307,6 +2432,83 @@ impl GxmSceneRenderer {
                     dst_access,
                 );
             };
+            // Identity-encoded surfaces' tight rows copied
+            // into the scratch byte space in pass order,
+            // each at its own guest pitch and address, as
+            // the overlay paints them: a byte conversion's
+            // descriptor space and a GPU seed's alike. The
+            // scratch clears first where `fill` names it,
+            // so bytes only the zero grace covers read
+            // zero. Sources rest in transfer-source layout,
+            // their writes made visible by the writer's
+            // store barrier: reads here need no barrier
+            // against each other. Copies paint in pass
+            // order only where their scratch spans overlap;
+            // disjoint writes commute, and the caller's
+            // write-to-read barrier subsumes the last
+            // copy's ordering.
+            let record_scratch_copies = |copies: &[ByteCopy], fill: Option<u64>| {
+                if let Some(scratch) = fill {
+                    // A fill size is a multiple of four
+                    // or it is invalid: both scratch
+                    // spellings already round their byte
+                    // space up and the buffer is sized
+                    // from that rounded count, so this
+                    // rounding names the same fill.
+                    d.cmd_fill_buffer(
+                        command,
+                        res.readback_buffer,
+                        0,
+                        scratch_fill_bytes(scratch),
+                        0,
+                    );
+                    buffer_barrier(
+                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_WRITE,
+                    );
+                }
+                let mut written: Vec<(u64, u64)> = Vec::new();
+                for copy in copies {
+                    let span = (
+                        copy.shift,
+                        copy.shift
+                            + u64::from(copy.rows)
+                                * u64::from(copy.pitch_px)
+                                * u64::from(copy.guest_bpp),
+                    );
+                    if written
+                        .iter()
+                        .any(|held| span.0 < held.1 && held.0 < span.1)
+                    {
+                        buffer_barrier(
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                        );
+                    }
+                    written.push(span);
+                    d.cmd_copy_image_to_buffer(
+                        command,
+                        copy.source.image,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        res.readback_buffer,
+                        &[vk::BufferImageCopy::default()
+                            .buffer_offset(copy.shift)
+                            .buffer_row_length(copy.pitch_px)
+                            .buffer_image_height(0)
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D {
+                                width: copy.source.width,
+                                height: copy.rows,
+                                depth: 1,
+                            })],
+                    );
+                }
+            };
             // A cube conversion's layer 0, written whole in
             // `src_layout`, replicated over layers 1..6 and
             // every layer made shader-readable: the flat
@@ -2477,64 +2679,11 @@ impl GxmSceneRenderer {
                     );
                 }
                 scratch_used = true;
-                if !sample.byte_rows_covered(texture.width, texture.height) {
-                    let scratch =
-                        sample.scratch_bytes(texture.width, texture.height);
-                    d.cmd_fill_buffer(command, res.readback_buffer, 0, scratch, 0);
-                    buffer_barrier(
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::AccessFlags::TRANSFER_WRITE,
-                    );
-                }
-                // Sources rest in transfer-source layout,
-                // their writes made visible by the writer's
-                // store barrier: reads here need no barrier
-                // against each other. Copies paint in pass
-                // order only where their scratch spans
-                // overlap; disjoint writes commute, and the
-                // write-to-read barrier below subsumes the
-                // last copy's ordering.
-                let mut written: Vec<(u64, u64)> = Vec::new();
-                for copy in copies {
-                    let span = (
-                        copy.shift,
-                        copy.shift
-                            + u64::from(copy.rows)
-                                * u64::from(copy.pitch_px)
-                                * u64::from(copy.guest_bpp),
-                    );
-                    if written
-                        .iter()
-                        .any(|held| span.0 < held.1 && held.0 < span.1)
-                    {
-                        buffer_barrier(
-                            vk::AccessFlags::TRANSFER_WRITE,
-                            vk::AccessFlags::TRANSFER_WRITE,
-                        );
-                    }
-                    written.push(span);
-                    d.cmd_copy_image_to_buffer(
-                        command,
-                        copy.source.image,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        res.readback_buffer,
-                        &[vk::BufferImageCopy::default()
-                            .buffer_offset(copy.shift)
-                            .buffer_row_length(copy.pitch_px)
-                            .buffer_image_height(0)
-                            .image_subresource(vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: 0,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })
-                            .image_extent(vk::Extent3D {
-                                width: copy.source.width,
-                                height: copy.rows,
-                                depth: 1,
-                            })],
-                    );
-                }
+                record_scratch_copies(
+                    copies,
+                    (!sample.byte_rows_covered(texture.width, texture.height))
+                        .then(|| sample.scratch_bytes(texture.width, texture.height)),
+                );
                 if patch.is_empty() {
                     if decode.is_some() {
                         memory_barrier(
@@ -3077,6 +3226,141 @@ impl GxmSceneRenderer {
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                         colour.image,
+                    );
+                }
+            } else if let ColourStart::LoadSeed(plan) = &planned.start {
+                // The standing overlay composed into the
+                // attachment whole, in place of the CPU
+                // seed's materialisation, reconstruction
+                // and upload: identity surfaces copied
+                // into scratch in pass order and decoded
+                // under the target's descriptor, or the
+                // one surface converted through its guest
+                // encode and that decode. The attachment
+                // rests in attachment layout after, as a
+                // copied seed leaves it, for the load
+                // pass and any self window to read.
+                let (pipeline, set, framebuffer) = gpu_seed_set.expect("gpu seed set planned");
+                let (render_pass, pipeline, layout) = match plan {
+                    SeedPlan::Decode { copies, .. } => {
+                        if scratch_used {
+                            memory_barrier(
+                                vk::PipelineStageFlags::TRANSFER
+                                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::SHADER_READ,
+                                vk::AccessFlags::TRANSFER_WRITE,
+                            );
+                        }
+                        scratch_used = true;
+                        record_scratch_copies(
+                            copies,
+                            Some(plan.scratch_bytes(planned.stored_width, planned.stored_height)),
+                        );
+                        memory_barrier(
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::SHADER_READ,
+                        );
+                        let held = &self.state.guest_decodes[pipeline];
+                        (held.render_pass, held.pipeline, held.layout)
+                    }
+                    SeedPlan::Convert { source, .. } => {
+                        colour_barrier(
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::AccessFlags::TRANSFER_READ,
+                            vk::AccessFlags::SHADER_READ,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            source.image,
+                        );
+                        let held = &self.state.colour_converts[pipeline];
+                        (held.render_pass, held.pipeline, held.layout)
+                    }
+                };
+                colour_barrier(
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    colour_attachment,
+                );
+                let pass_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(render_pass)
+                    .framebuffer(framebuffer)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: planned.width,
+                            height: planned.height,
+                        },
+                    });
+                d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
+                d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                d.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    0,
+                    &[set],
+                    &[],
+                );
+                if let SeedPlan::Decode {
+                    row_bytes,
+                    offset,
+                    texel_bytes,
+                    ..
+                } = plan
+                {
+                    let mut push = [0u8; 16];
+                    for (slot, value) in push.chunks_exact_mut(4).zip([
+                        u32::try_from(*offset).unwrap_or(u32::MAX),
+                        *row_bytes,
+                        *texel_bytes,
+                        0,
+                    ]) {
+                        slot.copy_from_slice(&value.to_le_bytes());
+                    }
+                    d.cmd_push_constants(command, layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
+                }
+                d.cmd_set_viewport(
+                    command,
+                    0,
+                    &[vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: planned.width as f32,
+                        height: planned.height as f32,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }],
+                );
+                d.cmd_set_scissor(
+                    command,
+                    0,
+                    &[vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: planned.width,
+                            height: planned.height,
+                        },
+                    }],
+                );
+                d.cmd_draw(command, 3, 1, 0, 0);
+                d.cmd_end_render_pass(command);
+                if let SeedPlan::Convert { source, .. } = plan {
+                    colour_barrier(
+                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::SHADER_READ,
+                        vk::AccessFlags::TRANSFER_READ,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        source.image,
                     );
                 }
             } else if planned.start.loads() {
@@ -3659,7 +3943,9 @@ impl GxmSceneRenderer {
                         // Ignored under LOAD; named only for CLEAR.
                         float32: match planned.start {
                             ColourStart::Clear(clear) => planned.colour.clear_value(clear),
-                            ColourStart::LoadGpu(_) | ColourStart::LoadCpu(_) => [0.0; 4],
+                            ColourStart::LoadGpu(_)
+                            | ColourStart::LoadCpu(_)
+                            | ColourStart::LoadSeed(_) => [0.0; 4],
                         },
                         }
                     },

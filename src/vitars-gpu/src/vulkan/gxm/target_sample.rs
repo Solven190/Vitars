@@ -1543,6 +1543,7 @@ fn convert_spec_inner(
         float_source: kind == ColourKind::Float16,
         src_offset,
         byte_map,
+        float_output: false,
     })
 }
 
@@ -1620,6 +1621,7 @@ pub(super) fn guest_decode_spec(texture: &GxmTexture) -> Option<super::GuestDeco
         super::GuestDecodeSpec {
             base_format: texture.base_format,
             selector: normalised_descriptor_selector(texture.base_format, selector(texture)),
+            float_texels: false,
         },
     )
 }
