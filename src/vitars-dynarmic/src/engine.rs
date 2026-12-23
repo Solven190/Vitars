@@ -613,6 +613,24 @@ impl DirtyTracker {
         self.write_stamped_ranges(&[(off, len)], write)
     }
 
+    /// Stamp an authored picture's range at the current
+    /// epoch, before the caller bumps it - see
+    /// `GuestMemory::stamp_authored_range` in the core. The
+    /// armed-page gate and the whole-range stamp are the old
+    /// host write's own (`write_stamped_ranges`): a range
+    /// touching no armed page has no clean proof to dirty and
+    /// registers no landing. The guard completes at the
+    /// stamp; the bytes land after the bump and arm, under
+    /// the snapshot lock, and a store after that arm stamps
+    /// the bumped epoch the authored write leaves alone.
+    fn stamp_authored_range(&self, off: usize, len: usize) {
+        if self.range_protected(off, len) {
+            let guard = self.begin_stamp();
+            self.stamp_range_held(&guard, off, len);
+            drop(guard);
+        }
+    }
+
     fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
         if len == 0 {
             return Some(false);
@@ -1323,6 +1341,23 @@ impl RuntimeMemory for HostMem<'_> {
         let inner = &mut self.inner;
         self.tracker
             .write_stamped(off, bytes.len(), || inner.write(off, bytes));
+        if let Some(addr) = (off as u64)
+            .checked_add(self.base as u64)
+            .and_then(|a| u32::try_from(a).ok())
+            && touches_code_page(self.code_pages, self.base, addr, bytes.len())
+            && self.fetched.overlaps(addr, bytes.len())
+        {
+            self.dirty.record(addr, bytes.len());
+        }
+    }
+    fn stamp_authored_range(&self, off: usize, len: usize) {
+        self.tracker.stamp_authored_range(off, len);
+    }
+    fn write_authored(&mut self, off: usize, bytes: &[u8]) {
+        // No stamp: the caller stamped the armed pages at
+        // the pre-bump epoch, then armed and recorded before
+        // the write (see `GuestMemory::write_authored`).
+        self.inner.write(off, bytes);
         if let Some(addr) = (off as u64)
             .checked_add(self.base as u64)
             .and_then(|a| u32::try_from(a).ok())

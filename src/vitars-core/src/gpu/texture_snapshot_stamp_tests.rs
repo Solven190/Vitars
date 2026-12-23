@@ -3672,6 +3672,7 @@ struct RacingShared {
     stack: Vec<AtomicBool>,
     epoch: AtomicU8,
     race: Mutex<Option<(Option<usize>, usize, u8)>>,
+    race_write: Mutex<Option<(usize, u8)>>,
 }
 
 impl RacingShared {
@@ -3695,6 +3696,7 @@ impl RacingMemory {
                 stack: (0..pages).map(|_| AtomicBool::new(false)).collect(),
                 epoch: AtomicU8::new(1),
                 race: Mutex::new(None),
+                race_write: Mutex::new(None),
             }),
         }
     }
@@ -3713,6 +3715,21 @@ impl RacingMemory {
     /// ranges and only the last one's race is the filing race.
     fn race_store_on_read(&self, trigger: usize, off: usize, value: u8) {
         *self.shared.race.lock().unwrap() = Some((Some(trigger), off, value));
+    }
+
+    /// Fire this guest store inside the next host write.
+    fn race_store_on_write(&self, off: usize, value: u8) {
+        *self.shared.race_write.lock().unwrap() = Some((off, value));
+    }
+
+    fn fire_write_race(&self) {
+        let fire = self.shared.race_write.lock().unwrap().take();
+        if let Some((at, value)) = fire {
+            let shared = self.shared.clone();
+            std::thread::spawn(move || shared.guest_store(at, value))
+                .join()
+                .expect("guest writer thread");
+        }
     }
 }
 
@@ -3754,6 +3771,30 @@ impl GuestMemory for RacingMemory {
             self.shared.epoch.load(Ordering::SeqCst),
             Ordering::SeqCst,
         );
+        self.fire_write_race();
+    }
+    fn stamp_authored_range(&self, off: usize, len: usize) {
+        // The engine's shape: a range touching an armed page
+        // stamps whole at the current epoch, before the bump.
+        if len == 0 {
+            return;
+        }
+        let last = ((off + len - 1) >> 12).min(self.shared.map.len() - 1);
+        let pages = (off >> 12).min(last)..=last;
+        if pages
+            .clone()
+            .any(|p| self.shared.protected[p].load(Ordering::SeqCst))
+        {
+            let epoch = self.shared.epoch.load(Ordering::SeqCst);
+            for p in pages {
+                self.shared.map[p].store(epoch, Ordering::SeqCst);
+            }
+        }
+    }
+    fn write_authored(&mut self, off: usize, bytes: &[u8]) {
+        // Stamped, armed and recorded by the caller; no stamp here.
+        self.shared.bytes.lock().unwrap()[off..off + bytes.len()].copy_from_slice(bytes);
+        self.fire_write_race();
     }
     fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
         if len == 0 {
@@ -4053,5 +4094,130 @@ fn a_store_racing_instanced_filing_is_never_lost() {
         v3[4 * 6 + 4],
         0xEE,
         "the racing store must unfile the memo"
+    );
+}
+
+/// A guest store racing an authored picture must not be lost:
+/// armed before the host write, it stamps its page and the
+/// next scene re-reads; armed only after the write, it lands
+/// direct on an unprotected page, stamps nothing, and every
+/// later proof calls the authored bytes clean.
+#[test]
+fn a_store_racing_an_authored_picture_is_never_lost() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    let picture: Arc<[u8]> = vec![0x11u8; 2048].into();
+    mem.race_store_on_write(8 * PAGE + 7, 0xAB);
+    {
+        let mut ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.author(&mut ctx, addr, picture.clone());
+    }
+    let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+    snaps.begin_scene();
+    let again = snaps.get_or_read(&ctx, addr, 2048);
+    assert_eq!(again[7], 0xAB, "the racing store must reach the next scene");
+
+    // Without a racing store the authored entry proves clean:
+    // the same buffer back, no re-read or compare.
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let mut snaps = TextureSnapshots::new();
+    {
+        let mut ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.author(&mut ctx, addr, picture.clone());
+    }
+    let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+    snaps.begin_scene();
+    let clean = snaps.get_or_read(&ctx, addr, 2048);
+    assert!(Arc::ptr_eq(&clean, &picture), "authored picture proves clean");
+}
+
+/// An authored picture must dirty a snapshot that overlaps
+/// it under a different key: a longer entry established over
+/// the same bytes holds its own stamp, and the authored
+/// write - which stamps nothing for its own entry - must
+/// still reach that stamp, or the longer entry serves the
+/// pre-picture bytes as clean for ever.
+#[test]
+fn an_authored_picture_dirties_an_overlapping_snapshot() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    mem.poke(addr as usize, &[0x22u8; PAGE]);
+    let first = {
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        snaps.get_or_read(&ctx, addr, PAGE)
+    };
+    assert!(first.iter().all(|&b| b == 0x22));
+    // The overlapping entry proves clean before the picture,
+    // so its stamp is the only thing that can dirty it.
+    {
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        let clean = snaps.get_or_read(&ctx, addr, PAGE);
+        assert!(Arc::ptr_eq(&clean, &first), "overlap proves clean");
+    }
+    // A shorter picture authored inside the entry's range.
+    let picture: Arc<[u8]> = vec![0x11u8; 2048].into();
+    {
+        let mut ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.author(&mut ctx, addr + 1024, picture);
+    }
+    let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+    snaps.begin_scene();
+    let again = snaps.get_or_read(&ctx, addr, PAGE);
+    assert!(
+        again[..1024].iter().all(|&b| b == 0x22),
+        "bytes before the picture keep their value"
+    );
+    assert!(
+        again[1024..3072].iter().all(|&b| b == 0x11),
+        "the overlapping entry must re-read the authored bytes"
+    );
+    assert!(
+        again[3072..].iter().all(|&b| b == 0x22),
+        "bytes after the picture keep their value"
+    );
+}
+
+/// Authored-picture bench, ignored: one 960x544 NV12 surface
+/// authored, then proven clean, then dirtied and compared.
+/// Run with `--ignored --nocapture`.
+#[test]
+#[ignore]
+fn authored_picture_bench() {
+    let len = 960 * 544 * 3 / 2;
+    let addr = 8 * PAGE as u32;
+    let picture: Arc<[u8]> = vec![0x11u8; len].into();
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut mem = RacingMemory::new(addr as usize + len + PAGE);
+    let mut snaps = TextureSnapshots::new();
+    let rounds = 200;
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        let mut ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.author(&mut ctx, addr, picture.clone());
+    }
+    let author = started.elapsed();
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        std::hint::black_box(snaps.get_or_read(&ctx, addr, len));
+    }
+    let clean = started.elapsed();
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        mem.shared.guest_store(addr as usize + 7, 0x11);
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        std::hint::black_box(snaps.get_or_read(&ctx, addr, len));
+    }
+    let dirty = started.elapsed();
+    eprintln!(
+        "authored bench {rounds} rounds of {len} bytes: author {author:?}, clean proof {clean:?}, dirty compare {dirty:?}"
     );
 }

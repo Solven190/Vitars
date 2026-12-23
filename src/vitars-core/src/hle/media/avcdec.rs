@@ -1155,10 +1155,8 @@ fn repeat_last_picture(
     if dest == 0 || dest == last_dest {
         return;
     }
-    ctx.write_bytes(dest, &bytes);
     // The renderer reads a movie surface out of its texture cache, not out of guest memory, so
-    // the copy has to be announced there too or the draw binds the stale entry for this
-    // address - the same authoring path the real write above uses.
+    // the copy is authored there, which writes it - the same path the real picture uses.
     st.author_texture_bytes(ctx, dest, bytes.clone());
     if let Some(session) = st.avcdec.session_mut(handle) {
         session.last_written = Some((dest, bytes));
@@ -1520,10 +1518,9 @@ fn write_nv12(
         }
     }
 
-    // Every byte of the composed buffer is a byte of the surface: one write, and the buffer
-    // can be handed on as the texture's contents.
+    // Every byte of the composed buffer is a byte of the surface: the buffer is handed on
+    // as the texture's contents and the authoring write lands it, armed first.
     if pitch == w && rows == height && chroma_rows == height / 2 && cw * 2 == pitch {
-        ctx.write_bytes(dest, &buf);
         return Some(Arc::from(buf));
     }
     for y in 0..rows {
@@ -2001,7 +1998,12 @@ mod tests {
         let authored = {
             let mut slice = SliceMemory(&mut mem);
             let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
-            write_nv12(&mut ctx, 0, pitch, height, &pic)
+            let authored = write_nv12(&mut ctx, 0, pitch, height, &pic);
+            // The authoring write lands a composed surface, as in production.
+            if let Some(bytes) = &authored {
+                ctx.write_bytes(0, bytes);
+            }
+            authored
         };
         (mem, authored)
     }

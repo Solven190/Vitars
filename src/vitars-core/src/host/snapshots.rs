@@ -920,34 +920,75 @@ impl TextureSnapshots {
         }
     }
 
-    /// THE HOST JUST WROTE THIS TEXTURE, SO NOBODY HAS TO FIND OUT WHETHER IT CHANGED.
+    /// THE HOST WRITES THIS TEXTURE, SO NOBODY HAS TO FIND OUT WHETHER IT CHANGED.
     ///
     /// A decoded video picture is the one texture in a frame whose bytes are authored by the
     /// ENGINE rather than by the guest: [`crate::vita::avcdec`] converts a decoder's output
-    /// into the layout the title asked for and writes it into the title's own buffer. Without
-    /// this the draw that binds it then goes the whole way round the ordinary ladder to
-    /// rediscover what the engine already knows - the dirty map says "written", the compare
-    /// runs over the whole picture, the browser (which cannot lend its bytes) copies the
-    /// picture across the guest boundary purely to compare it, and a third buffer is
-    /// allocated to hold the answer.
+    /// into the layout the title asked for and hands the surface here to write into the
+    /// title's own buffer. Without this the draw that binds it then goes the whole way round
+    /// the ordinary ladder to rediscover what the engine already knows - the dirty map says
+    /// "written", the compare runs over the whole picture, the browser (which cannot lend its
+    /// bytes) copies the picture across the guest boundary purely to compare it, and a third
+    /// buffer is allocated to hold the answer.
     ///
     /// MEASURED on a phone during the movie: `draw: snapshot textures (miss path) 0.82 MB` +
     /// `draw: texture snapshot compare 2.24 MB` per frame, or ~3 MB/frame of memory traffic
     /// spent establishing that a video frame changed.
     ///
-    /// So the writer hands the bytes it wrote straight to the cache. `bytes` MUST be exactly
-    /// what guest memory now holds at `[addr, addr + bytes.len())` - it is handed to draws as
-    /// the texture's contents, so anything else is a lie about guest memory, not a cache
-    /// policy. The one epoch spent here is per PICTURE (~30 a second) against the one per
-    /// scene the ordinary path spends (~330 a second), and taking it AFTER the write is what
-    /// makes the stamp exact: our own stores carry the older epoch, a later guest store
-    /// carries this one, and `dirty_since` tells them apart.
-    pub(super) fn author(&mut self, ctx: &GuestCtx, addr: u32, bytes: Arc<[u8]>) {
+    /// So the writer hands the bytes straight to the cache, and the cache writes them: the
+    /// armed pages are stamped at the current epoch, the epoch is then spent and the range
+    /// armed BEFORE the write, the stamp recorded is that spent epoch, and the write itself
+    /// does not stamp
+    /// ([`GuestMemory::write_authored`](crate::memory::GuestMemory::write_authored)). The
+    /// pre-bump stamp is what the old write-then-author sequence landed as a side effect,
+    /// and it is owed to every OTHER proof covering these bytes - an overlapping snapshot
+    /// under a subrange or different-length key, a vertex, index, gather, window or
+    /// identity stamp - whose recorded stamp sits at or below it and which would otherwise
+    /// serve the pre-picture bytes as clean for ever; the authored entry's own stamp sits
+    /// above it and still proves clean. A guest store landing before the arm is overwritten
+    /// by the picture; one landing after it stamps the recorded epoch and the next proof
+    /// re-reads. Arming after the write, as this once did, lost the second kind whole: it
+    /// landed direct on an unprotected page, stamped nothing, and every later proof called
+    /// the authored bytes clean. The one epoch spent here is per PICTURE (~30 a second)
+    /// against the one per scene the ordinary path spends (~330 a second). The caller holds
+    /// the snapshot lock across this, so no proof can observe the entry before the bytes
+    /// land.
+    pub(super) fn author(&mut self, ctx: &mut GuestCtx, addr: u32, bytes: Arc<[u8]>) {
         let len = bytes.len();
         if len == 0 {
             return;
         }
-        self.insert(addr, len, bytes);
+        // Before the bump, so overlapping proofs dirty and
+        // the authored stamp below stays above the stamp.
+        ctx.stamp_authored_range(addr, len);
+        // `None` is an engine that tracks no stores: it has no fast path to arm, the entry is
+        // still the right bytes, and the ordinary compare will confirm it and cost one pass.
+        let Some((stamp, wrapped)) = ctx.bump_dirty_epoch() else {
+            ctx.write_bytes_authored(addr, &bytes);
+            self.insert(addr, len, bytes);
+            self.mutable.insert((addr, len));
+            return;
+        };
+        self.register_stacks(ctx);
+        if wrapped {
+            crate::perf::note_epoch_wrap();
+            self.stamps.clear();
+            self.stamp_generation += 1;
+            self.rebase_translations.clear();
+            self.vertex_stamps.clear();
+            self.index_stamps.clear();
+            self.gather_memo.clear();
+            self.gather_memo_bytes = 0;
+            self.instanced_memo.clear();
+            self.instanced_memo_bytes = 0;
+            self.window_entries.clear();
+            self.window_bytes = 0;
+            // The scene's armed stamp predates the wrap:
+            // recording it again would name an epoch no
+            // later store can reach. Re-arm on next use.
+            self.scene_stamp = 0;
+        }
+        self.insert(addr, len, bytes.clone());
         // It demonstrably changes, so it must stay on the per-scene cadence: the opt-in
         // per-FRAME shortcut in `get_or_read` deliberately does not apply to a mutable
         // texture, and a video picture is the definition of one.
@@ -955,31 +996,9 @@ impl TextureSnapshots {
         // The set and per-binding memos hold the PREVIOUS picture and are re-proven by
         // pointer identity against `entries`, so they reject themselves on their next use.
         // Nothing to clear here.
-        // `None` is an engine that tracks no stores: it has no fast path to arm, the entry is
-        // still the right bytes, and the ordinary compare will confirm it and cost one pass.
-        if let Some((stamp, wrapped)) = ctx.bump_dirty_epoch() {
-            self.register_stacks(ctx);
-            if wrapped {
-                crate::perf::note_epoch_wrap();
-                self.stamps.clear();
-                self.stamp_generation += 1;
-                self.rebase_translations.clear();
-                self.vertex_stamps.clear();
-                self.index_stamps.clear();
-                self.gather_memo.clear();
-                self.gather_memo_bytes = 0;
-                self.instanced_memo.clear();
-                self.instanced_memo_bytes = 0;
-                self.window_entries.clear();
-                self.window_bytes = 0;
-                // The scene's armed stamp predates the wrap:
-                // recording it again would name an epoch no
-                // later store can reach. Re-arm on next use.
-                self.scene_stamp = 0;
-            }
-            self.stamps.insert((addr, len), stamp);
-            ctx.protect_range(addr, len);
-        }
+        self.stamps.insert((addr, len), stamp);
+        ctx.protect_range(addr, len);
+        ctx.write_bytes_authored(addr, &bytes);
     }
 
     /// The current bytes of the VERTEX buffer of `len` bytes at guest address `addr`, reusing

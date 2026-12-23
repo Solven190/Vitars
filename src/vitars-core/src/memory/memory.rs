@@ -116,6 +116,44 @@ pub trait GuestMemory {
     fn read(&self, off: usize, buf: &mut [u8]);
     /// Write `bytes` at rebased offset `off`.
     fn write(&mut self, off: usize, bytes: &[u8]);
+    /// Stamp the armed pages of rebased `[off, off + len)` at
+    /// the CURRENT epoch, for a picture the snapshot cache is
+    /// about to author over them. The caller spends the next
+    /// epoch after this and records it for the authored
+    /// entry, so the stamp here - at or after every stamp an
+    /// overlapping snapshot recorded, below the authored
+    /// entry's own - dirties every other proof covering these
+    /// bytes (a subrange, a different length, a vertex, index,
+    /// gather, window or identity stamp: all of them read this
+    /// map) while the authored entry still proves clean. A
+    /// guest store after the caller then arms the range stamps
+    /// the recorded epoch and is preserved, since the authored
+    /// write itself stamps nothing. The landing is registered
+    /// before the epoch is loaded, as every stamp landing is;
+    /// it may complete at the stamp, before the bytes land,
+    /// because the stamp is itself the invalidation and the
+    /// caller holds the snapshot lock across the whole author,
+    /// so no proof can record between stamp and bytes. The
+    /// default does nothing, which is exact only for a backing
+    /// that tracks no stores - a backing with a map must
+    /// override it or overlapping proofs serve stale bytes.
+    fn stamp_authored_range(&self, off: usize, len: usize) {
+        let _ = (off, len);
+    }
+
+    /// Write bytes the snapshot cache is authoring: the caller
+    /// stamped the armed pages at the pre-bump epoch
+    /// ([`stamp_authored_range`](Self::stamp_authored_range)),
+    /// then armed the range and recorded the bumped stamp
+    /// before this write, so the write itself must not stamp -
+    /// a stamp here would read as a guest store at the
+    /// recorded epoch and dirty the authored entry's every
+    /// proof. Code-page tracking still applies.
+    /// The default is `write`, for a backing that tracks no
+    /// stores.
+    fn write_authored(&mut self, off: usize, bytes: &[u8]) {
+        self.write(off, bytes);
+    }
     /// Read the little-endian u32 at rebased offset `off`, which the caller has already
     /// bounds-checked.
     ///
@@ -456,7 +494,14 @@ pub trait GuestMemory {
 /// already reads dirty from the access that unarmed it, and a
 /// write whose page an establishment arms while its bytes land
 /// rechecks behind a fence and stamps then, at or after the
-/// stamp that establishment records. An implementation whose
+/// stamp that establishment records. One further write stamps
+/// apart from its bytes: an authored picture stamps its armed
+/// pages at the pre-bump epoch under a landing guard, then
+/// bumps, arms and writes without stamping, all under the
+/// snapshot lock - the pre-stamp dirties every overlapping
+/// proof, the authored stamp sits above it, a store after the
+/// arm stamps that recorded epoch, and no proof can record
+/// between the stamp and the bytes. An implementation whose
 /// writers cannot honour this must not be lent.
 pub trait StampMap {
     /// [`GuestMemory::dirty_since`], from the lent map alone.
@@ -949,6 +994,9 @@ impl GuestMemory for PrefetchedMemory<'_> {
     fn protect_range(&self, off: usize, len: usize) {
         self.base.protect_range(off, len)
     }
+    fn stamp_authored_range(&self, off: usize, len: usize) {
+        self.base.stamp_authored_range(off, len)
+    }
     /// The LIVE map, not this overlay's copy: lending is for a
     /// worker proving against current stamps.
     fn stamp_map(&self) -> Option<Arc<dyn StampMap + Send + Sync>> {
@@ -1325,6 +1373,15 @@ impl<'a> GuestCtx<'a> {
         }
     }
 
+    /// Stamp the armed pages of `[addr, addr + len)` at the
+    /// current epoch, before authoring over them - see
+    /// [`GuestMemory::stamp_authored_range`].
+    pub fn stamp_authored_range(&self, addr: u32, len: usize) {
+        if let Some(o) = self.offset(addr) {
+            self.mem.stamp_authored_range(o, len);
+        }
+    }
+
     /// The epoch a store made now would carry - see [`GuestMemory::dirty_epoch`].
     pub fn dirty_epoch(&self) -> Option<u8> {
         self.mem.dirty_epoch()
@@ -1350,6 +1407,16 @@ impl<'a> GuestCtx<'a> {
         if let Some(o) = self.offset(addr) {
             let end = (o + bytes.len()).min(self.mem.len());
             self.mem.write(o, &bytes[..end - o]);
+        }
+    }
+
+    /// [`write_bytes`](Self::write_bytes) for an authored
+    /// picture - see [`GuestMemory::write_authored`].
+    pub fn write_bytes_authored(&mut self, addr: u32, bytes: &[u8]) {
+        report_host_write(self, addr, bytes.len() as u32, bytes);
+        if let Some(o) = self.offset(addr) {
+            let end = (o + bytes.len()).min(self.mem.len());
+            self.mem.write_authored(o, &bytes[..end - o]);
         }
     }
 

@@ -1,10 +1,9 @@
 use super::*;
 
 impl VitaState {
-    /// Tell the texture cache that the ENGINE just wrote `bytes` into guest memory at `addr`,
-    /// so no draw has to discover it. See [`TextureSnapshots::author`] - the contract is that
-    /// `bytes` is exactly what guest memory now holds there.
-    pub(crate) fn author_texture_bytes(&mut self, ctx: &GuestCtx, addr: u32, bytes: Arc<[u8]>) {
+    /// Write `bytes` into guest memory at `addr` through the texture cache, so no draw has
+    /// to discover it. See [`TextureSnapshots::author`].
+    pub(crate) fn author_texture_bytes(&mut self, ctx: &mut GuestCtx, addr: u32, bytes: Arc<[u8]>) {
         snaps!(self).author(ctx, addr, bytes);
     }
 
