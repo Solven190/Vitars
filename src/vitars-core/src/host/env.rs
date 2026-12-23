@@ -707,6 +707,13 @@ pub trait ImportDispatch {
         String::new()
     }
 
+    /// The census bucket for `thid`'s wait (see `crate::census`), asked at
+    /// every park. The default classifies the phrase; a host that knows
+    /// its waiter lists answers directly and allocates nothing.
+    fn thread_wait_bucket(&self, thid: i32) -> usize {
+        crate::census::classify_block(&self.thread_wait_reason(thid))
+    }
+
     /// `(name, cpu affinity mask)` for `thid`, for the retired census:
     /// the guest's own name for the thread (`-` when it has none) and
     /// the affinity it asked for (0 when unnamed). The scheduler knows
@@ -1057,11 +1064,15 @@ impl ImportDispatch for VitaEnv {
     }
 
     fn thread_has_wait_record(&self, thid: i32) -> bool {
-        self.state.thread_wait_state(thid) != "RUNNABLE"
+        self.state.thread_wait_bucket(thid) != crate::census::BLOCK_OTHER
     }
 
     fn thread_wait_reason(&self, thid: i32) -> String {
         self.state.thread_wait_state(thid)
+    }
+
+    fn thread_wait_bucket(&self, thid: i32) -> usize {
+        self.state.thread_wait_bucket(thid)
     }
 
     fn thread_identity(&self, thid: i32) -> (String, i32) {
@@ -1549,6 +1560,10 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn take_resume_code(&mut self, thid: i32) -> Option<u32> {
         self.borrow_mut().take_resume_code(thid)
+    }
+
+    fn thread_wait_bucket(&self, thid: i32) -> usize {
+        self.borrow().thread_wait_bucket(thid)
     }
 }
 

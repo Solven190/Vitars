@@ -2454,6 +2454,11 @@ impl NetState {
         !self.waiters.is_empty() || !self.epoll_waiters.is_empty()
     }
 
+    pub(super) fn is_waiter(&self, thid: i32) -> bool {
+        self.waiters.iter().any(|w| w.thid == thid)
+            || self.epoll_waiters.iter().any(|w| w.thid == thid)
+    }
+
     pub(super) fn waiter_thids(&self) -> Vec<i32> {
         self.waiters
             .iter()

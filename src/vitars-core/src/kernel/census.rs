@@ -22,6 +22,20 @@ pub const BLOCK_REASONS: [&str; 15] = [
     "signal", "storage", "net", "token", "other",
 ];
 
+// Bucket indices, in [`BLOCK_REASONS`] order.
+pub const BLOCK_LWMUTEX: usize = 0;
+pub const BLOCK_MUTEX: usize = 1;
+pub const BLOCK_RWLOCK: usize = 2;
+pub const BLOCK_SEMA: usize = 3;
+pub const BLOCK_MSGPIPE: usize = 4;
+pub const BLOCK_EVF: usize = 5;
+pub const BLOCK_LWCOND: usize = 6;
+pub const BLOCK_COND: usize = 7;
+pub const BLOCK_SLEEP: usize = 8;
+pub const BLOCK_JOIN: usize = 9;
+pub const BLOCK_SIGNAL: usize = 10;
+pub const BLOCK_STORAGE: usize = 11;
+pub const BLOCK_NET: usize = 12;
 /// Index of `token` in [`BLOCK_REASONS`].
 pub const BLOCK_TOKEN: usize = 13;
 /// Index of `other` in [`BLOCK_REASONS`].
@@ -34,31 +48,31 @@ pub const BLOCK_OTHER: usize = 14;
 pub fn classify_block(reason: &str) -> usize {
     let has = |needle: &str| reason.contains(needle);
     if has("lwmutex") {
-        0
+        BLOCK_LWMUTEX
     } else if has("lwcond") {
-        6
+        BLOCK_LWCOND
     } else if has("cond") {
-        7
+        BLOCK_COND
     } else if has("mutex") {
-        1
+        BLOCK_MUTEX
     } else if has("rwlock") {
-        2
+        BLOCK_RWLOCK
     } else if has("sema") {
-        3
+        BLOCK_SEMA
     } else if has("msgpipe") {
-        4
+        BLOCK_MSGPIPE
     } else if has("eventflag") {
-        5
+        BLOCK_EVF
     } else if has("sleeping") {
-        8
+        BLOCK_SLEEP
     } else if has("joining") {
-        9
+        BLOCK_JOIN
     } else if has("WaitSignal") {
-        10
+        BLOCK_SIGNAL
     } else if has("storage") {
-        11
+        BLOCK_STORAGE
     } else if has("SceNet") {
-        12
+        BLOCK_NET
     } else {
         BLOCK_OTHER
     }

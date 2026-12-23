@@ -882,7 +882,9 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         else {
             return;
         };
-        self.sched_trace(&format!("TERMINATE t{thid:#x} (parked; ended by the runtime)"));
+        if self.sched_trace_on() {
+            self.sched_trace(&format!("TERMINATE t{thid:#x} (parked; ended by the runtime)"));
+        }
         tracing::debug!(
             target: "vitars::thread",
             "thread {thid:#x} TERMINATED at frame {} while parked",
@@ -1563,12 +1565,14 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 crate::perf::time(crate::perf::Phase::ThreadSpawn, || self.engine.spawn(&sp));
             match spawned {
                 Ok(thread) => {
-                    self.sched_trace(&format!(
-                        "SPAWN t{:#x} prio={:#x} entry={:#010x}",
-                        thread.thid(),
-                        thread.priority(),
-                        sp.entry
-                    ));
+                    if self.sched_trace_on() {
+                        self.sched_trace(&format!(
+                            "SPAWN t{:#x} prio={:#x} entry={:#010x}",
+                            thread.thid(),
+                            thread.priority(),
+                            sp.entry
+                        ));
+                    }
                     // A new slot is appended, so pushing its index keeps `live` ascending.
                     self.live.push(self.threads.len());
                     self.threads.push(Slot::new(thread, ThreadState::Runnable))
@@ -1586,14 +1590,17 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 self.threads[i].thread.thid() == thid
                     && self.threads[i].state == ThreadState::Blocked
             });
+            let trace_on = self.sched_trace_on();
             match found.map(|i| &mut self.threads[i]) {
                 Some(t) => {
                     t.state = ThreadState::Runnable;
                     // A freshly woken thread is immediately eligible: it did cooperative
                     // work (it blocked), so it must not inherit a stale spin cooldown.
                     t.cooled = false;
-                    let prio = t.thread.priority();
-                    self.sched_trace(&format!("WAKE  t{thid:#x} prio={prio:#x}"));
+                    if trace_on {
+                        let prio = t.thread.priority();
+                        self.sched_trace(&format!("WAKE  t{thid:#x} prio={prio:#x}"));
+                    }
                 }
                 // Not blocked yet - the wake raced ahead of the block. Keep it; the block
                 // that follows will consume it instead of parking. See `wake_tokens`.
@@ -1618,14 +1625,14 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// mechanism exists to prevent; see [`SchedCore::wake_tokens`] for the ordering that
     /// produces it and the run it stopped dead.
     /// Park thread `idx` for a Blocked/Flip stop and count why in the
-    /// census window: the host's wait phrase classified at the park
-    /// (the one moment it is certainly current), or the token bucket
-    /// when a banked wake consumed the block before it parked.
+    /// census window: the host's wait bucket at the park (the one
+    /// moment it is certainly current), or the token bucket when a
+    /// banked wake consumed the block before it parked.
     fn park_for_census(&mut self, idx: usize) {
         if self.block_or_consume_token(idx) {
             let thid = self.threads[idx].thread.thid();
-            let why = self.host.lock().unwrap().thread_wait_reason(thid);
-            self.census_blocks[census::classify_block(&why)] += 1;
+            let bucket = self.host.lock().unwrap().thread_wait_bucket(thid);
+            self.census_blocks[bucket] += 1;
         } else {
             self.census_blocks[census::BLOCK_TOKEN] += 1;
         }
@@ -1638,9 +1645,11 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         if self.wake_tokens.remove(&thid) {
             self.threads[idx].state = ThreadState::Runnable;
             self.threads[idx].cooled = false;
-            self.sched_trace(&format!(
-                "BLOCK t{thid:#x} SKIPPED (wake token already owed)"
-            ));
+            if self.sched_trace_on() {
+                self.sched_trace(&format!(
+                    "BLOCK t{thid:#x} SKIPPED (wake token already owed)"
+                ));
+            }
             return false;
         }
         self.threads[idx].state = ThreadState::Blocked;

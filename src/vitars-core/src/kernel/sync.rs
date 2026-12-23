@@ -3088,6 +3088,34 @@ impl SyncObjects {
     /// What thread `thid` is parked on among the sync objects, as one line - `None` when it
     /// is in none of their waiter lists. The order is the stall dump's, which reports the
     /// first list a thread appears in.
+    /// The census bucket for `thid`'s sync wait, or `None` when it is in no
+    /// waiter list. Same first-match order as [`Self::wait_state`], without
+    /// building its phrase: this runs at every park, the phrase only when a
+    /// person reads a dump. A guest-chosen object name therefore cannot
+    /// sway the bucket the way it could sway phrase classification.
+    pub(super) fn wait_bucket(&self, thid: i32) -> Option<usize> {
+        use crate::census as c;
+        if self.lwmutexes.iter().any(|m| m.waiters.iter().any(|x| x.thid == thid)) {
+            Some(c::BLOCK_LWMUTEX)
+        } else if self.mutexes.iter().any(|m| m.waiters.iter().any(|x| x.thid == thid)) {
+            Some(c::BLOCK_MUTEX)
+        } else if self.rwlocks.iter().any(|l| l.waiters.iter().any(|w| w.thid == thid)) {
+            Some(c::BLOCK_RWLOCK)
+        } else if self.sema_waiters.iter().any(|w| w.thid == thid) {
+            Some(c::BLOCK_SEMA)
+        } else if self.msgpipe_waiters.iter().any(|w| w.thid == thid) {
+            Some(c::BLOCK_MSGPIPE)
+        } else if self.evf_waiters.iter().any(|w| w.thid == thid) {
+            Some(c::BLOCK_EVF)
+        } else if self.conds.iter().any(|c| c.waiters.iter().any(|w| w.thid == thid)) {
+            Some(c::BLOCK_COND)
+        } else if self.lwcond_waiters.iter().any(|(t, _, _)| *t == thid) {
+            Some(c::BLOCK_LWCOND)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn wait_state(&self, thid: i32) -> Option<String> {
         for m in &self.lwmutexes {
             if m.waiters.iter().any(|x| x.thid == thid) {
@@ -3367,5 +3395,125 @@ mod uid_table_tests {
         let (canonical, last) = sync.take_reference(0x777).expect("the alias reference");
         assert_eq!((canonical, last), (uids[0], true));
         assert_eq!(sync.resolve_uid(0x777), 0x777);
+    }
+}
+
+#[cfg(test)]
+mod wait_bucket_tests {
+    use super::*;
+    use crate::census::{self, classify_block};
+
+    // The bucket must agree with classifying the dump phrase for
+    // every sync wait, in wait_state's first-match order, and a
+    // guest-chosen name inside the phrase must not sway it.
+    #[test]
+    fn wait_bucket_matches_the_phrase_for_every_sync_wait() {
+        let mut sync = SyncObjects::default();
+        sync.lwmutexes.push(LwMutexRec {
+            work: 0x1000,
+            waiters: vec![LwMutexWaiter {
+                thid: 1,
+                deadline: None,
+                count: 1,
+            }],
+            meta: (String::new(), 0, 0),
+            created: false,
+        });
+        sync.mutexes.push(MutexRec {
+            uid: 2,
+            name: "m".into(),
+            attr: 0,
+            init: 0,
+            owner: Some(9),
+            count: 1,
+            waiters: vec![MutexWaiter {
+                thid: 2,
+                deadline: None,
+                count: 1,
+            }],
+        });
+        sync.rwlocks.push(RwLockRec {
+            uid: 3,
+            name: "lwmutex in the name".into(),
+            attr: 0,
+            writer: Some(9),
+            write_count: 1,
+            readers: Vec::new(),
+            waiters: vec![RwWaiter {
+                thid: 3,
+                write: true,
+                deadline: None,
+            }],
+        });
+        sync.sema_waiters.push(SemaWaiter {
+            uid: 4,
+            thid: 4,
+            need: 1,
+            deadline: None,
+            callback: false,
+            timeout_addr: 0,
+            began: (0, 0, 0, 0),
+        });
+        sync.msgpipe_waiters.push(MsgPipeWaiter {
+            uid: 5,
+            thid: 5,
+            segs: Vec::new(),
+            size: 4,
+            full: false,
+            result: 0,
+            deadline: None,
+        });
+        sync.evf_waiters.push(EvfWaiter {
+            uid: 6,
+            thid: 6,
+            bits: 1,
+            mode: 0,
+            out_addr: 0,
+            deadline: None,
+            user_data_addr: 0,
+            timeout_addr: 0,
+            event_wait: false,
+            callback: false,
+        });
+        sync.conds.push(CondRec {
+            uid: 7,
+            name: "c".into(),
+            attr: 0,
+            mutex: 2,
+            waiters: vec![CondWaiter {
+                thid: 7,
+                deadline: None,
+                callback: false,
+                timeout_addr: 0,
+            }],
+        });
+        sync.lwcond_waiters.push((8, 0x2000, None));
+
+        let want = [
+            census::BLOCK_LWMUTEX,
+            census::BLOCK_MUTEX,
+            census::BLOCK_RWLOCK,
+            census::BLOCK_SEMA,
+            census::BLOCK_MSGPIPE,
+            census::BLOCK_EVF,
+            census::BLOCK_COND,
+            census::BLOCK_LWCOND,
+        ];
+        for (i, &bucket) in want.iter().enumerate() {
+            let thid = i as i32 + 1;
+            assert_eq!(sync.wait_bucket(thid), Some(bucket), "thid {thid}");
+            if thid != 3 {
+                let phrase = sync.wait_state(thid).expect("a phrase");
+                assert_eq!(classify_block(&phrase), bucket, "{phrase}");
+            }
+        }
+        // The rwlock's guest name contains "lwmutex": phrase
+        // classification read it as a lwmutex wait, the bucket does not.
+        let phrase = sync.wait_state(3).expect("a phrase");
+        assert_eq!(classify_block(&phrase), census::BLOCK_LWMUTEX, "{phrase}");
+        assert_eq!(sync.wait_bucket(99), None);
+        // First match wins when a thread sits in two lists.
+        sync.lwcond_waiters.push((1, 0x3000, None));
+        assert_eq!(sync.wait_bucket(1), Some(census::BLOCK_LWMUTEX));
     }
 }

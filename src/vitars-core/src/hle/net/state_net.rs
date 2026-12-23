@@ -478,10 +478,12 @@ impl VitaState {
     }
 
     pub fn net_waiter_state(&self, thid: i32) -> Option<String> {
-        self.net
-            .waiter_thids()
-            .contains(&thid)
+        self.is_net_waiter(thid)
             .then(|| "blocked in a SceNet call".to_string())
+    }
+
+    pub fn is_net_waiter(&self, thid: i32) -> bool {
+        self.net.is_waiter(thid)
     }
 
     fn push_net_errno_write(&mut self, thid: i32, code: i32) {

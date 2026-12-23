@@ -1,6 +1,28 @@
 use super::*;
 
 impl VitaState {
+    /// The census bucket for `thid`'s wait: [`thread_wait_state`](Self::thread_wait_state)'s
+    /// first-match order answered as a bucket, allocating nothing. The
+    /// scheduler asks at every park; the phrase is for dumps and traces.
+    pub fn thread_wait_bucket(&self, thid: i32) -> usize {
+        use crate::census as c;
+        if let Some(bucket) = self.sync.wait_bucket(thid) {
+            bucket
+        } else if self.storage.deadline_of(thid).is_some() {
+            c::BLOCK_STORAGE
+        } else if self.is_net_waiter(thid) {
+            c::BLOCK_NET
+        } else if self.sleep_waiters.iter().any(|(t, _)| *t == thid) {
+            c::BLOCK_SLEEP
+        } else if self.join_waiters.iter().any(|j| j.waiter == thid) {
+            c::BLOCK_JOIN
+        } else if self.signal_waiters.contains(&thid) {
+            c::BLOCK_SIGNAL
+        } else {
+            c::BLOCK_OTHER
+        }
+    }
+
     /// What thread `thid` is parked on, as one line, or `RUNNABLE` if it appears in no
     /// waiter list at all. "Runnable" is the interesting answer as often as the blocked
     /// ones are: a title that renders but never progresses has one thread spinning on a
@@ -162,5 +184,50 @@ impl VitaState {
             self.sleep_waiters
         );
         s
+    }
+}
+
+#[cfg(test)]
+mod wait_bucket_tests {
+    use super::*;
+    use crate::census::{self, classify_block};
+    use crate::world::DeterministicWorld;
+
+    #[test]
+    fn wait_bucket_matches_the_phrase_outside_the_sync_objects() {
+        let mut st = VitaState::new(0, 0x4000, Box::new(DeterministicWorld::default()));
+        assert_eq!(st.thread_wait_bucket(0x41), census::BLOCK_OTHER);
+        assert_eq!(
+            classify_block(&st.thread_wait_state(0x41)),
+            census::BLOCK_OTHER
+        );
+
+        st.set_current(0x41);
+        st.sleep_park(1_000);
+        st.signal_waiters.push(0x42);
+        st.join_waiters.push(JoinWaiter {
+            waiter: 0x43,
+            target: 0x41,
+            stat: 0,
+            callback: false,
+            deadline: None,
+            timeout_addr: 0,
+        });
+        for (thid, bucket) in [
+            (0x41, census::BLOCK_SLEEP),
+            (0x42, census::BLOCK_SIGNAL),
+            (0x43, census::BLOCK_JOIN),
+        ] {
+            assert_eq!(st.thread_wait_bucket(thid), bucket, "thid {thid:#x}");
+            assert_eq!(
+                classify_block(&st.thread_wait_state(thid)),
+                bucket,
+                "{}",
+                st.thread_wait_state(thid)
+            );
+        }
+        // Sleep is named before signal when a thread sits in both.
+        st.signal_waiters.push(0x41);
+        assert_eq!(st.thread_wait_bucket(0x41), census::BLOCK_SLEEP);
     }
 }
