@@ -70,7 +70,7 @@
 //! the words that must not tear go through the SeqCst/CAS forms.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use vitars_core::host_calls::{
@@ -853,6 +853,87 @@ impl SharedGuestMem {
     }
 }
 
+/// The process-wide values the fast imports read: the adopted
+/// GXM context, the guest clock, the fallback SA bank and the
+/// kernel mutex table. They are globals, so they are published
+/// here, once, instead of cached per guest thread: a value one
+/// thread's host dispatch publishes is the value every other
+/// thread's fast form answers next, with no resume boundary in
+/// between - the per-thread caches this replaces assumed the
+/// cooperative baton, under which no other thread runs while
+/// this one does, and SMP cannot keep that assumption.
+///
+/// Publication is under the host lock, after the dispatch that
+/// may have moved a value (context adoption and clock moves
+/// inside a handler are dispatch-mediated, so the publish
+/// captures them whole). The SA bank and mutex table are placed
+/// before the guest runs and never move; the adopted context
+/// changes only inside a dispatch. The clock alone also moves
+/// outside dispatch - the scheduler's quantum charge, flip and
+/// idle jump - so a resume boundary invalidates it and the
+/// first clock read of the resume crosses to refill, exactly
+/// the drop the per-thread cache had.
+#[derive(Default)]
+struct FastGlobals {
+    gxm_context: AtomicU32,
+    clock_us: AtomicU64,
+    clock_valid: AtomicBool,
+    sa_bank: AtomicU32,
+    mutex_table: AtomicU32,
+}
+
+impl FastGlobals {
+    /// Publish the host's current globals. Called with the host
+    /// lock held, after a dispatch.
+    fn publish<H: ImportDispatch>(&self, host: &H) {
+        self.gxm_context.store(host.gxm_context(), Ordering::SeqCst);
+        match host.fast_clock_us() {
+            Some(clock) => {
+                self.clock_us.store(clock, Ordering::SeqCst);
+                self.clock_valid.store(true, Ordering::SeqCst);
+            }
+            None => self.clock_valid.store(false, Ordering::SeqCst),
+        }
+        self.sa_bank.store(host.sa_bank(), Ordering::SeqCst);
+        self.mutex_table.store(host.mutex_table(), Ordering::SeqCst);
+    }
+
+    /// Seed the placed-before-the-guest-runs globals at spawn:
+    /// the SA bank and the mutex table, which never move. The
+    /// adopted context and the clock are not seeded - both are
+    /// learned from the first dispatch that publishes them, as
+    /// the per-thread caches learned them, so no fast form
+    /// answers from a value no dispatch has reported yet.
+    fn seed<H: ImportDispatch>(&self, host: &H) {
+        self.sa_bank.store(host.sa_bank(), Ordering::SeqCst);
+        self.mutex_table.store(host.mutex_table(), Ordering::SeqCst);
+    }
+
+    /// Drop the published clock at a resume boundary (see the
+    /// type docs).
+    fn invalidate_clock(&self) {
+        self.clock_valid.store(false, Ordering::SeqCst);
+    }
+
+    /// The globals as `fast_imports::plan` takes them. A zero
+    /// context, bank or table plans to nothing there, so an
+    /// unpublished global needs no separate validity bit; the
+    /// clock does, since `None` (spellings disagree) and
+    /// `Some(0)` are different answers.
+    fn snapshot(&self) -> (Option<u32>, Option<u64>, Option<u32>, Option<u32>) {
+        let clock = self
+            .clock_valid
+            .load(Ordering::SeqCst)
+            .then(|| self.clock_us.load(Ordering::SeqCst));
+        (
+            Some(self.gxm_context.load(Ordering::SeqCst)),
+            clock,
+            Some(self.sa_bank.load(Ordering::SeqCst)),
+            Some(self.mutex_table.load(Ordering::SeqCst)),
+        )
+    }
+}
+
 struct Shared<H> {
     host: Arc<Mutex<H>>,
     base: u32,
@@ -884,6 +965,8 @@ struct Shared<H> {
     /// import NIDs; empty when `VITARS_FAST_IMPORTS=0` or the caller
     /// supplied no NIDs, which is the host path for everything.
     fast_imports: Vec<Option<FastImport>>,
+    /// The published fast-import globals (see [`FastGlobals`]).
+    fast_globals: FastGlobals,
     /// Dispatch Continue imports and jump redirects inside the
     /// SVC callback (`VITARS_INLINE_IMPORTS=0` is the arm back to
     /// an exit per import and redirect). Atomic so a front-end can
@@ -1801,6 +1884,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 stats: GuestStats::default(),
                 first_run_logged: AtomicBool::new(false),
                 first_exit_logged: AtomicBool::new(false),
+                fast_globals: FastGlobals::default(),
                 mem,
             }),
         })
@@ -1957,16 +2041,15 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 handles.push(handle);
             }
         }
-        let (sa_bank, mutex_table) = {
+        {
             let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
             host.set_current_thread(thid);
             host.thread_entry_starting(thid, last);
-            // The SA bank is placed before the guest runs and
-            // never moves, so a thread starts with it cached
-            // rather than crossing once to learn it. The kernel
-            // mutex table is placed the same way.
-            (host.sa_bank(), host.mutex_table())
-        };
+            // Seed the published globals before the guest runs,
+            // so its first fast form need not cross to learn
+            // them (see `FastGlobals::seed`).
+            self.shared.fast_globals.seed(&*host);
+        }
         let spawns = self.shared.spawn_count.fetch_add(1, Ordering::Relaxed) + 1;
         if spawns <= BREADCRUMB_LIMIT || (spawns <= 1024 && spawns.is_power_of_two()) {
             tracing::info!(
@@ -1993,10 +2076,6 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             last_import: None,
             thread_id_cache: None,
             tls_base_cache: None,
-            gxm_context_cache: None,
-            clock_cache: None,
-            sa_bank_cache: Some(sa_bank),
-            mutex_table_cache: Some(mutex_table),
         })
     }
 }
@@ -2079,32 +2158,6 @@ pub struct DynarmicThread<H> {
     /// only observably change at the same points (see
     /// `FastImport::TlsAddr`).
     tls_base_cache: Option<u32>,
-    /// The adopted GXM context the host last reported, for the
-    /// phase-B fast imports. Refreshed after every host-path
-    /// dispatch and dropped at every resume boundary: adoption
-    /// changes only inside a host dispatch, and under the
-    /// cooperative scheduler no other guest thread runs while this
-    /// one does, so the cache cannot go stale between those points.
-    gxm_context_cache: Option<u32>,
-    /// The guest clock the host last reported, for the fast clock
-    /// imports. Refreshed after every host-path dispatch and dropped
-    /// at every resume boundary: the clock moves only in the
-    /// scheduler and inside host dispatches, never while guest code
-    /// runs, so between those points the cache is the exact answer
-    /// the handler would give (see `FastImport::ClockWide`).
-    clock_cache: Option<u64>,
-    /// The fallback SA bank address the host reported, for the
-    /// fast uniform copy. Seeded at spawn and refreshed after
-    /// every host-path dispatch, and deliberately NOT dropped at
-    /// a resume boundary: the bank is placed before the guest
-    /// runs and never moves, so no other thread can change it
-    /// while this one is not running.
-    sa_bank_cache: Option<u32>,
-    /// The kernel mutex table address the host reported, for
-    /// the fast kernel-mutex imports. Seeded and refreshed as
-    /// the SA bank is, and kept across a resume boundary for
-    /// the same reason: the table never moves.
-    mutex_table_cache: Option<u32>,
 }
 
 struct CallFrame {
@@ -2195,10 +2248,6 @@ struct ImportDispatcher<'a, H> {
     last_import: &'a mut Option<(u32, u32)>,
     thread_id_cache: &'a mut Option<u32>,
     tls_base_cache: &'a mut Option<u32>,
-    gxm_context_cache: &'a mut Option<u32>,
-    clock_cache: &'a mut Option<u64>,
-    sa_bank_cache: &'a mut Option<u32>,
-    mutex_table_cache: &'a mut Option<u32>,
 }
 
 /// The thread-id cache after one host-path dispatch: a thread-id
@@ -2296,6 +2345,7 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             .get(index as usize)
             .copied()
             .flatten();
+        let globals = self.shared.fast_globals.snapshot();
         if let Some(spec) = spec
             && let Some(plan) = fast_imports::plan(
                 spec,
@@ -2305,10 +2355,10 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                 self.shared.base,
                 *self.thread_id_cache,
                 *self.tls_base_cache,
-                *self.gxm_context_cache,
-                *self.clock_cache,
-                *self.sa_bank_cache,
-                *self.mutex_table_cache,
+                globals.0,
+                globals.1,
+                globals.2,
+                globals.3,
                 self.thid,
             )
             && !plan.writes[..plan.write_count].iter().any(|&(addr, _)| {
@@ -2408,10 +2458,9 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             );
             let outcome =
                 host.dispatch(index, &mut state.regs, &mut state.ext_regs, &mut slice, self.shared.base);
-            *self.gxm_context_cache = Some(host.gxm_context());
-            *self.clock_cache = host.fast_clock_us();
-            *self.sa_bank_cache = Some(host.sa_bank());
-            *self.mutex_table_cache = Some(host.mutex_table());
+            // Publish the globals this dispatch may have moved,
+            // for every thread's fast forms (see `FastGlobals`).
+            self.shared.fast_globals.publish(&*host);
             // Before the guest runs again: blocks covering anything
             // the service wrote into a code page are stale.
             self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
@@ -2460,10 +2509,6 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             last_import: &mut self.last_import,
             thread_id_cache: &mut self.thread_id_cache,
             tls_base_cache: &mut self.tls_base_cache,
-            gxm_context_cache: &mut self.gxm_context_cache,
-            clock_cache: &mut self.clock_cache,
-            sa_bank_cache: &mut self.sa_bank_cache,
-            mutex_table_cache: &mut self.mutex_table_cache,
         }
     }
 
@@ -2545,16 +2590,14 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
         self.thread_id_cache = None;
         // The TLS base is keyed by the same logical thread.
         self.tls_base_cache = None;
-        // Another thread may have adopted a GXM context while this
-        // one was not running; the phase-B cache goes with it.
-        self.gxm_context_cache = None;
         // The scheduler may have advanced the clock while this
-        // thread was not running (quantum charge, flip, idle jump);
-        // the clock cache goes with the others, and the first clock
-        // read of the resume crosses to refill it.
-        self.clock_cache = None;
-        // The SA bank cache stays: the bank never moves, so a
-        // resume boundary cannot stale it (see the field).
+        // thread was not running (quantum charge, flip, idle
+        // jump), outside any dispatch that would publish it, so
+        // the published clock is invalidated and the first clock
+        // read of the resume crosses to refill it. The other
+        // globals move only inside a dispatch, which publishes
+        // them, so they survive the boundary (see `FastGlobals`).
+        self.shared.fast_globals.invalidate_clock();
         // Context switch: drop any load-exclusive record, exactly
         // as the old engine's per-resume monitor clear. Exits inside
         // the resume (imports, guest calls, hints that continue) do
@@ -2655,10 +2698,6 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         last_import: &mut self.last_import,
                         thread_id_cache: &mut self.thread_id_cache,
                         tls_base_cache: &mut self.tls_base_cache,
-                        gxm_context_cache: &mut self.gxm_context_cache,
-                        clock_cache: &mut self.clock_cache,
-                        sa_bank_cache: &mut self.sa_bank_cache,
-                        mutex_table_cache: &mut self.mutex_table_cache,
                     };
                     let mut handler = |imm: u32,
                                        state: &mut SvcState,
@@ -3672,13 +3711,10 @@ mod coherence_tests {
             stats: GuestStats::default(),
             first_run_logged: AtomicBool::new(false),
             first_exit_logged: AtomicBool::new(false),
+            fast_globals: FastGlobals::default(),
         };
         let mut cache = None;
         let mut tls_cache = None;
-        let mut gxm_cache = None;
-        let mut clock_cache = None;
-        let mut sa_bank_cache = None;
-        let mut mutex_table_cache = None;
         let mut logged = false;
         let mut last_import = None;
         let mut mem = vec![0u8; 0x1_0000];
@@ -3691,10 +3727,6 @@ mod coherence_tests {
                 last_import: &mut last_import,
                 thread_id_cache: cache,
                 tls_base_cache: tls_cache,
-                gxm_context_cache: &mut gxm_cache,
-                clock_cache: &mut clock_cache,
-                sa_bank_cache: &mut sa_bank_cache,
-                mutex_table_cache: &mut mutex_table_cache,
             };
             let mut state = SvcState::default();
             state.regs[0] = if index == 3 { 3 } else { BASE + 0x100 };
@@ -3759,5 +3791,135 @@ mod coherence_tests {
         let (_, ret) = run(&mut cache, &mut tls_cache, 0);
         assert_eq!(ret, 0x2222);
         assert_eq!(dispatches(&host), before + 1, "resume drop crossed again");
+    }
+
+    /// The fast-import globals are process-wide, not per-thread:
+    /// a clock or adopted context one thread's host dispatch
+    /// publishes is the value another thread's fast form answers,
+    /// with no crossing and no resume boundary in between. A
+    /// per-thread cache answers the stale clock (or crosses for
+    /// the context) here, which is the baton assumption SMP
+    /// cannot keep.
+    #[test]
+    fn fast_globals_published_by_one_thread_serve_another() {
+        struct MockHost {
+            clock: u64,
+            context: u32,
+            dispatches: u32,
+        }
+        impl ImportDispatch for MockHost {
+            fn dispatch(
+                &mut self,
+                _index: u32,
+                regs: &mut [u32; 16],
+                _vfp: &mut [u32; 16],
+                _mem: &mut dyn RuntimeMemory,
+                _base: u32,
+            ) -> SvcOutcome {
+                self.dispatches += 1;
+                regs[0] = self.clock as u32;
+                SvcOutcome::Continue
+            }
+            fn gxm_context(&self) -> u32 {
+                self.context
+            }
+            fn fast_clock_us(&self) -> Option<u64> {
+                Some(self.clock)
+            }
+        }
+        const BASE: u32 = 0x1000_0000;
+        const CTX: u32 = BASE + 0x4000;
+        let host = Arc::new(Mutex::new(MockHost {
+            clock: 111,
+            context: CTX,
+            dispatches: 0,
+        }));
+        let dirty = Arc::new(DirtyTracker::new(0x1_0000));
+        let shared = Shared {
+            host: host.clone(),
+            mem: SharedGuestMem::zeroed(0x1_0000),
+            base: BASE,
+            mem_len: 0x1_0000,
+            code_pages: vec![AtomicU64::new(0)],
+            fetched: FetchedCode::default(),
+            page_table: None,
+            stamp_map: Arc::new(EngineStampMap(dirty.clone())),
+            dirty,
+            externs: TrapMap::default(),
+            redirects: TrapMap::default(),
+            // 0: fast clock, 1: host-only, 2: fast scalar store
+            // into the adopted context.
+            fast_imports: vec![
+                Some(FastImport::ClockLow),
+                None,
+                Some(FastImport::Scalar { offset: 0x40 }),
+            ],
+            inline_imports: AtomicBool::new(true),
+            thumb_entries: false,
+            handles: Mutex::new(Vec::new()),
+            backend_pool: Mutex::new(Vec::new()),
+            monitor: Monitor::new(16).expect("monitor"),
+            quantum_ticks: 0,
+            code_cache_size: 0,
+            spawn_count: AtomicU64::new(0),
+            import_count: AtomicU64::new(0),
+            stats: GuestStats::default(),
+            first_run_logged: AtomicBool::new(false),
+            first_exit_logged: AtomicBool::new(false),
+            fast_globals: FastGlobals::default(),
+        };
+        let mut mem = vec![0u8; 0x1_0000];
+        // Two dispatchers over one Shared: two guest threads.
+        let run = |thid: i32, index: u32, r0: u32, r1: u32, mem: &mut [u8]| {
+            let mut logged = false;
+            let mut last_import = None;
+            let mut thread_id_cache = None;
+            let mut tls_base_cache = None;
+            let mut dispatcher = ImportDispatcher {
+                shared: &shared,
+                thid,
+                seeded_tp: 0,
+                tp_change_logged: &mut logged,
+                last_import: &mut last_import,
+                thread_id_cache: &mut thread_id_cache,
+                tls_base_cache: &mut tls_base_cache,
+            };
+            let mut state = SvcState::default();
+            state.regs[0] = r0;
+            state.regs[1] = r1;
+            let outcome = match dispatcher.dispatch(index, &mut state, mem) {
+                Ok(outcome) => outcome,
+                Err(_) => panic!("dispatch ended the fiber"),
+            };
+            assert!(matches!(outcome, SvcOutcome::Continue));
+            state.regs[0]
+        };
+        let dispatches =
+            |host: &Arc<Mutex<MockHost>>| host.lock().unwrap_or_else(|e| e.into_inner()).dispatches;
+        // Thread A crosses once; that dispatch publishes the
+        // clock and the adopted context.
+        assert_eq!(run(7, 1, 0, 0, &mut mem), 111);
+        assert_eq!(dispatches(&host), 1);
+        // Thread B, never resumed since, answers both fast forms
+        // from the publication: no crossing.
+        assert_eq!(run(8, 0, 0, 0, &mut mem), 111, "B reads A's clock");
+        assert_eq!(run(8, 2, CTX, 0x5eed, &mut mem), 0);
+        assert_eq!(dispatches(&host), 1, "B crossed for a published global");
+        let word = u32::from_le_bytes(mem[0x4040..0x4044].try_into().unwrap());
+        assert_eq!(word, 0x5eed, "scalar landed in the adopted context");
+        // B's host dispatch moves the clock; A's next fast read
+        // answers the new value, not the one A published.
+        host.lock().unwrap_or_else(|e| e.into_inner()).clock = 222;
+        run(8, 1, 0, 0, &mut mem);
+        assert_eq!(run(7, 0, 0, 0, &mut mem), 222, "A reads B's clock");
+        assert_eq!(dispatches(&host), 2, "A crossed for a published global");
+        // The resume boundary still invalidates the clock: the
+        // scheduler may have charged it outside any dispatch, so
+        // the first clock read after a resume crosses to refill.
+        shared.fast_globals.invalidate_clock();
+        assert_eq!(run(7, 0, 0, 0, &mut mem), 222);
+        assert_eq!(dispatches(&host), 3, "resume-invalidated clock crossed");
+        assert_eq!(run(7, 0, 0, 0, &mut mem), 222);
+        assert_eq!(dispatches(&host), 3, "refilled clock is fast again");
     }
 }
