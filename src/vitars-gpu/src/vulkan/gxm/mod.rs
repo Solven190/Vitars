@@ -145,7 +145,7 @@ pub enum IneligibleReason {
     BlendState,
     /// A stencil state needs a stencil attachment this device lacks.
     StencilState,
-    /// The viewport or region clip leaves no area to draw into.
+    /// The viewport rectangle passes every device's bounds.
     Viewport,
     /// A diagnostic knob would change the wgpu picture this path is
     /// measured against, so the scene stays on that path.

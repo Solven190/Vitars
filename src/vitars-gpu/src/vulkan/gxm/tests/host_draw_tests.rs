@@ -535,15 +535,16 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             .expect("draw without gxp scene"),
         GxmSceneOutcome::Ineligible(IneligibleReason::DrawWithoutGxp)
     );
-    // A zero-scale viewport is degenerate, never fullscreen.
+    // A zero-scale viewport spells as the whole target,
+    // as the shared fallback helper spells it.
     let mut zero_viewport = draw([1.0, 0.0, 0.0, 1.0]);
     zero_viewport.gxp.as_mut().expect("gxp").viewport = [4.0, 0.0, 2.0, -2.0, 0.5, 0.5];
-    assert_eq!(
+    let pixels = drawn(
         renderer
             .draw_scene(&device, &scene(vec![zero_viewport]), clear)
             .expect("zero viewport scene"),
-        GxmSceneOutcome::Ineligible(IneligibleReason::Viewport)
     );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
     // Border address modes take the wgpu chain's spelling
     // (clamp) and draw; past the guest's eight modes refuses.
     let pixels = drawn(

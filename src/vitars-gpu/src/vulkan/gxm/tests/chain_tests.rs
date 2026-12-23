@@ -2946,8 +2946,62 @@ fn viewport_past_the_target_is_exact() {
         planned_viewport(&gxp, 8, 4),
         Some((-2.0, -2.0, 8.0, 8.0))
     );
-    gxp.viewport = [4.0, 0.0, 2.0, -2.0, 0.5, 0.5];
+}
+
+#[test]
+fn viewport_scale_sign_and_degenerate_match_fallback() {
+    // The shared fallback helper spells a negative xScale
+    // by its magnitude and a degenerate or non-finite
+    // viewport as the whole target; refusing those shapes
+    // here only loses the frame to that same picture.
+    let mut gxp = draw([1.0, 0.0, 0.0, 1.0]).gxp.expect("gxp");
+    gxp.viewport = [4.0, -2.0, 2.0, -2.0, 0.5, 0.5];
+    assert_eq!(planned_viewport(&gxp, 8, 4), Some((2.0, 0.0, 4.0, 4.0)));
+    for viewport in [
+        [4.0, 0.0, 2.0, -2.0, 0.5, 0.5],
+        [4.0, 4.0, 2.0, 0.0, 0.5, 0.5],
+        [f32::NAN, 4.0, 2.0, -2.0, 0.5, 0.5],
+        [4.0, f32::INFINITY, 2.0, -2.0, 0.5, 0.5],
+    ] {
+        gxp.viewport = viewport;
+        assert_eq!(
+            planned_viewport(&gxp, 8, 4),
+            Some((0.0, 0.0, 8.0, 4.0)),
+            "{viewport:?}"
+        );
+    }
+    // Past every device's viewport bounds still refuses.
+    gxp.viewport = [0.0, 9000.0, 2.0, -2.0, 0.5, 0.5];
     assert_eq!(planned_viewport(&gxp, 8, 4), None);
+}
+
+#[test]
+fn negative_x_scale_viewport_draws_like_its_magnitude() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 1.0, 1.0];
+    let mut positive = draw([1.0, 0.0, 0.0, 1.0]);
+    positive.viewport = [4.0, 2.0, 2.0, -2.0, 0.5, 0.5];
+    positive.gxp.as_mut().expect("gxp").viewport = positive.viewport;
+    let want = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![positive]), clear)
+            .expect("positive xScale scene"),
+    );
+    let mut negative = draw([1.0, 0.0, 0.0, 1.0]);
+    negative.viewport = [4.0, -2.0, 2.0, -2.0, 0.5, 0.5];
+    negative.gxp.as_mut().expect("gxp").viewport = negative.viewport;
+    let got = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![negative]), clear)
+            .expect("negative xScale scene"),
+    );
+    assert_eq!(got, want, "exact pixels, magnitude spelling");
+    assert_eq!(texel(&got, 3, 1), [255, 0, 0, 255]);
+    assert_eq!(texel(&got, 0, 1), [0, 0, 255, 255]);
 }
 
 #[test]

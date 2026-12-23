@@ -130,10 +130,8 @@ fn convert_dedup_hash(
 }
 
 /// The viewport and scissor one draw state spells, or
-/// `None` for a degenerate guest viewport: the shared
-/// helper returns `None` both for the whole target and
-/// for a degenerate rectangle, and only the former may
-/// become fullscreen. Both are guest-extent rectangles,
+/// `None` past every device's viewport bounds. Both are
+/// guest-extent rectangles,
 /// judged against the guest extent and scaled whole
 /// onto a scaled pass. Computed on a draw-state miss
 /// and held in the entry; the refusal a `None` earns
