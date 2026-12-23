@@ -171,6 +171,7 @@ pub(crate) fn record_guest_counters(
 static CENSUS: Mutex<CensusWindow> = Mutex::new(CensusWindow {
     rows: Vec::new(),
     runnable: [0; 5],
+    runnable_retired: [0; 5],
     stops: [0; 4],
     block_reasons: [0; vitars_core::census::BLOCK_REASONS.len()],
     retired: 0,

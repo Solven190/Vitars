@@ -440,9 +440,11 @@ pub struct SchedCore<E: GuestEngine, H: ImportDispatch> {
     fuel_unreported: u64,
     fuel_idle: u64,
     /// Census window counters since the last `census_take`: charged
-    /// suspensions by runnable count (1/2/3/4/5+), resume ends by stop
+    /// suspensions by runnable count (1/2/3/4/5+), the work those
+    /// suspensions retired by the same buckets, resume ends by stop
     /// bucket, parks by block-reason bucket. See `crate::census`.
     census_runnable: [u64; 5],
+    census_runnable_retired: [u64; 5],
     census_stops: [u64; 4],
     census_blocks: [u64; census::BLOCK_REASONS.len()],
     /// Trap/host faults recorded at thread end (see [`on_finished`](Self::on_finished)).
@@ -471,6 +473,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             fuel_unreported: 0,
             fuel_idle: 0,
             census_runnable: [0; 5],
+            census_runnable_retired: [0; 5],
             census_stops: [0; 4],
             census_blocks: [0; census::BLOCK_REASONS.len()],
             faults: FaultLog::new(),
@@ -739,6 +742,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             retired: rows.iter().map(|r| r.retired).sum(),
             rows,
             runnable: std::mem::take(&mut self.census_runnable),
+            runnable_retired: std::mem::take(&mut self.census_runnable_retired),
             stops: std::mem::take(&mut self.census_stops),
             block_reasons: std::mem::take(&mut self.census_blocks),
         }
@@ -1090,6 +1094,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                         *h = 0;
                     }
                     self.census_runnable = [0; 5];
+                    self.census_runnable_retired = [0; 5];
                     self.census_stops = [0; 4];
                     self.census_blocks = [0; census::BLOCK_REASONS.len()];
                 }
@@ -1199,7 +1204,14 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         self.runnable_hist[runnable] += 1;
         // The census window's runnable bucket, sampled at this same
         // charged suspension so its cap-3 mean is the clock divisor.
-        self.census_runnable[runnable.clamp(1, 5) - 1] += 1;
+        // The work-weighted twin beside it: this suspension's retired
+        // (fuel where no retired count exists, as the clock charge
+        // falls back), so the window can say how parallel the WORK
+        // was, not only how the suspensions sampled.
+        let bucket = runnable.clamp(1, 5) - 1;
+        self.census_runnable[bucket] += 1;
+        self.census_runnable_retired[bucket] = self.census_runnable_retired[bucket]
+            .saturating_add(retired.unwrap_or(burned));
         // The fuel accounting's own totals, which are what say whether a clock built on them
         // is measuring guest work or measuring a bug. A per-suspend burn above the preemption
         // interval is impossible (the engine preempts AT it), so seeing one means the reading
@@ -2393,6 +2405,10 @@ mod census_tests {
         // Charged at 3, 3, then 2 runnable (the loader had parked).
         assert_eq!(window.runnable, [0, 1, 2, 0, 0]);
         assert!((window.cap3_mean() - 8.0 / 3.0).abs() < 1e-9);
+        // The same suspensions weighted by their retired: 600 and
+        // 300 at three runnable, 100 at two.
+        assert_eq!(window.runnable_retired, [0, 100, 900, 0, 0]);
+        assert!((window.cap3_weighted() - 1000.0 / 350.0).abs() < 1e-9);
         assert_eq!(window.stops, [1, 1, 1, 0]);
         assert_eq!(window.block_reasons[census::classify_block("sema")], 1);
         assert_eq!(window.block_reasons[census::classify_block("sleeping")], 1);

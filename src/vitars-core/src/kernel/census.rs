@@ -98,6 +98,14 @@ pub struct CensusWindow {
     pub rows: Vec<CensusRow>,
     /// Charged suspensions by runnable-thread count: 1, 2, 3, 4, 5+.
     pub runnable: [u64; 5],
+    /// Guest work retired by the runnable count at its suspension,
+    /// same buckets: the work-weighted twin of `runnable`. A block
+    /// after a hundred instructions and a full quantum burn sample
+    /// `runnable` alike, so its cap-3 mean weights the title's
+    /// blocking pattern, not its parallelism; this weights the work
+    /// itself. Fuel stands in where an engine reports no retired
+    /// count, exactly as the clock charge falls back.
+    pub runnable_retired: [u64; 5],
     /// Resume ends by stop bucket.
     pub stops: [u64; 4],
     /// Parks by [`BLOCK_REASONS`] bucket. Flip parks count here too
@@ -127,6 +135,13 @@ impl CensusWindow {
             }
         }
         for (a, b) in self.runnable.iter_mut().zip(&other.runnable) {
+            *a = a.saturating_add(*b);
+        }
+        for (a, b) in self
+            .runnable_retired
+            .iter_mut()
+            .zip(&other.runnable_retired)
+        {
             *a = a.saturating_add(*b);
         }
         for (a, b) in self.stops.iter_mut().zip(&other.stops) {
@@ -170,6 +185,29 @@ impl CensusWindow {
             .map(|(i, c)| (i as u64 + 1).min(3) * c)
             .sum();
         capped as f64 / total as f64
+    }
+
+    /// The work-weighted cap-3 speedup: total work over the wall
+    /// time that work takes when each suspension's share divides
+    /// among the cores that were runnable for it, capped at three -
+    /// the same divisor model the game clock charges by, applied to
+    /// the work instead of the suspension count. This is the SMP
+    /// ceiling the window's parallelism actually offers; `cap3_mean`
+    /// beside it can read far lower (or higher) on a title whose
+    /// blocks and burns sample different runnable counts. 0 when no
+    /// work was charged in the window.
+    pub fn cap3_weighted(&self) -> f64 {
+        let total: u64 = self.runnable_retired.iter().sum();
+        if total == 0 {
+            return 0.0;
+        }
+        let wall: f64 = self
+            .runnable_retired
+            .iter()
+            .enumerate()
+            .map(|(i, w)| *w as f64 / (i as u64 + 1).min(3) as f64)
+            .sum();
+        total as f64 / wall
     }
 
     /// The frame-line segment: top `n` threads with shares and
@@ -220,13 +258,14 @@ impl CensusWindow {
         let _ = write!(
             s,
             "] runnable 1={:.1}% 2={:.1}% 3={:.1}% 4={:.1}% 5+={:.1}% cap3mean={:.2} \
-             stops q={} b={} flip={} fin={} blocks",
+             cap3w={:.2} stops q={} b={} flip={} fin={} blocks",
             pct(self.runnable[0]),
             pct(self.runnable[1]),
             pct(self.runnable[2]),
             pct(self.runnable[3]),
             pct(self.runnable[4]),
             self.cap3_mean(),
+            self.cap3_weighted(),
             self.stops[STOP_QUANTUM],
             self.stops[STOP_BLOCKED],
             self.stops[STOP_FLIP],
@@ -291,6 +330,7 @@ mod tests {
         let mut window = CensusWindow {
             rows: (0..8).map(|i| row(i, (8 - i) as u64 * 100)).collect(),
             runnable: [10, 20, 30, 20, 20],
+            runnable_retired: [100, 200, 300, 400, 500],
             stops: [40, 30, 20, 10],
             retired: 3600,
             ..Default::default()
@@ -299,6 +339,7 @@ mod tests {
         let mut later = CensusWindow {
             rows: vec![row(0, 400), row(99, 50)],
             runnable: [0, 0, 100, 0, 0],
+            runnable_retired: [0, 0, 700, 0, 0],
             stops: [1, 1, 1, 1],
             retired: 450,
             ..Default::default()
@@ -312,6 +353,9 @@ mod tests {
         assert_eq!(window.top(1)[0].retired, 1200);
         // (10 + 40 + 3*70 + 300) / 200 charged suspensions.
         assert!((window.cap3_mean() - 2.8).abs() < 1e-9);
+        assert_eq!(window.runnable_retired, [100, 200, 1000, 400, 500]);
+        // 2200 work over 100 + 100 + 1000/3 + 400/3 + 500/3 wall.
+        assert!((window.cap3_weighted() - 2200.0 / (200.0 + 1900.0 / 3.0)).abs() < 1e-9);
         let line = window.format_line(6);
         assert!(line.contains("top6cov"), "{line}");
         assert!(line.contains("cap3mean=2.80"), "{line}");
@@ -329,6 +373,26 @@ mod tests {
         let line = CensusWindow::default().format_line(6);
         assert!(line.contains("top6cov 0.0%"), "{line}");
         assert!(line.contains("cap3mean=0.00"), "{line}");
+        assert!(line.contains("cap3w=0.00"), "{line}");
         assert!(line.contains("blocks none"), "{line}");
+    }
+
+    // The suspension-weighted mean reads the blocking pattern, not
+    // the parallelism: ninety blocks after ten instructions each at
+    // one runnable, ten quantum burns at three. The mean says 1.20
+    // cores; the work itself ran at 2.99. Only the weighted figure
+    // is an SMP ceiling.
+    #[test]
+    fn cap3_weighted_weights_work_not_suspensions() {
+        let window = CensusWindow {
+            runnable: [90, 0, 10, 0, 0],
+            runnable_retired: [900, 0, 999_100, 0, 0],
+            retired: 1_000_000,
+            ..Default::default()
+        };
+        assert!((window.cap3_mean() - 1.2).abs() < 1e-9);
+        assert!((window.cap3_weighted() - 2.9946).abs() < 1e-4);
+        let line = window.format_line(6);
+        assert!(line.contains("cap3mean=1.20 cap3w=2.99"), "{line}");
     }
 }
