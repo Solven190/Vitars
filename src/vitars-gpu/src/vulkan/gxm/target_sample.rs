@@ -1563,14 +1563,14 @@ pub(super) struct ByteViewPart {
 }
 
 /// The copies that build `texture`'s byte view of
-/// `surfaces` on the GPU, the selector its sample view
-/// permutes lanes by, and where in the scratch byte space
+/// `surfaces` on the GPU, the lane routing its sample
+/// view spells, and where in the scratch byte space
 /// the descriptor's rows start and how wide its texels
 /// are, or `None` where the CPU overlay keeps it. The
-/// descriptor spells guest byte rows whose decode is the
-/// identity (the word view of a raw64 surface under any
-/// SWIZZLE4 selector, which the sample view spells, or
-/// the half and word seams at selector zero), every
+/// descriptor spells guest byte lanes an image format
+/// holds whole - one, two or four byte lanes under
+/// their selector routing, signed lanes as SNORM, or
+/// the half and word seams at selector zero - every
 /// surface it touches encodes as the identity byte
 /// layout, and the overlay covers it: image-to-buffer-to-
 /// image copies then land each surface's tight rows where
@@ -1603,19 +1603,7 @@ pub(super) fn byte_view_parts_mixed(
     surfaces: &[TargetSurface],
     injected: &[(u128, u128)],
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
-    let texel_bytes: u32 = match (texture.base_format, texture.texel) {
-        (0x0c, TexelSeam::Rgba8) => 4,
-        // S8S8S8S8 samples the copied byte space as
-        // SNORM: Vulkan's max(c/127, -1) is the signed
-        // decode whole, -128 clamp included.
-        (0x0d, TexelSeam::Rgba16Float) if !texture.gamma => 4,
-        (0x1b, TexelSeam::Rgba16Float) | (0x1e, TexelSeam::Rg32Float)
-            if selector(texture) == 0 && !texture.gamma =>
-        {
-            8
-        }
-        _ => return None,
-    };
+    let (texel_bytes, components) = byte_view_routing(texture)?;
     if texture.width == texture.height
         || !texture.row_bytes.is_multiple_of(texel_bytes)
         || mips_for_texture(texture)
@@ -1689,22 +1677,77 @@ pub(super) fn byte_view_parts_mixed(
     if parts.is_empty() {
         return None;
     }
-    // Past 3 the SWIZZLE4 decode is the identity routing.
-    let selector = if selector(texture) <= 3 {
-        selector(texture)
-    } else {
-        0
+    Some((parts, components, offset, texel_bytes))
+}
+
+/// A byte descriptor's texel width and lane routing, or
+/// `None` where no image format spells its decode: the
+/// routing packs three bits a channel in Vulkan
+/// component-swizzle order (zero, one, R, G, B, A as
+/// 1..=6), zero whole for the identity routing. Signed
+/// lanes sample as SNORM - Vulkan's max(c/127, -1) is
+/// the signed decode whole, -128 clamp included - on
+/// the half seam the wide spelling carries. Gamma
+/// refuses the narrow lanes: their sRGB formats are
+/// not ones a device owes, where the four-lane sRGB
+/// image decodes before the view routes and the
+/// overlay routes bytes first, so a selector moving
+/// alpha across that boundary keeps the reconstruction
+/// and colour lanes permuting among themselves stay
+/// exact.
+fn byte_view_routing(texture: &GxmTexture) -> Option<(u32, u32)> {
+    let sel = selector(texture);
+    let pack = |lanes: [u32; 4]| {
+        if lanes == [3, 4, 5, 6] {
+            0
+        } else {
+            1 + (lanes[0] | lanes[1] << 3 | lanes[2] << 6 | lanes[3] << 9)
+        }
     };
-    // Under gamma the image is sRGB and Vulkan decodes
-    // before the view permutes, where the overlay permutes
-    // bytes first: a selector moving alpha across that
-    // boundary spells different lanes, so it keeps the
-    // reconstruction. Selector 1 permutes decoded colour
-    // lanes among themselves and stays exact.
-    if texture.gamma && selector >= 2 {
-        return None;
-    }
-    Some((parts, selector, offset, texel_bytes))
+    // SWIZZLE1 over the one lane, fills included.
+    let swizzle1 = pack(match sel {
+        0 => [3, 1, 1, 2],
+        1 => [3, 1, 1, 1],
+        2 => [3, 2, 2, 2],
+        3 => [3, 3, 3, 3],
+        4 => [3, 3, 3, 1],
+        5 => [3, 3, 3, 2],
+        6 => [1, 1, 1, 3],
+        _ => [2, 2, 2, 3],
+    });
+    // SWIZZLE2 over the two lanes; past 5 is selector 0.
+    let swizzle2 = pack(match sel {
+        1 => [3, 4, 1, 1],
+        2 => [3, 3, 3, 4],
+        3 => [4, 4, 4, 3],
+        4 => [3, 4, 3, 4],
+        5 => [4, 3, 1, 1],
+        _ => [3, 4, 1, 2],
+    });
+    // SWIZZLE4 over memory-order lanes; past 3 identity.
+    let swizzle4 = pack(match sel {
+        1 => [5, 4, 3, 6],
+        2 => [6, 5, 4, 3],
+        3 => [4, 5, 6, 3],
+        _ => [3, 4, 5, 6],
+    });
+    Some(match (texture.base_format, texture.texel) {
+        (0x00, TexelSeam::Rgba8) if !texture.gamma => (1, swizzle1),
+        (0x01, TexelSeam::Rgba16Float) if !texture.gamma => (1, swizzle1),
+        (0x07, TexelSeam::Rgba8) if !texture.gamma => (2, swizzle2),
+        (0x08, TexelSeam::Rgba16Float) if !texture.gamma => (2, swizzle2),
+        // U8U8U8U8: alpha crosses at selectors 2 and 3.
+        (0x0c, TexelSeam::Rgba8) if !(texture.gamma && matches!(sel, 2 | 3)) => {
+            (4, swizzle4)
+        }
+        (0x0d, TexelSeam::Rgba16Float) if !texture.gamma => (4, swizzle4),
+        (0x1b, TexelSeam::Rgba16Float) | (0x1e, TexelSeam::Rg32Float)
+            if sel == 0 && !texture.gamma =>
+        {
+            (8, 0)
+        }
+        _ => return None,
+    })
 }
 
 /// A zeroed buffer of `bytes`, or `None` when the

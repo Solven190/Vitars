@@ -92,14 +92,14 @@ fn convert_dedup_hash(
         ConvertBind::Byte {
             copies,
             row_bytes,
-            selector,
+            components,
             offset,
             texel_bytes,
             patch,
             ..
         } => {
             1u8.hash(&mut hasher);
-            (row_bytes, selector, offset, texel_bytes, copies.len()).hash(&mut hasher);
+            (row_bytes, components, offset, texel_bytes, copies.len()).hash(&mut hasher);
             for copy in copies {
                 (
                     copy.source.image.as_raw(),
@@ -2423,7 +2423,7 @@ impl GxmSceneRenderer {
                             Some(ColourSamplePlan::Byte {
                                 copies,
                                 row_bytes,
-                                selector,
+                                components,
                                 offset,
                                 texel_bytes,
                                 patch,
@@ -2431,7 +2431,7 @@ impl GxmSceneRenderer {
                             ConvertBind::Byte {
                                 copies: wanted,
                                 row_bytes: wanted_row,
-                                selector: wanted_selector,
+                                components: wanted_components,
                                 offset: wanted_offset,
                                 texel_bytes: wanted_texel_bytes,
                                 patch: wanted_patch,
@@ -2439,7 +2439,7 @@ impl GxmSceneRenderer {
                             },
                         ) => {
                             row_bytes == wanted_row
-                                && selector == wanted_selector
+                                && components == wanted_components
                                 && offset == wanted_offset
                                 && texel_bytes == wanted_texel_bytes
                                 && copies.len() == wanted.len()
@@ -2512,7 +2512,7 @@ impl GxmSceneRenderer {
                 ConvertBind::Byte {
                     copies,
                     row_bytes,
-                    selector,
+                    components,
                     offset,
                     texel_bytes,
                     patch,
@@ -2550,7 +2550,7 @@ impl GxmSceneRenderer {
                     ColourSamplePlan::Byte {
                         copies: copies.clone(),
                         row_bytes: *row_bytes,
-                        selector: *selector,
+                        components: *components,
                         offset: *offset,
                         texel_bytes: *texel_bytes,
                         patch: planned_patch,
@@ -3377,7 +3377,7 @@ mod dedup_index_tests {
         SampleBind::Convert(ConvertBind::Byte {
             copies: Vec::new(),
             row_bytes,
-            selector: 0,
+            components: 0,
             offset: 0,
             texel_bytes: 4,
             patch: Vec::new(),

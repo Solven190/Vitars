@@ -2249,7 +2249,7 @@ pub(super) enum ColourSamplePlan {
     Byte {
         copies: Vec<ByteCopy>,
         row_bytes: u32,
-        selector: u32,
+        components: u32,
         offset: u64,
         texel_bytes: u32,
         /// Plane patches over the copies, planned whole:
@@ -4534,7 +4534,7 @@ mod tests {
         ColourSamplePlan::Byte {
             copies,
             row_bytes,
-            selector: 0,
+            components: 0,
             offset,
             texel_bytes: 4,
             patch: Vec::new(),

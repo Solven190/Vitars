@@ -98,9 +98,9 @@ fn bucket_buffer(bytes: u64) -> u64 {
 /// it carries, and the conversion pass its framebuffer was
 /// created against. `view_kind` spells the views: 0 plain,
 /// 1 a gamma pair (sRGB sample view over a UNORM attachment
-/// view), 2 plain over a mutable-format image, 3 plus the
-/// selector a byte view's lane permutation (swizzled sample
-/// view, identity view beside it). A pooled
+/// view), 2 plain over a mutable-format image, 2 plus a
+/// byte view's packed lane routing (swizzled sample view,
+/// identity view beside it). A pooled
 /// image is reused only for its exact shape, so its views
 /// and framebuffer are the ones the scene would have made.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,7 +213,7 @@ pub(super) fn recycle_converted(
 /// spells exactly what the scene made before pooling: a
 /// shader conversion's mutable-format UNORM image, sampled
 /// through the gamma view where the binding declares one; a
-/// byte view's layered image under its selector's lane
+/// byte view's layered image under its routing's lane
 /// permutation; a depth conversion's layered image.
 pub(super) fn create_converted_image(
     device: &Device,
@@ -272,30 +272,27 @@ pub(super) fn create_converted_image(
             }
         }
         kind if kind >= 3 => {
-            // A byte view under a SWIZZLE4 selector samples
-            // through the lane permutation the descriptor
-            // declares; the copies land the guest bytes
-            // whole and the view routes them, as the CPU
-            // decode permuted them.
-            let components = match kind - 3 {
-                1 => vk::ComponentMapping {
-                    r: vk::ComponentSwizzle::B,
-                    g: vk::ComponentSwizzle::G,
-                    b: vk::ComponentSwizzle::R,
-                    a: vk::ComponentSwizzle::A,
-                },
-                2 => vk::ComponentMapping {
-                    r: vk::ComponentSwizzle::A,
-                    g: vk::ComponentSwizzle::B,
-                    b: vk::ComponentSwizzle::G,
-                    a: vk::ComponentSwizzle::R,
-                },
-                _ => vk::ComponentMapping {
-                    r: vk::ComponentSwizzle::G,
-                    g: vk::ComponentSwizzle::B,
-                    b: vk::ComponentSwizzle::A,
-                    a: vk::ComponentSwizzle::R,
-                },
+            // A byte view samples through the lane
+            // routing the descriptor declares; the copies
+            // land the guest bytes whole and the view
+            // routes them, as the CPU decode routed them.
+            // The packed routing rides three bits a
+            // channel past the kind's own offset.
+            let packed = kind - 3;
+            let lane = |shift: u32| match (packed >> shift) & 0x7 {
+                1 => vk::ComponentSwizzle::ZERO,
+                2 => vk::ComponentSwizzle::ONE,
+                3 => vk::ComponentSwizzle::R,
+                4 => vk::ComponentSwizzle::G,
+                5 => vk::ComponentSwizzle::B,
+                6 => vk::ComponentSwizzle::A,
+                _ => vk::ComponentSwizzle::IDENTITY,
+            };
+            let components = vk::ComponentMapping {
+                r: lane(0),
+                g: lane(3),
+                b: lane(6),
+                a: lane(9),
             };
             let info = vk::ImageViewCreateInfo::default()
                 .image(image)

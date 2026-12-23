@@ -229,7 +229,7 @@ pub(super) struct ByteCopy {
 /// shader that replays its guest encode and the
 /// descriptor's decode, or a byte view of
 /// identity-encoded surfaces through copies via a scratch
-/// buffer, sampled through the descriptor selector's lane
+/// buffer, sampled through the descriptor routing's lane
 /// permutation. Neither waits a fence nor crosses to the
 /// CPU, where the overlay reconstruction did both.
 #[derive(Clone)]
@@ -241,7 +241,10 @@ pub(super) enum ConvertBind {
     Byte {
         copies: Vec<ByteCopy>,
         row_bytes: u32,
-        selector: u32,
+        /// Lane routing packed three bits a channel
+        /// in Vulkan component-swizzle order, zero
+        /// for the identity routing.
+        components: u32,
         offset: u64,
         texel_bytes: u32,
         format: vk::Format,
@@ -283,6 +286,12 @@ pub(super) struct ConvertSupport {
     /// reconstruction, which now preserves the lanes too.
     pub(super) float_shader: bool,
     pub(super) byte: bool,
+    /// The one- and two-lane byte images (R8/RG8 in
+    /// UNORM and SNORM) can sample, filter linearly
+    /// and take transfers; judged apart from `byte`
+    /// so a device missing one keeps the four-lane
+    /// byte view whole.
+    pub(super) byte_lane: bool,
 }
 
 pub(super) fn convert_support(device: &Device) -> ConvertSupport {
@@ -316,6 +325,17 @@ pub(super) fn convert_support(device: &Device) -> ConvertSupport {
             ]
             .iter()
             .all(|format| features(*format).contains(vk::FormatFeatureFlags::TRANSFER_SRC)),
+        byte_lane: [
+            vk::Format::R8_UNORM,
+            vk::Format::R8_SNORM,
+            vk::Format::R8G8_UNORM,
+            vk::Format::R8G8_SNORM,
+        ]
+        .iter()
+        .all(|format| {
+            features(*format)
+                .contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
+        }),
     }
 }
 

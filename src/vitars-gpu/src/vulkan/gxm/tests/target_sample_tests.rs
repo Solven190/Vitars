@@ -1660,10 +1660,10 @@ fn conversion_predicates_are_exact_or_cpu() {
     let raw = surface(0x8ac5_fec0, 720, 408, 720, 0x1100_0000);
     let mut reformatted = surface(0x8ac5_fec0, 720, 408, 720, 0);
     reformatted.gamma = true;
-    let (parts, selector, offset, texel_bytes) =
+    let (parts, components, offset, texel_bytes) =
         byte_view_parts(&word, &[raw, reformatted]).expect("logged byte view");
     assert_eq!((offset, texel_bytes), (0, 4));
-    assert_eq!(selector, 0);
+    assert_eq!(components, 0);
     assert_eq!(
         parts
             .iter()
@@ -1678,9 +1678,11 @@ fn conversion_predicates_are_exact_or_cpu() {
     if let Some(raw) = &mut selected.raw {
         raw.swizzle = 1;
     }
-    let (selected_parts, selected_selector, _, _) =
+    let (selected_parts, selected_components, _, _) =
         byte_view_parts(&selected, &[raw, reformatted]).expect("selected byte view");
-    assert_eq!(selected_selector, 1);
+    // Selector 1 routes [B, G, R, A], packed past the
+    // identity routing's zero.
+    assert_eq!(selected_components, 1 + (5 | 4 << 3 | 3 << 6 | 6 << 9));
     assert_eq!(selected_parts.len(), parts.len());
     // Under gamma a selector moving alpha keeps the
     // reconstruction: Vulkan decodes sRGB before the
@@ -1699,8 +1701,8 @@ fn conversion_predicates_are_exact_or_cpu() {
         raw.swizzle = 1;
     }
     assert_eq!(
-        byte_view_parts(&gamma_one, &[raw, reformatted]).map(|(_, selector, _, _)| selector),
-        Some(1)
+        byte_view_parts(&gamma_one, &[raw, reformatted]).map(|(_, components, _, _)| components),
+        Some(1 + (5 | 4 << 3 | 3 << 6 | 6 << 9))
     );
     let mut gamma_past = word.clone();
     gamma_past.swizzle = 6 << 12;
@@ -1708,7 +1710,7 @@ fn conversion_predicates_are_exact_or_cpu() {
         raw.swizzle = 6;
     }
     assert_eq!(
-        byte_view_parts(&gamma_past, &[raw, reformatted]).map(|(_, selector, _, _)| selector),
+        byte_view_parts(&gamma_past, &[raw, reformatted]).map(|(_, components, _, _)| components),
         Some(0)
     );
     // The logged offset view: the descriptor starts four
@@ -2097,6 +2099,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
             shader: true,
             float_shader: true,
             byte: false,
+            byte_lane: false,
         },
         &[],
         &|_| Ok(None),

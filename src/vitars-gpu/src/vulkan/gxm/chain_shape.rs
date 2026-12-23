@@ -1618,10 +1618,26 @@ fn convert_bind(
             return Some(bind);
         }
     }
-    if support.byte && let Some(parts) = byte_view_parts(texture, surfaces) {
+    if support.byte
+        && byte_view_supported(texture, support)
+        && let Some(parts) = byte_view_parts(texture, surfaces)
+    {
         return byte_bind(texture, gpus, parts, Vec::new());
     }
     None
+}
+
+/// Whether the device carries the image format this
+/// descriptor's byte view samples through, judged at
+/// substitution where the CPU overlay can still answer:
+/// the narrow lane formats apart from the four-lane
+/// view, so a device missing one never refuses a chain
+/// the overlay would have drawn.
+fn byte_view_supported(texture: &GxmTexture, support: ConvertSupport) -> bool {
+    match texture.base_format {
+        0x00 | 0x01 | 0x07 | 0x08 => support.byte_lane,
+        _ => true,
+    }
 }
 
 /// A byte-view bind from its judged parts: each part's
@@ -1632,7 +1648,7 @@ fn convert_bind(
 fn byte_bind(
     texture: &GxmTexture,
     gpus: &[Option<ColourRef>],
-    (parts, selector, offset, texel_bytes): (Vec<ByteViewPart>, u32, u64, u32),
+    (parts, components, offset, texel_bytes): (Vec<ByteViewPart>, u32, u64, u32),
     patch: Vec<PlanePatchGroup>,
 ) -> Option<ConvertBind> {
     let mut copies = Vec::with_capacity(parts.len());
@@ -1645,17 +1661,23 @@ fn byte_bind(
             shift: part.shift,
         });
     }
-    let format = match texture.texel {
-        TexelSeam::Rgba16Float if texture.base_format == 0x0d => vk::Format::R8G8B8A8_SNORM,
-        TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
-        TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
-        _ if texture.gamma => vk::Format::R8G8B8A8_SRGB,
-        _ => vk::Format::R8G8B8A8_UNORM,
+    let format = match texture.base_format {
+        0x00 => vk::Format::R8_UNORM,
+        0x01 => vk::Format::R8_SNORM,
+        0x07 => vk::Format::R8G8_UNORM,
+        0x08 => vk::Format::R8G8_SNORM,
+        0x0d => vk::Format::R8G8B8A8_SNORM,
+        _ => match texture.texel {
+            TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+            TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
+            _ if texture.gamma => vk::Format::R8G8B8A8_SRGB,
+            _ => vk::Format::R8G8B8A8_UNORM,
+        },
     };
     Some(ConvertBind::Byte {
         copies,
         row_bytes: texture.row_bytes,
-        selector,
+        components,
         offset,
         texel_bytes,
         format,
@@ -1679,7 +1701,7 @@ fn mixed_byte_bind(
     support: ConvertSupport,
     plane_source: &mut dyn FnMut(&PlaneWriter, bool) -> Option<PlaneSource>,
 ) -> Option<ConvertBind> {
-    if !support.byte {
+    if !support.byte || !byte_view_supported(texture, support) {
         return None;
     }
     let desc_tight = texture.width as usize * descriptor_bytes(texture.base_format)?;
@@ -1731,13 +1753,14 @@ fn note_materialisation(
         .collect();
     note_once_keyed(
         format!(
-            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} surfaces [{}]",
+            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} lane {} surfaces [{}]",
             offset,
             texture_shape_key(texture),
             selector(texture),
             texture.mip_filter,
             support.shader,
             support.byte,
+            support.byte_lane,
             key_surfaces.join(" ")
         ),
         || {
@@ -1757,7 +1780,7 @@ fn note_materialisation(
                 })
                 .collect();
             format!(
-                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} surfaces [{}]",
+                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} lane {} surfaces [{}]",
                 texture.data_addr,
                 offset,
                 texture.width,
@@ -1773,6 +1796,7 @@ fn note_materialisation(
                 texture.guest_bytes_unwritten,
                 support.shader,
                 support.byte,
+                support.byte_lane,
                 surfaces.join(" ")
             )
         },

@@ -68,8 +68,8 @@ impl GxmSceneRenderer {
             convert_support: {
                 let support = convert_support(device);
                 note_once(format!(
-                    "conversion support shader {} byte {}",
-                    support.shader, support.byte
+                    "conversion support shader {} byte {} lane {}",
+                    support.shader, support.byte, support.byte_lane
                 ));
                 support
             },
@@ -1036,7 +1036,7 @@ impl GxmSceneRenderer {
                         SampleBind::Convert(ConvertBind::Byte {
                             copies,
                             row_bytes,
-                            selector,
+                            components,
                             offset,
                             patch,
                             ..
@@ -1044,7 +1044,7 @@ impl GxmSceneRenderer {
                             let same =
                                 |held: &(u32, u32, u64, &[ByteCopy], &[PlanePatchGroup])| {
                                     held.0 == *row_bytes
-                                        && held.1 == *selector
+                                        && held.1 == *components
                                         && held.2 == *offset
                                         && held.3.len() == copies.len()
                                         && held.3.iter().zip(copies).all(|(held, copy)| {
@@ -1063,7 +1063,7 @@ impl GxmSceneRenderer {
                             if byte_seen.iter().any(same) {
                                 false
                             } else {
-                                byte_seen.push((*row_bytes, *selector, *offset, copies, patch));
+                                byte_seen.push((*row_bytes, *components, *offset, copies, patch));
                                 true
                             }
                         }

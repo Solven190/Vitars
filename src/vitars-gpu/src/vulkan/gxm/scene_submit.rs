@@ -1006,7 +1006,7 @@ impl GxmSceneRenderer {
                         render_pass: self.state.colour_converts[*convert].render_pass,
                     })
                 }
-                (Some(ColourSamplePlan::Byte { selector, .. }), _) => Some(ConvertedShape {
+                (Some(ColourSamplePlan::Byte { components, .. }), _) => Some(ConvertedShape {
                     width: texture.width,
                     height: texture.height,
                     levels: texture.levels,
@@ -1015,7 +1015,11 @@ impl GxmSceneRenderer {
                     format: texture.format,
                     usage: vk::ImageUsageFlags::SAMPLED
                         | vk::ImageUsageFlags::TRANSFER_DST,
-                    view_kind: if *selector == 0 { 0 } else { 3 + selector },
+                    view_kind: if *components == 0 {
+                        0
+                    } else {
+                        2 + components
+                    },
                     render_pass: vk::RenderPass::null(),
                 }),
                 (None, Some(sample)) => Some(ConvertedShape {
