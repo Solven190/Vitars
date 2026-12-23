@@ -1797,9 +1797,9 @@ fn conversion_predicates_are_exact_or_cpu() {
     // image apart. A square extent spells its byte
     // view whole. A
     // packed-float writer over the raw surface encodes
-    // its guest bytes into the byte space, while a
-    // NaN-capable F16 writer keeps the CPU overlay:
-    // its raw half bits are no encode's to repack.
+    // its guest bytes into the byte space, and a
+    // NaN-capable F16 writer encodes from its raw half
+    // bits, never a float repack.
     let mut mips = word.clone();
     mips.levels = 2;
     assert!(byte_view_parts(&mips, &[raw, reformatted]).is_some());
@@ -1818,8 +1818,16 @@ fn conversion_predicates_are_exact_or_cpu() {
     );
     assert!(guest_decode_parts(&word, &[raw, float_over]).is_some());
     let half_over = surface(0x8ac5_fec0, 720, 408, 720, 0xF000_0000);
-    assert!(byte_view_parts(&word, &[raw, half_over]).is_none());
-    assert!(guest_decode_parts(&word, &[raw, half_over]).is_none());
+    let (half_parts, _, _, _) =
+        byte_view_parts(&word, &[raw, half_over]).expect("raw-half byte view");
+    assert_eq!(
+        half_parts
+            .iter()
+            .map(|part| part.encode.map(|spec| (spec.surface_base, spec.raw_halves)))
+            .collect::<Vec<_>>(),
+        [None, Some((0xF000_0000, true))]
+    );
+    assert!(guest_decode_parts(&word, &[raw, half_over]).is_some());
     // A copied row running past the descriptor's byte
     // space lands in scratch the upload never reads.
     let short = byte_view(0x1000, 8, 2, 0x0c, 0, 32);
@@ -2006,13 +2014,14 @@ fn colour_conversion_shaders_translate() {
     }
     // Every guest encode spelling the composite gate
     // builds, at every normalised colour selector: the
-    // packed-float float sources, and every byte
-    // surface family, whose float spellings encode
-    // from their bytes exact. The NaN-capable float
-    // sources never reach the gate.
-    for (surfaces, float_source) in [
-        (&[0x2100_0000, 0x3100_0000, 0x4100_0000][..], true),
-        (&byte_surfaces[..], false),
+    // packed-float float sources, the NaN-capable
+    // float sources encoding from their raw halves,
+    // and every byte surface family, whose float
+    // spellings encode from their bytes exact.
+    for (surfaces, float_source, raw_halves) in [
+        (&[0x2100_0000, 0x3100_0000, 0x4100_0000][..], true, false),
+        (&[0xF000_0000, 0x0080_0000, 0x1080_0000][..], true, true),
+        (&byte_surfaces[..], false, false),
     ] {
         for &surface_base in surfaces {
             for colour_selector in 0..=3 {
@@ -2020,11 +2029,24 @@ fn colour_conversion_shaders_translate() {
                     surface_base,
                     colour_selector,
                     float_source,
+                    raw_halves,
                 };
                 assert!(
                     wgsl_to_spirv(&guest_encode_wgsl(spec)).is_ok(),
                     "guest encode for surface {surface_base:#x} selector {colour_selector} float {float_source} translates"
                 );
+                if raw_halves {
+                    // Raw halves load as integers, never
+                    // through a float load a repack could
+                    // canonicalise; F32 widens in integer
+                    // arithmetic to the CPU's canonical
+                    // signed NaN.
+                    let wgsl = guest_encode_wgsl(spec);
+                    assert!(wgsl.contains("texture_2d<u32>"), "{wgsl}");
+                    if surface_base == 0x1080_0000 {
+                        assert!(wgsl.contains("sign | 0x7fc00000u"), "{wgsl}");
+                    }
+                }
             }
         }
     }
@@ -2311,6 +2333,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
             byte_decode: false,
             byte_decode_range: 0,
             byte_encode: false,
+            byte_encode_raw: false,
             mip_unorm: true,
             mip_srgb: true,
             mip_half: true,

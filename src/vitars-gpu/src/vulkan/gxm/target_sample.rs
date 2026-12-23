@@ -1575,13 +1575,12 @@ pub(super) struct ByteViewPart {
 /// byte space: copied whole where its encode is the
 /// identity byte layout, encoded through its guest
 /// encode spelling where it packs, permutes or narrows
-/// its lanes, or `None` where neither spells it exact
-/// - a NaN-capable float surface, whose guest bytes
-/// are its halves' raw bits and a load and repack
-/// could canonicalise the NaN's sign and payload the
-/// CPU encode copies whole. The packed-float formats
-/// spell no NaN and encode from their lanes' values,
-/// as the conversion shader already spells them.
+/// its lanes. A NaN-capable float surface encodes
+/// from its raw half bits, so a NaN's sign and
+/// payload land as the CPU encode copies them; the
+/// packed-float formats spell no NaN and encode from
+/// their lanes' values, as the conversion shader
+/// already spells them.
 fn guest_encode_part(
     kind: ColourKind,
     format: u32,
@@ -1590,15 +1589,12 @@ fn guest_encode_part(
         return Some(None);
     }
     let base = format & 0xF180_0000;
-    if kind == ColourKind::Float16
-        && matches!(base, 0xF000_0000 | 0x0080_0000 | 0x1080_0000)
-    {
-        return None;
-    }
     Some(Some(super::GuestEncodeSpec {
         surface_base: base,
         colour_selector: normalised_colour_selector(base, (format >> 20) & 3),
         float_source: kind == ColourKind::Float16,
+        raw_halves: kind == ColourKind::Float16
+            && matches!(base, 0xF000_0000 | 0x0080_0000 | 0x1080_0000),
     }))
 }
 

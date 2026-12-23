@@ -1107,6 +1107,9 @@ fn byte_copies(
                 + u64::from(part.rows.saturating_sub(1)) * pitch_bytes
                 + u64::from(part.width) * u64::from(part.guest_bpp);
             if !support.byte_encode
+                || (spec.raw_halves
+                    && (!support.byte_encode_raw
+                        || source.sample_views[1] == vk::ImageView::null()))
                 || !source.sampleable
                 || (source.kind == ColourKind::Srgb8
                     && source.present_view == vk::ImageView::null())
@@ -2062,7 +2065,7 @@ fn note_materialisation(
         .collect();
     note_once_keyed(
         format!(
-            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} encode {} surfaces [{}]",
+            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} encode {} raw-encode {} surfaces [{}]",
             offset,
             texture_shape_key(texture),
             selector(texture),
@@ -2075,6 +2078,7 @@ fn note_materialisation(
             support.byte_float32,
             support.byte_decode,
             support.byte_encode,
+            support.byte_encode_raw,
             key_surfaces.join(" ")
         ),
         || {
@@ -2094,7 +2098,7 @@ fn note_materialisation(
                 })
                 .collect();
             format!(
-                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} encode {} surfaces [{}]",
+                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} encode {} raw-encode {} surfaces [{}]",
                 texture.data_addr,
                 offset,
                 texture.width,
@@ -2116,6 +2120,7 @@ fn note_materialisation(
                 support.byte_float32,
                 support.byte_decode,
                 support.byte_encode,
+                support.byte_encode_raw,
                 surfaces.join(" ")
             )
         },

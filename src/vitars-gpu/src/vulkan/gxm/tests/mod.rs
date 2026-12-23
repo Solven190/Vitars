@@ -252,6 +252,7 @@ fn chain_verdict_counted(scenes: &[RenderScene]) -> Result<ClaimedStats, Ineligi
                 byte_decode: false,
                 byte_decode_range: 0,
                 byte_encode: false,
+                byte_encode_raw: false,
                 mip_unorm: true,
                 mip_srgb: true,
                 mip_half: true,

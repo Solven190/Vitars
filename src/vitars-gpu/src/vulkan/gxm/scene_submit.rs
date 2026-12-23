@@ -673,6 +673,16 @@ impl GxmSceneRenderer {
                     .format_features(planned.colour.format())
                     .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
             };
+            // Only a NaN-capable float surface encodes
+            // from its raw halves, so only its image pays
+            // mutable format for the integer view.
+            let raw_view = sampleable
+                && planned.colour == ColourKind::Float16
+                && self.convert_support.byte_encode_raw
+                && matches!(
+                    planned.guest_format & 0xF180_0000,
+                    0xF000_0000 | 0x0080_0000 | 0x1080_0000
+                );
             staged_colour.image = Some(
                 match take_pooled_colour(
                     &mut self.colour_pool,
@@ -680,6 +690,7 @@ impl GxmSceneRenderer {
                     planned.stored_height,
                     planned.colour,
                     sampleable,
+                    raw_view,
                 ) {
                     Some(image) => image,
                     None => {
@@ -699,12 +710,17 @@ impl GxmSceneRenderer {
                                 vk::ImageUsageFlags::empty()
                             };
                         // An sRGB surface presents through a
-                        // UNORM view of the same texels, and a
+                        // UNORM view of the same texels, a
                         // raw64 surface samples through half and
-                        // float views of its words; both need
-                        // mutable format at creation.
+                        // float views of its words, and a float
+                        // surface encodes through an integer
+                        // view of its raw halves; each needs
+                        // mutable format at creation, the float
+                        // surface only where that encode can
+                        // run.
                         let (image, memory, view) = if planned.colour == ColourKind::Srgb8
-                            || (planned.colour != ColourKind::Float16 && sampleable)
+                            || (sampleable
+                                && (planned.colour != ColourKind::Float16 || raw_view))
                         {
                             create_image_mutable(
                             device,
@@ -768,7 +784,9 @@ impl GxmSceneRenderer {
                             // alpha-one view of the same texels,
                             // so a direct bind reads the alpha
                             // the guest format spells, not the
-                            // fragment's.
+                            // fragment's; its second view is the
+                            // integer spelling of its raw halves
+                            // a NaN-capable encode reads.
                             let alpha_one = vk::ComponentMapping {
                                 r: vk::ComponentSwizzle::R,
                                 g: vk::ComponentSwizzle::G,
@@ -783,6 +801,12 @@ impl GxmSceneRenderer {
                                     (vk::Format::R32G32_SFLOAT, identity),
                                 ],
                                 ColourKind::Unorm8 => &[(vk::Format::R8G8B8A8_SRGB, identity)],
+                                ColourKind::Float16 if raw_view => {
+                                    &[
+                                        (vk::Format::R16G16B16A16_SFLOAT, alpha_one),
+                                        (vk::Format::R32G32_UINT, identity),
+                                    ]
+                                }
                                 ColourKind::Float16 => {
                                     &[(vk::Format::R16G16B16A16_SFLOAT, alpha_one)]
                                 }
@@ -1640,8 +1664,10 @@ impl GxmSceneRenderer {
         // copies and with the seed decode's: the scratch
         // as storage and the writer sampled through its
         // UNORM view where it is sRGB, as a conversion
-        // reads it. Their writes ride the patch write
-        // list, the same two descriptor shapes.
+        // reads it, or through its integer view where
+        // the encode reads raw halves. Their writes ride
+        // the patch write list, the same two descriptor
+        // shapes.
         let mut encode_sets = std::mem::take(&mut spares.encode_sets);
         encode_sets.clear();
         encode_sets.reserve(planned.textures.len());
@@ -1649,7 +1675,8 @@ impl GxmSceneRenderer {
         seed_encode_sets.clear();
         // One encode set's two writes, spelled once for
         // a texture's parts and the seed decode's alike.
-        let mut write_encode_set = |set: vk::DescriptorSet, source: ColourRef| {
+        let mut write_encode_set =
+            |set: vk::DescriptorSet, source: ColourRef, spec: GuestEncodeSpec| {
             patch_writes.push((
                 set,
                 0,
@@ -1670,7 +1697,9 @@ impl GxmSceneRenderer {
             ));
             convert_infos.push(
                 vk::DescriptorImageInfo::default()
-                    .image_view(if source.kind == ColourKind::Srgb8 {
+                    .image_view(if spec.raw_halves {
+                        source.sample_views[1]
+                    } else if source.kind == ColourKind::Srgb8 {
                         source.present_view
                     } else {
                         source.view
@@ -1691,7 +1720,7 @@ impl GxmSceneRenderer {
                     let set = sets[next_set];
                     next_set += 1;
                     held.push(Some(set));
-                    write_encode_set(set, copy.source);
+                    write_encode_set(set, copy.source, copy.encode.expect("encode judged"));
                 }
             }
             encode_sets.push(held);
@@ -1705,7 +1734,7 @@ impl GxmSceneRenderer {
                 let set = sets[next_set];
                 next_set += 1;
                 seed_encode_sets.push(Some(set));
-                write_encode_set(set, copy.source);
+                write_encode_set(set, copy.source, copy.encode.expect("encode judged"));
             }
         }
         // The GPU seed's set: the scratch as storage for

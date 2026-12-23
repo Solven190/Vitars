@@ -70,12 +70,13 @@ impl GxmSceneRenderer {
             convert_support: {
                 let support = convert_support(device);
                 note_once(format!(
-                    "conversion support shader {} byte {} lane {} decode {} range {}",
+                    "conversion support shader {} byte {} lane {} decode {} range {} raw-encode {}",
                     support.shader,
                     support.byte,
                     support.byte_lane,
                     support.byte_decode,
-                    support.byte_decode_range
+                    support.byte_decode_range,
+                    support.byte_encode_raw
                 ));
                 support
             },

@@ -15,11 +15,12 @@
 //! overlay paints them, between the copies around it.
 //! The byte view or guest decode then reads the
 //! composite whole, and no surface crosses to the CPU.
-//! A spelling the encode cannot spell - a NaN-capable
-//! float writer whose raw half bits a load and repack
-//! could canonicalise, a device without the support, a
-//! pipeline the cache cannot build - keeps the CPU
-//! overlay whole.
+//! A NaN-capable float writer encodes from its raw
+//! half bits through the integer view, never a float
+//! load a repack could canonicalise. A spelling the
+//! encode cannot spell - a device without the
+//! support, a pipeline the cache cannot build -
+//! keeps the CPU overlay whole.
 
 use super::colour_convert::{
     CONVERT_HELPERS, byte_lanes_wgsl, colour_encode_wgsl, ten_bit_table_wgsl,
@@ -43,12 +44,36 @@ pub(super) fn guest_encode_threads(width: u32, rows: u32, guest_bpp: u32) -> u32
     width.div_ceil(group) * rows
 }
 
+/// Widening one raw half to the f32 bits the CPU
+/// encode spells: subnormals normalised, infinity
+/// signed, a NaN canonical with its sign, as the CPU
+/// half widening spells each.
+const WIDEN_HALF_WGSL: &str = "fn widen_half(h: u32) -> u32 {\n\
+     let sign = (h & 0x8000u) << 16u;\n\
+     let exp = (h >> 10u) & 0x1fu;\n\
+     let mant = h & 0x3ffu;\n\
+     if (exp == 0u) {\n\
+         if (mant == 0u) { return sign; }\n\
+         var m = mant;\n\
+         var e = 113u;\n\
+         while ((m & 0x400u) == 0u) { m <<= 1u; e -= 1u; }\n\
+         return sign | (e << 23u) | ((m & 0x3ffu) << 13u);\n\
+     }\n\
+     if (exp == 31u) {\n\
+         if (mant == 0u) { return sign | 0x7f800000u; }\n\
+         return sign | 0x7fc00000u;\n\
+     }\n\
+     return sign | ((exp + 112u) << 23u) | (mant << 13u);\n\
+ }\n";
+
 /// The encode compute shader for one spelling: one
 /// thread a scratch word's worth of surface texels
 /// (see [`guest_encode_threads`]), loading each from
 /// the retained image - a byte surface through its
 /// UNORM view, so an sRGB surface's raw bytes recover
-/// as the readback held them - encoding its guest
+/// as the readback held them, a NaN-capable float
+/// surface through its integer view, so its halves'
+/// raw bits recover whole - encoding its guest
 /// bytes and writing the group's bytes into the
 /// scratch at the push constants' shift and guest
 /// pitch. A full aligned word lands in one atomic
@@ -75,13 +100,58 @@ pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
     } else {
         byte_lanes_wgsl().to_string()
     };
+    // Raw halves: the integer view's first word holds
+    // the red and green halves whole, as the CPU
+    // encode copies them; F32 widens the red half in
+    // integer arithmetic, never through a float load.
+    let (src_type, helpers, texel) = if spec.raw_halves {
+        let word = match spec.surface_base {
+            0xF000_0000 => "raw.x & 0xffffu",
+            0x1080_0000 => "widen_half(raw.x & 0xffffu)",
+            _ => "raw.x",
+        };
+        (
+            "u32",
+            WIDEN_HALF_WGSL.to_string(),
+            format!(
+                "let raw = textureLoad(src_tex, vec2<i32>(i32(x), i32(y)), 0);\n\
+                 var g0 = 0u;\n\
+                 var g1 = 0u;\n\
+                 var g2 = 0u;\n\
+                 var g3 = 0u;\n\
+                 let w = {word};\n\
+                 g0 = w & 0xffu;\n\
+                 g1 = (w >> 8u) & 0xffu;\n\
+                 g2 = (w >> 16u) & 0xffu;\n\
+                 g3 = (w >> 24u) & 0xffu;\n"
+            ),
+        )
+    } else {
+        (
+            "f32",
+            format!(
+                "{}{}",
+                ten_bit_table_wgsl(spec.float_source, spec.surface_base),
+                CONVERT_HELPERS
+            ),
+            format!(
+                "let c = textureLoad(src_tex, vec2<i32>(i32(x), i32(y)), 0);\n\
+                 {lanes}\
+                 var g0 = 0u;\n\
+                 var g1 = 0u;\n\
+                 var g2 = 0u;\n\
+                 var g3 = 0u;\n\
+                 {}",
+                colour_encode_wgsl(convert)
+            ),
+        )
+    };
     format!(
         "struct Push {{ shift: u32, pitch_bytes: u32, width: u32, rows: u32, \
              guest_bpp: u32, pad: u32 }}\n\
          var<immediate> push: Push;\n\
          @group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
-         @group(0) @binding(1) var src_tex: texture_2d<f32>;\n\
-         {ten_table}\
+         @group(0) @binding(1) var src_tex: texture_2d<{src_type}>;\n\
          {helpers}\
          @compute @workgroup_size(64) fn cs(\
              @builtin(global_invocation_id) id: vec3<u32>) {{\n\
@@ -97,13 +167,7 @@ pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
              for (var k = 0u; k < group; k++) {{\n\
                  let x = x0 + k;\n\
                  if (x >= push.width) {{ break; }}\n\
-                 let c = textureLoad(src_tex, vec2<i32>(i32(x), i32(y)), 0);\n\
-                 {lanes}\
-                 var g0 = 0u;\n\
-                 var g1 = 0u;\n\
-                 var g2 = 0u;\n\
-                 var g3 = 0u;\n\
-                 {encode}\
+                 {texel}\
                  word |= (g0 | (g1 << 8u) | (g2 << 16u) | (g3 << 24u)) \
                      << (count * 8u);\n\
                  count += push.guest_bpp;\n\
@@ -124,10 +188,7 @@ pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
                  }}\n\
                  done += chunk;\n\
              }}\n\
-         }}\n",
-        ten_table = ten_bit_table_wgsl(spec.float_source, spec.surface_base),
-        helpers = CONVERT_HELPERS,
-        encode = colour_encode_wgsl(convert),
+         }}\n"
     )
 }
 

@@ -3309,6 +3309,7 @@ fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
             byte_decode: false,
             byte_decode_range: 0,
             byte_encode: false,
+            byte_encode_raw: false,
             mip_unorm: true,
             mip_srgb: true,
             mip_half: true,
@@ -3450,6 +3451,7 @@ fn logged_byte_view_overlay_converts_on_the_gpu() {
             byte_decode: false,
             byte_decode_range: 0,
             byte_encode: true,
+            byte_encode_raw: true,
             mip_unorm: true,
             mip_srgb: true,
             mip_half: true,
@@ -3545,6 +3547,7 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
         byte_decode: false,
         byte_decode_range: 0,
         byte_encode: true,
+        byte_encode_raw: true,
         mip_unorm: true,
         mip_srgb: true,
         mip_half: true,
@@ -6173,7 +6176,8 @@ fn overlap_seed_composes_on_gpu() {
 /// writer beneath it: exact pixels through a sample
 /// and through an overlap seed, with no materialisation
 /// or CPU reconstruction. A NaN-capable float writer
-/// keeps the CPU overlay whole.
+/// encodes from its raw half bits, so a NaN's sign
+/// and payload land whole.
 #[test]
 fn composite_packed_overlay_encodes_on_gpu() {
     // One thread a scratch word for one- and two-byte
@@ -6360,29 +6364,231 @@ fn composite_packed_overlay_encodes_on_gpu() {
             assert_eq!(texel(&targets[2].rgba, x, y), expected, "odd single {x},{y}");
         }
     }
-    // A NaN-capable F16 writer keeps the CPU overlay:
-    // its guest bytes are the halves' raw bits, which
-    // a load and repack could canonicalise.
-    let half = writer([1.0, 0.0, 0.0, 1.0], 4, 8, 0xF000_0000);
-    let (targets, counters) = run(&[identity, half, reader()]);
-    assert!(counters.0 >= 1, "f16 composite keeps CPU: {counters:?}");
-    assert_eq!(counters.5, 0, "f16 composite encode parts: {counters:?}");
-    for y in 0..4 {
-        for x in 0..8 {
-            let expected = if x % 4 < 2 { [0, 60, 0, 60] } else { red };
-            assert_eq!(texel(&targets[2].rgba, x, y), expected, "f16 {x},{y}");
+    // NaN-capable float writers encode from their raw
+    // half bits: F16 and F16F16 carry the halves whole,
+    // F32 widens the red half as the CPU encode widens
+    // it, a NaN landing on the CPU's canonical spelling
+    // with its sign. The writers land in an earlier
+    // chain, so the reader chain's counters name the
+    // composite alone: seeding the float writer's own
+    // pass is the target-side spelling, judged apart.
+    let run_reader = |under: RenderScene, pass: RenderScene| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        chain_drawn(
+            renderer
+                .draw_chain(
+                    &device,
+                    &[under, pass],
+                    [0.0, 0.0, 0.0, 1.0],
+                    32,
+                )
+                .expect("writer chain"),
+        );
+        let before = (
+            renderer.chain_timing.materialisations,
+            renderer.chain_timing.cpu_distinct,
+            renderer.chain_timing.encode_parts,
+        );
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[reader()], [0.0, 0.0, 0.0, 1.0], 32)
+                .expect("reader chain"),
+        );
+        let timing = &renderer.chain_timing;
+        (
+            targets,
+            (
+                timing.materialisations - before.0,
+                timing.cpu_distinct - before.1,
+                timing.encode_parts - before.2,
+            ),
+        )
+    };
+    for (label, pass, first, drift) in [
+        (
+            "f16",
+            writer([1.0, 0.0, 0.0, 1.0], 4, 8, 0xF000_0000),
+            [0, 60, 0, 60],
+            true,
+        ),
+        (
+            "f16f16",
+            writer([1.0, 1.0, 0.0, 1.0], 4, 8, 0x0080_0000),
+            [0, 60, 0, 60],
+            false,
+        ),
+        (
+            "f32",
+            writer([1.0, 0.0, 0.0, 1.0], 4, 8, 0x1080_0000),
+            [0, 0, 128, 63],
+            false,
+        ),
+    ] {
+        let (targets, counters) = run_reader(identity.clone(), pass);
+        assert_eq!(counters.0, 0, "{label} composite materialised: {counters:?}");
+        assert_eq!(counters.1, 0, "{label} composite reconstructed: {counters:?}");
+        assert_eq!(counters.2, 1, "{label} composite encode parts: {counters:?}");
+        for y in 0..4 {
+            for x in 0..8 {
+                let covered = if drift { x % 4 < 2 } else { x < 4 };
+                let expected = if covered { first } else { red };
+                assert_eq!(texel(&targets[0].rgba, x, y), expected, "{label} {x},{y}");
+            }
+        }
+    }
+    // A NaN half seeded from guest bytes keeps its
+    // sign and payload whole through the raw encode:
+    // the identity bytes [1, 126, 0, 255] spell the
+    // half 0x7e01, which the CPU seed lands in the
+    // F16 attachment and the encode copies back byte
+    // for byte, where a float load and repack could
+    // canonicalise it. The F16F16 writer over the
+    // same bytes carries both halves whole, the NaN
+    // payload and the -inf 0xff00 beside it. The F32
+    // writer widens its seeded red half in integer
+    // arithmetic: -inf widens signed, and the
+    // smallest subnormal half 0x0001 and the negative
+    // subnormal 0x83ff widen normalised, each landing
+    // back on the guest word it seeded from. A NaN
+    // half itself cannot be seeded here: the CPU
+    // seed's f32-to-half conversion saturates a NaN
+    // guest word to signed infinity, so the f32-nan
+    // case lands -inf, and the widening's NaN branch
+    // - the CPU encode's signed canonical spelling -
+    // is for a NaN half a shader leaves in the
+    // attachment, which this harness's output pack
+    // clamps to zero. In
+    // every case x0 is the painted texel, x1..x3 the
+    // seeded encode, and x4..x7 the identity bytes
+    // past the writer (the F16 row repeats, its
+    // pitch covering the row twice).
+    for (label, under, format, row) in [
+        (
+            "f16-nan",
+            [1, 126, 0, 255],
+            0xF000_0000,
+            [
+                [0, 60, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [0, 60, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+            ],
+        ),
+        (
+            "f16f16-nan",
+            [1, 126, 0, 255],
+            0x0080_0000,
+            [
+                [0, 60, 0, 0],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+            ],
+        ),
+        (
+            "f32-nan",
+            [1, 0, 192, 255],
+            0x1080_0000,
+            [
+                [0, 0, 128, 63],
+                [0, 0, 128, 255],
+                [0, 0, 128, 255],
+                [0, 0, 128, 255],
+                [1, 0, 192, 255],
+                [1, 0, 192, 255],
+                [1, 0, 192, 255],
+                [1, 0, 192, 255],
+            ],
+        ),
+        (
+            "f32-inf",
+            [0, 0, 128, 255],
+            0x1080_0000,
+            [
+                [0, 0, 128, 63],
+                [0, 0, 128, 255],
+                [0, 0, 128, 255],
+                [0, 0, 128, 255],
+                [0, 0, 128, 255],
+                [0, 0, 128, 255],
+                [0, 0, 128, 255],
+                [0, 0, 128, 255],
+            ],
+        ),
+        (
+            "f32-subnormal",
+            [0, 0, 128, 51],
+            0x1080_0000,
+            [
+                [0, 0, 128, 63],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+            ],
+        ),
+        (
+            "f32-subnormal-neg",
+            [0, 192, 127, 184],
+            0x1080_0000,
+            [
+                [0, 0, 128, 63],
+                [0, 192, 127, 184],
+                [0, 192, 127, 184],
+                [0, 192, 127, 184],
+                [0, 192, 127, 184],
+                [0, 192, 127, 184],
+                [0, 192, 127, 184],
+                [0, 192, 127, 184],
+            ],
+        ),
+    ] {
+        let under: [u8; 4] = under;
+        let under = writer(
+            [
+                f32::from(under[0]) / 255.0,
+                f32::from(under[1]) / 255.0,
+                f32::from(under[2]) / 255.0,
+                f32::from(under[3]) / 255.0,
+            ],
+            8,
+            8,
+            0,
+        );
+        let mut pass = writer([1.0, 0.0, 0.0, 1.0], 4, 8, format);
+        pass.draws[0].region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 0, 3],
+        };
+        let (targets, counters) = run_reader(under, pass);
+        assert_eq!(counters.0, 0, "{label} composite materialised: {counters:?}");
+        assert_eq!(counters.1, 0, "{label} composite reconstructed: {counters:?}");
+        assert_eq!(counters.2, 1, "{label} composite encode parts: {counters:?}");
+        for y in 0..4 {
+            for x in 0..8 {
+                assert_eq!(texel(&targets[0].rgba, x, y), row[x], "{label} {x},{y}");
+            }
         }
     }
 }
 
-/// A phone-shaped packed composite seed: a 720x408
-/// identity surface and a 360x408 packed writer over
-/// it seeding the identity target again, so the CPU
+/// A phone-shaped composite seed: a 720x408 identity
+/// surface and a 360x408 writer of `format` over it
+/// seeding the identity target again, so the CPU
 /// seed's fences, reconstruction and upload price
 /// against the GPU encode on the same workload.
-#[test]
-#[ignore = "bench: run explicitly with --ignored"]
-fn bench_composite_packed_seed_chain() {
+fn bench_composite_seed_chain(label: &str, format: u32) {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else {
         return;
@@ -6410,7 +6616,7 @@ fn bench_composite_packed_seed_chain() {
     };
     let chain = [
         pass(720, 720, 0, false),
-        pass(360, 720, 0x3000_0000, false),
+        pass(360, 720, format, false),
         pass(720, 720, 0, true),
     ];
     let rounds = 30;
@@ -6431,7 +6637,7 @@ fn bench_composite_packed_seed_chain() {
     }
     let timing = &renderer.chain_timing;
     eprintln!(
-        "bench_composite_packed_seed_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
+        "bench_composite_{label}_seed_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
          materialisations {}, mat_seed {}, cpu_distinct {}, overlay_seeds {}, encode_parts {}",
         rounds,
         started.elapsed().as_secs_f64() * 1000.0,
@@ -6444,11 +6650,23 @@ fn bench_composite_packed_seed_chain() {
     );
 }
 
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_composite_packed_seed_chain() {
+    bench_composite_seed_chain("packed", 0x3000_0000);
+}
+
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_composite_f16_seed_chain() {
+    bench_composite_seed_chain("f16", 0xF000_0000);
+}
+
 /// The GPU seed judgement: one touching surface
 /// converts, a composite decodes with its packed
 /// writers encoded into the scratch, and every shape
 /// it cannot spell whole - multisample, raw64, a
-/// NaN-capable float writer, a CPU-only surface, a
+/// NaN-capable float target, a CPU-only surface, a
 /// device without the support - leaves the CPU seed
 /// to answer, never a refusal of its own.
 #[test]
@@ -6487,6 +6705,7 @@ fn gpu_seed_judgement_falls_back_whole() {
         byte_decode: true,
         byte_decode_range: u64::MAX,
         byte_encode: true,
+        byte_encode_raw: true,
         mip_unorm: true,
         mip_srgb: true,
         mip_half: true,
@@ -6527,6 +6746,30 @@ fn gpu_seed_judgement_falls_back_whole() {
         &mut |_| true,
         &mut |_| true,
         &mut |_| false,
+    )
+    .is_none());
+    // A NaN-capable float writer in the composite
+    // encodes from its raw halves beside the identity
+    // copy; without the raw support, or the integer
+    // view it reads, the CPU seed answers whole.
+    let mut half = slot(4, 4, 8, 0xF000_0000);
+    half.gpu.as_mut().expect("gpu").sample_views[1] =
+        <vk::ImageView as ash::vk::Handle>::from_raw(1);
+    let nan_writer = [slot(8, 4, 8, 0), half];
+    assert!(matches!(
+        judge(&whole, &nan_writer, support),
+        Some(SeedPlan::Decode { copies, .. })
+            if copies.iter().filter(|copy| {
+                copy.encode.is_some_and(|spec| spec.raw_halves)
+            }).count() == 1
+    ));
+    let mut no_raw = support;
+    no_raw.byte_encode_raw = false;
+    assert!(judge(&whole, &nan_writer, no_raw).is_none());
+    assert!(judge(
+        &whole,
+        &[slot(8, 4, 8, 0), slot(4, 4, 8, 0xF000_0000)],
+        support
     )
     .is_none());
     // Multisampled and raw64 targets keep the CPU seed.

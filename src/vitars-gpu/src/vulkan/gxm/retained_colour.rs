@@ -37,7 +37,8 @@ pub(super) struct ColourImage {
     /// a raw64 surface's words as four halves and as two
     /// floats, an unorm surface as sRGB, and a float
     /// surface through an alpha-one view of its own
-    /// texels. Null where the kind spells none.
+    /// texels and an integer view of its raw half bits.
+    /// Null where the kind spells none.
     pub(super) sample_views: [vk::ImageView; 2],
     pub(super) width: u32,
     pub(super) height: u32,
@@ -249,14 +250,19 @@ impl GuestDecodeSpec {
 /// One surface's guest encode spelling: its masked
 /// colour base and normalised colour selector, and
 /// whether the retained image holds halves or bytes.
-/// The fields that change the generated encode shader,
-/// so spellings it spells identically share one cached
-/// pipeline; the row shape rides push constants.
+/// A NaN-capable float surface encodes from its raw
+/// half bits through the integer view instead of a
+/// float load, so a NaN's sign and payload land as
+/// the CPU encode copies them. The fields that change
+/// the generated encode shader, so spellings it spells
+/// identically share one cached pipeline; the row
+/// shape rides push constants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct GuestEncodeSpec {
     pub(super) surface_base: u32,
     pub(super) colour_selector: u32,
     pub(super) float_source: bool,
+    pub(super) raw_halves: bool,
 }
 
 /// One surface's tight rows landing in a byte-view
@@ -397,6 +403,15 @@ pub(super) struct ConvertSupport {
     /// composites alone and the identity byte view
     /// whole.
     pub(super) byte_encode: bool,
+    /// A NaN-capable float writer encodes from its raw
+    /// half bits: the integer view of the half image
+    /// can sample, and the half image can be created
+    /// mutable-format under every usage its creation
+    /// may carry, input attachment included. Judged
+    /// apart from `byte_encode`, so a device missing
+    /// it keeps the CPU overlay for those writers
+    /// alone and every other encode whole.
+    pub(super) byte_encode_raw: bool,
     /// The converted image's format can generate its
     /// mip chain by blitting each level down from the
     /// one below, judged per format a chain conversion
@@ -496,6 +511,26 @@ pub(super) fn convert_support(device: &Device) -> ConvertSupport {
                 .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
             && device.limits().max_per_stage_descriptor_storage_buffers >= 1
             && device.limits().max_push_constants_size >= 24,
+        // The usage judged is the usage created: a
+        // retained float image may also carry input
+        // attachment for destination reads, so the
+        // mutable-format spelling is asked with it -
+        // a device that cannot carry the whole usage
+        // keeps the CPU overlay whole, never a creation
+        // the judgement did not cover.
+        byte_encode_raw: features(vk::Format::R32G32_UINT)
+            .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+            && device
+                .image_format_properties(
+                    vk::Format::R16G16B16A16_SFLOAT,
+                    vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::INPUT_ATTACHMENT
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageCreateFlags::MUTABLE_FORMAT,
+                )
+                .is_some(),
         // Generation blits beside the conversion's own
         // usage, so the whole spelling is judged here:
         // a device that cannot carry it keeps the CPU
@@ -588,12 +623,18 @@ pub(super) fn take_pooled_colour(
     height: u32,
     kind: ColourKind,
     sampleable: bool,
+    raw_view: bool,
 ) -> Option<ColourImage> {
+    // A surface encoding from its raw halves needs the
+    // integer view its image was created with; a pooled
+    // image without one would silently keep the CPU
+    // overlay, so it never serves that surface.
     let index = pool.iter().position(|held| {
         held.width == width
             && held.height == height
             && held.kind == kind
             && held.sampleable == sampleable
+            && (!raw_view || held.sample_views[1] != vk::ImageView::null())
     })?;
     Some(pool.swap_remove(index))
 }
