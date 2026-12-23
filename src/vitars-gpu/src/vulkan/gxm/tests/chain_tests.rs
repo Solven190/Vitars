@@ -5977,6 +5977,15 @@ fn overlap_seed_composes_on_gpu() {
 /// keeps the CPU overlay whole.
 #[test]
 fn composite_packed_overlay_encodes_on_gpu() {
+    // One thread a scratch word for one- and two-byte
+    // texels, a thread a texel wider, partial groups
+    // at a row's end included.
+    assert_eq!(guest_encode_threads(720, 408, 2), 360 * 408);
+    assert_eq!(guest_encode_threads(8, 4, 1), 8);
+    assert_eq!(guest_encode_threads(3, 4, 2), 8);
+    assert_eq!(guest_encode_threads(6, 4, 1), 8);
+    assert_eq!(guest_encode_threads(8, 4, 3), 32);
+    assert_eq!(guest_encode_threads(8, 4, 4), 32);
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let writer = |colour: [f32; 4], width: u32, stride_px: u32, format: u32| {
@@ -6103,6 +6112,53 @@ fn composite_packed_overlay_encodes_on_gpu() {
         for x in 0..8 {
             let expected = [128, 128, 128, 128];
             assert_eq!(texel(&targets[2].rgba, x, y), expected, "single {x},{y}");
+        }
+    }
+    // An sRGB packed writer encodes from its UNORM
+    // view: grey 0.5 stored as the sRGB byte 188
+    // quantises to 23, where the decoded 128 the sRGB
+    // view would spell quantises to 16.
+    let mut srgb_packed = writer([0.5, 0.0, 0.0, 1.0], 4, 8, 0x3000_0000);
+    srgb_packed.target.as_mut().expect("target").gamma = true;
+    let (targets, counters) = run(&[identity.clone(), srgb_packed, reader()]);
+    assert_eq!(counters.0, 0, "srgb composite materialised: {counters:?}");
+    assert_eq!(counters.5, 1, "srgb composite encode parts: {counters:?}");
+    for y in 0..4 {
+        for x in 0..8 {
+            let expected = if x % 4 < 2 { [23, 0, 23, 0] } else { red };
+            assert_eq!(texel(&targets[2].rgba, x, y), expected, "srgb {x},{y}");
+        }
+    }
+    // Odd widths end a group partway: a packed writer
+    // three texels wide and a single-channel writer
+    // six wide write only their own bytes, the red
+    // beneath keeping the rest of each word.
+    let odd_packed = writer([0.0, 0.0, 1.0, 1.0], 3, 8, 0x3000_0000);
+    let (targets, counters) = run(&[identity.clone(), odd_packed, reader()]);
+    assert_eq!(counters.0, 0, "odd packed materialised: {counters:?}");
+    assert_eq!(counters.5, 1, "odd packed encode parts: {counters:?}");
+    for y in 0..4 {
+        for x in 0..8 {
+            let expected = match x % 4 {
+                0 => [0, 248, 0, 248],
+                1 => [0, 248, 0, 255],
+                _ => red,
+            };
+            assert_eq!(texel(&targets[2].rgba, x, y), expected, "odd packed {x},{y}");
+        }
+    }
+    let odd_single = writer([0.5, 0.0, 0.0, 1.0], 6, 8, 0x8080_0000);
+    let (targets, counters) = run(&[identity.clone(), odd_single, reader()]);
+    assert_eq!(counters.0, 0, "odd single materialised: {counters:?}");
+    assert_eq!(counters.5, 1, "odd single encode parts: {counters:?}");
+    for y in 0..4 {
+        for x in 0..8 {
+            let expected = if x % 2 == 0 {
+                [128, 128, 128, 128]
+            } else {
+                [128, 128, 0, 255]
+            };
+            assert_eq!(texel(&targets[2].rgba, x, y), expected, "odd single {x},{y}");
         }
     }
     // A NaN-capable F16 writer keeps the CPU overlay:

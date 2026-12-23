@@ -302,6 +302,7 @@ pub(super) struct SubmitSpares {
     convert_sets: Vec<Option<(vk::DescriptorSet, vk::Framebuffer)>>,
     patch_sets: Vec<Vec<vk::DescriptorSet>>,
     encode_sets: Vec<Vec<Option<vk::DescriptorSet>>>,
+    seed_encode_sets: Vec<Option<vk::DescriptorSet>>,
     buffer_infos: Vec<vk::DescriptorBufferInfo>,
     image_infos: Vec<vk::DescriptorImageInfo>,
     convert_infos: Vec<vk::DescriptorImageInfo>,
@@ -1648,6 +1649,39 @@ impl GxmSceneRenderer {
         let mut encode_sets = std::mem::take(&mut spares.encode_sets);
         encode_sets.clear();
         encode_sets.reserve(planned.textures.len());
+        let mut seed_encode_sets = std::mem::take(&mut spares.seed_encode_sets);
+        seed_encode_sets.clear();
+        // One encode set's two writes, spelled once for
+        // a texture's parts and the seed decode's alike.
+        let mut write_encode_set = |set: vk::DescriptorSet, source: ColourRef| {
+            patch_writes.push((
+                set,
+                0,
+                vk::DescriptorType::STORAGE_BUFFER,
+                buffer_infos.len(),
+            ));
+            buffer_infos.push(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(res.readback_buffer)
+                    .offset(0)
+                    .range(vk::WHOLE_SIZE),
+            );
+            patch_writes.push((
+                set,
+                1,
+                vk::DescriptorType::SAMPLED_IMAGE,
+                convert_infos.len(),
+            ));
+            convert_infos.push(
+                vk::DescriptorImageInfo::default()
+                    .image_view(if source.kind == ColourKind::Srgb8 {
+                        source.present_view
+                    } else {
+                        source.view
+                    })
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            );
+        };
         for texture in &planned.textures {
             let mut held = Vec::new();
             if let Some(ColourSamplePlan::Byte { copies, encodes, .. }) =
@@ -1661,38 +1695,11 @@ impl GxmSceneRenderer {
                     let set = sets[next_set];
                     next_set += 1;
                     held.push(Some(set));
-                    patch_writes.push((
-                        set,
-                        0,
-                        vk::DescriptorType::STORAGE_BUFFER,
-                        buffer_infos.len(),
-                    ));
-                    buffer_infos.push(
-                        vk::DescriptorBufferInfo::default()
-                            .buffer(res.readback_buffer)
-                            .offset(0)
-                            .range(vk::WHOLE_SIZE),
-                    );
-                    patch_writes.push((
-                        set,
-                        1,
-                        vk::DescriptorType::SAMPLED_IMAGE,
-                        convert_infos.len(),
-                    ));
-                    convert_infos.push(
-                        vk::DescriptorImageInfo::default()
-                            .image_view(if copy.source.kind == ColourKind::Srgb8 {
-                                copy.source.present_view
-                            } else {
-                                copy.source.view
-                            })
-                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-                    );
+                    write_encode_set(set, copy.source);
                 }
             }
             encode_sets.push(held);
         }
-        let mut seed_encode_sets: Vec<Option<vk::DescriptorSet>> = Vec::new();
         if let ColourStart::LoadSeed(SeedPlan::Decode { copies, .. }) = &planned.start {
             for copy in copies {
                 if copy.encode.is_none() {
@@ -1702,33 +1709,7 @@ impl GxmSceneRenderer {
                 let set = sets[next_set];
                 next_set += 1;
                 seed_encode_sets.push(Some(set));
-                patch_writes.push((
-                    set,
-                    0,
-                    vk::DescriptorType::STORAGE_BUFFER,
-                    buffer_infos.len(),
-                ));
-                buffer_infos.push(
-                    vk::DescriptorBufferInfo::default()
-                        .buffer(res.readback_buffer)
-                        .offset(0)
-                        .range(vk::WHOLE_SIZE),
-                );
-                patch_writes.push((
-                    set,
-                    1,
-                    vk::DescriptorType::SAMPLED_IMAGE,
-                    convert_infos.len(),
-                ));
-                convert_infos.push(
-                    vk::DescriptorImageInfo::default()
-                        .image_view(if copy.source.kind == ColourKind::Srgb8 {
-                            copy.source.present_view
-                        } else {
-                            copy.source.view
-                        })
-                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-                );
+                write_encode_set(set, copy.source);
             }
         }
         // The GPU seed's set: the scratch as storage for
@@ -2058,6 +2039,7 @@ impl GxmSceneRenderer {
         recycle(&mut spares.convert_sets, convert_sets);
         recycle(&mut spares.patch_sets, patch_sets);
         recycle(&mut spares.encode_sets, encode_sets);
+        recycle(&mut spares.seed_encode_sets, seed_encode_sets);
         recycle(&mut spares.patch_writes, patch_writes);
         recycle(&mut spares.buffer_infos, buffer_infos);
         recycle(&mut spares.image_infos, image_infos);
@@ -2759,7 +2741,8 @@ impl GxmSceneRenderer {
                         );
                         d.cmd_dispatch(
                             command,
-                            (copy.source.width * copy.rows).div_ceil(64),
+                            guest_encode_threads(copy.source.width, copy.rows, copy.guest_bpp)
+                                .div_ceil(64),
                             1,
                             1,
                         );

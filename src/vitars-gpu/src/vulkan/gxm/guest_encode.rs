@@ -26,18 +26,39 @@ use super::colour_convert::{
 };
 use super::*;
 
+/// Threads one encode dispatch launches for a part:
+/// a one- or two-byte guest texel groups the texels
+/// sharing a scratch word under one thread, so the
+/// word lands in one store instead of two atomics a
+/// texel contending for it; wider texels keep a
+/// thread each. The shader derives the same grouping
+/// from the push constants, so the two spellings of
+/// the count must agree.
+pub(super) fn guest_encode_threads(width: u32, rows: u32, guest_bpp: u32) -> u32 {
+    let group = match guest_bpp {
+        1 => 4,
+        2 => 2,
+        _ => 1,
+    };
+    width.div_ceil(group) * rows
+}
+
 /// The encode compute shader for one spelling: one
-/// thread a surface texel, loading it from the retained
-/// image - a byte surface through its UNORM view, so
-/// an sRGB surface's raw bytes recover as the readback
-/// held them - encoding its guest bytes and writing
-/// them into the scratch at the push constants' shift
-/// and guest pitch. Bytes land under atomics where
-/// neighbouring texels share a scratch word, a whole
-/// aligned word or half in one atomic where the shape
-/// spells it; a part's bytes are disjoint, and the
-/// recording barriers order overlapping parts in pass
-/// order, so the latest writer wins whole.
+/// thread a scratch word's worth of surface texels
+/// (see [`guest_encode_threads`]), loading each from
+/// the retained image - a byte surface through its
+/// UNORM view, so an sRGB surface's raw bytes recover
+/// as the readback held them - encoding its guest
+/// bytes and writing the group's bytes into the
+/// scratch at the push constants' shift and guest
+/// pitch. A full aligned word lands in one atomic
+/// store; a partial group at a row's end, an unaligned
+/// group and a wider texel write each word chunk they
+/// touch under an atomic mask, so bytes outside the
+/// group keep the writer beneath. A part's groups are
+/// disjoint, and the recording barriers order
+/// overlapping parts in pass order, so the latest
+/// writer wins whole.
 pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
     let convert = ColourConvertSpec {
         surface_base: spec.surface_base,
@@ -64,32 +85,44 @@ pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
          {helpers}\
          @compute @workgroup_size(64) fn cs(\
              @builtin(global_invocation_id) id: vec3<u32>) {{\n\
-             if (id.x >= push.width * push.rows) {{ return; }}\n\
-             let x = id.x % push.width;\n\
-             let y = id.x / push.width;\n\
-             let c = textureLoad(src_tex, vec2<i32>(i32(x), i32(y)), 0);\n\
-             {lanes}\
-             var g0 = 0u;\n\
-             var g1 = 0u;\n\
-             var g2 = 0u;\n\
-             var g3 = 0u;\n\
-             {encode}\
-             let at = push.shift + y * push.pitch_bytes + x * push.guest_bpp;\n\
-             let w32 = g0 | (g1 << 8u) | (g2 << 16u) | (g3 << 24u);\n\
-             if (push.guest_bpp == 4u && (at & 3u) == 0u) {{\n\
-                 atomicStore(&scratch[at >> 2u], w32);\n\
-             }} else if (push.guest_bpp == 2u && (at & 1u) == 0u) {{\n\
-                 let shift = (at & 3u) * 8u;\n\
-                 atomicAnd(&scratch[at >> 2u], ~(0xffffu << shift));\n\
-                 atomicOr(&scratch[at >> 2u], (w32 & 0xffffu) << shift);\n\
-             }} else {{\n\
-                 let g = array<u32, 4>(g0, g1, g2, g3);\n\
-                 for (var i = 0u; i < push.guest_bpp; i++) {{\n\
-                     let byte_at = at + i;\n\
-                     let shift = (byte_at & 3u) * 8u;\n\
-                     atomicAnd(&scratch[byte_at >> 2u], ~(0xffu << shift));\n\
-                     atomicOr(&scratch[byte_at >> 2u], g[i] << shift);\n\
+             var group = 1u;\n\
+             if (push.guest_bpp == 1u) {{ group = 4u; }}\n\
+             else if (push.guest_bpp == 2u) {{ group = 2u; }}\n\
+             let groups = (push.width + group - 1u) / group;\n\
+             if (id.x >= groups * push.rows) {{ return; }}\n\
+             let x0 = (id.x % groups) * group;\n\
+             let y = id.x / groups;\n\
+             var word = 0u;\n\
+             var count = 0u;\n\
+             for (var k = 0u; k < group; k++) {{\n\
+                 let x = x0 + k;\n\
+                 if (x >= push.width) {{ break; }}\n\
+                 let c = textureLoad(src_tex, vec2<i32>(i32(x), i32(y)), 0);\n\
+                 {lanes}\
+                 var g0 = 0u;\n\
+                 var g1 = 0u;\n\
+                 var g2 = 0u;\n\
+                 var g3 = 0u;\n\
+                 {encode}\
+                 word |= (g0 | (g1 << 8u) | (g2 << 16u) | (g3 << 24u)) \
+                     << (count * 8u);\n\
+                 count += push.guest_bpp;\n\
+             }}\n\
+             let at = push.shift + y * push.pitch_bytes + x0 * push.guest_bpp;\n\
+             var done = 0u;\n\
+             while (done < count) {{\n\
+                 let byte_at = at + done;\n\
+                 let shift = (byte_at & 3u) * 8u;\n\
+                 let chunk = min(count - done, 4u - (byte_at & 3u));\n\
+                 let bits = (word >> (done * 8u)) << shift;\n\
+                 if (chunk == 4u) {{\n\
+                     atomicStore(&scratch[byte_at >> 2u], bits);\n\
+                 }} else {{\n\
+                     let mask = ((1u << (chunk * 8u)) - 1u) << shift;\n\
+                     atomicAnd(&scratch[byte_at >> 2u], ~mask);\n\
+                     atomicOr(&scratch[byte_at >> 2u], bits & mask);\n\
                  }}\n\
+                 done += chunk;\n\
              }}\n\
          }}\n",
         ten_table = ten_bit_table_wgsl(spec.float_source, spec.surface_base),
