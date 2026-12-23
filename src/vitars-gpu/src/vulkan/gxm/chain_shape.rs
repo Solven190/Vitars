@@ -1636,6 +1636,8 @@ fn convert_bind(
 fn byte_view_supported(texture: &GxmTexture, support: ConvertSupport) -> bool {
     match texture.base_format {
         0x00 | 0x01 | 0x07 | 0x08 => support.byte_lane,
+        0x0a | 0x10 | 0x1d => support.byte_word_snorm,
+        0x0b | 0x11 | 0x1b => support.byte_word_float,
         _ => true,
     }
 }
@@ -1667,6 +1669,11 @@ fn byte_bind(
         0x07 => vk::Format::R8G8_UNORM,
         0x08 => vk::Format::R8G8_SNORM,
         0x0d => vk::Format::R8G8B8A8_SNORM,
+        0x0a => vk::Format::R16_SNORM,
+        0x0b => vk::Format::R16_SFLOAT,
+        0x10 => vk::Format::R16G16_SNORM,
+        0x11 => vk::Format::R16G16_SFLOAT,
+        0x1d => vk::Format::R16G16B16A16_SNORM,
         _ => match texture.texel {
             TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
             TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
@@ -1753,7 +1760,7 @@ fn note_materialisation(
         .collect();
     note_once_keyed(
         format!(
-            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} lane {} surfaces [{}]",
+            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} lane {} word-snorm {} word-float {} surfaces [{}]",
             offset,
             texture_shape_key(texture),
             selector(texture),
@@ -1761,6 +1768,8 @@ fn note_materialisation(
             support.shader,
             support.byte,
             support.byte_lane,
+            support.byte_word_snorm,
+            support.byte_word_float,
             key_surfaces.join(" ")
         ),
         || {
@@ -1780,7 +1789,7 @@ fn note_materialisation(
                 })
                 .collect();
             format!(
-                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} lane {} surfaces [{}]",
+                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} lane {} word-snorm {} word-float {} surfaces [{}]",
                 texture.data_addr,
                 offset,
                 texture.width,
@@ -1797,6 +1806,8 @@ fn note_materialisation(
                 support.shader,
                 support.byte,
                 support.byte_lane,
+                support.byte_word_snorm,
+                support.byte_word_float,
                 surfaces.join(" ")
             )
         },

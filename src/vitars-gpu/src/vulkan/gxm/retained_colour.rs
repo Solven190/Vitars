@@ -292,6 +292,15 @@ pub(super) struct ConvertSupport {
     /// so a device missing one keeps the four-lane
     /// byte view whole.
     pub(super) byte_lane: bool,
+    /// The signed 16-bit lane images (R16/RG16/RGBA16
+    /// SNORM) can sample, filter linearly and take
+    /// transfers; judged apart from `byte_lane` and
+    /// from the float lanes, so a device missing one
+    /// family keeps the rest whole.
+    pub(super) byte_word_snorm: bool,
+    /// The float 16-bit lane images (R16/RG16/RGBA16
+    /// SFLOAT) likewise.
+    pub(super) byte_word_float: bool,
 }
 
 pub(super) fn convert_support(device: &Device) -> ConvertSupport {
@@ -330,6 +339,26 @@ pub(super) fn convert_support(device: &Device) -> ConvertSupport {
             vk::Format::R8_SNORM,
             vk::Format::R8G8_UNORM,
             vk::Format::R8G8_SNORM,
+        ]
+        .iter()
+        .all(|format| {
+            features(*format)
+                .contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
+        }),
+        byte_word_snorm: [
+            vk::Format::R16_SNORM,
+            vk::Format::R16G16_SNORM,
+            vk::Format::R16G16B16A16_SNORM,
+        ]
+        .iter()
+        .all(|format| {
+            features(*format)
+                .contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
+        }),
+        byte_word_float: [
+            vk::Format::R16_SFLOAT,
+            vk::Format::R16G16_SFLOAT,
+            vk::Format::R16G16B16A16_SFLOAT,
         ]
         .iter()
         .all(|format| {

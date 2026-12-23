@@ -1563,10 +1563,11 @@ pub(super) struct ByteViewPart {
 /// view spells, and where in the scratch byte space
 /// the descriptor's rows start and how wide its texels
 /// are, or `None` where the CPU overlay keeps it. The
-/// descriptor spells guest byte lanes an image format
-/// holds whole - one, two or four byte lanes under
-/// their selector routing, signed lanes as SNORM, or
-/// the half and word seams at selector zero - every
+/// descriptor spells guest lanes an image format
+/// holds whole - one, two or four byte lanes, or the
+/// signed and float 16-bit lanes, under their selector
+/// routing, signed lanes as SNORM, or the half and
+/// word seams - every
 /// surface it touches encodes as the identity byte
 /// layout, and the overlay covers it: image-to-buffer-to-
 /// image copies then land each surface's tight rows where
@@ -1689,7 +1690,12 @@ pub(super) fn byte_view_parts_mixed(
 /// overlay routes bytes first, so a selector moving
 /// alpha across that boundary keeps the reconstruction
 /// and colour lanes permuting among themselves stay
-/// exact.
+/// exact. The unsigned 16-bit lanes keep the
+/// reconstruction: their established byte seam
+/// quantises to eight bits, where an R16 UNORM image
+/// would sample the whole lane and spell a different
+/// picture from every other path. Gamma refuses the
+/// word lanes as it refuses the narrow ones.
 fn byte_view_routing(texture: &GxmTexture) -> Option<(u32, u32)> {
     let sel = selector(texture);
     let pack = |lanes: [u32; 4]| {
@@ -1736,11 +1742,13 @@ fn byte_view_routing(texture: &GxmTexture) -> Option<(u32, u32)> {
             (4, swizzle4)
         }
         (0x0d, TexelSeam::Rgba16Float) if !texture.gamma => (4, swizzle4),
-        (0x1b, TexelSeam::Rgba16Float) | (0x1e, TexelSeam::Rg32Float)
-            if sel == 0 && !texture.gamma =>
-        {
-            (8, 0)
-        }
+        // S16 and F16: one 16-bit lane under SWIZZLE1.
+        (0x0a | 0x0b, TexelSeam::Rgba16Float) if !texture.gamma => (2, swizzle1),
+        // S16S16 and F16F16: two lanes under SWIZZLE2.
+        (0x10 | 0x11, TexelSeam::Rgba16Float) if !texture.gamma => (4, swizzle2),
+        // S16S16S16S16 and F16F16F16F16 under SWIZZLE4.
+        (0x1b | 0x1d, TexelSeam::Rgba16Float) if !texture.gamma => (8, swizzle4),
+        (0x1e, TexelSeam::Rg32Float) if sel == 0 && !texture.gamma => (8, 0),
         _ => return None,
     })
 }

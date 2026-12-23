@@ -1771,6 +1771,33 @@ fn conversion_predicates_are_exact_or_cpu() {
     // space lands in scratch the upload never reads.
     let short = byte_view(0x1000, 8, 2, 0x0c, 0, 32);
     assert!(byte_view_parts(&short, &[surface(0x1000, 12, 4, 12, 0)]).is_some());
+    // The signed and float 16-bit lanes spell their byte
+    // view at their own texel width under their selector
+    // routing; gamma and the unsigned word lane keep the
+    // reconstruction.
+    for (base, width, row, texel_bytes) in [
+        (0x0a, 16, 32, 2),
+        (0x0b, 16, 32, 2),
+        (0x10, 8, 32, 4),
+        (0x11, 8, 32, 4),
+        (0x1b, 4, 32, 8),
+        (0x1d, 4, 32, 8),
+    ] {
+        let mut word_lane = byte_view(0x1000, width, 4, base, 1 << 12, row);
+        word_lane.texel = TexelSeam::Rgba16Float;
+        let (_, components, _, spelled) =
+            byte_view_parts(&word_lane, &[surface(0x1000, 8, 4, 8, 0)])
+                .expect("word lane byte view");
+        assert_eq!(spelled, texel_bytes, "base {base:#x}");
+        assert_ne!(components, 0, "base {base:#x} selector 1 routes");
+        word_lane.gamma = true;
+        assert!(
+            byte_view_parts(&word_lane, &[surface(0x1000, 8, 4, 8, 0)]).is_none(),
+            "base {base:#x} gamma keeps the reconstruction"
+        );
+    }
+    let unsigned = byte_view(0x1000, 16, 4, 0x09, 0, 32);
+    assert!(byte_view_parts(&unsigned, &[surface(0x1000, 8, 4, 8, 0)]).is_none());
 }
 
 #[test]
@@ -2102,6 +2129,8 @@ fn logged_subrectangle_samples_and_converts_exactly() {
             float_shader: true,
             byte: false,
             byte_lane: false,
+            byte_word_snorm: false,
+            byte_word_float: false,
         },
         &[],
         &|_| Ok(None),

@@ -1874,6 +1874,268 @@ fn narrow_byte_descriptors_convert_on_gpu() {
     }
 }
 
+/// Signed and float 16-bit lane descriptors over a raw64
+/// surface: their texel width differs from the surface's,
+/// so no conversion shader spells them, and the byte view
+/// copies the guest words into an R16/RG16/RGBA16 SNORM or
+/// SFLOAT image whose view routes the lanes, with no
+/// materialisation and no CPU reconstruction. Gamma and
+/// the unsigned word spelling keep the CPU reconstruction:
+/// gamma is a byte spelling, and U16's established seam
+/// quantises to a byte the UNORM image would not.
+#[test]
+fn word_lane_descriptors_convert_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    // (base, seam, selector, width, gamma, on GPU,
+    // expected reader texels at x 0 and x 2). The writer
+    // guest words a texel are 0x3800, 0x3400, 0, 0:
+    // halves [0.5, 0.25, 0, 0].
+    let cases: &[(u32, TexelSeam, u32, u32, bool, bool, [[u8; 4]; 2])] = &[
+        // F16, SWIZZLE1 selector 5: the lane in RGB.
+        (
+            0x0b,
+            TexelSeam::Rgba16Float,
+            5,
+            8,
+            false,
+            true,
+            [[128, 128, 128, 255], [0, 0, 0, 255]],
+        ),
+        // S16, selector 5: 0x3800 as SNORM, then a zero word.
+        (
+            0x0a,
+            TexelSeam::Rgba16Float,
+            5,
+            8,
+            false,
+            true,
+            [[112, 112, 112, 255], [0, 0, 0, 255]],
+        ),
+        // F16F16, SWIZZLE2 selector 2: [r, r, r, g].
+        (
+            0x11,
+            TexelSeam::Rgba16Float,
+            2,
+            4,
+            false,
+            true,
+            [[128, 128, 128, 64], [0, 0, 0, 0]],
+        ),
+        // S16S16, selector 0: [r, g, 0, 1] as SNORM.
+        (
+            0x10,
+            TexelSeam::Rgba16Float,
+            0,
+            4,
+            false,
+            true,
+            [[112, 104, 0, 255], [0, 0, 0, 255]],
+        ),
+        // S16S16S16S16, SWIZZLE4 selector 1 swaps the
+        // outer lanes.
+        (
+            0x1d,
+            TexelSeam::Rgba16Float,
+            1,
+            2,
+            false,
+            true,
+            [[0, 104, 112, 0], [0, 104, 112, 0]],
+        ),
+        // F16F16F16F16, selector 3 rotates the lanes.
+        (
+            0x1b,
+            TexelSeam::Rgba16Float,
+            3,
+            2,
+            false,
+            true,
+            [[64, 0, 0, 128], [64, 0, 0, 128]],
+        ),
+        // F16F16 under gamma keeps the reconstruction,
+        // pixels exact either way.
+        (
+            0x11,
+            TexelSeam::Rgba16Float,
+            2,
+            4,
+            true,
+            false,
+            [[128, 128, 128, 64], [0, 0, 0, 0]],
+        ),
+        // U16 keeps the reconstruction: its byte seam
+        // quantises 0x3800 to 56, where an R16 UNORM
+        // image would sample the whole 16-bit lane.
+        (
+            0x09,
+            TexelSeam::Rgba8,
+            5,
+            8,
+            false,
+            false,
+            [[56, 56, 56, 255], [0, 0, 0, 255]],
+        ),
+    ];
+    for &(base, seam, sel, width, gamma, on_gpu, expected) in cases {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        // The colour fragment packs U8, so the raw64
+        // guest bytes are [0, 56, 0, 52, 0, 0, 0, 0] a
+        // texel: the words 0x3800, 0x3400, 0, 0.
+        let mut quad = draw([0.0, 56.0 / 255.0, 0.0, 52.0 / 255.0]);
+        quad.viewport = [1.0, 1.0, 2.0, -2.0, 0.5, 0.5];
+        quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+        let mut writer = scene(vec![quad]);
+        {
+            let target = writer.target.as_mut().expect("target");
+            target.data_addr = 0x1000;
+            target.width = 2;
+            target.height = 4;
+            target.stride_px = 2;
+            target.format = 0x0100_0000;
+        }
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        bound.viewport = [4.0, 4.0, 2.0, -2.0, 0.5, 0.5];
+        bound.gxp.as_mut().expect("gxp").viewport = bound.viewport;
+        {
+            let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+            tex.data_addr = 0x1000;
+            tex.width = width;
+            tex.height = 4;
+            tex.base_format = base;
+            tex.texel = seam;
+            tex.swizzle = sel << 12;
+            tex.row_bytes = 16;
+            tex.gamma = gamma;
+            tex.guest_bytes_unwritten = true;
+            let seam_bytes = match seam {
+                TexelSeam::Rgba16Float => 8,
+                _ => 4,
+            };
+            tex.rgba = Texels::ready(vec![0; (width * 4) as usize * seam_bytes]);
+        }
+        let mut reader = scene(vec![bound]);
+        reader.target.as_mut().expect("target").data_addr = 0x3000;
+        let chain = [writer, reader];
+        for round in 0..2 {
+            let targets = chain_drawn(
+                renderer
+                    .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+                    .expect("word lane descriptor chain"),
+            );
+            for (x, pixel) in [(0usize, expected[0]), (2, expected[1])] {
+                assert_eq!(
+                    texel(&targets[1].rgba, x, 0),
+                    pixel,
+                    "base {base:#x} selector {sel} gamma {gamma} round {round} x {x}"
+                );
+            }
+            let timing = &renderer.chain_timing;
+            if on_gpu {
+                assert_eq!(
+                    timing.cpu_distinct, 0,
+                    "base {base:#x} round {round}: CPU reconstruction ran"
+                );
+                assert_eq!(
+                    timing.materialisations, 0,
+                    "base {base:#x} round {round}: colour materialised"
+                );
+                assert!(
+                    timing.byte_conversions >= 1,
+                    "base {base:#x} round {round}: no byte conversion"
+                );
+            } else {
+                assert!(
+                    timing.cpu_distinct >= 1,
+                    "base {base:#x} round {round}: CPU reconstruction expected"
+                );
+                assert_eq!(
+                    timing.byte_conversions, 0,
+                    "base {base:#x} round {round}: byte conversion spelled it"
+                );
+            }
+        }
+    }
+}
+
+/// A word-lane descriptor at the phone shape's size: a
+/// 720x408 raw64 surface read as a 1440x408 F16F16
+/// descriptor at its pitch, so the CPU reconstruction
+/// and its upload price against the GPU byte view on the
+/// same workload.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_word_lane_descriptor_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut quad = draw([0.5, 0.25, 0.0, 1.0]);
+    quad.viewport = [360.0, 204.0, 2.0, -2.0, 0.5, 0.5];
+    quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+    let mut colour = scene(vec![quad]);
+    {
+        let target = colour.target.as_mut().expect("target");
+        target.data_addr = 0x10_0000;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+        target.format = 0x1100_0000;
+    }
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    bound.viewport = [4.0, 4.0, 2.0, -2.0, 0.5, 0.5];
+    bound.gxp.as_mut().expect("gxp").viewport = bound.viewport;
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x10_0000;
+        tex.width = 1440;
+        tex.height = 408;
+        tex.base_format = 0x11;
+        tex.texel = TexelSeam::Rgba16Float;
+        tex.swizzle = 0;
+        tex.row_bytes = 5760;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0; 1440 * 408 * 8]);
+    }
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x40_0000;
+    let chain = [colour, reader];
+    let rounds = 30;
+    let mut started = std::time::Instant::now();
+    for round in 0..rounds + 3 {
+        match renderer
+            .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+            .expect("bench chain")
+        {
+            GxmChainOutcome::Drawn(_) => {}
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("bench chain refused: {}", reason.as_str())
+            }
+        }
+        if round == 2 {
+            started = std::time::Instant::now();
+        }
+    }
+    let timing = &renderer.chain_timing;
+    eprintln!(
+        "bench_word_lane_descriptor_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
+         cpu_distinct {}, materialisations {}, byte_conversions {}, \
+         tex_misses {}, tex_upload_kb {}",
+        rounds,
+        started.elapsed().as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1000.0 / rounds as f64,
+        timing.cpu_distinct,
+        timing.materialisations,
+        timing.byte_conversions,
+        timing.texture_misses,
+        timing.texture_upload_bytes / 1024
+    );
+}
+
+
 /// A square descriptor over an earlier surface converts
 /// on the GPU, 2D and cube alike: substitution cannot
 /// know the sampler, so planning replicates the one
@@ -2487,6 +2749,8 @@ fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
             float_shader: true,
             byte: false,
             byte_lane: false,
+            byte_word_snorm: false,
+            byte_word_float: false,
         },
         &[],
         &|_| Ok(None),
@@ -2619,6 +2883,8 @@ fn logged_byte_view_overlay_converts_on_the_gpu() {
             float_shader: false,
             byte: true,
             byte_lane: true,
+            byte_word_snorm: true,
+            byte_word_float: true,
         },
         &[],
         &|_| Ok(None),
@@ -2705,6 +2971,8 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
         float_shader: true,
         byte: true,
         byte_lane: true,
+        byte_word_snorm: true,
+        byte_word_float: true,
     };
     // The logged offset view spelled S8S8S8S8: the
     // copied byte space samples as SNORM, the signed
