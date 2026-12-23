@@ -287,6 +287,9 @@ impl GuestMemory for StampedMemory {
         self.epoch.store(next, Ordering::SeqCst);
         Some(next)
     }
+    fn stamp_map(&self) -> Option<Arc<dyn StampMap + Send + Sync>> {
+        Some(Arc::new(self.lent()))
+    }
     fn bump_dirty_epoch(&self) -> Option<(u8, bool)> {
         self.c.bumps.set(self.c.bumps.get() + 1);
         let next = self.epoch.load(Ordering::SeqCst).wrapping_add(1);
@@ -3288,6 +3291,125 @@ fn overlap_settle_chunks_geometry_and_counts_the_split() {
     assert!(report.contains("stamp hits 40 misses 0 backpressure 0"), "{report}");
     st.async_resolve.stop();
     worker.join().expect("stamp worker stops");
+}
+
+/// The settle helps instead of idling: with the prover flag
+/// attached but no worker running, queued stamp jobs are
+/// proven by the guest thread itself rather than waited on
+/// for ever, and every scene lands its proven list.
+#[test]
+fn settle_proves_queued_stamp_jobs_itself() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    for _ in 0..3 {
+        end_scene_with_deferred_draw(&mut st, &binding);
+    }
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    for scene in &st.capture.scenes {
+        assert_eq!(scene.deferred_id, 0);
+        assert!(Arc::ptr_eq(&scene.draws[0].textures, &list));
+        assert_eq!(scene.draws[0].vertices.len(), 12);
+    }
+    let s = st.async_resolve.stamp_stats();
+    assert_eq!((s.hits, s.misses, s.failed), (3, 0, 0));
+    assert_eq!(st.async_resolve.settle_stats().helped, 3);
+}
+
+/// A flip-boundary settle owes only the scenes up to its
+/// boundary: a later scene's queued stamp job is neither
+/// waited on nor proven by it, and lands at its own settle.
+#[test]
+fn boundary_settle_leaves_later_stamp_jobs_queued() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    end_scene_with_deferred_draw(&mut st, &binding);
+    end_scene_with_deferred_draw(&mut st, &binding);
+    let first = st.capture.scenes[0].deferred_id;
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry_upto(&ctx, first);
+    }
+    assert!(Arc::ptr_eq(&st.capture.scenes[0].draws[0].textures, &list));
+    assert_eq!(st.capture.scenes[0].deferred_id, 0);
+    assert_ne!(
+        st.capture.scenes[1].deferred_id, 0,
+        "later scene still owed"
+    );
+    assert_eq!(st.async_resolve.settle_stats().helped, 1);
+    assert_eq!(st.async_resolve.settle_stats().stamp_left, 1);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    assert!(Arc::ptr_eq(&st.capture.scenes[1].draws[0].textures, &list));
+    assert_eq!(st.capture.scenes[1].deferred_id, 0);
+}
+
+/// Settle bench, ignored: sixteen scenes of forty deferred
+/// draws queue to a running prover, then the guest settles.
+/// Run with `--ignored --nocapture` for old-vs-new timings.
+#[test]
+#[ignore]
+fn settle_help_bench() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut total = std::time::Duration::ZERO;
+    for _ in 0..20 {
+        let mut mem = stamped_mem_with_geometry();
+        let (mut st, _list) = state_with_kept_set(&mut mem, &binding);
+        let lent = mem.lent();
+        let handles = ResolverHandles {
+            post: st.async_resolve.clone(),
+            snaps: st.texture_snapshots.clone(),
+        };
+        let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+        for _ in 0..16 {
+            let mut draws = Vec::new();
+            let mut geos = Vec::new();
+            for _ in 0..40 {
+                draws.push(empty_draw());
+                let mut geo = deferred_draw(Some(Box::new(DeferredTextures {
+                    span: Some(sampler_span(&binding)),
+                    fheader: 9,
+                    want: 0,
+                    albedo: None,
+                    vert: None,
+                })));
+                geo.index_addr = (40 * PAGE) as u32;
+                geo.index_len = 6;
+                geo.index_elem = 2;
+                geo.bound_streams[0] = (41 * PAGE) as u32;
+                geo.stride = 4;
+                geo.single_stream = true;
+                geos.push(geo);
+            }
+            st.scene = Some(crate::capture::Scene {
+                draws,
+                ..Default::default()
+            });
+            st.deferred_geometry = geos;
+            st.end_scene();
+        }
+        let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+        let started = std::time::Instant::now();
+        {
+            let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+            st.resolve_deferred_geometry(&ctx);
+        }
+        total += started.elapsed();
+        st.async_resolve.stop();
+        worker.join().expect("stamp worker stops");
+    }
+    eprintln!("settle bench: 20 settles of 16x40 draws in {total:?}");
 }
 
 /// A panicking proof posts its job back tex-failed instead of

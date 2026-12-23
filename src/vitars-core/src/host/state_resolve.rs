@@ -105,12 +105,12 @@ impl VitaState {
         let outstanding = self.stamp_outstanding();
         if self.settle_overlaps() {
             let draws = self.read_geometry_upto(ctx, upto);
-            self.settle_async_resolve(ctx);
-            self.note_settle(draws, outstanding);
+            let left = self.settle_async_resolve_upto(ctx, upto);
+            self.note_settle(draws, outstanding, left);
         } else {
-            self.settle_async_resolve(ctx);
+            let left = self.settle_async_resolve_upto(ctx, upto);
             let draws = self.read_geometry_upto(ctx, upto);
-            self.note_settle(draws, outstanding);
+            self.note_settle(draws, outstanding, left);
         }
     }
 
@@ -134,13 +134,14 @@ impl VitaState {
 
     /// Count one settle that had work, and log the split at a
     /// cadence that costs a run a handful of lines.
-    fn note_settle(&self, draws: u64, outstanding: u64) {
+    fn note_settle(&self, draws: u64, outstanding: u64, left: u64) {
         if draws == 0 && outstanding == 0 {
             return;
         }
         let stats = &self.async_resolve.settle_stats;
         SettleStats::note(&stats.draws, draws);
         SettleStats::note(&stats.stamp_outstanding, outstanding);
+        SettleStats::note(&stats.stamp_left, left);
         SettleStats::note(&stats.settles, 1);
         let settles = stats
             .settles
@@ -182,9 +183,14 @@ impl VitaState {
                 compute_resolve_job(&mut snaps, ctx, &mut job);
             }
         }
-        self.apply_resolve_job(ctx, job);
         SettleStats::note(
             &self.async_resolve.settle_stats.geometry_us,
+            started.elapsed().as_micros() as u64,
+        );
+        let started = std::time::Instant::now();
+        self.apply_resolve_job(ctx, job);
+        SettleStats::note(
+            &self.async_resolve.settle_stats.apply_us,
             started.elapsed().as_micros() as u64,
         );
         draws
@@ -202,16 +208,16 @@ impl VitaState {
             // before this returns, so a sync point still sees
             // every ended scene's bytes and textures.
             let draws = self.read_pending_geometry(ctx);
-            self.settle_async_resolve(ctx);
-            self.note_settle(draws, outstanding);
+            let left = self.settle_async_resolve(ctx);
+            self.note_settle(draws, outstanding, left);
             return;
         }
         // A job the presenting worker took at a flip boundary and is still reading holds
         // scenes older than anything pending here: wait for it and apply it first, so every
         // scene ended so far has its bytes when this returns - the contract of a sync point.
-        self.settle_async_resolve(ctx);
+        let left = self.settle_async_resolve(ctx);
         let draws = self.read_pending_geometry(ctx);
-        self.note_settle(draws, outstanding);
+        self.note_settle(draws, outstanding, left);
     }
 
     /// [`Self::read_geometry_upto`] for everything pending,
@@ -289,32 +295,112 @@ impl VitaState {
     /// thread then reads itself is geometry only: the stamp jobs took the texture
     /// descriptions out of the pending geometry, and their proven lists are applied before
     /// the geometry job is taken.
-    pub(super) fn settle_async_resolve(&mut self, ctx: &GuestCtx) {
-        let started = std::time::Instant::now();
-        {
+    pub(super) fn settle_async_resolve(&mut self, ctx: &GuestCtx) -> u64 {
+        self.settle_async_resolve_upto(ctx, u64::MAX)
+    }
+
+    /// [`Self::settle_async_resolve`] for the stamp jobs of
+    /// scenes up to `upto` only. A later scene's job is
+    /// neither waited on nor helped with: it belongs to a
+    /// later flip, and proving or awaiting it here charges
+    /// this flip for the next frame. Returns how many stamp
+    /// jobs were left queued or proving past the boundary.
+    ///
+    /// While a needed job is still QUEUED the guest thread
+    /// proves it itself instead of idling until the prover
+    /// reaches it: the proof is the prover's own
+    /// ([`prove_stamp_job`] over the lent stamp map, snapshot
+    /// lock in chunks, slot released first), so the lock
+    /// order is the prover's and no cycle closes - the guest
+    /// already takes snaps under the host lock for its
+    /// geometry. The prover keeps proving its own scene in
+    /// parallel; the wait below is only for a job already
+    /// being proven, or a resolver job, which reads guest
+    /// bytes and cannot be helped with. A panicking proof
+    /// posts tex-failed exactly as the prover's does, and a
+    /// job whose scene already left the capture is posted
+    /// without proving, as its apply would drop it anyway.
+    pub(super) fn settle_async_resolve_upto(&mut self, ctx: &GuestCtx, upto: u64) -> u64 {
+        let stamps = ctx.stamp_handle();
+        let stats = self.async_resolve.settle_stats.clone();
+        let left = loop {
+            let steal = {
+                let mut slot = self
+                    .async_resolve
+                    .slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let needed = slot.in_flight > 0
+                    || slot.stamp_queue.iter().any(|j| j.id <= upto)
+                    || slot.stamp_proving.iter().any(|id| *id <= upto);
+                if !needed {
+                    break (slot.stamp_queue.len() + slot.stamp_proving.len()) as u64;
+                }
+                let queued = stamps.as_ref().and_then(|_| {
+                    slot.stamp_queue
+                        .iter()
+                        .position(|j| j.id <= upto)
+                        .and_then(|at| slot.stamp_queue.remove(at))
+                });
+                match queued {
+                    Some(job) => {
+                        slot.stamp_proving.push(job.id);
+                        Some(job)
+                    }
+                    None => {
+                        let started = std::time::Instant::now();
+                        let slot = self
+                            .async_resolve
+                            .cv
+                            .wait(slot)
+                            .unwrap_or_else(|e| e.into_inner());
+                        drop(slot);
+                        SettleStats::note(&stats.wait_us, started.elapsed().as_micros() as u64);
+                        None
+                    }
+                }
+            };
+            let Some(mut job) = steal else {
+                continue;
+            };
+            let started = std::time::Instant::now();
+            if self.capture.scenes.iter().any(|s| s.deferred_id == job.id) {
+                let stamps = stamps.as_ref().expect("a steal needs the lent map");
+                let snaps = self.texture_snapshots.clone();
+                let proven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    prove_stamp_job(&snaps, stamps, &mut job, &self.async_resolve.stamp_stats);
+                }));
+                if proven.is_err() {
+                    tracing::warn!(
+                        target: "vitars::gxm",
+                        deferred_id = job.id,
+                        frame = job.frame,
+                        "stamp proof panicked on the guest thread; posting it tex-failed for the settle"
+                    );
+                    job.failed = true;
+                    job.out.clear();
+                    StampStats::note(&self.async_resolve.stamp_stats.failed);
+                }
+            } else {
+                job.failed = true;
+                job.out.clear();
+            }
+            SettleStats::note(&stats.helped, 1);
+            SettleStats::note(&stats.help_us, started.elapsed().as_micros() as u64);
             let mut slot = self
                 .async_resolve
                 .slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            while slot.in_flight > 0 || slot.stamp_in_flight > 0 {
-                slot = self
-                    .async_resolve
-                    .cv
-                    .wait(slot)
-                    .unwrap_or_else(|e| e.into_inner());
-            }
-        }
-        SettleStats::note(
-            &self.async_resolve.settle_stats.wait_us,
-            started.elapsed().as_micros() as u64,
-        );
+            slot.stamp_proving.retain(|id| *id != job.id);
+            slot.stamp_done.push(job);
+            slot.stamp_in_flight -= 1;
+            self.async_resolve.cv.notify_all();
+        };
         let started = std::time::Instant::now();
         self.apply_posted_resolve(ctx);
-        SettleStats::note(
-            &self.async_resolve.settle_stats.apply_us,
-            started.elapsed().as_micros() as u64,
-        );
+        SettleStats::note(&stats.apply_us, started.elapsed().as_micros() as u64);
+        left
     }
 
     /// Queue an ended scene's texture descriptions to the stamp

@@ -106,6 +106,13 @@ pub struct SettleStats {
     pub(super) wait_us: std::sync::atomic::AtomicU64,
     pub(super) geometry_us: std::sync::atomic::AtomicU64,
     pub(super) apply_us: std::sync::atomic::AtomicU64,
+    /// Stamp jobs the guest thread proved itself instead of
+    /// waiting for the prover, and the time that took.
+    pub(super) helped: std::sync::atomic::AtomicU64,
+    pub(super) help_us: std::sync::atomic::AtomicU64,
+    /// Stamp jobs a boundary settle left queued or proving
+    /// because they belong to scenes past its boundary.
+    pub(super) stamp_left: std::sync::atomic::AtomicU64,
 }
 
 /// One read of [`SettleStats`].
@@ -117,6 +124,9 @@ pub struct SettleStatsSnapshot {
     pub wait_us: u64,
     pub geometry_us: u64,
     pub apply_us: u64,
+    pub helped: u64,
+    pub help_us: u64,
+    pub stamp_left: u64,
 }
 
 impl SettleStats {
@@ -129,6 +139,9 @@ impl SettleStats {
             wait_us: self.wait_us.load(Relaxed),
             geometry_us: self.geometry_us.load(Relaxed),
             apply_us: self.apply_us.load(Relaxed),
+            helped: self.helped.load(Relaxed),
+            help_us: self.help_us.load(Relaxed),
+            stamp_left: self.stamp_left.load(Relaxed),
         }
     }
 
@@ -148,7 +161,7 @@ impl SettleStatsSnapshot {
             }
         };
         format!(
-            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms geometry {:.2}ms apply {:.2}ms | stamp hits {} misses {} backpressure {} failed {}",
+            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms geometry {:.2}ms apply {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle | stamp hits {} misses {} backpressure {} failed {}",
             self.settles,
             if self.settles == 0 {
                 0.0
@@ -163,6 +176,17 @@ impl SettleStatsSnapshot {
             per(self.wait_us),
             per(self.geometry_us),
             per(self.apply_us),
+            if self.settles == 0 {
+                0.0
+            } else {
+                self.helped as f64 / self.settles as f64
+            },
+            per(self.help_us),
+            if self.settles == 0 {
+                0.0
+            } else {
+                self.stamp_left as f64 / self.settles as f64
+            },
             stamp.hits,
             stamp.misses,
             stamp.backpressure,
