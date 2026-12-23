@@ -3652,3 +3652,406 @@ fn an_evicted_snapshot_restores_identity_from_its_stamp_without_hashing() {
     assert_eq!(snaps.identity_counts.minted_history_miss, 1);
     assert_eq!(snaps.identity_counts.hashed_bytes, 2 * len as u64);
 }
+
+/// Guest memory as a page table leaves it: a store to a
+/// protected page traps, stamps the page at the current epoch
+/// and remaps it; a store to any other page lands direct and
+/// stamps nothing. It cannot lend its bytes, so every snapshot
+/// establishment reads through `read` - where a queued guest
+/// store fires on its own thread, after the copy, which is
+/// the interleaving a second guest core produces when it
+/// stores while the host is establishing a snapshot.
+struct RacingMemory {
+    shared: Arc<RacingShared>,
+}
+
+struct RacingShared {
+    bytes: Mutex<Vec<u8>>,
+    map: Vec<AtomicU8>,
+    protected: Vec<AtomicBool>,
+    stack: Vec<AtomicBool>,
+    epoch: AtomicU8,
+    race: Mutex<Option<(Option<usize>, usize, u8)>>,
+}
+
+impl RacingShared {
+    /// One guest store, page-table rules.
+    fn guest_store(&self, off: usize, value: u8) {
+        if self.protected[off >> 12].swap(false, Ordering::SeqCst) {
+            self.map[off >> 12].store(self.epoch.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
+        self.bytes.lock().unwrap()[off] = value;
+    }
+}
+
+impl RacingMemory {
+    fn new(len: usize) -> Self {
+        let pages = len.div_ceil(PAGE) + 1;
+        RacingMemory {
+            shared: Arc::new(RacingShared {
+                bytes: Mutex::new(vec![0u8; len]),
+                map: (0..pages).map(|_| AtomicU8::new(0)).collect(),
+                protected: (0..pages).map(|_| AtomicBool::new(false)).collect(),
+                stack: (0..pages).map(|_| AtomicBool::new(false)).collect(),
+                epoch: AtomicU8::new(1),
+                race: Mutex::new(None),
+            }),
+        }
+    }
+
+    fn poke(&self, off: usize, bytes: &[u8]) {
+        self.shared.bytes.lock().unwrap()[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+
+    /// Fire this guest store inside the next snapshot read.
+    fn race_store(&self, off: usize, value: u8) {
+        *self.shared.race.lock().unwrap() = Some((None, off, value));
+    }
+
+    /// Fire this guest store inside the next read starting at
+    /// `trigger`, for an establishment that reads several
+    /// ranges and only the last one's race is the filing race.
+    fn race_store_on_read(&self, trigger: usize, off: usize, value: u8) {
+        *self.shared.race.lock().unwrap() = Some((Some(trigger), off, value));
+    }
+}
+
+impl GuestMemory for RacingMemory {
+    fn len(&self) -> usize {
+        self.shared.bytes.lock().unwrap().len()
+    }
+    fn note_stack_range(&self, off: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let last = ((off + len - 1) >> 12).min(self.shared.stack.len() - 1);
+        for f in &self.shared.stack[(off >> 12).min(last)..=last] {
+            f.store(true, Ordering::SeqCst);
+        }
+    }
+    fn read(&self, off: usize, buf: &mut [u8]) {
+        buf.copy_from_slice(&self.shared.bytes.lock().unwrap()[off..off + buf.len()]);
+        let fire = {
+            let mut race = self.shared.race.lock().unwrap();
+            match *race {
+                Some((trigger, at, value)) if trigger.is_none_or(|t| t == off) => {
+                    *race = None;
+                    Some((at, value))
+                }
+                _ => None,
+            }
+        };
+        if let Some((at, value)) = fire {
+            let shared = self.shared.clone();
+            std::thread::spawn(move || shared.guest_store(at, value))
+                .join()
+                .expect("guest writer thread");
+        }
+    }
+    fn write(&mut self, off: usize, bytes: &[u8]) {
+        self.shared.bytes.lock().unwrap()[off..off + bytes.len()].copy_from_slice(bytes);
+        self.shared.map[off >> 12].store(
+            self.shared.epoch.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+    }
+    fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
+        if len == 0 {
+            return Some(false);
+        }
+        let first = (off >> 12).saturating_sub(1);
+        let last = ((off + len - 1) >> 12).min(self.shared.map.len() - 1).max(first);
+        Some(
+            self.shared.map[first..=last]
+                .iter()
+                .zip(&self.shared.stack[first..=last])
+                .any(|(s, stack)| {
+                    stack.load(Ordering::SeqCst) || s.load(Ordering::SeqCst) >= stamp
+                }),
+        )
+    }
+    fn dirty_runs_since(
+        &self,
+        off: usize,
+        len: usize,
+        stamp: u8,
+        out: &mut Vec<(usize, usize)>,
+    ) -> Option<()> {
+        if len == 0 {
+            return Some(());
+        }
+        let first = off >> 12;
+        let last = (off + len - 1) >> 12;
+        if last >= self.shared.map.len() {
+            return None;
+        }
+        for page in first..=last {
+            let dirty = self.shared.stack[page].load(Ordering::SeqCst)
+                || self.shared.map[page].load(Ordering::SeqCst) >= stamp
+                || (page == first
+                    && first > 0
+                    && self.shared.map[first - 1].load(Ordering::SeqCst) >= stamp);
+            if dirty {
+                let start = (page << 12).max(off) - off;
+                let end = ((page << 12) + PAGE).min(off + len) - off;
+                match out.last_mut() {
+                    Some((_, e)) if *e == start => *e = end,
+                    _ => out.push((start, end)),
+                }
+            }
+        }
+        Some(())
+    }
+    fn protect_range(&self, off: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let last = ((off + len - 1) >> 12).min(self.shared.protected.len() - 1);
+        for f in &self.shared.protected[(off >> 12).min(last)..=last] {
+            f.store(true, Ordering::SeqCst);
+        }
+    }
+    fn dirty_epoch(&self) -> Option<u8> {
+        Some(self.shared.epoch.load(Ordering::SeqCst))
+    }
+    fn bump_dirty_epoch(&self) -> Option<(u8, bool)> {
+        let next = self.shared.epoch.load(Ordering::SeqCst).wrapping_add(1);
+        if next == 0 || next == u8::MAX {
+            for s in &self.shared.map {
+                s.store(0, Ordering::SeqCst);
+            }
+            self.shared.epoch.store(1, Ordering::SeqCst);
+            return Some((1, true));
+        }
+        self.shared.epoch.store(next, Ordering::SeqCst);
+        Some((next, false))
+    }
+    fn rebase_dirty_epoch(&self, floor: u8) -> Option<u8> {
+        for s in &self.shared.map {
+            let v = s.load(Ordering::SeqCst);
+            s.store(
+                if v >= floor { v - floor + 1 } else { 0 },
+                Ordering::SeqCst,
+            );
+        }
+        let cur = self.shared.epoch.load(Ordering::SeqCst);
+        let next = if cur >= floor { cur - floor + 1 } else { 1 };
+        self.shared.epoch.store(next, Ordering::SeqCst);
+        Some(next)
+    }
+}
+
+fn ctx_racing<'a>(
+    regs: &'a mut [u32; REG_COUNT],
+    vfp: &'a mut [u32; VFP_ARG_COUNT],
+    mem: &'a mut RacingMemory,
+) -> GuestCtx<'a> {
+    GuestCtx::new(regs, vfp, mem, 0)
+}
+
+/// A guest store landing while a texture snapshot is being
+/// established must not be lost: armed before the read, it
+/// stamps its page and the next scene re-reads; armed only
+/// after the read, it lands direct on an unprotected page,
+/// stamps nothing, and every later proof calls the stale
+/// bytes clean.
+#[test]
+fn a_store_racing_texture_establishment_is_never_lost() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    mem.race_store(8 * PAGE + 7, 0xAB);
+    let first = {
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        snaps.get_or_read(&ctx, addr, 2048)
+    };
+    assert_eq!(first[7], 0, "the read raced the store and may miss it");
+    let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+    snaps.begin_scene();
+    let again = snaps.get_or_read(&ctx, addr, 2048);
+    assert_eq!(again[7], 0xAB, "the racing store must reach the next scene");
+}
+
+/// The vertex snapshot's form of the same race.
+#[test]
+fn a_store_racing_vertex_establishment_is_never_lost() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 12 * PAGE as u32;
+    mem.race_store(12 * PAGE + 7, 0xCD);
+    let first = {
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        snaps.get_or_read_vertices(&ctx, addr, 4096)
+    };
+    assert_eq!(first[7], 0, "the read raced the store and may miss it");
+    let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+    snaps.begin_scene();
+    let again = snaps.get_or_read_vertices(&ctx, addr, 4096);
+    assert_eq!(again[7], 0xCD, "the racing store must reach the next scene");
+}
+
+/// The index snapshot's form: the racing store rewrites an
+/// index, so the window the next scene derives must move.
+#[test]
+fn a_store_racing_index_establishment_is_never_lost() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 10 * PAGE as u32;
+    for (i, w) in [0u16, 1, 2, 3].iter().enumerate() {
+        mem.poke(10 * PAGE + i * 2, &w.to_le_bytes());
+    }
+    mem.race_store(10 * PAGE + 2, 5);
+    let first = {
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        snaps.get_or_read_indices(&ctx, addr, 8, 2)
+    };
+    assert_eq!(first.vertex_count, 4, "the read raced the store");
+    let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+    snaps.begin_scene();
+    let again = snaps.get_or_read_indices(&ctx, addr, 8, 2);
+    assert_eq!(again.vertex_count, 6, "the racing index must widen the window");
+}
+
+/// The uniform window snapshot's form of the same race.
+#[test]
+fn a_store_racing_window_establishment_is_never_lost() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 14 * PAGE as u32;
+    mem.race_store(14 * PAGE + 3, 0xEF);
+    let first = {
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        snaps.get_or_read_window(&ctx, addr, 64)
+    };
+    assert_eq!(first[3], 0, "the read raced the store and may miss it");
+    let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+    snaps.begin_scene();
+    let again = snaps.get_or_read_window(&ctx, addr, 64);
+    assert_eq!(again[3], 0xEF, "the racing store must reach the next scene");
+}
+
+/// The gather memo files on the second sighting; a store
+/// racing that gather must unfile it, not be filed over.
+#[test]
+fn a_store_racing_gather_filing_is_never_lost() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let (a0, a1) = (12 * PAGE as u32, 13 * PAGE as u32);
+    for v in 0..64usize {
+        mem.poke(12 * PAGE + v * 4, &[0x10 + v as u8, 0x11, 0x12, 0x13]);
+        mem.poke(13 * PAGE + v * 2, &[0xa0 + v as u8, 0xa1]);
+    }
+    let streams = [
+        VertexStreamInfo {
+            stride: 4,
+            column: 4,
+            per_instance: false,
+        },
+        VertexStreamInfo {
+            stride: 2,
+            column: 2,
+            per_instance: false,
+        },
+    ];
+    let base = [0u32, 4];
+    let idx = DrawIndices {
+        bytes: Arc::from(&[][..]),
+        first_vertex: 0,
+        vertex_count: 64,
+        gather: None,
+    };
+    let mut read = |snaps: &mut TextureSnapshots, mem: &mut RacingMemory| {
+        snaps.begin_scene();
+        let ctx = ctx_racing(&mut regs, &mut vfp, mem);
+        let v = snaps.read_draw_vertices(
+            &ctx,
+            &idx,
+            false,
+            &streams,
+            &[a0, a1],
+            &base,
+            &RowLayout::columns(&streams, &base),
+            6,
+        );
+        snaps.end_scene_for_test();
+        v
+    };
+    let first = read(&mut snaps, &mut mem);
+    mem.race_store(13 * PAGE + 10, 0xEE);
+    let second = read(&mut snaps, &mut mem);
+    assert!(Arc::ptr_eq(&first, &second), "the filing gather raced the store");
+    let third = read(&mut snaps, &mut mem);
+    assert_eq!(
+        third[5 * 6 + 4],
+        0xEE,
+        "the racing store must unfile the memo"
+    );
+}
+
+/// The instanced memo's form: a store racing the filing
+/// expansion must unfile it.
+#[test]
+fn a_store_racing_instanced_filing_is_never_lost() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let (ia, a0, a1) = (11 * PAGE as u32, 12 * PAGE as u32, 13 * PAGE as u32);
+    for (i, w) in [0u16, 1, 2, 2, 3, 0].iter().enumerate() {
+        mem.poke(11 * PAGE + i * 2, &w.to_le_bytes());
+    }
+    for v in 0..16usize {
+        mem.poke(12 * PAGE + v * 4, &[0x10 + v as u8, 0x11, 0x12, 0x13]);
+        mem.poke(13 * PAGE + v * 2, &[0xa0 + v as u8, 0xa1]);
+    }
+    let streams = [
+        VertexStreamInfo {
+            stride: 4,
+            column: 4,
+            per_instance: false,
+        },
+        VertexStreamInfo {
+            stride: 2,
+            column: 2,
+            per_instance: true,
+        },
+    ];
+    let base = [0u32, 4];
+    let mut read = |snaps: &mut TextureSnapshots, mem: &mut RacingMemory| {
+        snaps.begin_scene();
+        let ctx = ctx_racing(&mut regs, &mut vfp, mem);
+        let out = snaps
+            .read_instanced_draw(
+                &ctx,
+                ia,
+                36,
+                2,
+                6,
+                &streams,
+                &[a0, a1],
+                &RowLayout::columns(&streams, &base),
+                6,
+            )
+            .expect("three instances of a four-vertex quad expand");
+        snaps.end_scene_for_test();
+        out
+    };
+    let (_, v1) = read(&mut snaps, &mut mem);
+    mem.race_store_on_read(13 * PAGE, 13 * PAGE + 2, 0xEE);
+    let (_, v2) = read(&mut snaps, &mut mem);
+    assert!(Arc::ptr_eq(&v1, &v2), "the filing expansion raced the store");
+    let (_, v3) = read(&mut snaps, &mut mem);
+    assert_eq!(
+        v3[4 * 6 + 4],
+        0xEE,
+        "the racing store must unfile the memo"
+    );
+}

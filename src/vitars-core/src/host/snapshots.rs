@@ -243,6 +243,9 @@ impl TextureSnapshots {
         // The retained buffer, kept past the borrow below so the re-read at the bottom can
         // hand back the SAME `Arc` when the bytes turn out to be identical - see there.
         let mut retained: Option<Arc<[u8]>> = None;
+        // Whether this call already armed the whole range
+        // before an establishment read of it.
+        let mut establishment_armed = false;
         // CLONED out of the map rather than borrowed from it: the page-granular re-read below
         // needs `&mut self` (it keeps a scratch buffer and re-stamps), and an `Arc` clone is a
         // refcount where holding the borrow is a restructuring of everything under it.
@@ -342,10 +345,10 @@ impl TextureSnapshots {
             // now holds, byte for byte.
             if let Some((current, runs)) = self.reread_dirty_runs(ctx, addr, len, retained.as_ref())
             {
-                // Re-arm only the dirty runs: a page outside them read clean,
-                // so it was never accessed and is still armed - see the
-                // untouched branch above. The dirty pages are exactly the
-                // ones an access may have disarmed.
+                // The dirty runs were armed before the re-read
+                // read them; a page outside them read clean, so
+                // it was never accessed and is still armed - see
+                // the untouched branch above.
                 match current {
                     Reread::Unchanged(p) => {
                         self.restamp_runs(ctx, addr, len, &runs);
@@ -362,6 +365,10 @@ impl TextureSnapshots {
                     }
                 }
             }
+            // Whole-range establishment follows: arm before it
+            // compares or reads.
+            self.arm_range(ctx, addr, len);
+            establishment_armed = true;
             // Timed and COUNTED separately (see `Phase::DrawTextureCompare`): this is a
             // memcmp of the whole texture, and it is charged to the snapshot phase while
             // moving no bytes through `note_bytes` - so the phase reported "0.0 MB/frame"
@@ -412,6 +419,10 @@ impl TextureSnapshots {
         // exactly the volume that needs a counter.
         // Straight into an `Arc` - see `read_bytes_arc` for the pass this saves on a path
         // that, on the browser, copies whole textures across the guest boundary every scene.
+        if !establishment_armed {
+            // Fresh establishment read: arm before it.
+            self.arm_range(ctx, addr, len);
+        }
         let raw = ctx.read_bytes_arc(addr, len);
         if retained.is_some() {
             crate::perf::note_bytes(crate::perf::Phase::DrawTextureCompare, raw.len());
@@ -555,6 +566,12 @@ impl TextureSnapshots {
             // answer is the retained buffer.
             return Some((Reread::Unchanged(retained.clone()), runs));
         }
+        // Arm the dirty runs before reading them: the pages
+        // outside them are still armed, and a store racing
+        // this re-read must stamp whichever page it lands on.
+        for &(start, end) in &runs {
+            self.arm_range(ctx, addr + start as u32, end - start);
+        }
         if inplace_compare() {
             let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
             if let Some(live) = ctx.borrow_bytes(addr, len) {
@@ -602,10 +619,33 @@ impl TextureSnapshots {
         ))
     }
 
-    pub(super) fn restamp(&mut self, ctx: &GuestCtx, addr: u32, len: usize) {
+    /// Arm store trapping over `[addr, addr + len)` BEFORE
+    /// reading the bytes a stamp will certify.
+    ///
+    /// The stamp recorded after an establishment says no store
+    /// landed since the bytes were read, and arming only after
+    /// the read cannot say that once guest threads run
+    /// concurrently: a store landing between the read and the
+    /// arm reaches an unprotected page direct, stamps nothing,
+    /// and every later proof calls the stale bytes clean. Armed
+    /// first, the same store traps and stamps its page at or
+    /// after the scene stamp, so the next proof re-reads; a
+    /// store before the arm is in the bytes the read returns.
+    /// Under the baton no store can land either way, so this
+    /// only moves the arm the establishment already paid for.
+    fn arm_range(&self, ctx: &GuestCtx, addr: u32, len: usize) {
+        if self.scene_stamp != 0 {
+            ctx.protect_range(addr, len);
+        }
+    }
+
+    /// Record the scene stamp for an establishment whose
+    /// range was armed before it read - see [`Self::arm_range`].
+    /// Recording never arms: an arm here would be after the
+    /// read it certifies.
+    pub(super) fn restamp(&mut self, _ctx: &GuestCtx, addr: u32, len: usize) {
         if self.scene_stamp != 0 {
             self.stamps.insert((addr, len), self.scene_stamp);
-            ctx.protect_range(addr, len);
         }
     }
 
@@ -617,15 +657,11 @@ impl TextureSnapshots {
         }
     }
 
-    /// [`Self::restamp`] re-arming only `runs` (relative to `addr`): the
-    /// pages a dirty re-read found written, and so the only ones an
-    /// access may have disarmed.
-    fn restamp_runs(&mut self, ctx: &GuestCtx, addr: u32, len: usize, runs: &[(usize, usize)]) {
+    /// [`Self::restamp`] for a dirty re-read, whose runs were
+    /// armed before it read them.
+    fn restamp_runs(&mut self, _ctx: &GuestCtx, addr: u32, len: usize, _runs: &[(usize, usize)]) {
         if self.scene_stamp != 0 {
             self.stamps.insert((addr, len), self.scene_stamp);
-            for &(start, end) in runs {
-                ctx.protect_range(addr + start as u32, end - start);
-            }
         }
     }
 
@@ -1154,6 +1190,8 @@ impl TextureSnapshots {
             }
             return bytes.clone();
         }
+        // Establishment follows: arm before it reads.
+        self.arm_range(ctx, addr, len);
         // Compared in place first - see the same step in `get_or_read_vertices`.
         if inplace_compare()
             && let Some((held, st)) = self.window_entries.get_mut(&key)
@@ -1162,7 +1200,6 @@ impl TextureSnapshots {
             && bytes_eq(live, held)
         {
             *st = self.scene_stamp;
-            ctx.protect_range(addr, len);
             crate::perf::note_hit(phases.1);
             if count_hit_bytes {
                 crate::perf::note_bytes(phases.1, len);
@@ -1176,7 +1213,6 @@ impl TextureSnapshots {
         if let Some((held, st)) = self.window_entries.get_mut(&key) {
             if bytes_eq(&raw, held) {
                 *st = stamp;
-                ctx.protect_range(addr, len);
                 if count_hit_bytes {
                     // Proven by the compare after the read: the
                     // allocation is saved, the copy was not, so
@@ -1187,7 +1223,6 @@ impl TextureSnapshots {
             }
             *held = raw.clone();
             *st = stamp;
-            ctx.protect_range(addr, len);
             return raw;
         }
         // Bounded by the vertex budget, shed whole: windows are kilobytes and a clear costs
@@ -1198,7 +1233,6 @@ impl TextureSnapshots {
         }
         self.window_bytes += len;
         self.window_entries.insert(key, (raw.clone(), stamp));
-        ctx.protect_range(addr, len);
         raw
     }
 
@@ -1352,7 +1386,7 @@ impl TextureSnapshots {
     /// dirty map there is no proof to offer later.
     pub(super) fn gather_memo_file(
         &mut self,
-        ctx: &GuestCtx,
+        _ctx: &GuestCtx,
         key: GatherKey, gather: Option<Arc<[u32]>>, result: Arc<[u8]>,
     ) {
         if self.scene_stamp == 0 {
@@ -1376,10 +1410,8 @@ impl TextureSnapshots {
                 self.gather_memo_bytes = self.gather_memo_bytes.saturating_sub(n);
             }
         }
+        // The spans were armed before the gather read them.
         let stamp = self.scene_stamp;
-        for &(a, l, _, _) in &key.spans {
-            ctx.protect_range(a, l);
-        }
         let stamps = key
             .spans
             .iter()
@@ -1516,6 +1548,9 @@ impl TextureSnapshots {
                 crate::perf::note_bytes(crate::perf::Phase::DrawVertices, hit.len());
                 return hit;
             }
+            for &(a, l, _, _) in &key.spans {
+                self.arm_range(ctx, a, l);
+            }
             let vertices =
                 self.gather_rows_into_scratch(ctx, streams, bound_streams, layout, stride, gather);
             crate::perf::note_bytes(crate::perf::Phase::DrawVertices, vertices.len());
@@ -1558,6 +1593,9 @@ impl TextureSnapshots {
             self.gather_key_scratch = key;
             crate::perf::note_bytes(crate::perf::Phase::DrawVertices, hit.len());
             return hit;
+        }
+        for &(a, l, _, _) in &key.spans {
+            self.arm_range(ctx, a, l);
         }
         let vertices = self.gather_into_scratch(
             ctx,
@@ -1692,6 +1730,7 @@ impl TextureSnapshots {
         // as the reads happen so the memo can never claim a range it did not actually read.
         let stamp = self.scene_stamp;
         let mut stamps: Vec<(u32, usize, u8)> = vec![(index_addr, wrap * index_elem, stamp)];
+        self.arm_range(ctx, index_addr, wrap * index_elem);
         let raw = crate::perf::time(crate::perf::Phase::DrawIndices, || {
             ctx.read_bytes(index_addr, wrap * index_elem)
         });
@@ -1752,6 +1791,7 @@ impl TextureSnapshots {
             };
             if st.stride == 0 {
                 stamps.push((buf, row_len, stamp));
+                self.arm_range(ctx, buf, row_len);
                 let src = ctx.read_bytes(buf, row_len);
                 for dst in vertices.chunks_exact_mut(stride_us) {
                     put(dst, &src);
@@ -1759,6 +1799,7 @@ impl TextureSnapshots {
             } else if st.per_instance {
                 let want = (instances - 1) * src_step + row_len;
                 stamps.push((buf, want, stamp));
+                self.arm_range(ctx, buf, want);
                 let src = ctx.read_bytes(buf, want);
                 for (r, dst) in vertices.chunks_exact_mut(stride_us).enumerate() {
                     let k = r / per;
@@ -1768,6 +1809,7 @@ impl TextureSnapshots {
                 let at = buf.wrapping_add(min.wrapping_mul(st.stride));
                 let want = (per - 1) * src_step + row_len;
                 stamps.push((at, want, stamp));
+                self.arm_range(ctx, at, want);
                 let src = ctx.read_bytes(at, want);
                 for (r, dst) in vertices.chunks_exact_mut(stride_us).enumerate() {
                     let v = r % per;
@@ -1825,9 +1867,7 @@ impl TextureSnapshots {
                     self.instanced_memo_bytes = self.instanced_memo_bytes.saturating_sub(c);
                 }
             }
-            for &(a, l, _) in &stamps {
-                ctx.protect_range(a, l);
-            }
+            // The spans were armed before the expansion read them.
             let prev = self.instanced_memo.insert(
                 key.clone(),
                 InstancedMemo {
@@ -2226,6 +2266,8 @@ impl TextureSnapshots {
                 return p.clone();
             }
         }
+        // Establishment follows: arm before it reads.
+        self.arm_range(ctx, addr, len);
         // COMPARED IN PLACE FIRST, where the memory can lend its bytes (the browser's
         // in-module region, the native engine). A dirty page is very often rewritten with the
         // SAME bytes (a static mesh rebuilt every frame), and the path below allocated and
@@ -2392,6 +2434,7 @@ impl TextureSnapshots {
         self.index_used.insert(key, self.frame_seq);
         // NO once-a-scene shortcut, for the reason `vertex_entries` gives: an index buffer is
         // geometry, and write-then-draw inside one scene is how dynamic meshes work.
+        let mut establishment_armed = false;
         if let Some(v) = self.index_entries.get(&key) {
             let clean = match self.index_stamps.get(&key) {
                 Some(&s) => ctx.dirty_since(addr, len, s) == Some(false),
@@ -2400,6 +2443,9 @@ impl TextureSnapshots {
             if clean {
                 return v.clone();
             }
+            // Establishment follows: arm before it reads.
+            self.arm_range(ctx, addr, len);
+            establishment_armed = true;
             // No dirty stamps on this engine: prove unchanged in place instead of
             // copying, scanning and rebasing again. The cached bytes are rebased
             // (or compacted through `gather`), so compare through that transform;
@@ -2422,10 +2468,13 @@ impl TextureSnapshots {
             if unchanged {
                 if self.scene_stamp != 0 {
                     self.index_stamps.insert(key, self.scene_stamp);
-                    ctx.protect_range(addr, len);
                 }
                 return v.clone();
             }
+        }
+        if !establishment_armed {
+            // Fresh establishment read: arm before it.
+            self.arm_range(ctx, addr, len);
         }
         let mut raw = crate::perf::time(crate::perf::Phase::DrawIndices, || {
             ctx.read_bytes(addr, len)
@@ -2502,7 +2551,6 @@ impl TextureSnapshots {
         self.index_bytes += value.held_bytes();
         if self.scene_stamp != 0 {
             self.index_stamps.insert(key, self.scene_stamp);
-            ctx.protect_range(addr, len);
         }
         value
     }
@@ -2542,10 +2590,9 @@ impl TextureSnapshots {
     }
 
     /// Record that a vertex snapshot's bytes are current as of this scene. See [`Self::restamp`].
-    pub(super) fn stamp_vertices(&mut self, ctx: &GuestCtx, addr: u32, len: usize) {
+    pub(super) fn stamp_vertices(&mut self, _ctx: &GuestCtx, addr: u32, len: usize) {
         if self.scene_stamp != 0 {
             self.vertex_stamps.insert((addr, len), self.scene_stamp);
-            ctx.protect_range(addr, len);
         }
     }
 

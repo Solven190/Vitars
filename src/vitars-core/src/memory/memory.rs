@@ -364,10 +364,13 @@ pub trait GuestMemory {
     fn note_stack_range(&self, off: usize, len: usize);
 
     /// Watch rebased `[off, off + len)` for guest stores from now
-    /// on: the caller has just proved the bytes current and
-    /// recorded the epoch, and the next `dirty_since` answer
-    /// must account for every store the guest makes after this
-    /// call. A backing whose stores stamp themselves as they go
+    /// on: the next `dirty_since` answer must account for every
+    /// store the guest makes after this call. A caller that
+    /// will record a stamp against bytes it is about to read
+    /// arms BEFORE the read, so a store racing the read stamps
+    /// its page instead of landing direct on an unprotected
+    /// page and leaving the recorded stamp proving stale bytes
+    /// clean. A backing whose stores stamp themselves as they go
     /// needs nothing here; one whose guest stores bypass its
     /// callbacks (a JIT page table) arms its trap here. The
     /// default does nothing, which is exact only for the first
