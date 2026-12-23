@@ -553,6 +553,15 @@ pub trait ImportDispatch {
         None
     }
 
+    /// The guest address of the fallback SA bank the fast
+    /// `sceGxmSetUniformDataF` records into, or 0 for none. The
+    /// bank is placed before the guest runs and never moves, so
+    /// the engine caches a nonzero address for the run; a host
+    /// with no bank answers 0 and the call falls back whole.
+    fn sa_bank(&self) -> u32 {
+        0
+    }
+
     // preemptive scheduler hooks (default no-ops)
     //
     // The single-worker `Vm`/`Scheduler` never call these; only the preemptive
@@ -983,6 +992,10 @@ impl ImportDispatch for VitaEnv {
 
     fn fast_clock_us(&self) -> Option<u64> {
         self.state.fast_clock_us()
+    }
+
+    fn sa_bank(&self) -> u32 {
+        self.state.sa_bank()
     }
 
     fn set_thread_exit(&mut self, thid: i32, code: u32) {
@@ -1450,6 +1463,10 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn fast_clock_us(&self) -> Option<u64> {
         self.borrow().fast_clock_us()
+    }
+
+    fn sa_bank(&self) -> u32 {
+        self.borrow().sa_bank()
     }
 
     fn set_current_thread(&mut self, thid: i32) {

@@ -1657,11 +1657,15 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 handles.push(handle);
             }
         }
-        {
+        let sa_bank = {
             let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
             host.set_current_thread(thid);
             host.thread_entry_starting(thid, last);
-        }
+            // The SA bank is placed before the guest runs and
+            // never moves, so a thread starts with it cached
+            // rather than crossing once to learn it.
+            host.sa_bank()
+        };
         let spawns = self.shared.spawn_count.fetch_add(1, Ordering::Relaxed) + 1;
         if spawns <= BREADCRUMB_LIMIT || (spawns <= 1024 && spawns.is_power_of_two()) {
             tracing::info!(
@@ -1690,6 +1694,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             tls_base_cache: None,
             gxm_context_cache: None,
             clock_cache: None,
+            sa_bank_cache: Some(sa_bank),
         })
     }
 }
@@ -1777,6 +1782,13 @@ pub struct DynarmicThread<H> {
     /// runs, so between those points the cache is the exact answer
     /// the handler would give (see `FastImport::ClockWide`).
     clock_cache: Option<u64>,
+    /// The fallback SA bank address the host reported, for the
+    /// fast uniform copy. Seeded at spawn and refreshed after
+    /// every host-path dispatch, and deliberately NOT dropped at
+    /// a resume boundary: the bank is placed before the guest
+    /// runs and never moves, so no other thread can change it
+    /// while this one is not running.
+    sa_bank_cache: Option<u32>,
 }
 
 struct CallFrame {
@@ -1869,6 +1881,7 @@ struct ImportDispatcher<'a, H> {
     tls_base_cache: &'a mut Option<u32>,
     gxm_context_cache: &'a mut Option<u32>,
     clock_cache: &'a mut Option<u64>,
+    sa_bank_cache: &'a mut Option<u32>,
 }
 
 /// The thread-id cache after one host-path dispatch: a thread-id
@@ -1978,29 +1991,36 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                 *self.tls_base_cache,
                 *self.gxm_context_cache,
                 *self.clock_cache,
+                *self.sa_bank_cache,
                 self.thid,
             )
             && !plan.writes[..plan.write_count].iter().any(|&(addr, _)| {
                 fast_imports::store_offset(addr, self.shared.base, mem_bytes.len()).is_some()
                     && touches_code_page(&self.shared.code_pages, self.shared.base, addr, 4)
             })
+            && !plan.copies[..plan.copy_count].iter().any(|copy| {
+                touches_code_page(
+                    &self.shared.code_pages,
+                    self.shared.base,
+                    copy.dst,
+                    copy.len as usize,
+                )
+            })
         {
-            // One registered landing for the plan's writes:
-            // stamp before bytes, as a host write does, so a
-            // proving worker cannot scan clean over bytes that
-            // have already changed. A zero-write plan lands no
-            // bytes and stamps no pages, so it registers no
-            // landing at all.
-            let guard = (plan.write_count > 0).then(|| self.shared.dirty.begin_stamp());
-            for &(addr, value) in &plan.writes[..plan.write_count] {
-                if let Some(off) =
-                    fast_imports::store_offset(addr, self.shared.base, mem_bytes.len())
-                {
+            // One registered landing for the plan's copies and
+            // writes: stamp before bytes, as a host write does,
+            // so a proving worker cannot scan clean over bytes
+            // that have already changed. A plan landing no bytes
+            // stamps no pages, so it registers no landing at all.
+            let guard = plan.lands_bytes().then(|| self.shared.dirty.begin_stamp());
+            {
+                let dirty = &self.shared.dirty;
+                let mut stamp = |off: usize, len: usize| {
                     if let Some(guard) = &guard {
-                        self.shared.dirty.stamp_range_held(guard, off, 4);
+                        dirty.stamp_range_held(guard, off, len);
                     }
-                    mem_bytes[off..off + 4].copy_from_slice(&value.to_le_bytes());
-                }
+                };
+                fast_imports::apply(&plan, mem_bytes, self.shared.base, &mut stamp);
             }
             drop(guard);
             regs[0] = plan.ret;
@@ -2026,6 +2046,7 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             let outcome = host.dispatch(index, &mut regs, &mut vfp, &mut slice, self.shared.base);
             *self.gxm_context_cache = Some(host.gxm_context());
             *self.clock_cache = host.fast_clock_us();
+            *self.sa_bank_cache = Some(host.sa_bank());
             // Before the guest runs again: blocks covering anything
             // the service wrote into a code page are stale.
             self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
@@ -2078,6 +2099,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             tls_base_cache: &mut self.tls_base_cache,
             gxm_context_cache: &mut self.gxm_context_cache,
             clock_cache: &mut self.clock_cache,
+            sa_bank_cache: &mut self.sa_bank_cache,
         }
     }
 
@@ -2170,6 +2192,8 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
         // the clock cache goes with the others, and the first clock
         // read of the resume crosses to refill it.
         self.clock_cache = None;
+        // The SA bank cache stays: the bank never moves, so a
+        // resume boundary cannot stale it (see the field).
         // Context switch: drop any load-exclusive record, exactly
         // as the old engine's per-resume monitor clear. Exits inside
         // the resume (imports, guest calls, hints that continue) do
@@ -2269,6 +2293,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         tls_base_cache: &mut self.tls_base_cache,
                         gxm_context_cache: &mut self.gxm_context_cache,
                         clock_cache: &mut self.clock_cache,
+                        sa_bank_cache: &mut self.sa_bank_cache,
                     };
                     let mut handler = |imm: u32,
                                        state: &mut CpuState,
@@ -3212,6 +3237,7 @@ mod coherence_tests {
         let mut tls_cache = None;
         let mut gxm_cache = None;
         let mut clock_cache = None;
+        let mut sa_bank_cache = None;
         let mut logged = false;
         let mut last_import = None;
         let mut mem = vec![0u8; 0x1_0000];
@@ -3226,6 +3252,7 @@ mod coherence_tests {
                 tls_base_cache: tls_cache,
                 gxm_context_cache: &mut gxm_cache,
                 clock_cache: &mut clock_cache,
+                sa_bank_cache: &mut sa_bank_cache,
             };
             let mut state = CpuState::default();
             state.regs[0] = if index == 3 { 3 } else { BASE + 0x100 };

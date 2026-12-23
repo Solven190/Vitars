@@ -95,13 +95,36 @@
 //! resume boundary or a non-Continue outcome. Uncached, or a key
 //! past `TLS_KEY_MAX`, it falls back whole.
 //!
+//! # Bulk copies
+//! `sceGxmSetUniformDataF` and the precomputed-state binds move
+//! guest-sized runs, so their plans carry bounded copy descriptors
+//! ([`FastCopy`]) instead of word writes. The dispatcher executes
+//! the descriptors in order, then the word writes, stamping each
+//! destination range before its bytes land and falling back whole
+//! when a destination touches a code page. Each descriptor
+//! snapshots its source before writing, so a source overlapping
+//! its destination copies the bytes as they stood - the handlers'
+//! own snapshot rule. The doubtful shapes fall back whole: a
+//! precomputed bind naming any context but the adopted one (a
+//! deferred context above all, which dispatch swaps in), an
+//! uninitialised state, an F16 uniform (its packed halves are a
+//! read-modify-write, not a copy), the uniform watch armed, a
+//! component count over [`MAX_UNIFORM_COMPONENTS`], and any
+//! source or destination range not wholly inside guest memory.
+//! The uniform form also records into the fallback SA bank, whose
+//! address the engine caches from the host: the bank is placed
+//! before the guest runs and never moves, so a nonzero cached
+//! address stays exact across resumes; uncached or zero, the
+//! handler allocates it. Diagnostic loss beyond phase A's: the
+//! fragment bind's texture-write counters are host bookkeeping
+//! the fast form skips, as the texture binds' are.
+//!
 //! # Return-zero annotations
 //! The user markers and the validation toggle change nothing and
 //! write nothing; their handlers are a bare `ret(0)`, so the fast
 //! form is that return alone.
 //!
 //! # Deliberately absent
-//! - `sceGxmSetUniformDataF`: a guest-sized copy plus the SA-bank record.
 //! - `sceGxmSetVisibilityBuffer` and the back-visibility-test setters:
 //!   their state lives on the host, not in the context block.
 //! - Anything that can block, wake, flip or call back into the guest.
@@ -114,6 +137,7 @@
 
 use super::gxmctx::{self, off};
 use super::gxmprog;
+use super::gxmstate;
 use crate::nid::{
     display as dn, gxm as g, libkernel as lk, lwsync as lw, processmgr as pm, services as sv,
     sync as sy,
@@ -193,6 +217,16 @@ pub enum FastImport {
     RtcTickWide,
     /// `sceRtcGetTickResolution`: the constant both hosts answer.
     RtcTickResolution,
+    /// `sceGxmSetUniformDataF`: copy the source components into
+    /// the named buffer at the parameter's register offset, and
+    /// record the same run into the fallback SA bank. See the
+    /// module docs for the fallback shapes.
+    UniformDataF,
+    /// `sceGxmSetPrecomputed{Vertex,Fragment}State`: apply the
+    /// state's carried texture slots, uniform-buffer table and
+    /// default-uniform record to the adopted context. See the
+    /// module docs for the fallback shapes.
+    PrecomputedState { vertex: bool },
 }
 
 /// Every fast import, by function NID. Function NIDs are globally
@@ -437,6 +471,16 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
         g::SET_FRAGMENT_DEFAULT_UNIFORM_BUFFER,
         FastImport::SetDefaultUniform { vertex: false },
     ),
+    // Bulk copies (see the module docs).
+    (g::SET_UNIFORM_DATA_F, FastImport::UniformDataF),
+    (
+        g::SET_PRECOMPUTED_VERTEX_STATE,
+        FastImport::PrecomputedState { vertex: true },
+    ),
+    (
+        g::SET_PRECOMPUTED_FRAGMENT_STATE,
+        FastImport::PrecomputedState { vertex: false },
+    ),
     // Lightweight mutexes, every spelling the dispatch routes to
     // the same handler except the callback-processing `_CB` lock.
     (lw::LOCK_LW_MUTEX, FastImport::LwMutex { lock: true }),
@@ -466,7 +510,10 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
     // Vcount and the RTC tick family: the same cached clock.
     (dn::GET_VCOUNT, FastImport::Vcount),
     (sv::RTC_GET_CURRENT_TICK, FastImport::RtcTickStore),
-    (sv::RTC_GET_CURRENT_TICK_UNDERSCORE, FastImport::RtcTickStore),
+    (
+        sv::RTC_GET_CURRENT_TICK_UNDERSCORE,
+        FastImport::RtcTickStore,
+    ),
     (sv::RTC_GET_CURRENT_NETWORK_TICK, FastImport::RtcTickStore),
     (
         sv::RTC_GET_CURRENT_NETWORK_TICK_UNDERSCORE,
@@ -484,19 +531,195 @@ pub fn fast_import(func_nid: u32) -> Option<FastImport> {
         .map(|&(_, spec)| spec)
 }
 
-/// What a fast import does, before anything is written: the guest word
-/// stores in handler order, the r0 return value and, for the wide
-/// clock spellings alone, the r1 high word. Planning first is
-/// what lets the engine fall back whole - before any store lands - when
-/// a store would touch a code page.
+/// The most components one fast `sceGxmSetUniformDataF` copies.
+/// A matrix is 16 and a bone palette a few hundred; past this the
+/// host handler's own copy is the bounded one and the call falls
+/// back whole rather than carrying an unbounded descriptor.
+pub const MAX_UNIFORM_COMPONENTS: u32 = 1024;
+
+/// One bounded bulk copy in a [`FastPlan`]: `len` bytes from `src`
+/// to `dst`, in the shape `kind` names. Every range a plan carries
+/// was checked wholly inside guest memory at plan time; the
+/// dispatcher still refuses the whole plan when a destination
+/// touches a code page, before any byte lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastCopy {
+    pub src: u32,
+    pub dst: u32,
+    pub len: u32,
+    pub kind: FastCopyKind,
+}
+
+/// How a [`FastCopy`]'s source lands. Each shape snapshots its
+/// source before writing, so overlap copies the old bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FastCopyKind {
+    /// The source bytes verbatim.
+    Bytes,
+    /// Zeros; `src` is ignored. The fragment bind's table over a
+    /// state with no arrays block.
+    Zero,
+    /// Each nonzero source word; a zero word leaves its
+    /// destination standing. The vertex bind's uniform-buffer
+    /// table, whose zeros are this engine's fill, not an unbind.
+    NonzeroWords,
+    /// Each texture slot (one [`gxmctx::TEXTURE_STRIDE`] run)
+    /// whose first word is nonzero; an empty slot leaves its
+    /// destination standing, for the same unwritten-zero reason.
+    CarriedSlots,
+    /// The destination word raised to at least the carried
+    /// value, read at execution time: the SA bank's high-water
+    /// mark, which the handler reads after its copies land.
+    RaiseWord(u32),
+}
+
+impl FastCopy {
+    const EMPTY: Self = Self {
+        src: 0,
+        dst: 0,
+        len: 0,
+        kind: FastCopyKind::Bytes,
+    };
+}
+
+/// What a fast import does, before anything is written: the bulk
+/// copies in handler order, then the guest word stores, the r0
+/// return value and, for the wide clock spellings alone, the r1
+/// high word. Planning first is what lets the engine fall back
+/// whole - before any store lands - when a store would touch a
+/// code page. Copies run before the word writes because the
+/// forms mixing both (the precomputed binds) snapshot their
+/// record words at plan time and write them after their copies,
+/// as their handlers write them last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastPlan {
     pub writes: [(u32, u32); 6],
     pub write_count: usize,
+    pub copies: [FastCopy; 4],
+    pub copy_count: usize,
     pub ret: u32,
     /// The r1 write, `Some` only where the handler writes r1 (the
     /// wide clock spellings); `None` leaves the caller's r1 alone.
     pub ret_hi: Option<u32>,
+}
+
+impl FastPlan {
+    /// Whether executing the plan lands any byte: a word write,
+    /// or a copy with a nonzero length. A plan landing nothing
+    /// stamps no pages and registers no landing.
+    pub fn lands_bytes(&self) -> bool {
+        self.write_count > 0
+            || self.copies[..self.copy_count]
+                .iter()
+                .any(|copy| copy.len > 0)
+    }
+}
+
+/// Execute `plan` over `mem` (rebased by `base`): the copies in
+/// descriptor order, then the word writes under the handler's
+/// store-bounds rule. `stamp` is called with each destination
+/// range's offset and length before its bytes land - stamp
+/// before bytes, as a host write does, so a proving worker
+/// cannot scan clean over bytes that have already changed. For
+/// the skipping shapes the whole destination range is stamped:
+/// conservative, since a skipped slot's page is marked changed
+/// when it was not, and the only cost is a rescan.
+pub fn apply(plan: &FastPlan, mem: &mut [u8], base: u32, stamp: &mut impl FnMut(usize, usize)) {
+    for copy in &plan.copies[..plan.copy_count] {
+        apply_copy(copy, mem, base, stamp);
+    }
+    for &(addr, value) in &plan.writes[..plan.write_count] {
+        if let Some(off) = store_offset(addr, base, mem.len()) {
+            stamp(off, 4);
+            mem[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
+
+/// One descriptor, snapshot before write. A range outside `mem`
+/// drops the copy whole: plan time already refused those shapes,
+/// so this is the standalone caller's bounds rule, not a second
+/// gate the dispatcher relies on.
+fn apply_copy(copy: &FastCopy, mem: &mut [u8], base: u32, stamp: &mut impl FnMut(usize, usize)) {
+    let len = copy.len as usize;
+    if len == 0 {
+        return;
+    }
+    let Some(dst) = range_offset(copy.dst, base, len, mem.len()) else {
+        return;
+    };
+    match copy.kind {
+        FastCopyKind::Bytes => {
+            let Some(src) = range_offset(copy.src, base, len, mem.len()) else {
+                return;
+            };
+            stamp(dst, len);
+            // `copy_within` is the snapshot: an overlapping source
+            // copies as it stood, as the handlers' snapshot does.
+            mem.copy_within(src..src + len, dst);
+        }
+        FastCopyKind::Zero => {
+            stamp(dst, len);
+            mem[dst..dst + len].fill(0);
+        }
+        FastCopyKind::NonzeroWords | FastCopyKind::CarriedSlots => {
+            let Some(src) = range_offset(copy.src, base, len, mem.len()) else {
+                return;
+            };
+            // The whole source array, as it stands at this
+            // descriptor's turn: an earlier descriptor may have
+            // written over part of it, and the handler snapshots
+            // at the same point. Bounded by the plan shapes: a
+            // texture array is the largest at 384 bytes.
+            let mut snapshot = [0u8; gxmctx::TEXTURE_ARRAY_BYTES as usize];
+            let Some(snapshot) = snapshot.get_mut(..len) else {
+                return;
+            };
+            snapshot.copy_from_slice(&mem[src..src + len]);
+            stamp(dst, len);
+            let stride = match copy.kind {
+                FastCopyKind::NonzeroWords => 4,
+                _ => gxmctx::TEXTURE_STRIDE as usize,
+            };
+            for (i, slot) in snapshot.chunks_exact(stride).enumerate() {
+                if slot[..4] == [0; 4] {
+                    continue;
+                }
+                let at = dst + i * stride;
+                mem[at..at + stride].copy_from_slice(slot);
+            }
+        }
+        FastCopyKind::RaiseWord(value) => {
+            if len != 4 {
+                return;
+            }
+            stamp(dst, 4);
+            let old = u32::from_le_bytes(mem[dst..dst + 4].try_into().expect("4 bytes"));
+            if old < value {
+                mem[dst..dst + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Where a `len`-byte range at `addr` lands in a `mem_len` memory
+/// rebased by `base`, or `None` when it is not wholly inside.
+fn range_offset(addr: u32, base: u32, len: usize, mem_len: usize) -> Option<usize> {
+    let off = addr.checked_sub(base)? as usize;
+    (off.checked_add(len)? <= mem_len).then_some(off)
+}
+
+/// Whether the `len`-byte range at `addr` (in u64, so a wrapped
+/// guest address cannot alias back inside) is wholly inside the
+/// memory rebased by `base`.
+fn range_inside(addr: u64, len: u64, base: u32, mem_len: usize) -> bool {
+    addr >= u64::from(base) && addr + len <= u64::from(base) + mem_len as u64
+}
+
+/// Whether two byte ranges share a byte. An empty range shares
+/// nothing.
+fn ranges_overlap(a: u64, a_len: u64, b: u64, b_len: u64) -> bool {
+    a_len > 0 && b_len > 0 && a < b + b_len && b < a + a_len
 }
 
 /// Plan `spec` against the register files and guest memory (the stack
@@ -517,18 +740,79 @@ pub fn plan(
     tls_base: Option<u32>,
     gxm_context: Option<u32>,
     clock_us: Option<u64>,
+    sa_bank: Option<u32>,
+    thid: i32,
+) -> Option<FastPlan> {
+    plan_gated(
+        spec,
+        regs,
+        vfp,
+        mem,
+        base,
+        thread_id,
+        tls_base,
+        gxm_context,
+        clock_us,
+        sa_bank,
+        uniform_watch_armed(),
+        thid,
+    )
+}
+
+/// Whether the uniform watch is armed, read once: the handler's
+/// watch table has the same once-per-run lifetime, so a knob set
+/// before the run arms both and one set mid-run arms neither.
+/// The watch reports from inside the handler, so an armed watch
+/// keeps the uniform call on the host path whole.
+fn uniform_watch_armed() -> bool {
+    use std::sync::OnceLock;
+    static ARMED: OnceLock<bool> = OnceLock::new();
+    *ARMED.get_or_init(|| {
+        crate::knobs::var("VITARS_UNIFORM_WATCH")
+            .map(|value| value.split(',').any(|token| !token.trim().is_empty()))
+            .unwrap_or(false)
+    })
+}
+
+/// [`plan`] with the uniform-watch gate spelled out, so the gate
+/// test does not depend on the process environment or on which
+/// test ran first.
+#[allow(clippy::too_many_arguments)]
+fn plan_gated(
+    spec: FastImport,
+    regs: &[u32; REG_COUNT],
+    vfp: &[u32; VFP_ARG_COUNT],
+    mem: &[u8],
+    base: u32,
+    thread_id: Option<u32>,
+    tls_base: Option<u32>,
+    gxm_context: Option<u32>,
+    clock_us: Option<u64>,
+    sa_bank: Option<u32>,
+    uniform_watch: bool,
     thid: i32,
 ) -> Option<FastPlan> {
     let context = regs[0];
     let mut out = FastPlan {
         writes: [(0, 0); 6],
         write_count: 0,
+        copies: [FastCopy::EMPTY; 4],
+        copy_count: 0,
         ret: 0,
         ret_hi: None,
     };
     let mut push = |addr: u32, value: u32| {
         out.writes[out.write_count] = (addr, value);
         out.write_count += 1;
+    };
+    let mut push_copy = |src: u32, dst: u32, len: u32, kind: FastCopyKind| {
+        out.copies[out.copy_count] = FastCopy {
+            src,
+            dst,
+            len,
+            kind,
+        };
+        out.copy_count += 1;
     };
     match spec {
         FastImport::Scalar { offset } => push(context.wrapping_add(offset), regs[1]),
@@ -608,8 +892,7 @@ pub fn plan(
             // memory; anything else the handler reflects, so it
             // keeps the call.
             if handle == 0
-                || word_at(mem, base, handle.wrapping_add(gxmprog::off::MAGIC))
-                    != gxmprog::MAGIC
+                || word_at(mem, base, handle.wrapping_add(gxmprog::off::MAGIC)) != gxmprog::MAGIC
             {
                 return None;
             }
@@ -716,6 +999,242 @@ pub fn plan(
             out.ret_hi = Some((tick >> 32) as u32);
         }
         FastImport::RtcTickResolution => out.ret = 1_000_000,
+        FastImport::UniformDataF => {
+            // The watch reports from inside the handler; armed,
+            // the handler runs whole.
+            if uniform_watch {
+                return None;
+            }
+            let buffer = regs[0];
+            let parameter = regs[1];
+            let component_offset = regs[2];
+            let count = regs[3];
+            if count > MAX_UNIFORM_COMPONENTS {
+                return None;
+            }
+            let source = core_arg(regs, mem, base, 4);
+            // The parameter record: its register offset at +12,
+            // its type nibble in the packed word at +4. An F16
+            // uniform packs two components per register and the
+            // handler read-modify-writes the halves, so it keeps
+            // the call; a record not wholly in guest memory is a
+            // shape the handler reads as zeros, and it keeps the
+            // call too rather than planning around the edge.
+            let param_base = if parameter == 0 {
+                0
+            } else {
+                if !range_inside(u64::from(parameter), 16, base, mem.len()) {
+                    return None;
+                }
+                if (word_at(mem, base, parameter + 4) >> 4) & 0xf == 1 {
+                    return None;
+                }
+                (word_at(mem, base, parameter + 12) as i32).max(0) as u32
+            };
+            let at = u64::from(param_base) + u64::from(component_offset);
+            let bytes = u64::from(count) * 4;
+            let dest = u64::from(buffer) + at * 4;
+            if count > 0
+                && (!range_inside(u64::from(source), bytes, base, mem.len())
+                    || !range_inside(dest, bytes, base, mem.len()))
+            {
+                return None;
+            }
+            // The SA-bank record, dropped by the handler past its
+            // register ceiling: past it there is no bank write to
+            // plan and no bank address needed. Within it, the
+            // bank must be cached and placed; uncached, the
+            // handler allocates it.
+            let end = at + u64::from(count);
+            if end <= u64::from(crate::host_calls::MAX_DEFAULT_UNIFORM_REGS) {
+                let bank = sa_bank.filter(|&bank| bank != 0)?;
+                if !range_inside(u64::from(bank), 4, base, mem.len()) {
+                    return None;
+                }
+                let bank_data =
+                    u64::from(bank) + u64::from(crate::host_calls::SA_BANK_DATA) + at * 4;
+                if count > 0 && !range_inside(bank_data, bytes, base, mem.len()) {
+                    return None;
+                }
+                // The bank copy runs before the buffer copy, so
+                // the source it reads is still the guest's; that
+                // order is unobservable unless the bank run
+                // overlaps the source or the buffer run, and those
+                // two shapes keep the handler, whose snapshot
+                // settles them. Source overlapping the BUFFER run
+                // is the snapshot descriptor's own case and plans.
+                if ranges_overlap(u64::from(source), bytes, bank_data, bytes)
+                    || ranges_overlap(dest, bytes, bank_data, bytes)
+                {
+                    return None;
+                }
+                if count > 0 {
+                    push_copy(source, bank_data as u32, bytes as u32, FastCopyKind::Bytes);
+                    push_copy(source, dest as u32, bytes as u32, FastCopyKind::Bytes);
+                }
+                push_copy(0, bank, 4, FastCopyKind::RaiseWord(end as u32));
+            } else if count > 0 {
+                push_copy(source, dest as u32, bytes as u32, FastCopyKind::Bytes);
+            }
+        }
+        FastImport::PrecomputedState { vertex } => {
+            // The adopted context or nothing: a deferred context
+            // named in r0 is swapped in by dispatch and written
+            // instead, and no adopted context is the handlers'
+            // report. Either shape keeps the handler whole.
+            let adopted = adopted_context(gxm_context, context)?;
+            let state = regs[1];
+            if state == 0
+                || !range_inside(
+                    u64::from(state),
+                    u64::from(gxmstate::off::BYTES),
+                    base,
+                    mem.len(),
+                )
+            {
+                return None;
+            }
+            // An uninitialised state - no stage magic - keeps the
+            // handler: the vertex bind clears the record there
+            // and the fragment bind returns untouched, and neither
+            // is a copy this plan spells.
+            let magic = if vertex {
+                gxmstate::MAGIC_VERTEX
+            } else {
+                gxmstate::MAGIC_FRAGMENT
+            };
+            if word_at(mem, base, state + gxmstate::off::MAGIC) != magic {
+                return None;
+            }
+            let block = word_at(mem, base, state + gxmstate::off::BLOCK);
+            let block_bytes = if vertex {
+                gxmstate::VERTEX_BLOCK_BYTES
+            } else {
+                gxmstate::FRAGMENT_BLOCK_BYTES
+            };
+            if block != 0
+                && !range_inside(u64::from(block), u64::from(block_bytes), base, mem.len())
+            {
+                return None;
+            }
+            let table_off = if vertex {
+                off::VERTEX_UNIFORM_BUFFERS
+            } else {
+                off::FRAGMENT_UNIFORM_BUFFERS
+            };
+            let textures_off = if vertex {
+                off::VERTEX_TEXTURES
+            } else {
+                off::TEXTURES
+            };
+            let record_off = if vertex {
+                off::VERTEX_UNIFORM
+            } else {
+                off::FRAGMENT_UNIFORM
+            };
+            let table_bytes = gxmctx::MAX_UNIFORM_BUFFERS as u32 * 4;
+            // Every destination range wholly inside guest memory,
+            // or the handler's dropped-store edge keeps the call.
+            for (offset, len) in [
+                (table_off, table_bytes),
+                (textures_off, gxmctx::TEXTURE_ARRAY_BYTES),
+                (record_off, gxmctx::uniform_record::BYTES),
+            ] {
+                if !range_inside(
+                    u64::from(adopted) + u64::from(offset),
+                    u64::from(len),
+                    base,
+                    mem.len(),
+                ) {
+                    return None;
+                }
+            }
+            if vertex {
+                if block != 0 {
+                    push_copy(
+                        block,
+                        adopted + table_off,
+                        table_bytes,
+                        FastCopyKind::NonzeroWords,
+                    );
+                    push_copy(
+                        block + gxmstate::VERTEX_BLOCK_TEXTURES,
+                        adopted + textures_off,
+                        gxmctx::TEXTURE_ARRAY_BYTES,
+                        FastCopyKind::CarriedSlots,
+                    );
+                }
+                // The record words are read here and written
+                // after the copies, the handler's own order: it
+                // reads buf/size/header before its copies land.
+                let record = adopted + record_off;
+                push(record, word_at(mem, base, state + gxmstate::off::BUF));
+                push(record + 4, word_at(mem, base, state + gxmstate::off::SIZE));
+                push(
+                    record + 8,
+                    word_at(mem, base, state + gxmstate::off::HEADER),
+                );
+            } else {
+                if !range_inside(
+                    u64::from(adopted) + u64::from(off::FRAGMENT_PROGRAM),
+                    4,
+                    base,
+                    mem.len(),
+                ) {
+                    return None;
+                }
+                if block != 0 {
+                    push_copy(
+                        block,
+                        adopted + textures_off,
+                        gxmctx::TEXTURE_ARRAY_BYTES,
+                        FastCopyKind::CarriedSlots,
+                    );
+                    push_copy(
+                        block + gxmstate::FRAGMENT_BLOCK_UNIFORM_BUFFERS,
+                        adopted + table_off,
+                        table_bytes,
+                        FastCopyKind::Bytes,
+                    );
+                } else {
+                    // No block: no slot copies, and the table
+                    // lands as the zeros the handler writes.
+                    push_copy(0, adopted + table_off, table_bytes, FastCopyKind::Zero);
+                }
+                // The program handle and the record words are
+                // written after the copies, as the handler writes
+                // them, but read here: the handler reads them
+                // after its copies land, so a copy destination
+                // overlapping the state struct would change what
+                // it reads. That shape keeps the handler whole.
+                for (offset, len) in [
+                    (textures_off, gxmctx::TEXTURE_ARRAY_BYTES),
+                    (table_off, table_bytes),
+                    (off::FRAGMENT_PROGRAM, 4),
+                    (record_off, gxmctx::uniform_record::BYTES),
+                ] {
+                    if ranges_overlap(
+                        u64::from(state),
+                        u64::from(gxmstate::off::BYTES),
+                        u64::from(adopted) + u64::from(offset),
+                        u64::from(len),
+                    ) {
+                        return None;
+                    }
+                }
+                push(
+                    adopted + off::FRAGMENT_PROGRAM,
+                    word_at(mem, base, state + gxmstate::off::HANDLE),
+                );
+                let record = adopted + record_off;
+                push(record, word_at(mem, base, state + gxmstate::off::BUF));
+                push(record + 4, word_at(mem, base, state + gxmstate::off::SIZE));
+                push(
+                    record + 8,
+                    word_at(mem, base, state + gxmstate::off::HEADER),
+                );
+            }
+        }
     }
     Some(out)
 }
@@ -794,6 +1313,20 @@ mod tests {
     /// seeded current thread (0x1234) one level deep.
     const LW_FREE: u32 = BASE + 0x1000;
     const LW_HELD: u32 = BASE + 0x1020;
+    /// Bulk-copy fixtures: the SA bank the host places at
+    /// `SA_BANK` (see `host_path`), a parameter record at
+    /// register 4, 64 source components, the uniform buffer they
+    /// land in, and one initialised state per stage, each
+    /// carrying two texture slots and two table entries over a
+    /// zeroed arrays block.
+    const SA_BANK: u32 = BASE + 0x3000;
+    const PARAM: u32 = BASE + 0x0a00;
+    const SOURCE: u32 = BASE + 0x0c00;
+    const UNIFORM_BUF: u32 = BASE + 0x0e00;
+    const VSTATE: u32 = BASE + 0x4000;
+    const VBLOCK: u32 = BASE + 0x4100;
+    const FSTATE: u32 = BASE + 0x4400;
+    const FBLOCK: u32 = BASE + 0x4500;
 
     /// Distinctive register/VFP/stack contents: every argument slot a
     /// different value, the VFP file carrying bit patterns a float
@@ -830,7 +1363,10 @@ mod tests {
         // The stamped handle: 64 uniform bytes for HEADER.
         put(HANDLE + gxmprog::off::MAGIC, gxmprog::MAGIC);
         put(HANDLE + gxmprog::off::UNIFORM_SIZE, 64);
-        put(HANDLE + gxmprog::off::UNIFORM_ALLOC, gxmctx::UNIFORM_MIN_ALLOC);
+        put(
+            HANDLE + gxmprog::off::UNIFORM_ALLOC,
+            gxmctx::UNIFORM_MIN_ALLOC,
+        );
         put(HANDLE + gxmprog::off::HEADER, HEADER);
         put(CTX + off::VERTEX_PROGRAM, HANDLE);
         put(CTX + off::FRAGMENT_PROGRAM, HANDLE);
@@ -854,12 +1390,78 @@ mod tests {
             put(work + lwwork::off::COUNT, count);
             put(work + lwwork::off::WAITERS, 0);
         }
+        // The SA bank's high-water mark starts at zero, so the
+        // uniform record raises it where both paths can see it.
+        put(SA_BANK, 0);
+        // The parameter record: F32 type nibble, register 4.
+        put(PARAM, 0);
+        put(PARAM + 4, 0);
+        put(PARAM + 8, 16);
+        put(PARAM + 12, 4);
+        for i in 0..64u32 {
+            put(SOURCE + i * 4, 0x5100_0000 + i);
+        }
+        // The precomputed states. The blocks start zeroed - the
+        // unwritten fill the skipping copies must leave standing
+        // in the context - then carry two slots each.
+        for block in [VBLOCK, FBLOCK] {
+            for i in 0..gxmstate::FRAGMENT_BLOCK_BYTES / 4 {
+                put(block + i * 4, 0);
+            }
+        }
+        // Vertex table slots 2 and 5; fragment table slots 0
+        // and 3; the structs themselves.
+        put(VBLOCK + 2 * 4, 0xab00_0002);
+        put(VBLOCK + 5 * 4, 0xab00_0005);
+        put(
+            FBLOCK + gxmstate::FRAGMENT_BLOCK_UNIFORM_BUFFERS,
+            0xcd00_0000,
+        );
+        put(
+            FBLOCK + gxmstate::FRAGMENT_BLOCK_UNIFORM_BUFFERS + 3 * 4,
+            0xcd00_0003,
+        );
+        for (state, magic, block, handle) in [
+            (VSTATE, gxmstate::MAGIC_VERTEX, VBLOCK, HANDLE),
+            (FSTATE, gxmstate::MAGIC_FRAGMENT, FBLOCK, 0x7777_0001),
+        ] {
+            put(state + gxmstate::off::MAGIC, magic);
+            put(state + gxmstate::off::BLOCK, block);
+            put(state + gxmstate::off::HANDLE, handle);
+            put(state + gxmstate::off::HEADER, HEADER);
+            put(state + gxmstate::off::BUF, BASE + 0x900);
+            put(state + gxmstate::off::SIZE, 64);
+        }
+        // The carried texture slots: vertex units 1 and 4,
+        // fragment units 2 and 7.
+        let mut put_slot = |array: u32, unit: u32, addr: u32, seed: u32| {
+            let slot = array + unit * gxmctx::TEXTURE_STRIDE;
+            put(slot, addr);
+            for k in 0..4u32 {
+                put(slot + 4 + k * 4, seed + k);
+            }
+            put(slot + 20, 1);
+        };
+        put_slot(
+            VBLOCK + gxmstate::VERTEX_BLOCK_TEXTURES,
+            1,
+            TEXTURE,
+            0x1111_0000,
+        );
+        put_slot(
+            VBLOCK + gxmstate::VERTEX_BLOCK_TEXTURES,
+            4,
+            TEXTURE + 0x40,
+            0x4444_0000,
+        );
+        put_slot(FBLOCK, 2, TEXTURE, 0x2222_0000);
+        put_slot(FBLOCK, 7, TEXTURE + 0x40, 0x7777_0000);
         (regs, vfp, mem)
     }
 
     /// The argument shape each phase-B form claims, over the
     /// seeded fixtures.
-    fn seed_phase_b(regs: &mut [u32; REG_COUNT], spec: FastImport) {
+    fn seed_phase_b(regs: &mut [u32; REG_COUNT], mem: &mut [u8], spec: FastImport) {
         match spec {
             FastImport::Texture { .. } => {
                 regs[1] = 3;
@@ -872,6 +1474,21 @@ mod tests {
                 regs[0] = if lock { LW_FREE } else { LW_HELD };
                 regs[1] = 1;
             }
+            FastImport::UniformDataF => {
+                // Buffer, parameter, component offset 2 (so the
+                // run starts at register 6), 16 components, and
+                // the source pointer in the stack argument slot.
+                regs[0] = UNIFORM_BUF;
+                regs[1] = PARAM;
+                regs[2] = 2;
+                regs[3] = 16;
+                let at = (STACK - BASE) as usize;
+                mem[at..at + 4].copy_from_slice(&SOURCE.to_le_bytes());
+            }
+            FastImport::PrecomputedState { vertex } => {
+                regs[0] = CTX;
+                regs[1] = if vertex { VSTATE } else { FSTATE };
+            }
             _ => {}
         }
     }
@@ -883,11 +1500,10 @@ mod tests {
         vfp: &mut [u32; VFP_ARG_COUNT],
         mem: &mut [u8],
     ) {
-        let mut st = VitaState::new(
-            BASE,
-            MEM_LEN as u32,
-            Box::new(DeterministicWorld::default()),
-        );
+        // A region larger than the fixture memory: the heap
+        // ceiling sits a main-stack reserve below its top, and
+        // the SA bank allocation below must land, not exhaust.
+        let mut st = VitaState::new(BASE, 0x80_0000, Box::new(DeterministicWorld::default()));
         // The thread the handler reports on: what the engine's cache
         // holds after a host-path answer on this thread.
         st.set_preemptive(true);
@@ -896,6 +1512,9 @@ mod tests {
         // The adopted context the engine's cache holds: the
         // one r0 names, the only shape phase B claims.
         st.adopt_gxm_context(regs[0]);
+        // The SA bank where the engine's cache would hold it:
+        // placed before the guest runs, at the fixture address.
+        st.set_alloc_base(SA_BANK);
         let mut slice = SliceMemory(mem);
         let mut ctx = crate::host_calls::GuestCtx::new(regs, vfp, &mut slice, BASE);
         // The mutex fixtures are known to the host, as a create
@@ -924,14 +1543,11 @@ mod tests {
             Some(BASE + 0x10_0000),
             Some(regs[0]),
             Some(CLOCK_US),
+            Some(SA_BANK),
             0x1234,
         )
         .expect("seeded arguments take the fast path");
-        for &(addr, value) in &plan.writes[..plan.write_count] {
-            if let Some(off) = store_offset(addr, BASE, mem.len()) {
-                mem[off..off + 4].copy_from_slice(&value.to_le_bytes());
-            }
-        }
+        apply(&plan, mem, BASE, &mut |_, _| {});
         regs[0] = plan.ret;
         if let Some(hi) = plan.ret_hi {
             regs[1] = hi;
@@ -948,11 +1564,7 @@ mod tests {
         let (mut regs, vfp, mut mem) = seeded();
         // Room past the arena base, so the first query's
         // array allocation succeeds as it does on a title.
-        let mut st = VitaState::new(
-            BASE,
-            0x80_0000,
-            Box::new(DeterministicWorld::default()),
-        );
+        let mut st = VitaState::new(BASE, 0x80_0000, Box::new(DeterministicWorld::default()));
         st.set_preemptive(true);
         st.set_current(0x1234);
         let mut host_answer = |key: u32, regs: &mut [u32; REG_COUNT], mem: &mut [u8]| {
@@ -960,7 +1572,12 @@ mod tests {
             let mut vfp = vfp;
             let mut slice = SliceMemory(mem);
             let mut ctx = crate::host_calls::GuestCtx::new(regs, &mut vfp, &mut slice, BASE);
-            crate::vita::dispatch(crate::nid::lib::SCE_GXM, lk::GET_TLS_ADDR, &mut ctx, &mut st);
+            crate::vita::dispatch(
+                crate::nid::lib::SCE_GXM,
+                lk::GET_TLS_ADDR,
+                &mut ctx,
+                &mut st,
+            );
             regs[0]
         };
         let first = host_answer(3, &mut regs, &mut mem);
@@ -970,12 +1587,40 @@ mod tests {
         for key in [0, 3, crate::host_calls::TLS_KEY_MAX] {
             let want = host_answer(key, &mut regs, &mut mem);
             regs[0] = key;
-            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, Some(base), None, None, 0x1234)
-                .expect("cached base plans");
+            let planned = plan(
+                spec,
+                &regs,
+                &vfp,
+                &mem,
+                BASE,
+                None,
+                Some(base),
+                None,
+                None,
+                Some(SA_BANK),
+                0x1234,
+            )
+            .expect("cached base plans");
             assert_eq!(planned.ret, want, "key {key}");
             assert_eq!(planned.write_count, 0, "key {key}");
             assert_eq!(planned.ret_hi, None, "key {key}");
         }
+    }
+
+    /// Byte-for-byte memory equality, reported as the first
+    /// differing offset and the count, not two whole memories.
+    fn assert_mem_eq(a: &[u8], b: &[u8], what: &str) {
+        if a == b {
+            return;
+        }
+        let first = a.iter().zip(b).position(|(x, y)| x != y).unwrap_or(0);
+        let count = a.iter().zip(b).filter(|(x, y)| x != y).count();
+        panic!(
+            "{what}: {count} bytes differ, first at guest {:#x}: handler {:#04x} fast {:#04x}",
+            BASE + first as u32,
+            a[first],
+            b[first]
+        );
     }
 
     /// Every table entry, both paths, identical memory and registers.
@@ -997,11 +1642,15 @@ mod tests {
                 regs_a[1] = 0;
                 regs_b[1] = 0;
             }
-            seed_phase_b(&mut regs_a, spec);
-            seed_phase_b(&mut regs_b, spec);
+            seed_phase_b(&mut regs_a, &mut mem_a, spec);
+            seed_phase_b(&mut regs_b, &mut mem_b, spec);
             host_path(nid, &mut regs_a, &mut vfp_a, &mut mem_a);
             fast_path(spec, &mut regs_b, &mut vfp_b, &mut mem_b);
-            assert_eq!(mem_a, mem_b, "memory differs for NID {nid:#010x}");
+            assert_mem_eq(
+                &mem_a,
+                &mem_b,
+                &format!("memory differs for NID {nid:#010x}"),
+            );
             assert_eq!(regs_a, regs_b, "registers differ for NID {nid:#010x}");
             assert_eq!(vfp_a, vfp_b, "VFP registers differ for NID {nid:#010x}");
         }
@@ -1012,7 +1661,7 @@ mod tests {
     /// handler (and its warnings) runs instead.
     #[test]
     fn gated_forms_fall_back() {
-        let (mut regs, vfp, mem) = seeded();
+        let (mut regs, vfp, mut mem) = seeded();
         for nid in [g::SET_W_CLAMP_ENABLE, g::SET_W_BUFFER_ENABLE] {
             assert_eq!(
                 plan(
@@ -1025,6 +1674,7 @@ mod tests {
                     None,
                     Some(CTX),
                     None,
+                    Some(SA_BANK),
                     0x1234
                 ),
                 None
@@ -1042,6 +1692,7 @@ mod tests {
                 None,
                 Some(CTX),
                 None,
+                Some(SA_BANK),
                 0x1234
             ),
             None
@@ -1059,6 +1710,7 @@ mod tests {
                     None,
                     Some(CTX),
                     None,
+                    Some(SA_BANK),
                     0x1234
                 ),
                 None
@@ -1075,6 +1727,7 @@ mod tests {
                 None,
                 Some(CTX),
                 None,
+                Some(SA_BANK),
                 0x1234
             ),
             None
@@ -1094,6 +1747,7 @@ mod tests {
                 None,
                 Some(CTX),
                 None,
+                Some(SA_BANK),
                 0x1234
             ),
             None
@@ -1110,6 +1764,7 @@ mod tests {
                 Some(BASE + 0x10_0000),
                 Some(CTX),
                 None,
+                Some(SA_BANK),
                 0x1234
             ),
             None
@@ -1126,10 +1781,22 @@ mod tests {
             g::SET_FRAGMENT_DEFAULT_UNIFORM_BUFFER,
         ] {
             let spec = fast_import(nid).unwrap();
-            seed_phase_b(&mut regs, spec);
+            seed_phase_b(&mut regs, &mut mem, spec);
             for cached in [None, Some(0)] {
                 assert_eq!(
-                    plan(spec, &regs, &vfp, &mem, BASE, None, None, cached, None, 0x1234),
+                    plan(
+                        spec,
+                        &regs,
+                        &vfp,
+                        &mem,
+                        BASE,
+                        None,
+                        None,
+                        cached,
+                        None,
+                        Some(SA_BANK),
+                        0x1234
+                    ),
                     None,
                     "NID {nid:#010x} cached {cached:?}"
                 );
@@ -1151,9 +1818,21 @@ mod tests {
             g::SET_FRAGMENT_DEFAULT_UNIFORM_BUFFER,
         ] {
             let spec = fast_import(nid).unwrap();
-            seed_phase_b(&mut regs, spec);
+            seed_phase_b(&mut regs, &mut mem, spec);
             assert_eq!(
-                plan(spec, &regs, &vfp, &mem, BASE, None, None, Some(CTX), None, 0x1234),
+                plan(
+                    spec,
+                    &regs,
+                    &vfp,
+                    &mem,
+                    BASE,
+                    None,
+                    None,
+                    Some(CTX),
+                    None,
+                    Some(SA_BANK),
+                    0x1234
+                ),
                 None,
                 "NID {nid:#010x} naming a non-adopted context"
             );
@@ -1174,6 +1853,7 @@ mod tests {
                     None,
                     Some(CTX),
                     None,
+                    Some(SA_BANK),
                     0x1234
                 ),
                 None
@@ -1184,23 +1864,62 @@ mod tests {
         // handler: reflection, allocation and the wrap warning
         // are host work.
         let reserve = fast_import(g::RESERVE_VERTEX_DEFAULT_UNIFORM_BUFFER).unwrap();
-        seed_phase_b(&mut regs, reserve);
+        seed_phase_b(&mut regs, &mut mem, reserve);
         let mut unstamped = mem.clone();
         let at = (HANDLE - BASE) as usize;
         unstamped[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(
-            plan(reserve, &regs, &vfp, &unstamped, BASE, None, None, Some(CTX), None, 0x1234),
+            plan(
+                reserve,
+                &regs,
+                &vfp,
+                &unstamped,
+                BASE,
+                None,
+                None,
+                Some(CTX),
+                None,
+                Some(SA_BANK),
+                0x1234
+            ),
             None
         );
         let mut no_ring = mem.clone();
         let at = (CTX + off::UNIFORM_RING_BASE - BASE) as usize;
         no_ring[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(plan(reserve, &regs, &vfp, &no_ring, BASE, None, None, Some(CTX), None, 0x1234), None);
+        assert_eq!(
+            plan(
+                reserve,
+                &regs,
+                &vfp,
+                &no_ring,
+                BASE,
+                None,
+                None,
+                Some(CTX),
+                None,
+                Some(SA_BANK),
+                0x1234
+            ),
+            None
+        );
         let mut wrapping = mem.clone();
         let at = (CTX + off::UNIFORM_RING_CURSOR - BASE) as usize;
         wrapping[at..at + 4].copy_from_slice(&(RING + 0x1f80).to_le_bytes());
         assert_eq!(
-            plan(reserve, &regs, &vfp, &wrapping, BASE, None, None, Some(CTX), None, 0x1234),
+            plan(
+                reserve,
+                &regs,
+                &vfp,
+                &wrapping,
+                BASE,
+                None,
+                None,
+                Some(CTX),
+                None,
+                Some(SA_BANK),
+                0x1234
+            ),
             None
         );
         // Lightweight mutexes: only the free take and the owner
@@ -1219,7 +1938,19 @@ mod tests {
             regs[0] = work;
             regs[1] = count;
             assert_eq!(
-                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, None, 0x1234),
+                plan(
+                    spec,
+                    &regs,
+                    &vfp,
+                    &mem,
+                    BASE,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(SA_BANK),
+                    0x1234
+                ),
                 None,
                 "work {work:#x} count {count}"
             );
@@ -1232,7 +1963,22 @@ mod tests {
         copied.copy_within(at..at + 16, at + 0x40);
         regs[0] = LW_FREE + 0x40;
         regs[1] = 1;
-        assert_eq!(plan(lock, &regs, &vfp, &copied, BASE, None, None, None, None, 0x1234), None);
+        assert_eq!(
+            plan(
+                lock,
+                &regs,
+                &vfp,
+                &copied,
+                BASE,
+                None,
+                None,
+                None,
+                None,
+                Some(SA_BANK),
+                0x1234
+            ),
+            None
+        );
         for (spec, work, word, value) in [
             (lock, LW_FREE, lwwork::off::WAITERS, 1),
             (unlock, LW_HELD, lwwork::off::WAITERS, 1),
@@ -1245,7 +1991,19 @@ mod tests {
             regs[0] = work;
             regs[1] = 1;
             assert_eq!(
-                plan(spec, &regs, &vfp, &parked, BASE, None, None, None, None, 0x1234),
+                plan(
+                    spec,
+                    &regs,
+                    &vfp,
+                    &parked,
+                    BASE,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(SA_BANK),
+                    0x1234
+                ),
                 None,
                 "work {work:#x} word {word:#x}"
             );
@@ -1266,17 +2024,39 @@ mod tests {
         assert_ne!(hi, 0, "the fixture must exercise the high word");
         for (nid, writes, ret, ret_hi) in [
             (lk::GET_PROCESS_TIME, [(CTX, lo), (CTX + 4, hi)], 0, None),
-            (pm::GET_PROCESS_TIME_CORE, [(CTX, lo), (CTX + 4, hi)], 0, None),
+            (
+                pm::GET_PROCESS_TIME_CORE,
+                [(CTX, lo), (CTX + 4, hi)],
+                0,
+                None,
+            ),
             (lk::GET_PROCESS_TIME_WIDE, [(0, 0), (0, 0)], lo, Some(hi)),
-            (pm::GET_PROCESS_TIME_WIDE_CORE, [(0, 0), (0, 0)], lo, Some(hi)),
+            (
+                pm::GET_PROCESS_TIME_WIDE_CORE,
+                [(0, 0), (0, 0)],
+                lo,
+                Some(hi),
+            ),
             (sy::GET_SYSTEM_TIME_WIDE, [(0, 0), (0, 0)], lo, Some(hi)),
             (lk::GET_PROCESS_TIME_LOW, [(0, 0), (0, 0)], lo, None),
             (pm::GET_PROCESS_TIME_LOW_CORE, [(0, 0), (0, 0)], lo, None),
             (pm::LIBC_CLOCK, [(0, 0), (0, 0)], lo, None),
         ] {
             let spec = fast_import(nid).expect("clock spelling is fast");
-            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, None, None, Some(CLOCK_US), 0x1234)
-                .expect("cached clock plans");
+            let planned = plan(
+                spec,
+                &regs,
+                &vfp,
+                &mem,
+                BASE,
+                None,
+                None,
+                None,
+                Some(CLOCK_US),
+                Some(SA_BANK),
+                0x1234,
+            )
+            .expect("cached clock plans");
             let want_writes = if writes[0].0 == 0 { 0 } else { 2 };
             assert_eq!(planned.write_count, want_writes, "NID {nid:#010x}");
             assert_eq!(
@@ -1287,7 +2067,19 @@ mod tests {
             assert_eq!(planned.ret, ret, "NID {nid:#010x}");
             assert_eq!(planned.ret_hi, ret_hi, "NID {nid:#010x}");
             assert_eq!(
-                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, None, 0x1234),
+                plan(
+                    spec,
+                    &regs,
+                    &vfp,
+                    &mem,
+                    BASE,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(SA_BANK),
+                    0x1234
+                ),
                 None,
                 "uncached clock falls back, NID {nid:#010x}"
             );
@@ -1324,7 +2116,13 @@ mod tests {
                 None,
                 true,
             ),
-            (sv::RTC_GET_CURRENT_TICK, [(CTX, lo), (CTX + 4, hi)], 0, None, true),
+            (
+                sv::RTC_GET_CURRENT_TICK,
+                [(CTX, lo), (CTX + 4, hi)],
+                0,
+                None,
+                true,
+            ),
             (
                 sv::RTC_GET_CURRENT_TICK_UNDERSCORE,
                 [(CTX, lo), (CTX + 4, hi)],
@@ -1362,8 +2160,20 @@ mod tests {
             ),
         ] {
             let spec = fast_import(nid).expect("clock-family spelling is fast");
-            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, None, None, Some(CLOCK_US), 0x1234)
-                .expect("cached clock plans");
+            let planned = plan(
+                spec,
+                &regs,
+                &vfp,
+                &mem,
+                BASE,
+                None,
+                None,
+                None,
+                Some(CLOCK_US),
+                Some(SA_BANK),
+                0x1234,
+            )
+            .expect("cached clock plans");
             let want_writes = if writes[0].0 == 0 { 0 } else { 2 };
             assert_eq!(planned.write_count, want_writes, "NID {nid:#010x}");
             assert_eq!(
@@ -1374,7 +2184,20 @@ mod tests {
             assert_eq!(planned.ret, ret, "NID {nid:#010x}");
             assert_eq!(planned.ret_hi, ret_hi, "NID {nid:#010x}");
             assert_eq!(
-                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, None, 0x1234).is_some(),
+                plan(
+                    spec,
+                    &regs,
+                    &vfp,
+                    &mem,
+                    BASE,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(SA_BANK),
+                    0x1234
+                )
+                .is_some(),
                 !cached,
                 "uncached gate, NID {nid:#010x}"
             );
@@ -1396,6 +2219,7 @@ mod tests {
                 None,
                 None,
                 Some(CLOCK_US),
+                Some(SA_BANK),
                 0x1234,
             )
             .expect("null RTC pointer still plans");
@@ -1414,14 +2238,18 @@ mod tests {
         for context in [BASE + MEM_LEN as u32 - 8, BASE - 0x100, u32::MAX - 3] {
             for &(nid, spec) in FAST_IMPORTS {
                 // A reserve at the edge reads its bound program
-                // and ring outside memory and falls back whole;
-                // that gate is `gated_forms_fall_back`'s.
+                // and ring outside memory and falls back whole,
+                // and a precomputed bind at the edge names a
+                // context whose destination ranges fall outside;
+                // those gates are `gated_forms_fall_back`'s and
+                // `bulk_copy_gates_fall_back`'s.
                 if matches!(
                     spec,
                     FastImport::ThreadId
                         | FastImport::TlsAddr
                         | FastImport::ReserveUniform { .. }
                         | FastImport::LwMutex { .. }
+                        | FastImport::PrecomputedState { .. }
                 ) {
                     continue;
                 }
@@ -1433,19 +2261,388 @@ mod tests {
                     regs_a[1] = 0;
                     regs_b[1] = 0;
                 }
-                seed_phase_b(&mut regs_a, spec);
-                seed_phase_b(&mut regs_b, spec);
+                seed_phase_b(&mut regs_a, &mut mem_a, spec);
+                seed_phase_b(&mut regs_b, &mut mem_b, spec);
                 host_path(nid, &mut regs_a, &mut vfp_a, &mut mem_a);
                 fast_path(spec, &mut regs_b, &mut vfp_b, &mut mem_b);
-                assert_eq!(
-                    mem_a, mem_b,
-                    "memory differs for NID {nid:#010x} ctx {context:#x}"
+                assert_mem_eq(
+                    &mem_a,
+                    &mem_b,
+                    &format!("memory differs for NID {nid:#010x} ctx {context:#x}"),
                 );
                 assert_eq!(
                     regs_a, regs_b,
                     "registers differ for NID {nid:#010x} ctx {context:#x}"
                 );
             }
+        }
+    }
+
+    /// The bulk-copy fallback gates, each whole: the plan is
+    /// `None`, so the handler (and its reports) runs instead.
+    #[test]
+    fn bulk_copy_gates_fall_back() {
+        let (regs0, vfp, mem0) = seeded();
+        let plan_bulk = |spec: FastImport,
+                         regs: &[u32; REG_COUNT],
+                         mem: &[u8],
+                         gxm: Option<u32>,
+                         sa: Option<u32>,
+                         watch: bool| {
+            plan_gated(
+                spec, regs, &vfp, mem, BASE, None, None, gxm, None, sa, watch, 0x1234,
+            )
+        };
+        let put = |mem: &mut [u8], addr: u32, value: u32| {
+            let at = (addr - BASE) as usize;
+            mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        // The seeded shapes plan; each gate below breaks one.
+        let uniform = fast_import(g::SET_UNIFORM_DATA_F).unwrap();
+        let mut regs = regs0;
+        let mut mem = mem0.clone();
+        seed_phase_b(&mut regs, &mut mem, uniform);
+        assert!(plan_bulk(uniform, &regs, &mem, Some(CTX), Some(SA_BANK), false).is_some());
+        // The uniform watch armed.
+        assert_eq!(
+            plan_bulk(uniform, &regs, &mem, Some(CTX), Some(SA_BANK), true),
+            None
+        );
+        // No SA bank cached, or cached as unplaced.
+        for sa in [None, Some(0), Some(BASE + MEM_LEN as u32 - 2)] {
+            assert_eq!(
+                plan_bulk(uniform, &regs, &mem, Some(CTX), sa, false),
+                None,
+                "sa {sa:?}"
+            );
+        }
+        // A count over the bound.
+        let mut over = regs;
+        over[3] = MAX_UNIFORM_COMPONENTS + 1;
+        assert_eq!(
+            plan_bulk(uniform, &over, &mem, Some(CTX), Some(SA_BANK), false),
+            None
+        );
+        // An F16 parameter: type nibble 1 in the packed word.
+        let mut half = mem.clone();
+        put(&mut half, PARAM + 4, 1 << 4);
+        assert_eq!(
+            plan_bulk(uniform, &regs, &half, Some(CTX), Some(SA_BANK), false),
+            None
+        );
+        // Ranges not wholly inside guest memory: the parameter
+        // record, the source run, the destination run.
+        let mut bad_param = regs;
+        bad_param[1] = BASE + MEM_LEN as u32 - 8;
+        assert_eq!(
+            plan_bulk(uniform, &bad_param, &mem, Some(CTX), Some(SA_BANK), false),
+            None
+        );
+        let mut bad_source = mem.clone();
+        put(&mut bad_source, STACK, BASE + MEM_LEN as u32 - 8);
+        assert_eq!(
+            plan_bulk(uniform, &regs, &bad_source, Some(CTX), Some(SA_BANK), false),
+            None
+        );
+        let mut bad_dest = regs;
+        bad_dest[0] = BASE + MEM_LEN as u32 - 8;
+        assert_eq!(
+            plan_bulk(uniform, &bad_dest, &mem, Some(CTX), Some(SA_BANK), false),
+            None
+        );
+        // The SA run overlapping the source or the destination
+        // run: the bank copy runs first, so those keep the
+        // handler's snapshot. The run starts at register 6.
+        let mut sa_source = mem.clone();
+        put(&mut sa_source, STACK, SA_BANK + 4 + 6 * 4);
+        assert_eq!(
+            plan_bulk(uniform, &regs, &sa_source, Some(CTX), Some(SA_BANK), false),
+            None
+        );
+        let mut sa_dest = regs;
+        sa_dest[0] = SA_BANK + 4;
+        assert_eq!(
+            plan_bulk(uniform, &sa_dest, &mem, Some(CTX), Some(SA_BANK), false),
+            None
+        );
+
+        for (nid, state) in [
+            (g::SET_PRECOMPUTED_VERTEX_STATE, VSTATE),
+            (g::SET_PRECOMPUTED_FRAGMENT_STATE, FSTATE),
+        ] {
+            let spec = fast_import(nid).unwrap();
+            let mut regs = regs0;
+            let mut mem = mem0.clone();
+            seed_phase_b(&mut regs, &mut mem, spec);
+            assert!(plan_bulk(spec, &regs, &mem, Some(CTX), Some(SA_BANK), false).is_some());
+            // Deferred / non-adopted / no adopted context.
+            for gxm in [None, Some(0), Some(CTX + 0x1000)] {
+                assert_eq!(
+                    plan_bulk(spec, &regs, &mem, gxm, Some(SA_BANK), false),
+                    None,
+                    "NID {nid:#010x} gxm {gxm:?}"
+                );
+            }
+            let mut deferred = regs;
+            deferred[0] = CTX + 0x1000;
+            assert_eq!(
+                plan_bulk(spec, &deferred, &mem, Some(CTX), Some(SA_BANK), false),
+                None,
+                "NID {nid:#010x} naming a deferred context"
+            );
+            // An uninitialised state, the wrong stage's magic, a
+            // null state and a state outside guest memory.
+            let mut uninit = mem.clone();
+            put(&mut uninit, state + gxmstate::off::MAGIC, 0);
+            assert_eq!(
+                plan_bulk(spec, &regs, &uninit, Some(CTX), Some(SA_BANK), false),
+                None
+            );
+            let mut wrong = mem.clone();
+            put(
+                &mut wrong,
+                state + gxmstate::off::MAGIC,
+                if state == VSTATE {
+                    gxmstate::MAGIC_FRAGMENT
+                } else {
+                    gxmstate::MAGIC_VERTEX
+                },
+            );
+            assert_eq!(
+                plan_bulk(spec, &regs, &wrong, Some(CTX), Some(SA_BANK), false),
+                None
+            );
+            for bad_state in [0, BASE + MEM_LEN as u32 - 8] {
+                let mut bad = regs;
+                bad[1] = bad_state;
+                assert_eq!(
+                    plan_bulk(spec, &bad, &mem, Some(CTX), Some(SA_BANK), false),
+                    None,
+                    "NID {nid:#010x} state {bad_state:#x}"
+                );
+            }
+            // An arrays block not wholly inside guest memory.
+            let mut bad_block = mem.clone();
+            put(
+                &mut bad_block,
+                state + gxmstate::off::BLOCK,
+                BASE + MEM_LEN as u32 - 8,
+            );
+            assert_eq!(
+                plan_bulk(spec, &regs, &bad_block, Some(CTX), Some(SA_BANK), false),
+                None
+            );
+            // A context whose destination ranges fall outside.
+            let mut edge = regs;
+            edge[0] = BASE + MEM_LEN as u32 - 0x100;
+            assert_eq!(
+                plan_bulk(spec, &edge, &mem, Some(edge[0]), Some(SA_BANK), false),
+                None,
+                "NID {nid:#010x} at the edge"
+            );
+        }
+        // A fragment state struct inside a destination range:
+        // the handler reads its record after its copies land.
+        let spec = fast_import(g::SET_PRECOMPUTED_FRAGMENT_STATE).unwrap();
+        let mut regs = regs0;
+        let mut mem = mem0.clone();
+        seed_phase_b(&mut regs, &mut mem, spec);
+        let inside = CTX + off::TEXTURES;
+        put(
+            &mut mem,
+            inside + gxmstate::off::MAGIC,
+            gxmstate::MAGIC_FRAGMENT,
+        );
+        put(&mut mem, inside + gxmstate::off::BLOCK, FBLOCK);
+        regs[1] = inside;
+        assert_eq!(
+            plan_bulk(spec, &regs, &mem, Some(CTX), Some(SA_BANK), false),
+            None
+        );
+    }
+
+    /// Overlap snapshots before writing, byte for byte against
+    /// the handler: a uniform source shifted over its
+    /// destination, and each precomputed block aliased over the
+    /// context array it lands on.
+    #[test]
+    fn bulk_copy_overlap_matches_handler() {
+        let put = |mem: &mut [u8], addr: u32, value: u32| {
+            let at = (addr - BASE) as usize;
+            mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        // Uniform: the destination run starts 8 bytes into the
+        // source run (register 6, so the buffer is 24 bytes
+        // below the run).
+        {
+            let (mut regs_a, mut vfp_a, mut mem_a) = seeded();
+            let (mut regs_b, mut vfp_b, mut mem_b) = seeded();
+            let spec = fast_import(g::SET_UNIFORM_DATA_F).unwrap();
+            seed_phase_b(&mut regs_a, &mut mem_a, spec);
+            seed_phase_b(&mut regs_b, &mut mem_b, spec);
+            regs_a[0] = SOURCE + 8 - 24;
+            regs_b[0] = SOURCE + 8 - 24;
+            host_path(g::SET_UNIFORM_DATA_F, &mut regs_a, &mut vfp_a, &mut mem_a);
+            fast_path(spec, &mut regs_b, &mut vfp_b, &mut mem_b);
+            assert_mem_eq(&mem_a, &mem_b, "uniform overlap");
+            assert_eq!(regs_a, regs_b);
+        }
+        // Fragment: the block one slot below the context array,
+        // so source slot 1 is destination slot 0.
+        {
+            let (mut regs_a, mut vfp_a, mut mem_a) = seeded();
+            let (mut regs_b, mut vfp_b, mut mem_b) = seeded();
+            let spec = fast_import(g::SET_PRECOMPUTED_FRAGMENT_STATE).unwrap();
+            seed_phase_b(&mut regs_a, &mut mem_a, spec);
+            seed_phase_b(&mut regs_b, &mut mem_b, spec);
+            let alias = CTX + off::TEXTURES - gxmctx::TEXTURE_STRIDE;
+            for mem in [&mut mem_a, &mut mem_b] {
+                put(mem, FSTATE + gxmstate::off::BLOCK, alias);
+                for (slot, addr) in [(0u32, 0xaaaa_0000u32), (1, 0xbbbb_0000), (2, 0xcccc_0000)] {
+                    for k in 0..6u32 {
+                        put(mem, alias + slot * gxmctx::TEXTURE_STRIDE + k * 4, addr + k);
+                    }
+                }
+            }
+            host_path(
+                g::SET_PRECOMPUTED_FRAGMENT_STATE,
+                &mut regs_a,
+                &mut vfp_a,
+                &mut mem_a,
+            );
+            fast_path(spec, &mut regs_b, &mut vfp_b, &mut mem_b);
+            assert_mem_eq(&mem_a, &mem_b, "fragment alias");
+            assert_eq!(regs_a, regs_b);
+        }
+        // Vertex: the block one word below the context table,
+        // so the table source, the texture source and both
+        // destinations all overlap.
+        {
+            let (mut regs_a, mut vfp_a, mut mem_a) = seeded();
+            let (mut regs_b, mut vfp_b, mut mem_b) = seeded();
+            let spec = fast_import(g::SET_PRECOMPUTED_VERTEX_STATE).unwrap();
+            seed_phase_b(&mut regs_a, &mut mem_a, spec);
+            seed_phase_b(&mut regs_b, &mut mem_b, spec);
+            let alias = CTX + off::VERTEX_UNIFORM_BUFFERS - 4;
+            for mem in [&mut mem_a, &mut mem_b] {
+                put(mem, VSTATE + gxmstate::off::BLOCK, alias);
+                for i in 0..14u32 {
+                    put(mem, alias + i * 4, 0x9a00_0000 + i);
+                }
+                let array = alias + gxmstate::VERTEX_BLOCK_TEXTURES;
+                for (slot, addr) in [(0u32, 0xdddd_0000u32), (1, 0xeeee_0000)] {
+                    for k in 0..6u32 {
+                        put(mem, array + slot * gxmctx::TEXTURE_STRIDE + k * 4, addr + k);
+                    }
+                }
+            }
+            host_path(
+                g::SET_PRECOMPUTED_VERTEX_STATE,
+                &mut regs_a,
+                &mut vfp_a,
+                &mut mem_a,
+            );
+            fast_path(spec, &mut regs_b, &mut vfp_b, &mut mem_b);
+            assert_mem_eq(&mem_a, &mem_b, "vertex alias");
+            assert_eq!(regs_a, regs_b);
+        }
+    }
+
+    /// Old against new, 1M calls each: the host handler through
+    /// the real dispatch against plan-plus-apply. The engine's
+    /// host lock and stamp are in neither arm, so this prices
+    /// the handler work the fast form removes, not the whole
+    /// crossing. Run in release:
+    /// `cargo test --release -p vitars-core --lib bulk_copy_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench"]
+    fn bulk_copy_bench() {
+        const ITERS: u32 = 1_000_000;
+        for (name, nid, count) in [
+            ("uniform16", g::SET_UNIFORM_DATA_F, 16),
+            ("uniform64", g::SET_UNIFORM_DATA_F, 64),
+            (
+                "precomputed-vertex-2slots",
+                g::SET_PRECOMPUTED_VERTEX_STATE,
+                0,
+            ),
+            (
+                "precomputed-fragment-2slots",
+                g::SET_PRECOMPUTED_FRAGMENT_STATE,
+                0,
+            ),
+        ] {
+            let spec = fast_import(nid).unwrap();
+            let (mut regs, mut vfp, mut mem) = seeded();
+            seed_phase_b(&mut regs, &mut mem, spec);
+            if count > 0 {
+                regs[3] = count;
+            }
+            // Old: the handler, on one retained state.
+            let mut st = VitaState::new(BASE, 0x80_0000, Box::new(DeterministicWorld::default()));
+            st.set_preemptive(true);
+            st.set_current(0x1234);
+            st.adopt_gxm_context(CTX);
+            st.set_alloc_base(SA_BANK);
+            let mut old_call = |regs: &mut [u32; REG_COUNT], mem: &mut [u8]| {
+                let mut slice = SliceMemory(mem);
+                let mut ctx = crate::host_calls::GuestCtx::new(regs, &mut vfp, &mut slice, BASE);
+                crate::vita::dispatch(crate::nid::lib::SCE_GXM, nid, &mut ctx, &mut st);
+            };
+            for _ in 0..10_000 {
+                let mut r = regs;
+                old_call(&mut r, &mut mem);
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..ITERS {
+                let mut r = regs;
+                old_call(&mut r, &mut mem);
+                std::hint::black_box(r[0]);
+            }
+            let old_ns = start.elapsed().as_nanos() / u128::from(ITERS);
+            // New: plan plus apply, the dispatcher's work minus
+            // its stamp.
+            let new_call = |regs: &[u32; REG_COUNT], mem: &mut [u8]| {
+                let plan = plan(
+                    spec,
+                    regs,
+                    &vfp,
+                    mem,
+                    BASE,
+                    None,
+                    None,
+                    Some(CTX),
+                    None,
+                    Some(SA_BANK),
+                    0x1234,
+                )
+                .expect("bench shape plans");
+                apply(&plan, mem, BASE, &mut |_, _| {});
+                plan.ret
+            };
+            for _ in 0..10_000 {
+                std::hint::black_box(new_call(&regs, &mut mem));
+            }
+            let start = std::time::Instant::now();
+            for _ in 0..ITERS {
+                std::hint::black_box(new_call(&regs, &mut mem));
+            }
+            let new_ns = start.elapsed().as_nanos() / u128::from(ITERS);
+            std::hint::black_box(&mem);
+            eprintln!("{name}: old {old_ns} ns/call, new {new_ns} ns/call");
+        }
+    }
+
+    /// The bulk-copy forms are in the table at all: without an
+    /// entry each call crosses to the host handler whole.
+    #[test]
+    fn bulk_copy_forms_are_fast() {
+        for nid in [
+            g::SET_UNIFORM_DATA_F,
+            g::SET_PRECOMPUTED_VERTEX_STATE,
+            g::SET_PRECOMPUTED_FRAGMENT_STATE,
+        ] {
+            assert!(fast_import(nid).is_some(), "NID {nid:#010x} is fast");
         }
     }
 }
