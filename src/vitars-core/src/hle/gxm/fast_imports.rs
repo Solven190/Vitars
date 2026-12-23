@@ -119,6 +119,20 @@
 //! fragment bind's texture-write counters are host bookkeeping
 //! the fast form skips, as the texture binds' are.
 //!
+//! # Texture fields
+//! The `sceGxmTexture` getters and setters whose whole handler is
+//! a field read or read-modify-write of the guest-owned 16-byte
+//! control words: data, dimensions, type, stride, mip count, LOD
+//! bias/min, address modes, filters, gamma and normalize reads,
+//! and validate. One title's single hottest host call was
+//! `sceGxmTextureGetLodBias` (71,298 in a profile window), a pure
+//! field read that crossed to the host whole. Error answers are
+//! planned exactly (null, strided-unsupported, range checks in
+//! handler order), as are the handlers' out-of-range reads-zero
+//! and dropped writes. Absent: the format and palette forms
+//! (host-recorded state), `SetGammaMode` (its first-call report),
+//! and disabling normalize (its once-per-run report falls back).
+//!
 //! # Return-zero annotations
 //! The user markers and the validation toggle change nothing and
 //! write nothing; their handlers are a bare `ret(0)`, so the fast
@@ -135,6 +149,13 @@
 //! clamp VALUE setter has no such report at any value - it is one store
 //! of the float's bit pattern - so it is ungated.
 
+use super::gxm::{
+    MAX_MIP_COUNT, SCE_GXM_ERROR_INVALID_ALIGNMENT, SCE_GXM_ERROR_INVALID_POINTER,
+    SCE_GXM_ERROR_INVALID_TEXTURE_DATA_POINTER, SCE_GXM_ERROR_INVALID_VALUE,
+    SCE_GXM_ERROR_UNSUPPORTED, STRIDE_BITS, TYPE_LINEAR_STRIDED, check_byte_stride,
+    linear_stride_from_word0, mip_count_field, mip_count_of_field, pack_linear_stride, pot_type,
+    texture_dims, texture_dims_field, texword0, texword3,
+};
 use super::gxmctx::{self, off};
 use super::gxmprog;
 use super::gxmstate;
@@ -227,6 +248,44 @@ pub enum FastImport {
     /// default-uniform record to the adopted context. See the
     /// module docs for the fallback shapes.
     PrecomputedState { vertex: bool },
+    /// One `sceGxmTexture` field getter or setter over the
+    /// control words at r0. See the module docs.
+    TextureField { field: TextureField },
+}
+
+/// Which texture field form a [`FastImport::TextureField`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureField {
+    GetData,
+    SetData,
+    GetWidth,
+    GetHeight,
+    SetWidth,
+    SetHeight,
+    GetType,
+    GetStride,
+    SetStride,
+    GetMipmapCount,
+    GetMipmapCountUnsafe,
+    SetMipmapCount,
+    GetLodBias,
+    SetLodBias,
+    GetUAddrMode,
+    SetUAddrMode,
+    GetVAddrMode,
+    SetVAddrMode,
+    GetMipFilter,
+    SetMipFilter,
+    GetMinFilter,
+    SetMinFilter,
+    GetMagFilter,
+    SetMagFilter,
+    GetGammaMode,
+    GetNormalizeMode,
+    SetNormalizeMode,
+    GetLodMin,
+    SetLodMin,
+    Validate,
 }
 
 /// Every fast import, by function NID. Function NIDs are globally
@@ -521,6 +580,43 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
     ),
     (sv::RTC_GET_ACCUMULATIVE_TIME, FastImport::RtcTickWide),
     (sv::RTC_GET_TICK_RESOLUTION, FastImport::RtcTickResolution),
+    // Texture fields (see the module docs).
+    (g::TEXTURE_GET_DATA, FastImport::TextureField { field: TextureField::GetData }),
+    (g::TEXTURE_SET_DATA, FastImport::TextureField { field: TextureField::SetData }),
+    (g::TEXTURE_GET_WIDTH, FastImport::TextureField { field: TextureField::GetWidth }),
+    (g::TEXTURE_GET_HEIGHT, FastImport::TextureField { field: TextureField::GetHeight }),
+    (g::TEXTURE_SET_WIDTH, FastImport::TextureField { field: TextureField::SetWidth }),
+    (g::TEXTURE_SET_WIDTH_INTERNAL, FastImport::TextureField { field: TextureField::SetWidth }),
+    (g::TEXTURE_SET_HEIGHT, FastImport::TextureField { field: TextureField::SetHeight }),
+    (g::TEXTURE_SET_HEIGHT_INTERNAL, FastImport::TextureField { field: TextureField::SetHeight }),
+    (g::TEXTURE_GET_TYPE, FastImport::TextureField { field: TextureField::GetType }),
+    (g::TEXTURE_GET_STRIDE, FastImport::TextureField { field: TextureField::GetStride }),
+    (g::TEXTURE_SET_STRIDE, FastImport::TextureField { field: TextureField::SetStride }),
+    (g::TEXTURE_GET_MIPMAP_COUNT, FastImport::TextureField { field: TextureField::GetMipmapCount }),
+    (g::TEXTURE_GET_MIPMAP_COUNT_UNSAFE, FastImport::TextureField { field: TextureField::GetMipmapCountUnsafe }),
+    (g::TEXTURE_SET_MIPMAP_COUNT, FastImport::TextureField { field: TextureField::SetMipmapCount }),
+    (g::TEXTURE_GET_LOD_BIAS, FastImport::TextureField { field: TextureField::GetLodBias }),
+    (g::TEXTURE_SET_LOD_BIAS, FastImport::TextureField { field: TextureField::SetLodBias }),
+    (g::TEXTURE_GET_U_ADDR_MODE, FastImport::TextureField { field: TextureField::GetUAddrMode }),
+    (g::TEXTURE_GET_U_ADDR_MODE_SAFE, FastImport::TextureField { field: TextureField::GetUAddrMode }),
+    (g::TEXTURE_SET_U_ADDR_MODE, FastImport::TextureField { field: TextureField::SetUAddrMode }),
+    (g::TEXTURE_SET_U_ADDR_MODE_SAFE, FastImport::TextureField { field: TextureField::SetUAddrMode }),
+    (g::TEXTURE_GET_V_ADDR_MODE, FastImport::TextureField { field: TextureField::GetVAddrMode }),
+    (g::TEXTURE_GET_V_ADDR_MODE_SAFE, FastImport::TextureField { field: TextureField::GetVAddrMode }),
+    (g::TEXTURE_SET_V_ADDR_MODE, FastImport::TextureField { field: TextureField::SetVAddrMode }),
+    (g::TEXTURE_SET_V_ADDR_MODE_SAFE, FastImport::TextureField { field: TextureField::SetVAddrMode }),
+    (g::TEXTURE_GET_MIP_FILTER, FastImport::TextureField { field: TextureField::GetMipFilter }),
+    (g::TEXTURE_SET_MIP_FILTER, FastImport::TextureField { field: TextureField::SetMipFilter }),
+    (g::TEXTURE_GET_MIN_FILTER, FastImport::TextureField { field: TextureField::GetMinFilter }),
+    (g::TEXTURE_SET_MIN_FILTER, FastImport::TextureField { field: TextureField::SetMinFilter }),
+    (g::TEXTURE_GET_MAG_FILTER, FastImport::TextureField { field: TextureField::GetMagFilter }),
+    (g::TEXTURE_SET_MAG_FILTER, FastImport::TextureField { field: TextureField::SetMagFilter }),
+    (g::TEXTURE_GET_GAMMA_MODE, FastImport::TextureField { field: TextureField::GetGammaMode }),
+    (g::TEXTURE_GET_NORMALIZE_MODE, FastImport::TextureField { field: TextureField::GetNormalizeMode }),
+    (g::TEXTURE_SET_NORMALIZE_MODE, FastImport::TextureField { field: TextureField::SetNormalizeMode }),
+    (g::TEXTURE_GET_LOD_MIN, FastImport::TextureField { field: TextureField::GetLodMin }),
+    (g::TEXTURE_SET_LOD_MIN, FastImport::TextureField { field: TextureField::SetLodMin }),
+    (g::TEXTURE_VALIDATE, FastImport::TextureField { field: TextureField::Validate }),
 ];
 
 /// The fast form of `func_nid`, if it has one.
@@ -1235,6 +1331,196 @@ fn plan_gated(
                 );
             }
         }
+        FastImport::TextureField { field } => {
+            // The handlers' field logic over the control words,
+            // reusing their layout helpers; reads are
+            // out-of-range-zero and writes drop out of range,
+            // as `GuestCtx` does.
+            let texture = regs[0];
+            let arg = regs[1];
+            let word = |i: u32| word_at(mem, base, texture.wrapping_add(i * 4));
+            // Only the words this form reads, as its handler does.
+            let need: u8 = match field {
+                TextureField::GetData
+                | TextureField::SetData
+                | TextureField::Validate => 0b0100,
+                TextureField::GetWidth
+                | TextureField::GetHeight
+                | TextureField::GetType => 0b0010,
+                TextureField::GetUAddrMode
+                | TextureField::SetUAddrMode
+                | TextureField::GetVAddrMode
+                | TextureField::SetVAddrMode
+                | TextureField::GetMagFilter
+                | TextureField::SetMagFilter
+                | TextureField::GetGammaMode => 0b0001,
+                TextureField::GetNormalizeMode | TextureField::SetNormalizeMode => 0b1000,
+                TextureField::GetLodMin | TextureField::SetLodMin => 0b1110,
+                _ => 0b0011,
+            };
+            let w0 = if need & 0b0001 != 0 { word(0) } else { 0 };
+            let w1 = if need & 0b0010 != 0 { word(1) } else { 0 };
+            let w2 = if need & 0b0100 != 0 { word(2) } else { 0 };
+            let w3 = if need & 0b1000 != 0 { word(3) } else { 0 };
+            let type_field = (w1 >> 29) & 0x7;
+            let strided = type_field == TYPE_LINEAR_STRIDED;
+            let field_of = |(shift, mask): (u32, u32)| (w0 >> shift) & mask;
+            let mut set_field = |(shift, mask): (u32, u32), value: u32| {
+                push(texture, (w0 & !(mask << shift)) | ((value & mask) << shift));
+            };
+            match field {
+                TextureField::GetData => out.ret = w2 & 0xffff_fffc,
+                TextureField::SetData => {
+                    push(texture.wrapping_add(8), (arg & 0xffff_fffc) | (w2 & 0x3));
+                }
+                TextureField::GetWidth => out.ret = texture_dims(w1).0,
+                TextureField::GetHeight => out.ret = texture_dims(w1).1,
+                TextureField::SetWidth | TextureField::SetHeight => {
+                    let width = field == TextureField::SetWidth;
+                    if texture == 0 {
+                        out.ret = SCE_GXM_ERROR_INVALID_POINTER as u32;
+                    } else if !(1..=4096).contains(&arg) {
+                        out.ret = SCE_GXM_ERROR_INVALID_VALUE as u32;
+                    } else if pot_type(type_field) && !arg.is_power_of_two() {
+                        out.ret = SCE_GXM_ERROR_INVALID_ALIGNMENT as u32;
+                    } else {
+                        let (w, h) = texture_dims(w1);
+                        let (w, h) = if width { (arg, h) } else { (w, arg) };
+                        let keep = if pot_type(type_field) {
+                            !0x000f_000f
+                        } else {
+                            !0x00ff_ffff
+                        };
+                        push(
+                            texture.wrapping_add(4),
+                            (w1 & keep) | texture_dims_field(type_field, w, h),
+                        );
+                    }
+                }
+                TextureField::GetType => out.ret = type_field << 29,
+                TextureField::GetStride => {
+                    out.ret = if strided {
+                        linear_stride_from_word0(w0)
+                    } else {
+                        0
+                    };
+                }
+                TextureField::SetStride => {
+                    if texture == 0 {
+                        out.ret = SCE_GXM_ERROR_INVALID_POINTER as u32;
+                    } else if !strided {
+                        out.ret = SCE_GXM_ERROR_UNSUPPORTED as u32;
+                    } else if let Err(e) = check_byte_stride(arg) {
+                        out.ret = e as u32;
+                    } else {
+                        push(texture, (w0 & !STRIDE_BITS) | pack_linear_stride(arg));
+                    }
+                }
+                TextureField::GetMipmapCount => {
+                    out.ret = if strided {
+                        0
+                    } else {
+                        mip_count_of_field(field_of(texword0::MIP_COUNT))
+                    };
+                }
+                TextureField::GetMipmapCountUnsafe => {
+                    out.ret = mip_count_of_field(field_of(texword0::MIP_COUNT));
+                }
+                TextureField::SetMipmapCount => {
+                    if strided {
+                        out.ret = SCE_GXM_ERROR_UNSUPPORTED as u32;
+                    } else if arg > MAX_MIP_COUNT {
+                        out.ret = SCE_GXM_ERROR_INVALID_VALUE as u32;
+                    } else {
+                        set_field(texword0::MIP_COUNT, mip_count_field(arg));
+                    }
+                }
+                TextureField::GetLodBias => {
+                    out.ret = if strided {
+                        0
+                    } else {
+                        field_of(texword0::LOD_BIAS)
+                    };
+                }
+                TextureField::SetLodBias => {
+                    if texture == 0 {
+                        out.ret = SCE_GXM_ERROR_INVALID_POINTER as u32;
+                    } else if strided {
+                        out.ret = SCE_GXM_ERROR_UNSUPPORTED as u32;
+                    } else if arg > texword0::LOD_BIAS.1 {
+                        out.ret = SCE_GXM_ERROR_INVALID_VALUE as u32;
+                    } else {
+                        set_field(texword0::LOD_BIAS, arg);
+                    }
+                }
+                TextureField::GetUAddrMode => out.ret = field_of(texword0::UADDR_MODE),
+                TextureField::SetUAddrMode => set_field(texword0::UADDR_MODE, arg),
+                TextureField::GetVAddrMode => out.ret = field_of(texword0::VADDR_MODE),
+                TextureField::SetVAddrMode => set_field(texword0::VADDR_MODE, arg),
+                TextureField::GetMipFilter => {
+                    out.ret = if strided {
+                        0
+                    } else {
+                        field_of(texword0::MIP_FILTER) << texword0::MIP_FILTER.0
+                    };
+                }
+                TextureField::SetMipFilter => {
+                    set_field(texword0::MIP_FILTER, arg >> texword0::MIP_FILTER.0);
+                }
+                TextureField::GetMinFilter => {
+                    out.ret = field_of(if strided {
+                        texword0::MAG_FILTER
+                    } else {
+                        texword0::MIN_FILTER
+                    });
+                }
+                TextureField::SetMinFilter => set_field(texword0::MIN_FILTER, arg),
+                TextureField::GetMagFilter => out.ret = field_of(texword0::MAG_FILTER),
+                TextureField::SetMagFilter => set_field(texword0::MAG_FILTER, arg),
+                TextureField::GetGammaMode => {
+                    out.ret = w0 & (texword0::GAMMA_MODE.1 << texword0::GAMMA_MODE.0);
+                }
+                TextureField::GetNormalizeMode => out.ret = w3 & texword3::NORMALIZE,
+                TextureField::SetNormalizeMode => {
+                    // Disabling reports once on the host.
+                    if arg & texword3::NORMALIZE == 0 {
+                        return None;
+                    }
+                    push(
+                        texture.wrapping_add(12),
+                        (w3 & !texword3::NORMALIZE) | texword3::NORMALIZE,
+                    );
+                }
+                TextureField::GetLodMin => {
+                    out.ret = if strided {
+                        0
+                    } else {
+                        ((w2 & 0x3) << 2) | ((w3 >> 26) & 0x3)
+                    };
+                }
+                TextureField::SetLodMin => {
+                    if strided {
+                        out.ret = SCE_GXM_ERROR_UNSUPPORTED as u32;
+                    } else {
+                        let lod_min = arg & 0xf;
+                        push(texture.wrapping_add(8), (w2 & !0x3) | (lod_min >> 2));
+                        push(
+                            texture.wrapping_add(12),
+                            (w3 & !(0x3 << 26)) | ((lod_min & 0x3) << 26),
+                        );
+                    }
+                }
+                TextureField::Validate => {
+                    out.ret = if texture == 0 {
+                        SCE_GXM_ERROR_INVALID_POINTER as u32
+                    } else if w2 & 0xffff_fffc == 0 {
+                        SCE_GXM_ERROR_INVALID_TEXTURE_DATA_POINTER as u32
+                    } else {
+                        0
+                    };
+                }
+            }
+        }
     }
     Some(out)
 }
@@ -1488,6 +1774,17 @@ mod tests {
             FastImport::PrecomputedState { vertex } => {
                 regs[0] = CTX;
                 regs[1] = if vertex { VSTATE } else { FSTATE };
+            }
+            FastImport::TextureField { field } => {
+                regs[0] = TEXTURE;
+                regs[1] = match field {
+                    TextureField::SetData => BASE + 0x900,
+                    TextureField::SetWidth | TextureField::SetHeight => 256,
+                    TextureField::SetStride => 1024,
+                    TextureField::SetNormalizeMode => 0x8000_0000,
+                    TextureField::SetMipFilter => 0x200,
+                    _ => 3,
+                };
             }
             _ => {}
         }
@@ -2548,11 +2845,12 @@ mod tests {
         }
     }
 
-    /// Old against new, 1M calls each: the host handler through
-    /// the real dispatch against plan-plus-apply. The engine's
-    /// host lock and stamp are in neither arm, so this prices
-    /// the handler work the fast form removes, not the whole
-    /// crossing. Run in release:
+    /// Old against new, 1M calls each: the real dispatch
+    /// wrapper and handler against plan-plus-apply. The
+    /// engine's SVC exit, host lock and stamp are in neither
+    /// arm, so this prices the wrapper-plus-handler work the
+    /// fast form removes, not the whole crossing. Run in
+    /// release:
     /// `cargo test --release -p vitars-core --lib bulk_copy_bench -- --ignored --nocapture`
     #[test]
     #[ignore = "bench"]
@@ -2571,6 +2869,9 @@ mod tests {
                 g::SET_PRECOMPUTED_FRAGMENT_STATE,
                 0,
             ),
+            ("texture-get-lod-bias", g::TEXTURE_GET_LOD_BIAS, 0),
+            ("texture-set-u-addr-mode", g::TEXTURE_SET_U_ADDR_MODE, 0),
+            ("texture-set-lod-min", g::TEXTURE_SET_LOD_MIN, 0),
         ] {
             let spec = fast_import(nid).unwrap();
             let (mut regs, mut vfp, mut mem) = seeded();
@@ -2578,16 +2879,22 @@ mod tests {
             if count > 0 {
                 regs[3] = count;
             }
-            // Old: the handler, on one retained state.
-            let mut st = VitaState::new(BASE, 0x80_0000, Box::new(DeterministicWorld::default()));
-            st.set_preemptive(true);
-            st.set_current(0x1234);
-            st.adopt_gxm_context(CTX);
-            st.set_alloc_base(SA_BANK);
+            // Old: the dispatch wrapper and handler, on one
+            // retained environment.
+            let mut env = crate::VitaEnv::new(
+                vec![(crate::nid::lib::SCE_GXM, nid)],
+                BASE,
+                0x80_0000,
+                Box::new(DeterministicWorld::default()),
+            );
+            env.state.set_preemptive(true);
+            env.state.set_current(0x1234);
+            env.state.adopt_gxm_context(CTX);
+            env.state.set_alloc_base(SA_BANK);
             let mut old_call = |regs: &mut [u32; REG_COUNT], mem: &mut [u8]| {
+                use crate::ImportDispatch as _;
                 let mut slice = SliceMemory(mem);
-                let mut ctx = crate::host_calls::GuestCtx::new(regs, &mut vfp, &mut slice, BASE);
-                crate::vita::dispatch(crate::nid::lib::SCE_GXM, nid, &mut ctx, &mut st);
+                env.dispatch(0, regs, &mut vfp, &mut slice, BASE);
             };
             for _ in 0..10_000 {
                 let mut r = regs;
@@ -2644,5 +2951,193 @@ mod tests {
         ] {
             assert!(fast_import(nid).is_some(), "NID {nid:#010x} is fast");
         }
+    }
+
+    /// Texture field forms: in the table, and byte-identical to
+    /// their handlers over a linear, a power-of-two and a strided
+    /// texture, error arguments, a null and an out-of-range
+    /// texture pointer.
+    #[test]
+    fn texture_field_forms_are_fast_and_match_handlers() {
+        // Linear 256x128, lod bias 40, mip field 5, lod-min 9.
+        let linear: [u32; 4] = [
+            (2 << 3)
+                | (1 << 6)
+                | (1 << 9)
+                | (2 << 10)
+                | (3 << 12)
+                | (5 << 17)
+                | (40 << 21)
+                | (1 << 27),
+            (3 << 29) | (255 << 12) | 127,
+            0x1234_5678 | 2,
+            (1 << 26) | (1 << 31),
+        ];
+        // Swizzled 256x128 (log2 sizes), no data.
+        let swizzled: [u32; 4] = [linear[0], (8 << 16) | 7, 0, 1 << 31];
+        // Strided, stride 1024 packed over the sampler fields.
+        let strided: [u32; 4] = [
+            (1 << 9) | (3 << 10) | (2 << 12) | (15 << 17) | (1 << 21),
+            (6 << 29) | (255 << 12) | 127,
+            0x1234_5678 | 3,
+            3 << 26,
+        ];
+        // Independent getter answers over the linear words.
+        for (nid, want) in [
+            (g::TEXTURE_GET_DATA, 0x1234_5678),
+            (g::TEXTURE_GET_WIDTH, 256),
+            (g::TEXTURE_GET_HEIGHT, 128),
+            (g::TEXTURE_GET_TYPE, 0x6000_0000),
+            (g::TEXTURE_GET_STRIDE, 0),
+            (g::TEXTURE_GET_MIPMAP_COUNT, 6),
+            (g::TEXTURE_GET_MIPMAP_COUNT_UNSAFE, 6),
+            (g::TEXTURE_GET_LOD_BIAS, 40),
+            (g::TEXTURE_GET_U_ADDR_MODE, 1),
+            (g::TEXTURE_GET_U_ADDR_MODE_SAFE, 1),
+            (g::TEXTURE_GET_V_ADDR_MODE, 2),
+            (g::TEXTURE_GET_V_ADDR_MODE_SAFE, 2),
+            (g::TEXTURE_GET_MIP_FILTER, 0x200),
+            (g::TEXTURE_GET_MIN_FILTER, 2),
+            (g::TEXTURE_GET_MAG_FILTER, 3),
+            (g::TEXTURE_GET_GAMMA_MODE, 0x0800_0000),
+            (g::TEXTURE_GET_NORMALIZE_MODE, 0x8000_0000),
+            (g::TEXTURE_GET_LOD_MIN, 9),
+            (g::TEXTURE_VALIDATE, 0),
+        ] {
+            let spec = fast_import(nid).expect("texture field form is fast");
+            let (mut regs, _vfp, mut mem) = seeded();
+            regs[0] = TEXTURE;
+            for (i, w) in linear.iter().enumerate() {
+                let at = (TEXTURE - BASE) as usize + i * 4;
+                mem[at..at + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            let planned = plan(
+                spec,
+                &regs,
+                &[0; VFP_ARG_COUNT],
+                &mem,
+                BASE,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0x1234,
+            )
+            .expect("getter plans");
+            assert_eq!(planned.ret, want, "NID {nid:#010x}");
+            assert_eq!(planned.write_count, 0, "NID {nid:#010x}");
+        }
+        // Every spelling, both paths, over each shape and the
+        // error arguments its handler refuses.
+        let calls: &[(u32, u32)] = &[
+            (g::TEXTURE_GET_DATA, 0),
+            (g::TEXTURE_SET_DATA, 0x2345_678b),
+            (g::TEXTURE_GET_WIDTH, 0),
+            (g::TEXTURE_GET_HEIGHT, 0),
+            (g::TEXTURE_SET_WIDTH, 100),
+            (g::TEXTURE_SET_WIDTH_INTERNAL, 512),
+            (g::TEXTURE_SET_HEIGHT, 0),
+            (g::TEXTURE_SET_HEIGHT_INTERNAL, 4097),
+            (g::TEXTURE_GET_TYPE, 0),
+            (g::TEXTURE_GET_STRIDE, 0),
+            (g::TEXTURE_SET_STRIDE, 2048),
+            (g::TEXTURE_SET_STRIDE, 6),
+            (g::TEXTURE_SET_STRIDE, 131_076),
+            (g::TEXTURE_GET_MIPMAP_COUNT, 0),
+            (g::TEXTURE_GET_MIPMAP_COUNT_UNSAFE, 0),
+            (g::TEXTURE_SET_MIPMAP_COUNT, 13),
+            (g::TEXTURE_SET_MIPMAP_COUNT, 14),
+            (g::TEXTURE_GET_LOD_BIAS, 0),
+            (g::TEXTURE_SET_LOD_BIAS, 63),
+            (g::TEXTURE_SET_LOD_BIAS, 64),
+            (g::TEXTURE_GET_U_ADDR_MODE, 0),
+            (g::TEXTURE_GET_U_ADDR_MODE_SAFE, 0),
+            (g::TEXTURE_SET_U_ADDR_MODE, 7),
+            (g::TEXTURE_SET_U_ADDR_MODE_SAFE, 0),
+            (g::TEXTURE_GET_V_ADDR_MODE, 0),
+            (g::TEXTURE_GET_V_ADDR_MODE_SAFE, 0),
+            (g::TEXTURE_SET_V_ADDR_MODE, 5),
+            (g::TEXTURE_SET_V_ADDR_MODE_SAFE, 1),
+            (g::TEXTURE_GET_MIP_FILTER, 0),
+            (g::TEXTURE_SET_MIP_FILTER, 0x200),
+            (g::TEXTURE_GET_MIN_FILTER, 0),
+            (g::TEXTURE_SET_MIN_FILTER, 1),
+            (g::TEXTURE_GET_MAG_FILTER, 0),
+            (g::TEXTURE_SET_MAG_FILTER, 2),
+            (g::TEXTURE_GET_GAMMA_MODE, 0),
+            (g::TEXTURE_GET_NORMALIZE_MODE, 0),
+            (g::TEXTURE_SET_NORMALIZE_MODE, 0x8000_0000),
+            (g::TEXTURE_GET_LOD_MIN, 0),
+            (g::TEXTURE_SET_LOD_MIN, 0x1d),
+            (g::TEXTURE_VALIDATE, 0),
+        ];
+        for words in [linear, swizzled, strided] {
+            for &(nid, arg) in calls {
+                let spec = fast_import(nid).expect("texture field form is fast");
+                let (mut regs_a, mut vfp_a, mut mem_a) = seeded();
+                let (mut regs_b, mut vfp_b, mut mem_b) = seeded();
+                for (regs, mem) in [(&mut regs_a, &mut mem_a), (&mut regs_b, &mut mem_b)] {
+                    regs[0] = TEXTURE;
+                    regs[1] = arg;
+                    for (i, w) in words.iter().enumerate() {
+                        let at = (TEXTURE - BASE) as usize + i * 4;
+                        mem[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+                host_path(nid, &mut regs_a, &mut vfp_a, &mut mem_a);
+                fast_path(spec, &mut regs_b, &mut vfp_b, &mut mem_b);
+                assert_mem_eq(
+                    &mem_a,
+                    &mem_b,
+                    &format!("memory differs for NID {nid:#010x} arg {arg:#x}"),
+                );
+                assert_eq!(regs_a, regs_b, "registers differ for NID {nid:#010x}");
+                assert_eq!(vfp_a, vfp_b, "VFP registers differ for NID {nid:#010x}");
+            }
+        }
+        // Null and out-of-range texture pointers keep the
+        // handlers' answers: errors where they check, zero reads
+        // and dropped writes where they do not.
+        for texture in [0, BASE + MEM_LEN as u32] {
+            for &(nid, arg) in calls {
+                let spec = fast_import(nid).expect("texture field form is fast");
+                let (mut regs_a, mut vfp_a, mut mem_a) = seeded();
+                let (mut regs_b, mut vfp_b, mut mem_b) = seeded();
+                for regs in [&mut regs_a, &mut regs_b] {
+                    regs[0] = texture;
+                    regs[1] = arg;
+                }
+                host_path(nid, &mut regs_a, &mut vfp_a, &mut mem_a);
+                fast_path(spec, &mut regs_b, &mut vfp_b, &mut mem_b);
+                assert_mem_eq(
+                    &mem_a,
+                    &mem_b,
+                    &format!("memory differs for NID {nid:#010x} texture {texture:#x}"),
+                );
+                assert_eq!(regs_a, regs_b, "registers differ for NID {nid:#010x}");
+            }
+        }
+        // Disabling normalize keeps the handler: its once-per-run
+        // report must not be skipped.
+        let (mut regs, vfp, mem) = seeded();
+        regs[0] = TEXTURE;
+        regs[1] = 0;
+        assert_eq!(
+            plan(
+                fast_import(g::TEXTURE_SET_NORMALIZE_MODE).expect("normalize form is fast"),
+                &regs,
+                &vfp,
+                &mem,
+                BASE,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0x1234
+            ),
+            None
+        );
     }
 }
