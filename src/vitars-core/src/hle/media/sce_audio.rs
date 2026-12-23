@@ -111,7 +111,7 @@ pub struct AudioState {
     /// Every `sceNgsVoice*` call a title made, per voice handle, as `(nid, first four args)` -
     /// capped per voice and in voices. What a silent play is explained BY: see
     /// `ngs::report_silent_play`.
-    pub(crate) ngs_voice_calls: std::collections::HashMap<u32, Vec<(u32, [u32; 4])>>,
+    pub(crate) ngs_voice_calls: std::collections::HashMap<u32, std::collections::VecDeque<(u32, [u32; 4])>>,
     /// Silent plays already reported, so the report stays a handful of lines.
     pub(crate) ngs_silent_reported: u32,
     /// AT9 source voices, decoded and mixed into the output at `sceAudioOutOutput`.
@@ -126,6 +126,23 @@ pub struct AudioState {
     /// Channels per voice of each rack, as `(rack, channels)`, from its `sceNgsRackInit`
     /// description. A voice's channel count is its rack's - see `ngs::patch_get_info`.
     pub(crate) ngs_rack_channels: Vec<(u32, u32)>,
+    /// Lookup indices over the NGS tables above, maintained by the
+    /// `record_*` / `forget_patch` methods and by nothing else - the
+    /// tables themselves stay for the iteration sites (rack release,
+    /// reports). A title writes ~100 patch volumes and asks ~100 patch
+    /// infos a frame; each used to scan the patch, voice-handle and
+    /// rack tables whole (six linear searches over hundreds of entries
+    /// for one `patch_channels`), and every params-block entry scanned
+    /// the params-buffer table. First record wins in each index, which
+    /// is what the scans' `find` answered; `forget_patch` re-derives an
+    /// entry from what the table still holds.
+    ngs_patch_voice_idx: std::collections::HashMap<u32, u32>,
+    ngs_patch_dest_idx: std::collections::HashMap<u32, u32>,
+    ngs_voice_handle_idx: std::collections::HashMap<(u32, u32), u32>,
+    ngs_voice_rack_idx: std::collections::HashMap<u32, u32>,
+    ngs_rack_channels_idx: std::collections::HashMap<u32, u32>,
+    ngs_param_buf_idx: std::collections::HashMap<(u32, u32, u32), u32>,
+    ngs_param_module_idx: std::collections::HashMap<(u32, u32), u32>,
     /// The ONE port the host-side NGS mix is written into - see the election in
     /// [`out_output`]. `None` until a port has been elected.
     ///
@@ -327,9 +344,8 @@ impl AudioState {
         if !volume.is_finite() || volume < 0.0 {
             return;
         }
-        match self.ngs_patch_voice.iter().find(|(p, _)| *p == patch) {
-            Some((_, voice)) => {
-                let voice = *voice;
+        match self.patch_source(patch) {
+            Some(voice) => {
                 tracing::debug!(
                     target: "vitars::at9",
                     patch = format_args!("{patch:#x}"),
@@ -339,8 +355,8 @@ impl AudioState {
                     "routing volume applied"
                 );
                 match cell {
-                    Some((src, dst)) => self.at9.set_patch_cell(patch, src, dst, volume),
-                    None => self.at9.set_patch_matrix(patch, matrix),
+                    Some((src, dst)) => self.at9.set_patch_cell(voice, patch, src, dst, volume),
+                    None => self.at9.set_patch_matrix(voice, patch, matrix),
                 }
             }
             None => tracing::debug!(
@@ -355,10 +371,98 @@ impl AudioState {
     /// The cached params buffer for a `(voice, module, param)` triple, if one was
     /// already handed out.
     pub(crate) fn ngs_param_buf(&self, key: (u32, u32, u32)) -> Option<u32> {
-        self.ngs_param_bufs
-            .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, a)| *a)
+        self.ngs_param_buf_idx.get(&key).copied()
+    }
+
+    /// The first params buffer recorded for `(voice, module)`, whatever
+    /// interface it was locked under - what `sceNgsVoiceUnlockParams`
+    /// applies.
+    pub(crate) fn ngs_param_buf_for_module(&self, voice: u32, module: u32) -> Option<u32> {
+        self.ngs_param_module_idx.get(&(voice, module)).copied()
+    }
+
+    /// Record a params buffer and its indices. See the index fields.
+    pub(crate) fn record_param_buf(&mut self, key: (u32, u32, u32), addr: u32) {
+        self.ngs_param_bufs.push((key, addr));
+        self.ngs_param_buf_idx.entry(key).or_insert(addr);
+        self.ngs_param_module_idx
+            .entry((key.0, key.1))
+            .or_insert(addr);
+    }
+
+    /// Record a patch routing's source and destination. See the index fields.
+    pub(crate) fn record_patch(&mut self, patch: u32, source: u32, dest: u32) {
+        self.ngs_patch_voice.push((patch, source));
+        self.ngs_patch_dest.push((patch, dest));
+        self.ngs_patch_voice_idx.entry(patch).or_insert(source);
+        self.ngs_patch_dest_idx.entry(patch).or_insert(dest);
+    }
+
+    /// Drop every record of `patch` (its routing was removed or its
+    /// source voice reset), re-deriving the index entries from what the
+    /// tables still hold - a duplicate record, should one exist, is
+    /// what the old scan would have found next.
+    pub(crate) fn forget_patch(&mut self, patch: u32) {
+        self.ngs_patch_voice.retain(|(p, _)| *p != patch);
+        self.ngs_patch_dest.retain(|(p, _)| *p != patch);
+        match self.ngs_patch_voice.iter().find(|(p, _)| *p == patch) {
+            Some((_, source)) => {
+                self.ngs_patch_voice_idx.insert(patch, *source);
+            }
+            None => {
+                self.ngs_patch_voice_idx.remove(&patch);
+            }
+        }
+        match self.ngs_patch_dest.iter().find(|(p, _)| *p == patch) {
+            Some((_, dest)) => {
+                self.ngs_patch_dest_idx.insert(patch, *dest);
+            }
+            None => {
+                self.ngs_patch_dest_idx.remove(&patch);
+            }
+        }
+    }
+
+    /// The source voice `patch` carries, if it was created here.
+    pub(crate) fn patch_source(&self, patch: u32) -> Option<u32> {
+        self.ngs_patch_voice_idx.get(&patch).copied()
+    }
+
+    /// The destination voice `patch` routes into, if it was created here.
+    pub(crate) fn patch_dest(&self, patch: u32) -> Option<u32> {
+        self.ngs_patch_dest_idx.get(&patch).copied()
+    }
+
+    /// Record the voice handle handed out for `(rack, index)`.
+    pub(crate) fn record_voice_handle(&mut self, rack: u32, index: u32, voice: u32) {
+        self.ngs_voice_handles.push(((rack, index), voice));
+        self.ngs_voice_handle_idx
+            .entry((rack, index))
+            .or_insert(voice);
+        self.ngs_voice_rack_idx.entry(voice).or_insert(rack);
+    }
+
+    /// The voice handle already handed out for `(rack, index)`, if any.
+    pub(crate) fn voice_handle(&self, rack: u32, index: u32) -> Option<u32> {
+        self.ngs_voice_handle_idx.get(&(rack, index)).copied()
+    }
+
+    /// The rack `voice` was first fetched from, if it was fetched here.
+    pub(crate) fn voice_rack(&self, voice: u32) -> Option<u32> {
+        self.ngs_voice_rack_idx.get(&voice).copied()
+    }
+
+    /// Record a rack's channel count, replacing any earlier description
+    /// of the same rack (a rack re-initialised is described afresh).
+    pub(crate) fn record_rack_channels(&mut self, rack: u32, channels: u32) {
+        self.ngs_rack_channels.retain(|(r, _)| *r != rack);
+        self.ngs_rack_channels.push((rack, channels));
+        self.ngs_rack_channels_idx.insert(rack, channels);
+    }
+
+    /// Channels per voice of `rack`, if its description was seen.
+    pub(crate) fn rack_channels(&self, rack: u32) -> Option<u32> {
+        self.ngs_rack_channels_idx.get(&rack).copied()
     }
 
     /// Append one grain of a port's PCM to that port's raw-s16le capture file, if
@@ -655,10 +759,16 @@ pub(super) fn out_output(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
         //
         // A port that is elected wrongly is audible as the mix arriving at another port's
         // volume, so the election says which port it took, once.
-        let guest_silent = ctx
-            .read_bytes(buf, (grain * channels * 2).min(4096))
-            .iter()
-            .all(|&b| b == 0);
+        // Borrowed where the backing lends: this check ran an allocating
+        // bulk read of up to 4 KB on every grain, to answer one bit.
+        let silent_len = (grain * channels * 2).min(4096);
+        let guest_silent = match ctx.borrow_bytes(buf, silent_len) {
+            Some(bytes) => bytes.iter().all(|&b| b == 0),
+            None => ctx
+                .read_bytes(buf, silent_len)
+                .iter()
+                .all(|&b| b == 0),
+        };
         let playing = st.audio_state.at9.any_playing() && !no_ngs_mix();
         if playing && guest_silent && st.audio_state.ngs_port.is_none() {
             st.audio_state.ngs_port = Some(port);

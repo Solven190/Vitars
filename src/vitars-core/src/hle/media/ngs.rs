@@ -41,12 +41,7 @@ fn dump_mem(ctx: &GuestCtx, label: &str, addr: u32, len: usize) {
 pub(super) fn voice_unlock_params(ctx: &mut GuestCtx, st: &mut VitaState) {
     let voice = ctx.arg(0);
     let module = ctx.arg(1);
-    let addr = st
-        .audio_state
-        .ngs_param_bufs
-        .iter()
-        .find(|((v, m, _), _)| *v == voice && *m == module)
-        .map(|(_, a)| *a);
+    let addr = st.audio_state.ngs_param_buf_for_module(voice, module);
     if let Some(addr) = addr {
         if tracing::enabled!(target: "vitars::ngs", tracing::Level::TRACE) {
             tracing::trace!(
@@ -120,9 +115,9 @@ pub(super) fn trace_voice_call(st: &mut VitaState, nid: u32, args: [u32; 4]) {
     // and a decode failure deep into a stream (see `report_failed_voices`) by the refills
     // just before it.
     if v.len() >= VOICE_CALL_HISTORY {
-        v.remove(0);
+        v.pop_front();
     }
-    v.push((nid, args));
+    v.push_back((nid, args));
 }
 
 /// How many of a voice's most recent `sceNgsVoice*` calls are kept for the reports.
@@ -239,8 +234,7 @@ pub(super) fn voice_init(ctx: &mut GuestCtx, st: &mut VitaState) {
     if ctx.arg(2) & 1 != 0 {
         let a = &mut st.audio_state;
         for patch in a.at9.forget_outputs(voice) {
-            a.ngs_patch_voice.retain(|(p, _)| *p != patch);
-            a.ngs_patch_dest.retain(|(p, _)| *p != patch);
+            a.forget_patch(patch);
             dropped += 1;
         }
     }
@@ -606,8 +600,7 @@ pub(super) fn rack_init(
             ctx.read_u32(d + 16),
         );
         let def_name = voice_def_name(st, defn);
-        st.audio_state.ngs_rack_channels.retain(|(r, _)| *r != rack);
-        st.audio_state.ngs_rack_channels.push((rack, channels));
+        st.audio_state.record_rack_channels(rack, channels);
         if def_name.is_some_and(|n| n.ends_with("Buss"))
             && !st.audio_state.ngs_buss_racks.contains(&rack)
         {
@@ -731,19 +724,15 @@ pub(super) fn rack_get_voice_handle(
         )
     });
     let found = if memo {
-        st.audio_state
-            .ngs_voice_handles
-            .iter()
-            .find(|(k, _)| *k == (rack, index))
-            .copied()
+        st.audio_state.voice_handle(rack, index)
     } else {
         None
     };
-    let voice = match found.as_ref() {
-        Some((_, v)) => *v,
+    let voice = match found {
+        Some(v) => v,
         None => {
             let v = st.galloc(NGS_BLOCK_SIZE, 16);
-            st.audio_state.ngs_voice_handles.push(((rack, index), v));
+            st.audio_state.record_voice_handle(rack, index, v);
             v
         }
     };
@@ -893,7 +882,7 @@ fn voice_params_state(
         Some(a) => a,
         None => {
             let a = st.galloc(NGS_BLOCK_SIZE, 16);
-            st.audio_state.ngs_param_bufs.push((key, a));
+            st.audio_state.record_param_buf(key, a);
             // `uSize` is the size of the PARAMS INTERFACE being locked, not of the
             // block we happen to allocate for it.
             //
@@ -998,10 +987,8 @@ pub(super) fn patch_create_routing(
             destination_voice = format_args!("{destination_voice:#x}"),
             "patch routing created"
         );
-        st.audio_state.ngs_patch_voice.push((patch, source_voice));
         st.audio_state
-            .ngs_patch_dest
-            .push((patch, destination_voice));
+            .record_patch(patch, source_voice, destination_voice);
         st.audio_state
             .at9
             .add_patch(patch, source_voice, destination_voice);
@@ -1020,8 +1007,7 @@ pub(super) fn patch_create_routing(
 #[hostcall]
 pub(super) fn patch_remove_routing(_ctx: &mut GuestCtx, st: &mut VitaState, patch: u32) -> i32 {
     let a = &mut st.audio_state;
-    a.ngs_patch_voice.retain(|(p, _)| *p != patch);
-    a.ngs_patch_dest.retain(|(p, _)| *p != patch);
+    a.forget_patch(patch);
     let known = a.at9.remove_patch(patch);
     tracing::debug!(target: "vitars::at9", patch = format_args!("{patch:#x}"), known, "patch routing removed");
     0
@@ -1187,27 +1173,9 @@ fn at9_section(geo: vitars_atrac9::CodecInfo, start: i32, count: i32) -> Option<
 /// destination voice's. `None` for a patch or voice this engine did not see created.
 fn patch_channels(st: &VitaState, patch: u32) -> Option<(u32, u32)> {
     let a = &st.audio_state;
-    let channels_of = |voice: u32| -> Option<u32> {
-        let rack = a
-            .ngs_voice_handles
-            .iter()
-            .find(|(_, v)| *v == voice)
-            .map(|((r, _), _)| *r)?;
-        a.ngs_rack_channels
-            .iter()
-            .find(|(r, _)| *r == rack)
-            .map(|(_, c)| *c)
-    };
-    let source = a
-        .ngs_patch_voice
-        .iter()
-        .find(|(p, _)| *p == patch)
-        .map(|(_, v)| *v)?;
-    let dest = a
-        .ngs_patch_dest
-        .iter()
-        .find(|(p, _)| *p == patch)
-        .map(|(_, v)| *v)?;
+    let channels_of = |voice: u32| -> Option<u32> { a.rack_channels(a.voice_rack(voice)?) };
+    let source = a.patch_source(patch)?;
+    let dest = a.patch_dest(patch)?;
     Some((channels_of(source)?, channels_of(dest)?))
 }
 
@@ -1409,8 +1377,19 @@ pub(super) fn voice_set_params_block(
             let params = if block_state && entry_bytes != 0 && entry_bytes <= NGS_BLOCK_SIZE {
                 let id = ctx.read_u32(entry);
                 let state = voice_params_state(ctx, st, voice, module, id);
-                let bytes = ctx.read_bytes(entry, entry_bytes as usize);
-                ctx.write_bytes(state, &bytes);
+                // Onto the stack, not a `Vec`: an entry is at most
+                // `NGS_BLOCK_SIZE` bytes and this runs per params write.
+                // The borrow check keeps the old short-read behaviour for
+                // an entry that runs past guest memory, which a stack
+                // copy zero-filled by `read_into` would not.
+                if ctx.borrow_bytes(entry, entry_bytes as usize).is_some() {
+                    let mut bytes = [0u8; NGS_BLOCK_SIZE as usize];
+                    ctx.read_into(entry, &mut bytes[..entry_bytes as usize]);
+                    ctx.write_bytes(state, &bytes[..entry_bytes as usize]);
+                } else {
+                    let bytes = ctx.read_bytes(entry, entry_bytes as usize);
+                    ctx.write_bytes(state, &bytes);
+                }
                 state
             } else {
                 entry
@@ -2352,4 +2331,184 @@ mod lock_params_tests {
         assert_ne!(h.read_u32(voice_user), 0, "null output still memoises");
     }
 
+    /// Price the per-frame NGS crossings: params-block writes in their
+    /// shapes and patch volume/info against a full routing graph.
+    /// `cargo test --release -p vitars-core --lib ngs_crossing_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench"]
+    fn ngs_crossing_bench() {
+        use crate::nid::{lib, ngs};
+        const BASE: u32 = 0x1000_0000;
+        const ITERS: u32 = 200_000;
+        let bench = |name: &str, mut f: Box<dyn FnMut() -> u32>| {
+            for _ in 0..10_000 {
+                std::hint::black_box(f());
+            }
+            let mut best = u128::MAX;
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                for _ in 0..ITERS {
+                    std::hint::black_box(f());
+                }
+                best = best.min(start.elapsed().as_nanos() / u128::from(ITERS));
+            }
+            eprintln!("{name}: {best} ns/call");
+        };
+        let mk = |setup: &dyn Fn(&mut Vec<u8>)| {
+            let mut mem = vec![0u8; 0x400_0000];
+            setup(&mut mem);
+            let mut st = VitaState::new(
+                BASE,
+                0x400_0000,
+                Box::new(DeterministicWorld::default()),
+            );
+            st.set_preemptive(true);
+            st.set_current(0x1234);
+            (mem, st)
+        };
+        let word = |mem: &mut Vec<u8>, addr: u32, v: u32| {
+            let o = (addr - BASE) as usize;
+            mem[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        // Params block shapes. Block: header(module, chan) + params(id, size, ...).
+        // The block sits high, clear of the guest allocator.
+        for (name, module, id, size) in [
+            ("ngs-block module0-unknown-id", 0u32, 0x0101_0001u32, 96u32),
+            ("ngs-block module1-unknown", 1, 0x0101_0002, 40),
+            ("ngs-block module0-at9", 0, 0x0101_5caa, 96),
+            ("ngs-block module1-buss", 1, 0x0101_5ce1, 40),
+        ] {
+            let block = BASE + 0x30_0000;
+            let (mut mem, mut st) = mk(&|mem| {
+                word(mem, block, module);
+                word(mem, block + 4, 0xffff_ffff);
+                word(mem, block + 8, id);
+                word(mem, block + 12, size);
+                word(mem, block + 8 + 0x08, BASE + 0x20_0000);
+                word(mem, block + 8 + 0x0c, 0x3fc0);
+                word(mem, block + 8 + 0x58, 2);
+                let o = (block + 8 + 0x5c - BASE) as usize;
+                mem[o..o + 4].copy_from_slice(&[0xfe, 0x74, 0x09, 0xf0]);
+                word(mem, block + 8 + 0x10, 0.5f32.to_bits());
+            });
+            let total = 8 + size;
+            bench(name, Box::new(move || {
+                let mut regs = [0u32; REG_COUNT];
+                regs[..4].copy_from_slice(&[0x1234, block, total, BASE + 0x3000]);
+                let mut vfp = [0u32; VFP_ARG_COUNT];
+                let mut slice = SliceMemory(&mut mem);
+                let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, BASE);
+                crate::vita::dispatch(lib::SCE_NGS, ngs::VOICE_SET_PARAMS_BLOCK, &mut ctx, &mut st);
+                regs[0]
+            }));
+        }
+        for (name, fill) in [
+            ("ngs-block module0-pcm", true),
+            ("ngs-block module0-pcm-nosrc", false),
+        ] {
+            let block = BASE + 0x30_0000;
+            let (mut mem, mut st) = mk(&|mem| {
+                word(mem, block, 0);
+                word(mem, block + 4, 0xffff_ffff);
+                word(mem, block + 8, 0x0101_5ce6);
+                word(mem, block + 12, 84);
+                if fill {
+                    word(mem, block + 8 + 0x08, BASE + 0x20_0000);
+                    word(mem, block + 8 + 0x0c, 0x4000);
+                }
+                word(mem, block + 8 + 0x38, 48000f32.to_bits());
+                word(mem, block + 8 + 0x3c, 0.5f32.to_bits());
+                let o = (block + 8 + 0x4c - BASE) as usize;
+                mem[o] = 2; // channels
+                mem[o + 3] = 0; // format s16 at +0x4f
+            });
+            bench(name, Box::new(move || {
+                let mut regs = [0u32; REG_COUNT];
+                regs[..4].copy_from_slice(&[0x1234, block, 92, BASE + 0x3000]);
+                let mut vfp = [0u32; VFP_ARG_COUNT];
+                let mut slice = SliceMemory(&mut mem);
+                let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, BASE);
+                crate::vita::dispatch(lib::SCE_NGS, ngs::VOICE_SET_PARAMS_BLOCK, &mut ctx, &mut st);
+                regs[0]
+            }));
+        }
+        {
+            // Four unknown-module entries in one block.
+            let block = BASE + 0x30_0000;
+            let (mut mem, mut st) = mk(&|mem| {
+                for e in 0..4u32 {
+                    let at = block + e * 48;
+                    word(mem, at, e + 1);
+                    word(mem, at + 4, 0xffff_ffff);
+                    word(mem, at + 8, 0x0101_1000 + e);
+                    word(mem, at + 12, 40);
+                }
+            });
+            bench("ngs-block 4x-unknown-module", Box::new(move || {
+                let mut regs = [0u32; REG_COUNT];
+                regs[..4].copy_from_slice(&[0x1234, block, 192, BASE + 0x3000]);
+                let mut vfp = [0u32; VFP_ARG_COUNT];
+                let mut slice = SliceMemory(&mut mem);
+                let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, BASE);
+                crate::vita::dispatch(lib::SCE_NGS, ngs::VOICE_SET_PARAMS_BLOCK, &mut ctx, &mut st);
+                regs[0]
+            }));
+        }
+        {
+            // Unknown generator id, params bytes varying per call.
+            let block = BASE + 0x30_0000;
+            let (mut mem, mut st) = mk(&|mem| {
+                word(mem, block, 0);
+                word(mem, block + 4, 0xffff_ffff);
+                word(mem, block + 8, 0x0101_0001);
+                word(mem, block + 12, 96);
+            });
+            let mut tick = 0u32;
+            bench("ngs-block unknown-id-varying", Box::new(move || {
+                tick = (tick + 1) % 64;
+                let o = (block + 8 + 0x08 - BASE) as usize;
+                mem[o..o + 4].copy_from_slice(&(BASE + tick * 0x100).to_le_bytes());
+                let mut regs = [0u32; REG_COUNT];
+                regs[..4].copy_from_slice(&[0x1234, block, 104, BASE + 0x3000]);
+                let mut vfp = [0u32; VFP_ARG_COUNT];
+                let mut slice = SliceMemory(&mut mem);
+                let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, BASE);
+                crate::vita::dispatch(lib::SCE_NGS, ngs::VOICE_SET_PARAMS_BLOCK, &mut ctx, &mut st);
+                regs[0]
+            }));
+        }
+        // Patch volumes matrix / get info, last of 256 patches registered.
+        for (name, nid) in [
+            ("patch-volumes-matrix", ngs::VOICE_PATCH_SET_VOLUMES_MATRIX),
+            ("patch-get-info", ngs::PATCH_GET_INFO),
+        ] {
+            let (mut mem, mut st) = mk(&|mem| {
+                for i in 0..4 {
+                    word(mem, BASE + 0x4000 + i * 4, 0.5f32.to_bits());
+                }
+            });
+            for i in 0..256u32 {
+                st.audio_state
+                    .record_patch(0x10_0000 + i * 0x100, 0x20_0000 + i, 0x30_0000 + i);
+                st.audio_state
+                    .record_voice_handle(0x40_0000, i, 0x20_0000 + i);
+                st.audio_state
+                    .record_voice_handle(0x50_0000, i, 0x30_0000 + i);
+                st.audio_state
+                    .at9
+                    .add_patch(0x10_0000 + i * 0x100, 0x20_0000 + i, 0x30_0000 + i);
+            }
+            st.audio_state.record_rack_channels(0x40_0000, 2);
+            st.audio_state.record_rack_channels(0x50_0000, 2);
+            bench(name, Box::new(move || {
+                let mut regs = [0u32; REG_COUNT];
+                regs[..4].copy_from_slice(&[0x10_0000 + 255 * 0x100, BASE + 0x4000, 0, 0]);
+                let mut vfp = [0u32; VFP_ARG_COUNT];
+                let mut slice = SliceMemory(&mut mem);
+                let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut slice, BASE);
+                crate::vita::dispatch(lib::SCE_NGS, nid, &mut ctx, &mut st);
+                regs[0]
+            }));
+        }
+    }
 }

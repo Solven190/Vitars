@@ -345,8 +345,8 @@ pub(crate) struct At9Voice {
     resample_pos: f64,
     /// Decoded interleaved samples not yet mixed out.
     pending: VecDeque<i16>,
-    /// Reasons already reported for this voice - see [`At9Voice::refuse`].
-    reported: Vec<String>,
+    /// Refusal keys already reported for this voice - see [`At9Voice::refuse`].
+    reported: Vec<u64>,
     /// Whether this voice has ever contributed a non-zero sample to a mixed grain - see
     /// the "voice HEARD" report in [`At9Bank::mix_grain`].
     heard: bool,
@@ -375,6 +375,13 @@ impl At9Voice {
         }
     }
 
+    /// A refusal dedup key: the reporting site and the two values that make
+    /// this instance a different defect from another at the same site.
+    fn refusal_key(site: u64, a: u32, b: u32) -> u64 {
+        site.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (u64::from(a) << 32 | u64::from(b)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    }
+
     /// Report, ONCE per distinct reason, why this voice will not be heard.
     ///
     /// Unconditional (WARN, no env gate) for the same reason a shader fallback is:
@@ -382,24 +389,37 @@ impl At9Voice {
     /// the audio equivalent, and it is even easier to miss - nothing is on screen to
     /// look wrong. Deduplicated because the callers sit on the per-grain path, where
     /// an ungated log line would be its own performance defect.
-    fn refuse(&mut self, reason: std::fmt::Arguments<'_>) {
-        let text = reason.to_string();
-        if self.reported.contains(&text) {
+    ///
+    /// The dedup key is the caller's, and the reason is formatted only when the
+    /// key is new. Formatting first and deduping on the TEXT was the defect: a
+    /// refusal carrying a params dump formatted that dump - a hex rendering of
+    /// up to 256 bytes, several allocations - on every params write, then
+    /// scanned every distinct text this voice had ever reported, comparing
+    /// long strings that share their whole prefix. A title writing params
+    /// 31 times a frame paid microseconds a call for a report nobody read
+    /// twice, and the list (and the scan) grew with every distinct dump.
+    /// The key names the DEFECT (the site, and the values that make it a
+    /// different defect - a generator id, a channel count); the dump in the
+    /// first report is the evidence sample, and a later write of the same
+    /// defect with different bytes is the same finding, not a new one.
+    fn refuse(&mut self, key: u64, reason: impl FnOnce() -> String) {
+        if self.reported.contains(&key) {
             return;
         }
+        self.reported.push(key);
+        let text = reason();
         tracing::warn!(target: "vitars::at9", "NGS voice not audible: {text}");
-        self.reported.push(text);
     }
 
     /// The same, at DEBUG: for refusals that are a normal part of a title's traffic
     /// rather than a defect, which would be noise at WARN on every run.
-    fn refuse_quiet(&mut self, reason: std::fmt::Arguments<'_>) {
-        let text = reason.to_string();
-        if self.reported.contains(&text) {
+    fn refuse_quiet(&mut self, key: u64, reason: impl FnOnce() -> String) {
+        if self.reported.contains(&key) {
             return;
         }
+        self.reported.push(key);
+        let text = reason();
         tracing::debug!(target: "vitars::at9", "NGS voice not audible: {text}");
-        self.reported.push(text);
     }
 
     fn empty() -> At9Voice {
@@ -472,13 +492,15 @@ impl At9Voice {
             // Dump past the descriptor's own `uSize` (at +4) where it names one, so the
             // report covers the WHOLE struct rather than a prefix - the fields that
             // identify a generator (rate, channels, format) sit at the far end of it.
-            let size = ctx.read_u32(params_addr + 4).clamp(64, 256);
-            let head = ctx.read_bytes(params_addr, size as usize);
-            self.refuse_quiet(format_args!(
-                "params id {id:#010x} is not the AT9 player ({PARAMS_ID:#010x}) - this source \
-                 generator is not implemented, so the voice is silent. Its params at \
-                 {params_addr:#010x}: {head:02x?}"
-            ));
+            self.refuse_quiet(Self::refusal_key(1, id, 0), || {
+                let size = ctx.read_u32(params_addr + 4).clamp(64, 256);
+                let head = ctx.read_bytes(params_addr, size as usize);
+                format!(
+                    "params id {id:#010x} is not the AT9 player ({PARAMS_ID:#010x}) - this source \
+                     generator is not implemented, so the voice is silent. Its params at \
+                     {params_addr:#010x}: {head:02x?}"
+                )
+            });
             return false;
         }
         // The level is taken BEFORE the buffer is required, because a voice with no
@@ -500,25 +522,31 @@ impl At9Voice {
         let data_ptr = head_buf.map_or(0, |b| b.ptr);
         let data_bytes = head_buf.map_or(0, |b| b.bytes);
         if head_buf.is_none() {
-            let chain: Vec<String> = at9_bufs
-                .iter()
-                .enumerate()
-                .map(|(i, b)| format!("[{i}] ptr {:#010x} bytes {}", b.ptr, b.bytes))
-                .collect();
-            self.refuse(format_args!(
-                "AT9 player params carry no source buffer. The four-buffer chain reads {}",
-                chain.join(", ")
-            ));
+            self.refuse(Self::refusal_key(2, 0, 0), || {
+                let chain: Vec<String> = at9_bufs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| format!("[{i}] ptr {:#010x} bytes {}", b.ptr, b.bytes))
+                    .collect();
+                format!(
+                    "AT9 player params carry no source buffer. The four-buffer chain reads {}",
+                    chain.join(", ")
+                )
+            });
             return false;
         }
-        let cfg = ctx.read_bytes(params_addr + OFF_CONFIG, 4);
-        let config = [cfg[0], cfg[1], cfg[2], cfg[3]];
+        let config = ctx.read_u32(params_addr + OFF_CONFIG).to_le_bytes();
         // header byte must be 0xFE for a valid config; otherwise this isn't AT9.
         if config[0] != 0xFE {
-            self.refuse(format_args!(
-                "AT9 config word {config:02x?} does not start with 0xFE, so it is not an \
-                 ATRAC9 config - the source at {data_ptr:#010x} ({data_bytes} bytes) is dropped"
-            ));
+            self.refuse(
+                Self::refusal_key(3, u32::from_le_bytes(config), 0),
+                || {
+                    format!(
+                        "AT9 config word {config:02x?} does not start with 0xFE, so it is not an \
+                         ATRAC9 config - the source at {data_ptr:#010x} ({data_bytes} bytes) is dropped"
+                    )
+                },
+            );
             return false;
         }
         self.kind = SourceKind::At9;
@@ -733,12 +761,14 @@ impl At9Voice {
     fn load_pcm_params(&mut self, ctx: &GuestCtx, params_addr: u32) -> bool {
         let size = ctx.read_u32(params_addr + 4);
         if size != PCM_PARAMS_SIZE {
-            let head = ctx.read_bytes(params_addr, size.clamp(64, 256) as usize);
-            self.refuse(format_args!(
-                "PCM player params declare uSize {size}, not the {PCM_PARAMS_SIZE} this layout \
-                 was REd from - refusing rather than reading fields that may not be there. \
-                 Params at {params_addr:#010x}: {head:02x?}"
-            ));
+            self.refuse(Self::refusal_key(4, size, 0), || {
+                let head = ctx.read_bytes(params_addr, size.clamp(64, 256) as usize);
+                format!(
+                    "PCM player params declare uSize {size}, not the {PCM_PARAMS_SIZE} this layout \
+                     was REd from - refusing rather than reading fields that may not be there. \
+                     Params at {params_addr:#010x}: {head:02x?}"
+                )
+            });
             return false;
         }
         // Level first: a source-less voice here is a BUSS, and its level is the whole
@@ -758,10 +788,10 @@ impl At9Voice {
             )
         });
         let rate = f32::from_bits(ctx.read_u32(params_addr + OFF_PCM_RATE)) as i64;
-        let channels = u32::from(ctx.read_bytes(params_addr + OFF_PCM_CHANNELS, 1)[0]);
+        let channels = ctx.read_u32(params_addr + OFF_PCM_CHANNELS) & 0xff;
         // Where a key-on starts. An out-of-range slot is not a start this reading can
         // explain, so slot 0 stands - the old behaviour - rather than a guess.
-        let start_buffer = usize::from(ctx.read_bytes(params_addr + OFF_PCM_START_BUFFER, 1)[0]);
+        let start_buffer = (ctx.read_u32(params_addr + OFF_PCM_START_BUFFER) & 0xff) as usize;
         self.start_buffer = if start_buffer < PLAYER_BUFFERS {
             start_buffer
         } else {
@@ -786,41 +816,47 @@ impl At9Voice {
             // chain beside the raw params, and neither is answerable without them - which is
             // how one title's every sound after its splash movie stayed silent with a warning
             // already on screen saying so.
-            let chain: Vec<String> = (0..PLAYER_BUFFERS)
-                .map(|i| {
-                    let at = params_addr + OFF_BUFFER_PTR + i as u32 * PCM_BUFFER_STRIDE;
-                    format!(
-                        "[{i}] ptr {:#010x} bytes {}",
-                        ctx.read_u32(at),
-                        ctx.read_u32(at + 4)
-                    )
-                })
-                .collect();
-            let head = ctx.read_bytes(params_addr, PCM_PARAMS_SIZE as usize);
-            self.refuse(format_args!(
-                "PCM player params carry no source buffer (ptr {data_ptr:#010x}, {data_bytes} \
-                 bytes). The four-buffer chain reads {}. Params at {params_addr:#010x}: {head:02x?}",
-                chain.join(", ")
-            ));
+            self.refuse(Self::refusal_key(5, 0, 0), || {
+                let chain: Vec<String> = (0..PLAYER_BUFFERS)
+                    .map(|i| {
+                        let at = params_addr + OFF_BUFFER_PTR + i as u32 * PCM_BUFFER_STRIDE;
+                        format!(
+                            "[{i}] ptr {:#010x} bytes {}",
+                            ctx.read_u32(at),
+                            ctx.read_u32(at + 4)
+                        )
+                    })
+                    .collect();
+                let head = ctx.read_bytes(params_addr, PCM_PARAMS_SIZE as usize);
+                format!(
+                    "PCM player params carry no source buffer (ptr {data_ptr:#010x}, {data_bytes} \
+                     bytes). The four-buffer chain reads {}. Params at {params_addr:#010x}: {head:02x?}",
+                    chain.join(", ")
+                )
+            });
             return false;
         }
         if !(1..=2).contains(&channels) {
-            self.refuse(format_args!(
-                "PCM player params declare {channels} channels, which is not 1 or 2 - the \
-                 channel field is misread and the source is refused"
-            ));
+            self.refuse(Self::refusal_key(6, channels, 0), || {
+                format!(
+                    "PCM player params declare {channels} channels, which is not 1 or 2 - the \
+                     channel field is misread and the source is refused"
+                )
+            });
             return false;
         }
-        let format_byte = ctx.read_bytes(params_addr + OFF_PCM_FORMAT, 1)[0];
+        let format_byte = (ctx.read_u32(params_addr + OFF_PCM_FORMAT) & 0xff) as u8;
         let format = match format_byte {
             0 => PcmFormat::S16,
             1 => PcmFormat::Adpcm,
             other => {
-                self.refuse(format_args!(
-                    "PCM player params select source format {other}, which is neither raw s16 (0) \
-                     nor PS-ADPCM (1) - refusing rather than playing bytes in a format this does \
-                     not know, which would be noise at full scale"
-                ));
+                self.refuse(Self::refusal_key(7, u32::from(other), 0), || {
+                    format!(
+                        "PCM player params select source format {other}, which is neither raw s16 (0) \
+                         nor PS-ADPCM (1) - refusing rather than playing bytes in a format this does \
+                         not know, which would be noise at full scale"
+                    )
+                });
                 return false;
             }
         };
@@ -838,42 +874,52 @@ impl At9Voice {
             .find(|b| !b.is_empty() && !b.bytes.is_multiple_of(unit))
         {
             let bad = b.bytes;
-            self.refuse(format_args!(
-                "{format:?} source of {bad} bytes is not a whole number of {unit}-byte \
-                 units - the sample format is misread, so the source is refused"
-            ));
+            self.refuse(Self::refusal_key(8, unit, 0), || {
+                format!(
+                    "{format:?} source of {bad} bytes is not a whole number of {unit}-byte \
+                     units - the sample format is misread, so the source is refused"
+                )
+            });
             return false;
         }
         // Stereo PS-ADPCM interleaves whole blocks, so the buffer must divide into whole
         // interleave GROUPS - a remainder means the interleave is not what this reads.
         if format == PcmFormat::Adpcm && !data_bytes.is_multiple_of(ADPCM_BLOCK_BYTES * channels) {
-            self.refuse(format_args!(
-                "PS-ADPCM source of {data_bytes} bytes is not a whole number of {channels}-channel \
-                 16-byte block groups - the interleave is misread, so the source is refused"
-            ));
+            self.refuse(Self::refusal_key(9, channels, 0), || {
+                format!(
+                    "PS-ADPCM source of {data_bytes} bytes is not a whole number of {channels}-channel \
+                     16-byte block groups - the interleave is misread, so the source is refused"
+                )
+            });
             return false;
         }
         if !(4000..=192_000).contains(&rate) {
-            self.refuse(format_args!(
-                "PCM player params declare a {rate} Hz playback rate, which is outside any \
-                 plausible range - the rate field is misread and the source is refused"
-            ));
+            // Keyed by which side of the range, not the rate: a title's
+            // per-sound rates vary, and each distinct one is not a new defect.
+            self.refuse(Self::refusal_key(10, u32::from(rate > 192_000), 0), || {
+                format!(
+                    "PCM player params declare a {rate} Hz playback rate, which is outside any \
+                     plausible range - the rate field is misread and the source is refused"
+                )
+            });
             return false;
         }
         // The SOURCE BYTES, not just the params. Whether this generator's payload is raw
         // samples or a compressed bitstream cannot be told from the params at all, and
         // reading it wrong plays full-scale noise rather than failing - so the head of
         // the actual buffer is the evidence that settles it.
-        let head = ctx.read_bytes(data_ptr, 32);
-        tracing::debug!(
-            target: "vitars::at9",
-            ptr = format_args!("{data_ptr:#010x}"),
-            bytes = data_bytes,
-            rate,
-            channels,
-            level = self.level,
-            "PCM source head: {head:02x?}"
-        );
+        if tracing::enabled!(target: "vitars::at9", tracing::Level::DEBUG) {
+            let head = ctx.read_bytes(data_ptr, 32);
+            tracing::debug!(
+                target: "vitars::at9",
+                ptr = format_args!("{data_ptr:#010x}"),
+                bytes = data_bytes,
+                rate,
+                channels,
+                level = self.level,
+                "PCM source head: {head:02x?}"
+            );
+        }
         self.kind = SourceKind::Pcm;
         self.format = format;
         self.channels = channels;
@@ -943,9 +989,14 @@ impl At9Voice {
                 // `config` is copied out first: `refuse` takes `&mut self`, so reading a
                 // field inside its argument list is a borrow conflict.
                 let config = self.config;
-                self.refuse(format_args!(
-                    "the ATRAC9 decoder refused config {config:02x?}: {e:?} - this voice is SILENT"
-                ));
+                self.refuse(
+                    Self::refusal_key(11, u32::from_le_bytes(config), 0),
+                    || {
+                        format!(
+                            "the ATRAC9 decoder refused config {config:02x?}: {e:?} - this voice is SILENT"
+                        )
+                    },
+                );
             }
         }
     }
@@ -1461,19 +1512,12 @@ impl At9Voice {
                         // What the failure needs to be judged from: which slot of which chain,
                         // how far into it, the config the decoder was built from, and the bytes
                         // of the superframe that failed. A bare offset says only that it failed.
-                        let chain: Vec<String> = self
-                            .bufs
-                            .iter()
-                            .enumerate()
-                            .map(|(i, b)| {
-                                format!(
-                                    "[{i}] {:#010x}+{} loop {} next {}",
-                                    b.ptr, b.bytes, b.loop_count, b.next
-                                )
-                            })
-                            .collect();
-                        let head: Vec<String> =
-                            sf.iter().take(16).map(|b| format!("{b:02x}")).collect();
+                        // Copied out so the report can be formatted lazily, only
+                        // when its key is new (see `refuse`).
+                        let bufs = self.bufs;
+                        let mut head = [0u8; 16];
+                        let head_len = sf.len().min(16);
+                        head[..head_len].copy_from_slice(&sf[..head_len]);
                         let (cur, data_bytes, config) = (self.cur, self.data_bytes, self.config);
                         // A SUPERFRAME THAT IS ONE BYTE REPEATED IS THE TITLE'S DATA RUNNING
                         // OUT, NOT A DECODER FAULT. MEASURED on a football title: its
@@ -1485,28 +1529,46 @@ impl At9Voice {
                         // the device. That case is reported at DEBUG; a failure on varied bytes
                         // is a real decode fault and stays a WARN.
                         let uniform = sf.iter().all(|&b| b == sf[0]);
-                        let text = format!(
-                            "ATRAC9 decode failed {consumed} bytes into the source: {e:?} - the \
-                             voice stops here (slot {} of {}, {} bytes, superframe {sf_bytes} \
-                             bytes, frame {} at byte {inner}, spanning {spanning}, config \
-                             {:02x?}, superframe head {}){}",
-                            cur,
-                            chain.join(" | "),
-                            data_bytes,
-                            frame,
-                            config,
-                            head.join(""),
-                            if uniform {
-                                " - the superframe is one byte repeated, so the title's data ran \
-                                 out here (end-of-sound padding or freed memory)"
-                            } else {
-                                ""
-                            }
-                        );
+                        let key =
+                            Self::refusal_key(12, u32::from(uniform), u32::from_le_bytes(config));
+                        let reason = move || {
+                            let chain: Vec<String> = bufs
+                                .iter()
+                                .enumerate()
+                                .map(|(i, b)| {
+                                    format!(
+                                        "[{i}] {:#010x}+{} loop {} next {}",
+                                        b.ptr, b.bytes, b.loop_count, b.next
+                                    )
+                                })
+                                .collect();
+                            let head: Vec<String> = head[..head_len]
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect();
+                            format!(
+                                "ATRAC9 decode failed {consumed} bytes into the source: {e:?} - the \
+                                 voice stops here (slot {} of {}, {} bytes, superframe {sf_bytes} \
+                                 bytes, frame {} at byte {inner}, spanning {spanning}, config \
+                                 {:02x?}, superframe head {}){}",
+                                cur,
+                                chain.join(" | "),
+                                data_bytes,
+                                frame,
+                                config,
+                                head.join(""),
+                                if uniform {
+                                    " - the superframe is one byte repeated, so the title's data ran \
+                                     out here (end-of-sound padding or freed memory)"
+                                } else {
+                                    ""
+                                }
+                            )
+                        };
                         if uniform {
-                            self.refuse_quiet(format_args!("{text}"));
+                            self.refuse_quiet(key, reason);
                         } else {
-                            self.refuse(format_args!("{text}"));
+                            self.refuse(key, reason);
                         }
                         return;
                     }
@@ -2233,6 +2295,14 @@ pub(crate) struct At9Bank {
     /// written second - replaced the dry path, and that title's whole NGS mix played at gain
     /// 0.000: silent, with every voice decoding real audio.
     outputs: std::collections::BTreeMap<u32, Vec<PatchOut>>,
+    /// How many patches route INTO each voice - the index behind
+    /// [`At9Bank::is_buss`], which the params path asks per unknown module
+    /// and `play` per voice. Scanning every patch of every voice to answer
+    /// it made each such call cost the size of the whole routing graph.
+    /// Maintained by the four routing mutations (`add_patch`,
+    /// `remove_patch`, `forget_voice`, `forget_outputs`) and by nothing
+    /// else; a destination whose count reaches zero is removed.
+    dest_counts: std::collections::HashMap<u32, u32>,
     /// Voices played with no source, still unexplained - see `VOICES_NO_SOURCE`.
     ///
     /// Held rather than only counted because the explanation can arrive LATER: `play` decides
@@ -2278,20 +2348,26 @@ impl At9Bank {
                 note_voice_started();
                 v.start()
             }
-            Some(v) if is_buss => v.refuse_quiet(format_args!(
-                "sceNgsVoicePlay on buss voice {voice:#x} - no source of its own, as expected"
-            )),
-            Some(v) => v.refuse(format_args!(
-                "sceNgsVoicePlay on voice {voice:#x}, but no source was captured from its \
-                 player params"
-            )),
+            Some(v) if is_buss => v.refuse_quiet(At9Voice::refusal_key(13, voice, 0), || {
+                format!(
+                    "sceNgsVoicePlay on buss voice {voice:#x} - no source of its own, as expected"
+                )
+            }),
+            Some(v) => v.refuse(At9Voice::refusal_key(14, voice, 0), || {
+                format!(
+                    "sceNgsVoicePlay on voice {voice:#x}, but no source was captured from its \
+                     player params"
+                )
+            }),
             None => {
                 let v = self.voices.entry(voice).or_insert_with(At9Voice::empty);
                 if is_buss {
-                    v.refuse_quiet(format_args!(
-                        "sceNgsVoicePlay on buss voice {voice:#x} - no params of its own, as \
-                         expected"
-                    ));
+                    v.refuse_quiet(At9Voice::refusal_key(15, voice, 0), || {
+                        format!(
+                            "sceNgsVoicePlay on buss voice {voice:#x} - no params of its own, as \
+                             expected"
+                        )
+                    });
                 } else {
                     VOICES_NO_SOURCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.no_source.insert(voice);
@@ -2309,11 +2385,13 @@ impl At9Bank {
                     // subtracts the ones `set_route` later explained and reports only the
                     // residue as silent sounds (1 in that race). This still names each voice
                     // at DEBUG for whoever is chasing that residue.
-                    v.refuse_quiet(format_args!(
-                        "sceNgsVoicePlay on voice {voice:#x}, which never locked/unlocked player \
-                         params at all - nothing to decode (may yet turn out to be a buss: its \
-                         routing can arrive after this call)"
-                    ));
+                    v.refuse_quiet(At9Voice::refusal_key(16, voice, 0), || {
+                        format!(
+                            "sceNgsVoicePlay on voice {voice:#x}, which never locked/unlocked player \
+                             params at all - nothing to decode (may yet turn out to be a buss: its \
+                             routing can arrive after this call)"
+                        )
+                    });
                 }
             }
         }
@@ -2325,7 +2403,19 @@ impl At9Bank {
     /// a source voice affects one sound, a stage on a buss affects everything routed through
     /// it, and the missing attenuation in this mixer is at a buss by elimination.
     pub(crate) fn is_buss(&self, voice: u32) -> bool {
-        self.outputs.values().flatten().any(|o| o.dest == voice)
+        self.dest_counts.contains_key(&voice)
+    }
+
+    /// One patch more (or, with `delta` -1, one fewer) routes into `dest`.
+    fn note_dest(&mut self, dest: u32, delta: i32) {
+        if delta > 0 {
+            *self.dest_counts.entry(dest).or_insert(0) += 1;
+        } else if let Some(count) = self.dest_counts.get_mut(&dest) {
+            *count -= 1;
+            if *count == 0 {
+                self.dest_counts.remove(&dest);
+            }
+        }
     }
 
     /// Whether a play on `voice` was counted as a sound with no source.
@@ -2363,6 +2453,11 @@ impl At9Bank {
     pub(crate) fn add_patch(&mut self, patch: u32, source: u32, destination: u32) {
         if source != 0 && destination != 0 && source != destination {
             let outs = self.outputs.entry(source).or_default();
+            let replaced: Vec<u32> = outs
+                .iter()
+                .filter(|o| o.patch == patch)
+                .map(|o| o.dest)
+                .collect();
             outs.retain(|o| o.patch != patch);
             outs.push(PatchOut {
                 patch,
@@ -2370,6 +2465,10 @@ impl At9Bank {
                 m: IDENTITY,
                 set: false,
             });
+            for dest in replaced {
+                self.note_dest(dest, -1);
+            }
+            self.note_dest(destination, 1);
             // A voice we already complained had no source, which something now routes INTO,
             // is a BUSS whose routing simply arrived after its play. See `At9Bank::no_source`.
             if self.no_source.remove(&destination) {
@@ -2381,54 +2480,90 @@ impl At9Bank {
     /// `sceNgsPatchRemoveRouting`: `patch` no longer carries anything. Answers whether it was
     /// a patch this bank knew.
     pub(crate) fn remove_patch(&mut self, patch: u32) -> bool {
-        let mut found = false;
+        let mut removed: Vec<u32> = Vec::new();
         self.outputs.retain(|_, outs| {
-            let before = outs.len();
-            outs.retain(|o| o.patch != patch);
-            found |= outs.len() != before;
+            outs.retain(|o| {
+                if o.patch == patch {
+                    removed.push(o.dest);
+                    false
+                } else {
+                    true
+                }
+            });
             !outs.is_empty()
         });
+        let found = !removed.is_empty();
+        for dest in removed {
+            self.note_dest(dest, -1);
+        }
         found
     }
 
     /// Every patch out of `voice` and every patch into it - the voice's rack was released.
     pub(crate) fn forget_voice(&mut self, voice: u32) {
-        self.outputs.remove(&voice);
+        let mut removed: Vec<u32> = self
+            .outputs
+            .remove(&voice)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|o| o.dest)
+            .collect();
         self.outputs.retain(|_, outs| {
-            outs.retain(|o| o.dest != voice);
+            outs.retain(|o| {
+                if o.dest == voice {
+                    removed.push(o.dest);
+                    false
+                } else {
+                    true
+                }
+            });
             !outs.is_empty()
         });
+        for dest in removed {
+            self.note_dest(dest, -1);
+        }
     }
 
     /// Drop every patch out of `voice` (its routing was reset) and answer their handles.
     pub(crate) fn forget_outputs(&mut self, voice: u32) -> Vec<u32> {
-        self.outputs
-            .remove(&voice)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|o| o.patch)
-            .collect()
+        let outs = self.outputs.remove(&voice).unwrap_or_default();
+        for o in &outs {
+            self.note_dest(o.dest, -1);
+        }
+        outs.into_iter().map(|o| o.patch).collect()
     }
 
-    fn patch_mut(&mut self, patch: u32) -> Option<&mut PatchOut> {
+    /// The patch `patch` out of `source`, if that voice carries it. The
+    /// caller resolved the source from the patch handle already (that is
+    /// how it knows the patch exists), so the search is one voice's list -
+    /// a handful - not every patch in the graph, which a title writing
+    /// ~100 patch volumes a frame paid whole each time.
+    fn patch_mut(&mut self, source: u32, patch: u32) -> Option<&mut PatchOut> {
         self.outputs
-            .values_mut()
-            .flatten()
+            .get_mut(&source)?
+            .iter_mut()
             .find(|o| o.patch == patch)
     }
 
     /// `sceNgsVoicePatchSetVolume`: ONE cell of `patch`'s matrix, source channel `src` to
     /// destination channel `dst`. See [`PatchOut`].
-    pub(crate) fn set_patch_cell(&mut self, patch: u32, src: usize, dst: usize, volume: f32) {
-        if let Some(o) = self.patch_mut(patch) {
+    pub(crate) fn set_patch_cell(
+        &mut self,
+        source: u32,
+        patch: u32,
+        src: usize,
+        dst: usize,
+        volume: f32,
+    ) {
+        if let Some(o) = self.patch_mut(source, patch) {
             o.m[src & 1][dst & 1] = volume;
             o.set = true;
         }
     }
 
     /// `sceNgsVoicePatchSetVolumesMatrix`: all four cells of `patch`, `m[source][destination]`.
-    pub(crate) fn set_patch_matrix(&mut self, patch: u32, m: [[f32; 2]; 2]) {
-        if let Some(o) = self.patch_mut(patch) {
+    pub(crate) fn set_patch_matrix(&mut self, source: u32, patch: u32, m: [[f32; 2]; 2]) {
+        if let Some(o) = self.patch_mut(source, patch) {
             o.m = m;
             o.set = true;
         }
@@ -3033,6 +3168,46 @@ mod buss_tests {
         );
     }
 
+    /// A REFUSAL IS REPORTED ONCE, AND REPEATING IT COSTS NO REPORT WORK.
+    ///
+    /// The dedup used to run AFTER the report was formatted - hex dump of
+    /// the params block included - and compared the whole string against
+    /// every distinct report the voice had ever made, so a title writing
+    /// the same uninterpreted params every frame paid microseconds of
+    /// formatting and string scanning per write, growing as its buffers
+    /// and pointers varied. The observable half of that defect is the
+    /// bulk read the dump makes: after the first report, the same defect
+    /// must not read the block again, even with a byte changed - the
+    /// changed byte is exactly what used to make a new string to format,
+    /// scan and keep.
+    #[test]
+    fn a_repeated_refusal_reads_no_dump() {
+        let mut mem = vec![0u8; 256];
+        // An uninterpreted generator id, 96-byte block.
+        mem[0..4].copy_from_slice(&0x0101_0001u32.to_le_bytes());
+        mem[4..8].copy_from_slice(&96u32.to_le_bytes());
+        let mut regs = [0u32; crate::REG_COUNT];
+        let mut vfp = [0u32; crate::host_calls::VFP_ARG_COUNT];
+        let mut bank = At9Bank::default();
+        {
+            let mut slice = crate::host_calls::SliceMemory(&mut mem);
+            let ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            bank.set_player_params(&ctx, 7, 0);
+        }
+        mem[8] = 0x5a;
+        let before = crate::perf::guest_accesses().1;
+        {
+            let mut slice = crate::host_calls::SliceMemory(&mut mem);
+            let ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, 0);
+            bank.set_player_params(&ctx, 7, 0);
+        }
+        assert_eq!(
+            crate::perf::guest_accesses().1 - before,
+            0,
+            "the same refusal formatted its dump again"
+        );
+    }
+
     #[test]
     fn buss_levels_multiply_along_the_route() {
         let mut bank = At9Bank::default();
@@ -3094,12 +3269,12 @@ mod buss_tests {
         bank.add_patch(100, 1, 3); // dry
         bank.add_patch(101, 1, 2); // send
         bank.add_patch(102, 2, 3);
-        bank.set_patch_matrix(100, [[0.5, 0.0], [0.0, 0.5]]);
-        bank.set_patch_matrix(101, [[0.0, 0.0], [0.0, 0.0]]);
+        bank.set_patch_matrix(1, 100, [[0.5, 0.0], [0.0, 0.5]]);
+        bank.set_patch_matrix(1, 101, [[0.0, 0.0], [0.0, 0.0]]);
         assert_eq!(bank.source_matrix(1), [[0.5, 0.0], [0.0, 0.5]]);
         // A send that is turned up adds its path: 0.5 dry + 0.25 through the send at level 0.5.
         bank.voices.get_mut(&2).unwrap().level = 0.5;
-        bank.set_patch_matrix(101, [[0.5, 0.0], [0.0, 0.5]]);
+        bank.set_patch_matrix(1, 101, [[0.5, 0.0], [0.0, 0.5]]);
         assert_eq!(bank.source_matrix(1), [[0.75, 0.0], [0.0, 0.75]]);
         assert!(bank.is_buss(2) && bank.is_buss(3) && !bank.is_buss(1));
     }
@@ -3115,7 +3290,7 @@ mod buss_tests {
         bank.add_patch(100, 1, 3);
         assert_eq!(bank.forget_outputs(1), vec![100]);
         bank.add_patch(101, 1, 3);
-        bank.set_patch_matrix(101, [[0.25, 0.0], [0.0, 0.25]]);
+        bank.set_patch_matrix(1, 101, [[0.25, 0.0], [0.0, 0.25]]);
         assert_eq!(bank.source_matrix(1), [[0.25, 0.0], [0.0, 0.25]]);
     }
 
@@ -3127,9 +3302,9 @@ mod buss_tests {
         bank.voices.insert(1, ready(&[], 2, 1.0));
         bank.voices.insert(3, buss(1.0));
         bank.add_patch(100, 1, 3);
-        bank.set_patch_matrix(100, [[0.5, 0.0], [0.0, 0.5]]);
+        bank.set_patch_matrix(1, 100, [[0.5, 0.0], [0.0, 0.5]]);
         bank.add_patch(200, 1, 3);
-        bank.set_patch_matrix(200, [[0.5, 0.0], [0.0, 0.5]]);
+        bank.set_patch_matrix(1, 200, [[0.5, 0.0], [0.0, 0.5]]);
         assert_eq!(
             bank.source_matrix(1),
             [[1.0, 0.0], [0.0, 1.0]],
