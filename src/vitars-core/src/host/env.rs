@@ -562,6 +562,16 @@ pub trait ImportDispatch {
         0
     }
 
+    /// The guest address of the kernel mutex table the fast
+    /// kernel-mutex imports index, or 0 for none. The table is
+    /// placed before the guest runs and never moves, so the
+    /// engine caches it as it caches the SA bank; a host that
+    /// does not track mutex ownership answers 0 and those forms
+    /// fall back whole.
+    fn mutex_table(&self) -> u32 {
+        0
+    }
+
     // preemptive scheduler hooks (default no-ops)
     //
     // The single-worker `Vm`/`Scheduler` never call these; only the preemptive
@@ -996,6 +1006,10 @@ impl ImportDispatch for VitaEnv {
 
     fn sa_bank(&self) -> u32 {
         self.state.sa_bank()
+    }
+
+    fn mutex_table(&self) -> u32 {
+        self.state.fast_mutex_table()
     }
 
     fn set_thread_exit(&mut self, thid: i32, code: u32) {
@@ -1467,6 +1481,10 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn sa_bank(&self) -> u32 {
         self.borrow().sa_bank()
+    }
+
+    fn mutex_table(&self) -> u32 {
+        self.borrow().mutex_table()
     }
 
     fn set_current_thread(&mut self, thid: i32) {

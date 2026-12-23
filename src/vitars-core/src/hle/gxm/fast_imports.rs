@@ -59,6 +59,26 @@
 //! owner written is the scheduler's current thread, handed to
 //! [`plan`] by the engine - not the fiber-logical thread id.
 //!
+//! # Kernel mutexes
+//! `sceKernelLockMutex` / `TryLock` / `Unlock` in their count-1
+//! uncontended form are the same four words, in the kernel mutex
+//! table inside the host-mirror block (`crate::vita::kmutex`):
+//! the entry the uid indexes names the uid, its owner, its depth
+//! and its parked-waiter count. The table's address is host
+//! state, cached by the engine as the SA bank is - placed before
+//! the guest runs and never moved - and answered only under the
+//! preemptive scheduler, the one model where ownership is
+//! tracked at all. Only a FREE take and an owner release with
+//! nobody parked are claimed; recursion (the handler's
+//! non-recursive refusal needs the creation attr, which is host
+//! state), contention, a colliding or deleted mutex (no entry
+//! names it), an opened alias (its entry names the creating
+//! uid, not the alias) and any other count fall back whole.
+//! The `_CB` lock spellings are absent: they also process
+//! pending callbacks. One title's opening movie runs two 8 kHz
+//! poll loops over one kernel mutex - some 198 lock/unlock
+//! pairs a frame, each pair two host crossings before this.
+//!
 //! # Clock reads
 //! The process/system clock spellings (`GetProcessTime{,Wide,Low}`
 //! and their `Core` twins, `GetSystemTimeWide`, `LibcClock`) are one
@@ -163,7 +183,7 @@ use crate::nid::{
     display as dn, gxm as g, libkernel as lk, lwsync as lw, processmgr as pm, services as sv,
     sync as sy,
 };
-use crate::vita::lwwork;
+use crate::vita::{kmutex, lwwork};
 use crate::{REG_COUNT, SP, VFP_ARG_COUNT};
 
 /// One fast import's shape. `offset` is a byte offset into the context
@@ -219,6 +239,9 @@ pub enum FastImport {
     /// Count-1 lightweight-mutex take of a free work area, or owner
     /// release with nobody parked. See the module docs.
     LwMutex { lock: bool },
+    /// Count-1 kernel-mutex take of a free table entry, or owner
+    /// release with nobody parked. See the module docs.
+    KernelMutex { lock: bool },
     /// `sceKernelGetProcessTime` and its `Core` twin: the cached
     /// clock's two words stored through r0, return 0. Uncached, it
     /// falls back (see the module docs).
@@ -556,6 +579,15 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
     (lw::UNLOCK_LW_MUTEX, FastImport::LwMutex { lock: false }),
     (lw::UNLOCK_LW_MUTEX2, FastImport::LwMutex { lock: false }),
     (lw::UNLOCK_LW_MUTEX_0, FastImport::LwMutex { lock: false }),
+    // Kernel mutexes, every spelling the dispatch routes to the
+    // same handler except the callback-processing `_CB` locks.
+    (sy::LOCK_MUTEX, FastImport::KernelMutex { lock: true }),
+    (
+        sy::LOCK_MUTEX_UNDERSCORE,
+        FastImport::KernelMutex { lock: true },
+    ),
+    (sy::TRY_LOCK_MUTEX, FastImport::KernelMutex { lock: true }),
+    (sy::UNLOCK_MUTEX, FastImport::KernelMutex { lock: false }),
     // Clock reads, every spelling the dispatch routes to the same
     // three handlers (see the module docs).
     (lk::GET_PROCESS_TIME, FastImport::ClockStore),
@@ -837,6 +869,7 @@ pub fn plan(
     gxm_context: Option<u32>,
     clock_us: Option<u64>,
     sa_bank: Option<u32>,
+    mutex_table: Option<u32>,
     thid: i32,
 ) -> Option<FastPlan> {
     plan_gated(
@@ -850,6 +883,7 @@ pub fn plan(
         gxm_context,
         clock_us,
         sa_bank,
+        mutex_table,
         uniform_watch_armed(),
         thid,
     )
@@ -885,6 +919,7 @@ fn plan_gated(
     gxm_context: Option<u32>,
     clock_us: Option<u64>,
     sa_bank: Option<u32>,
+    mutex_table: Option<u32>,
     uniform_watch: bool,
     thid: i32,
 ) -> Option<FastPlan> {
@@ -1066,6 +1101,41 @@ fn plan_gated(
                     push(work.wrapping_add(lwwork::off::OWNER), lwwork::NO_OWNER);
                 }
                 push(work.wrapping_add(lwwork::off::COUNT), held - 1);
+            }
+        }
+        FastImport::KernelMutex { lock } => {
+            // `kmutex::fast_lock` / `fast_unlock`'s guard, narrowed
+            // to the shapes needing no host state (module docs):
+            // a free take, or an owner release, nobody parked.
+            let table = mutex_table.filter(|&table| table != 0)?;
+            let uid = regs[0];
+            if regs[1] != 1 {
+                return None;
+            }
+            let entry = kmutex::entry_addr(table, uid as i32);
+            if word_at(mem, base, entry.wrapping_add(kmutex::off::ID)) != uid
+                || word_at(mem, base, entry.wrapping_add(kmutex::off::WAITERS)) != 0
+            {
+                return None;
+            }
+            let held = word_at(mem, base, entry.wrapping_add(kmutex::off::COUNT));
+            if lock {
+                if held != 0 {
+                    return None;
+                }
+                // Owner before count, the handler's take order.
+                push(entry.wrapping_add(kmutex::off::OWNER), thid as u32);
+                push(entry.wrapping_add(kmutex::off::COUNT), 1);
+            } else {
+                if held == 0
+                    || held > i32::MAX as u32
+                    || word_at(mem, base, entry.wrapping_add(kmutex::off::OWNER)) != thid as u32
+                {
+                    return None;
+                }
+                // The owner word stands at zero depth, as the
+                // handler leaves it: freeness reads off the count.
+                push(entry.wrapping_add(kmutex::off::COUNT), held - 1);
             }
         }
         FastImport::ClockStore => {
@@ -1599,6 +1669,12 @@ mod tests {
     /// seeded current thread (0x1234) one level deep.
     const LW_FREE: u32 = BASE + 0x1000;
     const LW_HELD: u32 = BASE + 0x1020;
+    /// Kernel-mutex fixtures: the table, and the uids a fresh
+    /// state's first two creates hand out - one free, one held
+    /// by the seeded current thread (0x1234) one level deep.
+    const MUTEX_TABLE: u32 = BASE + 0x5000;
+    const KM_FREE: u32 = 0x100;
+    const KM_HELD: u32 = 0x101;
     /// Bulk-copy fixtures: the SA bank the host places at
     /// `SA_BANK` (see `host_path`), a parameter record at
     /// register 4, 64 source components, the uniform buffer they
@@ -1675,6 +1751,16 @@ mod tests {
             put(work + lwwork::off::OWNER, owner);
             put(work + lwwork::off::COUNT, count);
             put(work + lwwork::off::WAITERS, 0);
+        }
+        // The kernel-mutex entries as a create leaves them, so
+        // the host creates in `host_path` rewrite the same words
+        // and only the call itself differs.
+        for (uid, owner, count) in [(KM_FREE, 0, 0), (KM_HELD, 0x1234, 1)] {
+            let entry = kmutex::entry_addr(MUTEX_TABLE, uid as i32);
+            put(entry + kmutex::off::ID, uid);
+            put(entry + kmutex::off::OWNER, owner);
+            put(entry + kmutex::off::COUNT, count);
+            put(entry + kmutex::off::WAITERS, 0);
         }
         // The SA bank's high-water mark starts at zero, so the
         // uniform record raises it where both paths can see it.
@@ -1760,6 +1846,11 @@ mod tests {
                 regs[0] = if lock { LW_FREE } else { LW_HELD };
                 regs[1] = 1;
             }
+            FastImport::KernelMutex { lock } => {
+                regs[0] = if lock { KM_FREE } else { KM_HELD };
+                regs[1] = 1;
+                regs[2] = 0;
+            }
             FastImport::UniformDataF => {
                 // Buffer, parameter, component offset 2 (so the
                 // run starts at register 6), 16 components, and
@@ -1820,6 +1911,14 @@ mod tests {
             st.lwmutex_register(&mut ctx, LW_FREE);
             st.lwmutex_register_init(&mut ctx, LW_HELD, 1);
         }
+        if matches!(fast_import(func_nid), Some(FastImport::KernelMutex { .. })) {
+            st.set_mutex_table(MUTEX_TABLE);
+            // The fixture uids are a fresh state's first two
+            // creates; the held one starts one level deep in
+            // the seeded current thread, as seeded.
+            assert_eq!(st.create_mutex(&mut ctx, "free", 0, 0), KM_FREE as i32);
+            assert_eq!(st.create_mutex(&mut ctx, "held", 0, 1), KM_HELD as i32);
+        }
         crate::vita::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
     }
 
@@ -1841,6 +1940,7 @@ mod tests {
             Some(regs[0]),
             Some(CLOCK_US),
             Some(SA_BANK),
+            Some(MUTEX_TABLE),
             0x1234,
         )
         .expect("seeded arguments take the fast path");
@@ -1895,6 +1995,7 @@ mod tests {
                 None,
                 None,
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234,
             )
             .expect("cached base plans");
@@ -1972,6 +2073,7 @@ mod tests {
                     Some(CTX),
                     None,
                     Some(SA_BANK),
+                    Some(MUTEX_TABLE),
                     0x1234
                 ),
                 None
@@ -1990,6 +2092,7 @@ mod tests {
                 Some(CTX),
                 None,
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234
             ),
             None
@@ -2008,6 +2111,7 @@ mod tests {
                     Some(CTX),
                     None,
                     Some(SA_BANK),
+                    Some(MUTEX_TABLE),
                     0x1234
                 ),
                 None
@@ -2025,6 +2129,7 @@ mod tests {
                 Some(CTX),
                 None,
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234
             ),
             None
@@ -2045,6 +2150,7 @@ mod tests {
                 Some(CTX),
                 None,
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234
             ),
             None
@@ -2062,6 +2168,7 @@ mod tests {
                 Some(CTX),
                 None,
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234
             ),
             None
@@ -2092,6 +2199,7 @@ mod tests {
                         cached,
                         None,
                         Some(SA_BANK),
+                        Some(MUTEX_TABLE),
                         0x1234
                     ),
                     None,
@@ -2128,6 +2236,7 @@ mod tests {
                     Some(CTX),
                     None,
                     Some(SA_BANK),
+                    Some(MUTEX_TABLE),
                     0x1234
                 ),
                 None,
@@ -2151,6 +2260,7 @@ mod tests {
                     Some(CTX),
                     None,
                     Some(SA_BANK),
+                    Some(MUTEX_TABLE),
                     0x1234
                 ),
                 None
@@ -2177,6 +2287,7 @@ mod tests {
                 Some(CTX),
                 None,
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234
             ),
             None
@@ -2196,6 +2307,7 @@ mod tests {
                 Some(CTX),
                 None,
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234
             ),
             None
@@ -2215,6 +2327,7 @@ mod tests {
                 Some(CTX),
                 None,
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234
             ),
             None
@@ -2246,6 +2359,7 @@ mod tests {
                     None,
                     None,
                     Some(SA_BANK),
+                    Some(MUTEX_TABLE),
                     0x1234
                 ),
                 None,
@@ -2272,6 +2386,7 @@ mod tests {
                 None,
                 None,
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234
             ),
             None
@@ -2299,6 +2414,7 @@ mod tests {
                     None,
                     None,
                     Some(SA_BANK),
+                    Some(MUTEX_TABLE),
                     0x1234
                 ),
                 None,
@@ -2351,6 +2467,7 @@ mod tests {
                 None,
                 Some(CLOCK_US),
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234,
             )
             .expect("cached clock plans");
@@ -2375,6 +2492,7 @@ mod tests {
                     None,
                     None,
                     Some(SA_BANK),
+                    Some(MUTEX_TABLE),
                     0x1234
                 ),
                 None,
@@ -2468,6 +2586,7 @@ mod tests {
                 None,
                 Some(CLOCK_US),
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234,
             )
             .expect("cached clock plans");
@@ -2492,6 +2611,7 @@ mod tests {
                     None,
                     None,
                     Some(SA_BANK),
+                    Some(MUTEX_TABLE),
                     0x1234
                 )
                 .is_some(),
@@ -2517,6 +2637,7 @@ mod tests {
                 None,
                 Some(CLOCK_US),
                 Some(SA_BANK),
+                Some(MUTEX_TABLE),
                 0x1234,
             )
             .expect("null RTC pointer still plans");
@@ -2546,6 +2667,7 @@ mod tests {
                         | FastImport::TlsAddr
                         | FastImport::ReserveUniform { .. }
                         | FastImport::LwMutex { .. }
+                        | FastImport::KernelMutex { .. }
                         | FastImport::PrecomputedState { .. }
                 ) {
                     continue;
@@ -2587,7 +2709,19 @@ mod tests {
                          sa: Option<u32>,
                          watch: bool| {
             plan_gated(
-                spec, regs, &vfp, mem, BASE, None, None, gxm, None, sa, watch, 0x1234,
+                spec,
+                regs,
+                &vfp,
+                mem,
+                BASE,
+                None,
+                None,
+                gxm,
+                None,
+                sa,
+                Some(MUTEX_TABLE),
+                watch,
+                0x1234,
             )
         };
         let put = |mem: &mut [u8], addr: u32, value: u32| {
@@ -2921,6 +3055,7 @@ mod tests {
                     Some(CTX),
                     None,
                     Some(SA_BANK),
+                    Some(MUTEX_TABLE),
                     0x1234,
                 )
                 .expect("bench shape plans");
@@ -2951,6 +3086,222 @@ mod tests {
         ] {
             assert!(fast_import(nid).is_some(), "NID {nid:#010x} is fast");
         }
+    }
+
+    /// Kernel-mutex forms: in the table at all, except the
+    /// callback-processing spellings, which keep the host.
+    #[test]
+    fn kernel_mutex_forms_are_fast() {
+        for nid in [
+            sy::LOCK_MUTEX,
+            sy::LOCK_MUTEX_UNDERSCORE,
+            sy::TRY_LOCK_MUTEX,
+            sy::UNLOCK_MUTEX,
+        ] {
+            assert!(fast_import(nid).is_some(), "NID {nid:#010x} is fast");
+        }
+        for nid in [sy::LOCK_MUTEX_CB, sy::LOCK_MUTEX_CB_UNDERSCORE] {
+            assert!(fast_import(nid).is_none(), "NID {nid:#010x} keeps the host");
+        }
+    }
+
+    /// The kernel-mutex fallback gates, each whole, and the
+    /// deleted-creator shape: a creating uid deleted under its
+    /// opened alias must not take through the entry that still
+    /// named it, while the alias keeps working on the host.
+    #[test]
+    fn kernel_mutex_gates_fall_back_and_deleted_creator_is_refused() {
+        let (mut regs, vfp, mut mem) = seeded();
+        let planned = |regs: &[u32; REG_COUNT], mem: &[u8], table: Option<u32>, lock: bool| {
+            plan(
+                FastImport::KernelMutex { lock },
+                regs,
+                &vfp,
+                mem,
+                BASE,
+                None,
+                None,
+                None,
+                None,
+                None,
+                table,
+                0x1234,
+            )
+        };
+        let put = |mem: &mut [u8], addr: u32, value: u32| {
+            let at = (addr - BASE) as usize;
+            mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        // The seeded shapes plan.
+        regs[0] = KM_FREE;
+        regs[1] = 1;
+        assert!(planned(&regs, &mem, Some(MUTEX_TABLE), true).is_some());
+        regs[0] = KM_HELD;
+        assert!(planned(&regs, &mem, Some(MUTEX_TABLE), false).is_some());
+        // No table cached, or cached as unplaced.
+        for table in [None, Some(0)] {
+            assert_eq!(planned(&regs, &mem, table, false), None, "table {table:?}");
+        }
+        // Any count but one.
+        for count in [0, 2, u32::MAX] {
+            regs[1] = count;
+            assert_eq!(
+                planned(&regs, &mem, Some(MUTEX_TABLE), false),
+                None,
+                "count {count}"
+            );
+        }
+        regs[1] = 1;
+        // Recursion: the owner re-locking keeps the handler,
+        // whose non-recursive refusal needs the creation attr.
+        assert_eq!(planned(&regs, &mem, Some(MUTEX_TABLE), true), None);
+        // An unknown uid, and an opened alias's shape: no entry
+        // names either.
+        regs[0] = KM_FREE + 0x40;
+        assert_eq!(planned(&regs, &mem, Some(MUTEX_TABLE), true), None);
+        // Somebody parked: the host owns the wake.
+        regs[0] = KM_HELD;
+        let entry = kmutex::entry_addr(MUTEX_TABLE, KM_HELD as i32);
+        put(&mut mem, entry + kmutex::off::WAITERS, 1);
+        assert_eq!(planned(&regs, &mem, Some(MUTEX_TABLE), false), None);
+        put(&mut mem, entry + kmutex::off::WAITERS, 0);
+        // Another thread's mutex: neither take nor release.
+        put(&mut mem, entry + kmutex::off::OWNER, 0x9999);
+        assert_eq!(planned(&regs, &mem, Some(MUTEX_TABLE), true), None);
+        assert_eq!(planned(&regs, &mem, Some(MUTEX_TABLE), false), None);
+        // A free mutex cannot be released.
+        regs[0] = KM_FREE;
+        assert_eq!(planned(&regs, &mem, Some(MUTEX_TABLE), false), None);
+
+        // The deleted creator: openable mutex, opened alias,
+        // creator deleted while the alias holds it. The entry
+        // is evacuated, the dead uid plans to nothing, and the
+        // alias still releases and re-takes on the host with
+        // its depth intact.
+        let (mut regs, mut vfp, mut mem) = seeded();
+        let mut st = VitaState::new(BASE, 0x80_0000, Box::new(DeterministicWorld::default()));
+        st.set_preemptive(true);
+        st.set_current(0x1234);
+        st.set_mutex_table(MUTEX_TABLE);
+        let (uid, alias) = {
+            let mut slice = SliceMemory(&mut mem);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, BASE);
+            let uid = st.create_mutex(&mut ctx, "shared", 0x80, 0);
+            let alias = st.open_mutex("shared").expect("openable mutex");
+            assert!(st.mutex_lock(&mut ctx, alias), "alias takes it");
+            assert!(st.delete_mutex(&mut ctx, uid), "creator deleted");
+            (uid, alias)
+        };
+        regs[0] = uid as u32;
+        regs[1] = 1;
+        assert_eq!(
+            planned(&regs, &mem, Some(MUTEX_TABLE), true),
+            None,
+            "the dead creating uid does not take"
+        );
+        assert_eq!(
+            planned(&regs, &mem, Some(MUTEX_TABLE), false),
+            None,
+            "the dead creating uid does not release"
+        );
+        let mut slice = SliceMemory(&mut mem);
+        let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, BASE);
+        assert_eq!(
+            st.mutex_info(&ctx, alias).map(|info| (info.3, info.4)),
+            Some((1, 0x1234)),
+            "depth and owner survive the evacuation"
+        );
+        assert!(st.mutex_unlock(&mut ctx, alias).is_ok(), "alias releases");
+        assert!(st.mutex_lock(&mut ctx, alias), "alias re-takes");
+        assert!(!st.mutex_exists(uid), "the dead uid names nothing");
+    }
+
+    /// Old against new for a kernel-mutex lock/unlock pair, 1M
+    /// pairs each: the dispatch wrapper and handlers against
+    /// plan-plus-apply twice. As `bulk_copy_bench`, the engine's
+    /// SVC exit, host lock and stamp are in neither arm. Run in
+    /// release:
+    /// `cargo test --release -p vitars-core --lib kernel_mutex_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench"]
+    fn kernel_mutex_bench() {
+        const ITERS: u32 = 1_000_000;
+        let (mut regs, mut vfp, mut mem) = seeded();
+        regs[0] = KM_FREE;
+        regs[1] = 1;
+        regs[2] = 0;
+        let mut env = crate::VitaEnv::new(
+            vec![
+                (crate::nid::lib::SCE_THREADMGR, sy::LOCK_MUTEX),
+                (crate::nid::lib::SCE_THREADMGR, sy::UNLOCK_MUTEX),
+            ],
+            BASE,
+            0x80_0000,
+            Box::new(DeterministicWorld::default()),
+        );
+        env.state.set_preemptive(true);
+        env.state.set_current(0x1234);
+        env.state.set_mutex_table(MUTEX_TABLE);
+        {
+            let mut slice = SliceMemory(&mut mem);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, BASE);
+            assert_eq!(
+                env.state.create_mutex(&mut ctx, "bench", 0, 0),
+                KM_FREE as i32
+            );
+        }
+        let mut old_pair = |regs: &mut [u32; REG_COUNT], mem: &mut [u8]| {
+            use crate::ImportDispatch as _;
+            for index in [0, 1] {
+                regs[0] = KM_FREE;
+                regs[1] = 1;
+                regs[2] = 0;
+                let mut slice = SliceMemory(mem);
+                env.dispatch(index, regs, &mut vfp, &mut slice, BASE);
+                std::hint::black_box(regs[0]);
+            }
+        };
+        for _ in 0..10_000 {
+            let mut r = regs;
+            old_pair(&mut r, &mut mem);
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let mut r = regs;
+            old_pair(&mut r, &mut mem);
+        }
+        let old_ns = start.elapsed().as_nanos() / u128::from(ITERS);
+        let new_pair = |regs: &[u32; REG_COUNT], mem: &mut [u8]| {
+            for lock in [true, false] {
+                let plan = plan(
+                    FastImport::KernelMutex { lock },
+                    regs,
+                    &vfp,
+                    mem,
+                    BASE,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(MUTEX_TABLE),
+                    0x1234,
+                )
+                .expect("bench shape plans");
+                apply(&plan, mem, BASE, &mut |_, _| {});
+                std::hint::black_box(plan.ret);
+            }
+        };
+        for _ in 0..10_000 {
+            new_pair(&regs, &mut mem);
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..ITERS {
+            new_pair(&regs, &mut mem);
+        }
+        let new_ns = start.elapsed().as_nanos() / u128::from(ITERS);
+        std::hint::black_box(&mem);
+        eprintln!("kernel-mutex-pair: old {old_ns} ns/pair, new {new_ns} ns/pair");
     }
 
     /// Texture field forms: in the table, and byte-identical to
@@ -3022,6 +3373,7 @@ mod tests {
                 None,
                 None,
                 None,
+                Some(MUTEX_TABLE),
                 0x1234,
             )
             .expect("getter plans");
@@ -3135,6 +3487,7 @@ mod tests {
                 None,
                 None,
                 None,
+                Some(MUTEX_TABLE),
                 0x1234
             ),
             None

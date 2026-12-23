@@ -351,6 +351,21 @@ impl VitaState {
         self.sync.mutex_table()
     }
 
+    /// The table address the engine may cache for the fast
+    /// kernel-mutex imports, or 0 for none: ownership is only
+    /// tracked under the preemptive scheduler, so the
+    /// single-thread model - where lock and unlock are no-ops
+    /// that seed no depth - must not let a fast form write a
+    /// depth the handlers would never have written.
+    #[inline]
+    pub fn fast_mutex_table(&self) -> u32 {
+        if self.is_preemptive() {
+            self.sync.mutex_table()
+        } else {
+            0
+        }
+    }
+
     /// Create a recursive mutex, recording its state (preemptive ownership
     /// tracking), and return its SceUID.
     ///
@@ -437,6 +452,14 @@ impl VitaState {
         if last {
             let mut cx = sched!(self);
             self.sync.delete_mutex(&mut cx, w, canonical);
+        } else {
+            // The creating uid is dead but opened uids keep the
+            // mutex live. Its table entry names the dead uid,
+            // which the fast kernel-mutex form would still take
+            // at face value, so ownership moves home to the
+            // record and the entry is freed - the collision
+            // fallback shape, for the rest of its life.
+            self.sync.mutex_evacuate_table(w, canonical);
         }
         true
     }

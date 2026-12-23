@@ -1668,14 +1668,15 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 handles.push(handle);
             }
         }
-        let sa_bank = {
+        let (sa_bank, mutex_table) = {
             let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
             host.set_current_thread(thid);
             host.thread_entry_starting(thid, last);
             // The SA bank is placed before the guest runs and
             // never moves, so a thread starts with it cached
-            // rather than crossing once to learn it.
-            host.sa_bank()
+            // rather than crossing once to learn it. The kernel
+            // mutex table is placed the same way.
+            (host.sa_bank(), host.mutex_table())
         };
         let spawns = self.shared.spawn_count.fetch_add(1, Ordering::Relaxed) + 1;
         if spawns <= BREADCRUMB_LIMIT || (spawns <= 1024 && spawns.is_power_of_two()) {
@@ -1706,6 +1707,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             gxm_context_cache: None,
             clock_cache: None,
             sa_bank_cache: Some(sa_bank),
+            mutex_table_cache: Some(mutex_table),
         })
     }
 }
@@ -1800,6 +1802,11 @@ pub struct DynarmicThread<H> {
     /// runs and never moves, so no other thread can change it
     /// while this one is not running.
     sa_bank_cache: Option<u32>,
+    /// The kernel mutex table address the host reported, for
+    /// the fast kernel-mutex imports. Seeded and refreshed as
+    /// the SA bank is, and kept across a resume boundary for
+    /// the same reason: the table never moves.
+    mutex_table_cache: Option<u32>,
 }
 
 struct CallFrame {
@@ -1893,6 +1900,7 @@ struct ImportDispatcher<'a, H> {
     gxm_context_cache: &'a mut Option<u32>,
     clock_cache: &'a mut Option<u64>,
     sa_bank_cache: &'a mut Option<u32>,
+    mutex_table_cache: &'a mut Option<u32>,
 }
 
 /// The thread-id cache after one host-path dispatch: a thread-id
@@ -2002,6 +2010,7 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                 *self.gxm_context_cache,
                 *self.clock_cache,
                 *self.sa_bank_cache,
+                *self.mutex_table_cache,
                 self.thid,
             )
             && !plan.writes[..plan.write_count].iter().any(|&(addr, _)| {
@@ -2057,6 +2066,7 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             *self.gxm_context_cache = Some(host.gxm_context());
             *self.clock_cache = host.fast_clock_us();
             *self.sa_bank_cache = Some(host.sa_bank());
+            *self.mutex_table_cache = Some(host.mutex_table());
             // Before the guest runs again: blocks covering anything
             // the service wrote into a code page are stale.
             self.shared.invalidate_dirty(slice.dirty, InvalWriter::Host);
@@ -2108,6 +2118,7 @@ impl<H: ImportDispatch> DynarmicThread<H> {
             gxm_context_cache: &mut self.gxm_context_cache,
             clock_cache: &mut self.clock_cache,
             sa_bank_cache: &mut self.sa_bank_cache,
+            mutex_table_cache: &mut self.mutex_table_cache,
         }
     }
 
@@ -2299,6 +2310,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         gxm_context_cache: &mut self.gxm_context_cache,
                         clock_cache: &mut self.clock_cache,
                         sa_bank_cache: &mut self.sa_bank_cache,
+                        mutex_table_cache: &mut self.mutex_table_cache,
                     };
                     let mut handler = |imm: u32,
                                        state: &mut SvcState,
@@ -3243,6 +3255,7 @@ mod coherence_tests {
         let mut gxm_cache = None;
         let mut clock_cache = None;
         let mut sa_bank_cache = None;
+        let mut mutex_table_cache = None;
         let mut logged = false;
         let mut last_import = None;
         let mut mem = vec![0u8; 0x1_0000];
@@ -3258,6 +3271,7 @@ mod coherence_tests {
                 gxm_context_cache: &mut gxm_cache,
                 clock_cache: &mut clock_cache,
                 sa_bank_cache: &mut sa_bank_cache,
+                mutex_table_cache: &mut mutex_table_cache,
             };
             let mut state = SvcState::default();
             state.regs[0] = if index == 3 { 3 } else { BASE + 0x100 };

@@ -930,6 +930,25 @@ impl SyncObjects {
         crate::vita::kmutex::set_waiters(w, self.mutex_table, uid, n);
     }
 
+    /// Move `uid`'s ownership home from its table entry to its
+    /// record and free the entry. For a creating uid deleted
+    /// under its opened uids: the entry names the dead uid, and
+    /// the fast form reads that name at face value, so the
+    /// mutex spends the rest of its life host-resident - the
+    /// collision fallback shape. A no-op when already there.
+    pub(super) fn mutex_evacuate_table(&mut self, w: &mut dyn GuestWords, uid: i32) {
+        if !self.mutex_in_table(w, uid) {
+            return;
+        }
+        let owner = crate::vita::kmutex::owner(w, self.mutex_table, uid);
+        let count = crate::vita::kmutex::count(w, self.mutex_table, uid);
+        if let Some(m) = self.mutex_rec_mut(uid) {
+            m.owner = owner;
+            m.count = count;
+        }
+        crate::vita::kmutex::release(w, self.mutex_table, uid);
+    }
+
     pub(super) fn create_mutex(
         &mut self,
         w: &mut dyn GuestWords,
