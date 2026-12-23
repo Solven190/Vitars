@@ -108,6 +108,46 @@ fn an_expired_timed_wait_is_woken_with_wait_timeout() {
     assert_eq!(q.resume, vec![(2, SCE_KERNEL_ERROR_WAIT_TIMEOUT)]);
 }
 
+/// The expiry sweep is gated on the earliest timed deadline: a
+/// far waiter sets the watermark, an earlier waiter inserted
+/// after a gated sweep lowers it and still expires on time,
+/// and a swept-empty table rests at no deadline.
+#[test]
+fn timed_wait_expiry_is_gated_on_the_earliest_deadline() {
+    let mut s = SyncObjects::default();
+    let mut q = Queues::default();
+    let mut timed_out = Vec::new();
+    s.create_sema(0x100, "s", 0, 0, 8);
+    s.sema_block(0x100, 1, 1, Some(10_000), (0, 0, 0, 0), false, 0);
+    assert_eq!(s.next_timed_wait_us(), 10_000);
+    s.expire_locks(&mut q.sched(100, 0), &mut timed_out);
+    s.expire_waits(&mut q.sched(100, 0), &mut timed_out, (0, 0, 0), 0);
+    assert!(q.wakes.is_empty(), "far waiter not due");
+    assert_eq!(s.next_timed_wait_us(), 10_000, "gate holds");
+    // An earlier deadline inserted behind the gate lowers it.
+    s.sema_block(0x100, 2, 1, Some(500), (0, 0, 0, 0), false, 0);
+    assert_eq!(s.next_timed_wait_us(), 500);
+    s.expire_locks(&mut q.sched(499, 0), &mut timed_out);
+    s.expire_waits(&mut q.sched(499, 0), &mut timed_out, (0, 0, 0), 0);
+    assert!(q.wakes.is_empty(), "earlier waiter not yet due");
+    s.expire_locks(&mut q.sched(500, 0), &mut timed_out);
+    s.expire_waits(&mut q.sched(500, 0), &mut timed_out, (0, 0, 0), 0);
+    assert_eq!(q.wakes, vec![2], "earlier waiter expires on time");
+    assert_eq!(q.resume, vec![(2, SCE_KERNEL_ERROR_WAIT_TIMEOUT)]);
+    assert_eq!(
+        s.next_timed_wait_us(),
+        10_000,
+        "watermark recomputed to the remaining waiter"
+    );
+    // A waiter released by signal leaves a stale-low watermark:
+    // one sweep at its deadline recomputes to no deadline.
+    s.sema_signal_wake(&mut q.sched(600, 9), 0x100, 1);
+    assert_eq!(q.wakes, vec![2, 1]);
+    s.expire_locks(&mut q.sched(10_000, 0), &mut timed_out);
+    s.expire_waits(&mut q.sched(10_000, 0), &mut timed_out, (0, 0, 0), 0);
+    assert_eq!(s.next_timed_wait_us(), u64::MAX);
+}
+
 // FlipPacer / DisplayController
 
 /// Latches land on the vblank grid, never closer than one period, and the guest may run its

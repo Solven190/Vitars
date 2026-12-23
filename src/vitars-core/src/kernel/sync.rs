@@ -425,6 +425,16 @@ fn waiter_result(w: &EvfWaiter, pattern: u32) -> u32 {
     }
 }
 
+/// The expiry gate's resting value: no timed waiter, so no
+/// sweep is owed until an insertion lowers it.
+struct TimedWaitGate(u64);
+
+impl Default for TimedWaitGate {
+    fn default() -> Self {
+        Self(u64::MAX)
+    }
+}
+
 /// Every kernel synchronization object and every thread parked on one. See the module docs.
 #[derive(Default)]
 pub(super) struct SyncObjects {
@@ -499,6 +509,20 @@ pub(super) struct SyncObjects {
     /// Creating UIDs already deleted while opened UIDs keep the object live.
     /// The deleted UID itself is unknown to the guest from then on.
     closed_creating: Vec<i32>,
+    /// Earliest deadline among timed waiters, gating the expiry
+    /// sweeps: the clock advances on every scheduler resume, and
+    /// sweeping every sync record each time costs in proportion
+    /// to the objects ever created, not the waiters parked.
+    /// Insertions only lower it; a sweep that runs recomputes
+    /// it exactly, so a waiter released early leaves it stale
+    /// low for one sweep and never stale high.
+    next_timed_wait_us: TimedWaitGate,
+    /// A `...CB` waiter may be parked: set by every callback
+    /// waiter insertion, cleared by an owners scan that finds
+    /// none. The poll runs on every clock advance; without
+    /// this it scans every cond record and allocates the
+    /// owners list to learn nobody is waiting.
+    cb_waiters_maybe: std::cell::Cell<bool>,
 }
 
 /// The index of `uid` in a UID-sorted table (see the UID tables note
@@ -763,6 +787,7 @@ impl SyncObjects {
         timeout_addr: u32,
     ) {
         let uid = self.resolve_uid(uid);
+        self.note_parked_waiter(deadline, callback);
         self.sema_waiters.push(SemaWaiter {
             uid,
             thid,
@@ -777,6 +802,7 @@ impl SyncObjects {
     /// Reinsert a sema waiter at its old queue index (delivery rollback).
     pub(super) fn sema_reinsert(&mut self, thid: i32, index: usize, parked: CbParked) {
         if let CbParked::Sema { uid, need, timeout_addr, deadline, began, .. } = parked {
+            self.note_parked_waiter(deadline, true);
             let index = index.min(self.sema_waiters.len());
             self.sema_waiters.insert(index, SemaWaiter {
                 uid,
@@ -960,6 +986,7 @@ impl SyncObjects {
         if self.mutex_take(w, uid, thid, count) {
             return true;
         }
+        self.note_parked_waiter(deadline, false);
         if let Some(m) = self.mutex_rec_mut(uid) {
             m.waiters.push(MutexWaiter {
                 thid,
@@ -1506,6 +1533,7 @@ impl SyncObjects {
 
     pub(super) fn rwlock_block(&mut self, uid: i32, write: bool, thid: i32, deadline: Option<u64>) {
         let uid = self.resolve_uid(uid);
+        self.note_parked_waiter(deadline, false);
         if let Some(l) = self.rwlock_rec_mut(uid) {
             l.waiters.push(RwWaiter {
                 thid,
@@ -1732,6 +1760,7 @@ impl SyncObjects {
         if self.lwmutex_take_for(w, work, thid, count) {
             return true;
         }
+        self.note_parked_waiter(deadline, false);
         let m = self.lwmutex_rec(work);
         m.waiters.push(LwMutexWaiter {
             thid,
@@ -2034,6 +2063,7 @@ impl SyncObjects {
         callback: bool,
         timeout_addr: u32,
     ) {
+        self.note_parked_waiter(deadline, callback);
         if let Some(c) = self.cond_rec_mut(uid) {
             c.waiters.push(CondWaiter {
                 thid,
@@ -2046,9 +2076,11 @@ impl SyncObjects {
 
     /// Reinsert a cond waiter at its old queue index (delivery rollback).
     pub(super) fn cond_reinsert(&mut self, thid: i32, index: usize, parked: CbParked) {
-        if let CbParked::Cond { uid, timeout_addr, deadline, .. } = parked
-            && let Some(c) = self.cond_rec_mut(uid)
-        {
+        if let CbParked::Cond { uid, timeout_addr, deadline, .. } = parked {
+            self.note_parked_waiter(deadline, true);
+            let Some(c) = self.cond_rec_mut(uid) else {
+                return;
+            };
             let index = index.min(c.waiters.len());
             c.waiters.insert(index, CondWaiter {
                 thid,
@@ -2192,6 +2224,7 @@ impl SyncObjects {
         let Some(mutex_work) = self.lwcond_mutex_of(work) else {
             return false;
         };
+        self.note_parked_waiter(deadline, false);
         self.lwcond_waiters.push((cx.current, work, deadline));
         // Published SeqCst BEFORE the bound mutex is released:
         // a signaler that acquires that mutex afterwards and
@@ -2408,6 +2441,7 @@ impl SyncObjects {
         callback: bool,
     ) {
         let uid = self.resolve_uid(uid);
+        self.note_parked_waiter(deadline, callback);
         self.evf_waiters.push(EvfWaiter {
             uid,
             thid,
@@ -2552,12 +2586,16 @@ impl SyncObjects {
 
     /// Reinsert an event waiter at its old queue index (delivery rollback).
     pub(super) fn evf_reinsert(&mut self, index: usize, w: EvfWaiter) {
+        self.note_parked_waiter(w.deadline, w.callback);
         let index = index.min(self.evf_waiters.len());
         self.evf_waiters.insert(index, w);
     }
 
     /// Owners of parked `...CB` waits.
     pub(super) fn cb_waiter_owners(&self) -> Vec<i32> {
+        if !self.cb_waiters_maybe.get() {
+            return Vec::new();
+        }
         let mut owners: Vec<i32> = self
             .evf_waiters
             .iter()
@@ -2577,6 +2615,9 @@ impl SyncObjects {
                     .filter(|w| w.callback)
                     .map(|w| w.thid),
             );
+        }
+        if owners.is_empty() {
+            self.cb_waiters_maybe.set(false);
         }
         owners
     }
@@ -2835,6 +2876,7 @@ impl SyncObjects {
         deadline: Option<u64>,
     ) {
         let uid = self.resolve_uid(uid);
+        self.note_parked_waiter(deadline, false);
         self.msgpipe_waiters.push(MsgPipeWaiter {
             uid,
             thid,
@@ -2967,12 +3009,81 @@ impl SyncObjects {
             .min_by_key(|&(d, _)| d)
     }
 
+    /// Record a parked waiter's deadline and callback flag
+    /// against the sweep gates. Every waiter insertion calls
+    /// this; removals never raise the watermark, so it can
+    /// only be stale low (one extra sweep), never stale high
+    /// (a missed expiry).
+    fn note_parked_waiter(&mut self, deadline: Option<u64>, callback: bool) {
+        if let Some(d) = deadline {
+            self.next_timed_wait_us.0 = self.next_timed_wait_us.0.min(d);
+        }
+        if callback {
+            self.cb_waiters_maybe.set(true);
+        }
+    }
+
+    /// The expiry gate as it stands: the earliest timed
+    /// deadline a sweep is owed at, or `u64::MAX` for none.
+    #[cfg(test)]
+    pub(super) fn next_timed_wait_us(&self) -> u64 {
+        self.next_timed_wait_us.0
+    }
+
+    /// Restate the gate exactly from the waiters still
+    /// parked. Runs at the end of a sweep that ran, over the
+    /// same records the sweep just walked.
+    fn recompute_next_timed_wait(&mut self) {
+        let mut next = u64::MAX;
+        let mut note = |deadline: Option<u64>| {
+            if let Some(d) = deadline {
+                next = next.min(d);
+            }
+        };
+        for &(_, _, deadline) in &self.lwcond_waiters {
+            note(deadline);
+        }
+        for m in &self.lwmutexes {
+            for x in &m.waiters {
+                note(x.deadline);
+            }
+        }
+        for m in &self.mutexes {
+            for x in &m.waiters {
+                note(x.deadline);
+            }
+        }
+        for l in &self.rwlocks {
+            for x in &l.waiters {
+                note(x.deadline);
+            }
+        }
+        for w in &self.sema_waiters {
+            note(w.deadline);
+        }
+        for c in &self.conds {
+            for w in &c.waiters {
+                note(w.deadline);
+            }
+        }
+        for w in &self.msgpipe_waiters {
+            note(w.deadline);
+        }
+        for w in &self.evf_waiters {
+            note(w.deadline);
+        }
+        self.next_timed_wait_us.0 = next;
+    }
+
     /// The FIRST half of the timed-wait expiry at `cx.now`: lightweight conds, lightweight
     /// mutexes and reader/writer locks. The host's pure sleeps expire between this and
     /// [`expire_waits`](Self::expire_waits), which keeps the wake order the scheduler has
     /// always seen.
     pub(super) fn expire_locks(&mut self, cx: &mut Sched, timeout_wakes: &mut Vec<i32>) {
         let now = cx.now;
+        if now < self.next_timed_wait_us.0 {
+            return;
+        }
         // Timed lightweight-cond waits: like the heavyweight cond, a timed-out
         // WaitLwCond re-acquires its bound mutex before resuming, so collect the
         // expirees, then hand each to its mutex (or wake directly if none is bound).
@@ -3065,6 +3176,9 @@ impl SyncObjects {
         frame: u64,
     ) {
         let now = cx.now;
+        if now < self.next_timed_wait_us.0 {
+            return;
+        }
         // Timed semaphore waits whose deadline passed: wake with WAIT_TIMEOUT. The
         // count is untouched (nothing was available to consume).
         let (q, wl, idl) = clock;
@@ -3159,6 +3273,10 @@ impl SyncObjects {
             }
             _ => true,
         });
+        // The pair of sweeps has run; restate the gate from
+        // what is still parked. `expire_locks` alone leaves
+        // it stale low, which only costs one more sweep.
+        self.recompute_next_timed_wait();
     }
 
     // reports
