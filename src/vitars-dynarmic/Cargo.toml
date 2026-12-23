@@ -34,3 +34,7 @@ vitars-conformance-harness = { path = "../../tests/conformance-harness" }
 vitars-conformance-arm = { path = "../../tests/conformance-arm" }
 vitars-core = { path = "../vitars-core" }
 vitars-loader = { path = "../vitars-loader" }
+
+[[example]]
+name = "shared_guest_bench"
+required-features = ["dynarmic-runtime"]

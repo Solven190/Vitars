@@ -55,6 +55,19 @@
 //! straddling a page boundary always take the callback path. Only
 //! a page-aligned guest base gets a table; anything else keeps the
 //! callback-only model unchanged.
+//!
+//! The guest memory itself is shared, not locked: one stable
+//! allocation every backend's page table points into and every
+//! host access reaches through the same raw pointer, with no lock
+//! held across a resume (see `SharedGuestMem`). A resume therefore
+//! never blocks a host read or write, a watchdog sample, or - the
+//! SMP substrate this lays - another guest thread's resume on
+//! another host thread. What still serializes is the host: import
+//! dispatch takes the host lock per call, never across a resume,
+//! and the scheduler still runs its one-at-a-time baton. Guest
+//! bytes are hardware-like shared memory, so a plain host copy
+//! racing a guest store can tear exactly as a device read would;
+//! the words that must not tear go through the SeqCst/CAS forms.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -364,16 +377,32 @@ enum InvalWriter {
 /// code's activity check either sees a stamper that overlapped
 /// its scan or the stamper's epoch load is ordered after the
 /// advance that produced the recorded stamp. The `protected`
-/// flags stay `Relaxed`: only the guest thread sets them
-/// (`protect_range`, inside a resume) and only the guest thread
-/// reads them (`note_access`), and the proving worker never
-/// reads them at all. Registered stack pages are a flag array
+/// flags are `SeqCst` on every transition path (the first
+/// code fetch, `protect_range`, `note_access`) and the page
+/// table's map/unmap stores are `SeqCst` with them, so the
+/// fetch-versus-remap race below is decided in one total
+/// order rather than by store visibility on the device; the
+/// transitions that flip them - `protect_range` setting a flag
+/// with its unmap, `note_access` clearing one with its remap -
+/// are serialized by `protect_lock`: with guest threads resumed
+/// concurrently, an interleaved set/clear could otherwise leave
+/// a page mapped with its flag set (stores bypassing the stamp)
+/// or unmapped with its flag clear (callback stores stamping
+/// nothing). The lock is taken only on a transition, never on
+/// the unprotected access path and never across a resume, and
+/// nothing inside it takes the host lock, so a dispatch holding
+/// the host lock and protecting a range cannot deadlock against
+/// a guest access holding it. The proving worker never reads
+/// the flags at all. Registered stack pages are a flag array
 /// beside the stamps, set once per page and never cleared - not
 /// a stamp, so no epoch advance, wrap, rebase, host write or
 /// access trap can renumber or overwrite them away.
 struct DirtyTracker {
     stamps: Vec<AtomicU8>,
     protected: Vec<AtomicBool>,
+    /// Serializes protected-flag transitions with their page
+    /// table map/unmap; see the type docs.
+    protect_lock: Mutex<()>,
     // Stack pages
     stack_pages: Vec<AtomicBool>,
     // Registered stack page ranges, sorted and coalesced
@@ -404,6 +433,7 @@ impl DirtyTracker {
         Self {
             stamps: (0..pages).map(|_| AtomicU8::new(0)).collect(),
             protected: (0..pages).map(|_| AtomicBool::new(false)).collect(),
+            protect_lock: Mutex::new(()),
             stack_pages: (0..pages).map(|_| AtomicBool::new(false)).collect(),
             stack_ranges: Mutex::new(Vec::new()),
             epoch: AtomicU8::new(1),
@@ -595,9 +625,9 @@ impl DirtyTracker {
 }
 
 /// The lendable stamp map: the tracker alone, atomics only.
-/// Every operation is the tracker's own; none takes the
-/// guest-memory lock, so a proving worker may hold the snapshot
-/// lock and still never wait on a guest resume.
+/// Every operation is the tracker's own and none touches guest
+/// memory, so a proving worker may hold the snapshot lock and
+/// still never wait on a guest resume.
 struct EngineStampMap(Arc<DirtyTracker>);
 
 impl StampMap for EngineStampMap {
@@ -656,9 +686,105 @@ struct GuestStats {
     inline_imports: AtomicU64,
 }
 
+/// The one guest memory every thread shares: a stable, word-
+/// aligned allocation reached only through its raw pointer, with
+/// no lock at any scope. Compiled guest code already loads and
+/// stores it directly through the page table, so a lock around
+/// the Rust-side accesses never excluded the guest - it only
+/// excluded the host, and held across a whole resume it made
+/// every host read, watchdog sample and second guest resume wait
+/// for the running guest. Removing it is what lets guest threads
+/// resume concurrently and the host observe a running guest.
+///
+/// The allocation is word-backed so a naturally aligned guest
+/// word is a naturally aligned host word at any region size: the
+/// SeqCst/CAS word forms then always take their atomic path
+/// instead of falling back to a plain copy on a small region the
+/// allocator happened to place unaligned, which under concurrent
+/// guest threads would let two swaps both succeed.
+///
+/// Views handed out are transient: a `&mut [u8]` over the region
+/// for one callback, dispatch or host access, never assumed
+/// exclusive - another guest core may store through its page
+/// table while it is held, exactly as hardware memory behaves.
+/// The allocation is never resized or moved, and it is declared
+/// last in [`Shared`] so pooled backends drop before it.
+struct SharedGuestMem {
+    words: Box<[u64]>,
+    len: usize,
+}
+
+// SAFETY: the bytes are guest memory, shared by design. Every
+// access goes through the raw pointer below, the page table, or
+// a transient view; `words` itself is never read or written
+// through the box after construction, and the allocation
+// outlives every backend that points into it (see `Shared`).
+unsafe impl Send for SharedGuestMem {}
+unsafe impl Sync for SharedGuestMem {}
+
+impl SharedGuestMem {
+    /// Zeroed memory of `len` bytes with `code` seeded at its head.
+    fn seeded(len: usize, code: &[u8]) -> Self {
+        debug_assert!(code.len() <= len);
+        let mem = Self {
+            words: vec![0u64; len.div_ceil(8)].into_boxed_slice(),
+            len,
+        };
+        if !code.is_empty() {
+            // SAFETY: `code` fits the region by the caller's check.
+            unsafe {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), mem.ptr(), code.len());
+            }
+        }
+        mem
+    }
+
+    #[cfg(test)]
+    fn zeroed(len: usize) -> Self {
+        Self::seeded(len, &[])
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn ptr(&self) -> *mut u8 {
+        self.words.as_ptr() as *mut u8
+    }
+
+    /// A transient view of the whole region; see the type docs
+    /// for why it is never assumed exclusive.
+    #[allow(clippy::mut_from_ref)] // shared guest memory, by design
+    fn view_mut(&self) -> &mut [u8] {
+        // SAFETY: the allocation is `len` bytes, stable and
+        // unmoved for the engine's lifetime.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr(), self.len) }
+    }
+
+    /// Copy `buf.len()` bytes at `off` into `buf`. The caller has
+    /// bounds-checked the range.
+    fn read_into(&self, off: usize, buf: &mut [u8]) {
+        debug_assert!(off + buf.len() <= self.len);
+        // SAFETY: in region by the caller's check; a racing guest
+        // store may tear the copy, as a device read would.
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr().add(off), buf.as_mut_ptr(), buf.len());
+        }
+    }
+
+    /// Move `len` bytes from `src` to `dst` with memmove
+    /// semantics. The caller has bounds-checked both ranges.
+    fn copy_within(&self, src: usize, dst: usize, len: usize) {
+        debug_assert!(src + len <= self.len && dst + len <= self.len);
+        // SAFETY: both ranges in region by the caller's check.
+        unsafe {
+            std::ptr::copy(self.ptr().add(src), self.ptr().add(dst), len);
+        }
+    }
+}
+
 struct Shared<H> {
     host: Arc<Mutex<H>>,
-    mem: Mutex<Vec<u8>>,
     base: u32,
     mem_len: usize,
     /// Pages code has been fetched from, one bit per page. Marked
@@ -706,6 +832,10 @@ struct Shared<H> {
     stats: GuestStats,
     first_run_logged: AtomicBool,
     first_exit_logged: AtomicBool,
+    /// The shared guest memory, declared last so the pooled
+    /// backends above drop before the allocation their page
+    /// tables point into.
+    mem: SharedGuestMem,
 }
 
 impl<H> Shared<H> {
@@ -768,11 +898,19 @@ impl<H> Shared<H> {
         let Some((first, last)) = self.dirty.page_range(off, len) else {
             return;
         };
+        // One transition lock for the range: a concurrent
+        // `note_access` clearing a flag and remapping its page
+        // must land wholly before or wholly after this set+unmap.
+        let _transition = self
+            .dirty
+            .protect_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         for page in first..=last {
-            if self.dirty.protected[page].load(Ordering::Relaxed) {
+            if self.dirty.protected[page].load(Ordering::SeqCst) {
                 continue;
             }
-            self.dirty.protected[page].store(true, Ordering::Relaxed);
+            self.dirty.protected[page].store(true, Ordering::SeqCst);
             if let Some(table) = &self.page_table {
                 let guest = self.base.wrapping_add((page * CODE_PAGE_BYTES) as u32);
                 table.unmap(guest);
@@ -810,9 +948,10 @@ impl<H> Shared<H> {
     }
 }
 
-/// Guest memory view handed to the backend for one resume. Holds the
-/// shared-memory lock for the whole resume, upholding the
-/// scheduler's one-guest-at-a-time invariant.
+/// Guest memory view handed to the backend for one resume: a
+/// transient view of the shared memory (see `SharedGuestMem`),
+/// holding no lock, so the resume excludes neither the host nor
+/// another guest thread's resume.
 struct MemView<'a> {
     bytes: &'a mut [u8],
     base: u32,
@@ -851,23 +990,31 @@ impl MemView<'_> {
         let Some((first, last)) = self.dirty.page_range(off, len) else {
             return;
         };
-        if !(first..=last).any(|page| self.dirty.protected[page].load(Ordering::Relaxed)) {
+        if !(first..=last).any(|page| self.dirty.protected[page].load(Ordering::SeqCst)) {
             return;
         }
+        // Serialize the clear+remap against a concurrent
+        // `protect_range` set+unmap (see `DirtyTracker`); the
+        // unprotected path above never takes this lock.
+        let _transition = self
+            .dirty
+            .protect_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = self.dirty.begin_stamp();
         for page in first..=last {
-            if !self.dirty.protected[page].load(Ordering::Relaxed) {
+            if !self.dirty.protected[page].load(Ordering::SeqCst) {
                 continue;
             }
             self.dirty.stamps[page].store(self.dirty.epoch(), Ordering::SeqCst);
             let code = self
                 .code_pages
                 .get(page / 64)
-                .is_some_and(|w| w.load(Ordering::Relaxed) >> (page % 64) & 1 != 0);
+                .is_some_and(|w| w.load(Ordering::SeqCst) >> (page % 64) & 1 != 0);
             if code {
                 continue;
             }
-            self.dirty.protected[page].store(false, Ordering::Relaxed);
+            self.dirty.protected[page].store(false, Ordering::SeqCst);
             if let Some(table) = self.page_table {
                 let guest = self.base.wrapping_add((page * CODE_PAGE_BYTES) as u32);
                 // SAFETY: a whole page inside the guest region,
@@ -880,6 +1027,21 @@ impl MemView<'_> {
                             guest,
                             self.bytes.as_ptr().add(page * CODE_PAGE_BYTES) as *mut u8,
                         );
+                    }
+                    // A concurrent first fetch from this page sets
+                    // its code bit before unmapping; if that fetch
+                    // raced this remap, the page must end unmapped
+                    // and protected again, or stores to fetched
+                    // code would bypass dirty-range recording. If
+                    // the fetch lands after this recheck, its own
+                    // unmap is the last word instead.
+                    let code_now = self
+                        .code_pages
+                        .get(page / 64)
+                        .is_some_and(|w| w.load(Ordering::SeqCst) >> (page % 64) & 1 != 0);
+                    if code_now {
+                        table.unmap(guest);
+                        self.dirty.protected[page].store(true, Ordering::SeqCst);
                     }
                 }
             }
@@ -1116,15 +1278,24 @@ macro_rules! mem_impl {
                 && let Some(word) = self.code_pages.get(off / CODE_PAGE_BYTES / 64)
             {
                 let bit = 1u64 << (off / CODE_PAGE_BYTES % 64);
-                if word.fetch_or(bit, Ordering::Relaxed) & bit == 0
-                    && let Some(table) = self.page_table
-                {
+                if word.fetch_or(bit, Ordering::SeqCst) & bit == 0 {
                     // First fetch from this page: stores to it must
-                    // record dirty ranges, so drop it from the page
-                    // table before any block compiled from it runs.
+                    // record dirty ranges and stamp, so mark it
+                    // protected and drop it from the page table
+                    // before any block compiled from it runs.
                     // Already-compiled blocks reload the entry on
-                    // every access and fall back from here on.
-                    table.unmap(a);
+                    // every access and fall back from here on. The
+                    // flag is set before the unmap and the code
+                    // bit before both, which is the order a
+                    // concurrent `note_access` remap rechecks
+                    // against (see there): a code page always ends
+                    // protected and unmapped, whoever raced it.
+                    if let Some(flag) = self.dirty.protected.get(off / CODE_PAGE_BYTES) {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    if let Some(table) = self.page_table {
+                        table.unmap(a);
+                    }
                 }
             }
             // Mark the fetched word exact, and count a
@@ -1281,8 +1452,8 @@ impl<H> DynarmicEngine<H> {
     /// The dirty-stamp map as a lendable handle, paired with
     /// this engine's guest-region base: a worker proving
     /// texture sets from stamps alone takes this and the
-    /// snapshot lock, and never the guest-memory lock a resume
-    /// holds. See `StampMap` in the core.
+    /// snapshot lock, and never waits on a resume. See
+    /// `StampMap` in the core.
     pub fn stamp_handle(&self) -> StampHandle {
         StampHandle::new(self.shared.stamp_map.clone(), self.shared.base)
     }
@@ -1298,10 +1469,9 @@ impl<H> DynarmicEngine<H> {
         let Some(off) = self.offset(addr, len) else {
             return Vec::new();
         };
-        let mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
-        mem.get(off..off + len)
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default()
+        let mut out = vec![0u8; len];
+        self.shared.mem.read_into(off, &mut out);
+        out
     }
 
     /// Bulk-read guest memory into `buf`; false (leaving `buf`
@@ -1310,14 +1480,8 @@ impl<H> DynarmicEngine<H> {
         let Some(off) = self.offset(addr, buf.len()) else {
             return false;
         };
-        let mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
-        match mem.get(off..off + buf.len()) {
-            Some(src) => {
-                buf.copy_from_slice(src);
-                true
-            }
-            None => false,
-        }
+        self.shared.mem.read_into(off, buf);
+        true
     }
 
     /// Write guest memory at `addr`; out-of-range writes are
@@ -1327,19 +1491,13 @@ impl<H> DynarmicEngine<H> {
             return;
         };
         {
-            let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
             // Registered before the epoch load and held across
-            // the bytes, so a proving worker - which takes no
-            // guest-memory lock - either declines over this
-            // write or records a stamp it then stamps at or
-            // after. The lock alone no longer orders it.
+            // the bytes, so a proving worker either declines over
+            // this write or records a stamp it then stamps at or
+            // after. No memory lock orders it; the accounting does.
             let guard = self.shared.dirty.begin_stamp();
             self.shared.dirty.stamp_range_held(&guard, off, bytes.len());
-            if let Some(dst) = mem.get_mut(off..off + bytes.len()) {
-                dst.copy_from_slice(bytes);
-            } else {
-                return;
-            }
+            self.shared.mem.view_mut()[off..off + bytes.len()].copy_from_slice(bytes);
             drop(guard);
         }
         self.shared.invalidate_range(addr, bytes.len(), InvalWriter::Host);
@@ -1353,8 +1511,7 @@ impl<H> DynarmicEngine<H> {
         let Some(off) = self.offset(addr, 4) else {
             return 0;
         };
-        let mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
-        mem.get(off..off + 4).map_or(0, load_u32_bytes)
+        load_u32_bytes(&self.shared.mem.view_mut()[off..off + 4])
     }
 
     /// SeqCst store of `value` at `addr` (dropped out of
@@ -1365,13 +1522,9 @@ impl<H> DynarmicEngine<H> {
             return;
         };
         {
-            let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
             let guard = self.shared.dirty.begin_stamp();
             self.shared.dirty.stamp_range_held(&guard, off, 4);
-            let Some(dst) = mem.get_mut(off..off + 4) else {
-                return;
-            };
-            store_u32_bytes(dst, value);
+            store_u32_bytes(&mut self.shared.mem.view_mut()[off..off + 4], value);
             drop(guard);
         }
         self.shared.invalidate_range(addr, 4, InvalWriter::Host);
@@ -1386,13 +1539,9 @@ impl<H> DynarmicEngine<H> {
             return 0;
         };
         let cur = {
-            let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
             let guard = self.shared.dirty.begin_stamp();
             self.shared.dirty.stamp_range_held(&guard, off, 4);
-            let Some(dst) = mem.get_mut(off..off + 4) else {
-                return 0;
-            };
-            let cur = cas_u32_bytes(dst, expect, new);
+            let cur = cas_u32_bytes(&mut self.shared.mem.view_mut()[off..off + 4], expect, new);
             drop(guard);
             cur
         };
@@ -1402,18 +1551,16 @@ impl<H> DynarmicEngine<H> {
         cur
     }
 
-    /// Guest word at `addr`, or `None` when out of bounds or guest
-    /// memory is currently locked by a running resume. Never
-    /// blocks, so a watchdog on another host thread can sample
-    /// guest state while a thread is stalled inside `resume`.
+    /// Guest word at `addr`, or `None` when out of bounds. Never
+    /// blocks and never waits for a resume: the memory is shared,
+    /// so a watchdog on another host thread samples the live word
+    /// while a guest thread is stalled inside `resume`. A plain
+    /// load, so a racing guest store may tear it; the SeqCst form
+    /// is [`word_seqcst`](Self::word_seqcst).
     pub fn try_read_word(&self, addr: u32) -> Option<u32> {
-        let mem = match self.shared.mem.try_lock() {
-            Ok(mem) => mem,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return None,
-        };
-        let off = addr.checked_sub(self.shared.base)? as usize;
-        let bytes: [u8; 4] = mem.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        let off = self.offset(addr, 4)?;
+        let mut bytes = [0u8; 4];
+        self.shared.mem.read_into(off, &mut bytes);
         Some(u32::from_le_bytes(bytes))
     }
 }
@@ -1518,8 +1665,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             }
         }
         let monitor = Monitor::new(max_threads)?;
-        let mut mem = vec![0u8; mem_bytes as usize];
-        mem[..code.len()].copy_from_slice(code);
+        let mem = SharedGuestMem::seeded(mem_bytes as usize, code);
         let code_page_words = mem.len().div_ceil(CODE_PAGE_BYTES).div_ceil(64);
         // Page table over whole guest pages only: a partial last
         // page stays null so accesses past the region fault in the
@@ -1532,7 +1678,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             let table = PageTable::new();
             let whole_pages = (mem.len() / PAGE_TABLE_PAGE_BYTES)
                 .min(((1u64 << 32) - base as u64) as usize / PAGE_TABLE_PAGE_BYTES);
-            let mem_ptr = mem.as_mut_ptr();
+            let mem_ptr = mem.ptr();
             for page in 0..whole_pages {
                 let guest = base + (page * PAGE_TABLE_PAGE_BYTES) as u32;
                 // SAFETY: page is a whole page inside `mem`, which
@@ -1573,7 +1719,6 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 page_table,
                 dirty,
                 stamp_map,
-                mem: Mutex::new(mem),
                 base,
                 externs: extern_map,
                 redirects: redirect_map,
@@ -1590,6 +1735,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 stats: GuestStats::default(),
                 first_run_logged: AtomicBool::new(false),
                 first_exit_logged: AtomicBool::new(false),
+                mem,
             }),
         })
     }
@@ -1714,19 +1860,21 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         backend.state_mut().tpidruro = tls_base;
         backend.state_mut().tpidrurw = tls_base;
         if init_len > 0 && tls_base != 0 {
-            let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
             let base = self.shared.base;
             let src = init_src.wrapping_sub(base) as usize;
             let dst = tls_base.wrapping_sub(base) as usize;
             let len = init_len as usize;
-            if src.checked_add(len).is_some_and(|end| end <= mem.len())
-                && dst.checked_add(len).is_some_and(|end| end <= mem.len())
+            if src
+                .checked_add(len)
+                .is_some_and(|end| end <= self.shared.mem.len())
+                && dst
+                    .checked_add(len)
+                    .is_some_and(|end| end <= self.shared.mem.len())
             {
                 let guard = self.shared.dirty.begin_stamp();
                 self.shared.dirty.stamp_range_held(&guard, dst, len);
-                mem.copy_within(src..src + len, dst);
+                self.shared.mem.copy_within(src, dst, len);
                 drop(guard);
-                drop(mem);
                 // Host write like any other: no thread may keep
                 // compiled blocks over the copied bytes.
                 self.shared.invalidate_range(tls_base, len, InvalWriter::Host);
@@ -2315,7 +2463,10 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
             .expect("backend present")
             .clear_exclusive();
         let shared = self.shared.clone();
-        let mut mem_guard = shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+        // No memory lock for the resume: the guest memory is
+        // shared (see `SharedGuestMem`), so this resume blocks
+        // neither a host access nor another guest thread's resume.
+        // Each use below takes a transient view.
         if self.pending_resume_code {
             self.pending_resume_code = false;
             let code = {
@@ -2374,7 +2525,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
             let mut pending: Option<(u32, Result<SvcOutcome, FiberEnd>)> = None;
             let exit = {
                 let mut view = MemView {
-                    bytes: &mut mem_guard,
+                    bytes: shared.mem.view_mut(),
                     base: shared.base,
                     externs: &shared.externs,
                     redirects: &shared.redirects,
@@ -2499,7 +2650,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                 && let Some((index, outcome)) = pending.take()
             {
                 let applied = match outcome {
-                    Ok(outcome) => self.apply_outcome(index, outcome, &mut mem_guard),
+                    Ok(outcome) => self.apply_outcome(index, outcome, shared.mem.view_mut()),
                     Err(end) => Err(end),
                 };
                 match applied {
@@ -2603,12 +2754,12 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         {
                             let mut host =
                                 self.shared.host.lock().unwrap_or_else(|e| e.into_inner());
-                            let slice = SliceMemory(&mut mem_guard);
+                            let slice = SliceMemory(shared.mem.view_mut());
                             host.guest_call_returned(self.thid, r0, r1, &slice, self.shared.base);
                         }
                         match self.handle_outcome(
                             frame.redispatch.expect("guest-call frame"),
-                            &mut mem_guard,
+                            shared.mem.view_mut(),
                         ) {
                             Ok(Some(step)) => return step,
                             Ok(None) => continue,
@@ -2646,7 +2797,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                             let protect =
                                 |off: usize, len: usize| self.shared.protect_range(off, len);
                             let mut slice = HostMem::new(
-                                &mut mem_guard,
+                                shared.mem.view_mut(),
                                 self.shared.base,
                                 &self.shared.code_pages,
                                 &self.shared.fetched,
@@ -2681,7 +2832,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                     let Some(SvcTrap::Extern(index)) = trap else {
                         unreachable!("guard classified")
                     };
-                    match self.handle_outcome(index, &mut mem_guard) {
+                    match self.handle_outcome(index, shared.mem.view_mut()) {
                         Ok(Some(step)) => return step,
                         Ok(None) => continue,
                         Err(end) => return ThreadStep::Finished(end),
@@ -3315,7 +3466,7 @@ mod coherence_tests {
         let dirty = Arc::new(DirtyTracker::new(0x1_0000));
         let shared = Shared {
             host: host.clone(),
-            mem: Mutex::new(vec![0; 0x1_0000]),
+            mem: SharedGuestMem::zeroed(0x1_0000),
             base: BASE,
             mem_len: 0x1_0000,
             code_pages: vec![AtomicU64::new(0)],

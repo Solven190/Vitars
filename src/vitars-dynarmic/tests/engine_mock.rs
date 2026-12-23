@@ -2732,3 +2732,172 @@ fn stamp_map_is_lent_without_guest_memory() {
     });
     assert_eq!(worker.join().expect("worker"), Some(false));
 }
+/// Guest memory is shared without a resume-long lock: while one
+/// guest thread spins inside a single resume (a quantum too large
+/// to preempt it), the host reads its counter live and stops it by
+/// writing the flag it polls. With the old resume-long memory lock
+/// every read during the resume came back `None` and the write
+/// waited for the guest to finish on its own.
+#[test]
+fn host_reads_and_writes_guest_memory_during_a_resume() {
+    const COUNTER: u32 = BASE + 0x8000;
+    const FLAG: u32 = BASE + 0x8004;
+    const LIMIT: u32 = 300_000_000;
+    let mut code = vec![0u8; 0x40];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE308_1000); // movw r1, #0x8000
+    put(0x04, 0xE340_1001); // movt r1, #1        ; r1 = COUNTER
+    put(0x08, 0xE30A_3300); // movw r3, #0xA300
+    put(0x0C, 0xE341_31E1); // movt r3, #0x11E1   ; r3 = LIMIT
+    put(0x10, 0xE591_2004); // loop: ldr r2, [r1, #4]  ; flag
+    put(0x14, 0xE352_0000); // cmp r2, #0
+    put(0x18, 0x1A00_0004); // bne done
+    put(0x1C, 0xE591_2000); // ldr r2, [r1]
+    put(0x20, 0xE282_2001); // add r2, r2, #1
+    put(0x24, 0xE581_2000); // str r2, [r1]
+    put(0x28, 0xE152_0003); // cmp r2, r3
+    put(0x2C, 0x1AFF_FFF7); // bne loop
+    put(0x30, 0xE3A0_0007); // done: mov r0, #7
+    put(0x34, 0xE12F_FF1E); // bx lr
+
+    let host = Arc::new(Mutex::new(Mock::default()));
+    let engine = DynarmicEngine::new(
+        &code,
+        BASE,
+        0x4_0000,
+        &[],
+        &[],
+        &[],
+        false,
+        host,
+        1 << 62,
+        DEFAULT_CODE_CACHE,
+        256,
+    )
+    .expect("engine");
+    let mut guest = engine
+        .spawn_main(BASE, BASE + 0x3_0000, 0x40, 0xA0)
+        .expect("main");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done_tx.send(guest.resume());
+    });
+    // Poll the counter until it is seen moving while the resume is
+    // still in flight.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut first_seen = None;
+    let mut live = false;
+    while std::time::Instant::now() < deadline {
+        if done_rx.try_recv().is_ok() {
+            break;
+        }
+        if let Some(value) = engine.try_read_word(COUNTER).filter(|&v| v > 0) {
+            match first_seen {
+                None => first_seen = Some(value),
+                Some(first) if value > first => {
+                    live = true;
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(
+        live,
+        "counter never read live during the resume (first seen {first_seen:?})"
+    );
+    engine.write_guest(FLAG, &1u32.to_le_bytes());
+    let step = done_rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("guest stops on the host-written flag");
+    assert!(
+        matches!(step, ThreadStep::Finished(FiberEnd::Returned(7))),
+        "guest did not return 7"
+    );
+    let counter = engine.try_read_word(COUNTER).expect("counter in region");
+    assert!(
+        counter > 0 && counter < LIMIT,
+        "host write stopped the guest early at {counter}"
+    );
+}
+
+/// Two guest threads resumed at once on two host threads share one
+/// guest memory: LDREX/STREX increments of one word lose none.
+/// The scheduler still runs its baton; this is the substrate it
+/// would stand on, exercised directly.
+#[test]
+fn concurrent_guest_threads_share_memory_exactly() {
+    const COUNTER: u32 = BASE + 0x8000;
+    const EACH: u32 = 50_000;
+    let mut code = vec![0u8; 0x40];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE308_1000); // movw r1, #0x8000
+    put(0x04, 0xE340_1001); // movt r1, #1        ; r1 = COUNTER
+    put(0x08, 0xE191_2F9F); // loop: ldrex r2, [r1]
+    put(0x0C, 0xE282_2001); // add r2, r2, #1
+    put(0x10, 0xE181_3F92); // strex r3, r2, [r1]
+    put(0x14, 0xE353_0000); // cmp r3, #0
+    put(0x18, 0x1AFF_FFFA); // bne loop
+    put(0x1C, 0xE250_0001); // subs r0, r0, #1
+    put(0x20, 0x1AFF_FFF8); // bne loop
+    put(0x24, 0xE3A0_0007); // mov r0, #7
+    put(0x28, 0xE12F_FF1E); // bx lr
+
+    let host = Arc::new(Mutex::new(Mock::default()));
+    let mut engine = DynarmicEngine::new(
+        &code,
+        BASE,
+        0x4_0000,
+        &[],
+        &[],
+        &[],
+        false,
+        host,
+        1 << 62,
+        DEFAULT_CODE_CACHE,
+        256,
+    )
+    .expect("engine");
+    let mut guests = Vec::new();
+    for i in 0..2 {
+        let guest = engine
+            .spawn(&Reentry {
+                entry: BASE,
+                arg_len: EACH,
+                arg_ptr: 0,
+                r2: 0,
+                r3: 0,
+                stack_top: BASE + 0x3_0000 + i * 0x8000,
+                thid: 0x40 + i as i32,
+                priority: 0xA0,
+            })
+            .expect("guest thread");
+        guests.push(guest);
+    }
+    let steps: Vec<ThreadStep> = std::thread::scope(|scope| {
+        let handles: Vec<_> = guests
+            .iter_mut()
+            .map(|guest| scope.spawn(move || guest.resume()))
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("guest host thread"))
+            .collect()
+    });
+    for step in &steps {
+        assert!(
+            matches!(step, ThreadStep::Finished(FiberEnd::Returned(7))),
+            "guest did not return 7"
+        );
+    }
+    assert_eq!(
+        engine.try_read_word(COUNTER),
+        Some(2 * EACH),
+        "no exclusive increment lost"
+    );
+}

@@ -594,7 +594,7 @@ pub mod backend {
         /// from must be unmapped before that code runs, or stores
         /// to it bypass dirty-range tracking.
         pub unsafe fn map(&self, guest_addr: u32, host: *mut u8) {
-            self.entries[(guest_addr >> 12) as usize].store(host as usize, Ordering::Release);
+            self.entries[(guest_addr >> 12) as usize].store(host as usize, Ordering::SeqCst);
         }
 
         /// Null the entry for the guest page containing
@@ -602,7 +602,7 @@ pub mod backend {
         /// callbacks from the next access on, including in blocks
         /// compiled while the page was mapped.
         pub fn unmap(&self, guest_addr: u32) {
-            self.entries[(guest_addr >> 12) as usize].store(0, Ordering::Release);
+            self.entries[(guest_addr >> 12) as usize].store(0, Ordering::SeqCst);
         }
 
         fn as_ptr(&self) -> *const *mut u8 {
