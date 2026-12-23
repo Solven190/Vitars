@@ -1564,8 +1564,9 @@ pub(super) struct ByteViewPart {
 /// the descriptor's rows start and how wide its texels
 /// are, or `None` where the CPU overlay keeps it. The
 /// descriptor spells guest lanes an image format
-/// holds whole - one, two or four byte lanes, or the
-/// signed and float 16-bit lanes, under their selector
+/// holds whole - one, two or four byte lanes, the
+/// signed and float 16-bit lanes, or the single-float
+/// word, under their selector
 /// routing, signed lanes as SNORM, or the half and
 /// word seams - every
 /// surface it touches encodes as the identity byte
@@ -1695,7 +1696,14 @@ pub(super) fn byte_view_parts_mixed(
 /// quantises to eight bits, where an R16 UNORM image
 /// would sample the whole lane and spell a different
 /// picture from every other path. Gamma refuses the
-/// word lanes as it refuses the narrow ones.
+/// word lanes as it refuses the narrow ones. F32
+/// samples through R32 float, whose decode is the
+/// lane whole, under SWIZZLE1; the magnitude,
+/// unsigned and signed 32-bit words have no such
+/// format, and the packed-float words' image formats
+/// spell an all-ones exponent as infinity or NaN
+/// where the established decode spells it finite, so
+/// those keep the reconstruction.
 fn byte_view_routing(texture: &GxmTexture) -> Option<(u32, u32)> {
     let sel = selector(texture);
     let pack = |lanes: [u32; 4]| {
@@ -1749,6 +1757,8 @@ fn byte_view_routing(texture: &GxmTexture) -> Option<(u32, u32)> {
         // S16S16S16S16 and F16F16F16F16 under SWIZZLE4.
         (0x1b | 0x1d, TexelSeam::Rgba16Float) if !texture.gamma => (8, swizzle4),
         (0x1e, TexelSeam::Rg32Float) if sel == 0 && !texture.gamma => (8, 0),
+        // F32: one float lane under SWIZZLE1.
+        (0x12, TexelSeam::Rgba8 | TexelSeam::Rgba16Float) if !texture.gamma => (4, swizzle1),
         _ => return None,
     })
 }

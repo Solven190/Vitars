@@ -1798,6 +1798,41 @@ fn conversion_predicates_are_exact_or_cpu() {
     }
     let unsigned = byte_view(0x1000, 16, 4, 0x09, 0, 32);
     assert!(byte_view_parts(&unsigned, &[surface(0x1000, 8, 4, 8, 0)]).is_none());
+    // The single-float word spells its byte view at
+    // four bytes a texel under SWIZZLE1, on either
+    // seam a wide descriptor carries; gamma keeps the
+    // reconstruction, as do the magnitude, unsigned
+    // and signed 32-bit words, the packed-float words
+    // and the alpha-carrying packed float, whose
+    // decodes no image format spells whole.
+    {
+        let mut word = byte_view(0x1000, 8, 4, 0x12, 1 << 12, 32);
+        word.texel = TexelSeam::Rgba16Float;
+        let (_, components, _, spelled) =
+            byte_view_parts(&word, &[surface(0x1000, 8, 4, 8, 0)])
+                .expect("float32 byte view");
+        assert_eq!(spelled, 4);
+        assert_ne!(components, 0, "selector 1 routes");
+        word.gamma = true;
+        assert!(
+            byte_view_parts(&word, &[surface(0x1000, 8, 4, 8, 0)]).is_none(),
+            "gamma keeps the reconstruction"
+        );
+        word.gamma = false;
+        word.texel = TexelSeam::Rgba8;
+        assert!(
+            byte_view_parts(&word, &[surface(0x1000, 8, 4, 8, 0)]).is_some(),
+            "byte seam spells"
+        );
+    }
+    for base in [0x13, 0x17, 0x18, 0x19, 0x1a, 0x9a] {
+        let mut word = byte_view(0x1000, 8, 4, base, 0, 32);
+        word.texel = TexelSeam::Rgba16Float;
+        assert!(
+            byte_view_parts(&word, &[surface(0x1000, 8, 4, 8, 0)]).is_none(),
+            "base {base:#x} keeps the reconstruction"
+        );
+    }
 }
 
 #[test]
@@ -2131,6 +2166,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
             byte_lane: false,
             byte_word_snorm: false,
             byte_word_float: false,
+            byte_float32: false,
         },
         &[],
         &|_| Ok(None),

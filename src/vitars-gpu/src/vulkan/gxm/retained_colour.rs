@@ -301,6 +301,15 @@ pub(super) struct ConvertSupport {
     /// The float 16-bit lane images (R16/RG16/RGBA16
     /// SFLOAT) likewise.
     pub(super) byte_word_float: bool,
+    /// The single-float word image (R32 SFLOAT) can
+    /// sample, filter linearly and take transfers
+    /// both ways - the cube replication copies layer
+    /// 0 over the rest; linear filtering of 32-bit
+    /// float is no device's debt, so it is judged
+    /// apart from the word lanes, and a device
+    /// missing it keeps the F32 reconstruction and
+    /// the rest whole.
+    pub(super) byte_float32: bool,
 }
 
 pub(super) fn convert_support(device: &Device) -> ConvertSupport {
@@ -365,6 +374,11 @@ pub(super) fn convert_support(device: &Device) -> ConvertSupport {
             features(*format)
                 .contains(sampled_linear | vk::FormatFeatureFlags::TRANSFER_DST)
         }),
+        byte_float32: features(vk::Format::R32_SFLOAT).contains(
+            sampled_linear
+                | vk::FormatFeatureFlags::TRANSFER_DST
+                | vk::FormatFeatureFlags::TRANSFER_SRC,
+        ),
     }
 }
 

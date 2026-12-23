@@ -248,6 +248,7 @@ fn chain_verdict_counted(scenes: &[RenderScene]) -> Result<ClaimedStats, Ineligi
                 byte_lane: true,
                 byte_word_snorm: true,
                 byte_word_float: true,
+                byte_float32: true,
             },
             &writers,
             &planes,
