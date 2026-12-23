@@ -445,13 +445,19 @@ pub trait GuestMemory {
 /// path that stamps a page or writes guest bytes a stamp covers
 /// must register before it loads the epoch or touches a byte,
 /// stamp before the bytes land, and complete only after both
-/// the stamp and the bytes have landed. The one exception is a
-/// guest store through a remapped page, which stamps nothing:
-/// the trap that remapped it landed a stamp first, and that
-/// stamp is at or after every recorded stamp the page has not
-/// yet been scanned against, so no proof can advance past it
-/// clean. An implementation whose writers cannot honour this
-/// must not be lent.
+/// the stamp and the bytes have landed. Two writes stamp
+/// nothing and register nothing, each because no proof can
+/// advance past it clean. A guest store through a remapped
+/// page: the trap that remapped it landed a stamp first, and
+/// that stamp is at or after every recorded stamp the page has
+/// not yet been scanned against. And a host or fast-import
+/// write over no armed page: a snapshot covering a page armed
+/// it before reading it, so an unarmed page has no snapshot or
+/// already reads dirty from the access that unarmed it, and a
+/// write whose page an establishment arms while its bytes land
+/// rechecks behind a fence and stamps then, at or after the
+/// stamp that establishment records. An implementation whose
+/// writers cannot honour this must not be lent.
 pub trait StampMap {
     /// [`GuestMemory::dirty_since`], from the lent map alone.
     fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool>;

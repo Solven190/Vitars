@@ -2713,14 +2713,17 @@ fn stamp_map_is_lent_without_guest_memory() {
     let (stamp, wrapped) = map.bump_epoch().expect("epoch");
     assert!(!wrapped);
     assert_eq!(map.dirty_since(0x8000, 0x1000, stamp), Some(false));
-    // A host write stamps its page at the current epoch, and
-    // its landing is accounted complete once it returns.
+    // A host write over a page no establishment armed stamps
+    // nothing and registers no landing: no snapshot covers
+    // those bytes, so no proof can call them clean over it.
+    // The armed-page form stamps under one landing, pinned in
+    // the tracker's own tests.
     let before = map.stamp_activity();
     engine.write_guest(BASE + 0x8000, &[1, 2, 3, 4]);
-    assert_eq!(map.dirty_since(0x8000, 0x1000, stamp), Some(true));
+    assert_eq!(map.dirty_since(0x8000, 0x1000, stamp), Some(false));
     let after = map.stamp_activity();
     assert!(after.quiescent());
-    assert_eq!(after.completed, before.completed + 1);
+    assert_eq!(after.completed, before.completed);
     // From another thread, as a proving worker would: arm the
     // next epoch and the page reads clean against it.
     let worker = std::thread::spawn(move || {

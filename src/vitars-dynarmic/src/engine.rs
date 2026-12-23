@@ -369,10 +369,14 @@ enum InvalWriter {
 /// no stamp: no proof covers them. Host writes stamp directly.
 ///
 /// Stamp landing is accounted (`in_flight`/`completed`, see
-/// `StampMap` in the core): every writer registers with
-/// [`DirtyTracker::begin_stamp`] before it loads the epoch or
-/// touches a byte, stamps before its bytes land, and completes
-/// the guard only after both have landed. The epoch, the page
+/// `StampMap` in the core): a writer over an armed page
+/// registers with [`DirtyTracker::begin_stamp`] before it
+/// loads the epoch or touches a byte, stamps before its bytes
+/// land, and completes the guard only after both have landed.
+/// A writer over no armed page registers nothing and stamps
+/// nothing, rechecking the flags behind a fence in case an
+/// establishment armed one while its bytes landed (see
+/// [`DirtyTracker::write_stamped_ranges`]). The epoch, the page
 /// stamps and the accounting are all `SeqCst`, so the proof
 /// code's activity check either sees a stamper that overlapped
 /// its scan or the stamper's epoch load is ordered after the
@@ -541,6 +545,72 @@ impl DirtyTracker {
                 self.stamps[page].store(epoch, Ordering::SeqCst);
             }
         }
+    }
+
+    /// Whether any page of `[off, off + len)` is armed: a
+    /// snapshot establishment protected it and no guest access
+    /// has stamped and unprotected it since.
+    fn range_protected(&self, off: usize, len: usize) -> bool {
+        self.page_range(off, len).is_some_and(|(first, last)| {
+            self.protected[first..=last]
+                .iter()
+                .any(|flag| flag.load(Ordering::SeqCst))
+        })
+    }
+
+    /// Run `write` over `ranges` with the stamp discipline a
+    /// host or fast-import write owes the snapshot layer.
+    ///
+    /// A range touching an armed page stamps before its bytes
+    /// under one registered landing, exactly as every write
+    /// once did. A write touching no armed page registers no
+    /// landing and stamps nothing: no live snapshot can call
+    /// those bytes clean over it. A snapshot covering a page
+    /// armed it before reading it, so an unarmed page either
+    /// has no snapshot, or a guest access since the
+    /// establishment stamped it at or after the recorded
+    /// stamp and every proof already reads it dirty. The one
+    /// race left is an establishment arming while the bytes
+    /// land: the write rechecks after a `SeqCst` fence (the
+    /// Dekker pair with the fence `protect_range` ends on)
+    /// and stamps then, at an epoch at or after the stamp
+    /// that establishment records, so its next proof re-reads;
+    /// an arm after the recheck reads the written bytes. The
+    /// landing accounting and its three `SeqCst` read-modify-
+    /// writes per write are therefore paid only where a proof
+    /// could actually be fooled.
+    fn write_stamped_ranges<T>(&self, ranges: &[(usize, usize)], write: impl FnOnce() -> T) -> T {
+        if ranges
+            .iter()
+            .any(|&(off, len)| self.range_protected(off, len))
+        {
+            let guard = self.begin_stamp();
+            for &(off, len) in ranges {
+                self.stamp_range_held(&guard, off, len);
+            }
+            let done = write();
+            drop(guard);
+            return done;
+        }
+        let done = write();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if ranges
+            .iter()
+            .any(|&(off, len)| self.range_protected(off, len))
+        {
+            let guard = self.begin_stamp();
+            for &(off, len) in ranges {
+                self.stamp_range_held(&guard, off, len);
+            }
+            drop(guard);
+        }
+        done
+    }
+
+    /// [`write_stamped_ranges`](Self::write_stamped_ranges)
+    /// for the one-range writes.
+    fn write_stamped<T>(&self, off: usize, len: usize, write: impl FnOnce() -> T) -> T {
+        self.write_stamped_ranges(&[(off, len)], write)
     }
 
     fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
@@ -865,7 +935,14 @@ impl<H> Shared<H> {
     /// over fetched code still broadcasts whole, as
     /// hardware inner-shareable maintenance does.
     fn invalidate_range(&self, addr: u32, len: usize, writer: InvalWriter) {
-        if len > 0 && self.fetched.overlaps(addr, len) {
+        // The code-page bitmap first: a fetched word only ever
+        // sits in a page the fetch marked, so a range touching
+        // no marked page overlaps nothing and the fetched map's
+        // lock and hash lookup are spent only where code is.
+        if len > 0
+            && touches_code_page(&self.code_pages, self.base, addr, len)
+            && self.fetched.overlaps(addr, len)
+        {
             self.stats
                 .invalidation_ranges
                 .fetch_add(1, Ordering::Relaxed);
@@ -916,6 +993,12 @@ impl<H> Shared<H> {
                 table.unmap(guest);
             }
         }
+        // The Dekker pair with the fence an unarmed-page write
+        // rechecks behind (see `write_stamped_ranges`): the
+        // establishment read that follows this arm either sees
+        // that write's bytes or the write's recheck sees this
+        // arm and stamps.
+        std::sync::atomic::fence(Ordering::SeqCst);
     }
 
     /// Apply the writes tracked since the last boundary. The common
@@ -1150,15 +1233,13 @@ impl RuntimeMemory for HostMem<'_> {
         self.inner.read(off, buf);
     }
     fn write(&mut self, off: usize, bytes: &[u8]) {
-        // Registered before the epoch load, stamp before the
-        // bytes, completed after both: a proving worker either
-        // declines over this write or records a stamp it then
-        // stamps at or after. Bytes first would let a proof
-        // scan clean over bytes that had already changed.
-        let guard = self.tracker.begin_stamp();
-        self.tracker.stamp_range_held(&guard, off, bytes.len());
-        self.inner.write(off, bytes);
-        drop(guard);
+        // Stamp discipline per armed page: see
+        // `DirtyTracker::write_stamped_ranges`. Bytes first on
+        // an armed page would let a proof scan clean over
+        // bytes that had already changed.
+        let inner = &mut self.inner;
+        self.tracker
+            .write_stamped(off, bytes.len(), || inner.write(off, bytes));
         if let Some(addr) = (off as u64)
             .checked_add(self.base as u64)
             .and_then(|a| u32::try_from(a).ok())
@@ -1174,10 +1255,10 @@ impl RuntimeMemory for HostMem<'_> {
         // would race a guest core writing `expect` in between,
         // and that store would land unstamped. A stamp over a
         // swap that did not store only costs a re-read.
-        let guard = self.tracker.begin_stamp();
-        self.tracker.stamp_range_held(&guard, off, 4);
-        let cur = self.inner.cas_u32(off, expect, new);
-        drop(guard);
+        let inner = &mut self.inner;
+        let cur = self
+            .tracker
+            .write_stamped(off, 4, || inner.cas_u32(off, expect, new));
         if cur == expect
             && let Some(addr) = (off as u64)
                 .checked_add(self.base as u64)
@@ -1193,11 +1274,10 @@ impl RuntimeMemory for HostMem<'_> {
         self.inner.load_u32_seqcst(off)
     }
     fn store_u32_seqcst(&mut self, off: usize, v: u32) {
-        // Stamp before the store, as `write` does.
-        let guard = self.tracker.begin_stamp();
-        self.tracker.stamp_range_held(&guard, off, 4);
-        self.inner.store_u32_seqcst(off, v);
-        drop(guard);
+        // Stamp discipline as `write` has it.
+        let inner = &mut self.inner;
+        self.tracker
+            .write_stamped(off, 4, || inner.store_u32_seqcst(off, v));
         if let Some(addr) = (off as u64)
             .checked_add(self.base as u64)
             .and_then(|a| u32::try_from(a).ok())
@@ -1490,16 +1570,9 @@ impl<H> DynarmicEngine<H> {
         let Some(off) = self.offset(addr, bytes.len()) else {
             return;
         };
-        {
-            // Registered before the epoch load and held across
-            // the bytes, so a proving worker either declines over
-            // this write or records a stamp it then stamps at or
-            // after. No memory lock orders it; the accounting does.
-            let guard = self.shared.dirty.begin_stamp();
-            self.shared.dirty.stamp_range_held(&guard, off, bytes.len());
-            self.shared.mem.view_mut()[off..off + bytes.len()].copy_from_slice(bytes);
-            drop(guard);
-        }
+        self.shared.dirty.write_stamped(off, bytes.len(), || {
+            self.shared.mem.view_mut()[off..off + bytes.len()].copy_from_slice(bytes)
+        });
         self.shared.invalidate_range(addr, bytes.len(), InvalWriter::Host);
     }
 
@@ -1521,30 +1594,23 @@ impl<H> DynarmicEngine<H> {
         let Some(off) = self.offset(addr, 4) else {
             return;
         };
-        {
-            let guard = self.shared.dirty.begin_stamp();
-            self.shared.dirty.stamp_range_held(&guard, off, 4);
-            store_u32_bytes(&mut self.shared.mem.view_mut()[off..off + 4], value);
-            drop(guard);
-        }
+        self.shared.dirty.write_stamped(off, 4, || {
+            store_u32_bytes(&mut self.shared.mem.view_mut()[off..off + 4], value)
+        });
         self.shared.invalidate_range(addr, 4, InvalWriter::Host);
     }
 
     /// Store `new` at `addr` if it reads `expect`; return
     /// what it read (zero out of range, storing nothing).
-    /// Stamped before the swap whether or not it stores, as
-    /// the dispatch memory's CAS is.
+    /// On an armed page it stamps before the swap whether or
+    /// not it stores, as the dispatch memory's CAS does.
     pub fn cas_word(&self, addr: u32, expect: u32, new: u32) -> u32 {
         let Some(off) = self.offset(addr, 4) else {
             return 0;
         };
-        let cur = {
-            let guard = self.shared.dirty.begin_stamp();
-            self.shared.dirty.stamp_range_held(&guard, off, 4);
-            let cur = cas_u32_bytes(&mut self.shared.mem.view_mut()[off..off + 4], expect, new);
-            drop(guard);
-            cur
-        };
+        let cur = self.shared.dirty.write_stamped(off, 4, || {
+            cas_u32_bytes(&mut self.shared.mem.view_mut()[off..off + 4], expect, new)
+        });
         if cur == expect {
             self.shared.invalidate_range(addr, 4, InvalWriter::Host);
         }
@@ -1871,10 +1937,9 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                     .checked_add(len)
                     .is_some_and(|end| end <= self.shared.mem.len())
             {
-                let guard = self.shared.dirty.begin_stamp();
-                self.shared.dirty.stamp_range_held(&guard, dst, len);
-                self.shared.mem.copy_within(src, dst, len);
-                drop(guard);
+                self.shared
+                    .dirty
+                    .write_stamped(dst, len, || self.shared.mem.copy_within(src, dst, len));
                 // Host write like any other: no thread may keep
                 // compiled blocks over the copied bytes.
                 self.shared.invalidate_range(tls_base, len, InvalWriter::Host);
@@ -2265,22 +2330,58 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                     && touches_code_page(&self.shared.code_pages, self.shared.base, cas.addr, 4)
             })
         {
-            // One registered landing for the plan's copies and
-            // writes: stamp before bytes, as a host write does,
-            // so a proving worker cannot scan clean over bytes
-            // that have already changed. A plan landing no bytes
-            // stamps no pages, so it registers no landing at all.
-            let guard = plan.lands_bytes().then(|| self.shared.dirty.begin_stamp());
-            let executed = {
-                let dirty = &self.shared.dirty;
-                let mut stamp = |off: usize, len: usize| {
-                    if let Some(guard) = &guard {
-                        dirty.stamp_range_held(guard, off, len);
-                    }
-                };
-                fast_imports::apply(&plan, mem_bytes, self.shared.base, &mut stamp)
+            // The plan's destination ranges, for the stamp
+            // discipline a host write has (see
+            // `DirtyTracker::write_stamped_ranges`): one
+            // registered landing stamping before the bytes
+            // where a page is armed, and no landing at all
+            // where none is. `apply`'s own stamp calls are
+            // then the no-op they document for a caller that
+            // stamped the destinations itself. A plan landing
+            // no bytes has no ranges and registers nothing.
+            let mut ranges = [(0usize, 0usize); 13];
+            let mut range_count = 0usize;
+            let mut push_range = |off: Option<usize>, len: usize| {
+                if let Some(off) = off
+                    && len > 0
+                {
+                    ranges[range_count] = (off, len);
+                    range_count += 1;
+                }
             };
-            drop(guard);
+            for cas in [plan.cas, plan.cas_after].into_iter().flatten() {
+                push_range(
+                    fast_imports::store_offset(cas.addr, self.shared.base, mem_bytes.len()),
+                    4,
+                );
+            }
+            for copy in &plan.copies[..plan.copy_count] {
+                let len = copy.len as usize;
+                let off = copy
+                    .dst
+                    .checked_sub(self.shared.base)
+                    .map(|off| off as usize)
+                    .filter(|off| off.checked_add(len).is_some_and(|end| end <= mem_bytes.len()));
+                push_range(off, len);
+            }
+            for &(addr, _) in &plan.writes[..plan.write_count] {
+                push_range(
+                    fast_imports::store_offset(addr, self.shared.base, mem_bytes.len()),
+                    4,
+                );
+            }
+            if let Some(recheck) = plan.recheck {
+                push_range(
+                    fast_imports::store_offset(recheck.count, self.shared.base, mem_bytes.len()),
+                    4,
+                );
+            }
+            let executed = self
+                .shared
+                .dirty
+                .write_stamped_ranges(&ranges[..range_count], || {
+                    fast_imports::apply(&plan, mem_bytes, self.shared.base, &mut |_, _| {})
+                });
             // A lost CAS lands nothing: fall through to the
             // host handler whole, registers untouched, and it
             // re-decides from the words as they now stand.
@@ -3291,6 +3392,81 @@ mod coherence_tests {
             .dirty_runs_since(0x7_F000, 0x3_000, wrapped, &mut runs)
             .expect("runs");
         assert_eq!(runs, vec![(0x1000, 0x3000)]);
+    }
+
+    /// A write over no armed page registers no landing and
+    /// stamps nothing - the skip the stamp discipline now
+    /// takes - while the same write over an armed page, or
+    /// spanning into one, stamps before its bytes under one
+    /// landing, as every write once did.
+    #[test]
+    fn unarmed_write_skips_the_landing_armed_write_stamps() {
+        let tracker = DirtyTracker::new(0x1_0000);
+        let (recorded, _) = tracker.bump_epoch().expect("epoch");
+        let before = tracker.activity();
+        let mut bytes = [0u8; 4];
+        tracker.write_stamped(0x8000, 4, || bytes = [7; 4]);
+        assert_eq!(bytes, [7; 4], "the write itself still lands");
+        assert_eq!(tracker.activity(), before, "no landing registered");
+        assert_eq!(
+            tracker.dirty_since(0x8000, 0x1000, recorded),
+            Some(false),
+            "no stamp landed either"
+        );
+        // Armed: one landing, and the page reads dirty.
+        tracker.protected[8].store(true, Ordering::SeqCst);
+        tracker.write_stamped(0x8000, 4, || bytes = [9; 4]);
+        assert_eq!(tracker.activity().completed, before.completed + 1);
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, recorded), Some(true));
+        // Spanning from an unarmed page into an armed one
+        // stamps the whole range under one landing.
+        let tracker = DirtyTracker::new(0x1_0000);
+        let (recorded, _) = tracker.bump_epoch().expect("epoch");
+        tracker.protected[9].store(true, Ordering::SeqCst);
+        tracker.write_stamped(0x8FFC, 8, || {});
+        assert_eq!(tracker.activity().completed, 1);
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, recorded), Some(true));
+        assert_eq!(tracker.dirty_since(0x9000, 0x1000, recorded), Some(true));
+    }
+
+    /// The establishment race the recheck closes: a write
+    /// that found its page unarmed, whose bytes land while an
+    /// establishment arms the page and reads the old bytes,
+    /// stamps on the recheck at the current epoch, so the
+    /// proof against the stamp that establishment records
+    /// reads dirty and re-reads instead of calling the stale
+    /// snapshot clean for ever. The multi-range form a fast
+    /// plan takes behaves the same when any destination arms
+    /// mid-write, and registers nothing when none does.
+    #[test]
+    fn arm_during_unarmed_write_stamps_on_the_recheck() {
+        let tracker = DirtyTracker::new(0x1_0000);
+        let (scene, _) = tracker.bump_epoch().expect("epoch");
+        tracker.write_stamped(0x8000, 4, || {
+            // The establishment arms after the write's check
+            // and before its recheck, over bytes it read
+            // before this write landed.
+            tracker.protected[8].store(true, Ordering::SeqCst);
+        });
+        assert_eq!(tracker.activity().completed, 1, "the recheck stamped");
+        assert_eq!(
+            tracker.dirty_since(0x8000, 0x1000, scene),
+            Some(true),
+            "dirty against the establishment's recorded stamp"
+        );
+        // Multi-range: no destination armed, no landing.
+        let tracker = DirtyTracker::new(0x1_0000);
+        let (scene, _) = tracker.bump_epoch().expect("epoch");
+        tracker.write_stamped_ranges(&[(0x8000, 4), (0x9000, 4)], || {});
+        assert_eq!(tracker.activity().completed, 0);
+        assert_eq!(tracker.dirty_since(0x8000, 0x2000, scene), Some(false));
+        // One destination arms mid-write: every range stamps.
+        tracker.write_stamped_ranges(&[(0x8000, 4), (0x9000, 4)], || {
+            tracker.protected[9].store(true, Ordering::SeqCst);
+        });
+        assert_eq!(tracker.activity().completed, 1);
+        assert_eq!(tracker.dirty_since(0x8000, 0x1000, scene), Some(true));
+        assert_eq!(tracker.dirty_since(0x9000, 0x1000, scene), Some(true));
     }
 
     /// The shared pieces one `MemView` borrows, for the exclusive

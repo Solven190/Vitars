@@ -38,3 +38,7 @@ vitars-loader = { path = "../vitars-loader" }
 [[example]]
 name = "shared_guest_bench"
 required-features = ["dynarmic-runtime"]
+
+[[example]]
+name = "stamp_write_bench"
+required-features = ["dynarmic-runtime"]
