@@ -1,5 +1,5 @@
 use super::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
@@ -19,6 +19,8 @@ struct Counters {
     wraps: Rc<Cell<u32>>,
     /// Times a proved range was re-armed for store trapping.
     protects: Rc<Cell<u32>>,
+    /// Every range re-armed, in order: which pages a proof paid to re-protect.
+    protect_ranges: Rc<RefCell<Vec<(usize, usize)>>>,
 }
 
 /// Guest memory with a working dirty map: one byte per page holding the epoch of the last
@@ -265,8 +267,9 @@ impl GuestMemory for StampedMemory {
                 }),
         )
     }
-    fn protect_range(&self, _off: usize, _len: usize) {
+    fn protect_range(&self, off: usize, len: usize) {
         self.c.protects.set(self.c.protects.get() + 1);
+        self.c.protect_ranges.borrow_mut().push((off, len));
     }
     fn dirty_epoch(&self) -> Option<u8> {
         Some(self.epoch.load(Ordering::SeqCst))
@@ -1185,6 +1188,76 @@ fn a_dirty_reread_compares_its_runs_in_place_with_one_borrow() {
     assert_eq!(&third[..], &mem.bytes[..len]);
     assert_eq!(c.borrows.get() - borrows, 1);
     assert_eq!(c.reads.get(), reads, "the changed copy comes from the borrow");
+}
+
+/// A PROOF RE-ARMS ONLY THE PAGES THAT COULD HAVE BEEN DISARMED.
+///
+/// Arming is what makes a later guest store stamp its page: the first access
+/// to an armed page stamps it and disarms it. So a clean scan proves every
+/// page is still armed - an access would have stamped at or after the
+/// recorded stamp - and re-arming the whole texture every scene is stores
+/// over pages already in that state. A dirty re-read knows exactly which
+/// pages may have been disarmed (the dirty runs) and re-arms only those.
+/// Establishing a snapshot, and a range too dirty for the page re-read,
+/// still arm the whole range: nothing there proves any page armed.
+#[test]
+fn a_proof_rearms_only_the_pages_that_could_have_been_disarmed() {
+    let c = Counters::default();
+    let (addr, len) = (8 * PAGE, 5 * PAGE);
+    let mut mem = StampedMemory::new(64 * PAGE, c.clone());
+    for (i, b) in mem.bytes.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let mut read = |snaps: &mut TextureSnapshots, mem: &mut StampedMemory| {
+        snaps.begin_scene();
+        let ctx = ctx_over(&mut regs, &mut vfp, mem);
+        snaps.get_or_read(&ctx, addr as u32, len)
+    };
+    let armed = |c: &Counters| std::mem::take(&mut *c.protect_ranges.borrow_mut());
+
+    // Fresh: no stamp proves any page armed, so the whole range is armed.
+    let first = read(&mut snaps, &mut mem);
+    assert_eq!(armed(&c), [(addr, len)], "a fresh snapshot arms whole");
+
+    // Clean: the scan proves no page was accessed, so all are still armed
+    // and nothing is re-armed - yet the stamp still advances, which the
+    // store after it proves by being seen.
+    let again = read(&mut snaps, &mut mem);
+    assert!(Arc::ptr_eq(&first, &again), "clean is the same buffer");
+    assert_eq!(armed(&c), [], "a clean proof re-arms nothing");
+    mem.guest_store(addr + 2 * PAGE + 7, 0xAB);
+
+    // One dirty page, changed: only that page's run is re-armed.
+    let changed = read(&mut snaps, &mut mem);
+    assert_eq!(changed[2 * PAGE + 7], 0xAB, "the store after a clean proof is seen");
+    assert_eq!(
+        armed(&c),
+        [(addr + 2 * PAGE, PAGE)],
+        "a changed dirty page re-arms only its run"
+    );
+
+    // One dirty page, rewritten with the same bytes: same, and the
+    // buffer identity is kept.
+    let same = mem.bytes[addr + PAGE];
+    mem.guest_store(addr + PAGE, same);
+    let unchanged = read(&mut snaps, &mut mem);
+    assert!(Arc::ptr_eq(&changed, &unchanged), "same bytes, same buffer");
+    assert_eq!(
+        armed(&c),
+        [(addr + PAGE, PAGE)],
+        "an unchanged dirty page re-arms only its run"
+    );
+
+    // Four of five pages dirty is past the page re-read's limit: the
+    // whole range is re-established and armed whole.
+    for page in 0..4 {
+        mem.guest_store(addr + page * PAGE + 3, 0xCD);
+    }
+    let whole = read(&mut snaps, &mut mem);
+    assert_eq!(&whole[..], &mem.bytes[addr..addr + len]);
+    assert_eq!(armed(&c), [(addr, len)], "a mostly-dirty range arms whole");
 }
 
 /// THE REGRESSION THIS EXISTS FOR: one epoch per SCENE, not one per snapshot.

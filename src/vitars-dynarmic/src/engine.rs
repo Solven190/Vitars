@@ -755,11 +755,20 @@ impl<H> Shared<H> {
     /// and are never remapped; a partial last page is already
     /// unmapped. Without a page table nothing to unmap - the
     /// callback path stamps protected pages itself.
+    ///
+    /// A page whose flag is already set is skipped: the flag is
+    /// set only here, together with the unmap, and cleared only
+    /// in `note_access`, together with the remap (code pages
+    /// keep both), so a set flag already means a null entry.
+    /// Re-arming a proved range is mostly pages in that state.
     fn protect_range(&self, off: usize, len: usize) {
         let Some((first, last)) = self.dirty.page_range(off, len) else {
             return;
         };
         for page in first..=last {
+            if self.dirty.protected[page].load(Ordering::Relaxed) {
+                continue;
+            }
             self.dirty.protected[page].store(true, Ordering::Relaxed);
             if let Some(table) = &self.page_table {
                 let guest = self.base.wrapping_add((page * CODE_PAGE_BYTES) as u32);

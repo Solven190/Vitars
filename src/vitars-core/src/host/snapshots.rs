@@ -317,8 +317,13 @@ impl TextureSnapshots {
                 // life of the run, which is what made `rebase_epoch_if_exhausted` find a floor
                 // of 1 and decline to renumber every time - MEASURED: 3 wraps and 0
                 // renumberings per 30-present window, with the whole mechanism inert.
+                //
+                // Stamp only, no re-arm: the clean scan also proves every page is
+                // still armed, since the first access to an armed page stamps it
+                // at or after the recorded stamp and would have read dirty here.
+                // The same argument `prove_stamp_clean_map` already rests on.
                 let current = retained.clone().expect("set whenever an entry exists");
-                self.restamp(ctx, addr, len);
+                self.record_stamp(addr, len);
                 return current;
             }
             dirty_page_census(ctx, addr, len, &self.stamps);
@@ -335,17 +340,24 @@ impl TextureSnapshots {
             // comparing the runs decides the whole texture, and a texture that HAS changed is
             // rebuilt as `retained` with those runs overwritten - which is what guest memory
             // now holds, byte for byte.
-            if let Some(current) = self.reread_dirty_runs(ctx, addr, len, retained.as_ref()) {
+            if let Some((current, runs)) = self.reread_dirty_runs(ctx, addr, len, retained.as_ref())
+            {
+                // Re-arm only the dirty runs: a page outside them read clean,
+                // so it was never accessed and is still armed - see the
+                // untouched branch above. The dirty pages are exactly the
+                // ones an access may have disarmed.
                 match current {
                     Reread::Unchanged(p) => {
-                        self.restamp(ctx, addr, len);
+                        self.restamp_runs(ctx, addr, len, &runs);
+                        self.run_scratch = runs;
                         return p;
                     }
                     Reread::Changed(bytes) => {
                         self.mutable.insert((addr, len));
                         crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
                         self.insert(addr, len, bytes.clone());
-                        self.restamp(ctx, addr, len);
+                        self.restamp_runs(ctx, addr, len, &runs);
+                        self.run_scratch = runs;
                         return bytes;
                     }
                 }
@@ -472,13 +484,17 @@ impl TextureSnapshots {
     ///
     /// See the call site for the census that motivates it. The bytes charged to
     /// `DrawTextureCompare` are the dirty bytes compared, which is the point.
+    ///
+    /// The dirty runs come back with the answer: they are the pages the
+    /// caller must re-arm, and the caller hands the buffer back as
+    /// `run_scratch` once it has.
     pub(super) fn reread_dirty_runs(
         &mut self,
         ctx: &GuestCtx,
         addr: u32,
         len: usize,
         retained: Option<&Arc<[u8]>>,
-    ) -> Option<Reread> {
+    ) -> Option<(Reread, Vec<(usize, usize)>)> {
         let retained = retained?;
         if retained.len() != len {
             return None;
@@ -537,8 +553,7 @@ impl TextureSnapshots {
             // Every page clean: the shortcut above should have caught this,
             // but a map that says so here says the same thing, and the
             // answer is the retained buffer.
-            self.run_scratch = runs;
-            return Some(Reread::Unchanged(retained.clone()));
+            return Some((Reread::Unchanged(retained.clone()), runs));
         }
         if inplace_compare() {
             let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
@@ -547,12 +562,14 @@ impl TextureSnapshots {
                 let changed = runs
                     .iter()
                     .any(|&(start, end)| live[start..end] != retained[start..end]);
-                self.run_scratch = runs;
-                return Some(if changed {
-                    Reread::Changed(live.to_vec().into())
-                } else {
-                    Reread::Unchanged(retained.clone())
-                });
+                return Some((
+                    if changed {
+                        Reread::Changed(live.to_vec().into())
+                    } else {
+                        Reread::Unchanged(retained.clone())
+                    },
+                    runs,
+                ));
             }
         }
         let mut changed = false;
@@ -575,18 +592,40 @@ impl TextureSnapshots {
                 fresh[start..end].copy_from_slice(&piece);
             }
         }
-        self.run_scratch = runs;
-        Some(if changed {
-            Reread::Changed(fresh.into())
-        } else {
-            Reread::Unchanged(retained.clone())
-        })
+        Some((
+            if changed {
+                Reread::Changed(fresh.into())
+            } else {
+                Reread::Unchanged(retained.clone())
+            },
+            runs,
+        ))
     }
 
     pub(super) fn restamp(&mut self, ctx: &GuestCtx, addr: u32, len: usize) {
         if self.scene_stamp != 0 {
             self.stamps.insert((addr, len), self.scene_stamp);
             ctx.protect_range(addr, len);
+        }
+    }
+
+    /// [`Self::restamp`] without the re-arm, for a proof whose clean scan
+    /// already showed every page still armed.
+    fn record_stamp(&mut self, addr: u32, len: usize) {
+        if self.scene_stamp != 0 {
+            self.stamps.insert((addr, len), self.scene_stamp);
+        }
+    }
+
+    /// [`Self::restamp`] re-arming only `runs` (relative to `addr`): the
+    /// pages a dirty re-read found written, and so the only ones an
+    /// access may have disarmed.
+    fn restamp_runs(&mut self, ctx: &GuestCtx, addr: u32, len: usize, runs: &[(usize, usize)]) {
+        if self.scene_stamp != 0 {
+            self.stamps.insert((addr, len), self.scene_stamp);
+            for &(start, end) in runs {
+                ctx.protect_range(addr + start as u32, end - start);
+            }
         }
     }
 
