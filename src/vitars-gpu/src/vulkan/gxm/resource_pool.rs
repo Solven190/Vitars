@@ -132,10 +132,10 @@ pub(super) struct ConvertedImage {
     pub(super) image: vk::Image,
     pub(super) memory: vk::DeviceMemory,
     pub(super) sample_view: vk::ImageView,
-    /// The second view the shape carries - a gamma
-    /// conversion's UNORM attachment view, a byte view's
-    /// identity view - or null where the sample view is
-    /// the only one.
+    /// The second view the shape carries - a gamma or
+    /// cube conversion's layer-0 attachment view, a byte
+    /// view's identity view - or null where the sample
+    /// view is the only one.
     pub(super) extra_view: vk::ImageView,
     /// The framebuffer a shader or depth conversion draws
     /// through, created on first use against the shape's
@@ -214,17 +214,23 @@ pub(super) fn recycle_converted(
 /// shader conversion's mutable-format UNORM image, sampled
 /// through the gamma view where the binding declares one; a
 /// byte view's layered image under its routing's lane
-/// permutation; a depth conversion's layered image.
+/// permutation; a depth conversion's layered image. A
+/// cube shape samples through a cube view and, where a
+/// shader conversion writes it, carries the layer-0
+/// attachment view beside it.
 pub(super) fn create_converted_image(
     device: &Device,
     shape: ConvertedShape,
 ) -> Result<ConvertedImage, VulkanError> {
     let d = device.handle();
     let (image, memory, view) = if shape.view_kind == 1 || shape.view_kind == 2 {
-        create_image_mutable(
+        create_image_layers_mutable(
             device,
             shape.width,
             shape.height,
+            shape.levels,
+            shape.layers,
+            shape.cube,
             shape.format,
             shape.usage,
             vk::ImageAspectFlags::COLOR,
@@ -242,33 +248,71 @@ pub(super) fn create_converted_image(
             vk::ImageAspectFlags::COLOR,
         )?
     };
+    // One more view of the image just made, freeing the
+    // whole creation where it fails.
+    let make_view = |format: vk::Format,
+                     cube: bool,
+                     layers: u32,
+                     components: vk::ComponentMapping,
+                     held: &[vk::ImageView]|
+     -> Result<vk::ImageView, VulkanError> {
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(if cube {
+                vk::ImageViewType::CUBE
+            } else {
+                vk::ImageViewType::TYPE_2D
+            })
+            .format(format)
+            .components(components)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: layers,
+            });
+        // SAFETY: info names the bound image just created.
+        match unsafe { d.create_image_view(&info, None) } {
+            Ok(made) => Ok(made),
+            Err(error) => {
+                // SAFETY: nothing submitted names the
+                // image or its views yet.
+                unsafe {
+                    for held in held {
+                        d.destroy_image_view(*held, None);
+                    }
+                    d.destroy_image(image, None);
+                    d.free_memory(memory, None);
+                }
+                Err(error.into())
+            }
+        }
+    };
+    let identity = vk::ComponentMapping::default();
+    // The layer-0 attachment view a cube shader
+    // conversion draws through, beside its cube sample
+    // view; a byte view copies and needs none.
+    let attach_view = |held: &[vk::ImageView]| {
+        make_view(shape.format, false, 1, identity, held)
+    };
     let (sample_view, extra_view) = match shape.view_kind {
         1 => {
-            let info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(vk::Format::R8G8B8A8_SRGB)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            // SAFETY: info names the bound image just
-            // created mutable-format.
-            match unsafe { d.create_image_view(&info, None) } {
-                Ok(sample_view) => (sample_view, view),
-                Err(error) => {
-                    // SAFETY: nothing submitted names the
-                    // image yet.
-                    unsafe {
-                        d.destroy_image_view(view, None);
-                        d.destroy_image(image, None);
-                        d.free_memory(memory, None);
-                    }
-                    return Err(error.into());
-                }
+            let sample_view = make_view(
+                vk::Format::R8G8B8A8_SRGB,
+                shape.cube,
+                shape.layers,
+                identity,
+                &[view],
+            )?;
+            if shape.cube {
+                let extra_view = attach_view(&[view, sample_view])?;
+                // SAFETY: the cube UNORM view is named by
+                // nothing; the attachment view replaces it.
+                unsafe { d.destroy_image_view(view, None) };
+                (sample_view, extra_view)
+            } else {
+                (sample_view, view)
             }
         }
         kind if kind >= 3 => {
@@ -294,32 +338,21 @@ pub(super) fn create_converted_image(
                 b: lane(6),
                 a: lane(9),
             };
-            let info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(shape.format)
-                .components(components)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            // SAFETY: info names the bound image just created.
-            match unsafe { d.create_image_view(&info, None) } {
-                Ok(sample_view) => (sample_view, view),
-                Err(error) => {
-                    // SAFETY: nothing submitted names the
-                    // image yet.
-                    unsafe {
-                        d.destroy_image_view(view, None);
-                        d.destroy_image(image, None);
-                        d.free_memory(memory, None);
-                    }
-                    return Err(error.into());
-                }
-            }
+            let sample_view =
+                make_view(shape.format, shape.cube, shape.layers, components, &[view])?;
+            (sample_view, view)
+        }
+        2 if shape.cube => {
+            let extra_view = attach_view(&[view])?;
+            (view, extra_view)
+        }
+        _ if shape.cube
+            && shape
+                .usage
+                .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) =>
+        {
+            let extra_view = attach_view(&[view])?;
+            (view, extra_view)
         }
         _ => (view, vk::ImageView::null()),
     };

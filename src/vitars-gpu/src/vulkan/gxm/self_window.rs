@@ -143,9 +143,7 @@ pub(super) fn rect_covers_window(
 /// from its own attachment: single-sample, a blending
 /// colour kind the conversion shader reads back, no
 /// cube sampler, and the retained-conversion proof
-/// whole. A square window converts where the sampler
-/// is not a cube: the square refusal elsewhere guards
-/// cube replication, which this binding rules out.
+/// whole.
 pub(super) fn self_window_spec(
     texture: &GxmTexture,
     target: &RttTarget,

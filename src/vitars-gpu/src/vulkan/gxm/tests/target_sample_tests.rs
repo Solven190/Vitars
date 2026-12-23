@@ -1538,8 +1538,9 @@ fn conversion_predicates_are_exact_or_cpu() {
     );
     // An offset or pitch that is no translated window
     // still converts as a byte-space map where anchored;
-    // a mip chain and a square extent keep the CPU
-    // reconstruction.
+    // a mip chain keeps the CPU reconstruction, and a
+    // square extent converts whole, planning replicating
+    // it over a cube sampler's layers.
     let mut offset = tex.clone();
     offset.data_addr += 4;
     assert_eq!(
@@ -1575,7 +1576,7 @@ fn conversion_predicates_are_exact_or_cpu() {
     mips.levels = 2;
     assert!(convert_spec(&mips, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
     let square = byte_view(0x1000, 4, 4, 0x9a, 0, 16);
-    assert!(convert_spec(&square, &surface(0x1000, 4, 4, 4, 0x4100_0000)).is_none());
+    assert!(convert_spec(&square, &surface(0x1000, 4, 4, 4, 0x4100_0000)).is_some());
     // A crossed spelling converts: the shader encodes the
     // surface's guest bytes and decodes the descriptor's,
     // whatever pair of formats names the one byte space.
@@ -1756,13 +1757,14 @@ fn conversion_predicates_are_exact_or_cpu() {
             .collect::<Vec<_>>(),
         [(0, 8, 736, 400, 0)]
     );
-    // A mip chain, a square extent and a float surface
-    // in the overlay keep the CPU reconstruction.
+    // A mip chain and a float surface in the overlay
+    // keep the CPU reconstruction; a square extent
+    // spells its byte view whole.
     let mut mips = word.clone();
     mips.levels = 2;
     assert!(byte_view_parts(&mips, &[raw, reformatted]).is_none());
     let square = byte_view(0x1000, 4, 4, 0x0c, 0, 16);
-    assert!(byte_view_parts(&square, &[surface(0x1000, 4, 4, 4, 0)]).is_none());
+    assert!(byte_view_parts(&square, &[surface(0x1000, 4, 4, 4, 0)]).is_some());
     let float_over = surface(0x8ac5_fec0, 720, 408, 720, 0x4100_0000);
     assert!(byte_view_parts(&word, &[raw, float_over]).is_none());
     // A copied row running past the descriptor's byte

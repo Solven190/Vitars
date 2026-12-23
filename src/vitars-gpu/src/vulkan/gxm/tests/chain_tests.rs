@@ -1874,6 +1874,224 @@ fn narrow_byte_descriptors_convert_on_gpu() {
     }
 }
 
+/// A square descriptor over an earlier surface converts
+/// on the GPU, 2D and cube alike: substitution cannot
+/// know the sampler, so planning replicates the one
+/// converted face over a cube image's six layers where
+/// the sampler is a cube, exactly as the CPU
+/// reconstruction's upload replicated it. No
+/// materialisation, no CPU reconstruction, pixels exact
+/// on every face direction named.
+#[test]
+fn square_descriptors_convert_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    // (writer format, writer colour, base, selector,
+    // gamma, cube direction, expected texel)
+    let cases: &[(u32, [f32; 4], u32, u32, bool, Option<[f32; 3]>, [u8; 4])] = &[
+        // Byte view, 2D: selector 1 swaps the outer lanes.
+        (
+            0,
+            [1.0, 0.0, 0.0, 1.0],
+            0x0c,
+            1,
+            false,
+            None,
+            [0, 0, 255, 255],
+        ),
+        // Byte view on a cube sampler, two face directions.
+        (
+            0,
+            [1.0, 0.0, 0.0, 1.0],
+            0x0c,
+            1,
+            false,
+            Some([1.0, 0.0, 0.0]),
+            [0, 0, 255, 255],
+        ),
+        (
+            0,
+            [1.0, 0.0, 0.0, 1.0],
+            0x0c,
+            1,
+            false,
+            Some([0.0, 0.0, -1.0]),
+            [0, 0, 255, 255],
+        ),
+        // Byte view under gamma with lane routing on a
+        // cube sampler: the sRGB cube view routes after
+        // the decode, alpha uncrossed at selector 1.
+        (
+            0,
+            [0.5, 0.0, 0.0, 1.0],
+            0x0c,
+            1,
+            true,
+            Some([0.0, 1.0, 0.0]),
+            [0, 0, 55, 255],
+        ),
+        // Shader conversion over a packed-float surface,
+        // 2D and cube: selector 1 crosses the surface's
+        // own spelling, so no direct view binds it.
+        (
+            0x4100_0000,
+            [1.0, 0.0, 0.0, 1.0],
+            0x9a,
+            1,
+            false,
+            None,
+            [0, 0, 255, 255],
+        ),
+        (
+            0x4100_0000,
+            [1.0, 0.0, 0.0, 1.0],
+            0x9a,
+            1,
+            false,
+            Some([-1.0, 0.0, 0.0]),
+            [0, 0, 255, 255],
+        ),
+    ];
+    for &(format, colour, base, sel, gamma, cube, expected) in cases {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut quad = draw(colour);
+        quad.viewport = [2.0, 2.0, 2.0, -2.0, 0.5, 0.5];
+        quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+        let mut writer = scene(vec![quad]);
+        {
+            let target = writer.target.as_mut().expect("target");
+            target.data_addr = 0x1000;
+            target.width = 4;
+            target.height = 4;
+            target.stride_px = 4;
+            target.format = format;
+        }
+        let mut bound = match cube {
+            Some(direction) => cube_draw(direction),
+            None => textured_draw(2, 0.5, 0.5),
+        };
+        {
+            let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+            tex.data_addr = 0x1000;
+            tex.width = 4;
+            tex.height = 4;
+            tex.faces = 1;
+            tex.base_format = base;
+            tex.texel = TexelSeam::Rgba8;
+            tex.swizzle = sel << 12;
+            tex.row_bytes = 16;
+            tex.gamma = gamma;
+            tex.levels = 1;
+            tex.guest_bytes_unwritten = true;
+            tex.rgba = Texels::ready(vec![0; 4 * 4 * 4]);
+        }
+        let mut reader = scene(vec![bound]);
+        reader.target.as_mut().expect("target").data_addr = 0x3000;
+        let chain = [writer, reader];
+        for round in 0..2 {
+            let targets = chain_drawn(
+                renderer
+                    .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+                    .expect("square descriptor chain"),
+            );
+            assert!(
+                targets[1].rgba.chunks_exact(4).all(|t| t == expected),
+                "format {format:#x} base {base:#x} sel {sel} gamma {gamma} \
+                 cube {cube:?} round {round}: {:?}",
+                texel(&targets[1].rgba, 0, 0)
+            );
+            let timing = &renderer.chain_timing;
+            assert_eq!(
+                timing.cpu_distinct, 0,
+                "base {base:#x} cube {cube:?} round {round}: CPU reconstruction ran"
+            );
+            assert_eq!(
+                timing.materialisations, 0,
+                "base {base:#x} cube {cube:?} round {round}: colour materialised"
+            );
+            assert!(
+                timing.conversions >= 1,
+                "base {base:#x} cube {cube:?} round {round}: no GPU conversion"
+            );
+        }
+    }
+}
+
+/// A square descriptor at size, read on a cube sampler:
+/// a 1024x1024 identity surface sampled as its own
+/// square spelling under selector 1, so the CPU
+/// reconstruction, its upload and the cube replication
+/// price against the GPU byte view and layer copy.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_square_cube_descriptor_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut quad = draw([0.5, 0.25, 0.0, 1.0]);
+    quad.viewport = [512.0, 512.0, 512.0, -512.0, 0.5, 0.5];
+    quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+    let mut writer = scene(vec![quad]);
+    {
+        let target = writer.target.as_mut().expect("target");
+        target.data_addr = 0x10_0000;
+        target.width = 1024;
+        target.height = 1024;
+        target.stride_px = 1024;
+    }
+    let mut bound = cube_draw([1.0, 0.0, 0.0]);
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x10_0000;
+        tex.width = 1024;
+        tex.height = 1024;
+        tex.faces = 1;
+        tex.base_format = 0x0c;
+        tex.swizzle = 1 << 12;
+        tex.row_bytes = 4096;
+        tex.levels = 1;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0; 1024 * 1024 * 4]);
+    }
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x80_0000;
+    let chain = [writer, reader];
+    let rounds = 30;
+    let mut started = std::time::Instant::now();
+    for round in 0..rounds + 3 {
+        match renderer
+            .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+            .expect("bench chain")
+        {
+            GxmChainOutcome::Drawn(_) => {}
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("bench chain refused: {}", reason.as_str())
+            }
+        }
+        if round == 2 {
+            started = std::time::Instant::now();
+        }
+    }
+    let timing = &renderer.chain_timing;
+    eprintln!(
+        "bench_square_cube_descriptor_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
+         cpu_distinct {}, materialisations {}, byte_conversions {}, \
+         tex_misses {}, tex_upload_kb {}",
+        rounds,
+        started.elapsed().as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1000.0 / rounds as f64,
+        timing.cpu_distinct,
+        timing.materialisations,
+        timing.byte_conversions,
+        timing.texture_misses,
+        timing.texture_upload_bytes / 1024
+    );
+}
+
 /// A narrow descriptor at the phone shape's size: a
 /// 720x408 raw64 surface read as a 2880x408 U8 descriptor
 /// at its pitch, so the CPU reconstruction and its upload

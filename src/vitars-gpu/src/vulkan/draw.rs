@@ -678,6 +678,41 @@ pub(crate) fn create_image_mutable(
     )
 }
 
+/// [`create_image_layers`] over a mutable-format image: a
+/// cube conversion writes layer 0 through its UNORM view
+/// and samples the six layers through the gamma view.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_image_layers_mutable(
+    device: &Device,
+    width: u32,
+    height: u32,
+    levels: u32,
+    layers: u32,
+    cube: bool,
+    format: vk::Format,
+    usage: vk::ImageUsageFlags,
+    aspect: vk::ImageAspectFlags,
+) -> Result<(vk::Image, vk::DeviceMemory, vk::ImageView), VulkanError> {
+    if layers == 0 || (cube && (layers != 6 || width != height)) {
+        return Err(VulkanError::InvalidDraw(
+            "layered image needs layers, and a cube six square ones",
+        ));
+    }
+    create_image_full(
+        device,
+        width,
+        height,
+        levels,
+        layers,
+        cube,
+        format,
+        usage,
+        aspect,
+        vk::SampleCountFlags::TYPE_1,
+        vk::ImageCreateFlags::MUTABLE_FORMAT,
+    )
+}
+
 /// [`create_image`] at a multisample count: one level, as a
 /// multisampled attachment has no mip chain to sample.
 pub(crate) fn create_image_samples(

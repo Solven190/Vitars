@@ -84,7 +84,8 @@ use crate::gxm::{
 };
 
 use super::draw::{
-    check_target_extent, create_image, create_image_layers, create_image_mutable,
+    check_target_extent, create_image, create_image_layers, create_image_layers_mutable,
+    create_image_mutable,
     create_image_samples, host_buffer, wgsl_to_spirv,
 };
 use super::{Device, VulkanError};

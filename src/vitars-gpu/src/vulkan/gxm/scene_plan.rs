@@ -76,12 +76,13 @@ fn convert_dedup_hash(
     width: u32,
     height: u32,
     gamma: bool,
+    cube: bool,
     sample_format: vk::Format,
     convert: &ConvertBind,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (width, height, sample_format.as_raw()).hash(&mut hasher);
+    (width, height, cube, sample_format.as_raw()).hash(&mut hasher);
     match convert {
         ConvertBind::Shader { spec, source } => {
             0u8.hash(&mut hasher);
@@ -2337,9 +2338,13 @@ impl GxmSceneRenderer {
         // A spelling no view binds directly converts from
         // the retained images in this scene's command
         // buffer: one surface through the conversion
-        // shader, a byte view through copies. The checks an
-        // upload of the reconstructed texels would face
-        // still refuse whole, so eligibility does not move.
+        // shader, a byte view through copies. A square
+        // spelling on a cube sampler converts into a cube
+        // image, the one face replicated over its six
+        // layers at submit, as the reconstructed upload
+        // replicated it. The checks an upload of the
+        // reconstructed texels would face still refuse
+        // whole, so eligibility does not move.
         if let Some(SampleBind::Convert(convert)) = direct {
             let sample_format = match &convert {
                 ConvertBind::Byte { format, .. } => *format,
@@ -2357,6 +2362,7 @@ impl GxmSceneRenderer {
             // UNORM under a shader conversion, whose gamma
             // view samples it as sRGB; the binding's own
             // format under a byte view, uploaded whole.
+            let cube = cube_sampler;
             let (image_format, usage, flags) = match &convert {
                 ConvertBind::Shader { spec, .. }
                     if descriptor_is_wide(spec.descriptor_base) =>
@@ -2376,6 +2382,19 @@ impl GxmSceneRenderer {
                     vk::ImageCreateFlags::empty(),
                 ),
             };
+            // Replication copies layer 0 over the other
+            // five: the cube image takes transfers both
+            // ways beside its conversion usage.
+            let (usage, flags) = if cube {
+                (
+                    usage
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST,
+                    flags | vk::ImageCreateFlags::CUBE_COMPATIBLE,
+                )
+            } else {
+                (usage, flags)
+            };
             let linear = texture_filter_linear(texture, 1)
                 && linear_filter_supported(device, sample_format);
             // Per-binding checks before the dedup, device
@@ -2387,9 +2406,20 @@ impl GxmSceneRenderer {
                 ));
                 IneligibleReason::Texture
             };
-            if cube_sampler
-                || texture.width > limits.max_image_dimension2_d
-                || texture.height > limits.max_image_dimension2_d
+            if (cube && texture.width != texture.height)
+                || texture.width
+                    > if cube {
+                        limits.max_image_dimension_cube
+                    } else {
+                        limits.max_image_dimension2_d
+                    }
+                || texture.height
+                    > if cube {
+                        limits.max_image_dimension_cube
+                    } else {
+                        limits.max_image_dimension2_d
+                    }
+                || (cube && limits.max_image_array_layers < 6)
                 || (!keep_earlier && own_surface_sample_refused(texture, target.data_addr, target_bytes))
                 || address_mode(texture.addr_mode_u).is_none()
                 || address_mode(texture.addr_mode_v).is_none()
@@ -2401,6 +2431,7 @@ impl GxmSceneRenderer {
             let same = |planned: &PlannedTexture| {
                 planned.width == texture.width
                     && planned.height == texture.height
+                    && planned.cube == cube
                     && planned.format == sample_format
                     && match (&planned.colour_sample, &convert) {
                         (
@@ -2465,6 +2496,7 @@ impl GxmSceneRenderer {
                 texture.width,
                 texture.height,
                 texture.gamma,
+                cube,
                 sample_format,
                 convert,
             );
@@ -2562,8 +2594,8 @@ impl GxmSceneRenderer {
                 width: texture.width,
                 height: texture.height,
                 levels: 1,
-                layers: 1,
-                cube: false,
+                layers: if cube { 6 } else { 1 },
+                cube,
                 format: sample_format,
                 source_len: 0,
                 source_id: None,
@@ -3418,13 +3450,14 @@ mod dedup_index_tests {
             _ => unreachable!(),
         };
         let format = vk::Format::R8G8B8A8_UNORM;
-        let hash = convert_dedup_hash(64, 32, false, format, &bind);
-        assert_eq!(hash, convert_dedup_hash(64, 32, false, format, &bind));
-        assert_ne!(hash, convert_dedup_hash(128, 32, false, format, &bind));
+        let hash = convert_dedup_hash(64, 32, false, false, format, &bind);
+        assert_eq!(hash, convert_dedup_hash(64, 32, false, false, format, &bind));
+        assert_ne!(hash, convert_dedup_hash(128, 32, false, false, format, &bind));
+        assert_ne!(hash, convert_dedup_hash(64, 32, false, true, format, &bind));
         let other = match byte_bind(32) {
             SampleBind::Convert(convert) => convert,
             _ => unreachable!(),
         };
-        assert_ne!(hash, convert_dedup_hash(64, 32, false, format, &other));
+        assert_ne!(hash, convert_dedup_hash(64, 32, false, false, format, &other));
     }
 }

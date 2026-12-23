@@ -1401,8 +1401,7 @@ fn normalised_descriptor_selector(base_format: u32, sel: u32) -> u32 {
 /// `texture`, or `None` where the CPU overlay keeps it:
 /// another pitch or texel width, a descriptor this one
 /// surface's tight rows do not wholly cover, a mip chain,
-/// a square extent a cube sampler could replicate from
-/// reconstructed bytes, or a raw64 surface whose words no
+/// or a raw64 surface whose words no
 /// float texture load spells. The descriptor names a
 /// translated sub-rectangle of the surface's own texels
 /// at its own pitch - the whole surface at offset zero,
@@ -1424,10 +1423,8 @@ pub(super) fn convert_spec(
 }
 
 /// [`convert_spec`] for a window of the reader's own
-/// target, where the sampler is known not to be a cube:
-/// a square window converts, the cube-replication
-/// ambiguity the square refusal guards being ruled out
-/// by the binding itself.
+/// target: a rectangle judgement, so the byte-mapped
+/// drift arm below never spells it.
 pub(super) fn convert_spec_window(
     texture: &GxmTexture,
     surface: &TargetSurface,
@@ -1438,7 +1435,7 @@ pub(super) fn convert_spec_window(
 fn convert_spec_inner(
     texture: &GxmTexture,
     surface: &TargetSurface,
-    allow_square: bool,
+    window: bool,
 ) -> Option<super::retained_colour::ColourConvertSpec> {
     let kind = kind_of(
         surface.addr,
@@ -1456,7 +1453,6 @@ fn convert_spec_inner(
                 && texture.texel == TexelSeam::Rgba16Float))
         || texture.width == 0
         || texture.height == 0
-        || (!allow_square && texture.width == texture.height)
         || texture.faces != 1
         || texture.compressed.is_some()
         || texture.planar_yuv.is_some()
@@ -1510,7 +1506,7 @@ fn convert_spec_inner(
     let row_texels = texture.row_bytes as u128 / bpp;
     let last_texel =
         offset / bpp + (texture.height as u128 - 1) * row_texels + texture.width as u128;
-    let byte_mapped = !allow_square
+    let byte_mapped = !window
         && (texture.row_bytes as u128).is_multiple_of(bpp)
         && row_texels >= texture.width as u128
         && offset <= TARGET_SAMPLE_SLACK as u128
@@ -1604,8 +1600,7 @@ pub(super) fn byte_view_parts_mixed(
     injected: &[(u128, u128)],
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     let (texel_bytes, components) = byte_view_routing(texture)?;
-    if texture.width == texture.height
-        || !texture.row_bytes.is_multiple_of(texel_bytes)
+    if !texture.row_bytes.is_multiple_of(texel_bytes)
         || mips_for_texture(texture)
         || float_guest_chain_present(texture)
         || !overlay_shape(texture, surfaces)
