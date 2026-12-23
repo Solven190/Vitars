@@ -36,7 +36,7 @@
     <string name="vsync">المزامنة العمودية (VSync)</string>
     <string name="vsync_desc">يطابق عرض الإطارات مع معدل تحديث الشاشة. يطبق عند إعادة تشغيل اللعبة.</string>
     <string name="frame_rate_limit">حد معدل الإطارات</string>
-    <string name="frame_rate_limit_desc">يبقي الوضع التلقائي الإيقاع الحالي. يحد الحد من الإطارات المكتملة كل ثانية وقد يوفر الطاقة، مقابل سلاسة أقل. يطبق عند إعادة تشغيل اللعبة.</string>
+    <string name="frame_rate_limit_desc">الوضع التلقائي بدون حد. يحد الحد من الإطارات المكتملة كل ثانية وقد يوفر الطاقة. الحد الأقل من سرعة اللعبة يبطئ اللعبة نفسها، كالحركة البطيئة، والحد الأعلى لا يفتح لعبة مقفلة على معدل أقل. يطبق عند إعادة تشغيل اللعبة.</string>
     <string name="frame_rate_limit_auto">تلقائي</string>
     <string name="frame_rate_limit_value">%1$d إطار/ث</string>
     <string name="internal_resolution">الدقة الداخلية</string>

@@ -571,14 +571,10 @@ fun PlayerScreen(
                 var appliedFocusGain = -1f
                 var lastPresentTime = 0L
                 // Frame rate limit: frozen at start, 0 is Auto.
-                val frameIntervalNs = if (frozenFrameRateLimit in 10..60) {
-                    1_000_000_000L / frozenFrameRateLimit
-                } else {
-                    0L
-                }
+                val framePacer = FramePacer(frozenFrameRateLimit)
                 presentFailuresRef.set(0)
                 while (isActive && running.get()) {
-                    val iterationStartNs = System.nanoTime()
+                    framePacer.iterationStarted(System.nanoTime())
                     val gain = focusGain.get()
                     if (gain != appliedFocusGain) {
                         track.setVolume(gain)
@@ -590,6 +586,7 @@ fun PlayerScreen(
                         trackPaused = effPaused
                     }
                     if (effPaused) {
+                        framePacer.reset()
                         delay(50)
                         continue
                     }
@@ -669,12 +666,14 @@ fun PlayerScreen(
                         last = now
                     }
                     // Frame rate limit: wait out the rest of the
-                    // interval anchored at this iteration's start,
-                    // only after a completed frame. A slow frame
-                    // waits nothing, so there is no catch-up burst.
+                    // interval anchored at the start of this
+                    // frame's work, across however many run
+                    // slices it took, only after a completed
+                    // frame. A slow frame waits nothing, so
+                    // there is no catch-up burst.
                     var throttled = false
-                    if (result == 0 && frameIntervalNs > 0L) {
-                        val remainingNs = frameIntervalNs - (System.nanoTime() - iterationStartNs)
+                    if (result == 0) {
+                        val remainingNs = framePacer.frameCompleted(System.nanoTime())
                         if (remainingNs > 0L) {
                             delay((remainingNs + 999_999L) / 1_000_000L)
                             throttled = true

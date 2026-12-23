@@ -36,7 +36,7 @@
     <string name="vsync">VSync</string>
     <string name="vsync_desc">Matches frame presentation to the screen refresh. Applies when the game restarts.</string>
     <string name="frame_rate_limit">Frame rate limit</string>
-    <string name="frame_rate_limit_desc">Auto keeps the current pacing. A limit caps completed frames each second and can save power, at the cost of smoothness. Applies when the game restarts.</string>
+    <string name="frame_rate_limit_desc">Auto is uncapped. A limit caps completed frames each second and can save power. A limit below the game speed slows the game itself, like slow motion, and a higher limit does not unlock a game that is locked to a lower rate. Applies when the game restarts.</string>
     <string name="frame_rate_limit_auto">Auto</string>
     <string name="frame_rate_limit_value">%1$d FPS</string>
     <string name="internal_resolution">Internal resolution</string>
