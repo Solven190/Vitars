@@ -340,6 +340,7 @@ fn substitution_refuses_window_plane_colour_and_superseded_claims() {
             &|_| Ok(None),
             &mut |_, _| None,
             &mut |_| false,
+            &mut |_| false,
             &mut SelfWindowSpecCache::default(),
         )
         .map(|_| ())
@@ -3215,6 +3216,7 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
             &|_| Ok(None),
             &mut |_, _| None,
             &mut |_| false,
+            &mut |_| false,
             &mut SelfWindowSpecCache::default(),
         )
         .expect("window sample");
@@ -3306,6 +3308,7 @@ fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
             byte_float32: false,
             byte_decode: false,
             byte_decode_range: 0,
+            byte_encode: false,
         },
         &[],
         &|_| Ok(None),
@@ -3443,6 +3446,7 @@ fn logged_byte_view_overlay_converts_on_the_gpu() {
             byte_float32: true,
             byte_decode: false,
             byte_decode_range: 0,
+            byte_encode: true,
         },
         &[],
         &|_| Ok(None),
@@ -3534,6 +3538,7 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
         byte_float32: true,
         byte_decode: false,
         byte_decode_range: 0,
+        byte_encode: true,
     };
     // The logged offset view spelled S8S8S8S8: the
     // copied byte space samples as SNORM, the signed
@@ -5962,10 +5967,233 @@ fn overlap_seed_composes_on_gpu() {
     }
 }
 
+/// A composite overlay whose later writer is packed,
+/// permuted, single-channel or packed-float encodes
+/// that writer's guest bytes on the GPU into the
+/// scratch byte space, in pass order over the identity
+/// writer beneath it: exact pixels through a sample
+/// and through an overlap seed, with no materialisation
+/// or CPU reconstruction. A NaN-capable float writer
+/// keeps the CPU overlay whole.
+#[test]
+fn composite_packed_overlay_encodes_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let writer = |colour: [f32; 4], width: u32, stride_px: u32, format: u32| {
+        let mut pass = scene(vec![draw(colour)]);
+        let target = pass.target.as_mut().expect("target");
+        target.width = width;
+        target.stride_px = stride_px;
+        target.format = format;
+        pass
+    };
+    let reader = || {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 1;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 32;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0; 8 * 4]);
+        let mut pass = scene(vec![bound]);
+        pass.target.as_mut().expect("target").data_addr = 0x3000;
+        pass
+    };
+    let run = |chain: &[RenderScene]| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, chain, [0.0, 0.0, 0.0, 1.0], 32)
+                .expect("composite chain"),
+        );
+        let timing = &renderer.chain_timing;
+        (
+            targets,
+            (
+                timing.materialisations,
+                timing.mat_seed,
+                timing.cpu_distinct,
+                timing.overlay_seeds,
+                timing.byte_conversions,
+                timing.encode_parts,
+            ),
+        )
+    };
+    let red = [255, 0, 0, 255];
+    let identity = writer([1.0, 0.0, 0.0, 1.0], 8, 8, 0);
+    // Packed U5U6U5 blue at width 4, stride 8: its
+    // tight rows land at byte offsets 0, 16, 32, 48 in
+    // the identity byte space, each eight bytes of
+    // [0x00, 0xf8] texels over the red beneath.
+    let packed = writer([0.0, 0.0, 1.0, 1.0], 4, 8, 0x3000_0000);
+    let (targets, counters) = run(&[identity.clone(), packed.clone(), reader()]);
+    assert_eq!(counters.0, 0, "packed composite materialised: {counters:?}");
+    assert_eq!(counters.2, 0, "packed composite reconstructed: {counters:?}");
+    assert!(counters.4 >= 1, "packed composite byte conversion: {counters:?}");
+    assert_eq!(counters.5, 1, "packed composite encode parts: {counters:?}");
+    for y in 0..4 {
+        for x in 0..8 {
+            let expected = if x % 4 < 2 { [0, 248, 0, 248] } else { red };
+            assert_eq!(texel(&targets[2].rgba, x, y), expected, "packed {x},{y}");
+        }
+    }
+    // The same composite as an overlap seed: the final
+    // pass paints its left half green over the seeded
+    // composite, whose right half keeps the packed
+    // writer's bytes and the red past them.
+    let mut green_draw = draw([0.0, 1.0, 0.0, 1.0]);
+    green_draw.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 3, 3],
+    };
+    let (targets, counters) = run(&[identity.clone(), packed, scene(vec![green_draw])]);
+    assert_eq!(counters.0, 0, "packed seed materialised: {counters:?}");
+    assert_eq!(counters.1, 0, "packed seed fence: {counters:?}");
+    assert_eq!(counters.3, 2, "packed seed count: {counters:?}");
+    assert_eq!(counters.5, 1, "packed seed encode parts: {counters:?}");
+    for y in 0..4 {
+        for x in 0..8 {
+            let expected = if x < 4 {
+                [0, 255, 0, 255]
+            } else if x < 6 && y < 2 {
+                [0, 248, 0, 248]
+            } else {
+                red
+            };
+            assert_eq!(texel(&targets[2].rgba, x, y), expected, "packed seed {x},{y}");
+        }
+    }
+    // Permuted four-lane, packed-float and
+    // single-channel writers at stride 8: each tight
+    // row overwrites the descriptor row's first half.
+    for (label, pass, first) in [
+        (
+            "permuted",
+            writer([0.25, 0.5, 0.75, 1.0], 4, 8, 0x0010_0000),
+            [191, 128, 64, 255],
+        ),
+        (
+            "packed-float",
+            writer([0.75, 0.5, 0.25, 0.25], 4, 8, 0x2100_0000),
+            [0xa0, 0x03, 0x1c, 0x68],
+        ),
+    ] {
+        let (targets, counters) = run(&[identity.clone(), pass, reader()]);
+        assert_eq!(counters.0, 0, "{label} composite materialised: {counters:?}");
+        assert_eq!(counters.2, 0, "{label} composite reconstructed: {counters:?}");
+        assert_eq!(counters.5, 1, "{label} composite encode parts: {counters:?}");
+        for y in 0..4 {
+            for x in 0..8 {
+                let expected = if x < 4 { first } else { red };
+                assert_eq!(texel(&targets[2].rgba, x, y), expected, "{label} {x},{y}");
+            }
+        }
+    }
+    // Single-channel U8 at width 8, stride 8: its 32
+    // guest bytes cover the descriptor's first row
+    // whole and nothing past it.
+    let single = writer([0.5, 0.0, 0.0, 1.0], 8, 8, 0x8080_0000);
+    let (targets, counters) = run(&[identity.clone(), single, reader()]);
+    assert_eq!(counters.0, 0, "single composite materialised: {counters:?}");
+    assert_eq!(counters.2, 0, "single composite reconstructed: {counters:?}");
+    assert_eq!(counters.5, 1, "single composite encode parts: {counters:?}");
+    for y in 0..4 {
+        for x in 0..8 {
+            let expected = [128, 128, 128, 128];
+            assert_eq!(texel(&targets[2].rgba, x, y), expected, "single {x},{y}");
+        }
+    }
+    // A NaN-capable F16 writer keeps the CPU overlay:
+    // its guest bytes are the halves' raw bits, which
+    // a load and repack could canonicalise.
+    let half = writer([1.0, 0.0, 0.0, 1.0], 4, 8, 0xF000_0000);
+    let (targets, counters) = run(&[identity, half, reader()]);
+    assert!(counters.0 >= 1, "f16 composite keeps CPU: {counters:?}");
+    assert_eq!(counters.5, 0, "f16 composite encode parts: {counters:?}");
+    for y in 0..4 {
+        for x in 0..8 {
+            let expected = if x % 4 < 2 { [0, 60, 0, 60] } else { red };
+            assert_eq!(texel(&targets[2].rgba, x, y), expected, "f16 {x},{y}");
+        }
+    }
+}
+
+/// A phone-shaped packed composite seed: a 720x408
+/// identity surface and a 360x408 packed writer over
+/// it seeding the identity target again, so the CPU
+/// seed's fences, reconstruction and upload price
+/// against the GPU encode on the same workload.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_composite_packed_seed_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut quad = draw([0.5, 0.25, 0.0, 1.0]);
+    quad.viewport = [360.0, 204.0, 2.0, -2.0, 0.5, 0.5];
+    quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+    let pass = |width: u32, stride_px: u32, format: u32, tiny: bool| {
+        let mut draw = quad.clone();
+        if tiny {
+            draw.region_clip = RegionClip {
+                mode: RegionClip::INSIDE,
+                rect: [0, 0, 0, 0],
+            };
+        }
+        let mut scene = scene(vec![draw]);
+        let target = scene.target.as_mut().expect("target");
+        target.data_addr = 0x10_0000;
+        target.width = width;
+        target.height = 408;
+        target.stride_px = stride_px;
+        target.format = format;
+        scene
+    };
+    let chain = [
+        pass(720, 720, 0, false),
+        pass(360, 720, 0x3000_0000, false),
+        pass(720, 720, 0, true),
+    ];
+    let rounds = 30;
+    let mut started = std::time::Instant::now();
+    for round in 0..rounds + 3 {
+        match renderer
+            .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+            .expect("bench chain")
+        {
+            GxmChainOutcome::Drawn(_) => {}
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("bench chain refused: {}", reason.as_str())
+            }
+        }
+        if round == 2 {
+            started = std::time::Instant::now();
+        }
+    }
+    let timing = &renderer.chain_timing;
+    eprintln!(
+        "bench_composite_packed_seed_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
+         materialisations {}, mat_seed {}, cpu_distinct {}, overlay_seeds {}, encode_parts {}",
+        rounds,
+        started.elapsed().as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1000.0 / rounds as f64,
+        timing.materialisations,
+        timing.mat_seed,
+        timing.cpu_distinct,
+        timing.overlay_seeds,
+        timing.encode_parts
+    );
+}
+
 /// The GPU seed judgement: one touching surface
-/// converts, an identity composite decodes, and every
-/// shape it cannot spell whole - multisample, raw64,
-/// a non-identity composite, a CPU-only surface, a
+/// converts, a composite decodes with its packed
+/// writers encoded into the scratch, and every shape
+/// it cannot spell whole - multisample, raw64, a
+/// NaN-capable float writer, a CPU-only surface, a
 /// device without the support - leaves the CPU seed
 /// to answer, never a refusal of its own.
 #[test]
@@ -6003,9 +6231,10 @@ fn gpu_seed_judgement_falls_back_whole() {
         byte_float32: true,
         byte_decode: true,
         byte_decode_range: u64::MAX,
+        byte_encode: true,
     };
     let judge = |target: &RttTarget, live: &[LiveColour], support: ConvertSupport| {
-        gpu_seed(target, live, support, &mut |_| true, &mut |_| true)
+        gpu_seed(target, live, support, &mut |_| true, &mut |_| true, &mut |_| true)
     };
     // One touching surface converts; an identity
     // composite decodes.
@@ -6019,16 +6248,29 @@ fn gpu_seed_judgement_falls_back_whole() {
         judge(&whole, &[slot(8, 4, 8, 0), slot(4, 4, 4, 0)], support),
         Some(SeedPlan::Decode { .. })
     ));
-    // A non-identity writer in the composite keeps
-    // the CPU seed: its guest bytes are no copy's.
-    assert!(
-        judge(
-            &whole,
-            &[slot(8, 4, 8, 0), slot(4, 4, 8, 0x3000_0000)],
-            support
-        )
-        .is_none()
-    );
+    // A packed writer in the composite encodes its
+    // guest bytes into the scratch beside the identity
+    // writer's copy; without the encode support, or a
+    // pipeline the probe cannot build, the CPU seed
+    // answers whole.
+    let packed = [slot(8, 4, 8, 0), slot(4, 4, 8, 0x3000_0000)];
+    assert!(matches!(
+        judge(&whole, &packed, support),
+        Some(SeedPlan::Decode { copies, .. })
+            if copies.iter().filter(|copy| copy.encode.is_some()).count() == 1
+    ));
+    let mut no_encode = support;
+    no_encode.byte_encode = false;
+    assert!(judge(&whole, &packed, no_encode).is_none());
+    assert!(gpu_seed(
+        &whole,
+        &packed,
+        support,
+        &mut |_| true,
+        &mut |_| true,
+        &mut |_| false,
+    )
+    .is_none());
     // Multisampled and raw64 targets keep the CPU seed.
     let mut msaa = smaller;
     msaa.multisample = 2;
@@ -6188,6 +6430,20 @@ fn overlap_seed_signed_wide_keeps_cpu_seed() {
 /// their byte space up, descriptor-dominant and
 /// copy-dominant alike, and the buffer the pool sizes
 /// from the same number holds the rounded fill.
+/// Scratch parts sharing a word race even where their
+/// bytes are disjoint: an encode rewrites its word
+/// whole by atomic read-modify-write, so a copy in the
+/// word's other bytes must paint in pass order with
+/// it. Parts in disjoint words commute.
+#[test]
+fn scratch_parts_sharing_a_word_race() {
+    assert!(scratch_spans_race((0, 3), (3, 6)));
+    assert!(scratch_spans_race((3, 6), (0, 3)));
+    assert!(scratch_spans_race((2, 6), (6, 8)));
+    assert!(!scratch_spans_race((0, 3), (4, 8)));
+    assert!(!scratch_spans_race((0, 4), (4, 8)));
+}
+
 #[test]
 fn scratch_fill_size_is_whole_words() {
     let copy = |shift: u64| ByteCopy {
@@ -6196,6 +6452,7 @@ fn scratch_fill_size_is_whole_words() {
         pitch_px: 3,
         rows: 1,
         shift,
+        encode: None,
     };
     let byte = |decode: Option<PlannedGuestDecode>| ColourSamplePlan::Byte {
         copies: vec![copy(0)],
@@ -6205,6 +6462,7 @@ fn scratch_fill_size_is_whole_words() {
         texel_bytes: 1,
         patch: Vec::new(),
         decode,
+        encodes: vec![None],
     };
     // Three tight bytes, no decode word: one word.
     assert_eq!(byte(None).scratch_bytes(3, 1), 4);
@@ -6232,6 +6490,7 @@ fn scratch_fill_size_is_whole_words() {
         texel_bytes: 1,
         patch: Vec::new(),
         decode: None,
+        encodes: vec![None],
     };
     assert_eq!(shifted.scratch_bytes(1, 1), 8);
     // The seed decode's spelling: fifteen bytes of

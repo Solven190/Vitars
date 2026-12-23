@@ -1767,9 +1767,12 @@ fn conversion_predicates_are_exact_or_cpu() {
             .collect::<Vec<_>>(),
         [(0, 8, 736, 400, 0)]
     );
-    // A mip chain and a float surface in the overlay
-    // keep the CPU reconstruction; a square extent
-    // spells its byte view whole.
+    // A mip chain keeps the CPU reconstruction; a
+    // square extent spells its byte view whole. A
+    // packed-float writer over the raw surface encodes
+    // its guest bytes into the byte space, while a
+    // NaN-capable F16 writer keeps the CPU overlay:
+    // its raw half bits are no encode's to repack.
     let mut mips = word.clone();
     mips.levels = 2;
     assert!(byte_view_parts(&mips, &[raw, reformatted]).is_none());
@@ -1777,8 +1780,19 @@ fn conversion_predicates_are_exact_or_cpu() {
     let square = byte_view(0x1000, 4, 4, 0x0c, 0, 16);
     assert!(byte_view_parts(&square, &[surface(0x1000, 4, 4, 4, 0)]).is_some());
     let float_over = surface(0x8ac5_fec0, 720, 408, 720, 0x4100_0000);
-    assert!(byte_view_parts(&word, &[raw, float_over]).is_none());
-    assert!(guest_decode_parts(&word, &[raw, float_over]).is_none());
+    let (float_parts, _, _, _) =
+        byte_view_parts(&word, &[raw, float_over]).expect("packed-float byte view");
+    assert_eq!(
+        float_parts
+            .iter()
+            .map(|part| part.encode.map(|spec| spec.surface_base))
+            .collect::<Vec<_>>(),
+        [None, Some(0x4100_0000)]
+    );
+    assert!(guest_decode_parts(&word, &[raw, float_over]).is_some());
+    let half_over = surface(0x8ac5_fec0, 720, 408, 720, 0xF000_0000);
+    assert!(byte_view_parts(&word, &[raw, half_over]).is_none());
+    assert!(guest_decode_parts(&word, &[raw, half_over]).is_none());
     // A copied row running past the descriptor's byte
     // space lands in scratch the upload never reads.
     let short = byte_view(0x1000, 8, 2, 0x0c, 0, 32);
@@ -1961,6 +1975,30 @@ fn colour_conversion_shaders_translate() {
                 wgsl_to_spirv(&guest_decode_wgsl(spec)).is_ok(),
                 "guest decode for descriptor {base_format:#x} selector {selector} translates"
             );
+        }
+    }
+    // Every guest encode spelling the composite gate
+    // builds, at every normalised colour selector: the
+    // packed-float float sources, and every byte
+    // surface family, whose float spellings encode
+    // from their bytes exact. The NaN-capable float
+    // sources never reach the gate.
+    for (surfaces, float_source) in [
+        (&[0x2100_0000, 0x3100_0000, 0x4100_0000][..], true),
+        (&byte_surfaces[..], false),
+    ] {
+        for &surface_base in surfaces {
+            for colour_selector in 0..=3 {
+                let spec = GuestEncodeSpec {
+                    surface_base,
+                    colour_selector,
+                    float_source,
+                };
+                assert!(
+                    wgsl_to_spirv(&guest_encode_wgsl(spec)).is_ok(),
+                    "guest encode for surface {surface_base:#x} selector {colour_selector} float {float_source} translates"
+                );
+            }
         }
     }
 }
@@ -2245,6 +2283,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
             byte_float32: false,
             byte_decode: false,
             byte_decode_range: 0,
+            byte_encode: false,
         },
         &[],
         &|_| Ok(None),

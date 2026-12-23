@@ -2261,6 +2261,12 @@ pub(super) enum ColourSamplePlan {
         /// place of the upload, planned whole: its
         /// spelling and cached pipeline.
         decode: Option<PlannedGuestDecode>,
+        /// The encode pipeline each copy dispatches
+        /// through, aligned with `copies`: `None` where
+        /// the copy lands whole, the cached pipeline
+        /// where its guest bytes encode into the
+        /// scratch instead.
+        encodes: Vec<Option<usize>>,
     },
 }
 
@@ -2290,6 +2296,21 @@ pub(super) struct PlannedPlanePatch {
 /// same count must hold the rounded fill whole.
 pub(super) fn scratch_fill_bytes(bytes: u64) -> u64 {
     bytes.div_ceil(4).saturating_mul(4)
+}
+
+/// Whether two scratch parts must paint in pass order:
+/// their byte spans overlap, or merely share a word.
+/// An encode part writes its bytes by atomic
+/// read-modify-write of the whole word they sit in, so
+/// a copy landing in the same word's other bytes races
+/// it even where the spans themselves are disjoint;
+/// ordering only true overlaps would let the copy and
+/// the encode's word land in either order and lose
+/// bytes. Parts in disjoint words commute.
+pub(super) fn scratch_spans_race(a: (u64, u64), b: (u64, u64)) -> bool {
+    let word = |span: (u64, u64)| (span.0 & !3, scratch_fill_bytes(span.1));
+    let (a, b) = (word(a), word(b));
+    a.0 < b.1 && b.0 < a.1
 }
 
 impl ColourSamplePlan {
@@ -2545,7 +2566,7 @@ pub(super) enum ColourStart {
 }
 
 /// One GPU overlap seed, judged whole at chain start:
-/// identity-encoded standing surfaces copied in pass
+/// standing surfaces copied or encoded in pass
 /// order into the scratch byte space and decoded per
 /// texel under the target's own descriptor, or the one
 /// surface the descriptor names converted through the
@@ -4585,6 +4606,7 @@ pub(super) struct GxmState {
     pub(super) depth_converts: Vec<CachedDepthConvert>,
     pub(super) colour_converts: Vec<CachedColourConvert>,
     pub(super) guest_decodes: Vec<CachedGuestDecode>,
+    pub(super) guest_encodes: Vec<CachedGuestEncode>,
     pub(super) plane_patches: Vec<CachedPlanePatch>,
     pub(super) expands: Vec<CachedExpand>,
     /// Uploaded texture images retained across scenes.
@@ -4644,6 +4666,9 @@ impl Drop for GxmState {
         for decode in &self.guest_decodes {
             decode.destroy(device);
         }
+        for encode in &self.guest_encodes {
+            encode.destroy(device);
+        }
         for patch in &self.plane_patches {
             patch.destroy(device);
         }
@@ -4683,6 +4708,7 @@ mod tests {
             texel_bytes: 4,
             patch: Vec::new(),
             decode: None,
+            encodes: Vec::new(),
         }
     }
 
@@ -4703,6 +4729,7 @@ mod tests {
             pitch_px,
             rows,
             shift,
+            encode: None,
         }
     }
 

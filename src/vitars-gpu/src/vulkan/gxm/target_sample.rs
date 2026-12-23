@@ -1547,16 +1547,51 @@ fn convert_spec_inner(
     })
 }
 
-/// One surface's part in a byte-view conversion: its index
-/// in the surfaces judged, its guest bytes a pixel, its
-/// guest pitch in pixels, and the rows of it the
-/// descriptor's byte space can touch.
+/// One surface's part in a byte-view conversion: its
+/// index in the surfaces judged, its tight width, its
+/// guest bytes a pixel, its guest pitch in pixels, the
+/// rows of it the descriptor's byte space can touch,
+/// and the guest encode spelling its rows land
+/// through where no copy spells them.
 pub(super) struct ByteViewPart {
     pub(super) index: usize,
+    pub(super) width: u32,
     pub(super) guest_bpp: u32,
     pub(super) pitch_px: u32,
     pub(super) rows: u32,
     pub(super) shift: u64,
+    pub(super) encode: Option<super::GuestEncodeSpec>,
+}
+
+/// How one surface's tight rows land in the scratch
+/// byte space: copied whole where its encode is the
+/// identity byte layout, encoded through its guest
+/// encode spelling where it packs, permutes or narrows
+/// its lanes, or `None` where neither spells it exact
+/// - a NaN-capable float surface, whose guest bytes
+/// are its halves' raw bits and a load and repack
+/// could canonicalise the NaN's sign and payload the
+/// CPU encode copies whole. The packed-float formats
+/// spell no NaN and encode from their lanes' values,
+/// as the conversion shader already spells them.
+fn guest_encode_part(
+    kind: ColourKind,
+    format: u32,
+) -> Option<Option<super::GuestEncodeSpec>> {
+    if encode_is_identity(kind, format) {
+        return Some(None);
+    }
+    let base = format & 0xF180_0000;
+    if kind == ColourKind::Float16
+        && matches!(base, 0xF000_0000 | 0x0080_0000 | 0x1080_0000)
+    {
+        return None;
+    }
+    Some(Some(super::GuestEncodeSpec {
+        surface_base: base,
+        colour_selector: normalised_colour_selector(base, (format >> 20) & 3),
+        float_source: kind == ColourKind::Float16,
+    }))
 }
 
 /// The copies that build `texture`'s byte view of
@@ -1569,10 +1604,9 @@ pub(super) struct ByteViewPart {
 /// signed and float 16-bit lanes, or the single-float
 /// word, under their selector
 /// routing, signed lanes as SNORM, or the half and
-/// word seams - every
-/// surface it touches encodes as the identity byte
-/// layout, and the overlay covers it: image-to-buffer-to-
-/// image copies then land each surface's tight rows where
+/// word seams - and the overlay covers it:
+/// image-to-buffer-to-image copies and guest encodes
+/// then land each surface's tight rows where
 /// the overlay paints them, in pass order, each at its
 /// own guest pitch and at its address relative to the
 /// earliest byte either side names - a surface
@@ -1652,13 +1686,14 @@ pub(super) fn guest_decode_parts_mixed(
     byte_space_parts(texture, surfaces, injected, texel_bytes, 0, false)
 }
 
-/// The copies landing the descriptor's guest byte
-/// space in scratch, judged whole: the overlay
-/// covers it, every surface it touches encodes as
-/// the identity byte layout, and each copy lands at
-/// whole attachment texels. `aligned` is the plain
-/// byte view's upload alignment, which the decode
-/// pass does not owe.
+/// The parts landing the descriptor's guest byte
+/// space in scratch, judged whole: the overlay covers
+/// it, every surface it touches copies or encodes
+/// exact, and each copy lands at whole attachment
+/// texels - an encode writes guest bytes at any
+/// offset, so it owes no alignment. `aligned` is the
+/// plain byte view's upload alignment, which the
+/// decode pass does not owe.
 fn byte_space_parts(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
@@ -1707,13 +1742,13 @@ fn byte_space_parts(
     for index in touching {
         let surface = &surfaces[index];
         let geometry = SurfaceGeometry::new(*surface)?;
-        if !encode_is_identity(geometry.kind, surface.format) {
-            return None;
-        }
+        let encode = guest_encode_part(geometry.kind, surface.format)?;
         let shift = u64::from(surface.addr - origin);
         // A copy lands whole texels: its offset must spell
         // whole attachment texels, as the upload's must.
-        if !shift.is_multiple_of(geometry.kind.bytes_per_texel() as u64) {
+        if encode.is_none()
+            && !shift.is_multiple_of(geometry.kind.bytes_per_texel() as u64)
+        {
             return None;
         }
         // Rows starting inside the byte space, capped by
@@ -1730,10 +1765,12 @@ fn byte_space_parts(
         }
         parts.push(ByteViewPart {
             index,
+            width: surface.width,
             guest_bpp: geometry.guest_bpp as u32,
             pitch_px: surface.stride_px.max(surface.width),
             rows: u32::try_from(rows).ok()?,
             shift,
+            encode,
         });
     }
     if parts.is_empty() {

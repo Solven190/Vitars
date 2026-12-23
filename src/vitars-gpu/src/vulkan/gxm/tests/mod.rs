@@ -251,11 +251,13 @@ fn chain_verdict_counted(scenes: &[RenderScene]) -> Result<ClaimedStats, Ineligi
                 byte_float32: true,
                 byte_decode: false,
                 byte_decode_range: 0,
+                byte_encode: false,
             },
             &writers,
             &planes,
             &plane_bytes,
             &mut |_, _| None,
+            &mut |_| false,
             &mut |_| false,
             &mut SelfWindowSpecCache::default(),
         ) {

@@ -1,0 +1,244 @@
+//! Encoding a composite writer's guest bytes on the GPU.
+//!
+//! A descriptor or seed overlay two surfaces wrote
+//! between them lands in the scratch byte space in pass
+//! order: identity-encoded writers copy there whole,
+//! but a packed, permuted, single-channel or
+//! packed-float writer's guest bytes are no copy's, so
+//! the composite materialised every surface it touched
+//! behind a fence, encoded and reconstructed on the
+//! CPU and uploaded the result. The encode dispatch
+//! instead replays that writer's guest encode per
+//! texel - the conversion shader's own encode arms,
+//! lane for lane as the CPU encode spells them - and
+//! writes its tight rows into the scratch where the
+//! overlay paints them, between the copies around it.
+//! The byte view or guest decode then reads the
+//! composite whole, and no surface crosses to the CPU.
+//! A spelling the encode cannot spell - a NaN-capable
+//! float writer whose raw half bits a load and repack
+//! could canonicalise, a device without the support, a
+//! pipeline the cache cannot build - keeps the CPU
+//! overlay whole.
+
+use super::colour_convert::{
+    CONVERT_HELPERS, byte_lanes_wgsl, colour_encode_wgsl, ten_bit_table_wgsl,
+};
+use super::*;
+
+/// The encode compute shader for one spelling: one
+/// thread a surface texel, loading it from the retained
+/// image - a byte surface through its UNORM view, so
+/// an sRGB surface's raw bytes recover as the readback
+/// held them - encoding its guest bytes and writing
+/// them into the scratch at the push constants' shift
+/// and guest pitch. Bytes land under atomics where
+/// neighbouring texels share a scratch word, a whole
+/// aligned word or half in one atomic where the shape
+/// spells it; a part's bytes are disjoint, and the
+/// recording barriers order overlapping parts in pass
+/// order, so the latest writer wins whole.
+pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
+    let convert = ColourConvertSpec {
+        surface_base: spec.surface_base,
+        colour_selector: spec.colour_selector,
+        descriptor_base: 0,
+        descriptor_selector: 0,
+        float_source: spec.float_source,
+        src_offset: (0, 0),
+        byte_map: [0; 4],
+        float_output: false,
+    };
+    let lanes = if spec.float_source {
+        String::new()
+    } else {
+        byte_lanes_wgsl().to_string()
+    };
+    format!(
+        "struct Push {{ shift: u32, pitch_bytes: u32, width: u32, rows: u32, \
+             guest_bpp: u32, pad: u32 }}\n\
+         var<immediate> push: Push;\n\
+         @group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
+         @group(0) @binding(1) var src_tex: texture_2d<f32>;\n\
+         {ten_table}\
+         {helpers}\
+         @compute @workgroup_size(64) fn cs(\
+             @builtin(global_invocation_id) id: vec3<u32>) {{\n\
+             if (id.x >= push.width * push.rows) {{ return; }}\n\
+             let x = id.x % push.width;\n\
+             let y = id.x / push.width;\n\
+             let c = textureLoad(src_tex, vec2<i32>(i32(x), i32(y)), 0);\n\
+             {lanes}\
+             var g0 = 0u;\n\
+             var g1 = 0u;\n\
+             var g2 = 0u;\n\
+             var g3 = 0u;\n\
+             {encode}\
+             let at = push.shift + y * push.pitch_bytes + x * push.guest_bpp;\n\
+             let w32 = g0 | (g1 << 8u) | (g2 << 16u) | (g3 << 24u);\n\
+             if (push.guest_bpp == 4u && (at & 3u) == 0u) {{\n\
+                 atomicStore(&scratch[at >> 2u], w32);\n\
+             }} else if (push.guest_bpp == 2u && (at & 1u) == 0u) {{\n\
+                 let shift = (at & 3u) * 8u;\n\
+                 atomicAnd(&scratch[at >> 2u], ~(0xffffu << shift));\n\
+                 atomicOr(&scratch[at >> 2u], (w32 & 0xffffu) << shift);\n\
+             }} else {{\n\
+                 let g = array<u32, 4>(g0, g1, g2, g3);\n\
+                 for (var i = 0u; i < push.guest_bpp; i++) {{\n\
+                     let byte_at = at + i;\n\
+                     let shift = (byte_at & 3u) * 8u;\n\
+                     atomicAnd(&scratch[byte_at >> 2u], ~(0xffu << shift));\n\
+                     atomicOr(&scratch[byte_at >> 2u], g[i] << shift);\n\
+                 }}\n\
+             }}\n\
+         }}\n",
+        ten_table = ten_bit_table_wgsl(spec.float_source, spec.surface_base),
+        helpers = CONVERT_HELPERS,
+        encode = colour_encode_wgsl(convert),
+    )
+}
+
+/// One cached encode pipeline, by spelling.
+pub(super) struct CachedGuestEncode {
+    pub(super) spec: GuestEncodeSpec,
+    pub(super) set_layout: vk::DescriptorSetLayout,
+    pub(super) module: vk::ShaderModule,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
+}
+
+impl CachedGuestEncode {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and
+        // every handle here was created on it by
+        // `guest_encode_pipeline`.
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_shader_module(self.module, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
+}
+
+impl GxmSceneRenderer {
+    /// The cached encode pipeline for `spec`, creating
+    /// it on a miss. Substitution probes this first, so
+    /// by planning the pipeline is held and this only
+    /// answers its index.
+    pub(super) fn guest_encode(
+        &mut self,
+        device: &Device,
+        spec: GuestEncodeSpec,
+    ) -> PlanResult<usize> {
+        let held = self.state.guest_encodes.len();
+        let index = guest_encode_pipeline(
+            &mut self.state.guest_encodes,
+            self.state.pipeline_cache,
+            device,
+            spec,
+        )?;
+        if self.state.guest_encodes.len() > held {
+            self.state.pipelines_created += 1;
+        }
+        Ok(index)
+    }
+}
+
+/// The cached encode pipeline for `spec` in `encodes`,
+/// creating it on a miss. Creation failure frees
+/// exactly what was made; the caller at substitution
+/// reads any failure as "keep the CPU overlay", never
+/// a refusal the overlay would not have made.
+pub(super) fn guest_encode_pipeline(
+    encodes: &mut Vec<CachedGuestEncode>,
+    pipeline_cache: vk::PipelineCache,
+    device: &Device,
+    spec: GuestEncodeSpec,
+) -> PlanResult<usize> {
+    if let Some(index) = encodes.iter().position(|encode| encode.spec == spec) {
+        return Ok(index);
+    }
+    if encodes.len() >= 64 {
+        return refuse(IneligibleReason::ResourceLimit);
+    }
+    let words = wgsl_to_spirv(&guest_encode_wgsl(spec))
+        .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+    let d = device.handle().clone();
+    let mut set_layout = vk::DescriptorSetLayout::null();
+    let mut module = vk::ShaderModule::null();
+    let mut layout = vk::PipelineLayout::null();
+    let built = (|| -> PlanResult<vk::Pipeline> {
+        set_layout = descriptor_layout(
+            &d,
+            &[
+                (
+                    0,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    vk::ShaderStageFlags::COMPUTE,
+                ),
+                (
+                    1,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    vk::ShaderStageFlags::COMPUTE,
+                ),
+            ],
+        )?;
+        let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+        // SAFETY: module_info and the words it borrows outlive the call.
+        module =
+            unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
+        let set_layouts = [set_layout];
+        let push_ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(24)];
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(&push_ranges);
+        // SAFETY: layout_info and the layouts it borrows outlive the call.
+        layout =
+            unsafe { d.create_pipeline_layout(&layout_info, None) }.map_err(VulkanError::from)?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"cs");
+        let pipeline_info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(layout);
+        // SAFETY: pipeline_info and everything it borrows
+        // outlive the call.
+        let pipelines =
+            unsafe { d.create_compute_pipelines(pipeline_cache, &[pipeline_info], None) }
+                .map_err(|(_, e)| VulkanError::from(e))?;
+        Ok(pipelines[0])
+    })();
+    match built {
+        Ok(pipeline) => {
+            encodes.push(CachedGuestEncode {
+                spec,
+                set_layout,
+                module,
+                layout,
+                pipeline,
+            });
+            Ok(encodes.len() - 1)
+        }
+        Err(error) => {
+            // SAFETY: creation failed partway; nothing was
+            // submitted naming these handles.
+            unsafe {
+                if layout != vk::PipelineLayout::null() {
+                    d.destroy_pipeline_layout(layout, None);
+                }
+                if module != vk::ShaderModule::null() {
+                    d.destroy_shader_module(module, None);
+                }
+                if set_layout != vk::DescriptorSetLayout::null() {
+                    d.destroy_descriptor_set_layout(set_layout, None);
+                }
+            }
+            Err(error)
+        }
+    }
+}

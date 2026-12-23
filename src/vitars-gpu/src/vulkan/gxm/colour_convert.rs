@@ -53,7 +53,7 @@ fn guest_bytes(word: &str, bytes: usize) -> String {
 /// and up, from the byte lanes `r`..`a` a byte surface
 /// recovered or the halves `c` a float surface loaded,
 /// mirroring the CPU encode table lane for lane.
-fn colour_encode_wgsl(spec: ColourConvertSpec) -> String {
+pub(super) fn colour_encode_wgsl(spec: ColourConvertSpec) -> String {
     let cs = spec.colour_selector;
     if spec.float_source {
         return match spec.surface_base {
@@ -709,7 +709,7 @@ pub(super) fn convert_format(spec: ColourConvertSpec) -> vk::Format {
 /// The lane helpers both conversion shaders spell:
 /// quantising, packing and decoding a guest lane
 /// exactly as the CPU tables spell it.
-const CONVERT_HELPERS: &str = r#"
+pub(super) const CONVERT_HELPERS: &str = r#"
     fn clamped(v: f32) -> f32 {
     return min(select(0.0, v, v > 0.0), 1.0);
     }
@@ -798,6 +798,36 @@ const CONVERT_HELPERS: &str = r#"
     }
 "#;
 
+/// The byte-source U2F10 encode's nearest-word table
+/// as WGSL, where the spelling needs it: a search per
+/// lane per texel would cost more than the
+/// materialisation the conversion replaces.
+pub(super) fn ten_bit_table_wgsl(float_source: bool, surface_base: u32) -> String {
+    if float_source || surface_base != 0x4100_0000 {
+        return String::new();
+    }
+    let words: Vec<String> = ten_bit_nearest()
+        .iter()
+        .map(|word| format!("{word}u"))
+        .collect();
+    format!(
+        "const TEN_BIT_NEAREST: array<u32, 256> = array<u32, 256>({});\n\
+         fn ten_bit_nearest(c: u32) -> u32 {{ return TEN_BIT_NEAREST[c]; }}\n",
+        words.join(", ")
+    )
+}
+
+/// The byte lanes a byte surface recovered, as WGSL
+/// statements naming `r`..`a`: the byte over 255,
+/// scaled back and rounded, is the byte the readback
+/// held.
+pub(super) fn byte_lanes_wgsl() -> &'static str {
+    "let r = u32(floor(clamped(c.r) * 255.0 + 0.5));\n\
+     let g = u32(floor(clamped(c.g) * 255.0 + 0.5));\n\
+     let b = u32(floor(clamped(c.b) * 255.0 + 0.5));\n\
+     let a = u32(floor(clamped(c.a) * 255.0 + 0.5));\n"
+}
+
 /// The conversion shader for one spec: a fullscreen
 /// triangle loading each texel of the retained surface
 /// the descriptor's window names - the destination texel
@@ -816,29 +846,9 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
     let lanes = if spec.float_source {
         String::new()
     } else {
-        "let r = u32(floor(clamped(c.r) * 255.0 + 0.5));\n\
-         let g = u32(floor(clamped(c.g) * 255.0 + 0.5));\n\
-         let b = u32(floor(clamped(c.b) * 255.0 + 0.5));\n\
-         let a = u32(floor(clamped(c.a) * 255.0 + 0.5));\n"
-            .to_string()
+        byte_lanes_wgsl().to_string()
     };
-    // The byte-source U2F10 encode tables its nearest
-    // word per byte, exactly as the CPU encode does: a
-    // search per lane per texel would cost more than the
-    // materialisation the conversion replaces.
-    let ten_table = if !spec.float_source && spec.surface_base == 0x4100_0000 {
-        let words: Vec<String> = ten_bit_nearest()
-            .iter()
-            .map(|word| format!("{word}u"))
-            .collect();
-        format!(
-            "const TEN_BIT_NEAREST: array<u32, 256> = array<u32, 256>({});\n\
-             fn ten_bit_nearest(c: u32) -> u32 {{ return TEN_BIT_NEAREST[c]; }}\n",
-            words.join(", ")
-        )
-    } else {
-        String::new()
-    };
+    let ten_table = ten_bit_table_wgsl(spec.float_source, spec.surface_base);
     // The window's translation, baked into the load: at
     // offset zero the shader is the one it always was.
     // A byte-mapped descriptor reads the surface's byte

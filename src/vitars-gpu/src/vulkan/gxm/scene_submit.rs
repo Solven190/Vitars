@@ -301,6 +301,7 @@ pub(super) struct SubmitSpares {
     draw_sets: Vec<[vk::DescriptorSet; 4]>,
     convert_sets: Vec<Option<(vk::DescriptorSet, vk::Framebuffer)>>,
     patch_sets: Vec<Vec<vk::DescriptorSet>>,
+    encode_sets: Vec<Vec<Option<vk::DescriptorSet>>>,
     buffer_infos: Vec<vk::DescriptorBufferInfo>,
     image_infos: Vec<vk::DescriptorImageInfo>,
     convert_infos: Vec<vk::DescriptorImageInfo>,
@@ -1290,6 +1291,27 @@ impl GxmSceneRenderer {
                 }
             }
         }
+        // Guest encode sets, one a part a byte
+        // conversion or the seed decode encodes: the
+        // scratch as storage, the writer sampled.
+        for texture in &planned.textures {
+            if let Some(ColourSamplePlan::Byte { encodes, .. }) = &texture.colour_sample {
+                for pipeline in encodes.iter().flatten() {
+                    layouts.push(self.state.guest_encodes[*pipeline].set_layout);
+                }
+            }
+        }
+        if let ColourStart::LoadSeed(SeedPlan::Decode { copies, .. }) = &planned.start {
+            for spec in copies.iter().filter_map(|copy| copy.encode) {
+                let index = self
+                    .state
+                    .guest_encodes
+                    .iter()
+                    .position(|held| held.spec == spec)
+                    .expect("seed encode probed at chain start");
+                layouts.push(self.state.guest_encodes[index].set_layout);
+            }
+        }
         if let Some((index, _)) = gpu_seed {
             layouts.push(match &planned.start {
                 ColourStart::LoadSeed(SeedPlan::Decode { .. }) => {
@@ -1617,6 +1639,98 @@ impl GxmSceneRenderer {
             }
             patch_sets.push(held);
         }
+        // Guest encode sets, aligned with each texture's
+        // copies and with the seed decode's: the scratch
+        // as storage and the writer sampled through its
+        // UNORM view where it is sRGB, as a conversion
+        // reads it. Their writes ride the patch write
+        // list, the same two descriptor shapes.
+        let mut encode_sets = std::mem::take(&mut spares.encode_sets);
+        encode_sets.clear();
+        encode_sets.reserve(planned.textures.len());
+        for texture in &planned.textures {
+            let mut held = Vec::new();
+            if let Some(ColourSamplePlan::Byte { copies, encodes, .. }) =
+                &texture.colour_sample
+            {
+                for (copy, encode) in copies.iter().zip(encodes) {
+                    if encode.is_none() {
+                        held.push(None);
+                        continue;
+                    }
+                    let set = sets[next_set];
+                    next_set += 1;
+                    held.push(Some(set));
+                    patch_writes.push((
+                        set,
+                        0,
+                        vk::DescriptorType::STORAGE_BUFFER,
+                        buffer_infos.len(),
+                    ));
+                    buffer_infos.push(
+                        vk::DescriptorBufferInfo::default()
+                            .buffer(res.readback_buffer)
+                            .offset(0)
+                            .range(vk::WHOLE_SIZE),
+                    );
+                    patch_writes.push((
+                        set,
+                        1,
+                        vk::DescriptorType::SAMPLED_IMAGE,
+                        convert_infos.len(),
+                    ));
+                    convert_infos.push(
+                        vk::DescriptorImageInfo::default()
+                            .image_view(if copy.source.kind == ColourKind::Srgb8 {
+                                copy.source.present_view
+                            } else {
+                                copy.source.view
+                            })
+                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                    );
+                }
+            }
+            encode_sets.push(held);
+        }
+        let mut seed_encode_sets: Vec<Option<vk::DescriptorSet>> = Vec::new();
+        if let ColourStart::LoadSeed(SeedPlan::Decode { copies, .. }) = &planned.start {
+            for copy in copies {
+                if copy.encode.is_none() {
+                    seed_encode_sets.push(None);
+                    continue;
+                }
+                let set = sets[next_set];
+                next_set += 1;
+                seed_encode_sets.push(Some(set));
+                patch_writes.push((
+                    set,
+                    0,
+                    vk::DescriptorType::STORAGE_BUFFER,
+                    buffer_infos.len(),
+                ));
+                buffer_infos.push(
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(res.readback_buffer)
+                        .offset(0)
+                        .range(vk::WHOLE_SIZE),
+                );
+                patch_writes.push((
+                    set,
+                    1,
+                    vk::DescriptorType::SAMPLED_IMAGE,
+                    convert_infos.len(),
+                ));
+                convert_infos.push(
+                    vk::DescriptorImageInfo::default()
+                        .image_view(if copy.source.kind == ColourKind::Srgb8 {
+                            copy.source.present_view
+                        } else {
+                            copy.source.view
+                        })
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                );
+            }
+        }
         // The GPU seed's set: the scratch as storage for
         // its decode, judged at chain start against the
         // storage range, or the converted surface sampled
@@ -1889,6 +2003,8 @@ impl GxmSceneRenderer {
             &set_plan.offsets,
             &convert_sets,
             &patch_sets,
+            &encode_sets,
+            &seed_encode_sets,
             seed_offset,
             store_image,
             store_colour,
@@ -1941,6 +2057,7 @@ impl GxmSceneRenderer {
         recycle(&mut spares.draw_sets, draw_sets);
         recycle(&mut spares.convert_sets, convert_sets);
         recycle(&mut spares.patch_sets, patch_sets);
+        recycle(&mut spares.encode_sets, encode_sets);
         recycle(&mut spares.patch_writes, patch_writes);
         recycle(&mut spares.buffer_infos, buffer_infos);
         recycle(&mut spares.image_infos, image_infos);
@@ -2242,6 +2359,8 @@ impl GxmSceneRenderer {
         draw_offsets: &[([u32; 5], usize)],
         convert_sets: &[Option<(vk::DescriptorSet, vk::Framebuffer)>],
         patch_sets: &[Vec<vk::DescriptorSet>],
+        encode_sets: &[Vec<Option<vk::DescriptorSet>>],
+        seed_encode_sets: &[Option<vk::DescriptorSet>],
         seed_offset: u64,
         store_image: Option<vk::Image>,
         store_colour: Option<(vk::Image, bool)>,
@@ -2424,14 +2543,6 @@ impl GxmSceneRenderer {
                     &[],
                 );
             };
-            let buffer_barrier = |src_access, dst_access| {
-                memory_barrier(
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::TRANSFER,
-                    src_access,
-                    dst_access,
-                );
-            };
             // GPU window fills first: the host bytes they
             // overwrite are already in the arena, the
             // sources rest in transfer-source layout, and
@@ -2525,22 +2636,35 @@ impl GxmSceneRenderer {
                     vk::AccessFlags::SHADER_READ,
                 );
             }
-            // Identity-encoded surfaces' tight rows copied
-            // into the scratch byte space in pass order,
-            // each at its own guest pitch and address, as
-            // the overlay paints them: a byte conversion's
-            // descriptor space and a GPU seed's alike. The
-            // scratch clears first where `fill` names it,
-            // so bytes only the zero grace covers read
-            // zero. Sources rest in transfer-source layout,
-            // their writes made visible by the writer's
-            // store barrier: reads here need no barrier
-            // against each other. Copies paint in pass
-            // order only where their scratch spans overlap;
-            // disjoint writes commute, and the caller's
+            // Surfaces' tight rows landed in the scratch
+            // byte space in pass order, each at its own
+            // guest pitch and address, as the overlay
+            // paints them: a byte conversion's descriptor
+            // space and a GPU seed's alike. An identity
+            // writer copies whole; a packed writer encodes
+            // through its guest encode dispatch, its
+            // source moved to shader-readable for the
+            // dispatch and restored to its resting
+            // transfer-source layout after, so composition,
+            // a direct bind and every later scene find it
+            // where they expect. The scratch clears first
+            // where `fill` names it, so bytes only the
+            // zero grace covers read zero. Sources rest in
+            // transfer-source layout, their writes made
+            // visible by the writer's store barrier: reads
+            // here need no barrier against each other.
+            // Parts paint in pass order where their
+            // scratch spans race - overlap, or share a
+            // word an encode rewrites whole; writes in
+            // disjoint words commute, and the caller's
             // write-to-read barrier subsumes the last
-            // copy's ordering.
-            let record_scratch_copies = |copies: &[ByteCopy], fill: Option<u64>| {
+            // part's ordering.
+            // `encodes` aligns with `copies`: the encode
+            // pipeline and set each part dispatches
+            // through, `None` where it copies.
+            let record_scratch_copies = |copies: &[ByteCopy],
+                                         encodes: &[Option<(usize, vk::DescriptorSet)>],
+                                         fill: Option<u64>| {
                 if let Some(scratch) = fill {
                     // A fill size is a multiple of four
                     // or it is invalid: both scratch
@@ -2555,13 +2679,18 @@ impl GxmSceneRenderer {
                         scratch_fill_bytes(scratch),
                         0,
                     );
-                    buffer_barrier(
+                    memory_barrier(
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER
+                            | vk::PipelineStageFlags::COMPUTE_SHADER,
                         vk::AccessFlags::TRANSFER_WRITE,
-                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_WRITE
+                            | vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::SHADER_WRITE,
                     );
                 }
                 let mut written: Vec<(u64, u64)> = Vec::new();
-                for copy in copies {
+                for (copy, encode) in copies.iter().zip(encodes) {
                     let span = (
                         copy.shift,
                         copy.shift
@@ -2571,14 +2700,80 @@ impl GxmSceneRenderer {
                     );
                     if written
                         .iter()
-                        .any(|held| span.0 < held.1 && held.0 < span.1)
+                        .any(|held| scratch_spans_race(span, *held))
                     {
-                        buffer_barrier(
-                            vk::AccessFlags::TRANSFER_WRITE,
-                            vk::AccessFlags::TRANSFER_WRITE,
+                        memory_barrier(
+                            vk::PipelineStageFlags::TRANSFER
+                                | vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::TRANSFER
+                                | vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::AccessFlags::TRANSFER_WRITE
+                                | vk::AccessFlags::SHADER_WRITE,
+                            vk::AccessFlags::TRANSFER_WRITE
+                                | vk::AccessFlags::SHADER_READ
+                                | vk::AccessFlags::SHADER_WRITE,
                         );
                     }
                     written.push(span);
+                    if let Some((pipeline, set)) = encode {
+                        colour_barrier(
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::AccessFlags::TRANSFER_READ,
+                            vk::AccessFlags::SHADER_READ,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            copy.source.image,
+                        );
+                        let held = &self.state.guest_encodes[*pipeline];
+                        d.cmd_bind_pipeline(
+                            command,
+                            vk::PipelineBindPoint::COMPUTE,
+                            held.pipeline,
+                        );
+                        d.cmd_bind_descriptor_sets(
+                            command,
+                            vk::PipelineBindPoint::COMPUTE,
+                            held.layout,
+                            0,
+                            &[*set],
+                            &[],
+                        );
+                        let mut push = [0u8; 24];
+                        for (slot, value) in push.chunks_exact_mut(4).zip([
+                            u32::try_from(copy.shift).unwrap_or(u32::MAX),
+                            copy.pitch_px * copy.guest_bpp,
+                            copy.source.width,
+                            copy.rows,
+                            copy.guest_bpp,
+                            0,
+                        ]) {
+                            slot.copy_from_slice(&value.to_le_bytes());
+                        }
+                        d.cmd_push_constants(
+                            command,
+                            held.layout,
+                            vk::ShaderStageFlags::COMPUTE,
+                            0,
+                            &push,
+                        );
+                        d.cmd_dispatch(
+                            command,
+                            (copy.source.width * copy.rows).div_ceil(64),
+                            1,
+                            1,
+                        );
+                        colour_barrier(
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::AccessFlags::SHADER_READ,
+                            vk::AccessFlags::TRANSFER_READ,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            copy.source.image,
+                        );
+                        continue;
+                    }
                     d.cmd_copy_image_to_buffer(
                         command,
                         copy.source.image,
@@ -2602,6 +2797,19 @@ impl GxmSceneRenderer {
                     );
                 }
             };
+            // The scratch parts' writes made visible to
+            // their reader: a copy's transfer write and an
+            // encode's compute write alike.
+            let scratch_write_barrier =
+                |dst_stage: vk::PipelineStageFlags, dst_access: vk::AccessFlags| {
+                    memory_barrier(
+                        vk::PipelineStageFlags::TRANSFER
+                            | vk::PipelineStageFlags::COMPUTE_SHADER,
+                        dst_stage,
+                        vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE,
+                        dst_access,
+                    );
+                };
             // A cube conversion's layer 0, written whole in
             // `src_layout`, replicated over layers 1..6 and
             // every layer made shader-readable: the flat
@@ -2731,12 +2939,13 @@ impl GxmSceneRenderer {
             // distinct converted images and only read the
             // retained sources, so their order against each
             // other spells nothing.
-            for (((texture, (image, _, _)), convert_set), patch_sets) in planned
+            for ((((texture, (image, _, _)), convert_set), patch_sets), encode_sets) in planned
                 .textures
                 .iter()
                 .zip(&res.textures)
                 .zip(convert_sets)
                 .zip(patch_sets)
+                .zip(encode_sets)
             {
                 let Some(sample @ ColourSamplePlan::Byte {
                     copies,
@@ -2745,6 +2954,7 @@ impl GxmSceneRenderer {
                     texel_bytes,
                     patch,
                     decode,
+                    encodes,
                     ..
                 }) = &texture.colour_sample
                 else {
@@ -2758,36 +2968,51 @@ impl GxmSceneRenderer {
                 // tight rows land at its own guest
                 // pitch in pass order, as the overlay
                 // paints them, then the buffer uploads
-                // as the descriptor image. Sources
-                // never leave their resting layout.
+                // as the descriptor image. An encode
+                // source returns to its resting layout
+                // before its dispatch ends.
                 if scratch_used {
                     // The last conversion read the scratch
-                    // by transfer or by decode fragment.
+                    // by transfer or by decode fragment,
+                    // and its encodes wrote it by compute.
                     memory_barrier(
                         vk::PipelineStageFlags::TRANSFER
-                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::SHADER_READ,
-                        vk::AccessFlags::TRANSFER_WRITE,
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::TRANSFER
+                            | vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::AccessFlags::TRANSFER_READ
+                            | vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::SHADER_WRITE,
+                        vk::AccessFlags::TRANSFER_WRITE
+                            | vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::SHADER_WRITE,
                     );
                 }
                 scratch_used = true;
+                let part_encodes: Vec<Option<(usize, vk::DescriptorSet)>> = encodes
+                    .iter()
+                    .zip(encode_sets)
+                    .map(|(pipeline, set)| match (pipeline, set) {
+                        (Some(pipeline), Some(set)) => Some((*pipeline, *set)),
+                        _ => None,
+                    })
+                    .collect();
                 record_scratch_copies(
                     copies,
+                    &part_encodes,
                     (!sample.byte_rows_covered(texture.width, texture.height))
                         .then(|| sample.scratch_bytes(texture.width, texture.height)),
                 );
                 if patch.is_empty() {
                     if decode.is_some() {
-                        memory_barrier(
-                            vk::PipelineStageFlags::TRANSFER,
+                        scratch_write_barrier(
                             vk::PipelineStageFlags::FRAGMENT_SHADER,
-                            vk::AccessFlags::TRANSFER_WRITE,
                             vk::AccessFlags::SHADER_READ,
                         );
                     } else {
-                        buffer_barrier(
-                            vk::AccessFlags::TRANSFER_WRITE,
+                        scratch_write_barrier(
+                            vk::PipelineStageFlags::TRANSFER,
                             vk::AccessFlags::TRANSFER_READ,
                         );
                     }
@@ -2804,12 +3029,16 @@ impl GxmSceneRenderer {
                     // the plane and the patch.
                     d.cmd_pipeline_barrier(
                         command,
-                        vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST,
+                        vk::PipelineStageFlags::TRANSFER
+                            | vk::PipelineStageFlags::HOST
+                            | vk::PipelineStageFlags::COMPUTE_SHADER,
                         vk::PipelineStageFlags::COMPUTE_SHADER,
                         vk::DependencyFlags::empty(),
                         &[vk::MemoryBarrier::default()
                             .src_access_mask(
-                                vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_WRITE,
+                                vk::AccessFlags::TRANSFER_WRITE
+                                    | vk::AccessFlags::HOST_WRITE
+                                    | vk::AccessFlags::SHADER_WRITE,
                             )
                             .dst_access_mask(
                                 vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE,
@@ -3325,7 +3554,7 @@ impl GxmSceneRenderer {
                 // The standing overlay composed into the
                 // attachment whole, in place of the CPU
                 // seed's materialisation, reconstruction
-                // and upload: identity surfaces copied
+                // and upload: surfaces copied and encoded
                 // into scratch in pass order and decoded
                 // under the target's descriptor, or the
                 // one surface converted through its guest
@@ -3339,21 +3568,41 @@ impl GxmSceneRenderer {
                         if scratch_used {
                             memory_barrier(
                                 vk::PipelineStageFlags::TRANSFER
-                                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                                vk::PipelineStageFlags::TRANSFER,
-                                vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::SHADER_READ,
-                                vk::AccessFlags::TRANSFER_WRITE,
+                                    | vk::PipelineStageFlags::FRAGMENT_SHADER
+                                    | vk::PipelineStageFlags::COMPUTE_SHADER,
+                                vk::PipelineStageFlags::TRANSFER
+                                    | vk::PipelineStageFlags::COMPUTE_SHADER,
+                                vk::AccessFlags::TRANSFER_READ
+                                    | vk::AccessFlags::SHADER_READ
+                                    | vk::AccessFlags::SHADER_WRITE,
+                                vk::AccessFlags::TRANSFER_WRITE
+                                    | vk::AccessFlags::SHADER_READ
+                                    | vk::AccessFlags::SHADER_WRITE,
                             );
                         }
                         scratch_used = true;
+                        let part_encodes: Vec<Option<(usize, vk::DescriptorSet)>> = copies
+                            .iter()
+                            .zip(seed_encode_sets)
+                            .map(|(copy, set)| match (copy.encode, set) {
+                                (Some(spec), Some(set)) => Some((
+                                    self.state
+                                        .guest_encodes
+                                        .iter()
+                                        .position(|held| held.spec == spec)
+                                        .expect("seed encode probed at chain start"),
+                                    *set,
+                                )),
+                                _ => None,
+                            })
+                            .collect();
                         record_scratch_copies(
                             copies,
+                            &part_encodes,
                             Some(plan.scratch_bytes(planned.stored_width, planned.stored_height)),
                         );
-                        memory_barrier(
-                            vk::PipelineStageFlags::TRANSFER,
+                        scratch_write_barrier(
                             vk::PipelineStageFlags::FRAGMENT_SHADER,
-                            vk::AccessFlags::TRANSFER_WRITE,
                             vk::AccessFlags::SHADER_READ,
                         );
                         let held = &self.state.guest_decodes[pipeline];
@@ -4664,10 +4913,12 @@ impl GxmSceneRenderer {
                     if scratch_used {
                         memory_barrier(
                             vk::PipelineStageFlags::TRANSFER
-                                | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                                | vk::PipelineStageFlags::FRAGMENT_SHADER
+                                | vk::PipelineStageFlags::COMPUTE_SHADER,
                             vk::PipelineStageFlags::TRANSFER,
                             vk::AccessFlags::TRANSFER_READ
-                                | vk::AccessFlags::SHADER_READ,
+                                | vk::AccessFlags::SHADER_READ
+                                | vk::AccessFlags::SHADER_WRITE,
                             vk::AccessFlags::TRANSFER_WRITE,
                         );
                     }

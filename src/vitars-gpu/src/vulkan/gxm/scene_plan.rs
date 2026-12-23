@@ -110,6 +110,7 @@ fn convert_dedup_hash(
                     copy.pitch_px,
                     copy.rows,
                     copy.shift,
+                    copy.encode,
                 )
                     .hash(&mut hasher);
             }
@@ -2560,6 +2561,7 @@ impl GxmSceneRenderer {
                                 texel_bytes,
                                 patch,
                                 decode,
+                                ..
                             }),
                             ConvertBind::Byte {
                                 copies: wanted,
@@ -2584,6 +2586,7 @@ impl GxmSceneRenderer {
                                         && held.pitch_px == wanted.pitch_px
                                         && held.rows == wanted.rows
                                         && held.shift == wanted.shift
+                                        && held.encode == wanted.encode
                                 })
                                 && patch.len() == wanted_patch.len()
                                 && patch.iter().zip(wanted_patch).all(|(held, wanted)| {
@@ -2697,6 +2700,17 @@ impl GxmSceneRenderer {
                         offset: *offset,
                         texel_bytes: *texel_bytes,
                         patch: planned_patch,
+                        // The encode pipelines were probed
+                        // at substitution, so this only
+                        // names them, aligned with the
+                        // copies they dispatch for.
+                        encodes: copies
+                            .iter()
+                            .map(|copy| match copy.encode {
+                                Some(spec) => self.guest_encode(device, spec).map(Some),
+                                None => Ok(None),
+                            })
+                            .collect::<PlanResult<Vec<_>>>()?,
                         // The pipeline was probed at
                         // substitution, so this only
                         // names it.

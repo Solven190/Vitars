@@ -433,6 +433,7 @@ mod depth_plan;
 mod descriptor_sets;
 mod dest_input;
 mod driver_cache;
+mod guest_encode;
 mod live_state;
 mod mem_window;
 mod mixed_patch;
@@ -464,6 +465,7 @@ use depth_plan::sampled_counts_carry;
 use descriptor_sets::*;
 use dest_input::*;
 use driver_cache::*;
+use guest_encode::*;
 use live_state::*;
 use mem_window::*;
 use mixed_patch::*;
@@ -533,6 +535,7 @@ struct ChainTiming {
     mat_retained: u64,
     mat_window: u64,
     window_fills: u64,
+    encode_parts: u64,
     mat_plane: u64,
     mat_seed: u64,
     plan: std::time::Duration,

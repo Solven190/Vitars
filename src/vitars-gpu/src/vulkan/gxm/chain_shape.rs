@@ -1083,11 +1083,60 @@ pub(super) fn overlap_seed(
     Ok(OverlapSeed::Bytes(bytes.into()))
 }
 
+/// The scratch parts a judged byte space lands
+/// through, each part's retained image beside it, or
+/// `None` where a part has no GPU image or an encode
+/// part the device cannot carry: no encode support, a
+/// source no sampled view spells, an extent the
+/// dispatch cannot name whole, or a pipeline the cache
+/// cannot build - `encode_ready` probes it here, where
+/// the CPU overlay can still answer. An identity copy
+/// keeps its old judgement whole, extent included.
+fn byte_copies(
+    parts: &[ByteViewPart],
+    gpus: &[Option<ColourRef>],
+    support: ConvertSupport,
+    encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
+) -> Option<Vec<ByteCopy>> {
+    let mut copies = Vec::with_capacity(parts.len());
+    for part in parts {
+        let source = gpus[part.index]?;
+        if let Some(spec) = part.encode {
+            let pitch_bytes = u64::from(part.pitch_px) * u64::from(part.guest_bpp);
+            let end = part.shift
+                + u64::from(part.rows.saturating_sub(1)) * pitch_bytes
+                + u64::from(part.width) * u64::from(part.guest_bpp);
+            if !support.byte_encode
+                || !source.sampleable
+                || (source.kind == ColourKind::Srgb8
+                    && source.present_view == vk::ImageView::null())
+                || source.width != part.width
+                || part.rows > source.height
+                || pitch_bytes > u64::from(u32::MAX)
+                || end > u64::from(u32::MAX)
+                || u64::from(part.width) * u64::from(part.rows) > 65_535 * 64
+                || !encode_ready(spec)
+            {
+                return None;
+            }
+        }
+        copies.push(ByteCopy {
+            source,
+            guest_bpp: part.guest_bpp,
+            pitch_px: part.pitch_px,
+            rows: part.rows,
+            shift: part.shift,
+            encode: part.encode,
+        });
+    }
+    Some(copies)
+}
+
 /// The GPU spelling of a required overlap seed, where
 /// one serves it exactly: the one touching surface
 /// converted through its guest encode and the target
-/// descriptor's decode, or identity-encoded standing
-/// surfaces copied in pass order into the scratch byte
+/// descriptor's decode, or standing surfaces copied
+/// and encoded in pass order into the scratch byte
 /// space and decoded under that descriptor, either
 /// writing the attachment the CPU seed's bytes would
 /// upload into. Judged only where the CPU seed itself
@@ -1108,6 +1157,7 @@ pub(super) fn gpu_seed(
     support: ConvertSupport,
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
     decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
+    encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
 ) -> Option<SeedPlan> {
     let earlier: Vec<(TargetSurface, bool)> = live
         .iter()
@@ -1197,10 +1247,10 @@ pub(super) fn gpu_seed(
             }
         }
     }
-    // A composite of identity-encoded surfaces copies
-    // into scratch in pass order, latest writer last,
-    // and decodes there; a non-identity writer in the
-    // composite keeps the CPU seed whole.
+    // A composite copies and encodes into scratch in
+    // pass order, latest writer last, and decodes
+    // there; a writer neither spells keeps the CPU
+    // seed whole.
     if !support.byte || !support.byte_decode {
         return None;
     }
@@ -1211,21 +1261,19 @@ pub(super) fn gpu_seed(
         return None;
     }
     let (parts, _, offset, texel_bytes) = parts;
-    let mut copies = Vec::with_capacity(parts.len());
-    for part in &parts {
+    // A seed copy or encode names its surface's tight
+    // extent whole: a stored grid wider than the
+    // surface keeps the CPU seed, as before.
+    if parts.iter().any(|part| {
         let slot = &live[standing[part.index]];
         let source = slot.gpu.expect("checked above");
-        if source.width != slot.surface.width || part.rows > source.height {
-            return None;
-        }
-        copies.push(ByteCopy {
-            source,
-            guest_bpp: part.guest_bpp,
-            pitch_px: part.pitch_px,
-            rows: part.rows,
-            shift: part.shift,
-        });
+        source.width != slot.surface.width || part.rows > source.height
+    }) {
+        return None;
     }
+    let gpus: Vec<Option<ColourRef>> =
+        standing.iter().map(|&index| live[index].gpu).collect();
+    let copies = byte_copies(&parts, &gpus, support, encode_ready)?;
     decode_ready(spec).then_some(SeedPlan::Decode {
         copies,
         row_bytes: descriptor.row_bytes,
@@ -1704,14 +1752,14 @@ pub(super) fn own_surface_sample_refused(texture: &GxmTexture, target_addr: u32,
 /// in pass order, where one spells it exactly: the one
 /// surface whose tight rows the descriptor wholly names
 /// through the conversion shader, or a byte view of
-/// identity-encoded surfaces through copies. `gpus`
-/// aligns with `surfaces` and `claiming` is the latest
-/// surface whose priced range overlaps the descriptor;
-/// a part with no GPU image, a device that cannot carry
-/// the conversion, or a conversion pipeline the cache
-/// cannot build - `convert_ready` probes it here, where
-/// the CPU overlay can still answer - leaves the overlay
-/// to it.
+/// the surfaces under it through copies and guest
+/// encodes. `gpus` aligns with `surfaces` and
+/// `claiming` is the latest surface whose priced range
+/// overlaps the descriptor; a part with no GPU image,
+/// a device that cannot carry the conversion, or a
+/// pipeline the cache cannot build - the probes here,
+/// where the CPU overlay can still answer - leaves the
+/// overlay to it.
 fn convert_bind(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
@@ -1720,6 +1768,7 @@ fn convert_bind(
     support: ConvertSupport,
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
     decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
+    encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
 ) -> Option<ConvertBind> {
     if support.shader
         && (!descriptor_is_wide(texture.base_format) || support.float_shader)
@@ -1780,7 +1829,7 @@ fn convert_bind(
     if support.byte
         && byte_view_supported(texture, support)
         && let Some(parts) = byte_view_parts(texture, surfaces)
-        && let Some(bind) = byte_bind(texture, gpus, parts, Vec::new(), None)
+        && let Some(bind) = byte_bind(texture, gpus, parts, Vec::new(), None, support, encode_ready)
     {
         return Some(bind);
     }
@@ -1796,7 +1845,7 @@ fn convert_bind(
         && decode_range_fits(texture, &parts, support)
         && decode_ready(spec)
     {
-        return byte_bind(texture, gpus, parts, Vec::new(), Some(spec));
+        return byte_bind(texture, gpus, parts, Vec::new(), Some(spec), support, encode_ready);
     }
     None
 }
@@ -1845,17 +1894,10 @@ fn byte_bind(
     (parts, components, offset, texel_bytes): (Vec<ByteViewPart>, u32, u64, u32),
     patch: Vec<PlanePatchGroup>,
     decode: Option<GuestDecodeSpec>,
+    support: ConvertSupport,
+    encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
 ) -> Option<ConvertBind> {
-    let mut copies = Vec::with_capacity(parts.len());
-    for part in parts {
-        copies.push(ByteCopy {
-            source: gpus[part.index]?,
-            guest_bpp: part.guest_bpp,
-            pitch_px: part.pitch_px,
-            rows: part.rows,
-            shift: part.shift,
-        });
-    }
+    let copies = byte_copies(&parts, gpus, support, encode_ready)?;
     // A decode writes the reconstruction's image: half
     // texels for a float spelling, the byte image
     // sampled through its sRGB view under gamma. The
@@ -1918,6 +1960,7 @@ fn mixed_byte_bind(
     support: ConvertSupport,
     plane_source: &mut dyn FnMut(&PlaneWriter, bool) -> Option<PlaneSource>,
     decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
+    encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
 ) -> Option<ConvertBind> {
     if !support.byte {
         return None;
@@ -1942,7 +1985,7 @@ fn mixed_byte_bind(
     if byte_view_supported(texture, support)
         && let Some(parts) = byte_view_parts_mixed(texture, surfaces, &injected)
         && let Some(patch) = plane_patch_groups(texture, plan, parts.2, plane_source)
-        && let Some(bind) = byte_bind(texture, gpus, parts, patch, None)
+        && let Some(bind) = byte_bind(texture, gpus, parts, patch, None, support, encode_ready)
     {
         return Some(bind);
     }
@@ -1955,7 +1998,7 @@ fn mixed_byte_bind(
         && decode_ready(spec)
         && let Some(patch) = plane_patch_groups(texture, plan, parts.2, plane_source)
     {
-        return byte_bind(texture, gpus, parts, patch, Some(spec));
+        return byte_bind(texture, gpus, parts, patch, Some(spec), support, encode_ready);
     }
     None
 }
@@ -1987,7 +2030,7 @@ fn note_materialisation(
         .collect();
     note_once_keyed(
         format!(
-            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} surfaces [{}]",
+            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} encode {} surfaces [{}]",
             offset,
             texture_shape_key(texture),
             selector(texture),
@@ -1999,6 +2042,7 @@ fn note_materialisation(
             support.byte_word_float,
             support.byte_float32,
             support.byte_decode,
+            support.byte_encode,
             key_surfaces.join(" ")
         ),
         || {
@@ -2018,7 +2062,7 @@ fn note_materialisation(
                 })
                 .collect();
             format!(
-                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} surfaces [{}]",
+                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} encode {} surfaces [{}]",
                 texture.data_addr,
                 offset,
                 texture.width,
@@ -2039,6 +2083,7 @@ fn note_materialisation(
                 support.byte_word_float,
                 support.byte_float32,
                 support.byte_decode,
+                support.byte_encode,
                 surfaces.join(" ")
             )
         },
@@ -2090,6 +2135,7 @@ pub(super) fn substitute_rendered<'a>(
         plane_bytes,
         &mut |_, _| None,
         &mut |_| false,
+        &mut |_| false,
         &mut SelfWindowSpecCache::default(),
     )
     .map(|(scene, direct, _, _)| (scene, direct))
@@ -2110,6 +2156,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     plane_bytes: &dyn Fn(&PlaneRequest<'_>) -> Result<Option<PlaneBytes>, VulkanError>,
     plane_source: &mut dyn FnMut(&PlaneWriter, bool) -> Option<PlaneSource>,
     decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
+    encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
     self_specs: &mut SelfWindowSpecCache,
 ) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds, WindowFills, ClaimedStats)> {
     // Standing surfaces in pass order, by live index.
@@ -2609,6 +2656,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                 support,
                                 plane_source,
                                 decode_ready,
+                                encode_ready,
                             )
                         })
                     } else {
@@ -2620,6 +2668,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                             support,
                             convert_ready,
                             decode_ready,
+                            encode_ready,
                         )
                     };
                     if let Some(convert) = convert {
@@ -3184,6 +3233,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                 support,
                                 convert_ready,
                                 decode_ready,
+                                encode_ready,
                             ) {
                                 let bind = SampleBind::Convert(convert);
                                 convert_memo.insert(overlay_key(true, tex), bind.clone());

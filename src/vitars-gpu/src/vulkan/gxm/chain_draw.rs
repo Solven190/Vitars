@@ -53,6 +53,7 @@ impl GxmSceneRenderer {
                 depth_converts: Vec::new(),
                 colour_converts: Vec::new(),
                 guest_decodes: Vec::new(),
+                guest_encodes: Vec::new(),
                 plane_patches: Vec::new(),
                 expands: Vec::new(),
                 textures: TextureCache::new(TEXTURE_CACHE_CAP_BYTES),
@@ -756,6 +757,7 @@ impl GxmSceneRenderer {
         let byte_conversions = std::cell::Cell::new(0u64);
         let f11_seeds = std::cell::Cell::new(0u64);
         let overlay_seeds = std::cell::Cell::new(0u64);
+        let encode_parts = std::cell::Cell::new(0u64);
         let scene_stats = std::cell::Cell::new(SceneStats::default());
         let vertex_before = self.state.vertices.stats();
         let texture_before = (
@@ -851,6 +853,25 @@ impl GxmSceneRenderer {
                         "guest decode pipeline unavailable descriptor {:#x} selector {}; \
                          CPU reconstruction answers",
                         spec.base_format, spec.selector
+                    ));
+                }
+                ready
+            };
+            // The guest encode pipeline is probed the
+            // same way, for a composite's packed writer.
+            let encodes = &mut self.state.guest_encodes;
+            let mut encode_ready = |spec: GuestEncodeSpec| {
+                let held = encodes.len();
+                let ready =
+                    guest_encode_pipeline(encodes, pipeline_cache, device, spec).is_ok();
+                if encodes.len() > held {
+                    pipelines_created.set(pipelines_created.get() + 1);
+                }
+                if !ready {
+                    note_once(format!(
+                        "guest encode pipeline unavailable surface {:#x} colour_selector {} \
+                         float_source {}; CPU reconstruction answers",
+                        spec.surface_base, spec.colour_selector, spec.float_source
                     ));
                 }
                 ready
@@ -960,6 +981,7 @@ impl GxmSceneRenderer {
                 &plane_bytes,
                 &mut plane_source,
                 &mut decode_ready,
+                &mut encode_ready,
                 &mut self_specs,
             );
             self.state.pipelines_created += pipelines_created.get();
@@ -1106,6 +1128,7 @@ impl GxmSceneRenderer {
                                         held.source.image == copy.source.image
                                             && held.rows == copy.rows
                                             && held.shift == copy.shift
+                                            && held.encode == copy.encode
                                     })
                                     && held.7.len() == patch.len()
                                     && held.7.iter().zip(patch).all(|(held, group)| {
@@ -1139,8 +1162,15 @@ impl GxmSceneRenderer {
                             SampleBind::Convert(ConvertBind::Shader { .. }) => {
                                 shader_conversions.set(shader_conversions.get() + 1);
                             }
-                            SampleBind::Convert(ConvertBind::Byte { .. }) => {
+                            SampleBind::Convert(ConvertBind::Byte { copies, .. }) => {
                                 byte_conversions.set(byte_conversions.get() + 1);
+                                encode_parts.set(
+                                    encode_parts.get()
+                                        + copies
+                                            .iter()
+                                            .filter(|copy| copy.encode.is_some())
+                                            .count() as u64,
+                                );
                             }
                             SampleBind::Direct(_) | SampleBind::Earlier => {}
                         }
@@ -1170,6 +1200,7 @@ impl GxmSceneRenderer {
                     convert_support,
                     &mut convert_ready,
                     &mut decode_ready,
+                    &mut encode_ready,
                 ),
                 None => Ok((ColourStart::Clear([0.0; 4]), None, false)),
             };
@@ -1198,6 +1229,13 @@ impl GxmSceneRenderer {
             };
             if seeded {
                 overlay_seeds.set(overlay_seeds.get() + 1);
+                if let ColourStart::LoadSeed(SeedPlan::Decode { copies, .. }) = &start {
+                    encode_parts.set(
+                        encode_parts.get()
+                            + copies.iter().filter(|copy| copy.encode.is_some()).count()
+                                as u64,
+                    );
+                }
             }
             if target.is_some_and(|target| {
                 alpha_fix_needed(target.format, ColourKind::of(target))
@@ -1500,6 +1538,7 @@ impl GxmSceneRenderer {
                 byte_conversions: byte_conversions.get(),
                 f11_seeds: f11_seeds.get(),
                 overlay_seeds: overlay_seeds.get(),
+                encode_parts: encode_parts.get(),
                 sets: stats.sets,
                 writes: stats.writes,
                 arena_bytes: stats.arena_bytes,
@@ -1550,11 +1589,12 @@ impl GxmSceneRenderer {
         support: ConvertSupport,
         convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
         decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
+        encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
     ) -> PlanResult<(ColourStart, Option<usize>, bool)> {
         // The GPU seed first, where it spells the
         // overlay exact: no fence, no reconstruction, no
         // upload. A miss leaves the CPU seed whole.
-        if let Some(plan) = gpu_seed(target, live, support, convert_ready, decode_ready) {
+        if let Some(plan) = gpu_seed(target, live, support, convert_ready, decode_ready, encode_ready) {
             return Ok((ColourStart::LoadSeed(plan), None, true));
         }
         match overlap_seed(target, live, materialize)? {

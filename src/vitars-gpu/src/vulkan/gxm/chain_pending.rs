@@ -143,6 +143,7 @@ pub(super) struct PendingTiming {
     pub(super) mat_retained: u64,
     pub(super) mat_window: u64,
     pub(super) window_fills: u64,
+    pub(super) encode_parts: u64,
     pub(super) mat_plane: u64,
     pub(super) mat_seed: u64,
     pub(super) plan: std::time::Duration,
@@ -472,6 +473,7 @@ impl GxmSceneRenderer {
         timing.mat_retained += pending.timing.mat_retained;
         timing.mat_window += pending.timing.mat_window;
         timing.window_fills += pending.timing.window_fills;
+        timing.encode_parts += pending.timing.encode_parts;
         timing.mat_plane += pending.timing.mat_plane;
         timing.mat_seed += pending.timing.mat_seed;
         timing.plan += pending.timing.plan;
@@ -555,7 +557,7 @@ impl GxmSceneRenderer {
             let count = f64::from(timing.count);
             tracing::info!(
                 target: "vitars::gxm",
-                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.1} window-fills/chain, {:.0} sets/chain, {:.0} writes/chain, binds desc-full {:.0} desc-tex {:.0} vertex {:.0} index {:.0} pipeline {:.0} viewport {:.0} scissor {:.0} stencil {:.0}/chain, {:.0} arena KB/chain (geom {:.0} sa {:.0} win {:.0} depth {:.0} pad {:.0}), {:.0} sa-dedup {:.0}KB win-dedup {:.0} {:.0}KB depth-dedup {:.0} {:.0}KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {:.0} forced-decodes {:.0} tex-hits {:.0} tex-misses {:.0} tex-uploadKB {:.0} tex-promotions/chain, {} pipelines {} samplers held, {} resident geometry KB, substitute {:.1}ms (mat-wait {:.1}ms/{:.1} sites live {:.1} retained {:.1} window {:.1} plane {:.1} seed {:.1}, recon {:.1}ms cpu-distinct {:.1}, clone {:.1}ms clone-draws {:.0}, scan {:.1}ms) ({:.0} claimed bindings {:.0} distinct) plan {:.1}ms (pipe {:.1} geom {:.1} tex {:.1} rest {:.1}) retained {:.0} held {:.0} scans/chain submit {:.1}ms (partial set-plan {:.1} alloc-update {:.1} arena-write {:.1} record {:.1}), pipe-new {:.1} pipe-hit {:.1} pipe-miss {:.1} spirv-hit {:.1} spirv-new {:.1} naga {:.2}ms driver-create {:.2}ms sampler-new {:.1} pass-new {:.1} res-new {:.1}/chain mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms post {:.1}ms commit {:.1}ms, {:.0} tex-evictions/chain tex-cacheKB {} tex-miss-reasons evicted {:.0} content {:.0} key {:.0} new {:.0}, identity/chain restored snapshot {:.1} palette {:.1} minted no-history {:.1} history-miss {:.1} replaced {:.1} palette {:.1} hashedKB {:.0}",
+                "gxm vulkan: chain timing over {} chains: record {:.1}ms drain {:.1}ms (fence-wait {:.1}ms finish {:.1}ms) avg, {:.0} draws/chain, {:.1} materialisations/chain, {:.1} conversions/chain (shader {:.1} byte {:.1}), {:.1} f11-seeds/chain, {:.1} overlay-seeds/chain, {:.1} window-fills/chain, {:.1} encode-parts/chain, {:.0} sets/chain, {:.0} writes/chain, binds desc-full {:.0} desc-tex {:.0} vertex {:.0} index {:.0} pipeline {:.0} viewport {:.0} scissor {:.0} stencil {:.0}/chain, {:.0} arena KB/chain (geom {:.0} sa {:.0} win {:.0} depth {:.0} pad {:.0}), {:.0} sa-dedup {:.0}KB win-dedup {:.0} {:.0}KB depth-dedup {:.0} {:.0}KB/chain, {:.0} vertex-cache hits/chain, {:.0} misses/chain, {:.0} forced-decodes {:.0} tex-hits {:.0} tex-misses {:.0} tex-uploadKB {:.0} tex-promotions/chain, {} pipelines {} samplers held, {} resident geometry KB, substitute {:.1}ms (mat-wait {:.1}ms/{:.1} sites live {:.1} retained {:.1} window {:.1} plane {:.1} seed {:.1}, recon {:.1}ms cpu-distinct {:.1}, clone {:.1}ms clone-draws {:.0}, scan {:.1}ms) ({:.0} claimed bindings {:.0} distinct) plan {:.1}ms (pipe {:.1} geom {:.1} tex {:.1} rest {:.1}) retained {:.0} held {:.0} scans/chain submit {:.1}ms (partial set-plan {:.1} alloc-update {:.1} arena-write {:.1} record {:.1}), pipe-new {:.1} pipe-hit {:.1} pipe-miss {:.1} spirv-hit {:.1} spirv-new {:.1} naga {:.2}ms driver-create {:.2}ms sampler-new {:.1} pass-new {:.1} res-new {:.1}/chain mid-drain {:.1}ms {:.1} mid-drains/chain, deferred {} sync {} defer-refused presentable {} depth-writeback {} commit-cap {} deferred-readback {}, outside record pre {:.1}ms post {:.1}ms commit {:.1}ms, {:.0} tex-evictions/chain tex-cacheKB {} tex-miss-reasons evicted {:.0} content {:.0} key {:.0} new {:.0}, identity/chain restored snapshot {:.1} palette {:.1} minted no-history {:.1} history-miss {:.1} replaced {:.1} palette {:.1} hashedKB {:.0}",
                 timing.count,
                 timing.record.as_secs_f64() * 1000.0 / count,
                 timing.drain.as_secs_f64() * 1000.0 / count,
@@ -569,6 +571,7 @@ impl GxmSceneRenderer {
                 timing.f11_seeds as f64 / count,
                 timing.overlay_seeds as f64 / count,
                 timing.window_fills as f64 / count,
+                timing.encode_parts as f64 / count,
                 timing.sets as f64 / count,
                 timing.writes as f64 / count,
                 timing.binds.descriptor_full as f64 / count,

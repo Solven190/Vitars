@@ -214,13 +214,6 @@ pub(super) struct ColourConvertSpec {
     pub(super) float_output: bool,
 }
 
-/// One surface's tight rows copied into a byte-view
-/// conversion buffer, in pass order over the surfaces
-/// around it: the retained image, its guest bytes a pixel,
-/// its guest pitch in pixels (the copy's row length in its
-/// own texels, so its rows land where they sit in guest
-/// memory), and how many of its rows the descriptor's byte
-/// space can touch.
 /// One descriptor spelling no image format spells
 /// whole, decoded per texel from the guest byte space
 /// the byte view's copies land in scratch: the base
@@ -253,6 +246,30 @@ impl GuestDecodeSpec {
     }
 }
 
+/// One surface's guest encode spelling: its masked
+/// colour base and normalised colour selector, and
+/// whether the retained image holds halves or bytes.
+/// The fields that change the generated encode shader,
+/// so spellings it spells identically share one cached
+/// pipeline; the row shape rides push constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct GuestEncodeSpec {
+    pub(super) surface_base: u32,
+    pub(super) colour_selector: u32,
+    pub(super) float_source: bool,
+}
+
+/// One surface's tight rows landing in a byte-view
+/// scratch byte space, in pass order over the surfaces
+/// around it: the retained image, its guest bytes a
+/// pixel, its guest pitch in pixels, how many of its
+/// rows the descriptor's byte space can touch, and
+/// where its first row lands in the scratch. An
+/// identity-encoded surface copies there whole; a
+/// packed, permuted or packed-float surface encodes
+/// there through its guest encode spelling instead,
+/// where the CPU overlay materialised it behind a
+/// fence and encoded its rows on the CPU.
 #[derive(Clone, Copy)]
 pub(super) struct ByteCopy {
     pub(super) source: ColourRef,
@@ -260,15 +277,17 @@ pub(super) struct ByteCopy {
     pub(super) pitch_px: u32,
     pub(super) rows: u32,
     pub(super) shift: u64,
+    pub(super) encode: Option<GuestEncodeSpec>,
 }
 
 /// A sample served by converting retained GPU images in
 /// the consuming scene's own command buffer, queued behind
 /// their writers: one surface through the conversion
 /// shader that replays its guest encode and the
-/// descriptor's decode, or a byte view of
-/// identity-encoded surfaces through copies via a scratch
-/// buffer, sampled through the descriptor routing's lane
+/// descriptor's decode, or a byte view of the surfaces
+/// under it through copies and guest encodes via a
+/// scratch buffer, sampled through the descriptor
+/// routing's lane
 /// permutation. Neither waits a fence nor crosses to the
 /// CPU, where the overlay reconstruction did both.
 #[derive(Clone)]
@@ -368,6 +387,16 @@ pub(super) struct ConvertSupport {
     /// a descriptor byte space past it keeps the CPU
     /// reconstruction whole.
     pub(super) byte_decode_range: u64,
+    /// A non-identity writer in a composite encodes
+    /// its guest bytes into the scratch in a compute
+    /// dispatch: the byte and half source images can
+    /// sample, and a compute stage can bind the
+    /// scratch as storage under the encode's push
+    /// constants. Judged apart from `byte`, so a
+    /// device missing it keeps the CPU overlay for
+    /// composites alone and the identity byte view
+    /// whole.
+    pub(super) byte_encode: bool,
 }
 
 pub(super) fn convert_support(device: &Device) -> ConvertSupport {
@@ -451,6 +480,11 @@ pub(super) fn convert_support(device: &Device) -> ConvertSupport {
             && device.limits().max_per_stage_descriptor_storage_buffers >= 1
             && device.limits().max_push_constants_size >= 16,
         byte_decode_range: u64::from(device.limits().max_storage_buffer_range),
+        byte_encode: unorm.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+            && features(vk::Format::R16G16B16A16_SFLOAT)
+                .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+            && device.limits().max_per_stage_descriptor_storage_buffers >= 1
+            && device.limits().max_push_constants_size >= 24,
     }
 }
 

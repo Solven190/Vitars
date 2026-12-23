@@ -527,6 +527,26 @@ pub(super) fn scene_needs(
             spec.needs_depth() as u32 + spec.needs_stencil() as u32
         })
         .sum();
+    // Guest encodes dispatch one set a part, binding
+    // the scratch as storage and the writer as a
+    // sampled image: a byte conversion's parts and a
+    // GPU seed decode's alike.
+    let encode_sets = planned
+        .textures
+        .iter()
+        .filter_map(|texture| match &texture.colour_sample {
+            Some(ColourSamplePlan::Byte { encodes, .. }) => {
+                Some(encodes.iter().filter(|encode| encode.is_some()).count() as u32)
+            }
+            _ => None,
+        })
+        .sum::<u32>()
+        + match &planned.start {
+            ColourStart::LoadSeed(SeedPlan::Decode { copies, .. }) => {
+                copies.iter().filter(|copy| copy.encode.is_some()).count() as u32
+            }
+            _ => 0,
+        };
     // Byte-view conversions stage through the readback
     // buffer before the pass; a readback copy recorded
     // after it overwrites the scratch whole, so one buffer
@@ -608,8 +628,8 @@ pub(super) fn scene_needs(
             // and deduplicated; conversions and the seed
             // add their sampled images here.
             let mut descriptors = set_plan.descriptors;
-            descriptors[1] += patch_storage + decode_sets + gpu_seed_storage;
-            descriptors[2] += convert_images + seed_sets + patch_images + gpu_seed_images;
+            descriptors[1] += patch_storage + decode_sets + gpu_seed_storage + encode_sets;
+            descriptors[2] += convert_images + seed_sets + patch_images + gpu_seed_images + encode_sets;
             descriptors
         },
         sets: (set_plan.sets
@@ -617,6 +637,7 @@ pub(super) fn scene_needs(
             + seed_sets
             + patch_sets
             + decode_sets
+            + encode_sets
             + gpu_seed_storage
             + gpu_seed_images)
             .max(1),
