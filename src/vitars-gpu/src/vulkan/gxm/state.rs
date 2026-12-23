@@ -2257,7 +2257,19 @@ pub(super) enum ColourSamplePlan {
         /// its pipeline resolved, empty where the colour
         /// overlay alone spells the descriptor.
         patch: Vec<PlannedPlanePatch>,
+        /// A guest decode pass over the scratch in
+        /// place of the upload, planned whole: its
+        /// spelling and cached pipeline.
+        decode: Option<PlannedGuestDecode>,
     },
+}
+
+/// One guest decode planned whole: the descriptor
+/// spelling and the cached pipeline that decodes it.
+#[derive(Clone, Copy)]
+pub(super) struct PlannedGuestDecode {
+    pub(super) spec: GuestDecodeSpec,
+    pub(super) pipeline: usize,
 }
 
 /// One plane patch planned whole: the group to write,
@@ -2284,11 +2296,16 @@ impl ColourSamplePlan {
                 row_bytes,
                 offset,
                 texel_bytes,
+                decode,
                 ..
             } => {
+                // A decode reads whole words at the
+                // descriptor's last byte: pad its space
+                // to the word it names.
                 let descriptor = *offset
                     + u64::from(height.saturating_sub(1)) * u64::from(*row_bytes)
-                    + u64::from(width) * u64::from(*texel_bytes);
+                    + u64::from(width) * u64::from(*texel_bytes)
+                    + if decode.is_some() { 3 } else { 0 };
                 copies
                     .iter()
                     .map(|copy| {
@@ -2386,6 +2403,32 @@ impl CachedColourConvert {
     pub(super) fn destroy(&self, device: &ash::Device) {
         // SAFETY: the owner idled the device first, and every
         // handle here was created on it by `colour_convert`.
+        unsafe {
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_shader_module(self.module, None);
+            device.destroy_descriptor_set_layout(self.set_layout, None);
+            device.destroy_render_pass(self.render_pass, None);
+        }
+    }
+}
+
+/// One cached guest-decode pipeline, by spelling: its
+/// descriptor layout, module, layout, pipeline and the
+/// single-attachment render pass it draws through.
+pub(super) struct CachedGuestDecode {
+    pub(super) spec: GuestDecodeSpec,
+    pub(super) set_layout: vk::DescriptorSetLayout,
+    pub(super) module: vk::ShaderModule,
+    pub(super) layout: vk::PipelineLayout,
+    pub(super) pipeline: vk::Pipeline,
+    pub(super) render_pass: vk::RenderPass,
+}
+
+impl CachedGuestDecode {
+    pub(super) fn destroy(&self, device: &ash::Device) {
+        // SAFETY: the owner idled the device first, and every
+        // handle here was created on it by `guest_decode`.
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
             device.destroy_pipeline_layout(self.layout, None);
@@ -4444,6 +4487,7 @@ pub(super) struct GxmState {
     pub(super) sampled_depth: DepthStore<DepthImage>,
     pub(super) depth_converts: Vec<CachedDepthConvert>,
     pub(super) colour_converts: Vec<CachedColourConvert>,
+    pub(super) guest_decodes: Vec<CachedGuestDecode>,
     pub(super) plane_patches: Vec<CachedPlanePatch>,
     pub(super) expands: Vec<CachedExpand>,
     /// Uploaded texture images retained across scenes.
@@ -4500,6 +4544,9 @@ impl Drop for GxmState {
         for convert in &self.colour_converts {
             convert.destroy(device);
         }
+        for decode in &self.guest_decodes {
+            decode.destroy(device);
+        }
         for patch in &self.plane_patches {
             patch.destroy(device);
         }
@@ -4538,6 +4585,7 @@ mod tests {
             offset,
             texel_bytes: 4,
             patch: Vec::new(),
+            decode: None,
         }
     }
 

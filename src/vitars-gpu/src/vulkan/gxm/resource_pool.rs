@@ -489,6 +489,21 @@ pub(super) fn scene_needs(
         .collect();
     let patch_sets = patch_groups.len() as u32;
     let patch_storage = patch_sets * 2;
+    // Guest decodes bind the scratch as one storage
+    // buffer a set, beside the patches' sets.
+    let decode_sets = planned
+        .textures
+        .iter()
+        .filter(|texture| {
+            matches!(
+                &texture.colour_sample,
+                Some(ColourSamplePlan::Byte {
+                    decode: Some(_),
+                    ..
+                })
+            )
+        })
+        .count() as u32;
     let patch_images: u32 = patch_groups
         .iter()
         .map(|patch| {
@@ -555,11 +570,11 @@ pub(super) fn scene_needs(
             // and deduplicated; conversions and the seed
             // add their sampled images here.
             let mut descriptors = set_plan.descriptors;
-            descriptors[1] += patch_storage;
+            descriptors[1] += patch_storage + decode_sets;
             descriptors[2] += convert_images + seed_sets + patch_images;
             descriptors
         },
-        sets: (set_plan.sets + convert_count + seed_sets + patch_sets).max(1),
+        sets: (set_plan.sets + convert_count + seed_sets + patch_sets + decode_sets).max(1),
     }
 }
 

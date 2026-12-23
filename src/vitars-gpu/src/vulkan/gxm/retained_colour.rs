@@ -214,6 +214,30 @@ pub(super) struct ColourConvertSpec {
 /// own texels, so its rows land where they sit in guest
 /// memory), and how many of its rows the descriptor's byte
 /// space can touch.
+/// One descriptor spelling no image format spells
+/// whole, decoded per texel from the guest byte space
+/// the byte view's copies land in scratch: the base
+/// format and its normalised selector, the two fields
+/// that change the generated decode shader, so
+/// spellings it spells identically share one cached
+/// pipeline. The row shape rides push constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct GuestDecodeSpec {
+    pub(super) base_format: u32,
+    pub(super) selector: u32,
+}
+
+impl GuestDecodeSpec {
+    /// Whether the decode writes half texels: a wide
+    /// descriptor's lanes whole, or the four-half
+    /// identity spelling. Every other spelling writes
+    /// the byte image the CPU reconstruction uploads,
+    /// gamma sampled through its sRGB view.
+    pub(super) fn float_output(self) -> bool {
+        super::target_sample::descriptor_is_wide(self.base_format) || self.base_format == 0x1b
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct ByteCopy {
     pub(super) source: ColourRef,
@@ -253,6 +277,14 @@ pub(super) enum ConvertBind {
         /// after the copies land; empty where the colour
         /// overlay alone spells the descriptor.
         patch: Vec<PlanePatchGroup>,
+        /// A decode pass over the scratch instead of
+        /// the buffer-to-image upload: the descriptor
+        /// spelling no image format spells whole, its
+        /// guest bytes decoded per texel exactly as
+        /// the CPU reconstruction decodes them.
+        /// `None` is the plain byte view, sampled
+        /// through `components` routing.
+        decode: Option<GuestDecodeSpec>,
     },
 }
 
@@ -310,6 +342,17 @@ pub(super) struct ConvertSupport {
     /// missing it keeps the F32 reconstruction and
     /// the rest whole.
     pub(super) byte_float32: bool,
+    /// The guest decode pass can attach and sample
+    /// its byte and half images, sample the gamma
+    /// sRGB view, and bind the scratch as a fragment
+    /// storage buffer; judged apart from `byte`, so
+    /// a device missing it keeps the reconstruction
+    /// for the spellings no image format spells.
+    pub(super) byte_decode: bool,
+    /// The storage range one decode binding may name:
+    /// a descriptor byte space past it keeps the CPU
+    /// reconstruction whole.
+    pub(super) byte_decode_range: u64,
 }
 
 pub(super) fn convert_support(device: &Device) -> ConvertSupport {
@@ -379,6 +422,20 @@ pub(super) fn convert_support(device: &Device) -> ConvertSupport {
                 | vk::FormatFeatureFlags::TRANSFER_DST
                 | vk::FormatFeatureFlags::TRANSFER_SRC,
         ),
+        byte_decode: unorm.contains(sampled_linear | vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+            && srgb.contains(sampled_linear)
+            && features(vk::Format::R16G16B16A16_SFLOAT)
+                .contains(sampled_linear | vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+            && device
+                .image_format_properties(
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    vk::ImageCreateFlags::MUTABLE_FORMAT,
+                )
+                .is_some()
+            && device.limits().max_per_stage_descriptor_storage_buffers >= 1
+            && device.limits().max_push_constants_size >= 16,
+        byte_decode_range: u64::from(device.limits().max_storage_buffer_range),
     }
 }
 

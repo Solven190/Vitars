@@ -457,11 +457,22 @@ fn colour_decode_float_wgsl(spec: ColourConvertSpec) -> String {
             [
                 "max(f32(bitcast<i32>(w16 << 16u) >> 16u) / 32767.0, -1.0)",
                 "max(f32(bitcast<i32>(w32 & 0xffff0000u) >> 16u) / 32767.0, -1.0)",
-                // An 8-byte descriptor never converts -
-                // no surface texel spells its width - so
-                // the high lanes are never read here.
-                "0.0",
-                "0.0",
+                // The high lanes an 8-byte descriptor
+                // carries: the conversion shader reads
+                // zeroes there, the guest decode the
+                // scratch's second word.
+                "max(f32(bitcast<i32>(w32hi << 16u) >> 16u) / 32767.0, -1.0)",
+                "max(f32(bitcast<i32>(w32hi & 0xffff0000u) >> 16u) / 32767.0, -1.0)",
+            ],
+            ts,
+        ),
+        // F16F16F16F16: four half lanes whole.
+        0x1b => swizzle4_f_wgsl(
+            [
+                "half_value(w16)",
+                "half_value(w32 >> 16u)",
+                "half_value(w32hi)",
+                "half_value(w32hi >> 16u)",
             ],
             ts,
         ),
@@ -645,6 +656,37 @@ fn colour_decode_wgsl(spec: ColourConvertSpec) -> String {
             ],
             ts,
         ),
+        // Four 16-bit lanes on the byte seam:
+        // U16U16U16U16 quantised, F16F16F16F16 clamped,
+        // S16S16S16S16 signed-quantised.
+        0x1b..=0x1d => {
+            let lane = |raw: &str| match spec.descriptor_base {
+                0x1b => format!("clamp_byte(half_value({raw}))"),
+                0x1c => format!("unorm16_byte({raw})"),
+                _ => format!("snorm16_byte({raw})"),
+            };
+            swizzle4_wgsl(
+                [
+                    &lane("w16"),
+                    &lane("(w32 >> 16u)"),
+                    &lane("w32hi"),
+                    &lane("(w32hi >> 16u)"),
+                ],
+                ts,
+            )
+        }
+        // Two 32-bit lanes on the byte seam: F32F32
+        // clamped, U32U32 scaled by its whole range.
+        0x1e | 0x1f => {
+            let lane = |raw: &str| {
+                if spec.descriptor_base == 0x1e {
+                    format!("clamp_byte(bitcast<f32>({raw}))")
+                } else {
+                    format!("clamp_byte(f32({raw}) / 4294967295.0)")
+                }
+            };
+            swizzle2_wgsl(&lane("w32"), &lane("w32hi"), ts)
+        }
         // Single byte lane: U8 / S8, the raw byte routed.
         0x00 | 0x01 => swizzle1_wgsl("g0", ts),
         // A spelling the eligibility gate never builds:
@@ -663,6 +705,98 @@ pub(super) fn convert_format(spec: ColourConvertSpec) -> vk::Format {
         vk::Format::R8G8B8A8_UNORM
     }
 }
+
+/// The lane helpers both conversion shaders spell:
+/// quantising, packing and decoding a guest lane
+/// exactly as the CPU tables spell it.
+const CONVERT_HELPERS: &str = r#"
+    fn clamped(v: f32) -> f32 {
+    return min(select(0.0, v, v > 0.0), 1.0);
+    }
+    fn clamp_byte(v: f32) -> u32 {
+    return u32(floor(clamped(v) * 255.0 + 0.5));
+    }
+    fn quantise(c: u32, max: u32) -> u32 {
+    return (c * max + 127u) / 255u;
+    }
+    fn signed5(c: u32) -> u32 {
+    let x = (f32(c) / 255.0 * 2.0 - 1.0) * 15.0;
+    let s = i32(sign(x) * floor(abs(x) + 0.5));
+    return u32(clamp(s, -15, 15)) & 0x1fu;
+    }
+    fn half_bits(v: f32) -> u32 {
+    return pack2x16float(vec2<f32>(v, 0.0)) & 0xffffu;
+    }
+    fn half_value(bits: u32) -> f32 {
+    return unpack2x16float(bits).x;
+    }
+    fn packed_word(v: f32, mant: u32) -> u32 {
+    if (!(v > 0.0)) { return 0u; }
+    let max_finite = (30u << mant) | ((1u << mant) - 1u);
+    let bits = bitcast<u32>(v);
+    let exp = i32((bits >> 23u) & 0xffu) - 112;
+    if (exp >= 31) { return max_finite; }
+    let frac = bits & 0x7fffffu;
+    var full: u32;
+    var shift: u32;
+    if (exp >= 1) {
+    full = (u32(exp) << 23u) | frac;
+    shift = 23u - mant;
+    } else {
+    let s = i32(23u - mant) + 1 - exp;
+    if (s >= 32) { return 0u; }
+    full = frac | 0x800000u;
+    shift = u32(s);
+    }
+    return min((full + (1u << (shift - 1u))) >> shift, max_finite);
+    }
+    fn ten_bit_value(bits: u32) -> f32 {
+    let exp = bits >> 5u;
+    let mant = bits & 0x1fu;
+    if (exp == 0u) {
+    return f32(mant) * exp2(-19.0);
+    }
+    return (1.0 + f32(mant) / 32.0) * exp2(f32(exp) - 15.0);
+    }
+    fn ten_bit_byte(bits: u32) -> u32 {
+    return clamp_byte(ten_bit_value(bits));
+    }
+    fn f11_value(bits: u32, mant: u32) -> f32 {
+    let exp = bits >> mant;
+    let frac = f32(bits & ((1u << mant) - 1u)) / f32(1u << mant);
+    if (exp == 0u) {
+    return frac * exp2(-14.0);
+    }
+    return (1.0 + frac) * exp2(f32(exp) - 15.0);
+    }
+    fn f11_byte(bits: u32, mant: u32) -> u32 {
+    return clamp_byte(f11_value(bits, mant));
+    }
+    fn se5_value(m: u32, exp: u32) -> f32 {
+    return f32(m) * exp2(f32(exp) - 24.0);
+    }
+    fn se5_byte(m: u32, exp: u32) -> u32 {
+    return clamp_byte(se5_value(m, exp));
+    }
+    fn unorm16_byte(raw: u32) -> u32 {
+    return (raw * 255u + 32767u) / 65535u;
+    }
+    fn snorm16_byte(raw: u32) -> u32 {
+    let v = bitcast<i32>(raw << 16u) >> 16u;
+    if (v <= 0) { return 0u; }
+    return (u32(v) * 255u + 16383u) / 32767u;
+    }
+    fn s5_byte(v: u32) -> u32 {
+    var s = i32(v);
+    if ((v & 0x10u) != 0u) { s -= 32; }
+    let x = clamp(f32(s) / 15.0, -1.0, 1.0) * 0.5 + 0.5;
+    return u32(floor(x * 255.0 + 0.5));
+    }
+    fn s8_byte(b: u32) -> u32 {
+    let s = bitcast<i32>(b << 24u) >> 24u;
+    return clamp_byte(f32(s) / 127.0);
+    }
+"#;
 
 /// The conversion shader for one spec: a fullscreen
 /// triangle loading each texel of the retained surface
@@ -753,92 +887,7 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
     format!(
         "@group(0) @binding(0) var src_tex: texture_2d<f32>;\n\
          {ten_table}\
-         fn clamped(v: f32) -> f32 {{\n\
-             return min(select(0.0, v, v > 0.0), 1.0);\n\
-         }}\n\
-         fn clamp_byte(v: f32) -> u32 {{\n\
-             return u32(floor(clamped(v) * 255.0 + 0.5));\n\
-         }}\n\
-         fn quantise(c: u32, max: u32) -> u32 {{\n\
-             return (c * max + 127u) / 255u;\n\
-         }}\n\
-         fn signed5(c: u32) -> u32 {{\n\
-             let x = (f32(c) / 255.0 * 2.0 - 1.0) * 15.0;\n\
-             let s = i32(sign(x) * floor(abs(x) + 0.5));\n\
-             return u32(clamp(s, -15, 15)) & 0x1fu;\n\
-         }}\n\
-         fn half_bits(v: f32) -> u32 {{\n\
-             return pack2x16float(vec2<f32>(v, 0.0)) & 0xffffu;\n\
-         }}\n\
-         fn half_value(bits: u32) -> f32 {{\n\
-             return unpack2x16float(bits).x;\n\
-         }}\n\
-         fn packed_word(v: f32, mant: u32) -> u32 {{\n\
-             if (!(v > 0.0)) {{ return 0u; }}\n\
-             let max_finite = (30u << mant) | ((1u << mant) - 1u);\n\
-             let bits = bitcast<u32>(v);\n\
-             let exp = i32((bits >> 23u) & 0xffu) - 112;\n\
-             if (exp >= 31) {{ return max_finite; }}\n\
-             let frac = bits & 0x7fffffu;\n\
-             var full: u32;\n\
-             var shift: u32;\n\
-             if (exp >= 1) {{\n\
-                 full = (u32(exp) << 23u) | frac;\n\
-                 shift = 23u - mant;\n\
-             }} else {{\n\
-                 let s = i32(23u - mant) + 1 - exp;\n\
-                 if (s >= 32) {{ return 0u; }}\n\
-                 full = frac | 0x800000u;\n\
-                 shift = u32(s);\n\
-             }}\n\
-             return min((full + (1u << (shift - 1u))) >> shift, max_finite);\n\
-         }}\n\
-         fn ten_bit_value(bits: u32) -> f32 {{\n\
-             let exp = bits >> 5u;\n\
-             let mant = bits & 0x1fu;\n\
-             if (exp == 0u) {{\n\
-                 return f32(mant) * exp2(-19.0);\n\
-             }}\n\
-             return (1.0 + f32(mant) / 32.0) * exp2(f32(exp) - 15.0);\n\
-         }}\n\
-         fn ten_bit_byte(bits: u32) -> u32 {{\n\
-             return clamp_byte(ten_bit_value(bits));\n\
-         }}\n\
-         fn f11_value(bits: u32, mant: u32) -> f32 {{\n\
-             let exp = bits >> mant;\n\
-             let frac = f32(bits & ((1u << mant) - 1u)) / f32(1u << mant);\n\
-             if (exp == 0u) {{\n\
-                 return frac * exp2(-14.0);\n\
-             }}\n\
-             return (1.0 + frac) * exp2(f32(exp) - 15.0);\n\
-         }}\n\
-         fn f11_byte(bits: u32, mant: u32) -> u32 {{\n\
-             return clamp_byte(f11_value(bits, mant));\n\
-         }}\n\
-         fn se5_value(m: u32, exp: u32) -> f32 {{\n\
-             return f32(m) * exp2(f32(exp) - 24.0);\n\
-         }}\n\
-         fn se5_byte(m: u32, exp: u32) -> u32 {{\n\
-             return clamp_byte(se5_value(m, exp));\n\
-         }}\n\
-         fn unorm16_byte(raw: u32) -> u32 {{\n\
-             return (raw * 255u + 32767u) / 65535u;\n\
-         }}\n\
-         fn snorm16_byte(raw: u32) -> u32 {{\n\
-             let v = bitcast<i32>(raw << 16u) >> 16u;\n\
-             if (v <= 0) {{ return 0u; }}\n\
-             return (u32(v) * 255u + 16383u) / 32767u;\n\
-         }}\n\
-         fn s5_byte(v: u32) -> u32 {{\n\
-             var s = i32(v);\n\
-             if ((v & 0x10u) != 0u) {{ s -= 32; }}\n\
-             let x = clamp(f32(s) / 15.0, -1.0, 1.0) * 0.5 + 0.5;\n\
-             return u32(floor(x * 255.0 + 0.5));\n\
-         }}\n\
-         fn s8_byte(b: u32) -> u32 {{\n\
-             let s = bitcast<i32>(b << 24u) >> 24u;\n\
-             return clamp_byte(f32(s) / 127.0);\n\
-         }}\n\
+         {helpers}\
          @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
              let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
              return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);\n\
@@ -855,8 +904,10 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
              {zero_pad}\
              let w16 = g0 | (g1 << 8u);\n\
              let w32 = w16 | (g2 << 16u) | (g3 << 24u);\n\
+             let w32hi = 0u;\n\
              return {decode};\n\
          }}\n",
+        helpers = CONVERT_HELPERS,
         encode = colour_encode_wgsl(spec),
         decode = if descriptor_is_wide(spec.descriptor_base) {
             colour_decode_float_wgsl(spec)
@@ -910,6 +961,175 @@ pub(super) fn colour_convert_pipeline(
     }
     let words = wgsl_to_spirv(&colour_convert_wgsl(spec))
         .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+    let (set_layout, module, layout, pipeline, render_pass) = build_convert_pipeline(
+        device,
+        pipeline_cache,
+        &words,
+        convert_format(spec),
+        vk::DescriptorType::SAMPLED_IMAGE,
+        0,
+    )?;
+    converts.push(CachedColourConvert {
+        spec,
+        set_layout,
+        module,
+        layout,
+        pipeline,
+        render_pass,
+    });
+    Ok(converts.len() - 1)
+}
+
+/// The guest decode shader for one spelling: a
+/// fullscreen triangle reading each descriptor texel's
+/// guest bytes from the scratch byte space the byte
+/// view's copies landed - at the push constants' offset
+/// and row pitch - and writing the texel the CPU
+/// reconstruction writes, half lanes whole for a wide
+/// descriptor, the quantised byte otherwise. Only the
+/// descriptor's own bytes read, so a texel at the
+/// scratch's end never names a byte past it.
+pub(super) fn guest_decode_wgsl(spec: GuestDecodeSpec) -> String {
+    let convert = ColourConvertSpec {
+        surface_base: 0,
+        colour_selector: 0,
+        descriptor_base: spec.base_format,
+        descriptor_selector: spec.selector,
+        float_source: false,
+        src_offset: (0, 0),
+        byte_map: [0; 4],
+    };
+    let bytes = descriptor_bytes(spec.base_format).unwrap_or(4);
+    let mut guest = String::new();
+    for i in 0..8 {
+        if i < bytes {
+            guest.push_str(&format!("let g{i} = guest_byte(at + {i}u);\n"));
+        } else {
+            guest.push_str(&format!("let g{i} = 0u;\n"));
+        }
+    }
+    format!(
+        "struct Push {{ offset: u32, row_bytes: u32, texel_bytes: u32, pad: u32 }}\n\
+         var<immediate> push: Push;\n\
+         @group(0) @binding(0) var<storage, read> guest: array<u32>;\n\
+         {helpers}\
+         fn guest_byte(at: u32) -> u32 {{\n\
+             return (guest[at >> 2u] >> ((at & 3u) * 8u)) & 0xffu;\n\
+         }}\n\
+         @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
+             let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));\n\
+             return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);\n\
+         }}\n\
+         @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{\n\
+             let at = push.offset + u32(pos.y) * push.row_bytes\n\
+                 + u32(pos.x) * push.texel_bytes;\n\
+             {guest}\
+             let w16 = g0 | (g1 << 8u);\n\
+             let w32 = w16 | (g2 << 16u) | (g3 << 24u);\n\
+             let w32hi = g4 | (g5 << 8u) | (g6 << 16u) | (g7 << 24u);\n\
+             return {decode};\n\
+         }}\n",
+        helpers = CONVERT_HELPERS,
+        decode = if spec.float_output() {
+            colour_decode_float_wgsl(convert)
+        } else {
+            format!("vec4<f32>({}) / 255.0", colour_decode_wgsl(convert))
+        },
+    )
+}
+
+/// The image format a guest decode writes: half texels
+/// where the descriptor's lanes are float, the byte
+/// image otherwise - the reconstruction's own upload
+/// spelling, gamma through its sRGB view.
+pub(super) fn guest_decode_format(spec: GuestDecodeSpec) -> vk::Format {
+    if spec.float_output() {
+        vk::Format::R16G16B16A16_SFLOAT
+    } else {
+        vk::Format::R8G8B8A8_UNORM
+    }
+}
+
+impl GxmSceneRenderer {
+    /// The cached guest decode pipeline for `spec`,
+    /// creating it on a miss, as
+    /// [`Self::colour_convert`] spells it.
+    pub(super) fn guest_decode(
+        &mut self,
+        device: &Device,
+        spec: GuestDecodeSpec,
+    ) -> PlanResult<usize> {
+        let held = self.state.guest_decodes.len();
+        let index = guest_decode_pipeline(
+            &mut self.state.guest_decodes,
+            self.state.pipeline_cache,
+            device,
+            spec,
+        )?;
+        if self.state.guest_decodes.len() > held {
+            self.state.pipelines_created += 1;
+        }
+        Ok(index)
+    }
+}
+
+/// The cached guest decode pipeline for `spec` in
+/// `decodes`, creating it on a miss; creation failure
+/// frees exactly what was made, and the caller at
+/// substitution keeps the CPU reconstruction.
+pub(super) fn guest_decode_pipeline(
+    decodes: &mut Vec<CachedGuestDecode>,
+    pipeline_cache: vk::PipelineCache,
+    device: &Device,
+    spec: GuestDecodeSpec,
+) -> PlanResult<usize> {
+    if let Some(index) = decodes.iter().position(|decode| decode.spec == spec) {
+        return Ok(index);
+    }
+    if decodes.len() >= 128 {
+        return refuse(IneligibleReason::ResourceLimit);
+    }
+    let words = wgsl_to_spirv(&guest_decode_wgsl(spec))
+        .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+    let (set_layout, module, layout, pipeline, render_pass) = build_convert_pipeline(
+        device,
+        pipeline_cache,
+        &words,
+        guest_decode_format(spec),
+        vk::DescriptorType::STORAGE_BUFFER,
+        16,
+    )?;
+    decodes.push(CachedGuestDecode {
+        spec,
+        set_layout,
+        module,
+        layout,
+        pipeline,
+        render_pass,
+    });
+    Ok(decodes.len() - 1)
+}
+
+/// One conversion pipeline whole - set layout, module,
+/// layout, pipeline and its single-attachment pass -
+/// from its words, the attachment format it writes,
+/// the one fragment binding it reads and its push
+/// constant bytes. Creation failure frees exactly
+/// what was made.
+fn build_convert_pipeline(
+    device: &Device,
+    pipeline_cache: vk::PipelineCache,
+    words: &[u32],
+    format: vk::Format,
+    binding: vk::DescriptorType,
+    push_bytes: u32,
+) -> PlanResult<(
+    vk::DescriptorSetLayout,
+    vk::ShaderModule,
+    vk::PipelineLayout,
+    vk::Pipeline,
+    vk::RenderPass,
+)> {
     let d = device.handle().clone();
     let mut set_layout = vk::DescriptorSetLayout::null();
     let mut module = vk::ShaderModule::null();
@@ -918,18 +1138,24 @@ pub(super) fn colour_convert_pipeline(
     let built = (|| -> PlanResult<vk::Pipeline> {
         set_layout = descriptor_layout(
             &d,
-            &[(
-                0,
-                vk::DescriptorType::SAMPLED_IMAGE,
-                vk::ShaderStageFlags::FRAGMENT,
-            )],
+            &[(0, binding, vk::ShaderStageFlags::FRAGMENT)],
         )?;
-        let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
+        let module_info = vk::ShaderModuleCreateInfo::default().code(words);
         // SAFETY: module_info and the words it borrows outlive the call.
         module =
             unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
         let set_layouts = [set_layout];
-        let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
+        let push_ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(push_bytes)];
+        let layout_info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&set_layouts)
+            .push_constant_ranges(if push_bytes == 0 {
+                &[][..]
+            } else {
+                &push_ranges[..]
+            });
         // SAFETY: layout_info and the layouts it borrows outlive the call.
         layout =
             unsafe { d.create_pipeline_layout(&layout_info, None) }.map_err(VulkanError::from)?;
@@ -941,7 +1167,7 @@ pub(super) fn colour_convert_pipeline(
         // triangle writes every texel, so the load
         // discards instead of clearing first.
         let attachments = [vk::AttachmentDescription::default()
-            .format(convert_format(spec))
+            .format(format)
             .samples(vk::SampleCountFlags::TYPE_1)
             .load_op(vk::AttachmentLoadOp::DONT_CARE)
             .store_op(vk::AttachmentStoreOp::STORE)
@@ -1050,17 +1276,7 @@ pub(super) fn colour_convert_pipeline(
         Ok(pipelines[0])
     })();
     match built {
-        Ok(pipeline) => {
-            converts.push(CachedColourConvert {
-                spec,
-                set_layout,
-                module,
-                layout,
-                pipeline,
-                render_pass,
-            });
-            Ok(converts.len() - 1)
-        }
+        Ok(pipeline) => Ok((set_layout, module, layout, pipeline, render_pass)),
         Err(error) => {
             // SAFETY: creation failed partway; nothing was
             // submitted naming these handles.

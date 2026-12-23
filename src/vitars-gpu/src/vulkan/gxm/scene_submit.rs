@@ -306,6 +306,7 @@ pub(super) struct SubmitSpares {
     convert_infos: Vec<vk::DescriptorImageInfo>,
     convert_writes: Vec<(vk::DescriptorSet, u32, usize)>,
     patch_writes: Vec<(vk::DescriptorSet, u32, vk::DescriptorType, usize)>,
+    decode_writes: Vec<(vk::DescriptorSet, usize)>,
 }
 
 /// One submitted scene whose fence has not been waited yet:
@@ -1013,26 +1014,58 @@ impl GxmSceneRenderer {
                         render_pass: self.state.colour_converts[*convert].render_pass,
                     })
                 }
-                (Some(ColourSamplePlan::Byte { components, .. }), _) => Some(ConvertedShape {
+                (
+                    Some(ColourSamplePlan::Byte {
+                        components,
+                        decode,
+                        ..
+                    }),
+                    _,
+                ) => Some(ConvertedShape {
                     width: texture.width,
                     height: texture.height,
-                    levels: texture.levels,
+                    levels: if decode.is_some() {
+                        1
+                    } else {
+                        texture.levels
+                    },
                     layers: texture.layers,
                     cube: texture.cube,
-                    format: texture.format,
+                    // A guest decode writes the
+                    // reconstruction's image whole: half
+                    // texels, or the byte image sampled
+                    // through its sRGB view under gamma.
+                    format: match decode {
+                        Some(decode) => guest_decode_format(decode.spec),
+                        None => texture.format,
+                    },
                     usage: vk::ImageUsageFlags::SAMPLED
-                        | vk::ImageUsageFlags::TRANSFER_DST
+                        | if decode.is_some() {
+                            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        } else {
+                            vk::ImageUsageFlags::TRANSFER_DST
+                        }
                         | if texture.cube {
                             vk::ImageUsageFlags::TRANSFER_SRC
+                                | if decode.is_some() {
+                                    vk::ImageUsageFlags::TRANSFER_DST
+                                } else {
+                                    vk::ImageUsageFlags::empty()
+                                }
                         } else {
                             vk::ImageUsageFlags::empty()
                         },
-                    view_kind: if *components == 0 {
-                        0
-                    } else {
-                        2 + components
+                    view_kind: match decode {
+                        Some(decode) if decode.spec.float_output() => 0,
+                        Some(_) if texture.format == vk::Format::R8G8B8A8_SRGB => 1,
+                        Some(_) => 2,
+                        None if *components == 0 => 0,
+                        None => 2 + components,
                     },
-                    render_pass: vk::RenderPass::null(),
+                    render_pass: match decode {
+                        Some(decode) => self.state.guest_decodes[decode.pipeline].render_pass,
+                        None => vk::RenderPass::null(),
+                    },
                 }),
                 (None, Some(sample)) => Some(ConvertedShape {
                     width: texture.width,
@@ -1144,6 +1177,10 @@ impl GxmSceneRenderer {
                         Some(
                             ColourSamplePlan::Shader { .. }
                                 | ColourSamplePlan::SelfWindow { .. }
+                                | ColourSamplePlan::Byte {
+                                    decode: Some(_),
+                                    ..
+                                }
                         )
                     )
             })
@@ -1167,6 +1204,12 @@ impl GxmSceneRenderer {
             ) = &texture.colour_sample
             {
                 layouts.push(self.state.colour_converts[*convert].set_layout);
+            } else if let Some(ColourSamplePlan::Byte {
+                decode: Some(decode),
+                ..
+            }) = &texture.colour_sample
+            {
+                layouts.push(self.state.guest_decodes[decode.pipeline].set_layout);
             }
         }
         for texture in &planned.textures {
@@ -1279,6 +1322,8 @@ impl GxmSceneRenderer {
         let mut convert_writes = std::mem::take(&mut spares.convert_writes);
         convert_writes.clear();
         convert_writes.reserve(convert_count * 2);
+        let mut decode_writes = std::mem::take(&mut spares.decode_writes);
+        decode_writes.clear();
         let mut next_set = set_plan.sets as usize;
         for (index, texture) in planned.textures.iter().enumerate() {
             if let Some(
@@ -1317,6 +1362,46 @@ impl GxmSceneRenderer {
                     &d,
                     &mut res.converted[converted],
                     convert.render_pass,
+                    attach_view,
+                )?;
+                convert_sets.push(Some((set, framebuffer)));
+                continue;
+            }
+            if let Some(ColourSamplePlan::Byte {
+                row_bytes,
+                offset,
+                texel_bytes,
+                decode: Some(decode),
+                ..
+            }) = &texture.colour_sample
+            {
+                // The decode binds the scratch from its
+                // start, its range the descriptor's byte
+                // space and the word its last byte names,
+                // judged at substitution against the
+                // storage range.
+                let held = &self.state.guest_decodes[decode.pipeline];
+                let set = sets[next_set];
+                next_set += 1;
+                decode_writes.push((set, buffer_infos.len()));
+                buffer_infos.push(
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(res.readback_buffer)
+                        .offset(0)
+                        .range(
+                            *offset
+                                + u64::from(texture.height.saturating_sub(1))
+                                    * u64::from(*row_bytes)
+                                + u64::from(texture.width) * u64::from(*texel_bytes)
+                                + 3,
+                        ),
+                );
+                let attach_view = attach_views[index].unwrap_or(res.textures[index].2);
+                let converted = res.converted_at[index].expect("guest decode converted");
+                let framebuffer = converted_framebuffer(
+                    &d,
+                    &mut res.converted[converted],
+                    held.render_pass,
                     attach_view,
                 )?;
                 convert_sets.push(Some((set, framebuffer)));
@@ -1506,7 +1591,10 @@ impl GxmSceneRenderer {
         let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(
             set_plan.writes as usize
                 + convert_writes.len()
-                + usize::from(seed_set.is_some()),
+                + patch_writes.len()
+                + decode_writes.len()
+                + usize::from(seed_set.is_some())
+                + usize::from(expand_set.is_some()),
         );
         let mut buffer_at = 0usize;
         for (group, sets) in set_plan.groups.iter().zip(&group_sets) {
@@ -1576,6 +1664,15 @@ impl GxmSceneRenderer {
             } else {
                 write.image_info(std::slice::from_ref(&convert_infos[*info]))
             });
+        }
+        for (set, info) in &decode_writes {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(*set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&buffer_infos[*info])),
+            );
         }
         if let Some((_, set)) = seed_set {
             writes.push(
@@ -1725,6 +1822,7 @@ impl GxmSceneRenderer {
         recycle(&mut spares.image_infos, image_infos);
         recycle(&mut spares.convert_infos, convert_infos);
         recycle(&mut spares.convert_writes, convert_writes);
+        recycle(&mut spares.decode_writes, decode_writes);
         self.state.submit_spares = spares;
         // Register the pass in the surface stores now, at
         // submission, in the order its finish used to: the
@@ -2188,17 +2286,25 @@ impl GxmSceneRenderer {
             // later scene find it where they expect. The
             // converted image is made shader-readable for
             // the pass, vertex samplers included.
-            let buffer_barrier = |src_access, dst_access| {
+            let memory_barrier = |src_stage, dst_stage, src_access, dst_access| {
                 d.cmd_pipeline_barrier(
                     command,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::TRANSFER,
+                    src_stage,
+                    dst_stage,
                     vk::DependencyFlags::empty(),
                     &[vk::MemoryBarrier::default()
                         .src_access_mask(src_access)
                         .dst_access_mask(dst_access)],
                     &[],
                     &[],
+                );
+            };
+            let buffer_barrier = |src_access, dst_access| {
+                memory_barrier(
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    src_access,
+                    dst_access,
                 );
             };
             // A cube conversion's layer 0, written whole in
@@ -2330,7 +2436,7 @@ impl GxmSceneRenderer {
             // distinct converted images and only read the
             // retained sources, so their order against each
             // other spells nothing.
-            for (((texture, (image, _, _)), _), patch_sets) in planned
+            for (((texture, (image, _, _)), convert_set), patch_sets) in planned
                 .textures
                 .iter()
                 .zip(&res.textures)
@@ -2343,6 +2449,7 @@ impl GxmSceneRenderer {
                     offset,
                     texel_bytes,
                     patch,
+                    decode,
                     ..
                 }) = &texture.colour_sample
                 else {
@@ -2359,8 +2466,13 @@ impl GxmSceneRenderer {
                 // as the descriptor image. Sources
                 // never leave their resting layout.
                 if scratch_used {
-                    buffer_barrier(
-                        vk::AccessFlags::TRANSFER_READ,
+                    // The last conversion read the scratch
+                    // by transfer or by decode fragment.
+                    memory_barrier(
+                        vk::PipelineStageFlags::TRANSFER
+                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::SHADER_READ,
                         vk::AccessFlags::TRANSFER_WRITE,
                     );
                 }
@@ -2424,10 +2536,19 @@ impl GxmSceneRenderer {
                     );
                 }
                 if patch.is_empty() {
-                    buffer_barrier(
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::AccessFlags::TRANSFER_READ,
-                    );
+                    if decode.is_some() {
+                        memory_barrier(
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::SHADER_READ,
+                        );
+                    } else {
+                        buffer_barrier(
+                            vk::AccessFlags::TRANSFER_WRITE,
+                            vk::AccessFlags::TRANSFER_READ,
+                        );
+                    }
                 } else {
                     // The mixed patch: the copies' scratch
                     // writes and the host-written entries
@@ -2505,17 +2626,127 @@ impl GxmSceneRenderer {
                             depth_aspect(source.1),
                         );
                     }
-                    d.cmd_pipeline_barrier(
+                    if decode.is_some() {
+                        memory_barrier(
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::AccessFlags::SHADER_WRITE,
+                            vk::AccessFlags::SHADER_READ,
+                        );
+                    } else {
+                        memory_barrier(
+                            vk::PipelineStageFlags::COMPUTE_SHADER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::AccessFlags::SHADER_WRITE,
+                            vk::AccessFlags::TRANSFER_READ,
+                        );
+                    }
+                }
+                if let Some(decode) = decode {
+                    // The guest decode pass: the scratch
+                    // byte space decoded per texel into
+                    // the reconstruction's image, in
+                    // place of the upload below.
+                    let Some((set, framebuffer)) = convert_set else {
+                        continue;
+                    };
+                    colour_barrier(
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        *image,
+                    );
+                    let held = &self.state.guest_decodes[decode.pipeline];
+                    let pass_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(held.render_pass)
+                        .framebuffer(*framebuffer)
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: texture.width,
+                                height: texture.height,
+                            },
+                        });
+                    d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
+                    d.cmd_bind_pipeline(
                         command,
-                        vk::PipelineStageFlags::COMPUTE_SHADER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &[vk::MemoryBarrier::default()
-                            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                            .dst_access_mask(vk::AccessFlags::TRANSFER_READ)],
-                        &[],
+                        vk::PipelineBindPoint::GRAPHICS,
+                        held.pipeline,
+                    );
+                    d.cmd_bind_descriptor_sets(
+                        command,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        held.layout,
+                        0,
+                        &[*set],
                         &[],
                     );
+                    let mut push = [0u8; 16];
+                    for (slot, value) in push.chunks_exact_mut(4).zip([
+                        u32::try_from(*offset).unwrap_or(u32::MAX),
+                        *row_bytes,
+                        *texel_bytes,
+                        0,
+                    ]) {
+                        slot.copy_from_slice(&value.to_le_bytes());
+                    }
+                    d.cmd_push_constants(
+                        command,
+                        held.layout,
+                        vk::ShaderStageFlags::FRAGMENT,
+                        0,
+                        &push,
+                    );
+                    d.cmd_set_viewport(
+                        command,
+                        0,
+                        &[vk::Viewport {
+                            x: 0.0,
+                            y: 0.0,
+                            width: texture.width as f32,
+                            height: texture.height as f32,
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        }],
+                    );
+                    d.cmd_set_scissor(
+                        command,
+                        0,
+                        &[vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: texture.width,
+                                height: texture.height,
+                            },
+                        }],
+                    );
+                    d.cmd_draw(command, 3, 1, 0, 0);
+                    d.cmd_end_render_pass(command);
+                    if texture.cube {
+                        replicate_cube(
+                            *image,
+                            texture.width,
+                            texture.height,
+                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        );
+                    } else {
+                        colour_barrier(
+                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                            vk::PipelineStageFlags::VERTEX_SHADER
+                                | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                            vk::AccessFlags::SHADER_READ,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            *image,
+                        );
+                    }
+                    continue;
                 }
                 colour_barrier(
                     vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -4052,8 +4283,12 @@ impl GxmSceneRenderer {
                     // The scratch buffer's last byte-view read
                     // orders before this write reuses it.
                     if scratch_used {
-                        buffer_barrier(
-                            vk::AccessFlags::TRANSFER_READ,
+                        memory_barrier(
+                            vk::PipelineStageFlags::TRANSFER
+                                | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::AccessFlags::TRANSFER_READ
+                                | vk::AccessFlags::SHADER_READ,
                             vk::AccessFlags::TRANSFER_WRITE,
                         );
                     }

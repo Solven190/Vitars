@@ -339,6 +339,7 @@ fn substitution_refuses_window_plane_colour_and_superseded_claims() {
             planes,
             &|_| Ok(None),
             &mut |_, _| None,
+            &mut |_| false,
             &mut SelfWindowSpecCache::default(),
         )
         .map(|_| ())
@@ -1406,7 +1407,33 @@ fn mixed_tail_chain_draws_on_device() {
     };
     // Linear and tiled writers alike: the tail is
     // the origin segment both spell the same way.
-    for zls in [0x0244_4000 | 0x4, 0x0244_4000 | 0x0001_1000 | 0x4] {
+    // The third spelling crosses alpha under gamma, so
+    // no byte view spells it: the patch lands the plane
+    // bytes in scratch and the guest decode permutes
+    // them before the sRGB view, alpha linear.
+    for (zls, sel, gamma, first, tail) in [
+        (
+            0x0244_4000 | 0x4,
+            0,
+            false,
+            [0, 255, 0, 255],
+            [0, 128, 0, 128],
+        ),
+        (
+            0x0244_4000 | 0x0001_1000 | 0x4,
+            0,
+            false,
+            [0, 255, 0, 255],
+            [0, 128, 0, 128],
+        ),
+        (
+            0x0244_4000 | 0x4,
+            2,
+            true,
+            [255, 0, 255, 0],
+            [55, 0, 55, 0],
+        ),
+    ] {
         let mut renderer = GxmSceneRenderer::new(&device);
         let mut quad = draw([0.0, 1.0, 0.0, 1.0]);
         quad.viewport = [8.0, 8.0, 2.0, -2.0, 0.5, 0.5];
@@ -1427,6 +1454,8 @@ fn mixed_tail_chain_draws_on_device() {
             tex.height = 1;
             tex.base_format = 0x0c;
             tex.texel = TexelSeam::Rgba8;
+            tex.swizzle = sel << 12;
+            tex.gamma = gamma;
             tex.rgba = Texels::ready(vec![0; 16 * 4]);
         }
         let chain = [colour, mixed_depth(zls), reader];
@@ -1436,10 +1465,10 @@ fn mixed_tail_chain_draws_on_device() {
         {
             GxmChainOutcome::Drawn(targets) => {
                 assert_eq!(targets.len(), 2, "depth-only pass returns no entry");
-                assert_eq!(texel(&targets[1].rgba, 1, 0), [0, 255, 0, 255]);
+                assert_eq!(texel(&targets[1].rgba, 1, 0), first);
                 // The reader's last pixel: the plane tail,
                 // two 0x8000 samples as bytes.
-                assert_eq!(texel(&targets[1].rgba, 7, 0), [0, 128, 0, 128]);
+                assert_eq!(texel(&targets[1].rgba, 7, 0), tail);
             }
             GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
                 eprintln!("depth format cannot transfer on this host - skipping");
@@ -1466,7 +1495,31 @@ fn mixed_tail_converts_and_patches_on_gpu() {
     let Some(device) = open_device() else {
         return;
     };
-    for zls in [0x0244_4000 | 0x4, 0x0244_4000 | 0x0001_1000 | 0x4] {
+    // As the device chain above: linear, tiled, and
+    // the gamma alpha-crossing decode over the patch.
+    for (zls, sel, gamma, first, tail) in [
+        (
+            0x0244_4000 | 0x4,
+            0,
+            false,
+            [0, 255, 0, 255],
+            [0, 128, 0, 128],
+        ),
+        (
+            0x0244_4000 | 0x0001_1000 | 0x4,
+            0,
+            false,
+            [0, 255, 0, 255],
+            [0, 128, 0, 128],
+        ),
+        (
+            0x0244_4000 | 0x4,
+            2,
+            true,
+            [255, 0, 255, 0],
+            [55, 0, 55, 0],
+        ),
+    ] {
         let mut renderer = GxmSceneRenderer::new(&device);
         let mut quad = draw([0.0, 1.0, 0.0, 1.0]);
         quad.viewport = [8.0, 8.0, 2.0, -2.0, 0.5, 0.5];
@@ -1487,6 +1540,8 @@ fn mixed_tail_converts_and_patches_on_gpu() {
             tex.height = 1;
             tex.base_format = 0x0c;
             tex.texel = TexelSeam::Rgba8;
+            tex.swizzle = sel << 12;
+            tex.gamma = gamma;
             tex.rgba = Texels::ready(vec![0; 16 * 4]);
         }
         let chain = [colour, mixed_depth(zls), reader];
@@ -1496,8 +1551,8 @@ fn mixed_tail_converts_and_patches_on_gpu() {
                 .expect("mixed tail chain")
             {
                 GxmChainOutcome::Drawn(targets) => {
-                    assert_eq!(texel(&targets[1].rgba, 1, 0), [0, 255, 0, 255]);
-                    assert_eq!(texel(&targets[1].rgba, 7, 0), [0, 128, 0, 128]);
+                    assert_eq!(texel(&targets[1].rgba, 1, 0), first);
+                    assert_eq!(texel(&targets[1].rgba, 7, 0), tail);
                 }
                 GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
                     eprintln!("depth format cannot transfer on this host - skipping");
@@ -1732,8 +1787,9 @@ fn plane_patch_groups_cover_stencil_s8d24_and_the_whole_cap() {
 /// the byte view copies the guest bytes into an R8/RG8
 /// image whose view routes the lanes, signed lanes
 /// through SNORM, with no materialisation and no CPU
-/// reconstruction. A gamma narrow descriptor keeps the
-/// CPU reconstruction, pixels exact either way.
+/// reconstruction. A gamma narrow descriptor has no
+/// narrow sRGB image to route through and decodes
+/// from the guest bytes instead, alpha linear.
 #[test]
 fn narrow_byte_descriptors_convert_on_gpu() {
     let _knob = knob_read_lock();
@@ -1755,8 +1811,8 @@ fn narrow_byte_descriptors_convert_on_gpu() {
         &[(usize, [u8; 4])],
     )] = &[
         // U8 under gamma, selector 5: no narrow sRGB
-        // spelling, so the CPU reconstruction answers
-        // and the lane still decodes sRGB.
+        // spelling, so the guest decode answers and
+        // the lane still decodes sRGB.
         (
             [0.5, 0.0, 0.0, 1.0],
             0x00,
@@ -1766,11 +1822,12 @@ fn narrow_byte_descriptors_convert_on_gpu() {
             2,
             16,
             true,
-            false,
+            true,
             &[(0, [55, 55, 55, 255])],
         ),
         // U8 under gamma, selector 3: alpha is the lane
-        // itself and stays raw under the reconstruction.
+        // itself and stays raw, as the reconstruction
+        // spells it.
         (
             [0.5, 0.0, 0.0, 1.0],
             0x00,
@@ -1780,10 +1837,11 @@ fn narrow_byte_descriptors_convert_on_gpu() {
             2,
             16,
             true,
-            false,
+            true,
             &[(0, [55, 55, 55, 128])],
         ),
-        // S8 under gamma: no sRGB spelling, CPU answers.
+        // S8 under gamma: no sRGB spelling, the decode
+        // answers.
         (
             [0.5, 0.0, 0.0, 1.0],
             0x01,
@@ -1793,7 +1851,7 @@ fn narrow_byte_descriptors_convert_on_gpu() {
             2,
             16,
             true,
-            false,
+            true,
             &[(0, [0, 0, 0, 255])],
         ),
     ];
@@ -1880,9 +1938,10 @@ fn narrow_byte_descriptors_convert_on_gpu() {
 /// copies the guest words into an R16/RG16/RGBA16 SNORM or
 /// SFLOAT image whose view routes the lanes, with no
 /// materialisation and no CPU reconstruction. Gamma and
-/// the unsigned word spelling keep the CPU reconstruction:
-/// gamma is a byte spelling, and U16's established seam
-/// quantises to a byte the UNORM image would not.
+/// the unsigned word spelling decode from the guest
+/// bytes: gamma is a byte spelling, and U16's
+/// established seam quantises to a byte the UNORM
+/// image would not.
 #[test]
 fn word_lane_descriptors_convert_on_gpu() {
     let _knob = knob_read_lock();
@@ -1955,27 +2014,26 @@ fn word_lane_descriptors_convert_on_gpu() {
             true,
             [[64, 0, 0, 128], [64, 0, 0, 128]],
         ),
-        // F16F16 under gamma keeps the reconstruction,
-        // pixels exact either way.
+        // F16F16 under gamma decodes, pixels exact.
         (
             0x11,
             TexelSeam::Rgba16Float,
             2,
             4,
             true,
-            false,
+            true,
             [[128, 128, 128, 64], [0, 0, 0, 0]],
         ),
-        // U16 keeps the reconstruction: its byte seam
-        // quantises 0x3800 to 56, where an R16 UNORM
-        // image would sample the whole 16-bit lane.
+        // U16 decodes: its byte seam quantises 0x3800
+        // to 56, where an R16 UNORM image would sample
+        // the whole 16-bit lane.
         (
             0x09,
             TexelSeam::Rgba8,
             5,
             8,
             false,
-            false,
+            true,
             [[56, 56, 56, 255], [0, 0, 0, 255]],
         ),
     ];
@@ -2067,8 +2125,9 @@ fn word_lane_descriptors_convert_on_gpu() {
 /// float image whose view routes the lane under
 /// SWIZZLE1, with no materialisation and no CPU
 /// reconstruction. Gamma and the magnitude spelling
-/// keep the reconstruction: gamma is a byte spelling,
-/// and no image format takes a lane's magnitude.
+/// decode from the guest bytes: gamma is a byte
+/// spelling, and no image format takes a lane's
+/// magnitude.
 #[test]
 fn float32_descriptors_convert_on_gpu() {
     let _knob = knob_read_lock();
@@ -2117,25 +2176,24 @@ fn float32_descriptors_convert_on_gpu() {
             true,
             [[0, 0, 0, 128], [0, 0, 0, 0]],
         ),
-        // F32 under gamma keeps the reconstruction,
-        // pixels exact either way.
+        // F32 under gamma decodes, pixels exact.
         (
             [0.0, 0.0, 0.0, 63.0 / 255.0],
             0x12,
             5,
             true,
-            false,
+            true,
             [[128, 128, 128, 255], [0, 0, 0, 255]],
         ),
-        // F32M keeps the reconstruction: the magnitude
-        // of -0.5, where an R32 image would sample the
-        // signed lane whole.
+        // F32M decodes: the magnitude of -0.5, where
+        // an R32 image would sample the signed lane
+        // whole.
         (
             [0.0, 0.0, 0.0, 191.0 / 255.0],
             0x13,
             5,
             false,
-            false,
+            true,
             [[128, 128, 128, 255], [0, 0, 0, 255]],
         ),
     ];
@@ -2211,6 +2269,246 @@ fn float32_descriptors_convert_on_gpu() {
             }
         }
     }
+}
+
+/// Descriptors no image format spells whole over a
+/// raw64 surface: gamma narrow lanes (whose alpha the
+/// sRGB view must not decode), three-lane, the unsigned
+/// and signed words, the magnitude float and the
+/// packed-float words (whose all-ones exponent the
+/// established decode spells finite, where their image
+/// formats spell infinity or NaN). The byte view's
+/// copies land the guest byte space in scratch and a
+/// decode pass replays the CPU decode per texel, so
+/// none of them materialises or reconstructs on the
+/// CPU, and the pixels are the reconstruction's exact.
+#[test]
+fn guest_decode_descriptors_convert_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    // (writer colour, base, seam, selector, width,
+    // gamma, expected reader texels at x 0 and x 2). The
+    // colour fragment packs U8, so the writer colour's
+    // bytes are the first four guest bytes a raw64 texel
+    // and the last four are zero; the row is two texels.
+    let plain = [10.0 / 255.0, 56.0 / 255.0, 100.0 / 255.0, 52.0 / 255.0];
+    let cases: &[([f32; 4], u32, TexelSeam, u32, u32, bool, [[u8; 4]; 2])] = &[
+        // U8 under gamma, SWIZZLE1 selector 6: the lane
+        // lands in alpha, which the sRGB view leaves
+        // linear - 10, not the decoded 1 a narrow sRGB
+        // image routed to alpha would spell.
+        (plain, 0x00, TexelSeam::Rgba8, 6, 8, true, [[0, 0, 0, 10], [0, 0, 0, 100]]),
+        // U8U8 under gamma, selector 2: [r, r, r, g]
+        // decoded as bytes first, so alpha stays the
+        // raw 56 and the colour lanes decode 10 to 1.
+        (plain, 0x07, TexelSeam::Rgba8, 2, 8, true, [[1, 1, 1, 56], [0, 0, 0, 0]]),
+        // U8U8U8, selector 1 swaps the outer lanes.
+        (plain, 0x98, TexelSeam::Rgba8, 1, 4, false, [[100, 56, 10, 255], [0, 0, 52, 255]]),
+        // S8S8S8 on the half seam, selector 0: signed
+        // lanes keep their scale, opaque.
+        (
+            plain,
+            0x99,
+            TexelSeam::Rgba16Float,
+            0,
+            4,
+            false,
+            [[20, 112, 201, 255], [104, 0, 0, 255]],
+        ),
+        // U16, selector 5: the byte seam quantises the
+        // lane to 56, as every other path spells it.
+        (plain, 0x09, TexelSeam::Rgba8, 5, 8, false, [[56, 56, 56, 255], [0, 0, 0, 255]]),
+        // U16U16U16U16, selector 1 swaps the outer
+        // quantised lanes; the reader's second named
+        // texel is the same first texel at this width.
+        (plain, 0x1c, TexelSeam::Rgba8, 1, 2, false, [[0, 52, 56, 0], [0, 52, 56, 0]]),
+        // U32 and S32, selector 5: the one word scaled
+        // by its whole range, quantised or half-held.
+        (plain, 0x17, TexelSeam::Rgba8, 5, 4, false, [[52, 52, 52, 255], [0, 0, 0, 255]]),
+        (
+            plain,
+            0x18,
+            TexelSeam::Rgba16Float,
+            5,
+            4,
+            false,
+            [[104, 104, 104, 255], [0, 0, 0, 255]],
+        ),
+        // F32M: the magnitude of -0.5.
+        (
+            [0.0, 0.0, 0.0, 191.0 / 255.0],
+            0x13,
+            TexelSeam::Rgba16Float,
+            5,
+            4,
+            false,
+            [[128, 128, 128, 255], [0, 0, 0, 255]],
+        ),
+        // F11F11F10 and SE5M9M9M9 over an all-ones word:
+        // exponent 31 spells a large finite lane in the
+        // established decode, saturating the half seam,
+        // where the packed image formats spell NaN.
+        (
+            [1.0, 1.0, 1.0, 1.0],
+            0x1a,
+            TexelSeam::Rgba16Float,
+            0,
+            4,
+            false,
+            [[255, 255, 255, 255], [0, 0, 0, 255]],
+        ),
+        (
+            [1.0, 1.0, 1.0, 1.0],
+            0x19,
+            TexelSeam::Rgba16Float,
+            0,
+            4,
+            false,
+            [[255, 255, 255, 255], [0, 0, 0, 255]],
+        ),
+    ];
+    for &(colour, base, seam, sel, width, gamma, expected) in cases {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let mut quad = draw(colour);
+        quad.viewport = [1.0, 1.0, 2.0, -2.0, 0.5, 0.5];
+        quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+        let mut writer = scene(vec![quad]);
+        {
+            let target = writer.target.as_mut().expect("target");
+            target.data_addr = 0x1000;
+            target.width = 2;
+            target.height = 4;
+            target.stride_px = 2;
+            target.format = 0x0100_0000;
+        }
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        bound.viewport = [4.0, 4.0, 2.0, -2.0, 0.5, 0.5];
+        bound.gxp.as_mut().expect("gxp").viewport = bound.viewport;
+        {
+            let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+            tex.data_addr = 0x1000;
+            tex.width = width;
+            tex.height = 4;
+            tex.base_format = base;
+            tex.texel = seam;
+            tex.swizzle = sel << 12;
+            tex.row_bytes = 16;
+            tex.gamma = gamma;
+            tex.guest_bytes_unwritten = true;
+            let seam_bytes = match seam {
+                TexelSeam::Rgba16Float => 8,
+                _ => 4,
+            };
+            tex.rgba = Texels::ready(vec![0; (width * 4) as usize * seam_bytes]);
+        }
+        let mut reader = scene(vec![bound]);
+        reader.target.as_mut().expect("target").data_addr = 0x3000;
+        let chain = [writer, reader];
+        for round in 0..2 {
+            let targets = chain_drawn(
+                renderer
+                    .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+                    .expect("guest decode descriptor chain"),
+            );
+            for (x, pixel) in [(0usize, expected[0]), (2, expected[1])] {
+                assert_eq!(
+                    texel(&targets[1].rgba, x, 0),
+                    pixel,
+                    "base {base:#x} selector {sel} gamma {gamma} round {round} x {x}"
+                );
+            }
+            let timing = &renderer.chain_timing;
+            assert_eq!(
+                timing.cpu_distinct, 0,
+                "base {base:#x} round {round}: CPU reconstruction ran"
+            );
+            assert_eq!(
+                timing.materialisations, 0,
+                "base {base:#x} round {round}: colour materialised"
+            );
+            assert!(
+                timing.byte_conversions >= 1,
+                "base {base:#x} round {round}: no byte conversion"
+            );
+        }
+    }
+}
+
+/// A three-lane descriptor at the phone shape's size:
+/// a 720x408 raw64 surface read as a 1920x408 U8U8U8
+/// descriptor at its pitch, so the CPU reconstruction
+/// and its upload price against the GPU guest decode
+/// on the same workload.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_guest_decode_descriptor_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut quad = draw([0.5, 0.25, 0.0, 1.0]);
+    quad.viewport = [360.0, 204.0, 2.0, -2.0, 0.5, 0.5];
+    quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+    let mut colour = scene(vec![quad]);
+    {
+        let target = colour.target.as_mut().expect("target");
+        target.data_addr = 0x10_0000;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+        target.format = 0x1100_0000;
+    }
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    bound.viewport = [4.0, 4.0, 2.0, -2.0, 0.5, 0.5];
+    bound.gxp.as_mut().expect("gxp").viewport = bound.viewport;
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x10_0000;
+        tex.width = 1920;
+        tex.height = 408;
+        tex.base_format = 0x98;
+        tex.texel = TexelSeam::Rgba8;
+        tex.swizzle = 0;
+        tex.row_bytes = 5760;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0; 1920 * 408 * 4]);
+    }
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x40_0000;
+    let chain = [colour, reader];
+    let rounds = 30;
+    let mut started = std::time::Instant::now();
+    for round in 0..rounds + 3 {
+        match renderer
+            .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+            .expect("bench chain")
+        {
+            GxmChainOutcome::Drawn(_) => {}
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("bench chain refused: {}", reason.as_str())
+            }
+        }
+        if round == 2 {
+            started = std::time::Instant::now();
+        }
+    }
+    let timing = &renderer.chain_timing;
+    eprintln!(
+        "bench_guest_decode_descriptor_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
+         cpu_distinct {}, materialisations {}, byte_conversions {}, \
+         tex_misses {}, tex_upload_kb {}",
+        rounds,
+        started.elapsed().as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1000.0 / rounds as f64,
+        timing.cpu_distinct,
+        timing.materialisations,
+        timing.byte_conversions,
+        timing.texture_misses,
+        timing.texture_upload_bytes / 1024
+    );
 }
 
 /// A single-float descriptor at the phone shape's
@@ -2421,6 +2719,19 @@ fn square_descriptors_convert_on_gpu() {
             true,
             Some([0.0, 1.0, 0.0]),
             [0, 0, 55, 255],
+        ),
+        // Guest decode under gamma with an alpha-crossing
+        // selector on a cube sampler: the bytes permute
+        // before the sRGB view decodes, alpha linear,
+        // replicated over the cube layers whole.
+        (
+            0,
+            [0.5, 0.0, 0.0, 1.0],
+            0x0c,
+            2,
+            true,
+            Some([0.0, 1.0, 0.0]),
+            [255, 0, 0, 128],
         ),
         // Single-float byte view on a cube sampler: the
         // writer bytes spell one F32 word of 0.5 a
@@ -2903,6 +3214,7 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
             &[],
             &|_| Ok(None),
             &mut |_, _| None,
+            &mut |_| false,
             &mut SelfWindowSpecCache::default(),
         )
         .expect("window sample");
@@ -2992,6 +3304,8 @@ fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
             byte_word_snorm: false,
             byte_word_float: false,
             byte_float32: false,
+            byte_decode: false,
+            byte_decode_range: 0,
         },
         &[],
         &|_| Ok(None),
@@ -3127,6 +3441,8 @@ fn logged_byte_view_overlay_converts_on_the_gpu() {
             byte_word_snorm: true,
             byte_word_float: true,
             byte_float32: true,
+            byte_decode: false,
+            byte_decode_range: 0,
         },
         &[],
         &|_| Ok(None),
@@ -3216,6 +3532,8 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
         byte_word_snorm: true,
         byte_word_float: true,
         byte_float32: true,
+        byte_decode: false,
+        byte_decode_range: 0,
     };
     // The logged offset view spelled S8S8S8S8: the
     // copied byte space samples as SNORM, the signed

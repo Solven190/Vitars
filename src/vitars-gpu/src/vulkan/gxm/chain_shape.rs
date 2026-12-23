@@ -1561,6 +1561,7 @@ fn convert_bind(
     claiming: Option<usize>,
     support: ConvertSupport,
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
+    decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
 ) -> Option<ConvertBind> {
     if support.shader
         && (!descriptor_is_wide(texture.base_format) || support.float_shader)
@@ -1621,10 +1622,42 @@ fn convert_bind(
     if support.byte
         && byte_view_supported(texture, support)
         && let Some(parts) = byte_view_parts(texture, surfaces)
+        && let Some(bind) = byte_bind(texture, gpus, parts, Vec::new(), None)
     {
-        return byte_bind(texture, gpus, parts, Vec::new());
+        return Some(bind);
+    }
+    // No image format spells the descriptor whole, or
+    // this device cannot sample the one that does: the
+    // guest decode pass replays the reconstruction's
+    // decode over the same copies, probed here where
+    // the CPU overlay can still answer.
+    if support.byte
+        && support.byte_decode
+        && let Some(spec) = guest_decode_spec(texture)
+        && let Some(parts) = guest_decode_parts(texture, surfaces)
+        && decode_range_fits(texture, &parts, support)
+        && decode_ready(spec)
+    {
+        return byte_bind(texture, gpus, parts, Vec::new(), Some(spec));
     }
     None
+}
+
+/// Whether the descriptor's byte space in scratch -
+/// offset, pitched rows, tight last row, and the word
+/// its last byte names - fits the storage range one
+/// decode binding may name and the push constants'
+/// offset arithmetic.
+fn decode_range_fits(
+    texture: &GxmTexture,
+    parts: &(Vec<ByteViewPart>, u32, u64, u32),
+    support: ConvertSupport,
+) -> bool {
+    let end = parts.2 as u128
+        + u128::from(texture.height.saturating_sub(1)) * u128::from(texture.row_bytes)
+        + u128::from(texture.width) * u128::from(parts.3)
+        + 3;
+    end <= u128::from(support.byte_decode_range.min(u64::from(u32::MAX)))
 }
 
 /// Whether the device carries the image format this
@@ -1653,6 +1686,7 @@ fn byte_bind(
     gpus: &[Option<ColourRef>],
     (parts, components, offset, texel_bytes): (Vec<ByteViewPart>, u32, u64, u32),
     patch: Vec<PlanePatchGroup>,
+    decode: Option<GuestDecodeSpec>,
 ) -> Option<ConvertBind> {
     let mut copies = Vec::with_capacity(parts.len());
     for part in parts {
@@ -1664,24 +1698,39 @@ fn byte_bind(
             shift: part.shift,
         });
     }
-    let format = match texture.base_format {
-        0x00 => vk::Format::R8_UNORM,
-        0x01 => vk::Format::R8_SNORM,
-        0x07 => vk::Format::R8G8_UNORM,
-        0x08 => vk::Format::R8G8_SNORM,
-        0x0d => vk::Format::R8G8B8A8_SNORM,
-        0x0a => vk::Format::R16_SNORM,
-        0x0b => vk::Format::R16_SFLOAT,
-        0x10 => vk::Format::R16G16_SNORM,
-        0x11 => vk::Format::R16G16_SFLOAT,
-        0x1d => vk::Format::R16G16B16A16_SNORM,
-        0x12 => vk::Format::R32_SFLOAT,
-        _ => match texture.texel {
-            TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
-            TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
-            _ if texture.gamma => vk::Format::R8G8B8A8_SRGB,
-            _ => vk::Format::R8G8B8A8_UNORM,
-        },
+    // A decode writes the reconstruction's image: half
+    // texels for a float spelling, the byte image
+    // sampled through its sRGB view under gamma. The
+    // plain byte view samples the guest lanes' own
+    // image format through its routing.
+    let format = if let Some(spec) = decode {
+        if spec.float_output() {
+            vk::Format::R16G16B16A16_SFLOAT
+        } else if texture.gamma {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        }
+    } else {
+        match texture.base_format {
+            0x00 => vk::Format::R8_UNORM,
+            0x01 => vk::Format::R8_SNORM,
+            0x07 => vk::Format::R8G8_UNORM,
+            0x08 => vk::Format::R8G8_SNORM,
+            0x0d => vk::Format::R8G8B8A8_SNORM,
+            0x0a => vk::Format::R16_SNORM,
+            0x0b => vk::Format::R16_SFLOAT,
+            0x10 => vk::Format::R16G16_SNORM,
+            0x11 => vk::Format::R16G16_SFLOAT,
+            0x1d => vk::Format::R16G16B16A16_SNORM,
+            0x12 => vk::Format::R32_SFLOAT,
+            _ => match texture.texel {
+                TexelSeam::Rgba16Float => vk::Format::R16G16B16A16_SFLOAT,
+                TexelSeam::Rg32Float => vk::Format::R32G32_SFLOAT,
+                _ if texture.gamma => vk::Format::R8G8B8A8_SRGB,
+                _ => vk::Format::R8G8B8A8_UNORM,
+            },
+        }
     };
     Some(ConvertBind::Byte {
         copies,
@@ -1691,6 +1740,7 @@ fn byte_bind(
         texel_bytes,
         format,
         patch,
+        decode,
     })
 }
 
@@ -1709,8 +1759,9 @@ fn mixed_byte_bind(
     plan: &MixedPlan,
     support: ConvertSupport,
     plane_source: &mut dyn FnMut(&PlaneWriter, bool) -> Option<PlaneSource>,
+    decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
 ) -> Option<ConvertBind> {
-    if !support.byte || !byte_view_supported(texture, support) {
+    if !support.byte {
         return None;
     }
     let desc_tight = texture.width as usize * descriptor_bytes(texture.base_format)?;
@@ -1730,9 +1781,25 @@ fn mixed_byte_bind(
             (start, start + len as u128)
         })
         .collect();
-    let parts = byte_view_parts_mixed(texture, surfaces, &injected)?;
-    let patch = plane_patch_groups(texture, plan, parts.2, plane_source)?;
-    byte_bind(texture, gpus, parts, patch)
+    if byte_view_supported(texture, support)
+        && let Some(parts) = byte_view_parts_mixed(texture, surfaces, &injected)
+        && let Some(patch) = plane_patch_groups(texture, plan, parts.2, plane_source)
+        && let Some(bind) = byte_bind(texture, gpus, parts, patch, None)
+    {
+        return Some(bind);
+    }
+    // The mixed spelling no image format spells whole
+    // decodes over the patched scratch the same way.
+    if support.byte_decode
+        && let Some(spec) = guest_decode_spec(texture)
+        && let Some(parts) = guest_decode_parts_mixed(texture, surfaces, &injected)
+        && decode_range_fits(texture, &parts, support)
+        && decode_ready(spec)
+        && let Some(patch) = plane_patch_groups(texture, plan, parts.2, plane_source)
+    {
+        return byte_bind(texture, gpus, parts, patch, Some(spec));
+    }
+    None
 }
 
 /// One materialisation's shape in the log, once per
@@ -1762,7 +1829,7 @@ fn note_materialisation(
         .collect();
     note_once_keyed(
         format!(
-            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} surfaces [{}]",
+            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} surfaces [{}]",
             offset,
             texture_shape_key(texture),
             selector(texture),
@@ -1773,6 +1840,7 @@ fn note_materialisation(
             support.byte_word_snorm,
             support.byte_word_float,
             support.byte_float32,
+            support.byte_decode,
             key_surfaces.join(" ")
         ),
         || {
@@ -1792,7 +1860,7 @@ fn note_materialisation(
                 })
                 .collect();
             format!(
-                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} surfaces [{}]",
+                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} surfaces [{}]",
                 texture.data_addr,
                 offset,
                 texture.width,
@@ -1812,6 +1880,7 @@ fn note_materialisation(
                 support.byte_word_snorm,
                 support.byte_word_float,
                 support.byte_float32,
+                support.byte_decode,
                 surfaces.join(" ")
             )
         },
@@ -1862,6 +1931,7 @@ pub(super) fn substitute_rendered<'a>(
         &[],
         plane_bytes,
         &mut |_, _| None,
+        &mut |_| false,
         &mut SelfWindowSpecCache::default(),
     )
     .map(|(scene, direct, _)| (scene, direct))
@@ -1881,6 +1951,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     earlier_planes: &[EarlierPlane],
     plane_bytes: &dyn Fn(&PlaneRequest<'_>) -> Result<Option<PlaneBytes>, VulkanError>,
     plane_source: &mut dyn FnMut(&PlaneWriter, bool) -> Option<PlaneSource>,
+    decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
     self_specs: &mut SelfWindowSpecCache,
 ) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds, ClaimedStats)> {
     // Standing surfaces in pass order, by live index.
@@ -2392,6 +2463,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                 plan,
                                 support,
                                 plane_source,
+                                decode_ready,
                             )
                         })
                     } else {
@@ -2402,6 +2474,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                             claiming_at,
                             support,
                             convert_ready,
+                            decode_ready,
                         )
                     };
                     if let Some(convert) = convert {
@@ -2965,6 +3038,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                 Some(held.len() - 1),
                                 support,
                                 convert_ready,
+                                decode_ready,
                             ) {
                                 let bind = SampleBind::Convert(convert);
                                 convert_memo.insert(overlay_key(true, tex), bind.clone());

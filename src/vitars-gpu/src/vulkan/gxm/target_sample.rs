@@ -1602,7 +1602,70 @@ pub(super) fn byte_view_parts_mixed(
     injected: &[(u128, u128)],
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     let (texel_bytes, components) = byte_view_routing(texture)?;
-    if !texture.row_bytes.is_multiple_of(texel_bytes)
+    byte_space_parts(texture, surfaces, injected, texel_bytes, components, true)
+}
+
+/// The decode spelling for `texture`, where the guest
+/// decode pass spells its decode whole: every
+/// descriptor the overlay reconstruction spells,
+/// save the two-float word whose exact lanes no
+/// decode output holds - its byte view already
+/// serves selector zero, the only selector the seam
+/// check admits. Gamma rides the byte image's sRGB
+/// view after the decode, alpha linear as the CPU
+/// upload spells it, and a wide descriptor's gamma
+/// clears as the reconstruction clears it.
+pub(super) fn guest_decode_spec(texture: &GxmTexture) -> Option<super::GuestDecodeSpec> {
+    (descriptor_supported(texture) && texture.base_format != 0x1e).then_some(
+        super::GuestDecodeSpec {
+            base_format: texture.base_format,
+            selector: normalised_descriptor_selector(texture.base_format, selector(texture)),
+        },
+    )
+}
+
+/// [`byte_view_parts`] for the guest decode pass: the
+/// same copies and coverage, at the descriptor's own
+/// texel width, with no lane routing - the decode
+/// shader routes - and no alignment owed: it reads
+/// guest bytes at any offset and row pitch the
+/// overlay spells.
+pub(super) fn guest_decode_parts(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
+    guest_decode_parts_mixed(texture, surfaces, &[])
+}
+
+/// [`guest_decode_parts`] where plane injections
+/// cover the descriptor bytes the colour overlay
+/// does not, as [`byte_view_parts_mixed`] spells it.
+pub(super) fn guest_decode_parts_mixed(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    injected: &[(u128, u128)],
+) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
+    guest_decode_spec(texture)?;
+    let texel_bytes = u32::try_from(descriptor_bytes(texture.base_format)?).ok()?;
+    byte_space_parts(texture, surfaces, injected, texel_bytes, 0, false)
+}
+
+/// The copies landing the descriptor's guest byte
+/// space in scratch, judged whole: the overlay
+/// covers it, every surface it touches encodes as
+/// the identity byte layout, and each copy lands at
+/// whole attachment texels. `aligned` is the plain
+/// byte view's upload alignment, which the decode
+/// pass does not owe.
+fn byte_space_parts(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    injected: &[(u128, u128)],
+    texel_bytes: u32,
+    components: u32,
+    aligned: bool,
+) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
+    if (aligned && !texture.row_bytes.is_multiple_of(texel_bytes))
         || mips_for_texture(texture)
         || float_guest_chain_present(texture)
         || !overlay_shape(texture, surfaces)
@@ -1629,7 +1692,7 @@ pub(super) fn byte_view_parts_mixed(
         .unwrap()
         .min(texture.data_addr);
     let offset = u64::from(texture.data_addr - origin);
-    if !offset.is_multiple_of(u64::from(texel_bytes)) {
+    if aligned && !offset.is_multiple_of(u64::from(texel_bytes)) {
         return None;
     }
     // The descriptor's byte space the scratch buffer

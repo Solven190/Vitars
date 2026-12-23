@@ -452,9 +452,11 @@ mod vertex_cache;
 pub use chain_pending::{ChainSubmission, PendingChain};
 use chain_pending::*;
 use chain_shape::*;
-use colour_convert::{colour_convert_pipeline, convert_format};
+use colour_convert::{
+    colour_convert_pipeline, convert_format, guest_decode_format, guest_decode_pipeline,
+};
 #[cfg(test)]
-use colour_convert::colour_convert_wgsl;
+use colour_convert::{colour_convert_wgsl, guest_decode_wgsl};
 use depth_plan::depth_sampleable;
 #[cfg(test)]
 use depth_plan::sampled_counts_carry;

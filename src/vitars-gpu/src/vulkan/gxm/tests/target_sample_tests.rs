@@ -1685,17 +1685,21 @@ fn conversion_predicates_are_exact_or_cpu() {
     // identity routing's zero.
     assert_eq!(selected_components, 1 + (5 | 4 << 3 | 3 << 6 | 6 << 9));
     assert_eq!(selected_parts.len(), parts.len());
-    // Under gamma a selector moving alpha keeps the
-    // reconstruction: Vulkan decodes sRGB before the
-    // view permutes, the overlay permutes bytes first.
-    // Selector 1 and a past-3 identity selector stay
-    // exact under gamma.
+    // Under gamma a selector moving alpha has no byte
+    // view: Vulkan decodes sRGB before the view
+    // permutes, the overlay permutes bytes first. The
+    // guest decode permutes the bytes itself and
+    // samples through the sRGB view after, so it
+    // spells the same copies whole. Selector 1 and a
+    // past-3 identity selector stay exact as a byte
+    // view under gamma.
     let mut gamma_two = word.clone();
     gamma_two.swizzle = 2 << 12;
     if let Some(raw) = &mut gamma_two.raw {
         raw.swizzle = 2;
     }
     assert!(byte_view_parts(&gamma_two, &[raw, reformatted]).is_none());
+    assert!(guest_decode_parts(&gamma_two, &[raw, reformatted]).is_some());
     let mut gamma_one = word.clone();
     gamma_one.swizzle = 1 << 12;
     if let Some(raw) = &mut gamma_one.raw {
@@ -1763,18 +1767,20 @@ fn conversion_predicates_are_exact_or_cpu() {
     let mut mips = word.clone();
     mips.levels = 2;
     assert!(byte_view_parts(&mips, &[raw, reformatted]).is_none());
+    assert!(guest_decode_parts(&mips, &[raw, reformatted]).is_none());
     let square = byte_view(0x1000, 4, 4, 0x0c, 0, 16);
     assert!(byte_view_parts(&square, &[surface(0x1000, 4, 4, 4, 0)]).is_some());
     let float_over = surface(0x8ac5_fec0, 720, 408, 720, 0x4100_0000);
     assert!(byte_view_parts(&word, &[raw, float_over]).is_none());
+    assert!(guest_decode_parts(&word, &[raw, float_over]).is_none());
     // A copied row running past the descriptor's byte
     // space lands in scratch the upload never reads.
     let short = byte_view(0x1000, 8, 2, 0x0c, 0, 32);
     assert!(byte_view_parts(&short, &[surface(0x1000, 12, 4, 12, 0)]).is_some());
     // The signed and float 16-bit lanes spell their byte
     // view at their own texel width under their selector
-    // routing; gamma and the unsigned word lane keep the
-    // reconstruction.
+    // routing; gamma and the unsigned word lane have no
+    // byte view and decode from the guest bytes.
     for (base, width, row, texel_bytes) in [
         (0x0a, 16, 32, 2),
         (0x0b, 16, 32, 2),
@@ -1793,18 +1799,42 @@ fn conversion_predicates_are_exact_or_cpu() {
         word_lane.gamma = true;
         assert!(
             byte_view_parts(&word_lane, &[surface(0x1000, 8, 4, 8, 0)]).is_none(),
-            "base {base:#x} gamma keeps the reconstruction"
+            "base {base:#x} gamma has no byte view"
+        );
+        assert!(
+            guest_decode_parts(&word_lane, &[surface(0x1000, 8, 4, 8, 0)]).is_some(),
+            "base {base:#x} gamma decodes"
         );
     }
     let unsigned = byte_view(0x1000, 16, 4, 0x09, 0, 32);
     assert!(byte_view_parts(&unsigned, &[surface(0x1000, 8, 4, 8, 0)]).is_none());
+    assert!(guest_decode_parts(&unsigned, &[surface(0x1000, 8, 4, 8, 0)]).is_some());
+    // The three-lane spellings likewise: no RGB8 image
+    // format spells them, the decode reads their bytes.
+    for base in [0x98, 0x99] {
+        let mut three = byte_view(0x1000, 8, 4, base, 1 << 12, 32);
+        if base == 0x99 {
+            three.texel = TexelSeam::Rgba16Float;
+        }
+        assert!(
+            byte_view_parts(&three, &[surface(0x1000, 8, 4, 8, 0)]).is_none(),
+            "base {base:#x} has no byte view"
+        );
+        assert!(
+            guest_decode_parts(&three, &[surface(0x1000, 8, 4, 8, 0)]).is_some(),
+            "base {base:#x} decodes"
+        );
+    }
     // The single-float word spells its byte view at
     // four bytes a texel under SWIZZLE1, on either
-    // seam a wide descriptor carries; gamma keeps the
-    // reconstruction, as do the magnitude, unsigned
-    // and signed 32-bit words, the packed-float words
-    // and the alpha-carrying packed float, whose
-    // decodes no image format spells whole.
+    // seam a wide descriptor carries; gamma, the
+    // magnitude, unsigned and signed 32-bit words,
+    // the packed-float words and the alpha-carrying
+    // packed float have no byte view - no image
+    // format spells their decodes whole, the packed
+    // exponent-31 lane finite where the packed
+    // formats spell NaN - and decode from the guest
+    // bytes instead.
     {
         let mut word = byte_view(0x1000, 8, 4, 0x12, 1 << 12, 32);
         word.texel = TexelSeam::Rgba16Float;
@@ -1816,7 +1846,11 @@ fn conversion_predicates_are_exact_or_cpu() {
         word.gamma = true;
         assert!(
             byte_view_parts(&word, &[surface(0x1000, 8, 4, 8, 0)]).is_none(),
-            "gamma keeps the reconstruction"
+            "gamma has no byte view"
+        );
+        assert!(
+            guest_decode_parts(&word, &[surface(0x1000, 8, 4, 8, 0)]).is_some(),
+            "gamma decodes"
         );
         word.gamma = false;
         word.texel = TexelSeam::Rgba8;
@@ -1827,12 +1861,25 @@ fn conversion_predicates_are_exact_or_cpu() {
     }
     for base in [0x13, 0x17, 0x18, 0x19, 0x1a, 0x9a] {
         let mut word = byte_view(0x1000, 8, 4, base, 0, 32);
-        word.texel = TexelSeam::Rgba16Float;
+        if base != 0x17 {
+            word.texel = TexelSeam::Rgba16Float;
+        }
         assert!(
             byte_view_parts(&word, &[surface(0x1000, 8, 4, 8, 0)]).is_none(),
-            "base {base:#x} keeps the reconstruction"
+            "base {base:#x} has no byte view"
+        );
+        assert!(
+            guest_decode_parts(&word, &[surface(0x1000, 8, 4, 8, 0)]).is_some(),
+            "base {base:#x} decodes"
         );
     }
+    // The two-float word is the one spelling the
+    // decode does not take: its exact lanes no decode
+    // output holds, and its byte view serves selector
+    // zero, the only selector the seam admits.
+    let two_float = byte_view(0x1000, 4, 4, 0x1e, 0, 32);
+    assert!(guest_decode_spec(&two_float).is_none());
+    assert!(guest_decode_parts(&two_float, &[surface(0x1000, 8, 4, 8, 0)]).is_none());
 }
 
 #[test]
@@ -1888,6 +1935,23 @@ fn colour_conversion_shaders_translate() {
                         );
                 }
             }
+        }
+    }
+    // Every guest decode spelling the gate builds, at
+    // every selector its normalisation can spell: the
+    // shader the pipeline cache builds from the spec
+    // must translate whole, the two-float word
+    // included, whose decode the gate never builds.
+    for base_format in (0x00..=0x1f).chain([0x98, 0x99, 0x9a]) {
+        for selector in 0..=7 {
+            let spec = GuestDecodeSpec {
+                base_format,
+                selector,
+            };
+            assert!(
+                wgsl_to_spirv(&guest_decode_wgsl(spec)).is_ok(),
+                "guest decode for descriptor {base_format:#x} selector {selector} translates"
+            );
         }
     }
 }
@@ -2167,6 +2231,8 @@ fn logged_subrectangle_samples_and_converts_exactly() {
             byte_word_snorm: false,
             byte_word_float: false,
             byte_float32: false,
+            byte_decode: false,
+            byte_decode_range: 0,
         },
         &[],
         &|_| Ok(None),

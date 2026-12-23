@@ -52,6 +52,7 @@ impl GxmSceneRenderer {
                 sampled_depth: DepthStore::new(),
                 depth_converts: Vec::new(),
                 colour_converts: Vec::new(),
+                guest_decodes: Vec::new(),
                 plane_patches: Vec::new(),
                 expands: Vec::new(),
                 textures: TextureCache::new(TEXTURE_CACHE_CAP_BYTES),
@@ -68,8 +69,12 @@ impl GxmSceneRenderer {
             convert_support: {
                 let support = convert_support(device);
                 note_once(format!(
-                    "conversion support shader {} byte {} lane {}",
-                    support.shader, support.byte, support.byte_lane
+                    "conversion support shader {} byte {} lane {} decode {} range {}",
+                    support.shader,
+                    support.byte,
+                    support.byte_lane,
+                    support.byte_decode,
+                    support.byte_decode_range
                 ));
                 support
             },
@@ -826,6 +831,26 @@ impl GxmSceneRenderer {
                 }
                 ready
             };
+            // The guest decode pipeline is probed the
+            // same way, for the spellings no image
+            // format spells whole.
+            let decodes = &mut self.state.guest_decodes;
+            let mut decode_ready = |spec: GuestDecodeSpec| {
+                let held = decodes.len();
+                let ready =
+                    guest_decode_pipeline(decodes, pipeline_cache, device, spec).is_ok();
+                if decodes.len() > held {
+                    pipelines_created.set(pipelines_created.get() + 1);
+                }
+                if !ready {
+                    note_once(format!(
+                        "guest decode pipeline unavailable descriptor {:#x} selector {}; \
+                         CPU reconstruction answers",
+                        spec.base_format, spec.selector
+                    ));
+                }
+                ready
+            };
             // The mixed byte space the earlier passes
             // left: standing colour surfaces by their
             // live slot,
@@ -930,6 +955,7 @@ impl GxmSceneRenderer {
                 &planes,
                 &plane_bytes,
                 &mut plane_source,
+                &mut decode_ready,
                 &mut self_specs,
             );
             self.state.pipelines_created += pipelines_created.get();
@@ -992,6 +1018,10 @@ impl GxmSceneRenderer {
                                     SampleBind::Convert(ConvertBind::Shader { .. }) => {
                                         "convert-shader"
                                     }
+                                    SampleBind::Convert(ConvertBind::Byte {
+                                        decode: Some(_),
+                                        ..
+                                    }) => "convert-decode",
                                     SampleBind::Convert(ConvertBind::Byte { .. }) => "convert-byte",
                                     SampleBind::Earlier => "cpu-or-self",
                                 });
@@ -1020,8 +1050,16 @@ impl GxmSceneRenderer {
                 // string a bind.
                 let mut shader_seen: Vec<(ColourConvertSpec, vk::Image)> =
                     Vec::with_capacity(direct.len());
-                let mut byte_seen: Vec<(u32, u32, u64, &[ByteCopy], &[PlanePatchGroup])> =
-                    Vec::with_capacity(direct.len());
+                let mut byte_seen: Vec<(
+                    u32,
+                    u32,
+                    u64,
+                    u32,
+                    vk::Format,
+                    Option<GuestDecodeSpec>,
+                    &[ByteCopy],
+                    &[PlanePatchGroup],
+                )> = Vec::with_capacity(direct.len());
                 for (_, _, _, bind) in &direct {
                     let fresh = match bind {
                         SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
@@ -1038,32 +1076,54 @@ impl GxmSceneRenderer {
                             row_bytes,
                             components,
                             offset,
+                            texel_bytes,
+                            format,
                             patch,
-                            ..
+                            decode,
                         }) => {
-                            let same =
-                                |held: &(u32, u32, u64, &[ByteCopy], &[PlanePatchGroup])| {
-                                    held.0 == *row_bytes
-                                        && held.1 == *components
-                                        && held.2 == *offset
-                                        && held.3.len() == copies.len()
-                                        && held.3.iter().zip(copies).all(|(held, copy)| {
-                                            held.source.image == copy.source.image
-                                                && held.rows == copy.rows
-                                                && held.shift == copy.shift
-                                        })
-                                        && held.4.len() == patch.len()
-                                        && held.4.iter().zip(patch).all(|(held, group)| {
-                                            held.writer == group.writer
-                                                && held.stencil == group.stencil
-                                                && held.source.image == group.source.image
-                                                && held.bytes == group.bytes
-                                        })
-                                };
+                            let same = |held: &(
+                                u32,
+                                u32,
+                                u64,
+                                u32,
+                                vk::Format,
+                                Option<GuestDecodeSpec>,
+                                &[ByteCopy],
+                                &[PlanePatchGroup],
+                            )| {
+                                held.0 == *row_bytes
+                                    && held.1 == *components
+                                    && held.2 == *offset
+                                    && held.3 == *texel_bytes
+                                    && held.4 == *format
+                                    && held.5 == *decode
+                                    && held.6.len() == copies.len()
+                                    && held.6.iter().zip(copies).all(|(held, copy)| {
+                                        held.source.image == copy.source.image
+                                            && held.rows == copy.rows
+                                            && held.shift == copy.shift
+                                    })
+                                    && held.7.len() == patch.len()
+                                    && held.7.iter().zip(patch).all(|(held, group)| {
+                                        held.writer == group.writer
+                                            && held.stencil == group.stencil
+                                            && held.source.image == group.source.image
+                                            && held.bytes == group.bytes
+                                    })
+                            };
                             if byte_seen.iter().any(same) {
                                 false
                             } else {
-                                byte_seen.push((*row_bytes, *components, *offset, copies, patch));
+                                byte_seen.push((
+                                    *row_bytes,
+                                    *components,
+                                    *offset,
+                                    *texel_bytes,
+                                    *format,
+                                    *decode,
+                                    copies,
+                                    patch,
+                                ));
                                 true
                             }
                         }

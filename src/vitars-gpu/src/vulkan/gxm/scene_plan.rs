@@ -97,10 +97,12 @@ fn convert_dedup_hash(
             offset,
             texel_bytes,
             patch,
+            decode,
             ..
         } => {
             1u8.hash(&mut hasher);
             (row_bytes, components, offset, texel_bytes, copies.len()).hash(&mut hasher);
+            decode.hash(&mut hasher);
             for copy in copies {
                 (
                     copy.source.image.as_raw(),
@@ -2374,6 +2376,23 @@ impl GxmSceneRenderer {
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
                     vk::ImageCreateFlags::MUTABLE_FORMAT,
                 ),
+                // A guest decode writes its image as a
+                // shader conversion does: mutable UNORM
+                // under gamma, whose sRGB view samples
+                // it, half texels whole for a float
+                // spelling.
+                ConvertBind::Byte {
+                    decode: Some(spec),
+                    ..
+                } => (
+                    guest_decode_format(*spec),
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    if spec.float_output() {
+                        vk::ImageCreateFlags::empty()
+                    } else {
+                        vk::ImageCreateFlags::MUTABLE_FORMAT
+                    },
+                ),
                 ConvertBind::Byte { .. } => (
                     sample_format,
                     vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
@@ -2456,6 +2475,7 @@ impl GxmSceneRenderer {
                                 offset,
                                 texel_bytes,
                                 patch,
+                                decode,
                             }),
                             ConvertBind::Byte {
                                 copies: wanted,
@@ -2464,10 +2484,12 @@ impl GxmSceneRenderer {
                                 offset: wanted_offset,
                                 texel_bytes: wanted_texel_bytes,
                                 patch: wanted_patch,
+                                decode: wanted_decode,
                                 ..
                             },
                         ) => {
-                            row_bytes == wanted_row
+                            decode.map(|held| held.spec) == *wanted_decode
+                                && row_bytes == wanted_row
                                 && components == wanted_components
                                 && offset == wanted_offset
                                 && texel_bytes == wanted_texel_bytes
@@ -2520,6 +2542,12 @@ impl GxmSceneRenderer {
                     &convert,
                     ConvertBind::Shader { spec, .. }
                         if descriptor_is_wide(spec.descriptor_base)
+                ) || matches!(
+                    &convert,
+                    ConvertBind::Byte {
+                        decode: Some(spec),
+                        ..
+                    } if spec.float_output()
                 ),
             ) || !device
                     .image_format_properties(image_format, usage, flags)
@@ -2546,6 +2574,7 @@ impl GxmSceneRenderer {
                     offset,
                     texel_bytes,
                     patch,
+                    decode,
                     ..
                 } => {
                     // Each patch group's entries ride the
@@ -2584,6 +2613,16 @@ impl GxmSceneRenderer {
                         offset: *offset,
                         texel_bytes: *texel_bytes,
                         patch: planned_patch,
+                        // The pipeline was probed at
+                        // substitution, so this only
+                        // names it.
+                        decode: match decode {
+                            Some(spec) => Some(PlannedGuestDecode {
+                                spec: *spec,
+                                pipeline: self.guest_decode(device, *spec)?,
+                            }),
+                            None => None,
+                        },
                     }
                 }
             };
@@ -3412,6 +3451,7 @@ mod dedup_index_tests {
             texel_bytes: 4,
             patch: Vec::new(),
             format: vk::Format::R8G8B8A8_UNORM,
+            decode: None,
         })
     }
 

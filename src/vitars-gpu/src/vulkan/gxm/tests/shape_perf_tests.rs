@@ -138,11 +138,14 @@ fn bench_measured_chain_substitute() {
                     byte_word_snorm: true,
                     byte_word_float: true,
                     byte_float32: true,
+                    byte_decode: false,
+                    byte_decode_range: 0,
                 },
                 &[],
                 &[],
                 &|_| Ok(None),
                 &mut |_, _| None,
+                &mut |_| false,
                 &mut self_specs,
             )
             .expect("bench substitute");
@@ -407,6 +410,8 @@ fn substitute_action_memo_excludes_self_window_verdict() {
             byte_word_snorm: true,
             byte_word_float: true,
             byte_float32: true,
+            byte_decode: false,
+            byte_decode_range: 0,
         },
         &[],
         &|_| Ok(None),
