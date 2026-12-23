@@ -54,6 +54,74 @@ impl CpuState {
     }
 }
 
+/// The state an inline SVC handler may read or edit: the core
+/// registers, the VFP argument lanes s0-s15, and the mode words.
+/// Dispatch touches nothing else - the host seam takes exactly
+/// these register files - so lanes s16-s63 never leave the Jit
+/// on an import. A frame carries thousands of inline imports,
+/// and exchanging the full [`CpuState`] for each copied those
+/// 48 lanes out and back five times over (shim read, two Rust
+/// conversions, write-back, shim write) for a handler that
+/// cannot name them. `repr(C)` mirrors the shim's
+/// `VitarsDynarmicSvcState`, so the handler edits the shim's
+/// buffer in place with no conversion copy at all.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SvcState {
+    pub regs: [u32; 16],
+    /// VFP argument lanes s0-s15.
+    pub ext_regs: [u32; 16],
+    pub cpsr: u32,
+    pub fpscr: u32,
+    /// CP15 thread pointer, both spellings (see [`CpuState`]).
+    pub tpidruro: u32,
+    pub tpidrurw: u32,
+}
+
+impl Default for SvcState {
+    fn default() -> Self {
+        Self {
+            regs: [0; 16],
+            ext_regs: [0; 16],
+            cpsr: 0x10,
+            fpscr: 0,
+            tpidruro: 0,
+            tpidrurw: 0,
+        }
+    }
+}
+
+impl SvcState {
+    pub fn pc(&self) -> u32 {
+        self.regs[15]
+    }
+    pub fn thumb(&self) -> bool {
+        self.cpsr & (1 << 5) != 0
+    }
+    /// The dispatch lanes of a full state.
+    pub fn from_cpu(state: &CpuState) -> Self {
+        let mut ext_regs = [0; 16];
+        ext_regs.copy_from_slice(&state.ext_regs[..16]);
+        Self {
+            regs: state.regs,
+            ext_regs,
+            cpsr: state.cpsr,
+            fpscr: state.fpscr,
+            tpidruro: state.tpidruro,
+            tpidrurw: state.tpidrurw,
+        }
+    }
+    /// Land the dispatch lanes back; s16-s63 stay as they were.
+    pub fn apply_to(&self, state: &mut CpuState) {
+        state.regs = self.regs;
+        state.ext_regs[..16].copy_from_slice(&self.ext_regs);
+        state.cpsr = self.cpsr;
+        state.fpscr = self.fpscr;
+        state.tpidruro = self.tpidruro;
+        state.tpidrurw = self.tpidrurw;
+    }
+}
+
 /// Why a backend run returned to the scheduler.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Exit {
@@ -216,12 +284,14 @@ pub enum SvcAction {
 }
 
 /// Inline SVC handler: called inside the SVC callback with the
-/// immediate, the full guest state as the SVC left it (pc past the
-/// SVC), and the run's guest memory. It edits the state in place
-/// (a Continue import writes its result and moves pc to lr) and
-/// answers [`SvcAction`]. A panic is caught and reported as
-/// `Exit::HostError`, like every other callback panic.
-pub type SvcHandler<'a> = dyn FnMut(u32, &mut CpuState, &mut dyn GuestMemory) -> SvcAction + 'a;
+/// immediate, the dispatch state as the SVC left it (pc past the
+/// SVC; see [`SvcState`]), and the run's guest memory. It edits
+/// the state in place (a Continue import writes its result and
+/// moves pc to lr) and answers [`SvcAction`]. A panic is caught
+/// and reported as `Exit::HostError`, like every other callback
+/// panic; the state may then be half-edited, which is why a host
+/// error's state is never trusted for resumption.
+pub type SvcHandler<'a> = dyn FnMut(u32, &mut SvcState, &mut dyn GuestMemory) -> SvcAction + 'a;
 
 /// One guest thread's CPU backend.
 pub trait CpuBackend {
@@ -328,9 +398,10 @@ pub mod ffi {
         pub write_exclusive64: extern "C" fn(*mut c_void, u32, u64, u64, *mut bool) -> bool,
         pub call_svc: extern "C" fn(*mut c_void, u32),
         /// Inline SVC handler, used only while enabled with
-        /// `vitars_dynarmic_set_svc_inline`: edits the state in
-        /// place and returns `SVC_CONTINUE` or `SVC_HALT`.
-        pub call_svc_inline: extern "C" fn(*mut c_void, u32, *mut ShimState) -> u32,
+        /// `vitars_dynarmic_set_svc_inline`: edits the dispatch
+        /// state in place and returns `SVC_CONTINUE` or
+        /// `SVC_HALT`.
+        pub call_svc_inline: extern "C" fn(*mut c_void, u32, *mut crate::SvcState) -> u32,
         pub exception: extern "C" fn(*mut c_void, u32, u32),
         pub interpreter_fallback: extern "C" fn(*mut c_void, u32, usize),
         pub instruction_barrier: extern "C" fn(*mut c_void),
@@ -406,8 +477,8 @@ pub mod ffi {
 pub mod backend {
     use super::ffi;
     use super::{
-        CpuBackend, CpuState, Exit, GuestMemory, MemFault, SvcAction, SvcHandler, decode_halt,
-        exception_exit,
+        CpuBackend, CpuState, Exit, GuestMemory, MemFault, SvcAction, SvcHandler, SvcState,
+        decode_halt, exception_exit,
     };
     use std::cell::Cell;
     use std::ffi::c_void;
@@ -670,7 +741,7 @@ pub mod backend {
             c.recorded = Some(Exit::Svc { imm });
         }
     }
-    extern "C" fn cb_svc_inline(user: *mut c_void, imm: u32, state: *mut ffi::ShimState) -> u32 {
+    extern "C" fn cb_svc_inline(user: *mut c_void, imm: u32, state: *mut SvcState) -> u32 {
         let c = ctx(user);
         // A recorded exit or a panicked callback already owns this
         // run's ending; never dispatch on top of it.
@@ -683,30 +754,27 @@ pub mod backend {
             c.recorded = Some(Exit::Svc { imm });
             return ffi::SVC_HALT;
         };
-        let mut cpu = cpu_state(unsafe { &*state });
+        // The handler edits the shim's buffer in place: the
+        // layouts are one (see `SvcState`), so no conversion
+        // copy stands between the callback and the dispatch.
         let result = catch_unwind(AssertUnwindSafe(|| {
             let handler = unsafe { &mut *handler };
             match c.memory() {
-                Some(mem) => handler(imm, &mut cpu, mem),
+                Some(mem) => handler(imm, unsafe { &mut *state }, mem),
                 None => SvcAction::Halt,
             }
         }));
         match result {
-            Ok(SvcAction::Continue) => {
-                unsafe { *state = shim_state(&cpu) };
-                ffi::SVC_CONTINUE
-            }
+            Ok(SvcAction::Continue) => ffi::SVC_CONTINUE,
             Ok(SvcAction::Halt) => {
-                unsafe { *state = shim_state(&cpu) };
                 if c.recorded.is_none() {
                     c.recorded = Some(Exit::Svc { imm });
                 }
                 ffi::SVC_HALT
             }
             Err(_) => {
-                // The state is not written back: a panicked handler
-                // may have left it half-edited, and the run reports
-                // HostError either way.
+                // The buffer may be half-edited; the run reports
+                // HostError and its state is not resumed from.
                 c.panicked = true;
                 ffi::SVC_HALT
             }
@@ -1101,6 +1169,27 @@ mod tests {
         assert_eq!(s.fpscr, 0);
     }
 
+    // The inline exchange carries dispatch lanes only, and
+    // landing it back cannot disturb s16-s63.
+    #[test]
+    fn svc_state_carries_only_dispatch_lanes() {
+        assert_eq!(std::mem::size_of::<SvcState>(), 144);
+        let mut full = CpuState::default();
+        for (i, lane) in full.ext_regs.iter_mut().enumerate() {
+            *lane = 0x1000 + i as u32;
+        }
+        full.regs[0] = 7;
+        let mut svc = SvcState::from_cpu(&full);
+        assert_eq!(svc.ext_regs[15], 0x100f);
+        svc.regs[0] = 8;
+        svc.ext_regs[15] = 0xbeef;
+        svc.apply_to(&mut full);
+        assert_eq!(full.regs[0], 8);
+        assert_eq!(full.ext_regs[15], 0xbeef);
+        assert_eq!(full.ext_regs[16], 0x1010);
+        assert_eq!(full.ext_regs[63], 0x103f);
+    }
+
     #[test]
     fn thumb_bit_round_trips() {
         let mut s = CpuState::default();
@@ -1341,13 +1430,17 @@ mod tests {
         mem.write32(0x04, 0xEF00_0007).unwrap(); // svc #7
         mem.write32(0x08, 0xE280_0001).unwrap(); // add r0, r0, #1
         mem.write32(0x0C, 0xEF00_0009).unwrap(); // svc #9
+        // Lanes past the VFP arguments never enter the exchange.
+        backend.state_mut().ext_regs[16] = 0x1234;
+        backend.state_mut().ext_regs[63] = 0x5678;
         let mut calls = Vec::new();
-        let mut handler = |imm: u32, state: &mut CpuState, _mem: &mut dyn GuestMemory| {
+        let mut handler = |imm: u32, state: &mut SvcState, _mem: &mut dyn GuestMemory| {
             calls.push((imm, state.regs[15]));
             match imm {
                 7 => {
                     state.regs[0] += 2;
                     state.ext_regs[0] = 0xABCD;
+                    state.ext_regs[15] = 0xDCBA;
                     SvcAction::Continue
                 }
                 _ => {
@@ -1364,6 +1457,13 @@ mod tests {
         assert_eq!(calls, vec![(7, 0x08), (9, 0x10)], "pc past each SVC");
         assert_eq!(backend.state().regs[0], 1043, "edits applied both ways");
         assert_eq!(backend.state().ext_regs[0], 0xABCD, "ext regs applied");
+        assert_eq!(
+            backend.state().ext_regs[15],
+            0xDCBA,
+            "last arg lane applied"
+        );
+        assert_eq!(backend.state().ext_regs[16], 0x1234, "s16 untouched");
+        assert_eq!(backend.state().ext_regs[63], 0x5678, "s63 untouched");
         // No handler: the plain recorded-exit path, unchanged.
         assert!(backend.reset(CpuState::default()));
         assert_eq!(backend.run(&mut mem, 1_000_000), Exit::Svc { imm: 7 });
@@ -1385,7 +1485,7 @@ mod tests {
         // An external halt raised during dispatch stops the run
         // at the SVC boundary even though the handler continues.
         let handle = backend.handle();
-        let mut handler = |_imm: u32, state: &mut CpuState, _mem: &mut dyn GuestMemory| {
+        let mut handler = |_imm: u32, state: &mut SvcState, _mem: &mut dyn GuestMemory| {
             state.regs[0] += 2;
             handle.halt_external();
             SvcAction::Continue
@@ -1403,7 +1503,7 @@ mod tests {
         // through the shim.
         assert!(backend.reset(CpuState::default()));
         let mut handler =
-            |_imm: u32, _state: &mut CpuState, _mem: &mut dyn GuestMemory| panic!("handler boom");
+            |_imm: u32, _state: &mut SvcState, _mem: &mut dyn GuestMemory| panic!("handler boom");
         assert_eq!(
             backend.run_with_svc_handler(&mut mem, 1_000_000, &mut handler),
             Exit::HostError

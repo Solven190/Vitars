@@ -15,6 +15,7 @@ extern "C" {
 // observes a dummy value. Exclusive callbacks return false only on
 // fault; the compare result goes through the out parameter.
 typedef struct VitarsDynarmicState VitarsDynarmicState;
+typedef struct VitarsDynarmicSvcState VitarsDynarmicSvcState;
 
 // Action a call_svc_inline callback returns: halt the run with
 // VITARS_HALT_SVC as call_svc always does, or apply the state it
@@ -42,12 +43,13 @@ typedef struct VitarsDynarmicCallbacks {
     void (*call_svc)(void*, uint32_t);
     // Optional inline SVC handler, used only while enabled with
     // vitars_dynarmic_set_svc_inline; null or disabled is the
-    // call_svc path above, unchanged. The state carries the guest
-    // registers as the SVC left them (pc past the SVC); the
-    // callback edits it in place and the shim applies it back
-    // before either continuing or halting, so a halt still
-    // reports the edited state.
-    uint32_t (*call_svc_inline)(void*, uint32_t, VitarsDynarmicState*);
+    // call_svc path above, unchanged. The state carries the
+    // dispatch registers as the SVC left them (pc past the SVC;
+    // see VitarsDynarmicSvcState); the callback edits it in
+    // place and the shim applies it back before either
+    // continuing or halting, so a halt still reports the
+    // edited state.
+    uint32_t (*call_svc_inline)(void*, uint32_t, VitarsDynarmicSvcState*);
     void (*exception)(void*, uint32_t, uint32_t);
     void (*interpreter_fallback)(void*, uint32_t, size_t);
     void (*instruction_barrier)(void*);
@@ -66,6 +68,18 @@ typedef struct VitarsDynarmicCallbacks {
 struct VitarsDynarmicState {
     uint32_t regs[16];
     uint32_t ext_regs[64];
+    uint32_t cpsr;
+    uint32_t fpscr;
+    uint32_t tpidruro;
+    uint32_t tpidrurw;
+};
+
+// The inline SVC exchange: core registers, VFP argument lanes
+// s0-s15, and the mode words. Dispatch touches nothing else,
+// so s16-s63 never leave the Jit on an import.
+struct VitarsDynarmicSvcState {
+    uint32_t regs[16];
+    uint32_t ext_regs[16];
     uint32_t cpsr;
     uint32_t fpscr;
     uint32_t tpidruro;

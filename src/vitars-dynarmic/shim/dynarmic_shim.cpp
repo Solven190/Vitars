@@ -44,6 +44,7 @@ namespace {
 
 using Callbacks = VitarsDynarmicCallbacks;
 using ShimState = VitarsDynarmicState;
+using SvcState = VitarsDynarmicSvcState;
 
 constexpr std::size_t kMinCodeCache = 8u * 1024u * 1024u;
 constexpr std::size_t kMaxCodeCache = 128u * 1024u * 1024u;
@@ -311,6 +312,24 @@ void ReadState(Dynarmic::A32::Jit* jit, const Cp15* cp15, ShimState* out) {
     out->tpidrurw = cp15->thread_ptr;
 }
 
+// The inline exchange: dispatch lanes only (see the header).
+void ReadSvcState(Dynarmic::A32::Jit* jit, const Cp15* cp15, SvcState* out) {
+    std::memcpy(out->regs, jit->Regs().data(), sizeof(out->regs));
+    std::memcpy(out->ext_regs, jit->ExtRegs().data(), sizeof(out->ext_regs));
+    out->cpsr = jit->Cpsr();
+    out->fpscr = jit->Fpscr();
+    out->tpidruro = cp15->thread_ptr;
+    out->tpidrurw = cp15->thread_ptr;
+}
+
+void WriteSvcState(Dynarmic::A32::Jit* jit, Cp15* cp15, const SvcState* state) {
+    std::memcpy(jit->Regs().data(), state->regs, sizeof(state->regs));
+    std::memcpy(jit->ExtRegs().data(), state->ext_regs, sizeof(state->ext_regs));
+    jit->SetCpsr(state->cpsr & ~(1u << 9));
+    jit->SetFpscr(state->fpscr);
+    cp15->thread_ptr = state->tpidruro != 0 ? state->tpidruro : state->tpidrurw;
+}
+
 void WriteState(Dynarmic::A32::Jit* jit, Cp15* cp15, const ShimState* state) {
     std::memcpy(jit->Regs().data(), state->regs, sizeof(state->regs));
     std::memcpy(jit->ExtRegs().data(), state->ext_regs, sizeof(state->ext_regs));
@@ -407,8 +426,8 @@ public:
     void CallSVC(std::uint32_t swi) override {
         if (svc_inline && cb_.call_svc_inline != nullptr && jit != nullptr &&
             cp15 != nullptr) {
-            ShimState state{};
-            ReadState(jit, cp15, &state);
+            SvcState state{};
+            ReadSvcState(jit, cp15, &state);
 #if defined(__aarch64__)
             // The ARM64 backend loads FPCR from the guest FPSCR
             // mode bits at Run entry and restores the host FPCR
@@ -425,7 +444,7 @@ public:
             __asm__ volatile("msr fpcr, xzr");
 #endif
             const std::uint32_t action = cb_.call_svc_inline(cb_.user, swi, &state);
-            WriteState(jit, cp15, &state);
+            WriteSvcState(jit, cp15, &state);
 #if defined(__aarch64__)
             __asm__ volatile("msr fpsr, %0" ::"r"(saved_fpsr));
             const std::uint64_t fpcr = state.fpscr & 0x07C00000u;

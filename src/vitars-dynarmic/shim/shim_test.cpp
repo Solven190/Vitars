@@ -92,7 +92,7 @@ bool Excl64(void* u, std::uint32_t a, std::uint64_t v, std::uint64_t e, bool* do
     *done = cur == e; if (*done) Write64(u, a, v); return true;
 }
 void Svc(void* u, std::uint32_t imm) { M(u)->svc_imm = imm; }
-std::uint32_t SvcInline(void* u, std::uint32_t imm, VitarsDynarmicState* st) {
+std::uint32_t SvcInline(void* u, std::uint32_t imm, VitarsDynarmicSvcState* st) {
     Mem* mem = M(u);
     ++mem->inline_calls;
     mem->svc_imm = imm;

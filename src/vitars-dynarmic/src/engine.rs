@@ -71,7 +71,9 @@ use vitars_core::{ImportDispatch, Reentry, SvcOutcome};
 use crate::backend::{
     DEFAULT_CODE_CACHE, DynarmicBackend, JitHandle, Monitor, PAGE_TABLE_PAGE_BYTES, PageTable,
 };
-use crate::{CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault, SvcAction};
+use crate::{
+    CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault, SvcAction, SvcState,
+};
 
 /// Guest address of the return sentinel; outside every Vita mapping.
 const RETURN_ADDR: u32 = 0xFFFF_0000;
@@ -1852,13 +1854,13 @@ impl<H> ThreadHandle for DynarmicThread<H> {
 /// Return from an import stub through lr, as `bx lr` would:
 /// pc and the Thumb bit from lr, everything else (IT state
 /// included) exactly as the SVC left it.
-fn return_to_caller_state(state: &mut CpuState) {
-    let lr = state.regs[14];
-    state.regs[15] = lr & !1;
+fn return_to_caller_state(regs: &mut [u32; 16], cpsr: &mut u32) {
+    let lr = regs[14];
+    regs[15] = lr & !1;
     if lr & 1 != 0 {
-        state.cpsr |= 1 << 5;
+        *cpsr |= 1 << 5;
     } else {
-        state.cpsr &= !(1 << 5);
+        *cpsr &= !(1 << 5);
     }
 }
 
@@ -1866,13 +1868,13 @@ fn return_to_caller_state(state: &mut CpuState) {
 /// Thumb bit change, IT predication does not leak into the callee,
 /// and every other register (lr, r12, arguments, flags) is the
 /// caller's own.
-fn jump_to_redirect_state(state: &mut CpuState, target: u32, thumb: bool) {
-    state.regs[15] = target;
-    state.cpsr &= !CPSR_IT_MASK;
+fn jump_to_redirect_state(regs: &mut [u32; 16], cpsr: &mut u32, target: u32, thumb: bool) {
+    regs[15] = target;
+    *cpsr &= !CPSR_IT_MASK;
     if thumb {
-        state.cpsr |= 1 << 5;
+        *cpsr |= 1 << 5;
     } else {
-        state.cpsr &= !(1 << 5);
+        *cpsr &= !(1 << 5);
     }
 }
 
@@ -1941,13 +1943,14 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
     fn dispatch(
         &mut self,
         index: u32,
-        state: &mut CpuState,
+        state: &mut SvcState,
         mem_bytes: &mut [u8],
     ) -> Result<SvcOutcome, FiberEnd> {
-        let mut regs = state.regs;
+        // In place: the state's register files are the host
+        // seam's own shapes, so no copy stands either side.
         // The TLS key, before a host answer overwrites r0.
-        let key = regs[0];
-        *self.last_import = Some((index, regs[14]));
+        let key = state.regs[0];
+        *self.last_import = Some((index, state.regs[14]));
         let tp = state.tpidruro;
         if tp != self.seeded_tp && !*self.tp_change_logged {
             *self.tp_change_logged = true;
@@ -1957,8 +1960,8 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                 self.thid,
                 self.seeded_tp,
                 tp,
-                regs[15],
-                regs[14]
+                state.regs[15],
+                state.regs[14]
             );
         }
         // Before dispatch, so the breadcrumb survives a death inside
@@ -1970,13 +1973,11 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                 target: "vitars::status",
                 "dynarmic: import dispatch #{imports} index={index} thid={} pc={:#x} lr={:#x} r0={:#x}",
                 self.thid,
-                regs[15],
-                regs[14],
-                regs[0]
+                state.regs[15],
+                state.regs[14],
+                state.regs[0]
             );
         }
-        let mut vfp = [0u32; 16];
-        vfp.copy_from_slice(&state.ext_regs[..16]);
         // The fast path: a trivial import answered here, before the
         // host lock, with the handler's exact stores and return (see
         // `vitars_core::vita::fast_imports` for the contract and what
@@ -1992,8 +1993,8 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
         if let Some(spec) = spec
             && let Some(plan) = fast_imports::plan(
                 spec,
-                &regs,
-                &vfp,
+                &state.regs,
+                &state.ext_regs,
                 mem_bytes,
                 self.shared.base,
                 *self.thread_id_cache,
@@ -2032,11 +2033,10 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                 fast_imports::apply(&plan, mem_bytes, self.shared.base, &mut stamp);
             }
             drop(guard);
-            regs[0] = plan.ret;
+            state.regs[0] = plan.ret;
             if let Some(hi) = plan.ret_hi {
-                regs[1] = hi;
+                state.regs[1] = hi;
             }
-            state.regs = regs;
             self.shared
                 .stats
                 .fast_imports
@@ -2052,7 +2052,8 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                 &self.shared.fetched, &self.shared.dirty,
                 Some(&self.shared.stamp_map), &protect,
             );
-            let outcome = host.dispatch(index, &mut regs, &mut vfp, &mut slice, self.shared.base);
+            let outcome =
+                host.dispatch(index, &mut state.regs, &mut state.ext_regs, &mut slice, self.shared.base);
             *self.gxm_context_cache = Some(host.gxm_context());
             *self.clock_cache = host.fast_clock_us();
             *self.sa_bank_cache = Some(host.sa_bank());
@@ -2074,17 +2075,15 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             *self.thread_id_cache,
             spec,
             &outcome,
-            regs[0],
+            state.regs[0],
         );
         *self.tls_base_cache = tls_base_cache_after(
             *self.tls_base_cache,
             spec,
             &outcome,
             key,
-            regs[0],
+            state.regs[0],
         );
-        state.regs = regs;
-        state.ext_regs[..16].copy_from_slice(&vfp);
         Ok(outcome)
     }
 
@@ -2112,21 +2111,17 @@ impl<H: ImportDispatch> DynarmicThread<H> {
         }
     }
 
-    /// Dispatch after a run exit: the state round-trips through
-    /// a clone so the dispatcher never borrows the backend.
+    /// Dispatch after a run exit: the dispatch lanes round-trip
+    /// so the dispatcher never borrows the backend.
     fn dispatch_import(
         &mut self,
         index: u32,
         mem_bytes: &mut [u8],
     ) -> Result<SvcOutcome, FiberEnd> {
-        let mut state = self
-            .backend
-            .as_ref()
-            .expect("backend present")
-            .state()
-            .clone();
+        let mut state =
+            SvcState::from_cpu(self.backend.as_ref().expect("backend present").state());
         let outcome = self.dispatcher().dispatch(index, &mut state, mem_bytes);
-        *self.backend.as_mut().expect("backend present").state_mut() = state;
+        state.apply_to(self.backend.as_mut().expect("backend present").state_mut());
         outcome
     }
 
@@ -2178,7 +2173,8 @@ impl<H: ImportDispatch> DynarmicThread<H> {
     }
 
     fn return_to_caller(&mut self) {
-        return_to_caller_state(self.backend.as_mut().expect("backend present").state_mut());
+        let state = self.backend.as_mut().expect("backend present").state_mut();
+        return_to_caller_state(&mut state.regs, &mut state.cpsr);
     }
 }
 
@@ -2305,7 +2301,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         sa_bank_cache: &mut self.sa_bank_cache,
                     };
                     let mut handler = |imm: u32,
-                                       state: &mut CpuState,
+                                       state: &mut SvcState,
                                        mem: &mut dyn GuestMemory|
                      -> SvcAction {
                         let thumb = state.thumb();
@@ -2328,7 +2324,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                             Some(SvcTrap::Redirect(target, target_thumb))
                                 if !mem.code_written() =>
                             {
-                                jump_to_redirect_state(state, target, target_thumb);
+                                jump_to_redirect_state(&mut state.regs, &mut state.cpsr, target, target_thumb);
                                 return SvcAction::Continue;
                             }
                             Some(SvcTrap::Extern(index)) => index,
@@ -2346,7 +2342,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                                 // this Continue still stops at the
                                 // block boundary before any stale
                                 // block can run.
-                                return_to_caller_state(state);
+                                return_to_caller_state(&mut state.regs, &mut state.cpsr);
                                 dispatcher
                                     .shared
                                     .stats
@@ -2591,7 +2587,7 @@ impl<H: ImportDispatch> GuestThread for DynarmicThread<H> {
                         unreachable!("guard classified")
                     };
                     let state = self.backend.as_mut().expect("backend present").state_mut();
-                    jump_to_redirect_state(state, target, thumb);
+                    jump_to_redirect_state(&mut state.regs, &mut state.cpsr, target, thumb);
                     continue;
                 }
                 other => {
@@ -3263,7 +3259,7 @@ mod coherence_tests {
                 clock_cache: &mut clock_cache,
                 sa_bank_cache: &mut sa_bank_cache,
             };
-            let mut state = CpuState::default();
+            let mut state = SvcState::default();
             state.regs[0] = if index == 3 { 3 } else { BASE + 0x100 };
             state.regs[1] = 0x55;
             let outcome = match dispatcher.dispatch(index, &mut state, &mut mem) {
