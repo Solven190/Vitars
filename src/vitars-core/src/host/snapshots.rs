@@ -471,7 +471,7 @@ impl TextureSnapshots {
     /// for), which leaves the caller on the whole-texture path exactly as before.
     ///
     /// See the call site for the census that motivates it. The bytes charged to
-    /// `DrawTextureCompare` are the ones actually moved, which is the point.
+    /// `DrawTextureCompare` are the dirty bytes compared, which is the point.
     pub(super) fn reread_dirty_runs(
         &mut self,
         ctx: &GuestCtx,
@@ -519,8 +519,42 @@ impl TextureSnapshots {
             self.run_scratch = runs;
             return None;
         }
-        // Every page clean: the shortcut above should have caught this, but a map that says
-        // so here says the same thing, and the answer is the retained buffer.
+        // COMPARE THE RUNS IN PLACE when the backing can lend the range.
+        //
+        // The read loop below copies every dirty run out of guest memory to
+        // compare it - an allocation, a copy and a memcmp per run, and for a
+        // changed texture a second copy of each piece into the rebuilt
+        // buffer. On a device log that was the compare phase: 8.7 ms over
+        // 777 entries and 4 MB a present, traffic the whole-texture compare
+        // below already avoids by borrowing. One borrow of the range, the
+        // runs compared where they lie, and a copy only when a run actually
+        // changed - of the live bytes whole, which the clean pages already
+        // proved equal to `retained`, so it is the same buffer the read
+        // loop builds with one pass instead of two. A backing that cannot
+        // lend, or the `VITARS_INPLACE_COMPARE=0` control, keeps the read
+        // loop exactly as it was.
+        if runs.is_empty() {
+            // Every page clean: the shortcut above should have caught this,
+            // but a map that says so here says the same thing, and the
+            // answer is the retained buffer.
+            self.run_scratch = runs;
+            return Some(Reread::Unchanged(retained.clone()));
+        }
+        if inplace_compare() {
+            let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
+            if let Some(live) = ctx.borrow_bytes(addr, len) {
+                crate::perf::note_bytes(crate::perf::Phase::DrawTextureCompare, dirty_bytes);
+                let changed = runs
+                    .iter()
+                    .any(|&(start, end)| live[start..end] != retained[start..end]);
+                self.run_scratch = runs;
+                return Some(if changed {
+                    Reread::Changed(live.to_vec().into())
+                } else {
+                    Reread::Unchanged(retained.clone())
+                });
+            }
+        }
         let mut changed = false;
         let mut fresh: Vec<u8> = Vec::new();
         for &(start, end) in runs.iter() {

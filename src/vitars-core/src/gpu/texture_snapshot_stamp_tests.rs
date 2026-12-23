@@ -13,6 +13,8 @@ struct Counters {
     bumps: Rc<Cell<u32>>,
     /// Times the snapshot cache borrowed bytes to COMPARE them.
     borrows: Rc<Cell<u32>>,
+    /// Times guest bytes were copied out through `read`.
+    reads: Rc<Cell<u32>>,
     /// Times the epoch ran out and the map had to be wiped.
     wraps: Rc<Cell<u32>>,
     /// Times a proved range was re-armed for store trapping.
@@ -196,6 +198,7 @@ impl GuestMemory for StampedMemory {
         }
     }
     fn read(&self, off: usize, buf: &mut [u8]) {
+        self.c.reads.set(self.c.reads.get() + 1);
         buf.copy_from_slice(&self.bytes[off..off + buf.len()]);
     }
     fn write(&mut self, off: usize, bytes: &[u8]) {
@@ -1123,6 +1126,65 @@ fn a_dirty_page_reread_answers_what_a_full_reread_would() {
         Arc::ptr_eq(&third, &fourth),
         "an untouched texture is the same buffer"
     );
+}
+
+/// A dirty re-read over several runs compares them IN PLACE: one borrow of
+/// the whole range, no per-run copy out of guest memory, and a copy only
+/// when a run actually changed. Copying each run first to compare it was
+/// the compare phase's traffic on a device log (8.7 ms over 777 entries
+/// and 4 MB a present): allocation plus copy plus memcmp for bytes the
+/// backing could lend.
+#[test]
+fn a_dirty_reread_compares_its_runs_in_place_with_one_borrow() {
+    let c = Counters::default();
+    // Five pages, so pages 1 and 3 dirty are two separate runs.
+    let len = 5 * PAGE;
+    let mut mem = StampedMemory::new(len + PAGE, c.clone());
+    for (i, b) in mem.bytes.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let mut regs = [0u32; REG_COUNT];
+    let mut vfp = [0u32; VFP_ARG_COUNT];
+    let mut snaps = TextureSnapshots::new();
+    let first = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.get_or_read(&ctx, 0, len)
+    };
+
+    // Both runs rewritten with the bytes they already held.
+    snaps.begin_scene();
+    snaps.end_scene_for_test();
+    for page in [1, 3] {
+        let same = mem.bytes[page * PAGE];
+        mem.guest_store(page * PAGE, same);
+    }
+    let (borrows, reads) = (c.borrows.get(), c.reads.get());
+    let second = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.get_or_read(&ctx, 0, len)
+    };
+    assert!(Arc::ptr_eq(&first, &second), "same bytes, same buffer");
+    assert_eq!(
+        c.borrows.get() - borrows,
+        1,
+        "two runs are compared over one borrow of the range"
+    );
+    assert_eq!(c.reads.get(), reads, "nothing is copied out to compare");
+
+    // One run changed: still one borrow, and the new buffer is guest
+    // memory exactly, untouched pages included.
+    snaps.begin_scene();
+    snaps.end_scene_for_test();
+    mem.guest_store(3 * PAGE + 7, 0xAB);
+    let (borrows, reads) = (c.borrows.get(), c.reads.get());
+    let third = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.get_or_read(&ctx, 0, len)
+    };
+    assert!(!Arc::ptr_eq(&first, &third), "changed bytes, new buffer");
+    assert_eq!(&third[..], &mem.bytes[..len]);
+    assert_eq!(c.borrows.get() - borrows, 1);
+    assert_eq!(c.reads.get(), reads, "the changed copy comes from the borrow");
 }
 
 /// THE REGRESSION THIS EXISTS FOR: one epoch per SCENE, not one per snapshot.
