@@ -3203,7 +3203,7 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
         )
     };
     for pass in 0..2 {
-        let (scene_out, direct, claimed) = substitute_rendered_with_specs(
+        let (scene_out, direct, _, claimed) = substitute_rendered_with_specs(
             &window,
             &mut live,
             &mut RetainedTargets::new(),
@@ -5001,6 +5001,7 @@ fn the_host_draws_memory_windows_and_vertex_samplers() {
                 scale: 1,
             },
             &Vec::new(),
+            &Vec::new(),
         )
         .expect("vertex window scene plans");
     assert_eq!(planned.arena_bytes.window, 80);
@@ -5159,6 +5160,25 @@ fn memory_window_blocks_pack_exactly() {
     };
     assert_eq!(header(0), [0x1000, 16, 8]);
     assert_eq!(header(1), [0x1010, 16, 12]);
+    // Eight-byte-texel GPU fills land their window data on
+    // an eight-byte boundary in every span: a first span
+    // padded for its fill must not leave a second filled
+    // span four bytes past one.
+    let filled = vec![
+        (0x1004u32, Arc::from([5u8; 64].as_slice())),
+        (0x1008, Arc::from([6u8; 64].as_slice())),
+        (0x2000, Arc::from([7u8; 64].as_slice())),
+    ];
+    let plan = plan_windows(
+        &[spec(1 << 20, true), spec(1 << 20, true), spec(1 << 20, true)],
+        &filled,
+        Some(&[64, 64, 64]),
+        1 << 20,
+        &[false, true, true],
+    )
+    .expect("filled per-draw plan");
+    assert_eq!(plan.data[1].0 % 8, 0, "first filled span aligns");
+    assert_eq!(plan.data[2].0 % 8, 0, "second filled span aligns");
     // The second window's bytes win where they overlap the
     // first's, as one snapshot of the same memory.
     assert!(block.bytes[32..48].iter().all(|b| *b == 3));
@@ -6931,15 +6951,20 @@ fn non_rasterising_draws_judge_no_binding_or_window() {
             "the rasterising draw paints green whole"
         );
     }
-    // Guards: the same binding and window on a draw that
-    // rasterises refuse whole, as does an unknown
-    // primitive, whose assembly is not guessed away.
+    // Guards: the same binding on a draw that rasterises
+    // refuses whole, as does a texel-splitting window no
+    // GPU fill spells and an unknown primitive, whose
+    // assembly is not guessed away. The aligned window
+    // above fills on the GPU where it rasterises.
     let mut unknown = inexact();
     unknown.gxp.as_mut().expect("gxp").primitive = 0x2000_0000;
     unknown.gxp.as_mut().expect("gxp").index_count = 2;
+    let mut splitting = windowed();
+    splitting.gxp.as_mut().expect("gxp").mem_windows =
+        vec![(0x2002, Arc::from(vec![0u8; 32].as_slice()))];
     for (draws, reason) in [
         (vec![inexact(), green()], IneligibleReason::Texture),
-        (vec![windowed(), green()], IneligibleReason::MemoryWindow),
+        (vec![splitting, green()], IneligibleReason::MemoryWindow),
         (vec![unknown, green()], IneligibleReason::Texture),
     ] {
         assert_eq!(
@@ -7140,4 +7165,221 @@ fn non_rasterising_readers_retain_and_read_nothing() {
     );
     assert_eq!(targets.len(), 2, "the read clear pass draws");
     assert_eq!(texel(&targets[1].rgba, 0, 0), [255, 0, 0, 255]);
+}
+
+/// raw64 surface fills on the GPU: the writer's texel
+/// bytes spell f32 1.0 in every lane the window reads,
+/// so a filled window paints white (magenta through
+/// the raw64 word spacing) where the captured zeroes
+/// paint black, and no materialisation, window fence
+/// or scene clone stands between the passes. A
+/// composite's latest writer wins, pitch padding keeps
+/// the captured bytes, and a packed or texel-splitting
+/// window keeps its refusal whole.
+#[test]
+fn memory_window_fills_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    // Texel bytes [0, 0, 128, 63] are f32 1.0 little-endian.
+    let one = [0.0, 0.0, 128.0 / 255.0, 63.0 / 255.0];
+    let reader = |addr: u32| {
+        let mut bound = draw([1.0, 0.0, 0.0, 1.0]);
+        {
+            let gxp = bound.gxp.as_mut().expect("gxp");
+            gxp.fprog = mem_fragment_program().into();
+            gxp.frag_mem_windows = vec![(addr, Arc::from(vec![0u8; 64].as_slice()))];
+        }
+        let mut pass = scene(vec![bound]);
+        pass.target.as_mut().expect("target").data_addr = 0x3000;
+        pass
+    };
+    let run = |chain: &[RenderScene]| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, chain, [0.0, 0.0, 0.0, 1.0], 16)
+                .expect("window fill chain"),
+        );
+        let timing = &renderer.chain_timing;
+        (
+            targets,
+            (
+                timing.materialisations,
+                timing.mat_window,
+                timing.clone_draws,
+                timing.window_fills,
+            ),
+        )
+    };
+    // Identity byte surface: refused whole before.
+    let (targets, counters) = run(&[scene(vec![draw(one)]), reader(0x1000)]);
+    assert_eq!(counters, (0, 0, 0, 1), "identity window counters");
+    assert!(
+        targets[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [255, 255, 255, 255]),
+        "identity window fills white"
+    );
+    // Raw64: the same bytes a word apart, no fence.
+    let mut raw = scene(vec![draw(one)]);
+    raw.target.as_mut().expect("target").format = 0x1100_0000;
+    let (targets, counters) = run(&[raw, reader(0x1000)]);
+    assert_eq!(counters, (0, 0, 0, 1), "raw64 window counters");
+    assert!(
+        targets[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [255, 0, 255, 0]),
+        "raw64 window fills magenta"
+    );
+    // Composite: a 1x1 black writer over the first texel
+    // wins that lane alone.
+    let mut black = scene(vec![draw([0.0, 0.0, 0.0, 0.0])]);
+    {
+        let target = black.target.as_mut().expect("target");
+        target.width = 1;
+        target.height = 1;
+        target.stride_px = 1;
+    }
+    let (targets, counters) = run(&[scene(vec![draw(one)]), black, reader(0x1000)]);
+    assert_eq!(counters, (0, 0, 0, 1), "composite window counters");
+    assert!(
+        targets[2]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [0, 255, 255, 255]),
+        "composite window latest writer wins"
+    );
+    // Pitch padding keeps the captured bytes: the window
+    // starts in row 0's padding, so its first vec4 is
+    // the captured zeroes however row 1 fills behind it.
+    let mut wide = scene(vec![draw(one)]);
+    wide.target.as_mut().expect("target").stride_px = 16;
+    let (targets, counters) = run(&[wide, reader(0x1000 + 32)]);
+    assert_eq!(counters, (0, 0, 0, 1), "padding window counters");
+    assert!(
+        targets[1].rgba.chunks_exact(4).all(|t| t == [0, 0, 0, 0]),
+        "padding window keeps captured bytes"
+    );
+    // Vertex window over the identity surface, and a
+    // multisampled writer whose resolve the window reads.
+    let mut vertex_reader = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = vertex_reader.gxp.as_mut().expect("gxp");
+        gxp.vprog = mem_vertex_program().into();
+        gxp.mem_windows = vec![(0x1000, Arc::from(vec![0u8; 64].as_slice()))];
+    }
+    let mut vertex_pass = scene(vec![vertex_reader]);
+    vertex_pass.target.as_mut().expect("target").data_addr = 0x3000;
+    let (targets, counters) = run(&[scene(vec![draw(one)]), vertex_pass]);
+    assert_eq!(counters, (0, 0, 0, 1), "vertex window counters");
+    assert!(
+        targets[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [255, 255, 255, 255]),
+        "vertex window fills white"
+    );
+    let mut msaa_writer = scene(vec![draw(one)]);
+    {
+        let target = msaa_writer.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    let (targets, counters) = run(&[msaa_writer, reader(0x1000)]);
+    assert_eq!(counters, (0, 0, 0, 1), "msaa window counters");
+    assert!(
+        targets[1]
+            .rgba
+            .chunks_exact(4)
+            .all(|t| t == [255, 255, 255, 255]),
+        "msaa window fills white"
+    );
+    // Packed and texel-splitting windows refuse whole.
+    let mut packed = scene(vec![draw(one)]);
+    packed.target.as_mut().expect("target").format = 0x3000_0000;
+    for chain in [
+        vec![packed, reader(0x1000)],
+        vec![scene(vec![draw(one)]), reader(0x1002)],
+    ] {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        assert_eq!(
+            renderer
+                .draw_chain(&device, &chain, [0.0, 0.0, 0.0, 1.0], 16)
+                .expect("refused window chain"),
+            GxmChainOutcome::Ineligible(IneligibleReason::MemoryWindow),
+            "packed or splitting window refuses"
+        );
+    }
+}
+
+/// A 720x408 raw64 surface read through a 64-byte
+/// fragment window: the CPU fill materialised the whole
+/// surface behind a fence to spell those bytes in a
+/// cloned scene, the GPU fill copies the rows the
+/// packed block can read.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_memory_window_fill_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    // The writer moves each round, so no retained CPU
+    // bytes answer the next chain: the old fill pays its
+    // fence and readback every round, as a title whose
+    // surface the chain renders fresh does.
+    let chain = |round: u32| {
+        let addr = 0x10_0000 + round * 0x40_0000;
+        let mut quad = draw([0.0, 0.0, 128.0 / 255.0, 63.0 / 255.0]);
+        quad.viewport = [360.0, 204.0, 2.0, -2.0, 0.5, 0.5];
+        quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+        let mut colour = scene(vec![quad]);
+        {
+            let target = colour.target.as_mut().expect("target");
+            target.data_addr = addr;
+            target.width = 720;
+            target.height = 408;
+            target.stride_px = 720;
+            target.format = 0x1100_0000;
+        }
+        let mut bound = draw([1.0, 0.0, 0.0, 1.0]);
+        {
+            let gxp = bound.gxp.as_mut().expect("gxp");
+            gxp.fprog = mem_fragment_program().into();
+            gxp.frag_mem_windows = vec![(addr, Arc::from(vec![0u8; 64].as_slice()))];
+        }
+        let mut reader = scene(vec![bound]);
+        reader.target.as_mut().expect("target").data_addr = addr + 0x30_0000;
+        [colour, reader]
+    };
+    let rounds = 10;
+    let mut started = std::time::Instant::now();
+    for round in 0..rounds + 3 {
+        match renderer
+            .draw_chain(&device, &chain(round), [0.0, 0.0, 1.0, 1.0], 32)
+            .expect("bench chain")
+        {
+            GxmChainOutcome::Drawn(_) => {}
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("bench chain refused: {}", reason.as_str())
+            }
+        }
+        if round == 2 {
+            started = std::time::Instant::now();
+        }
+    }
+    let timing = &renderer.chain_timing;
+    eprintln!(
+        "bench_memory_window_fill_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
+         materialisations {}, mat_window {}, clone_draws {}",
+        rounds,
+        started.elapsed().as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1000.0 / rounds as f64,
+        timing.materialisations,
+        timing.mat_window,
+        timing.clone_draws
+    );
 }

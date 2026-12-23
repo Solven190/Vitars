@@ -4101,6 +4101,21 @@ pub(super) struct DepthBlockKey {
     pub(super) viewport_enabled: bool,
 }
 
+/// One GPU window fill planned whole: the standing
+/// surface it reads, resting in transfer-source layout,
+/// and where its texels land in the scene arena.
+#[derive(Clone, Copy)]
+pub(super) struct PlannedWindowFill {
+    pub(super) source: ColourRef,
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) width: u32,
+    pub(super) rows: u32,
+    pub(super) dst: u64,
+    pub(super) row_pitch_px: u32,
+    pub(super) texel_bytes: u32,
+}
+
 pub(super) struct PlannedScene {
     /// No colour attachment: the render pass carries the
     /// depth-stencil surface alone, at its stated extent,
@@ -4238,6 +4253,11 @@ pub(super) struct PlannedScene {
     pub(super) window_buckets: Vec<Vec<WindowPlacement>>,
     pub(super) window_dedup_hits: u64,
     pub(super) window_dedup_bytes: u64,
+    /// GPU window fills planned into the arena: image
+    /// copies recorded before the pass, in pass order,
+    /// landing an earlier surface's tight rows in the
+    /// packed window blocks planning placed.
+    pub(super) window_fills: Vec<PlannedWindowFill>,
     /// Depth blocks already placed this scene, by exact
     /// key: identical blocks bind one offset.
     pub(super) depth_blocks: HashMap<DepthBlockKey, u64>,
@@ -4891,6 +4911,7 @@ mod tests {
             window_buckets: Vec::new(),
             window_dedup_hits: 0,
             window_dedup_bytes: 0,
+            window_fills: Vec::new(),
             depth_blocks: HashMap::new(),
             depth_dedup_hits: 0,
             depth_dedup_bytes: 0,

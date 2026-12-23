@@ -258,6 +258,7 @@ fn repeated_draw_state_hits_and_variants_miss() {
                 ColourStart::Clear([0.0; 4]),
                 intent,
                 &Vec::new(),
+                &Vec::new(),
             )
             .expect("scene plans")
     };
@@ -484,6 +485,7 @@ fn pipeline_spellings_creation_cannot_tell_apart_share_one_pipeline() {
                 ColourStart::Clear([0.0; 4]),
                 intent,
                 &Vec::new(),
+                &Vec::new(),
             )
             .expect("scene plans");
         assert_eq!(
@@ -541,7 +543,7 @@ fn bench_pipeline_variant_churn() {
     for at in 0..3 {
         drop(
             renderer
-                .plan_scene(&device, &chain(at), ColourStart::Clear([0.0; 4]), intent, &Vec::new())
+                .plan_scene(&device, &chain(at), ColourStart::Clear([0.0; 4]), intent, &Vec::new(), &Vec::new())
                 .expect("warm chain plans"),
         );
     }
@@ -549,7 +551,7 @@ fn bench_pipeline_variant_churn() {
     for at in 3..34 {
         let started = std::time::Instant::now();
         let planned = renderer
-            .plan_scene(&device, &chain(at), ColourStart::Clear([0.0; 4]), intent, &Vec::new())
+            .plan_scene(&device, &chain(at), ColourStart::Clear([0.0; 4]), intent, &Vec::new(), &Vec::new())
             .expect("bench chain plans");
         plan_ms.push(started.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(planned.draws.len(), 99);

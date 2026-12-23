@@ -389,6 +389,11 @@ pub(super) struct SubstituteSplit {
     pub(super) mat_retained: u64,
     pub(super) mat_window: u64,
     pub(super) mat_plane: u64,
+    /// Windows an earlier surface filled on the GPU, by
+    /// distinct captured allocation: the fence and clone
+    /// the CPU fill paid are the mat-window count beside
+    /// it, so the two together name the family whole.
+    pub(super) window_fills: u64,
 }
 
 impl SubstituteSplit {
@@ -401,6 +406,7 @@ impl SubstituteSplit {
         self.mat_retained += other.mat_retained;
         self.mat_window += other.mat_window;
         self.mat_plane += other.mat_plane;
+        self.window_fills += other.window_fills;
     }
 }
 
@@ -2086,7 +2092,7 @@ pub(super) fn substitute_rendered<'a>(
         &mut |_| false,
         &mut SelfWindowSpecCache::default(),
     )
-    .map(|(scene, direct, _)| (scene, direct))
+    .map(|(scene, direct, _, _)| (scene, direct))
 }
 
 /// [`substitute_rendered`] spelling self windows through
@@ -2105,7 +2111,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     plane_source: &mut dyn FnMut(&PlaneWriter, bool) -> Option<PlaneSource>,
     decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
     self_specs: &mut SelfWindowSpecCache,
-) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds, ClaimedStats)> {
+) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds, WindowFills, ClaimedStats)> {
     // Standing surfaces in pass order, by live index.
     let standing: Vec<usize> = live
         .iter()
@@ -2180,6 +2186,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     if !touches {
         return Ok((
             std::borrow::Cow::Borrowed(scene),
+            Vec::new(),
             Vec::new(),
             ClaimedStats::default(),
         ));
@@ -2296,20 +2303,6 @@ pub(super) fn substitute_rendered_with_specs<'a>(
             }
             continue;
         };
-        if gxp
-            .mem_windows
-            .iter()
-            .chain(gxp.frag_mem_windows.iter())
-            .any(|window| {
-                standing.iter().any(|&index| {
-                    let surface = live[index].surface;
-                    vitars_platform::gpu::raw64_color_format(surface.format)
-                        && overlaps(window.0, window.1.len() as u64, &surface)
-                })
-            })
-        {
-            clone_needed = true;
-        }
         for (vertex, bound_textures) in [(false, &gxp.textures), (true, &gxp.vertex_textures)] {
             for (binding_index, bound) in bound_textures.iter().enumerate() {
                 let tex = &bound.tex;
@@ -3344,31 +3337,117 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     }
     // A memory window naming an earlier pass's surface
     // reads bytes that pass rendered on the GPU, not the
-    // captured guest bytes. A standing raw64 target's
-    // readback fills it byte for byte below; a window
-    // over any other earlier colour surface, standing or
-    // superseded, or over an earlier plane at the ranges
-    // its guest format and stride spell, refuses whole
-    // rather than binding stale bytes. Judged after the
-    // bindings, as the shape preflight judged them, so a
-    // texture refusal keeps its name.
-    for window in scene
+    // captured guest bytes. Where every surface it meets
+    // stands on the GPU in the identity byte layout -
+    // raw64 and the four-byte formats at selector zero -
+    // its tight rows copy into the packed window block in
+    // this scene's command buffer, in pass order, and no
+    // fence, readback or clone stands between the passes.
+    // A standing raw64 window no copy spells whole keeps
+    // the CPU fill below; a window over any other earlier
+    // colour surface, standing or superseded, or over an
+    // earlier plane at the ranges its guest format and
+    // stride spell, refuses whole rather than binding
+    // stale bytes. Judged after the bindings, as the
+    // shape preflight judged them, so a texture refusal
+    // keeps its name.
+    let mut window_fills: WindowFills = Vec::new();
+    // One verdict a captured allocation: the same window
+    // bound by two draws under spellings only one of
+    // which a copy can align fills by the weaker verdict
+    // whole, never half on the GPU and half stale.
+    let mut window_verdicts: Vec<(usize, u32, bool)> = Vec::new();
+    for draw in scene
         .draws
         .iter()
         .filter(|draw| draw_rasterises(scene, draw))
         .filter_map(|draw| draw.gxp.as_ref())
-        .flat_map(|gxp| gxp.mem_windows.iter().chain(gxp.frag_mem_windows.iter()))
     {
+      for set in [&draw.mem_windows, &draw.frag_mem_windows] {
+        // A per-draw span places its windows by guest
+        // address: a set naming a window off the word
+        // grid cannot promise a copy's destination
+        // alignment, so its windows keep the old verdict.
+        let set_aligned = set.iter().all(|window| window.0 % 4 == 0);
+        for window in set {
         let depth_overlap = earlier_planes.iter().any(|plane| {
             plane
                 .ranges
                 .iter()
                 .any(|&(addr, bytes)| window_overlaps(window, addr, bytes))
         });
-        let colour_overlap = live.iter().any(|slot| {
-            !vitars_platform::gpu::raw64_color_format(slot.surface.format)
-                && overlaps(window.0, window.1.len() as u64, &slot.surface)
+        let touching: Vec<usize> = live
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| overlaps(window.0, window.1.len() as u64, &slot.surface))
+            .map(|(index, _)| index)
+            .collect();
+        let gpu_fill = if depth_overlap || touching.is_empty() || !set_aligned {
+            None
+        } else {
+            let mut copies = Vec::new();
+            let mut spelled = true;
+            for &index in &touching {
+                let slot = &live[index];
+                match (slot.standing, slot.gpu) {
+                    (true, Some(source)) => {
+                        match window_fill_copies(window, &slot.surface, source) {
+                            Some(mut part) => copies.append(&mut part),
+                            None => spelled = false,
+                        }
+                    }
+                    _ => spelled = false,
+                }
+                if !spelled {
+                    break;
+                }
+            }
+            spelled.then_some(copies)
+        };
+        let key = (Arc::as_ptr(&window.1) as *const u8 as usize, window.0);
+        let held = window_verdicts
+            .iter()
+            .find(|held| held.0 == key.0 && held.1 == key.1)
+            .map(|held| held.2);
+        if let Some(copies) = gpu_fill.filter(|_| held != Some(false)) {
+            if held.is_none() {
+                window_verdicts.push((key.0, key.1, true));
+                claimed.split.window_fills += 1;
+                window_fills.push(WindowFill {
+                    captured: window.1.clone(),
+                    addr: window.0,
+                    copies,
+                });
+            }
+            continue;
+        }
+        if held == Some(true) {
+            // A later spelling of a GPU-filled window no
+            // copy aligns: the fill leaves whole and the
+            // old verdict below answers every spelling.
+            window_verdicts
+                .iter_mut()
+                .find(|held| held.0 == key.0 && held.1 == key.1)
+                .expect("held checked")
+                .2 = false;
+            claimed.split.window_fills -= 1;
+            window_fills.retain(|fill| {
+                !(Arc::ptr_eq(&fill.captured, &window.1) && fill.addr == window.0)
+            });
+        } else if held.is_none() && !touching.is_empty() {
+            window_verdicts.push((key.0, key.1, false));
+        }
+        let colour_overlap = touching.iter().any(|&index| {
+            !vitars_platform::gpu::raw64_color_format(live[index].surface.format)
         });
+        if !depth_overlap
+            && !colour_overlap
+            && touching.iter().any(|&index| live[index].standing)
+        {
+            // The raw64 CPU fill below, in the clone it
+            // forces.
+            clone_needed = true;
+        }
         if depth_overlap || colour_overlap {
             let class = if depth_overlap { "depth" } else { "colour" };
             // Both claim families count into the key: a
@@ -3450,9 +3529,11 @@ pub(super) fn substitute_rendered_with_specs<'a>(
             );
             return refuse(IneligibleReason::MemoryWindow);
         }
+        }
+      }
     }
     if !clone_needed {
-        return Ok((std::borrow::Cow::Borrowed(scene), direct, claimed));
+        return Ok((std::borrow::Cow::Borrowed(scene), direct, window_fills, claimed));
     }
     // The clone the CPU actions force, timed in segments
     // around the window materialisations inside it: their
@@ -3492,6 +3573,15 @@ pub(super) fn substitute_rendered_with_specs<'a>(
             .iter_mut()
             .chain(gxp.frag_mem_windows.iter_mut())
         {
+            // A GPU-filled window's bytes land in its
+            // packed block at recording; filling the
+            // captured copy too would pay the fence the
+            // fill exists to remove.
+            if window_fills.iter().any(|fill| {
+                Arc::ptr_eq(&fill.captured, &window.1) && fill.addr == window.0
+            }) {
+                continue;
+            }
             for &index in &standing {
                 let surface = live[index].surface;
                 if !vitars_platform::gpu::raw64_color_format(surface.format)
@@ -3588,7 +3678,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
         }
     }
     claimed.split.clone += clone_started.elapsed();
-    Ok((std::borrow::Cow::Owned(scene), direct, claimed))
+    Ok((std::borrow::Cow::Owned(scene), direct, window_fills, claimed))
 }
 
 /// Effective sampler LOD clamp: Vulkan requires `minLod <= maxLod`, so

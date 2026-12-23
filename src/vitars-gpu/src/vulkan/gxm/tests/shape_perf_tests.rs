@@ -124,7 +124,7 @@ fn bench_measured_chain_substitute() {
         let mut kinds = [0u64; 3];
         let mut stats = ClaimedStats::default();
         for scene_at in 0..scenes.len() {
-            let (scene_out, direct, claimed) = substitute_rendered_with_specs(
+            let (scene_out, direct, _, claimed) = substitute_rendered_with_specs(
                 &scenes[scene_at],
                 &mut live[..scene_at],
                 &mut retained,

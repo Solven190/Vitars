@@ -728,7 +728,13 @@ pub(super) fn create_scene_resources(
         vk::BufferUsageFlags::VERTEX_BUFFER
             | vk::BufferUsageFlags::INDEX_BUFFER
             | vk::BufferUsageFlags::UNIFORM_BUFFER
-            | vk::BufferUsageFlags::STORAGE_BUFFER,
+            | vk::BufferUsageFlags::STORAGE_BUFFER
+            // Transfer-destination unconditionally: a GPU
+            // window fill copies an earlier surface into
+            // the packed window block, and a pooled
+            // shape's eligibility never rests on which
+            // buffers the pool happened to hold.
+            | vk::BufferUsageFlags::TRANSFER_DST,
     )?;
     (res.staging_buffer, res.staging_memory) =
         host_buffer(device, needs.buffers[1], vk::BufferUsageFlags::TRANSFER_SRC)?;

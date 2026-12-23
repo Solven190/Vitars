@@ -1571,6 +1571,7 @@ fn planned_texture_dedup_keeps_per_binding_refusals() {
             ColourStart::Clear([0.0; 4]),
             intent,
             &Vec::new(),
+            &Vec::new(),
         )
         .expect("repeated texture plans");
     assert_eq!(planned.textures.len(), 1);
@@ -1587,6 +1588,7 @@ fn planned_texture_dedup_keeps_per_binding_refusals() {
         &scene(vec![bound, refused]),
         ColourStart::Clear([0.0; 4]),
         intent,
+        &Vec::new(),
         &Vec::new(),
     ) {
         Err(PlanError::Ineligible(IneligibleReason::SamplerState)) => {}
@@ -1965,6 +1967,7 @@ fn scaled_cpu_seed_staging_buffer_holds_the_upscale() {
                 scale: 2,
             },
             &Vec::new(),
+            &Vec::new(),
         )
         .expect("scaled cpu-seeded scene plans");
     assert_eq!(planned.scale, 2, "the shape scales");
@@ -2077,6 +2080,7 @@ fn internal_resolution_stays_native_for_position_and_derivatives() {
                     adopt_colour: false,
                     scale: 2,
                 },
+                &Vec::new(),
                 &Vec::new(),
             )
             .expect("scene plans")
@@ -2216,6 +2220,7 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
             ColourStart::Clear([0.0; 4]),
             intent,
             &Vec::new(),
+            &Vec::new(),
         )
         .expect("shared SA scene plans");
     let sa_offsets: Vec<Vec<u64>> = planned
@@ -2269,6 +2274,7 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
             ColourStart::Clear([0.0; 4]),
             intent,
             &Vec::new(),
+            &Vec::new(),
         )
         .expect("distinct SA scene plans");
     assert_eq!(planned.arena_bytes.sa, 6 * sa_range);
@@ -2317,6 +2323,7 @@ fn shared_windows_and_depth_blocks_place_once_in_the_scene_arena() {
                 &scene(draws),
                 ColourStart::Clear([0.0; 4]),
                 intent,
+                &Vec::new(),
                 &Vec::new(),
             )
             .expect("scene plans")

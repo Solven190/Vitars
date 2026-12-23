@@ -296,7 +296,7 @@ impl GxmSceneRenderer {
         start: ColourStart,
         intent: PassIntent,
     ) -> Result<GxmSceneOutcome, VulkanError> {
-        match self.submit_scene_from(device, scene, start, intent, &DirectBinds::new())? {
+        match self.submit_scene_from(device, scene, start, intent, &DirectBinds::new(), &WindowFills::new())? {
             Ok(flight) => Ok(GxmSceneOutcome::Drawn(
                 self.finish_scene(device, flight, false)?.0,
             )),
@@ -315,6 +315,7 @@ impl GxmSceneRenderer {
         start: ColourStart,
         pass_intent: PassIntent,
         direct: &DirectBinds,
+        window_fills: &WindowFills,
     ) -> Result<Result<InFlight, IneligibleReason>, VulkanError> {
         if let ColourStart::Clear(clear) = &start
             && !clear.iter().all(|channel| channel.is_finite())
@@ -353,7 +354,7 @@ impl GxmSceneRenderer {
             ));
         }
         let plan_started = std::time::Instant::now();
-        let planned = match self.plan_scene(device, scene, start, pass_intent, direct) {
+        let planned = match self.plan_scene(device, scene, start, pass_intent, direct, window_fills) {
             Ok(planned) => planned,
             Err(PlanError::Ineligible(reason)) => {
                 self.plan_time += plan_started.elapsed();
@@ -962,7 +963,7 @@ impl GxmSceneRenderer {
                 &mut self_specs,
             );
             self.state.pipelines_created += pipelines_created.get();
-            let (substituted, direct, claimed) = match substituted_result {
+            let (substituted, direct, window_fills, claimed) = match substituted_result {
                 Ok(pair) => pair,
                 Err(PlanError::Ineligible(reason)) => {
                     note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
@@ -1225,7 +1226,7 @@ impl GxmSceneRenderer {
                 adopt_colour: retains[index]
                     && matches!(start, ColourStart::LoadGpu(_)),
             };
-            match self.submit_scene_from(device, &substituted, start, intent, &direct) {
+            match self.submit_scene_from(device, &substituted, start, intent, &direct, &window_fills) {
                 Ok(Ok(flight)) => {
                     // A depth-only pass returns no entry and
                     // stands no live colour slot; its flight
@@ -1463,6 +1464,7 @@ impl GxmSceneRenderer {
                 mat_live: claimed_stats.split.mat_live,
                 mat_retained: claimed_stats.split.mat_retained,
                 mat_window: claimed_stats.split.mat_window,
+                window_fills: claimed_stats.split.window_fills,
                 mat_plane: claimed_stats.split.mat_plane,
                 mat_seed: mat_seed.get(),
                 plan: self.plan_time - plan_before,

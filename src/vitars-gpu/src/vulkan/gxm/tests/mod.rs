@@ -259,7 +259,7 @@ fn chain_verdict_counted(scenes: &[RenderScene]) -> Result<ClaimedStats, Ineligi
             &mut |_| false,
             &mut SelfWindowSpecCache::default(),
         ) {
-            Ok((_, _, scene_claimed)) => claimed.add(scene_claimed),
+            Ok((_, _, _, scene_claimed)) => claimed.add(scene_claimed),
             Err(PlanError::Ineligible(reason)) => return Err(reason),
             Err(PlanError::Vulkan(error)) => panic!("substitution failed: {error}"),
         }

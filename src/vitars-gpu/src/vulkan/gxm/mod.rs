@@ -51,8 +51,9 @@
 //! wgpu chain binds them - header vec4s plus the captured
 //! bytes, uniform or read-only storage as the linked module
 //! declares, per-draw extents for a fragment set no static
-//! reach bounds, and a window over an earlier raw64 target
-//! filled from that target's readback - and vertex samplers
+//! reach bounds, and a window over an earlier identity or
+//! raw64 surface filled from that surface on the GPU - and
+//! vertex samplers
 //! bind in set 2 after the fragment pairs. A fragment
 //! program that reads the destination colour linearly
 //! blends from a second source in the ROP where the device
@@ -531,6 +532,7 @@ struct ChainTiming {
     mat_live: u64,
     mat_retained: u64,
     mat_window: u64,
+    window_fills: u64,
     mat_plane: u64,
     mat_seed: u64,
     plan: std::time::Duration,

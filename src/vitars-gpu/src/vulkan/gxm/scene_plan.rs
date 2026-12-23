@@ -301,6 +301,7 @@ impl GxmSceneRenderer {
         start: ColourStart,
         pass_intent: PassIntent,
         direct: &DirectBinds,
+        window_fills: &WindowFills,
     ) -> PlanResult<PlannedScene> {
         // The pipeline and sampler caches clear wholesale
         // at a chain or scene begin, never mid-chain: the
@@ -847,6 +848,7 @@ impl GxmSceneRenderer {
             window_buckets: std::mem::take(&mut self.state.spares.window_buckets),
             window_dedup_hits: 0,
             window_dedup_bytes: 0,
+            window_fills: Vec::new(),
             depth_blocks: std::mem::take(&mut self.state.spares.depth_blocks),
             depth_dedup_hits: 0,
             depth_dedup_bytes: 0,
@@ -932,6 +934,7 @@ impl GxmSceneRenderer {
                 &drawn,
                 state_scene,
                 &mut draw_state,
+                window_fills,
             ) {
                 Ok(Some(planned_draw)) => {
                     planned.draws.push(planned_draw);
@@ -996,6 +999,7 @@ impl GxmSceneRenderer {
         drawn: &DrawnRects,
         state_scene: DrawStateScene,
         draw_state: &mut DrawStateCache,
+        window_fills: &WindowFills,
     ) -> PlanResult<Option<PlannedDraw>> {
         let Some(gxp) = draw.gxp.as_ref() else {
             return refuse(IneligibleReason::DrawWithoutGxp);
@@ -1482,7 +1486,19 @@ impl GxmSceneRenderer {
                     (planned.width, planned.height),
                 )
             });
-            let Some(window_plan) = plan_windows(spec, captured, extents.as_deref(), max_bytes) else {
+            let align8: Vec<bool> = captured
+                .iter()
+                .map(|window| {
+                    window_fills.iter().any(|fill| {
+                        Arc::ptr_eq(&fill.captured, &window.1)
+                            && fill.addr == window.0
+                            && fill.copies.iter().any(|copy| copy.texel_bytes == 8)
+                    })
+                })
+                .collect();
+            let Some(window_plan) =
+                plan_windows(spec, captured, extents.as_deref(), max_bytes, &align8)
+            else {
                 return refuse_detail(
                     IneligibleReason::MemoryWindow,
                     format!(
@@ -1511,11 +1527,11 @@ impl GxmSceneRenderer {
                     .find(|held| held.matches(spec, captured, extents.as_deref(), align))
                     .map(|held| held.offset)
             });
-            let offset = match placed {
+            let (offset, fresh) = match placed {
                 Some(offset) => {
                     planned.window_dedup_hits += 1;
                     planned.window_dedup_bytes += window_plan.len as u64;
-                    offset
+                    (offset, false)
                 }
                 None => {
                     let offset =
@@ -1544,9 +1560,73 @@ impl GxmSceneRenderer {
                             align,
                             offset,
                         });
-                    offset
+                    (offset, true)
                 }
             };
+            if fresh {
+                // The copies land after the host bytes they
+                // overwrite, in the consuming scene's
+                // command buffer: a deduped block fills
+                // once, a second spelling of one captured
+                // window fills its own. A destination no
+                // copy can align refuses the scene whole,
+                // the verdict substitution already promised
+                // this window.
+                for (window, &(data, packed)) in
+                    captured.iter().zip(window_plan.data.iter())
+                {
+                    let Some(fill) = window_fills.iter().find(|fill| {
+                        Arc::ptr_eq(&fill.captured, &window.1) && fill.addr == window.0
+                    }) else {
+                        continue;
+                    };
+                    for copy in &fill.copies {
+                        // Only the bytes packing landed are
+                        // readable in this block: a capture
+                        // longer than its declared or
+                        // per-draw window clips here, as the
+                        // CPU fill's longer write clipped at
+                        // packing.
+                        let texel = u64::from(copy.texel_bytes);
+                        let row_bytes = u64::from(copy.width) * texel;
+                        let pitch_bytes = u64::from(copy.row_pitch_px) * texel;
+                        for row in 0..copy.rows {
+                            let start = copy.dst + u64::from(row) * pitch_bytes;
+                            let end = (start + row_bytes).min(packed);
+                            if start >= end {
+                                continue;
+                            }
+                            if (end - start) % texel != 0 {
+                                return refuse(IneligibleReason::MemoryWindow);
+                            }
+                            let dst = offset + data + start;
+                            if dst % texel != 0 {
+                                return refuse(IneligibleReason::MemoryWindow);
+                            }
+                            let planned_fill = PlannedWindowFill {
+                                source: copy.source,
+                                x: copy.x,
+                                y: copy.y + row,
+                                width: ((end - start) / texel) as u32,
+                                rows: 1,
+                                dst,
+                                row_pitch_px: copy.row_pitch_px,
+                                texel_bytes: copy.texel_bytes,
+                            };
+                            let held = planned.window_fills.iter().any(|held| {
+                                held.source.image == planned_fill.source.image
+                                    && held.x == planned_fill.x
+                                    && held.y == planned_fill.y
+                                    && held.width == planned_fill.width
+                                    && held.dst == planned_fill.dst
+                            });
+                            if !held {
+                                planned.window_fills.push(planned_fill);
+                            }
+                        }
+                    }
+                }
+            }
             uniforms.push((
                 set,
                 1,

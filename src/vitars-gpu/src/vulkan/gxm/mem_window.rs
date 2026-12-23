@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use super::{ColourRef, TargetSurface, encode_is_identity, surface_kind};
+
 use vitars_shader::module::{
     MemWindow, mem_window_bind_bytes, mem_window_per_draw, mem_window_placements,
     mem_window_storage,
@@ -25,6 +27,11 @@ pub(super) struct WindowBlock {
 pub(super) struct WindowPlan {
     pub(super) len: usize,
     pub(super) storage: bool,
+    /// Each window's packed data in the block: its byte
+    /// offset and how many captured bytes packing lands
+    /// there, as [`pack_windows_into`] spells them. A GPU
+    /// fill writes through these, never its own layout.
+    pub(super) data: Vec<(u64, u64)>,
     per_draw: Option<PerDrawPlan>,
 }
 
@@ -41,6 +48,7 @@ pub(super) fn plan_windows(
     windows: &[(u32, Arc<[u8]>)],
     extents: Option<&[u32]>,
     max_bytes: u64,
+    align8: &[bool],
 ) -> Option<WindowPlan> {
     if spec.is_empty() || spec.len() != windows.len() {
         return None;
@@ -58,7 +66,25 @@ pub(super) fn plan_windows(
         let (placed, span_of) = vitars_platform::gpu::per_draw_window_spans(&addrs, extents);
         let mut spans: Vec<(u64, u64, u32)> = Vec::with_capacity(placed.len());
         let mut word = windows.len() as u64 * 4;
-        for &(start, end) in &placed {
+        for (at, &(start, end)) in placed.iter().enumerate() {
+            // A span holding an eight-byte-texel GPU fill
+            // places that window's data on an eight-byte
+            // boundary: the window sits a whole number of
+            // words into the span, so one padding word
+            // aligns every such window in it where the
+            // running word offset - header, earlier spans
+            // and their padding included - would land it
+            // four bytes past one. The header names the
+            // shifted placement, so no other window reads
+            // apart.
+            let misaligned8 = windows.iter().enumerate().any(|(i, window)| {
+                span_of[i] == at
+                    && align8.get(i).copied().unwrap_or(false)
+                    && (word + (u64::from(window.0) - start) / 4) % 2 == 1
+            });
+            if misaligned8 {
+                word += 1;
+            }
             spans.push((start, end, u32::try_from(word).ok()?));
             word += (end - start).div_ceil(4).div_ceil(4) * 4;
         }
@@ -66,9 +92,22 @@ pub(super) fn plan_windows(
         if bytes > max_bytes {
             return None;
         }
+        let data = windows
+            .iter()
+            .enumerate()
+            .map(|(i, (base, captured))| {
+                let span = spans[span_of[i]];
+                let first = span.2 + ((u64::from(*base) - span.0) / 4) as u32;
+                (
+                    u64::from(first) * 4,
+                    (captured.len() as u64).min(u64::from(extents[i])),
+                )
+            })
+            .collect();
         Some(WindowPlan {
             len: bytes as usize,
             storage,
+            data,
             per_draw: Some(PerDrawPlan { spans, span_of }),
         })
     } else {
@@ -76,9 +115,20 @@ pub(super) fn plan_windows(
         if bind_bytes > max_bytes {
             return None;
         }
+        let data = windows
+            .iter()
+            .zip(mem_window_placements(spec))
+            .map(|((_, captured), place)| {
+                (
+                    u64::from(place.first_word) * 4,
+                    (captured.len() as u64).min(u64::from(place.words) * 4),
+                )
+            })
+            .collect();
         Some(WindowPlan {
             len: bind_bytes as usize,
             storage,
+            data,
             per_draw: None,
         })
     }
@@ -136,7 +186,7 @@ pub(super) fn pack_windows(
     extents: Option<&[u32]>,
     max_bytes: u64,
 ) -> Option<WindowBlock> {
-    let plan = plan_windows(spec, windows, extents, max_bytes)?;
+    let plan = plan_windows(spec, windows, extents, max_bytes, &[])?;
     let mut bytes = vec![0u8; plan.len];
     pack_windows_into(&plan, spec, windows, extents, &mut bytes);
     Some(WindowBlock {
@@ -256,4 +306,121 @@ pub(super) fn fill_window_from_raw(
     }
     window.1 = bytes.into();
     true
+}
+
+/// One image-to-arena copy of a GPU window fill: whole
+/// texels of a standing surface's tight rows landing at
+/// `dst` bytes into the window, rows `row_pitch_px`
+/// texels apart in the window as the guest pitch spells
+/// them. `texel_bytes` is the guest and attachment texel
+/// width alike - the identity layout is the whole point.
+#[derive(Clone, Copy)]
+pub(super) struct WindowFillCopy {
+    pub(super) source: ColourRef,
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) width: u32,
+    pub(super) rows: u32,
+    pub(super) dst: u64,
+    pub(super) row_pitch_px: u32,
+    pub(super) texel_bytes: u32,
+}
+
+/// A captured window an earlier surface fills on the GPU,
+/// keyed by the captured allocation itself: planning
+/// translates the copies into each packed block naming
+/// that allocation, so a deduped block fills once and a
+/// second spelling of the same window fills its own.
+pub(super) struct WindowFill {
+    pub(super) captured: Arc<[u8]>,
+    pub(super) addr: u32,
+    pub(super) copies: Vec<WindowFillCopy>,
+}
+
+pub(super) type WindowFills = Vec<WindowFill>;
+
+/// The copies filling the part of `window` one standing
+/// surface rendered, or `None` where no image copy spells
+/// those guest bytes whole: a surface whose guest encode
+/// is not the identity byte layout (packed, permuted,
+/// float or single-channel spellings), an image at
+/// another extent than the surface, or a window splitting
+/// a texel of the surface or sitting off its texel grid.
+/// Tight rows alone copy, in row order; pitch padding
+/// and bytes past the last row keep the captured bytes,
+/// as the CPU raw fill keeps them. An empty list is a
+/// window meeting only the surface's padding.
+pub(super) fn window_fill_copies(
+    window: &(u32, Arc<[u8]>),
+    surface: &TargetSurface,
+    source: ColourRef,
+) -> Option<Vec<WindowFillCopy>> {
+    let kind = surface_kind(surface);
+    if source.kind != kind
+        || source.width != surface.width
+        || source.height != surface.height
+        || !encode_is_identity(kind, surface.format)
+    {
+        return None;
+    }
+    let bpp = u64::from(crate::gpu_state::gxm_color_bytes_per_pixel(surface.format)?);
+    if bpp != kind.bytes_per_texel() as u64 || u64::from(window.0) % bpp != 0 {
+        return None;
+    }
+    let pitch_px = surface.stride_px.max(surface.width);
+    let pitch = u64::from(pitch_px) * bpp;
+    let tight = u64::from(surface.width) * bpp;
+    let (lo, hi) = (
+        u64::from(window.0),
+        u64::from(window.0) + window.1.len() as u64,
+    );
+    let base = u64::from(surface.addr);
+    if pitch == 0 || hi <= base || lo >= base + pitch * u64::from(surface.height) {
+        return Some(Vec::new());
+    }
+    // Rows whose tight span can meet the window, bounded
+    // as the overlay judgement bounds its intervals: past
+    // the bound the old refusal or CPU fill answers whole
+    // rather than enumerating rows here.
+    let first = lo.saturating_sub(base).saturating_sub(tight) / pitch;
+    let last = ((hi - base) / pitch).min(u64::from(surface.height).saturating_sub(1));
+    if last.saturating_sub(first) > (1 << 20) {
+        return None;
+    }
+    let mut copies: Vec<WindowFillCopy> = Vec::new();
+    for row in first..=last {
+        let row_start = base + row * pitch;
+        let (start, end) = (lo.max(row_start), hi.min(row_start + tight));
+        if start >= end {
+            continue;
+        }
+        if (start - row_start) % bpp != 0 || (end - start) % bpp != 0 {
+            return None;
+        }
+        let copy = WindowFillCopy {
+            source,
+            x: ((start - row_start) / bpp) as u32,
+            y: row as u32,
+            width: ((end - start) / bpp) as u32,
+            rows: 1,
+            dst: start - lo,
+            row_pitch_px: pitch_px,
+            texel_bytes: bpp as u32,
+        };
+        // Whole rows at one pitch merge into one copy:
+        // the destination row length is the guest pitch,
+        // so consecutive identical rows are one region.
+        match copies.last_mut() {
+            Some(held)
+                if held.x == copy.x
+                    && held.width == copy.width
+                    && held.y + held.rows == copy.y
+                    && held.dst + u64::from(held.rows) * pitch == copy.dst =>
+            {
+                held.rows += 1;
+            }
+            _ => copies.push(copy),
+        }
+    }
+    Some(copies)
 }

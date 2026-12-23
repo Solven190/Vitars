@@ -2399,7 +2399,7 @@ pub(super) fn target_sample_bytes(
 /// nothing: the raw64 attachment holds the guest words
 /// themselves, and the four-byte formats at selector zero
 /// hold the readback's own channel order.
-fn encode_is_identity(kind: ColourKind, format: u32) -> bool {
+pub(super) fn encode_is_identity(kind: ColourKind, format: u32) -> bool {
     match kind {
         ColourKind::Raw64 => true,
         ColourKind::Unorm8 | ColourKind::Srgb8 => {
