@@ -984,6 +984,46 @@ impl DisplayFrame {
         })
     }
 
+    /// [`Self::is_all_black`] answered on the guest bytes in
+    /// place, for a shape [`Self::guest_byte_len`] already
+    /// honoured: alpha says nothing, pitch padding is not a
+    /// pixel, and bytes past a short read pad black, exactly
+    /// as [`Self::from_guest`] converts them. The stale-GXM
+    /// suppression in `present_display_buffer` decides on this
+    /// verdict and discards the frame, so materialising one
+    /// first - a guest copy, a zeroed conversion buffer, the
+    /// row copy, the alpha pass and then this scan, four
+    /// passes over a panel-sized buffer inside
+    /// `sceDisplaySetFrameBuf` - was work whose only product
+    /// was thrown away.
+    pub fn guest_is_all_black(pitch: u32, width: u32, height: u32, bytes: &[u8]) -> bool {
+        let row = width as usize * 4;
+        let stride = pitch as usize * 4;
+        (0..height as usize).all(|y| {
+            let src = y.saturating_mul(stride);
+            if src >= bytes.len() {
+                return true;
+            }
+            let line = &bytes[src..(src + row).min(bytes.len())];
+            let mut pairs = line.chunks_exact(8);
+            if !pairs.all(|p| {
+                u64::from_le_bytes(p.try_into().expect("eight bytes"))
+                    & 0x00ff_ffff_00ff_ffff
+                    == 0
+            }) {
+                return false;
+            }
+            // An odd width or a short read leaves under eight
+            // bytes: whole pixels mask alpha out, a partial
+            // pixel's missing bytes pad black.
+            pairs
+                .remainder()
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| i % 4 == 3 || b == 0)
+        })
+    }
+
     /// Every pixel's RGB is zero (alpha is forced opaque at
     /// conversion, so it says nothing): the shape a GXM
     /// buffer's guest bytes have when the GPU picture was
@@ -2292,6 +2332,38 @@ mod display_frame_tests {
             &frame.rgba[4..],
             &[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]
         );
+    }
+
+    #[test]
+    fn a_borrowed_display_check_answers_as_the_materialised_frame() {
+        // The stale-GXM suppression decides on the converted frame's
+        // RGB: alpha says nothing, pitch padding is not a pixel, and
+        // bytes past a short read pad black. The borrowed check that
+        // avoids materialising a frame only to discard it must answer
+        // the same on every one of those shapes.
+        let cases: &[(u32, u32, u32, &[u8])] = &[
+            // All zero.
+            (2, 2, 2, &[0; 16]),
+            // Alpha alone nonzero.
+            (2, 2, 1, &[0, 0, 0, 255, 0, 0, 0, 128]),
+            // Pitch padding nonzero, pixels black.
+            (3, 2, 2, &[0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 9, 0, 0, 0, 0, 0, 0, 0, 0]),
+            // One RGB byte in the last pixel of an odd-width row.
+            (3, 3, 2, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]),
+            // Short reads pad black; a short nonzero pixel is not black.
+            (2, 2, 2, &[0, 0, 0, 255]),
+            (2, 2, 2, &[0, 0, 7]),
+            (2, 2, 2, &[]),
+        ];
+        for &(pitch, width, height, bytes) in cases {
+            let frame = DisplayFrame::from_guest(0x1000, pitch, 0, width, height, bytes)
+                .expect("usable");
+            assert_eq!(
+                DisplayFrame::guest_is_all_black(pitch, width, height, bytes),
+                frame.is_all_black(),
+                "pitch {pitch} {width}x{height} bytes {bytes:?}"
+            );
+        }
     }
 
     #[test]

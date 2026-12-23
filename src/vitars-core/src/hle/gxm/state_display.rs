@@ -135,13 +135,34 @@ impl VitaState {
             // Read only the rows the conversion can use, and only once the
             // shape is known usable: the byte count is pitch x height, which
             // a corrupt struct could make enormous.
-            let frame = crate::capture::DisplayFrame::guest_byte_len(pitch, format, width, height)
-                .map(|bytes| {
-                    let raw = ctx.read_bytes(base, bytes);
-                    crate::capture::DisplayFrame::from_guest(
-                        base, pitch, format, width, height, &raw,
-                    )
-                });
+            let usable =
+                crate::capture::DisplayFrame::guest_byte_len(pitch, format, width, height);
+            // A known GXM buffer is suppressed below exactly when its
+            // guest RGB is all zero, and that verdict is read off the
+            // borrowed bytes in place: materialising the frame to
+            // discard it was four passes over a panel-sized buffer in
+            // the display callback. A backing that cannot lend, or a
+            // range it cannot lend whole, keeps the materialised
+            // path below and its answer unchanged; a nonzero buffer
+            // leaves the scan at its first nonzero pixel and
+            // snapshots as the CPU redraw it is.
+            let stale = usable.is_some_and(|bytes| {
+                self.is_gxm_colour_buffer(base)
+                    && ctx.borrow_bytes(base, bytes).is_some_and(|live| {
+                        crate::capture::DisplayFrame::guest_is_all_black(
+                            pitch, width, height, live,
+                        )
+                    })
+            });
+            if stale {
+                report_stale_gxm_snapshot(base);
+                self.present(base);
+                return;
+            }
+            let frame = usable.map(|bytes| {
+                let raw = ctx.read_bytes(base, bytes);
+                crate::capture::DisplayFrame::from_guest(base, pitch, format, width, height, &raw)
+            });
             match frame {
                 // A known GXM buffer whose guest bytes are all
                 // zero is the stale half of a double-buffered

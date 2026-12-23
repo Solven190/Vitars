@@ -281,6 +281,31 @@ fn a_cpu_present_is_snapshotted_unless_a_scene_rendered_the_buffer() {
         "a drained GXM buffer's stale zero bytes are not a CPU picture"
     );
 
+    // Alpha alone, and pitch padding alone, are not a CPU
+    // redraw either: the converted frame's RGB is what the
+    // suppression decides on.
+    {
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0x1000);
+        ctx.write_bytes(0x1100, &[0, 0, 0, 255, 0, 0, 0, 255]);
+        st.present_display_buffer(&ctx, 0x1100, 2, 0, 2, 1);
+    }
+    assert!(
+        st.capture.take_display_frame().is_none(),
+        "alpha-only bytes are still the stale GXM buffer"
+    );
+    {
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0x1000);
+        ctx.write_bytes(
+            0x1100,
+            &[0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 9, 0, 0, 0, 0, 0, 0, 0, 0],
+        );
+        st.present_display_buffer(&ctx, 0x1100, 3, 0, 2, 2);
+    }
+    assert!(
+        st.capture.take_display_frame().is_none(),
+        "nonzero pitch padding is not a pixel"
+    );
+
     // A former GXM buffer the guest has since CPU-drawn
     // into (nonzero bytes) is a CPU picture again.
     {
