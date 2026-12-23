@@ -45,7 +45,10 @@ use vitars_platform::gpu::{GxmTexture, RttTarget, TexelSeam, Texels};
 
 use super::msaa_raw::stored_extent;
 use super::state::ColourKind;
-use crate::gxm::{f32_to_half, float_guest_chain_present, half_to_f32, mips_for_texture};
+use crate::gxm::{
+    f32_to_half, float_guest_chain_present, guest_chain_selected, guest_levels_rule,
+    guest_mip_bytes, half_to_f32, mip_chain_cap, mips_for_texture,
+};
 
 /// How far past a target's base a sampled texture may start
 /// and still take the zero grace, matching the wgpu chain's
@@ -1400,8 +1403,8 @@ fn normalised_descriptor_selector(base_format: u32, sel: u32) -> u32 {
 /// The conversion spelling for `surface` sampled under
 /// `texture`, or `None` where the CPU overlay keeps it:
 /// another pitch or texel width, a descriptor this one
-/// surface's tight rows do not wholly cover, a mip chain,
-/// or a raw64 surface whose words no
+/// surface's tight rows do not wholly cover, or a raw64
+/// surface whose words no
 /// float texture load spells. The descriptor names a
 /// translated sub-rectangle of the surface's own texels
 /// at its own pitch - the whole surface at offset zero,
@@ -1468,7 +1471,12 @@ fn convert_spec_inner(
         || (kind == ColourKind::Float16
             && matches!(base, 0xF000_0000 | 0x0080_0000 | 0x1080_0000)
             && !matches!(texture.base_format, 0x0b | 0x11 | 0x12 | 0x13))
-        || mips_for_texture(texture)
+        // A declared mip chain converts where
+        // `convert_chain_levels` honours it, judged by
+        // the caller against the image it writes; a
+        // self window keeps the refusal it always had,
+        // its attachment window generating no chain.
+        || (window && mips_for_texture(texture))
         || float_guest_chain_present(texture)
     {
         return None;
@@ -1702,8 +1710,11 @@ fn byte_space_parts(
     components: u32,
     aligned: bool,
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
+    // A declared mip chain is the caller's judgement
+    // against the image the parts land in
+    // (`convert_chain_levels`); the parts spell level 0
+    // either way.
     if (aligned && !texture.row_bytes.is_multiple_of(texel_bytes))
-        || mips_for_texture(texture)
         || float_guest_chain_present(texture)
         || !overlay_shape(texture, surfaces)
             .is_some_and(|shape| overlay_covers(&shape, surfaces, injected))
@@ -1985,6 +1996,74 @@ fn paint_guest_rows(
         }
     }
     Some((guest_rows, shape.desc_bpp))
+}
+
+/// The mip levels a conversion writing `image_format`
+/// generates for `texture`, or `None` where the CPU
+/// reconstruction keeps it whole. A descriptor declaring
+/// no chain converts at one level, as always. A declared
+/// chain converts only where generating it on the
+/// converted image spells the chain the reconstructed
+/// upload generated: the image format is the upload's
+/// own - half for a wide descriptor, sRGB under gamma,
+/// UNORM otherwise, so a gamma conversion writing UNORM
+/// under an sRGB view keeps the CPU path, its blit
+/// averaging encoded bytes where the upload's averaged
+/// in linear light - the device blits that format
+/// linearly, and no guest-authored chain stands below
+/// level 0 for the upload to sample instead. The level
+/// count stops at the guest's declared levels, as the
+/// upload shape's does.
+pub(super) fn convert_chain_levels(
+    texture: &GxmTexture,
+    image_format: ash::vk::Format,
+    support: super::retained_colour::ConvertSupport,
+) -> Option<u32> {
+    if !mips_for_texture(texture) {
+        return Some(1);
+    }
+    let levels = (32 - texture.width.max(texture.height).max(1).leading_zeros())
+        .min(mip_chain_cap(texture));
+    if levels <= 1 {
+        return Some(1);
+    }
+    let wide = descriptor_is_wide(texture.base_format);
+    let upload_format = if wide {
+        ash::vk::Format::R16G16B16A16_SFLOAT
+    } else if texture.gamma {
+        ash::vk::Format::R8G8B8A8_SRGB
+    } else {
+        ash::vk::Format::R8G8B8A8_UNORM
+    };
+    if image_format != upload_format {
+        return None;
+    }
+    let blits = match image_format {
+        ash::vk::Format::R8G8B8A8_UNORM => support.mip_unorm,
+        ash::vk::Format::R8G8B8A8_SRGB => support.mip_srgb,
+        ash::vk::Format::R16G16B16A16_SFLOAT => support.mip_half,
+        _ => false,
+    };
+    if !blits {
+        return None;
+    }
+    // The reconstruction's seam: a wide descriptor's
+    // texels land as halves, eight bytes a texel, and
+    // the guest chain is priced in that seam, one face
+    // as every overlay spelling carries.
+    let bytes_per_texel = if wide { 8 } else { 4 };
+    if guest_chain_selected(
+        guest_levels_rule(),
+        levels,
+        texture
+            .guest_mips
+            .as_ref()
+            .map(|mips| (mips.levels, mips.bytes)),
+        guest_mip_bytes(texture.width, texture.height, levels, bytes_per_texel, 1),
+    ) {
+        return None;
+    }
+    Some(levels)
 }
 
 /// Whether a descriptor base format widens to half

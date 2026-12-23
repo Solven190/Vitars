@@ -69,12 +69,13 @@ fn direct_bind_index(direct: &DirectBinds) -> HashMap<(usize, bool, u32), &Sampl
 }
 
 /// A hash of exactly the fields the conversion dedup
-/// compares: extent and sample format, then the shader
-/// spelling's spec, source image and gamma, or the byte
-/// spelling's row shape and copies.
+/// compares: extent, levels and sample format, then the
+/// shader spelling's spec, source image and gamma, or
+/// the byte spelling's row shape and copies.
 fn convert_dedup_hash(
     width: u32,
     height: u32,
+    levels: u32,
     gamma: bool,
     cube: bool,
     sample_format: vk::Format,
@@ -82,7 +83,7 @@ fn convert_dedup_hash(
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (width, height, cube, sample_format.as_raw()).hash(&mut hasher);
+    (width, height, levels, cube, sample_format.as_raw()).hash(&mut hasher);
     match convert {
         ConvertBind::Shader { spec, source } => {
             0u8.hash(&mut hasher);
@@ -2484,20 +2485,31 @@ impl GxmSceneRenderer {
                     vk::ImageCreateFlags::empty(),
                 ),
             };
+            // The declared mip chain substitution judged
+            // this image can generate, as the reconstructed
+            // upload generated it; one level where the
+            // descriptor declares none.
+            let levels =
+                convert_chain_levels(texture, image_format, self.convert_support).unwrap_or(1);
             // Replication copies layer 0 over the other
-            // five: the cube image takes transfers both
-            // ways beside its conversion usage.
-            let (usage, flags) = if cube {
+            // five and generation blits each level down
+            // from the one below: either takes transfers
+            // both ways beside the conversion usage.
+            let (usage, flags) = if cube || levels > 1 {
                 (
                     usage
                         | vk::ImageUsageFlags::TRANSFER_SRC
                         | vk::ImageUsageFlags::TRANSFER_DST,
-                    flags | vk::ImageCreateFlags::CUBE_COMPATIBLE,
+                    if cube {
+                        flags | vk::ImageCreateFlags::CUBE_COMPATIBLE
+                    } else {
+                        flags
+                    },
                 )
             } else {
                 (usage, flags)
             };
-            let linear = texture_filter_linear(texture, 1)
+            let linear = texture_filter_linear(texture, levels)
                 && linear_filter_supported(device, sample_format);
             // Per-binding checks before the dedup, device
             // proofs after it, as on the direct path.
@@ -2533,6 +2545,7 @@ impl GxmSceneRenderer {
             let same = |planned: &PlannedTexture| {
                 planned.width == texture.width
                     && planned.height == texture.height
+                    && planned.levels == levels
                     && planned.cube == cube
                     && planned.format == sample_format
                     && match (&planned.colour_sample, &convert) {
@@ -2602,6 +2615,7 @@ impl GxmSceneRenderer {
             let dedup_hash = convert_dedup_hash(
                 texture.width,
                 texture.height,
+                levels,
                 texture.gamma,
                 cube,
                 sample_format,
@@ -2641,6 +2655,7 @@ impl GxmSceneRenderer {
                     .is_some_and(|properties| {
                         texture.width <= properties.max_extent.width
                             && texture.height <= properties.max_extent.height
+                            && levels <= properties.max_mip_levels
                     })
             {
                 return Err(refused().into());
@@ -2728,7 +2743,7 @@ impl GxmSceneRenderer {
             planned.textures.push(PlannedTexture {
                 width: texture.width,
                 height: texture.height,
-                levels: 1,
+                levels,
                 layers: if cube { 6 } else { 1 },
                 cube,
                 format: sample_format,
@@ -2742,7 +2757,7 @@ impl GxmSceneRenderer {
                 direct: false,
                 linear_proven: linear,
                 upload_bytes: 0,
-                generate_mips: false,
+                generate_mips: levels > 1,
             });
             dedup.convert.entry(dedup_hash).or_default().push(index);
             return Ok(index);
@@ -3586,14 +3601,15 @@ mod dedup_index_tests {
             _ => unreachable!(),
         };
         let format = vk::Format::R8G8B8A8_UNORM;
-        let hash = convert_dedup_hash(64, 32, false, false, format, &bind);
-        assert_eq!(hash, convert_dedup_hash(64, 32, false, false, format, &bind));
-        assert_ne!(hash, convert_dedup_hash(128, 32, false, false, format, &bind));
-        assert_ne!(hash, convert_dedup_hash(64, 32, false, true, format, &bind));
+        let hash = convert_dedup_hash(64, 32, 1, false, false, format, &bind);
+        assert_eq!(hash, convert_dedup_hash(64, 32, 1, false, false, format, &bind));
+        assert_ne!(hash, convert_dedup_hash(128, 32, 1, false, false, format, &bind));
+        assert_ne!(hash, convert_dedup_hash(64, 32, 3, false, false, format, &bind));
+        assert_ne!(hash, convert_dedup_hash(64, 32, 1, false, true, format, &bind));
         let other = match byte_bind(32) {
             SampleBind::Convert(convert) => convert,
             _ => unreachable!(),
         };
-        assert_ne!(hash, convert_dedup_hash(64, 32, false, false, format, &other));
+        assert_ne!(hash, convert_dedup_hash(64, 32, 1, false, false, format, &other));
     }
 }

@@ -993,13 +993,13 @@ impl GxmSceneRenderer {
                     Some(ConvertedShape {
                         width: texture.width,
                         height: texture.height,
-                        levels: 1,
+                        levels: texture.levels,
                         layers: texture.layers,
                         cube: texture.cube,
                         format: convert_format(*spec),
                         usage: vk::ImageUsageFlags::SAMPLED
                             | vk::ImageUsageFlags::COLOR_ATTACHMENT
-                            | if texture.cube {
+                            | if texture.cube || texture.generate_mips {
                                 vk::ImageUsageFlags::TRANSFER_SRC
                                     | vk::ImageUsageFlags::TRANSFER_DST
                             } else {
@@ -1025,11 +1025,7 @@ impl GxmSceneRenderer {
                 ) => Some(ConvertedShape {
                     width: texture.width,
                     height: texture.height,
-                    levels: if decode.is_some() {
-                        1
-                    } else {
-                        texture.levels
-                    },
+                    levels: texture.levels,
                     layers: texture.layers,
                     cube: texture.cube,
                     // A guest decode writes the
@@ -1046,7 +1042,7 @@ impl GxmSceneRenderer {
                         } else {
                             vk::ImageUsageFlags::TRANSFER_DST
                         }
-                        | if texture.cube {
+                        | if texture.cube || texture.generate_mips {
                             vk::ImageUsageFlags::TRANSFER_SRC
                                 | if decode.is_some() {
                                     vk::ImageUsageFlags::TRANSFER_DST
@@ -2793,125 +2789,6 @@ impl GxmSceneRenderer {
                         dst_access,
                     );
                 };
-            // A cube conversion's layer 0, written whole in
-            // `src_layout`, replicated over layers 1..6 and
-            // every layer made shader-readable: the flat
-            // face the descriptor names, on every face the
-            // sampler can pick, as the reconstructed upload
-            // staged it.
-            let replicate_cube = |image: vk::Image,
-                                  width: u32,
-                                  height: u32,
-                                  src_stage: vk::PipelineStageFlags,
-                                  src_access: vk::AccessFlags,
-                                  src_layout: vk::ImageLayout| {
-                let layer_barrier = |base_layer: u32,
-                                     layers: u32,
-                                     src_stage: vk::PipelineStageFlags,
-                                     dst_stage: vk::PipelineStageFlags,
-                                     src_access: vk::AccessFlags,
-                                     dst_access: vk::AccessFlags,
-                                     old_layout: vk::ImageLayout,
-                                     new_layout: vk::ImageLayout| {
-                    d.cmd_pipeline_barrier(
-                        command,
-                        src_stage,
-                        dst_stage,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[vk::ImageMemoryBarrier::default()
-                            .src_access_mask(src_access)
-                            .dst_access_mask(dst_access)
-                            .old_layout(old_layout)
-                            .new_layout(new_layout)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .image(image)
-                            .subresource_range(vk::ImageSubresourceRange {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                base_mip_level: 0,
-                                level_count: 1,
-                                base_array_layer: base_layer,
-                                layer_count: layers,
-                            })],
-                    );
-                };
-                layer_barrier(
-                    0,
-                    1,
-                    src_stage,
-                    vk::PipelineStageFlags::TRANSFER,
-                    src_access,
-                    vk::AccessFlags::TRANSFER_READ,
-                    src_layout,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                );
-                layer_barrier(
-                    1,
-                    5,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::AccessFlags::empty(),
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                );
-                // One region a destination layer: a copy's
-                // source and destination layer counts match.
-                let copies: Vec<vk::ImageCopy> = (1..6)
-                    .map(|layer| {
-                        vk::ImageCopy::default()
-                            .src_subresource(vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: 0,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })
-                            .dst_subresource(vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: 0,
-                                base_array_layer: layer,
-                                layer_count: 1,
-                            })
-                            .extent(vk::Extent3D {
-                                width,
-                                height,
-                                depth: 1,
-                            })
-                    })
-                    .collect();
-                d.cmd_copy_image(
-                    command,
-                    image,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &copies,
-                );
-                let shader_stage = vk::PipelineStageFlags::VERTEX_SHADER
-                    | vk::PipelineStageFlags::FRAGMENT_SHADER;
-                layer_barrier(
-                    0,
-                    1,
-                    vk::PipelineStageFlags::TRANSFER,
-                    shader_stage,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::AccessFlags::SHADER_READ,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                );
-                layer_barrier(
-                    1,
-                    5,
-                    vk::PipelineStageFlags::TRANSFER,
-                    shader_stage,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::SHADER_READ,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                );
-            };
             let mut scratch_used = false;
             // Byte conversions first, while every source
             // still rests in transfer-source layout; shader
@@ -3179,27 +3056,19 @@ impl GxmSceneRenderer {
                     );
                     d.cmd_draw(command, 3, 1, 0, 0);
                     d.cmd_end_render_pass(command);
-                    if texture.cube {
-                        replicate_cube(
-                            *image,
-                            texture.width,
-                            texture.height,
-                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        );
-                    } else {
-                        colour_barrier(
-                            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                            vk::PipelineStageFlags::VERTEX_SHADER
-                                | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                            vk::AccessFlags::SHADER_READ,
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                            *image,
-                        );
-                    }
+                    finish_converted_image(
+                        d,
+                        command,
+                        *image,
+                        texture.width,
+                        texture.height,
+                        texture.levels,
+                        texture.layers,
+                        texture.cube,
+                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    );
                     continue;
                 }
                 colour_barrier(
@@ -3232,27 +3101,19 @@ impl GxmSceneRenderer {
                             depth: 1,
                         })],
                 );
-                if texture.cube {
-                    replicate_cube(
-                        *image,
-                        texture.width,
-                        texture.height,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    );
-                } else {
-                    colour_barrier(
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::VERTEX_SHADER
-                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::AccessFlags::SHADER_READ,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        *image,
-                    );
-                }
+                finish_converted_image(
+                    d,
+                    command,
+                    *image,
+                    texture.width,
+                    texture.height,
+                    texture.levels,
+                    texture.layers,
+                    texture.cube,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                );
             }
             let mut shader_sources: Vec<vk::Image> = Vec::new();
             for (texture, convert_set) in planned.textures.iter().zip(convert_sets) {
@@ -3342,27 +3203,19 @@ impl GxmSceneRenderer {
                 );
                 d.cmd_draw(command, 3, 1, 0, 0);
                 d.cmd_end_render_pass(command);
-                if texture.cube {
-                    replicate_cube(
-                        *image,
-                        texture.width,
-                        texture.height,
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    );
-                } else {
-                    colour_barrier(
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::PipelineStageFlags::VERTEX_SHADER
-                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                        vk::AccessFlags::SHADER_READ,
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        *image,
-                    );
-                }
+                finish_converted_image(
+                    d,
+                    command,
+                    *image,
+                    texture.width,
+                    texture.height,
+                    texture.levels,
+                    texture.layers,
+                    texture.cube,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                );
             }
             for source in shader_sources {
                 colour_barrier(

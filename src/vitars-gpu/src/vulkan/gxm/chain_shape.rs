@@ -1756,10 +1756,14 @@ pub(super) fn own_surface_sample_refused(texture: &GxmTexture, target_addr: u32,
 /// encodes. `gpus` aligns with `surfaces` and
 /// `claiming` is the latest surface whose priced range
 /// overlaps the descriptor; a part with no GPU image,
-/// a device that cannot carry the conversion, or a
-/// pipeline the cache cannot build - the probes here,
-/// where the CPU overlay can still answer - leaves the
-/// overlay to it.
+/// a device that cannot carry the conversion, a
+/// declared mip chain the candidate's image cannot
+/// generate as the upload generated it, or a pipeline
+/// the cache cannot build - the probes here, where the
+/// CPU overlay can still answer - leaves the overlay
+/// to it. Each candidate is judged against the chain
+/// on its own image format, so a spelling whose image
+/// cannot carry the chain falls through to the next.
 fn convert_bind(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
@@ -1807,7 +1811,9 @@ fn convert_bind(
         // The claiming surface first: where it converts,
         // its tight rows cover the descriptor whole and no
         // later surface overlaps it, so it is the writer.
-        if let Some(bind) = attempt(claiming, convert_ready) {
+        if let Some(bind) = attempt(claiming, convert_ready)
+            && chain_honoured(texture, &bind, support)
+        {
             return Some(bind);
         }
         // Otherwise the writer is the latest surface whose
@@ -1822,6 +1828,7 @@ fn convert_bind(
             .find(|&index| surface_tight_intersects_descriptor(texture, &surfaces[index]))
             && writer != claiming
             && let Some(bind) = attempt(writer, convert_ready)
+            && chain_honoured(texture, &bind, support)
         {
             return Some(bind);
         }
@@ -1830,6 +1837,7 @@ fn convert_bind(
         && byte_view_supported(texture, support)
         && let Some(parts) = byte_view_parts(texture, surfaces)
         && let Some(bind) = byte_bind(texture, gpus, parts, Vec::new(), None, support, encode_ready)
+        && chain_honoured(texture, &bind, support)
     {
         return Some(bind);
     }
@@ -1844,10 +1852,31 @@ fn convert_bind(
         && let Some(parts) = guest_decode_parts(texture, surfaces)
         && decode_range_fits(texture, &parts, support)
         && decode_ready(spec)
+        && let Some(bind) =
+            byte_bind(texture, gpus, parts, Vec::new(), Some(spec), support, encode_ready)
+        && chain_honoured(texture, &bind, support)
     {
-        return byte_bind(texture, gpus, parts, Vec::new(), Some(spec), support, encode_ready);
+        return Some(bind);
     }
     None
+}
+
+/// Whether `bind`'s image generates `texture`'s
+/// declared mip chain as the reconstructed upload
+/// generated it, or the descriptor declares none the
+/// conversion owes. The image format is the
+/// conversion's own: a shader conversion's attachment
+/// format, a decode's likewise, and a plain byte
+/// view's sampled format, which is its image whole.
+fn chain_honoured(texture: &GxmTexture, bind: &ConvertBind, support: ConvertSupport) -> bool {
+    let image_format = match bind {
+        ConvertBind::Shader { spec, .. } => convert_format(*spec),
+        ConvertBind::Byte {
+            decode: Some(spec), ..
+        } => guest_decode_format(*spec),
+        ConvertBind::Byte { format, .. } => *format,
+    };
+    convert_chain_levels(texture, image_format, support).is_some()
 }
 
 /// Whether the descriptor's byte space in scratch -
@@ -1986,6 +2015,7 @@ fn mixed_byte_bind(
         && let Some(parts) = byte_view_parts_mixed(texture, surfaces, &injected)
         && let Some(patch) = plane_patch_groups(texture, plan, parts.2, plane_source)
         && let Some(bind) = byte_bind(texture, gpus, parts, patch, None, support, encode_ready)
+        && chain_honoured(texture, &bind, support)
     {
         return Some(bind);
     }
@@ -1997,8 +2027,10 @@ fn mixed_byte_bind(
         && decode_range_fits(texture, &parts, support)
         && decode_ready(spec)
         && let Some(patch) = plane_patch_groups(texture, plan, parts.2, plane_source)
+        && let Some(bind) = byte_bind(texture, gpus, parts, patch, Some(spec), support, encode_ready)
+        && chain_honoured(texture, &bind, support)
     {
-        return byte_bind(texture, gpus, parts, patch, Some(spec), support, encode_ready);
+        return Some(bind);
     }
     None
 }
@@ -2289,7 +2321,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     // retained surfaces do not change during this scan, so
     // the descriptor fields alone key the result; the tag
     // separates a live overlay from a retained one.
-    type OverlayKey = [u64; 11];
+    type OverlayKey = [u64; 12];
     let mut overlay_memo: vitars_platform::fasthash::FxHashMap<OverlayKey, Texels> =
         vitars_platform::fasthash::FxHashMap::default();
     // Plane guest bytes crossed for this scene's mixed
@@ -2322,6 +2354,14 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 | (raw_payload_is_identity(tex) as u64) << 5
                 | (tex.mip_filter as u64) << 6,
             tex.texel as u64,
+            // The guest chain below level 0, by shape:
+            // a spelling carrying one keeps the CPU
+            // reconstruction where the same spelling
+            // without it converts and generates, so the
+            // memo must not serve either verdict for both.
+            tex.guest_mips
+                .as_ref()
+                .map_or(0, |mips| ((mips.levels as u64) << 32) | mips.bytes as u64),
         ]
     };
     // Standing surfaces and their GPU images, collected

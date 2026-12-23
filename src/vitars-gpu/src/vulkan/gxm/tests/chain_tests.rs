@@ -3309,6 +3309,9 @@ fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
             byte_decode: false,
             byte_decode_range: 0,
             byte_encode: false,
+            mip_unorm: true,
+            mip_srgb: true,
+            mip_half: true,
         },
         &[],
         &|_| Ok(None),
@@ -3447,6 +3450,9 @@ fn logged_byte_view_overlay_converts_on_the_gpu() {
             byte_decode: false,
             byte_decode_range: 0,
             byte_encode: true,
+            mip_unorm: true,
+            mip_srgb: true,
+            mip_half: true,
         },
         &[],
         &|_| Ok(None),
@@ -3539,6 +3545,9 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
         byte_decode: false,
         byte_decode_range: 0,
         byte_encode: true,
+        mip_unorm: true,
+        mip_srgb: true,
+        mip_half: true,
     };
     // The logged offset view spelled S8S8S8S8: the
     // copied byte space samples as SNORM, the signed
@@ -4591,6 +4600,196 @@ fn the_host_samples_generated_float_mips() {
         }
         other => panic!("float cube mip scene failed: {other:?}"),
     }
+}
+
+/// A descriptor declaring a mip chain over an earlier
+/// pass's surface converts on the GPU and generates the
+/// chain there, as the reconstructed upload generated
+/// it: the exact spelling at three levels, pinned to
+/// the coarsest, samples the generated average with no
+/// materialisation or CPU reconstruction. Gamma takes
+/// the byte view whose sRGB image blits in linear
+/// light, as the upload's did. A guest-authored chain
+/// keeps the CPU reconstruction whole: its lower levels
+/// are the guest's bytes, not a generated average.
+#[test]
+fn mip_declaring_sample_converts_and_generates_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let writer = || {
+        let mut red = draw([1.0, 0.0, 0.0, 1.0]);
+        red.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 3, 3],
+        };
+        let mut blue = draw([0.0, 0.0, 1.0, 1.0]);
+        blue.region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [4, 0, 7, 3],
+        };
+        scene(vec![red, blue])
+    };
+    let reader = |gamma: bool, guest_chain: bool| {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 4;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 32;
+        tex.levels = 3;
+        tex.lod_min = 2;
+        tex.mip_filter = 1;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.gamma = gamma;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0; 8 * 4 * 4]);
+        if guest_chain {
+            // Level 1 (4x2) and level 2 (2x1), all green:
+            // the chain the guest authored below level 0.
+            let green: Vec<u8> = [0, 255, 0, 255].repeat(4 * 2 + 2);
+            tex.guest_mips = Some(GuestMips {
+                levels: 3,
+                bytes: green.len(),
+                texels: Texels::ready(green),
+            });
+        }
+        let mut pass = scene(vec![bound]);
+        pass.target.as_mut().expect("target").data_addr = 0x3000;
+        pass
+    };
+    let run = |chain: &[RenderScene]| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, chain, [0.0, 0.0, 0.0, 1.0], 32)
+                .expect("mip chain"),
+        );
+        let timing = &renderer.chain_timing;
+        (
+            targets,
+            (
+                timing.materialisations,
+                timing.mat_live,
+                timing.cpu_distinct,
+                timing.conversions,
+            ),
+        )
+    };
+    for gamma in [false, true] {
+        let (targets, counters) = run(&[writer(), reader(gamma, false)]);
+        assert_eq!(counters.0, 0, "gamma {gamma} materialised: {counters:?}");
+        assert_eq!(counters.1, 0, "gamma {gamma} live materialised: {counters:?}");
+        assert_eq!(counters.2, 0, "gamma {gamma} reconstructed: {counters:?}");
+        assert!(counters.3 >= 1, "gamma {gamma} conversion: {counters:?}");
+        for y in 0..4 {
+            assert_eq!(texel(&targets[1].rgba, 0, y), [255, 0, 0, 255], "gamma {gamma} left {y}");
+            assert_eq!(texel(&targets[1].rgba, 7, y), [0, 0, 255, 255], "gamma {gamma} right {y}");
+            // The coarsest level's two texels blend
+            // across the middle: at x=3 the sample sits
+            // three eighths of the way from the red
+            // texel's centre to the blue one's.
+            let mid = texel(&targets[1].rgba, 3, y);
+            assert!(
+                (152..=168).contains(&mid[0]) && mid[1] == 0 && (88..=104).contains(&mid[2]),
+                "gamma {gamma} middle {y}: {mid:?}"
+            );
+        }
+    }
+    // The guest-authored chain keeps the CPU path and
+    // samples its own green lower levels whole.
+    let (targets, counters) = run(&[writer(), reader(false, true)]);
+    assert!(counters.0 >= 1, "guest chain keeps CPU: {counters:?}");
+    for y in 0..4 {
+        for x in 0..8 {
+            assert_eq!(texel(&targets[1].rgba, x, y), [0, 255, 0, 255], "guest {x},{y}");
+        }
+    }
+}
+
+/// A fullscreen surface sampled back at its own extent
+/// under a declared mip chain, the phone shape: the
+/// CPU reconstruction and its generated-chain upload
+/// price against the GPU conversion on the same
+/// workload.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_mip_declaring_sample_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    bound.viewport = [480.0, 272.0, 2.0, -2.0, 0.5, 0.5];
+    bound.gxp.as_mut().expect("gxp").viewport = bound.viewport;
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x10_0000;
+        tex.width = 960;
+        tex.height = 544;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 960 * 4;
+        tex.levels = 10;
+        tex.mip_filter = 1;
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0; 960 * 544 * 4]);
+    }
+    let mut reader = scene(vec![bound]);
+    {
+        let target = reader.target.as_mut().expect("target");
+        target.data_addr = 0x40_0000;
+        target.width = 960;
+        target.height = 544;
+        target.stride_px = 960;
+    }
+    let rounds = 30;
+    let mut started = std::time::Instant::now();
+    for round in 0..rounds + 3 {
+        // The writer's colour moves a step a round, as
+        // a game's surface changes a frame: no round's
+        // bytes repeat, so neither path rides a cache.
+        let mut quad = draw([round as f32 / 40.0, 0.25, 0.0, 1.0]);
+        quad.viewport = [480.0, 272.0, 2.0, -2.0, 0.5, 0.5];
+        quad.gxp.as_mut().expect("gxp").viewport = quad.viewport;
+        let mut colour = scene(vec![quad]);
+        {
+            let target = colour.target.as_mut().expect("target");
+            target.data_addr = 0x10_0000;
+            target.width = 960;
+            target.height = 544;
+            target.stride_px = 960;
+        }
+        let chain = [colour, reader.clone()];
+        match renderer
+            .draw_chain(&device, &chain, [0.0, 0.0, 1.0, 1.0], 32)
+            .expect("bench chain")
+        {
+            GxmChainOutcome::Drawn(_) => {}
+            GxmChainOutcome::Ineligible(reason) => {
+                panic!("bench chain refused: {}", reason.as_str())
+            }
+        }
+        if round == 2 {
+            started = std::time::Instant::now();
+        }
+    }
+    let timing = &renderer.chain_timing;
+    eprintln!(
+        "bench_mip_declaring_sample_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
+         cpu_distinct {}, materialisations {}, mat_live {}, conversions {}, \
+         tex_misses {}, tex_upload_kb {}",
+        rounds,
+        started.elapsed().as_secs_f64() * 1000.0,
+        started.elapsed().as_secs_f64() * 1000.0 / rounds as f64,
+        timing.cpu_distinct,
+        timing.materialisations,
+        timing.mat_live,
+        timing.conversions,
+        timing.texture_misses,
+        timing.texture_upload_bytes / 1024
+    );
 }
 
 /// The authored window/sampler pairs link to the bindings the
@@ -6288,6 +6487,9 @@ fn gpu_seed_judgement_falls_back_whole() {
         byte_decode: true,
         byte_decode_range: u64::MAX,
         byte_encode: true,
+        mip_unorm: true,
+        mip_srgb: true,
+        mip_half: true,
     };
     let judge = |target: &RttTarget, live: &[LiveColour], support: ConvertSupport| {
         gpu_seed(target, live, support, &mut |_| true, &mut |_| true, &mut |_| true)

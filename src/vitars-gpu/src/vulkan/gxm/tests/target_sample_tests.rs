@@ -1540,9 +1540,10 @@ fn conversion_predicates_are_exact_or_cpu() {
     );
     // An offset or pitch that is no translated window
     // still converts as a byte-space map where anchored;
-    // a mip chain keeps the CPU reconstruction, and a
-    // square extent converts whole, planning replicating
-    // it over a cube sampler's layers.
+    // a declared mip chain converts where the converted
+    // image can generate it, judged apart, and a square
+    // extent converts whole, planning replicating it
+    // over a cube sampler's layers.
     let mut offset = tex.clone();
     offset.data_addr += 4;
     assert_eq!(
@@ -1576,7 +1577,31 @@ fn conversion_predicates_are_exact_or_cpu() {
     );
     let mut mips = tex.clone();
     mips.levels = 2;
-    assert!(convert_spec(&mips, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_none());
+    assert!(convert_spec(&mips, &surface(0x1000, 8, 4, 8, 0x4100_0000)).is_some());
+    // The chain judgement apart: the half image this
+    // wide spelling writes generates where the device
+    // blits it, and keeps the CPU reconstruction where
+    // it cannot or the image is another format.
+    let blits = ConvertSupport {
+        mip_half: true,
+        ..ConvertSupport::default()
+    };
+    assert_eq!(
+        convert_chain_levels(&mips, vk::Format::R16G16B16A16_SFLOAT, blits),
+        Some(2)
+    );
+    assert_eq!(
+        convert_chain_levels(
+            &mips,
+            vk::Format::R16G16B16A16_SFLOAT,
+            ConvertSupport::default()
+        ),
+        None
+    );
+    assert_eq!(
+        convert_chain_levels(&mips, vk::Format::R8G8B8A8_UNORM, blits),
+        None
+    );
     let square = byte_view(0x1000, 4, 4, 0x9a, 0, 16);
     assert!(convert_spec(&square, &surface(0x1000, 4, 4, 4, 0x4100_0000)).is_some());
     // A crossed spelling converts: the shader encodes the
@@ -1767,16 +1792,18 @@ fn conversion_predicates_are_exact_or_cpu() {
             .collect::<Vec<_>>(),
         [(0, 8, 736, 400, 0)]
     );
-    // A mip chain keeps the CPU reconstruction; a
-    // square extent spells its byte view whole. A
+    // A declared mip chain spells level 0 as before;
+    // the chain itself is judged against the converted
+    // image apart. A square extent spells its byte
+    // view whole. A
     // packed-float writer over the raw surface encodes
     // its guest bytes into the byte space, while a
     // NaN-capable F16 writer keeps the CPU overlay:
     // its raw half bits are no encode's to repack.
     let mut mips = word.clone();
     mips.levels = 2;
-    assert!(byte_view_parts(&mips, &[raw, reformatted]).is_none());
-    assert!(guest_decode_parts(&mips, &[raw, reformatted]).is_none());
+    assert!(byte_view_parts(&mips, &[raw, reformatted]).is_some());
+    assert!(guest_decode_parts(&mips, &[raw, reformatted]).is_some());
     let square = byte_view(0x1000, 4, 4, 0x0c, 0, 16);
     assert!(byte_view_parts(&square, &[surface(0x1000, 4, 4, 4, 0)]).is_some());
     let float_over = surface(0x8ac5_fec0, 720, 408, 720, 0x4100_0000);
@@ -2284,6 +2311,9 @@ fn logged_subrectangle_samples_and_converts_exactly() {
             byte_decode: false,
             byte_decode_range: 0,
             byte_encode: false,
+            mip_unorm: true,
+            mip_srgb: true,
+            mip_half: true,
         },
         &[],
         &|_| Ok(None),

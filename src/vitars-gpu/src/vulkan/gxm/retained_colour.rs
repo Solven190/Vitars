@@ -397,6 +397,17 @@ pub(super) struct ConvertSupport {
     /// composites alone and the identity byte view
     /// whole.
     pub(super) byte_encode: bool,
+    /// The converted image's format can generate its
+    /// mip chain by blitting each level down from the
+    /// one below, judged per format a chain conversion
+    /// may write: the byte image, its gamma sRGB form
+    /// and the half image. A descriptor declaring a
+    /// chain over a format the device cannot blit
+    /// keeps the CPU reconstruction, whose upload
+    /// builds the chain on the CPU instead.
+    pub(super) mip_unorm: bool,
+    pub(super) mip_srgb: bool,
+    pub(super) mip_half: bool,
 }
 
 pub(super) fn convert_support(device: &Device) -> ConvertSupport {
@@ -485,6 +496,44 @@ pub(super) fn convert_support(device: &Device) -> ConvertSupport {
                 .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
             && device.limits().max_per_stage_descriptor_storage_buffers >= 1
             && device.limits().max_push_constants_size >= 24,
+        // Generation blits beside the conversion's own
+        // usage, so the whole spelling is judged here:
+        // a device that cannot carry it keeps the CPU
+        // reconstruction, never a planner refusal the
+        // upload would not have made.
+        mip_unorm: mip_generation_supported(unorm)
+            && device
+                .image_format_properties(
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageCreateFlags::MUTABLE_FORMAT,
+                )
+                .is_some(),
+        mip_srgb: mip_generation_supported(srgb)
+            && device
+                .image_format_properties(
+                    vk::Format::R8G8B8A8_SRGB,
+                    vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageCreateFlags::empty(),
+                )
+                .is_some(),
+        mip_half: mip_generation_supported(features(vk::Format::R16G16B16A16_SFLOAT))
+            && device
+                .image_format_properties(
+                    vk::Format::R16G16B16A16_SFLOAT,
+                    vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageCreateFlags::empty(),
+                )
+                .is_some(),
     }
 }
 
