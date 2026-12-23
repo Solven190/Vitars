@@ -501,7 +501,6 @@ pub(super) struct SyncObjects {
     closed_creating: Vec<i32>,
 }
 
-
 /// The index of `uid` in a UID-sorted table (see the UID tables note
 /// in [`SyncObjects`]), or `None` when no record carries it.
 fn uid_index<T>(table: &[T], uid: i32, key: impl Fn(&T) -> i32) -> Option<usize> {
@@ -530,7 +529,6 @@ impl SyncObjects {
     /// `attr` bit of a simple event read as AUTO-RESET. A fighting title creates its task events with
     /// exactly this bit and uses each as a one-shot wake between a producer and one waiter.
     pub(super) const SIMPLE_EVENT_AUTO_RESET: u32 = 0x100;
-
 
     // UID tables
     //
@@ -788,7 +786,8 @@ impl SyncObjects {
                 callback: true,
                 timeout_addr,
                 began,
-            });
+                },
+            );
         }
     }
 
@@ -894,20 +893,93 @@ impl SyncObjects {
             .and_then(|m| m.owner)
     }
 
-    /// Take `uid` for `thid`: name the owner and add `count` recursion levels.
-    /// Callers validate `count >= 1` and that the depth cannot overflow.
-    fn mutex_take(&mut self, w: &mut dyn GuestWords, uid: i32, thid: i32, count: i32) {
+    /// Take `uid` for `thid`: claim the count, then name the
+    /// owner, adding `count` recursion levels. One attempt,
+    /// never a spin: false when held by another or a parallel
+    /// take won the count first - the caller parks behind the
+    /// holder that beat it. Callers validate `count >= 1`
+    /// and that the depth cannot overflow.
+    fn mutex_take(&mut self, w: &mut dyn GuestWords, uid: i32, thid: i32, count: i32) -> bool {
         use crate::vita::kmutex;
         if self.mutex_in_table(w, uid) {
             let n = kmutex::count(w, self.mutex_table, uid);
-            kmutex::set_owner(w, self.mutex_table, uid, thid);
+            if n == 0 {
+                // CAS the free count, as the fast take does:
+                // a plain store would clobber a parallel
+                // fast take and leave two holders.
+                if kmutex::cas_count(w, self.mutex_table, uid, 0, count) != 0 {
+                    return false;
+                }
+                kmutex::set_owner(w, self.mutex_table, uid, thid);
+                return true;
+            }
+            if kmutex::owner(w, self.mutex_table, uid) != Some(thid) {
+                return false;
+            }
+            // Recursion: only the owner changes a held count.
             kmutex::set_count(w, self.mutex_table, uid, n + count);
-            return;
+            return true;
         }
         if let Some(m) = self.mutex_rec_mut(uid) {
+            if m.count != 0 && m.owner != Some(thid) {
+                return false;
+            }
             m.owner = Some(thid);
             m.count += count;
         }
+        true
+    }
+
+    /// Take `uid` for `thid`, or park it on the waiter queue:
+    /// true when taken, false when parked (the caller blocks
+    /// or defers the wake). Finite by construction - one take
+    /// attempt, queue and publish, one more attempt, park -
+    /// where the old publish-recheck loop could spin under
+    /// the host lock for as long as barging holders kept
+    /// flipping the count, republishing waiters=0 on every
+    /// cycle and reopening the fast path over the queue.
+    ///
+    /// No lost wakeup: the publication is never reopened
+    /// while the park decision stands. A release completing
+    /// before the second attempt frees the count for it (or
+    /// a barger claims it and holds, with the publication
+    /// standing over it); a release after the publication
+    /// either rechecks waiters nonzero and restores for the
+    /// host handoff (the Dekker pair) or is itself the host
+    /// unlock that hands to the queue head. The second
+    /// attempt losing its CAS is itself proof a holder
+    /// stands whose release must pass one of those two.
+    fn mutex_take_or_park(
+        &mut self,
+        w: &mut dyn GuestWords,
+        uid: i32,
+        thid: i32,
+        count: i32,
+        deadline: Option<u64>,
+    ) -> bool {
+        if self.mutex_take(w, uid, thid, count) {
+            return true;
+        }
+        if let Some(m) = self.mutex_rec_mut(uid) {
+            m.waiters.push(MutexWaiter {
+                thid,
+                deadline,
+                count,
+            });
+        }
+        self.mutex_publish_waiters(w, uid);
+        if !self.mutex_take(w, uid, thid, count) {
+            return false;
+        }
+        // Taken over our own queue entry: drop it and publish
+        // what remains, which is exact now that we hold it.
+        if let Some(m) = self.mutex_rec_mut(uid)
+            && let Some(pos) = m.waiters.iter().rposition(|x| x.thid == thid)
+        {
+            m.waiters.remove(pos);
+        }
+        self.mutex_publish_waiters(w, uid);
+        true
     }
 
     /// Current recursion depth of `uid` in whichever home holds it.
@@ -986,7 +1058,9 @@ impl SyncObjects {
             },
             count: if in_table { 0 } else { held },
             waiters: Vec::new(),
-        }, |m| m.uid);
+            },
+            |m| m.uid,
+        );
     }
 
     pub(super) fn mutex_info(
@@ -1102,7 +1176,7 @@ impl SyncObjects {
                 kmutex::set_owner(w, self.mutex_table, uid, owner);
                 kmutex::set_count(w, self.mutex_table, uid, new_count);
             } else {
-                // `count == 0` IS free in the table; the owner word is then unread.
+                kmutex::set_owner(w, self.mutex_table, uid, kmutex::NO_OWNER as i32);
                 kmutex::set_count(w, self.mutex_table, uid, 0);
             }
             kmutex::set_waiters(w, self.mutex_table, uid, 0);
@@ -1142,27 +1216,7 @@ impl SyncObjects {
             // Unknown mutex: treat as uncontended success.
             return true;
         }
-        match self.mutex_owner(w, uid) {
-            None => {
-                self.mutex_take(w, uid, cur, count);
-                true
-            }
-            Some(o) if o == cur => {
-                self.mutex_take(w, uid, cur, count);
-                true
-            }
-            Some(_) => {
-                if let Some(m) = self.mutex_rec_mut(uid) {
-                    m.waiters.push(MutexWaiter {
-                        thid: cur,
-                        deadline,
-                        count,
-                    });
-                }
-                self.mutex_publish_waiters(w, uid);
-                false
-            }
-        }
+        self.mutex_take_or_park(w, uid, cur, count, deadline)
     }
 
     /// Whether adding `count` levels for owner `cur` would overflow the depth.
@@ -1209,38 +1263,48 @@ impl SyncObjects {
             if count > self.mutex_depth(w, uid) {
                 return Err(SCE_KERNEL_ERROR_MUTEX_UNLOCK_UDF);
             }
-            let remaining = if in_table {
-                let n = (kmutex::count(w, self.mutex_table, uid) - count).max(0);
-                kmutex::set_count(w, self.mutex_table, uid, n);
-                n
+            let remaining = (self.mutex_depth(w, uid) - count).max(0);
+            if remaining != 0 {
+                if in_table {
+                    kmutex::set_count(w, self.mutex_table, uid, remaining);
+                } else if let Some(m) = self.mutex_rec_mut(uid) {
+                    m.count = remaining;
+                }
             } else {
-                let m = self.mutex_rec_mut(uid)
-                    .expect("just checked");
-                m.count = (m.count - count).max(0);
-                m.count
-            };
-            if remaining == 0 {
-                let next = self.mutex_rec_mut(uid)
-                    .and_then(|m| {
-                        (!m.waiters.is_empty()).then(|| {
-                            let waiter = m.waiters.remove(0);
-                            (waiter.thid, waiter.count)
-                        })
-                    });
+                let next = self.mutex_rec_mut(uid).and_then(|m| {
+                    (!m.waiters.is_empty()).then(|| {
+                        let waiter = m.waiters.remove(0);
+                        (waiter.thid, waiter.count)
+                    })
+                });
                 match next {
-                    // A table entry needs no "free" write: `count == 0` IS free, which is why
-                    // the owner word is meaningful only beside a non-zero count.
                     None => {
+                        if in_table {
+                            // Sentinel before the count store:
+                            // a parallel take's window never
+                            // reads as this owner's recursion.
+                            kmutex::set_owner(w, self.mutex_table, uid, kmutex::NO_OWNER as i32);
+                            kmutex::set_count(w, self.mutex_table, uid, 0);
+                        } else if let Some(m) = self.mutex_rec_mut(uid) {
+                            m.owner = None;
+                            m.count = 0;
+                        }
                         // Republish even with nobody to hand to: a timed waiter may
                         // have expired out of the queue since the count was written.
                         self.mutex_publish_waiters(w, uid);
-                        if !in_table && let Some(m) = self.mutex_rec_mut(uid)
-                        {
-                            m.owner = None;
-                        }
                     }
                     Some((next, depth)) => {
-                        self.mutex_take(w, uid, next, depth);
+                        // Hand over without a free window: the
+                        // count goes straight to the waiter's
+                        // depth, so no parallel take can slip
+                        // between release and handoff.
+                        if in_table {
+                            kmutex::set_owner(w, self.mutex_table, uid, next);
+                            kmutex::set_count(w, self.mutex_table, uid, depth);
+                        } else if let Some(m) = self.mutex_rec_mut(uid) {
+                            m.owner = Some(next);
+                            m.count = depth;
+                        }
                         self.mutex_publish_waiters(w, uid);
                         wake = Some(next);
                     }
@@ -1265,24 +1329,10 @@ impl SyncObjects {
     /// the mutex wait queue and is woken when the owner unlocks. An unknown mutex
     /// just wakes the thread.
     fn mutex_acquire_for(&mut self, cx: &mut Sched, w: &mut dyn GuestWords, uid: i32, thid: i32) {
-        let mut wake = true;
-        if self.mutex_index(uid).is_some() {
-            match self.mutex_owner(w, uid) {
-                None => self.mutex_take(w, uid, thid, 1),
-                Some(o) if o == thid => self.mutex_take(w, uid, thid, 1),
-                Some(_) => {
-                    if let Some(m) = self.mutex_rec_mut(uid) {
-                        m.waiters.push(MutexWaiter {
-                            thid,
-                            deadline: None,
-                            count: 1,
-                        });
-                    }
-                    self.mutex_publish_waiters(w, uid);
-                    wake = false; // woken later, when the owner unlocks
-                }
-            }
-        }
+        // Parked means woken later, when the owner unlocks;
+        // taken (or unknown) wakes now.
+        let wake = !self.mutex_index(uid).is_some()
+            || self.mutex_take_or_park(w, uid, thid, 1, None);
         if wake {
             wake!(cx, thid);
         }
@@ -1659,30 +1709,66 @@ impl SyncObjects {
         if lwwork::fast_lock(w, work, cur, count as u32) {
             return true;
         }
-        if self.lwmutex_take_for(w, work, cur, count) {
+        self.lwmutex_take_or_park(w, work, cur, count, deadline)
+    }
+
+    /// Take the lightweight mutex at `work` for `thid`, or
+    /// park it: the [`mutex_take_or_park`](Self::mutex_take_or_park)
+    /// shape and proof, over the lightweight Dekker pair (a
+    /// fast release to zero rechecks the waiter word and
+    /// restores for the host handoff). Finite - one attempt,
+    /// queue and publish, one more attempt, park - where the
+    /// old mark-and-recheck loop could spin under the host
+    /// lock while holders flipped the count, republishing
+    /// waiters=0 on every cycle.
+    fn lwmutex_take_or_park(
+        &mut self,
+        w: &mut dyn GuestWords,
+        work: u32,
+        thid: i32,
+        count: i32,
+        deadline: Option<u64>,
+    ) -> bool {
+        if self.lwmutex_take_for(w, work, thid, count) {
             return true;
         }
         let m = self.lwmutex_rec(work);
         m.waiters.push(LwMutexWaiter {
-            thid: cur,
+            thid,
             deadline,
             count,
         });
         let parked = m.waiters.len();
         lwwork::set_waiters(w, work, parked);
-        false
+        if !self.lwmutex_take_for(w, work, thid, count) {
+            return false;
+        }
+        // Taken over our own queue entry: drop it, publish
+        // what remains, and restate the contended bit to
+        // match - the take left it set for our own entry.
+        // Only the owner changes a held count and the owner
+        // is `thid`, not running, so the restate is exact.
+        let m = self.lwmutex_rec(work);
+        if let Some(pos) = m.waiters.iter().rposition(|x| x.thid == thid) {
+            m.waiters.remove(pos);
+        }
+        let parked = m.waiters.len();
+        lwwork::set_waiters(w, work, parked);
+        let depth = lwwork::count(w, work);
+        lwwork::set_held(w, work, depth, parked > 0);
+        true
     }
 
     /// Take the lightweight mutex at `work` for `thid` if it is free or already `thid`'s, or
     /// else mark it [`lwwork::CONTENDED`] so its owner's release comes to the host - in which
     /// case the caller parks `thid`. Returns whether it was taken.
     ///
-    /// A LOOP, because under the parallel run the owner releases and recurses on
-    /// another worker while this runs: every decision is a
-    /// compare-and-swap from the word just read, and a lost swap means "decide again". The
-    /// park in particular happens only if the mark succeeded from a HELD value - parking on a
-    /// mutex released in between would wait for a release that already happened. On a
-    /// single-baton backing every swap succeeds and this is the old one-pass decision.
+    /// One attempt, never a spin: a lost swap means the count
+    /// flipped under the decision, and the caller queues,
+    /// publishes the waiter word and attempts once more
+    /// before parking (see `lwmutex_take_or_park` for why
+    /// that park cannot lose its wakeup even when this
+    /// attempt's mark lost to the release itself).
     ///
     /// Taking a free mutex past parked threads (`queued`) is the host's barge, as before.
     fn lwmutex_take_for(
@@ -1693,26 +1779,22 @@ impl SyncObjects {
         count: i32,
     ) -> bool {
         let queued = self.lwmutex_queued(work);
-        loop {
-            let raw = lwwork::count_word(w, work);
-            let held = raw & !lwwork::CONTENDED;
-            if held == 0 {
-                if lwwork::take_free(w, work, thid, count as u32, queued) {
-                    return true;
-                }
-                continue;
-            }
-            if lwwork::owner(w, work) == thid {
-                // `thid` is not running guest code (it is this call's caller, or parked), and
-                // only the owner changes a held count - a plain store is exact. The handler
-                // refused a depth that would overflow before this could wrap.
-                lwwork::set_held(w, work, held + count as u32, queued);
-                return true;
-            }
-            if raw & lwwork::CONTENDED != 0 || lwwork::mark_contended(w, work, raw) {
-                return false;
-            }
+        let raw = lwwork::count_word(w, work);
+        let held = raw & !lwwork::CONTENDED;
+        if held == 0 {
+            return lwwork::take_free(w, work, thid, count as u32, queued);
         }
+        if lwwork::owner(w, work) == thid {
+            // `thid` is not running guest code (it is this call's caller, or parked), and
+            // only the owner changes a held count - a plain store is exact. The handler
+            // refused a depth that would overflow before this could wrap.
+            lwwork::set_held(w, work, held + count as u32, queued);
+            return true;
+        }
+        if raw & lwwork::CONTENDED == 0 {
+            lwwork::mark_contended(w, work, raw);
+        }
+        false
     }
 
     pub(super) fn lwmutex_try_lock(
@@ -1726,21 +1808,18 @@ impl SyncObjects {
             return true;
         }
         let queued = self.lwmutex_queued(work);
-        loop {
-            let raw = lwwork::count_word(w, work);
-            let held = raw & !lwwork::CONTENDED;
-            if held == 0 {
-                if lwwork::take_free(w, work, cur, count as u32, queued) {
-                    return true;
-                }
-                continue;
-            }
-            if lwwork::owner(w, work) == cur {
-                lwwork::set_held(w, work, held + count as u32, queued);
-                return true;
-            }
-            return false;
+        let raw = lwwork::count_word(w, work);
+        let held = raw & !lwwork::CONTENDED;
+        if held == 0 {
+            // A lost swap is contention at that instant,
+            // which is a try-lock's false, not a spin.
+            return lwwork::take_free(w, work, cur, count as u32, queued);
         }
+        if lwwork::owner(w, work) == cur {
+            lwwork::set_held(w, work, held + count as u32, queued);
+            return true;
+        }
+        false
     }
 
     /// Release `count` levels of the lightweight mutex at `work` for the
@@ -1857,21 +1936,14 @@ impl SyncObjects {
             wake!(cx, thid);
             return;
         }
-        if self.lwmutex_take_for(w, work, thid, 1) {
+        // A cond waiter handed back to its mutex waits for
+        // the OWNER, not for a clock: its own timeout already
+        // expired (that is why it is here), so it carries
+        // none. Parked means woken later, when the owner
+        // unlocks.
+        if self.lwmutex_take_or_park(w, work, thid, 1, None) {
             wake!(cx, thid);
-            return;
         }
-        let m = self.lwmutex_rec(work);
-        // A cond waiter handed back to its mutex waits for the OWNER, not for a clock: its
-        // own timeout already expired (that is why it is here), so it carries none.
-        m.waiters.push(LwMutexWaiter {
-            thid,
-            deadline: None,
-            count: 1,
-        });
-        let parked = m.waiters.len();
-        lwwork::set_waiters(w, work, parked);
-        // Woken later, when the owner unlocks.
     }
 
     pub(super) fn resolve_deferred_lwmutex(
@@ -1983,7 +2055,8 @@ impl SyncObjects {
                 deadline,
                 callback: true,
                 timeout_addr,
-            });
+                },
+            );
         }
     }
 
@@ -2119,12 +2192,17 @@ impl SyncObjects {
         let Some(mutex_work) = self.lwcond_mutex_of(work) else {
             return false;
         };
-        let _ = self.lwmutex_unlock(cx, w, mutex_work, 1);
         self.lwcond_waiters.push((cx.current, work, deadline));
-        // Published before the caller suspends: the fast signal may
-        // read this word stale-high, never stale-zero (see
-        // `crate::vita::lwcond`).
+        // Published SeqCst BEFORE the bound mutex is released:
+        // a signaler that acquires that mutex afterwards and
+        // SeqCst-loads the waiter word cannot read zero over
+        // this waiter, so the fast signal falls back and the
+        // host signal - serialized with this dispatch by the
+        // host lock - finds the queue entry. Publishing after
+        // the release left a window where the signal read
+        // zero and the wakeup was lost whole.
         crate::vita::lwcond::publish_waiters(w, work, self.lwcond_waiter_count(work));
+        let _ = self.lwmutex_unlock(cx, w, mutex_work, 1);
         true
     }
 
@@ -3395,6 +3473,114 @@ mod uid_table_tests {
         let (canonical, last) = sync.take_reference(0x777).expect("the alias reference");
         assert_eq!((canonical, last), (uids[0], true));
         assert_eq!(sync.resolve_uid(0x777), 0x777);
+    }
+}
+
+#[cfg(test)]
+mod park_tests {
+    use super::*;
+    use crate::vita::{kmutex, lwwork};
+    use std::collections::BTreeMap;
+
+    /// Words that record every waiter publication and can
+    /// land a release the instant a publication lands - the
+    /// interleaving the park side must survive without
+    /// spinning or losing the wakeup.
+    #[derive(Default)]
+    struct ParkWords {
+        map: BTreeMap<u32, u32>,
+        waiters: u32,
+        count: u32,
+        owner: u32,
+        publications: Vec<u32>,
+        free_on_publish: bool,
+    }
+
+    impl GuestWords for ParkWords {
+        fn word(&self, addr: u32) -> u32 {
+            self.map.get(&addr).copied().unwrap_or(0)
+        }
+        fn set_word(&mut self, addr: u32, value: u32) {
+            self.map.insert(addr, value);
+            if addr == self.waiters {
+                self.publications.push(value);
+                if self.free_on_publish && value > 0 {
+                    self.map.insert(self.count, 0);
+                    self.map.insert(self.owner, kmutex::NO_OWNER);
+                }
+            }
+        }
+    }
+
+    /// The kernel park: one publication, never reopened to
+    /// zero while the waiter stands parked, and a release
+    /// landing on the publication is taken instead of
+    /// parked on. The old recheck loop republished zero and
+    /// retried for as long as holders kept flipping.
+    #[test]
+    fn kernel_park_publishes_once_and_takes_a_raced_release() {
+        const TABLE: u32 = 0x8000_0000;
+        const UID: i32 = 0x101;
+        let entry = kmutex::entry_addr(TABLE, UID);
+        for free_on_publish in [false, true] {
+            let mut sync = SyncObjects::default();
+            sync.set_mutex_table(TABLE);
+            let mut words = ParkWords {
+                waiters: entry + kmutex::off::WAITERS,
+                count: entry + kmutex::off::COUNT,
+                owner: entry + kmutex::off::OWNER,
+                free_on_publish,
+                ..Default::default()
+            };
+            sync.create_mutex(&mut words, UID, "m", SCE_KERNEL_MUTEX_ATTR_RECURSIVE, 0, None);
+            kmutex::set_owner(&mut words, TABLE, UID, 9);
+            kmutex::set_count(&mut words, TABLE, UID, 1);
+            words.publications.clear();
+            let taken = sync.mutex_lock(&mut words, UID, 7, 1, None);
+            assert_eq!(taken, free_on_publish);
+            if free_on_publish {
+                assert_eq!(words.publications, [1, 0], "publish, take, restate");
+                assert_eq!(kmutex::owner(&words, TABLE, UID), Some(7));
+                assert!(sync.mutex_rec(UID).unwrap().waiters.is_empty());
+            } else {
+                assert_eq!(words.publications, [1], "never reopened while parked");
+                assert_eq!(kmutex::owner(&words, TABLE, UID), Some(9));
+                assert_eq!(sync.mutex_rec(UID).unwrap().waiters.len(), 1);
+            }
+        }
+    }
+
+    /// The lightweight twin of the kernel park test.
+    #[test]
+    fn lw_park_publishes_once_and_takes_a_raced_release() {
+        const WORK: u32 = 0x8000_1000;
+        for free_on_publish in [false, true] {
+            let mut sync = SyncObjects::default();
+            let mut words = ParkWords {
+                waiters: WORK + lwwork::off::WAITERS,
+                count: WORK + lwwork::off::COUNT,
+                owner: WORK + lwwork::off::OWNER,
+                free_on_publish,
+                ..Default::default()
+            };
+            lwwork::init_held(&mut words, WORK, 9, 1, 0);
+            words.publications.clear();
+            let taken = sync.lwmutex_lock(&mut words, WORK, 7, 1, None);
+            assert_eq!(taken, free_on_publish);
+            if free_on_publish {
+                assert_eq!(words.publications, [1, 0], "publish, take, restate");
+                assert_eq!(lwwork::owner(&words, WORK), 7);
+                assert_eq!(
+                    lwwork::count_word(&words, WORK),
+                    1,
+                    "contended bit restated clear over an empty queue"
+                );
+            } else {
+                assert_eq!(words.publications, [1], "never reopened while parked");
+                assert_eq!(lwwork::owner(&words, WORK), 9);
+                assert_ne!(lwwork::count_word(&words, WORK) & lwwork::CONTENDED, 0);
+            }
+        }
     }
 }
 

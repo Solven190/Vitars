@@ -62,7 +62,8 @@ use std::sync::{Arc, Mutex};
 
 use vitars_core::host_calls::{
     GuestMemory as RuntimeMemory, SliceMemory, StampActivity, StampHandle, StampMap, cas_u8_bytes,
-    cas_u16_bytes, cas_u32_bytes, cas_u64_bytes, dirty_runs_from_pages,
+    cas_u16_bytes, cas_u32_bytes, cas_u64_bytes, dirty_runs_from_pages, load_u32_bytes,
+    store_u32_bytes,
 };
 use vitars_core::sched::{FiberEnd, GuestEngine, GuestThread, Stop, ThreadHandle, ThreadStep};
 use vitars_core::vita::fast_imports::{self, FastImport};
@@ -1026,6 +1027,24 @@ impl RuntimeMemory for HostMem<'_> {
         }
         cur
     }
+    fn load_u32_seqcst(&self, off: usize) -> u32 {
+        self.inner.load_u32_seqcst(off)
+    }
+    fn store_u32_seqcst(&mut self, off: usize, v: u32) {
+        // Stamp before the store, as `write` does.
+        let guard = self.tracker.begin_stamp();
+        self.tracker.stamp_range_held(&guard, off, 4);
+        self.inner.store_u32_seqcst(off, v);
+        drop(guard);
+        if let Some(addr) = (off as u64)
+            .checked_add(self.base as u64)
+            .and_then(|a| u32::try_from(a).ok())
+            && touches_code_page(self.code_pages, self.base, addr, 4)
+            && self.fetched.overlaps(addr, 4)
+        {
+            self.dirty.record(addr, 4);
+        }
+    }
     fn borrow(&self, off: usize, len: usize) -> Option<&[u8]> {
         self.inner.borrow(off, len)
     }
@@ -1324,6 +1343,63 @@ impl<H> DynarmicEngine<H> {
             drop(guard);
         }
         self.shared.invalidate_range(addr, bytes.len(), InvalWriter::Host);
+    }
+
+    /// SeqCst load of the word at `addr` (zero out of range):
+    /// the deferred settle's reads beside parallel fast
+    /// forms. The atomic form, never a plain copy, so the
+    /// load orders against their SeqCst stores and swaps.
+    pub fn word_seqcst(&self, addr: u32) -> u32 {
+        let Some(off) = self.offset(addr, 4) else {
+            return 0;
+        };
+        let mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+        mem.get(off..off + 4).map_or(0, load_u32_bytes)
+    }
+
+    /// SeqCst store of `value` at `addr` (dropped out of
+    /// range), stamped before the store and invalidating
+    /// compiled code over it, as [`write_guest`](Self::write_guest).
+    pub fn set_word_seqcst(&self, addr: u32, value: u32) {
+        let Some(off) = self.offset(addr, 4) else {
+            return;
+        };
+        {
+            let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.shared.dirty.begin_stamp();
+            self.shared.dirty.stamp_range_held(&guard, off, 4);
+            let Some(dst) = mem.get_mut(off..off + 4) else {
+                return;
+            };
+            store_u32_bytes(dst, value);
+            drop(guard);
+        }
+        self.shared.invalidate_range(addr, 4, InvalWriter::Host);
+    }
+
+    /// Store `new` at `addr` if it reads `expect`; return
+    /// what it read (zero out of range, storing nothing).
+    /// Stamped before the swap whether or not it stores, as
+    /// the dispatch memory's CAS is.
+    pub fn cas_word(&self, addr: u32, expect: u32, new: u32) -> u32 {
+        let Some(off) = self.offset(addr, 4) else {
+            return 0;
+        };
+        let cur = {
+            let mut mem = self.shared.mem.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self.shared.dirty.begin_stamp();
+            self.shared.dirty.stamp_range_held(&guard, off, 4);
+            let Some(dst) = mem.get_mut(off..off + 4) else {
+                return 0;
+            };
+            let cur = cas_u32_bytes(dst, expect, new);
+            drop(guard);
+            cur
+        };
+        if cur == expect {
+            self.shared.invalidate_range(addr, 4, InvalWriter::Host);
+        }
+        cur
     }
 
     /// Guest word at `addr`, or `None` when out of bounds or guest
@@ -1733,6 +1809,15 @@ impl<H: ImportDispatch> GuestEngine for DynarmicEngine<H> {
     fn read_mem(&self, addr: u32, out: &mut [u8]) -> bool {
         self.read_guest_into(addr, out)
     }
+    fn word_seqcst(&self, addr: u32) -> u32 {
+        DynarmicEngine::word_seqcst(self, addr)
+    }
+    fn set_word_seqcst(&mut self, addr: u32, value: u32) {
+        DynarmicEngine::set_word_seqcst(self, addr, value);
+    }
+    fn cas_word(&mut self, addr: u32, expect: u32, new: u32) -> u32 {
+        DynarmicEngine::cas_word(self, addr, expect, new)
+    }
     // mirror_base stays None: inline imports are a transpiler
     // emission; Dynarmic executes the real stubs.
 }
@@ -2025,6 +2110,12 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                     copy.len as usize,
                 )
             })
+            // The CAS destinations are stores too: a swap
+            // landing on a code page falls back whole.
+            && ![plan.cas, plan.cas_after].into_iter().flatten().any(|cas| {
+                fast_imports::store_offset(cas.addr, self.shared.base, mem_bytes.len()).is_some()
+                    && touches_code_page(&self.shared.code_pages, self.shared.base, cas.addr, 4)
+            })
         {
             // One registered landing for the plan's copies and
             // writes: stamp before bytes, as a host write does,
@@ -2032,25 +2123,30 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             // that have already changed. A plan landing no bytes
             // stamps no pages, so it registers no landing at all.
             let guard = plan.lands_bytes().then(|| self.shared.dirty.begin_stamp());
-            {
+            let executed = {
                 let dirty = &self.shared.dirty;
                 let mut stamp = |off: usize, len: usize| {
                     if let Some(guard) = &guard {
                         dirty.stamp_range_held(guard, off, len);
                     }
                 };
-                fast_imports::apply(&plan, mem_bytes, self.shared.base, &mut stamp);
-            }
+                fast_imports::apply(&plan, mem_bytes, self.shared.base, &mut stamp)
+            };
             drop(guard);
-            state.regs[0] = plan.ret;
-            if let Some(hi) = plan.ret_hi {
-                state.regs[1] = hi;
+            // A lost CAS lands nothing: fall through to the
+            // host handler whole, registers untouched, and it
+            // re-decides from the words as they now stand.
+            if let Some(ret) = executed {
+                state.regs[0] = ret;
+                if let Some(hi) = plan.ret_hi {
+                    state.regs[1] = hi;
+                }
+                self.shared
+                    .stats
+                    .fast_imports
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok(SvcOutcome::Continue);
             }
-            self.shared
-                .stats
-                .fast_imports
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(SvcOutcome::Continue);
         }
         let outcome = {
             let mut host = self.shared.host.lock().unwrap_or_else(|e| e.into_inner());

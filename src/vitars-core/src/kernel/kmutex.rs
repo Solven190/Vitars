@@ -79,12 +79,22 @@ pub fn entry_addr(table: u32, uid: i32) -> u32 {
     table.wrapping_add(index_of(uid).wrapping_mul(ENTRY_BYTES))
 }
 
-fn get(w: &dyn GuestWords, entry: u32, offset: u32) -> u32 {
-    w.word(entry.wrapping_add(offset))
+/// The owner word of a free entry. A release to zero writes
+/// it, so a parallel take's window (count claimed, owner not
+/// yet written) never reads as the previous owner's recursive
+/// hold - the lightweight mutex's `NO_OWNER` rule.
+pub const NO_OWNER: u32 = u32::MAX;
+
+/// SeqCst read: the identity/waiters/count/owner words a
+/// parallel fast form or park decision rests on.
+fn get_seqcst(w: &dyn GuestWords, entry: u32, offset: u32) -> u32 {
+    w.word_seqcst(entry.wrapping_add(offset))
 }
 
-fn set(w: &mut dyn GuestWords, entry: u32, offset: u32, value: u32) {
-    w.set_word(entry.wrapping_add(offset), value);
+/// SeqCst store: waiter publication and the count/owner
+/// stores paired with it (the Dekker pair in `sync`).
+fn set_seqcst(w: &mut dyn GuestWords, entry: u32, offset: u32, value: u32) {
+    w.set_word_seqcst(entry.wrapping_add(offset), value);
 }
 
 /// Whether `uid`'s entry is the one that holds its state - it exists and names this uid.
@@ -93,7 +103,7 @@ fn set(w: &mut dyn GuestWords, entry: u32, offset: u32, value: u32) {
 /// (nothing linked an inline mutex form, so no block was reserved). Both cases keep their
 /// state on the host, and this is the single question that decides which home to read.
 pub fn owns_entry(w: &dyn GuestWords, table: u32, uid: i32) -> bool {
-    table != 0 && get(w, entry_addr(table, uid), off::ID) == uid as u32
+    table != 0 && get_seqcst(w, entry_addr(table, uid), off::ID) == uid as u32
 }
 
 /// Claim `uid`'s entry, if it is free. Returns whether the claim succeeded; a `false` leaves
@@ -107,13 +117,15 @@ pub fn claim(w: &mut dyn GuestWords, table: u32, uid: i32) -> bool {
         return false;
     }
     let entry = entry_addr(table, uid);
-    if get(w, entry, off::ID) != 0 {
+    if get_seqcst(w, entry, off::ID) != 0 {
         return false;
     }
-    set(w, entry, off::ID, uid as u32);
-    set(w, entry, off::OWNER, 0);
-    set(w, entry, off::COUNT, 0);
-    set(w, entry, off::WAITERS, 0);
+    // Identity stamped last, so a parallel fast form never
+    // reads this uid over a previous entry's stale words.
+    set_seqcst(w, entry, off::OWNER, NO_OWNER);
+    set_seqcst(w, entry, off::COUNT, 0);
+    set_seqcst(w, entry, off::WAITERS, 0);
+    set_seqcst(w, entry, off::ID, uid as u32);
     true
 }
 
@@ -124,36 +136,48 @@ pub fn release(w: &mut dyn GuestWords, table: u32, uid: i32) {
         return;
     }
     let entry = entry_addr(table, uid);
-    set(w, entry, off::ID, 0);
-    set(w, entry, off::OWNER, 0);
-    set(w, entry, off::COUNT, 0);
-    set(w, entry, off::WAITERS, 0);
+    set_seqcst(w, entry, off::ID, 0);
+    set_seqcst(w, entry, off::OWNER, NO_OWNER);
+    set_seqcst(w, entry, off::COUNT, 0);
+    set_seqcst(w, entry, off::WAITERS, 0);
 }
 
 /// The recursion depth. Zero means free.
 pub fn count(w: &dyn GuestWords, table: u32, uid: i32) -> i32 {
-    get(w, entry_addr(table, uid), off::COUNT) as i32
+    get_seqcst(w, entry_addr(table, uid), off::COUNT) as i32
 }
 
 pub fn set_count(w: &mut dyn GuestWords, table: u32, uid: i32, v: i32) {
-    set(w, entry_addr(table, uid), off::COUNT, v as u32);
+    set_seqcst(w, entry_addr(table, uid), off::COUNT, v as u32);
 }
+
+/// Compare-and-swap the count word; returns what it read.
+pub fn cas_count(w: &mut dyn GuestWords, table: u32, uid: i32, expect: i32, new: i32) -> i32 {
+    w.cas_word(
+        entry_addr(table, uid).wrapping_add(off::COUNT),
+        expect as u32,
+        new as u32,
+    ) as i32
+}
+
 
 /// The owning thread, or `None` while the mutex is free. Read off the COUNT, never off the
 /// owner word: thread id 0 is a real thread, so no owner value can mean "nobody".
 pub fn owner(w: &dyn GuestWords, table: u32, uid: i32) -> Option<i32> {
     let entry = entry_addr(table, uid);
-    (get(w, entry, off::COUNT) != 0).then(|| get(w, entry, off::OWNER) as i32)
+    (get_seqcst(w, entry, off::COUNT) != 0).then(|| get_seqcst(w, entry, off::OWNER) as i32)
 }
 
 pub fn set_owner(w: &mut dyn GuestWords, table: u32, uid: i32, thid: i32) {
-    set(w, entry_addr(table, uid), off::OWNER, thid as u32);
+    set_seqcst(w, entry_addr(table, uid), off::OWNER, thid as u32);
 }
 
 /// Publish how many threads the host has parked on this mutex. Non-zero is what keeps every
 /// operation on the host while anyone is waiting.
 pub fn set_waiters(w: &mut dyn GuestWords, table: u32, uid: i32, n: usize) {
-    set(w, entry_addr(table, uid), off::WAITERS, n as u32);
+    // SeqCst publication: the park side of the Dekker pair
+    // with a fast unlock's count store and waiter recheck.
+    set_seqcst(w, entry_addr(table, uid), off::WAITERS, n as u32);
 }
 
 /// Take `uid`'s lock at its table `entry`, if nothing is parked on it and it is free or
@@ -165,31 +189,41 @@ pub fn set_waiters(w: &mut dyn GuestWords, table: u32, uid: i32, n: usize) {
 ///
 /// Takes the entry ADDRESS rather than the table base, so a test can place one anywhere.
 pub fn fast_lock(w: &mut dyn GuestWords, entry: u32, uid: i32, thid: i32, lock_count: u32) -> bool {
-    if lock_count != 1 || get(w, entry, off::ID) != uid as u32 || get(w, entry, off::WAITERS) != 0 {
+    if lock_count != 1
+        || get_seqcst(w, entry, off::ID) != uid as u32
+        || get_seqcst(w, entry, off::WAITERS) != 0
+    {
         return false;
     }
-    let held = get(w, entry, off::COUNT);
+    let held = get_seqcst(w, entry, off::COUNT);
     // At the depth ceiling the host defines the overflow error; wrapping the
     // count here would report success and corrupt the depth.
     if held == i32::MAX as u32 {
         return false;
     }
-    if held != 0 && get(w, entry, off::OWNER) != thid as u32 {
+    if held != 0 && get_seqcst(w, entry, off::OWNER) != thid as u32 {
         return false;
     }
-    // Correct on both arms at once: `held + 1` takes a free mutex to 1 and a recursive one to
-    // n+1, and re-writing an owner that already reads `thid` changes nothing.
-    set(w, entry, off::OWNER, thid as u32);
-    set(w, entry, off::COUNT, held + 1);
+    if held == 0 {
+        // A compare-and-swap, so the host's take is atomic
+        // against a parallel fast take; owner after the swap.
+        if w.cas_word(entry.wrapping_add(off::COUNT), 0, 1) != 0 {
+            return false;
+        }
+        set_seqcst(w, entry, off::OWNER, thid as u32);
+        return true;
+    }
+    // Recursion: only the owner changes a held count.
+    set_seqcst(w, entry, off::COUNT, held + 1);
     true
 }
 
 /// Release a lock this thread holds at `entry`, if nothing is parked on it. The mirror of
 /// [`fast_lock`].
 ///
-/// `owner` is deliberately left alone when the count reaches zero: every reader tests the
-/// count first, so a stale owner is unobservable, and clearing it would need a sentinel that
-/// thread id 0 already rules out.
+/// A release to zero writes [`NO_OWNER`] before the count, as
+/// the lightweight mutex does: a stale owner is observable in
+/// a parallel take's window as a recursive hold.
 pub fn fast_unlock(
     w: &mut dyn GuestWords,
     entry: u32,
@@ -197,14 +231,19 @@ pub fn fast_unlock(
     thid: i32,
     unlock_count: u32,
 ) -> bool {
-    if unlock_count != 1 || get(w, entry, off::ID) != uid as u32 || get(w, entry, off::WAITERS) != 0
+    if unlock_count != 1
+        || get_seqcst(w, entry, off::ID) != uid as u32
+        || get_seqcst(w, entry, off::WAITERS) != 0
     {
         return false;
     }
-    let held = get(w, entry, off::COUNT);
-    if held == 0 || get(w, entry, off::OWNER) != thid as u32 {
+    let held = get_seqcst(w, entry, off::COUNT);
+    if held == 0 || get_seqcst(w, entry, off::OWNER) != thid as u32 {
         return false;
     }
-    set(w, entry, off::COUNT, held - 1);
+    if held == 1 {
+        set_seqcst(w, entry, off::OWNER, NO_OWNER);
+    }
+    set_seqcst(w, entry, off::COUNT, held - 1);
     true
 }

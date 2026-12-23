@@ -170,6 +170,41 @@
 //! write nothing; their handlers are a bare `ret(0)`, so the fast
 //! form is that return alone.
 //!
+//! # CAS-guarded sync forms and the atomic family
+//! The mutex forms above and `sceKernelAtomic<Op><8|16|32>`
+//! are read-modify-writes, so their plans carry a CAS
+//! descriptor ([`FastCas`]) that [`apply`] executes FIRST,
+//! stamped before the swap: exactly one parallel plan wins
+//! it, and a loser lands nothing and falls back whole to the
+//! host handler, registers untouched. The plan reads the
+//! identity, waiter, count and owner words with SeqCst
+//! atomic loads, and refuses a word the host backing cannot
+//! swap atomically (unaligned), so the fast forms stay legal
+//! when guest threads run in parallel. A release to zero
+//! also clears the owner word with a second, best-effort
+//! CAS (`cas_after`): if a new holder has already claimed
+//! the mutex and written its own id, that swap fails and
+//! leaves the new owner standing, where a plain store would
+//! clobber it; if nobody has, the sentinel lands and the
+//! take window never reads as the old owner's recursion.
+//! A mutex release to zero is the Dekker pair: the owner
+//! CAS and the count store, then a SeqCst waiter recheck
+//! (`recheck`) - a waiter that published before the recheck
+//! claims the count back by CAS (a barging holder's depth
+//! is never stored over; a lost claim leaves it standing
+//! and the waiter queues behind it) and falls back to the
+//! host handoff, and a waiter that publishes after it
+//! attempts the take on the park side instead of parking.
+//! The lightweight contended bit remains the host queue's
+//! mark in the count word; a restore claiming the count
+//! back leaves the bit to the host handoff to restate. The
+//! atomic family plans one step of the handler's own
+//! `atomic_step` over a SeqCst load; a null, misaligned
+//! or out-of-range store falls
+//! back whole, so the handler's exact `Fatal` still fires,
+//! and a no-store outcome (failed compare, `AddUnless`
+//! meeting its comparand) linearizes at that load.
+//!
 //! # Deliberately absent
 //! - `sceGxmSetVisibilityBuffer` and the back-visibility-test setters:
 //!   their state lives on the host, not in the context block.
@@ -191,10 +226,12 @@ use super::gxm::{
 use super::gxmctx::{self, off};
 use super::gxmprog;
 use super::gxmstate;
+use crate::host_calls::{cas_u32_bytes, load_u32_bytes, store_u32_bytes};
 use crate::nid::{
-    display as dn, gxm as g, libkernel as lk, lwsync as lw, processmgr as pm, services as sv,
-    sync as sy,
+    atomic as at, display as dn, gxm as g, libkernel as lk, lwsync as lw, processmgr as pm,
+    services as sv, sync as sy,
 };
+use crate::vita::libkernel::{AtomicOp, atomic_step};
 use crate::vita::{kmutex, lwcond, lwwork};
 use crate::{REG_COUNT, SP, VFP_ARG_COUNT};
 
@@ -290,6 +327,9 @@ pub enum FastImport {
     /// One `sceGxmTexture` field getter or setter over the
     /// control words at r0. See the module docs.
     TextureField { field: TextureField },
+    /// One `sceKernelAtomic<op><bits>` read-modify-write over
+    /// the store at r0. See the module docs.
+    Atomic { op: AtomicOp, bits: u8 },
 }
 
 /// Which texture field form a [`FastImport::TextureField`] is.
@@ -635,6 +675,58 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
     ),
     (sv::RTC_GET_ACCUMULATIVE_TIME, FastImport::RtcTickWide),
     (sv::RTC_GET_TICK_RESOLUTION, FastImport::RtcTickResolution),
+    // The atomic family, every width (see the module docs).
+    (at::ADD_AND_GET_8, FastImport::Atomic { op: AtomicOp::AddAndGet, bits: 8 }),
+    (at::ADD_AND_GET_16, FastImport::Atomic { op: AtomicOp::AddAndGet, bits: 16 }),
+    (at::ADD_AND_GET_32, FastImport::Atomic { op: AtomicOp::AddAndGet, bits: 32 }),
+    (at::ADD_UNLESS_8, FastImport::Atomic { op: AtomicOp::AddUnless, bits: 8 }),
+    (at::ADD_UNLESS_16, FastImport::Atomic { op: AtomicOp::AddUnless, bits: 16 }),
+    (at::ADD_UNLESS_32, FastImport::Atomic { op: AtomicOp::AddUnless, bits: 32 }),
+    (at::AND_AND_GET_8, FastImport::Atomic { op: AtomicOp::AndAndGet, bits: 8 }),
+    (at::AND_AND_GET_16, FastImport::Atomic { op: AtomicOp::AndAndGet, bits: 16 }),
+    (at::AND_AND_GET_32, FastImport::Atomic { op: AtomicOp::AndAndGet, bits: 32 }),
+    (at::CLEAR_AND_GET_8, FastImport::Atomic { op: AtomicOp::ClearAndGet, bits: 8 }),
+    (at::CLEAR_AND_GET_16, FastImport::Atomic { op: AtomicOp::ClearAndGet, bits: 16 }),
+    (at::CLEAR_AND_GET_32, FastImport::Atomic { op: AtomicOp::ClearAndGet, bits: 32 }),
+    (at::CLEAR_MASK_8, FastImport::Atomic { op: AtomicOp::ClearMask, bits: 8 }),
+    (at::CLEAR_MASK_16, FastImport::Atomic { op: AtomicOp::ClearMask, bits: 16 }),
+    (at::CLEAR_MASK_32, FastImport::Atomic { op: AtomicOp::ClearMask, bits: 32 }),
+    (at::COMPARE_AND_SET_8, FastImport::Atomic { op: AtomicOp::CompareAndSet, bits: 8 }),
+    (at::COMPARE_AND_SET_16, FastImport::Atomic { op: AtomicOp::CompareAndSet, bits: 16 }),
+    (at::COMPARE_AND_SET_32, FastImport::Atomic { op: AtomicOp::CompareAndSet, bits: 32 }),
+    (at::GET_AND_ADD_8, FastImport::Atomic { op: AtomicOp::GetAndAdd, bits: 8 }),
+    (at::GET_AND_ADD_16, FastImport::Atomic { op: AtomicOp::GetAndAdd, bits: 16 }),
+    (at::GET_AND_ADD_32, FastImport::Atomic { op: AtomicOp::GetAndAdd, bits: 32 }),
+    (at::GET_AND_AND_8, FastImport::Atomic { op: AtomicOp::GetAndAnd, bits: 8 }),
+    (at::GET_AND_AND_16, FastImport::Atomic { op: AtomicOp::GetAndAnd, bits: 16 }),
+    (at::GET_AND_AND_32, FastImport::Atomic { op: AtomicOp::GetAndAnd, bits: 32 }),
+    (at::GET_AND_CLEAR_8, FastImport::Atomic { op: AtomicOp::GetAndClear, bits: 8 }),
+    (at::GET_AND_CLEAR_16, FastImport::Atomic { op: AtomicOp::GetAndClear, bits: 16 }),
+    (at::GET_AND_CLEAR_32, FastImport::Atomic { op: AtomicOp::GetAndClear, bits: 32 }),
+    (at::GET_AND_OR_8, FastImport::Atomic { op: AtomicOp::GetAndOr, bits: 8 }),
+    (at::GET_AND_OR_16, FastImport::Atomic { op: AtomicOp::GetAndOr, bits: 16 }),
+    (at::GET_AND_OR_32, FastImport::Atomic { op: AtomicOp::GetAndOr, bits: 32 }),
+    (at::GET_AND_SET_8, FastImport::Atomic { op: AtomicOp::GetAndSet, bits: 8 }),
+    (at::GET_AND_SET_16, FastImport::Atomic { op: AtomicOp::GetAndSet, bits: 16 }),
+    (at::GET_AND_SET_32, FastImport::Atomic { op: AtomicOp::GetAndSet, bits: 32 }),
+    (at::GET_AND_SUB_8, FastImport::Atomic { op: AtomicOp::GetAndSub, bits: 8 }),
+    (at::GET_AND_SUB_16, FastImport::Atomic { op: AtomicOp::GetAndSub, bits: 16 }),
+    (at::GET_AND_SUB_32, FastImport::Atomic { op: AtomicOp::GetAndSub, bits: 32 }),
+    (at::GET_AND_XOR_8, FastImport::Atomic { op: AtomicOp::GetAndXor, bits: 8 }),
+    (at::GET_AND_XOR_16, FastImport::Atomic { op: AtomicOp::GetAndXor, bits: 16 }),
+    (at::GET_AND_XOR_32, FastImport::Atomic { op: AtomicOp::GetAndXor, bits: 32 }),
+    (at::OR_AND_GET_8, FastImport::Atomic { op: AtomicOp::OrAndGet, bits: 8 }),
+    (at::OR_AND_GET_16, FastImport::Atomic { op: AtomicOp::OrAndGet, bits: 16 }),
+    (at::OR_AND_GET_32, FastImport::Atomic { op: AtomicOp::OrAndGet, bits: 32 }),
+    (at::SET_8, FastImport::Atomic { op: AtomicOp::Set, bits: 8 }),
+    (at::SET_16, FastImport::Atomic { op: AtomicOp::Set, bits: 16 }),
+    (at::SET_32, FastImport::Atomic { op: AtomicOp::Set, bits: 32 }),
+    (at::SUB_AND_GET_8, FastImport::Atomic { op: AtomicOp::SubAndGet, bits: 8 }),
+    (at::SUB_AND_GET_16, FastImport::Atomic { op: AtomicOp::SubAndGet, bits: 16 }),
+    (at::SUB_AND_GET_32, FastImport::Atomic { op: AtomicOp::SubAndGet, bits: 32 }),
+    (at::XOR_AND_GET_8, FastImport::Atomic { op: AtomicOp::XorAndGet, bits: 8 }),
+    (at::XOR_AND_GET_16, FastImport::Atomic { op: AtomicOp::XorAndGet, bits: 16 }),
+    (at::XOR_AND_GET_32, FastImport::Atomic { op: AtomicOp::XorAndGet, bits: 32 }),
     // Texture fields (see the module docs).
     (g::TEXTURE_GET_DATA, FastImport::TextureField { field: TextureField::GetData }),
     (g::TEXTURE_SET_DATA, FastImport::TextureField { field: TextureField::SetData }),
@@ -733,15 +825,39 @@ impl FastCopy {
     };
 }
 
-/// What a fast import does, before anything is written: the bulk
-/// copies in handler order, then the guest word stores, the r0
-/// return value and, for the wide clock spellings alone, the r1
-/// high word. Planning first is what lets the engine fall back
-/// whole - before any store lands - when a store would touch a
-/// code page. Copies run before the word writes because the
-/// forms mixing both (the precomputed binds) snapshot their
-/// record words at plan time and write them after their copies,
-/// as their handlers write them last.
+/// One compare-and-swap guarding a plan: store `new` at
+/// `addr` only while it still reads `expect`. Executed
+/// first in [`apply`], stamped before the swap; a loss
+/// lands nothing and the call falls back whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastCas {
+    pub addr: u32,
+    pub expect: u32,
+    pub new: u32,
+}
+
+/// A mutex release's waiter recheck: after the
+/// owner CAS and count store, SeqCst-load `waiters`; a
+/// nonzero count claims `count` back to `held` by CAS and
+/// reverses the owner CAS, and the plan falls back whole
+/// to the host handoff. See the module docs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastRecheck {
+    pub waiters: u32,
+    pub count: u32,
+    pub held: u32,
+}
+
+/// What a fast import does, before anything is written: the
+/// CAS guard first, the bulk copies in handler order, then
+/// the guest word stores, the r0 return value and, for the
+/// wide clock spellings alone, the r1 high word. Planning
+/// first is what lets the engine fall back whole - before
+/// any store lands - when a store would touch a code page.
+/// Copies run before the word writes because the forms
+/// mixing both (the precomputed binds) snapshot their
+/// record words at plan time and write them after their
+/// copies, as their handlers write them last.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FastPlan {
     pub writes: [(u32, u32); 6],
@@ -752,6 +868,13 @@ pub struct FastPlan {
     /// The r1 write, `Some` only where the handler writes r1 (the
     /// wide clock spellings); `None` leaves the caller's r1 alone.
     pub ret_hi: Option<u32>,
+    /// The guard swap, executed before copies and writes.
+    pub cas: Option<FastCas>,
+    /// A best-effort swap after the writes (owner sentinel
+    /// clear); its failure is a new holder, not a fallback.
+    pub cas_after: Option<FastCas>,
+    /// The waiter recheck, last. See [`FastRecheck`].
+    pub recheck: Option<FastRecheck>,
 }
 
 impl FastPlan {
@@ -759,32 +882,130 @@ impl FastPlan {
     /// or a copy with a nonzero length. A plan landing nothing
     /// stamps no pages and registers no landing.
     pub fn lands_bytes(&self) -> bool {
-        self.write_count > 0
+        self.cas.is_some()
+            || self.cas_after.is_some()
+            || self.write_count > 0
             || self.copies[..self.copy_count]
                 .iter()
                 .any(|copy| copy.len > 0)
     }
 }
 
-/// Execute `plan` over `mem` (rebased by `base`): the copies in
-/// descriptor order, then the word writes under the handler's
-/// store-bounds rule. `stamp` is called with each destination
-/// range's offset and length before its bytes land - stamp
-/// before bytes, as a host write does, so a proving worker
-/// cannot scan clean over bytes that have already changed. For
-/// the skipping shapes the whole destination range is stamped:
-/// conservative, since a skipped slot's page is marked changed
-/// when it was not, and the only cost is a rescan.
-pub fn apply(plan: &FastPlan, mem: &mut [u8], base: u32, stamp: &mut impl FnMut(usize, usize)) {
+/// Execute `plan` over `mem` (rebased by `base`): the CAS
+/// guard first, then the copies in descriptor order, then
+/// the word writes under the handler's store-bounds rule,
+/// the best-effort `cas_after`, and the waiter recheck
+/// last. Returns the executed r0 value, or `None` when the
+/// guard swap lost (or the recheck restored the hold):
+/// nothing of the plan stands then, and the caller falls
+/// back to the host handler whole with registers untouched.
+/// `stamp` is called with each destination range's offset
+/// and length before its bytes land - stamp before bytes,
+/// and before the CAS, as a host write does, so a proving
+/// worker cannot scan clean over bytes that have already
+/// changed. For the skipping shapes the whole destination
+/// range is stamped: conservative, since a skipped slot's
+/// page is marked changed when it was not, and the only
+/// cost is a rescan. A CAS plan's word writes are SeqCst
+/// stores: they publish owner/count beside the swap.
+pub fn apply(
+    plan: &FastPlan,
+    mem: &mut [u8],
+    base: u32,
+    stamp: &mut impl FnMut(usize, usize),
+) -> Option<u32> {
+    apply_inner(plan, mem, base, stamp, &mut |_| {})
+}
+
+/// [`apply`] with a seam at the one point a parallel worker
+/// can land between this plan's stores and its restore: the
+/// hook runs after the waiter recheck reads nonzero, before
+/// the hold is claimed back. Production passes a no-op; the
+/// tests land a barging holder there deterministically.
+fn apply_inner(
+    plan: &FastPlan,
+    mem: &mut [u8],
+    base: u32,
+    stamp: &mut impl FnMut(usize, usize),
+    before_restore: &mut impl FnMut(&mut [u8]),
+) -> Option<u32> {
+    if let Some(cas) = plan.cas {
+        let off = store_offset(cas.addr, base, mem.len())?;
+        stamp(off, 4);
+        if cas_u32_bytes(&mut mem[off..off + 4], cas.expect, cas.new) != cas.expect {
+            return None;
+        }
+    }
     for copy in &plan.copies[..plan.copy_count] {
         apply_copy(copy, mem, base, stamp);
     }
     for &(addr, value) in &plan.writes[..plan.write_count] {
         if let Some(off) = store_offset(addr, base, mem.len()) {
             stamp(off, 4);
+            if plan.cas.is_some() {
+                store_u32_bytes(&mut mem[off..off + 4], value);
+            } else {
             mem[off..off + 4].copy_from_slice(&value.to_le_bytes());
         }
     }
+    }
+    if let Some(cas) = plan.cas_after
+        && let Some(off) = store_offset(cas.addr, base, mem.len())
+    {
+        stamp(off, 4);
+        // Failure is a new holder's owner standing: leave it.
+        cas_u32_bytes(&mut mem[off..off + 4], cas.expect, cas.new);
+    }
+    if let Some(recheck) = plan.recheck {
+        let off = store_offset(recheck.waiters, base, mem.len())?;
+        if load_u32_bytes(&mem[off..off + 4]) != 0 {
+            before_restore(mem);
+            // A waiter published under the release: claim the
+            // count back by CAS and let the host hand the hold
+            // over. A plain store here clobbered a barging
+            // holder's depth whole: the claim losing means that
+            // holder stands, the waiter queues behind it, and
+            // this release stands - touch nothing.
+            let cas = plan.cas.expect("recheck rides a CAS plan");
+            let (Some(count_off), Some(owner_off)) = (
+                store_offset(recheck.count, base, mem.len()),
+                store_offset(cas.addr, base, mem.len()),
+            ) else {
+                return Some(plan.ret);
+            };
+            stamp(count_off, 4);
+            if cas_u32_bytes(&mut mem[count_off..count_off + 4], 0, recheck.held) != 0 {
+                return Some(plan.ret);
+            }
+            stamp(owner_off, 4);
+            let owner =
+                cas_u32_bytes(&mut mem[owner_off..owner_off + 4], cas.new, cas.expect);
+            if owner == cas.new {
+                return None;
+            }
+            // The owner word is somebody else's (a cancel or
+            // re-create window over the free count): undo the
+            // count claim by CAS, and only while that owner
+            // still stands - if it moved, a handoff or take
+            // owns the count now and the claim is its depth.
+            // A lost undo likewise leaves the count to whoever
+            // changed it. The release stands either way.
+            if load_u32_bytes(&mem[owner_off..owner_off + 4]) == owner {
+                stamp(count_off, 4);
+                if cas_u32_bytes(&mut mem[count_off..count_off + 4], recheck.held, 0)
+                    == recheck.held
+                    && load_u32_bytes(&mem[owner_off..owner_off + 4]) != owner
+                {
+                    // The owner moved under the undo (a handoff
+                    // landed its depth as the claim): claim the
+                    // depth back for the new holder.
+                    stamp(count_off, 4);
+                    cas_u32_bytes(&mut mem[count_off..count_off + 4], 0, recheck.held);
+                }
+            }
+        }
+    }
+    Some(plan.ret)
 }
 
 /// One descriptor, snapshot before write. A range outside `mem`
@@ -954,6 +1175,9 @@ fn plan_gated(
         copy_count: 0,
         ret: 0,
         ret_hi: None,
+        cas: None,
+        cas_after: None,
+        recheck: None,
     };
     let mut push = |addr: u32, value: u32| {
         out.writes[out.write_count] = (addr, value);
@@ -1094,87 +1318,162 @@ fn plan_gated(
         }
         FastImport::LwMutex { lock } => {
             // `lwwork::fast_lock` / `fast_unlock`'s guard, narrowed
-            // to the shapes needing no host state (module docs).
+            // to the shapes needing no host state (module docs),
+            // over SeqCst loads and CAS-guarded.
             let work = regs[0];
-            if regs[1] != 1
-                || work == 0
-                || word_at(mem, base, work.wrapping_add(lwwork::off::ID)) != work
-                || word_at(mem, base, work.wrapping_add(lwwork::off::WAITERS)) != 0
-            {
+            if regs[1] != 1 || work == 0 {
                 return None;
             }
-            let held = word_at(mem, base, work.wrapping_add(lwwork::off::COUNT));
-            if held & lwwork::CONTENDED != 0 {
+            let id = seqcst_word(mem, base, work.wrapping_add(lwwork::off::ID))?;
+            let waiters = seqcst_word(mem, base, work.wrapping_add(lwwork::off::WAITERS))?;
+            let held = seqcst_word(mem, base, work.wrapping_add(lwwork::off::COUNT))?;
+            let owner = seqcst_word(mem, base, work.wrapping_add(lwwork::off::OWNER))?;
+            if id != work || waiters != 0 || held & lwwork::CONTENDED != 0 {
                 return None;
             }
+            let count_addr = work.wrapping_add(lwwork::off::COUNT);
             if lock {
                 if held != 0 {
                     return None;
                 }
-                // Count before owner, `lwwork::take_free`'s order.
-                push(work.wrapping_add(lwwork::off::COUNT), 1);
+                // Count CAS before owner, `lwwork::take_free`'s order.
+                out.cas = Some(FastCas {
+                    addr: count_addr,
+                    expect: 0,
+                    new: 1,
+                });
                 push(work.wrapping_add(lwwork::off::OWNER), thid as u32);
             } else {
-                if held == 0
-                    || word_at(mem, base, work.wrapping_add(lwwork::off::OWNER)) != thid as u32
-                {
+                if held == 0 || owner != thid as u32 {
                     return None;
                 }
                 if held == 1 {
-                    push(work.wrapping_add(lwwork::off::OWNER), lwwork::NO_OWNER);
+                    // Owner CAS to the sentinel, count store,
+                    // waiter recheck: the Dekker pair, as the
+                    // kernel release. The contended bit alone
+                    // left the park side retrying its mark for
+                    // as long as holders kept flipping the
+                    // count; the recheck lets it publish once,
+                    // attempt the take, and park.
+                    out.cas = Some(FastCas {
+                        addr: work.wrapping_add(lwwork::off::OWNER),
+                        expect: thid as u32,
+                        new: lwwork::NO_OWNER,
+                    });
+                    push(count_addr, 0);
+                    out.recheck = Some(FastRecheck {
+                        waiters: work.wrapping_add(lwwork::off::WAITERS),
+                        count: count_addr,
+                        held: 1,
+                    });
+                } else {
+                    out.cas = Some(FastCas {
+                        addr: count_addr,
+                        expect: held,
+                        new: held - 1,
+                    });
                 }
-                push(work.wrapping_add(lwwork::off::COUNT), held - 1);
             }
         }
         FastImport::KernelMutex { lock } => {
             // `kmutex::fast_lock` / `fast_unlock`'s guard, narrowed
             // to the shapes needing no host state (module docs):
-            // a free take, or an owner release, nobody parked.
+            // a free take, or an owner release, nobody parked,
+            // over SeqCst loads and CAS-guarded.
             let table = mutex_table.filter(|&table| table != 0)?;
             let uid = regs[0];
             if regs[1] != 1 {
                 return None;
             }
             let entry = kmutex::entry_addr(table, uid as i32);
-            if word_at(mem, base, entry.wrapping_add(kmutex::off::ID)) != uid
-                || word_at(mem, base, entry.wrapping_add(kmutex::off::WAITERS)) != 0
-            {
+            let id = seqcst_word(mem, base, entry.wrapping_add(kmutex::off::ID))?;
+            let waiters = seqcst_word(mem, base, entry.wrapping_add(kmutex::off::WAITERS))?;
+            let held = seqcst_word(mem, base, entry.wrapping_add(kmutex::off::COUNT))?;
+            let owner = seqcst_word(mem, base, entry.wrapping_add(kmutex::off::OWNER))?;
+            if id != uid || waiters != 0 {
                 return None;
             }
-            let held = word_at(mem, base, entry.wrapping_add(kmutex::off::COUNT));
+            let count_addr = entry.wrapping_add(kmutex::off::COUNT);
             if lock {
                 if held != 0 {
                     return None;
                 }
-                // Owner before count, the handler's take order.
+                // Count CAS before owner, the take order.
+                out.cas = Some(FastCas {
+                    addr: count_addr,
+                    expect: 0,
+                    new: 1,
+                });
                 push(entry.wrapping_add(kmutex::off::OWNER), thid as u32);
-                push(entry.wrapping_add(kmutex::off::COUNT), 1);
             } else {
-                if held == 0
-                    || held > i32::MAX as u32
-                    || word_at(mem, base, entry.wrapping_add(kmutex::off::OWNER)) != thid as u32
-                {
+                if held == 0 || held > i32::MAX as u32 || owner != thid as u32 {
                     return None;
                 }
-                // The owner word stands at zero depth, as the
-                // handler leaves it: freeness reads off the count.
-                push(entry.wrapping_add(kmutex::off::COUNT), held - 1);
+                if held == 1 {
+                    // Owner CAS to the sentinel, count store,
+                    // waiter recheck: the Dekker pair (module
+                    // docs). A plain count CAS would orphan a
+                    // waiter publishing under the release.
+                    out.cas = Some(FastCas {
+                        addr: entry.wrapping_add(kmutex::off::OWNER),
+                        expect: thid as u32,
+                        new: kmutex::NO_OWNER,
+                    });
+                    push(count_addr, 0);
+                    out.recheck = Some(FastRecheck {
+                        waiters: entry.wrapping_add(kmutex::off::WAITERS),
+                        count: count_addr,
+                        held: 1,
+                    });
+                } else {
+                    out.cas = Some(FastCas {
+                        addr: count_addr,
+                        expect: held,
+                        new: held - 1,
+                    });
+                }
             }
         }
         FastImport::LwCondSignal => {
             // Only the canonical stamped area with nobody parked:
             // a copy resolves on the host, an unknown or deleted
             // area errors there, and a waiter is woken there. The
-            // range check keeps a work area at the memory edge -
-            // whose waiter word would read as the zero an
-            // out-of-range read answers - on the host whole.
+            // SeqCst loads pair with the park side's SeqCst
+            // publication before the bound mutex is released, so
+            // a signaler holding that mutex cannot read zero
+            // over a waiter already en route to park.
             let work = regs[0];
-            if work == 0
-                || !range_inside(work as u64, 8, base, mem.len())
-                || word_at(mem, base, work.wrapping_add(lwcond::off::ID)) != work
-                || word_at(mem, base, work.wrapping_add(lwcond::off::WAITERS)) != 0
-            {
+            if work == 0 || !range_inside(work as u64, 8, base, mem.len()) {
                 return None;
+            }
+            let id = seqcst_word(mem, base, work.wrapping_add(lwcond::off::ID))?;
+            let waiters = seqcst_word(mem, base, work.wrapping_add(lwcond::off::WAITERS))?;
+            if id != work || waiters != 0 {
+                return None;
+            }
+        }
+        FastImport::Atomic { op, bits } => {
+            // One step of the handler's own `atomic_step` over a
+            // SeqCst load, CAS-guarded where it stores. Null,
+            // misaligned and out-of-range stores fall back
+            // whole: the first two for the handler's exact
+            // `Fatal`, the last for its dropped-store edge.
+            let addr = regs[0];
+            let size = u32::from(bits) / 8;
+            if addr == 0 || !addr.is_multiple_of(size) {
+                return None;
+            }
+            let word_addr = addr & !3;
+            let cur = seqcst_word(mem, base, word_addr)?;
+            let (new_word, ret) = atomic_step(op, u32::from(bits), addr, cur, regs[1], regs[2]);
+            // `Set`/`ClearMask` write no return: r0 stands.
+            out.ret = ret.unwrap_or(addr);
+            if let Some(new) = new_word {
+                out.cas = Some(FastCas {
+                    addr: word_addr,
+                    expect: cur,
+                    new,
+                });
             }
         }
         FastImport::ClockStore => {
@@ -1662,6 +1961,18 @@ fn core_arg(regs: &[u32; REG_COUNT], mem: &[u8], base: u32, n: usize) -> u32 {
     word_at(mem, base, addr)
 }
 
+/// The guest word at `addr` by SeqCst atomic load, or `None`
+/// when it is not wholly inside `mem` or the host backing
+/// cannot load/swap it atomically (unaligned): the sync and
+/// atomic plans fall back whole on either shape.
+fn seqcst_word(mem: &[u8], base: u32, addr: u32) -> Option<u32> {
+    let off = store_offset(addr, base, mem.len())?;
+    if !(mem.as_ptr() as usize + off).is_multiple_of(4) {
+        return None;
+    }
+    Some(load_u32_bytes(&mem[off..off + 4]))
+}
+
 /// The guest word at `addr`, or 0 when it is not wholly inside `mem` -
 /// `GuestCtx::read_u32`'s rule.
 fn word_at(mem: &[u8], base: u32, addr: u32) -> u32 {
@@ -1715,6 +2026,10 @@ mod tests {
     const KM_FREE: u32 = 0x100;
     const KM_HELD: u32 = 0x101;
     const COND: u32 = BASE + 0x1100;
+    /// Atomic fixture: a word whose byte and half fields are
+    /// sign-negative, so sign extension is part of what the
+    /// equivalence proves.
+    const ATOMIC: u32 = BASE + 0x1200;
     /// Bulk-copy fixtures: the SA bank the host places at
     /// `SA_BANK` (see `host_path`), a parameter record at
     /// register 4, 64 source components, the uniform buffer they
@@ -1808,6 +2123,7 @@ mod tests {
         put(COND + 4, 0);
         put(COND + 8, 0);
         put(COND + 12, 0);
+        put(ATOMIC, 0xa5c3_807f);
         // The SA bank's high-water mark starts at zero, so the
         // uniform record raises it where both paths can see it.
         put(SA_BANK, 0);
@@ -1898,6 +2214,11 @@ mod tests {
                 regs[2] = 0;
             }
             FastImport::LwCondSignal => regs[0] = COND,
+            FastImport::Atomic { .. } => {
+                regs[0] = ATOMIC;
+                regs[1] = 0x0f0f_0f0f;
+                regs[2] = 0x1234_5678;
+            }
             FastImport::UniformDataF => {
                 // Buffer, parameter, component offset 2 (so the
                 // run starts at register 6), 16 components, and
@@ -1997,8 +2318,7 @@ mod tests {
             0x1234,
         )
         .expect("seeded arguments take the fast path");
-        apply(&plan, mem, BASE, &mut |_, _| {});
-        regs[0] = plan.ret;
+        regs[0] = apply(&plan, mem, BASE, &mut |_, _| {}).expect("seeded plan executes");
         if let Some(hi) = plan.ret_hi {
             regs[1] = hi;
         }
@@ -3118,8 +3438,7 @@ mod tests {
                     0x1234,
                 )
                 .expect("bench shape plans");
-                apply(&plan, mem, BASE, &mut |_, _| {});
-                plan.ret
+                apply(&plan, mem, BASE, &mut |_, _| {}).expect("bench plan executes")
             };
             for _ in 0..10_000 {
                 std::hint::black_box(new_call(&regs, &mut mem));
@@ -3347,8 +3666,9 @@ mod tests {
                     0x1234,
                 )
                 .expect("bench shape plans");
-                apply(&plan, mem, BASE, &mut |_, _| {});
-                std::hint::black_box(plan.ret);
+                std::hint::black_box(
+                    apply(&plan, mem, BASE, &mut |_, _| {}).expect("bench plan executes"),
+                );
             }
         };
         for _ in 0..10_000 {
@@ -3553,6 +3873,476 @@ mod tests {
         );
     }
 
+    /// Parallel plans over one work area: every thread plans
+    /// the free take, a barrier releases them together, and
+    /// exactly one CAS wins - the plain word stores this
+    /// replaces let every planner "take" the mutex. The
+    /// losers land nothing and fall back whole. The same
+    /// shape over `AddAndGet32`: lost CASes replan (the host
+    /// fallback's loop, in miniature) and no increment is
+    /// lost, where a plain read-modify-write dropped them.
+    #[test]
+    fn parallel_cas_plans_have_exactly_one_winner_and_no_lost_increments() {
+        const THREADS: i32 = 8;
+        let (_regs, vfp, mut mem) = seeded();
+        // The atomic word starts at zero for the increment run.
+        let at = (ATOMIC - BASE) as usize;
+        mem[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+        struct Shared(*mut u8, usize);
+        // SAFETY: threads reach the bytes only through plan's
+        // SeqCst loads and apply's CAS/SeqCst stores on the
+        // mutex and atomic words; the buffer outlives the scope.
+        unsafe impl Send for Shared {}
+        unsafe impl Sync for Shared {}
+        let shared = Shared(mem.as_mut_ptr(), mem.len());
+        let barrier = std::sync::Barrier::new(THREADS as usize);
+        let winners = std::sync::atomic::AtomicI32::new(0);
+        let winner = std::sync::atomic::AtomicI32::new(0);
+        std::thread::scope(|scope| {
+            for i in 0..THREADS {
+                let shared = &shared;
+                let barrier = &barrier;
+                let winners = &winners;
+                let winner = &winner;
+                scope.spawn(move || {
+                    let thid = 0x2000 + i;
+                    // SAFETY: see `Shared`.
+                    let mem = unsafe { std::slice::from_raw_parts_mut(shared.0, shared.1) };
+                    let mut regs = [0u32; REG_COUNT];
+                    regs[0] = LW_FREE;
+                    regs[1] = 1;
+                    let planned = plan(
+                        FastImport::LwMutex { lock: true },
+                        &regs,
+                        &vfp,
+                        mem,
+                        BASE,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        thid,
+                    )
+                    .expect("free mutex plans for every thread");
+                    barrier.wait();
+                    if apply(&planned, mem, BASE, &mut |_, _| {}).is_some() {
+                        winners.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        winner.store(thid, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            winners.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one winner"
+        );
+        let word = |addr: u32| {
+            let at = (addr - BASE) as usize;
+            u32::from_le_bytes(mem[at..at + 4].try_into().unwrap())
+        };
+        assert_eq!(word(LW_FREE + lwwork::off::COUNT), 1);
+        assert_eq!(
+            word(LW_FREE + lwwork::off::OWNER),
+            winner.load(std::sync::atomic::Ordering::SeqCst) as u32
+        );
+
+        const EACH: u32 = 2_000;
+        let barrier = std::sync::Barrier::new(THREADS as usize);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let shared = &shared;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    // SAFETY: see `Shared`.
+                    let mem = unsafe { std::slice::from_raw_parts_mut(shared.0, shared.1) };
+                    let mut regs = [0u32; REG_COUNT];
+                    regs[0] = ATOMIC;
+                    regs[1] = 1;
+                    barrier.wait();
+                    for _ in 0..EACH {
+                        loop {
+                            let planned = plan(
+                                FastImport::Atomic {
+                                    op: AtomicOp::AddAndGet,
+                                    bits: 32,
+                                },
+                                &regs,
+                                &vfp,
+                                mem,
+                                BASE,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                0x2000,
+                            )
+                            .expect("atomic plans");
+                            if apply(&planned, mem, BASE, &mut |_, _| {}).is_some() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(word(ATOMIC), THREADS as u32 * EACH, "no lost increments");
+    }
+
+    /// A lost guard CAS lands nothing, and the kernel-mutex
+    /// release's waiter recheck restores the hold for the
+    /// host handoff (the Dekker pair): a waiter publishing
+    /// under the release is never orphaned on a freed mutex.
+    #[test]
+    fn lost_cas_and_waiter_recheck_land_nothing() {
+        let (mut regs, vfp, mut mem) = seeded();
+        let put = |mem: &mut [u8], addr: u32, value: u32| {
+            let at = (addr - BASE) as usize;
+            mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        // Lightweight take planned, then another holder lands.
+        regs[0] = LW_FREE;
+        regs[1] = 1;
+        let planned = plan(
+            FastImport::LwMutex { lock: true },
+            &regs,
+            &vfp,
+            &mem,
+            BASE,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            0x1234,
+        )
+        .expect("free plans");
+        put(&mut mem, LW_FREE + lwwork::off::COUNT, 1);
+        put(&mut mem, LW_FREE + lwwork::off::OWNER, 0x9999);
+        let before = mem.clone();
+        assert_eq!(apply(&planned, &mut mem, BASE, &mut |_, _| {}), None);
+        assert_eq!(mem, before, "the loser wrote no owner");
+
+        // Kernel release planned, then a waiter publishes.
+        regs[0] = KM_HELD;
+        regs[1] = 1;
+        let planned = plan(
+            FastImport::KernelMutex { lock: false },
+            &regs,
+            &vfp,
+            &mem,
+            BASE,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(MUTEX_TABLE),
+            0x1234,
+        )
+        .expect("held plans");
+        let entry = kmutex::entry_addr(MUTEX_TABLE, KM_HELD as i32);
+        put(&mut mem, entry + kmutex::off::WAITERS, 1);
+        assert_eq!(apply(&planned, &mut mem, BASE, &mut |_, _| {}), None);
+        let word = |mem: &[u8], addr: u32| {
+            let at = (addr - BASE) as usize;
+            u32::from_le_bytes(mem[at..at + 4].try_into().unwrap())
+        };
+        assert_eq!(word(&mem, entry + kmutex::off::COUNT), 1, "hold restored");
+        assert_eq!(
+            word(&mem, entry + kmutex::off::OWNER),
+            0x1234,
+            "owner restored"
+        );
+        // Nobody parked: the same release executes to the sentinel.
+        put(&mut mem, entry + kmutex::off::WAITERS, 0);
+        assert_eq!(apply(&planned, &mut mem, BASE, &mut |_, _| {}), Some(0));
+        assert_eq!(word(&mem, entry + kmutex::off::COUNT), 0);
+        assert_eq!(word(&mem, entry + kmutex::off::OWNER), kmutex::NO_OWNER);
+    }
+
+    /// The recheck restore against a barging holder landing
+    /// between the release stores and the restore (the seam):
+    /// a barger at depth must keep its depth and owner whole -
+    /// the restore claims the count back by CAS and touches
+    /// nothing when that claim loses - while a barger that
+    /// took and released again leaves the sentinel, so the
+    /// restore stands and the host hands the waiter over. An
+    /// owner word that is neither sentinel nor releaser after
+    /// the count claim undoes the claim by CAS, never a store.
+    #[test]
+    fn recheck_restore_never_clobbers_a_barging_holder() {
+        let (mut regs, vfp, mem) = seeded();
+        regs[0] = KM_HELD;
+        regs[1] = 1;
+        let planned = plan(
+            FastImport::KernelMutex { lock: false },
+            &regs,
+            &vfp,
+            &mem,
+            BASE,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(MUTEX_TABLE),
+            0x1234,
+        )
+        .expect("held plans");
+        let entry = kmutex::entry_addr(MUTEX_TABLE, KM_HELD as i32);
+        let put = |mem: &mut [u8], addr: u32, value: u32| {
+            let at = (addr - BASE) as usize;
+            mem[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let word = |mem: &[u8], addr: u32| {
+            let at = (addr - BASE) as usize;
+            u32::from_le_bytes(mem[at..at + 4].try_into().unwrap())
+        };
+        // (barger count, barger owner, executed, count after, owner after)
+        for (count, owner, executed, want_count, want_owner) in [
+            // Barging holder at depth 3: release stands, its
+            // depth and owner untouched, waiter behind it.
+            (3, 0x9999, Some(0), 3, 0x9999),
+            // Barger took and released: sentinel and free, the
+            // restore claims both back for the host handoff.
+            (0, kmutex::NO_OWNER, None, 1, 0x1234),
+            // Owner word moved under a free count (a cancel
+            // window): the count claim is undone, owner left.
+            (0, 0x9999, Some(0), 0, 0x9999),
+        ] {
+            let mut mem = mem.clone();
+            put(&mut mem, entry + kmutex::off::WAITERS, 1);
+            let got = apply_inner(&planned, &mut mem, BASE, &mut |_, _| {}, &mut |mem| {
+                put(mem, entry + kmutex::off::COUNT, count);
+                put(mem, entry + kmutex::off::OWNER, owner);
+            });
+            assert_eq!(got, executed, "barger count {count} owner {owner:#x}");
+            assert_eq!(word(&mem, entry + kmutex::off::COUNT), want_count);
+            assert_eq!(word(&mem, entry + kmutex::off::OWNER), want_owner);
+            assert_eq!(word(&mem, entry + kmutex::off::WAITERS), 1);
+        }
+    }
+
+    /// The atomic family byte-identical to its handler over
+    /// every width, narrow offsets, sign-negative fields,
+    /// compare match/mismatch and `AddUnless` both ways;
+    /// null, misaligned and out-of-range stores plan to
+    /// nothing, so the handler's exact `Fatal` still fires.
+    #[test]
+    fn atomic_family_matches_handler_and_bad_stores_fall_back() {
+        for &(nid, spec) in FAST_IMPORTS {
+            let FastImport::Atomic { bits, .. } = spec else {
+                continue;
+            };
+            let offsets: &[u32] = match bits {
+                8 => &[0, 1, 2, 3],
+                16 => &[0, 2],
+                _ => &[0],
+            };
+            for &off in offsets {
+                for (word, value, third) in [
+                    (0xa5c3_807fu32, 0x0f0f_0f0fu32, 0x1234_5678u32),
+                    (0x0000_007f, 0x7f, 0x55),
+                    (0xffff_ff80, 0x80, 0x01),
+                    (0x1234_5678, 0x78, 0x9a),
+                    (0, 0, 0),
+                ] {
+                    let (mut regs_a, mut vfp_a, mut mem_a) = seeded();
+                    let (mut regs_b, mut vfp_b, mut mem_b) = seeded();
+                    for (regs, mem) in [(&mut regs_a, &mut mem_a), (&mut regs_b, &mut mem_b)] {
+                        regs[0] = ATOMIC + off;
+                        regs[1] = value;
+                        regs[2] = third;
+                        let at = (ATOMIC - BASE) as usize;
+                        mem[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                    }
+                    host_path(nid, &mut regs_a, &mut vfp_a, &mut mem_a);
+                    fast_path(spec, &mut regs_b, &mut vfp_b, &mut mem_b);
+                    assert_mem_eq(
+                        &mem_a,
+                        &mem_b,
+                        &format!("memory differs for NID {nid:#010x} off {off} word {word:#x}"),
+                    );
+                    assert_eq!(regs_a, regs_b, "registers differ for NID {nid:#010x}");
+                }
+            }
+            // Bad stores fall back whole.
+            let (mut regs, vfp, mem) = seeded();
+            for addr in [0, BASE + MEM_LEN as u32, BASE - 4] {
+                regs[0] = addr;
+                assert_eq!(
+                    plan(
+                        spec, &regs, &vfp, &mem, BASE, None, None, None, None, None, None, 0x1234
+                    ),
+                    None,
+                    "NID {nid:#010x} addr {addr:#x} falls back"
+                );
+            }
+            if bits > 8 {
+                regs[0] = ATOMIC + 1;
+                assert_eq!(
+                    plan(
+                        spec, &regs, &vfp, &mem, BASE, None, None, None, None, None, None, 0x1234
+                    ),
+                    None,
+                    "NID {nid:#010x} misaligned falls back"
+                );
+            }
+        }
+    }
+
+    /// Old against new for a lightweight-mutex pair and an
+    /// atomic increment, 1M each: dispatch wrapper and
+    /// handler against plan-plus-apply. As `bulk_copy_bench`.
+    /// Run in release:
+    /// `cargo test --release -p vitars-core --lib cas_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench"]
+    fn cas_bench() {
+        const ITERS: u32 = 1_000_000;
+        let (mut regs, mut vfp, mut mem) = seeded();
+        // Lightweight-mutex pair.
+        let mut env = crate::VitaEnv::new(
+            vec![
+                (crate::nid::lib::SCE_THREADMGR, lw::LOCK_LW_MUTEX),
+                (crate::nid::lib::SCE_THREADMGR, lw::UNLOCK_LW_MUTEX),
+            ],
+            BASE,
+            0x80_0000,
+            Box::new(DeterministicWorld::default()),
+        );
+        env.state.set_preemptive(true);
+        env.state.set_current(0x1234);
+        {
+            let mut slice = SliceMemory(&mut mem);
+            let mut ctx = crate::host_calls::GuestCtx::new(&mut regs, &mut vfp, &mut slice, BASE);
+            env.state.lwmutex_register(&mut ctx, LW_FREE);
+        }
+        let mut old_pair = |regs: &mut [u32; REG_COUNT], mem: &mut [u8]| {
+            use crate::ImportDispatch as _;
+            for index in [0, 1] {
+                regs[0] = LW_FREE;
+                regs[1] = 1;
+                regs[2] = 0;
+                let mut slice = SliceMemory(mem);
+                env.dispatch(index, regs, &mut vfp, &mut slice, BASE);
+                std::hint::black_box(regs[0]);
+            }
+        };
+        for _ in 0..10_000 {
+            let mut r = regs;
+            old_pair(&mut r, &mut mem);
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let mut r = regs;
+            old_pair(&mut r, &mut mem);
+        }
+        let old_ns = start.elapsed().as_nanos() / u128::from(ITERS);
+        regs[0] = LW_FREE;
+        regs[1] = 1;
+        let new_pair = |regs: &[u32; REG_COUNT], mem: &mut [u8]| {
+            for lock in [true, false] {
+                let planned = plan(
+                    FastImport::LwMutex { lock },
+                    regs,
+                    &vfp,
+                    mem,
+                    BASE,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0x1234,
+                )
+                .expect("bench shape plans");
+                std::hint::black_box(
+                    apply(&planned, mem, BASE, &mut |_, _| {}).expect("bench executes"),
+                );
+            }
+        };
+        for _ in 0..10_000 {
+            new_pair(&regs, &mut mem);
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..ITERS {
+            new_pair(&regs, &mut mem);
+        }
+        let new_ns = start.elapsed().as_nanos() / u128::from(ITERS);
+        eprintln!("lwmutex-pair: old {old_ns} ns/pair, new {new_ns} ns/pair");
+
+        // Atomic AddAndGet32.
+        let mut env = crate::VitaEnv::new(
+            vec![(crate::nid::lib::SCE_THREADMGR, at::ADD_AND_GET_32)],
+            BASE,
+            0x80_0000,
+            Box::new(DeterministicWorld::default()),
+        );
+        env.state.set_preemptive(true);
+        env.state.set_current(0x1234);
+        let mut old_call = |regs: &mut [u32; REG_COUNT], mem: &mut [u8]| {
+            use crate::ImportDispatch as _;
+            regs[0] = ATOMIC;
+            regs[1] = 1;
+            regs[2] = 0;
+            let mut slice = SliceMemory(mem);
+            env.dispatch(0, regs, &mut vfp, &mut slice, BASE);
+            std::hint::black_box(regs[0]);
+        };
+        for _ in 0..10_000 {
+            let mut r = regs;
+            old_call(&mut r, &mut mem);
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let mut r = regs;
+            old_call(&mut r, &mut mem);
+        }
+        let old_ns = start.elapsed().as_nanos() / u128::from(ITERS);
+        regs[0] = ATOMIC;
+        regs[1] = 1;
+        regs[2] = 0;
+        let new_call = |regs: &[u32; REG_COUNT], mem: &mut [u8]| {
+            let planned = plan(
+                FastImport::Atomic {
+                    op: AtomicOp::AddAndGet,
+                    bits: 32,
+                },
+                regs,
+                &vfp,
+                mem,
+                BASE,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                0x1234,
+            )
+            .expect("bench shape plans");
+            apply(&planned, mem, BASE, &mut |_, _| {}).expect("bench executes")
+        };
+        for _ in 0..10_000 {
+            std::hint::black_box(new_call(&regs, &mut mem));
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..ITERS {
+            std::hint::black_box(new_call(&regs, &mut mem));
+        }
+        let new_ns = start.elapsed().as_nanos() / u128::from(ITERS);
+        std::hint::black_box(&mem);
+        eprintln!("atomic-add-and-get32: old {old_ns} ns/call, new {new_ns} ns/call");
+    }
+
     /// A lightweight-cond signal with nobody parked is a bare
     /// return; with a waiter, on a copy, or on an unknown work
     /// area it belongs to the host whole.
@@ -3568,7 +4358,9 @@ mod tests {
             let spec = fast_import(nid).expect("lwcond signal form is fast");
             let (mut regs, vfp, mut mem) = seeded();
             regs[0] = COND;
-            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, None, None, None, None, None, 0x1234)
+            let planned = plan(
+                spec, &regs, &vfp, &mem, BASE, None, None, None, None, None, None, 0x1234,
+            )
                 .expect("no waiters plans");
             assert_eq!(planned.ret, 0);
             assert_eq!(planned.write_count, 0);

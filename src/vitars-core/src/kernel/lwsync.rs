@@ -116,6 +116,9 @@ pub(super) fn wait_lw_cond(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome
         ctx.ret(SCE_KERNEL_ERROR_WAIT_TIMEOUT);
         return SvcOutcome::Continue;
     }
+    // Parks publish-then-release inside `lwcond_wait`: the
+    // waiter count is SeqCst-published before the bound
+    // mutex unlocks, pairing with the fast signal's load.
     let parked = st.lwcond_wait(ctx, canonical, timeout.unwrap_or(0));
     debug_assert!(parked, "canonical cond is known, so the wait must park");
     // A satisfied/woken wait returns 0.

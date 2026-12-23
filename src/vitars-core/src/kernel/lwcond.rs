@@ -44,7 +44,11 @@ pub mod off {
 /// Publish the parked count into the work area. Called by every host
 /// path that parks or releases a waiter while holding guest memory.
 pub fn publish_waiters(w: &mut dyn GuestWords, work: u32, n: usize) {
-    w.set_word(work.wrapping_add(off::WAITERS), n as u32);
+    // SeqCst publication, before the bound mutex is released
+    // on the park side: a signaler that then acquires that
+    // mutex and SeqCst-loads this word cannot read zero over
+    // this waiter (see `sync::lwcond_wait`).
+    w.set_word_seqcst(work.wrapping_add(off::WAITERS), n as u32);
 }
 
 /// Forget the cond at `work` (`sceKernelDeleteLwCond`): clear the
@@ -52,6 +56,6 @@ pub fn publish_waiters(w: &mut dyn GuestWords, work: u32, n: usize) {
 /// back to the host's unknown-cond error instead of reading a live
 /// stamp over a cond that no longer exists.
 pub fn clear(w: &mut dyn GuestWords, work: u32) {
-    w.set_word(work.wrapping_add(off::WAITERS), 0);
-    w.set_word(work.wrapping_add(off::ID), 0);
+    w.set_word_seqcst(work.wrapping_add(off::WAITERS), 0);
+    w.set_word_seqcst(work.wrapping_add(off::ID), 0);
 }

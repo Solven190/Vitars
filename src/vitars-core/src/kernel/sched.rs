@@ -229,6 +229,44 @@ pub trait GuestEngine {
     /// holds zero" are different findings and only one of them means the watch is wrong.
     fn read_mem(&self, addr: u32, out: &mut [u8]) -> bool;
 
+    /// SeqCst load of the word at `addr` (zero unmapped): the
+    /// deferred settle's waiter/count/owner reads, which a
+    /// parallel fast form may be writing beside. The default
+    /// plain read is exact only for a single-baton engine,
+    /// where no guest code runs between resumes; an engine
+    /// whose guest code can run in parallel MUST override
+    /// this and its two partners with real atomic forms, or
+    /// the deferred handoff races the fast forms it settles
+    /// behind.
+    fn word_seqcst(&self, addr: u32) -> u32 {
+        let mut b = [0u8; 4];
+        if self.read_mem(addr, &mut b) {
+            u32::from_le_bytes(b)
+        } else {
+            0
+        }
+    }
+
+    /// SeqCst store of `value` at `addr` (dropped unmapped):
+    /// the deferred settle's waiter publication and the
+    /// count/owner stores paired with it. See
+    /// [`word_seqcst`](Self::word_seqcst).
+    fn set_word_seqcst(&mut self, addr: u32, value: u32) {
+        self.write_mem(addr, &value.to_le_bytes());
+    }
+
+    /// Store `new` at `addr` if it reads `expect`; return
+    /// what it read (zero unmapped, storing nothing). The
+    /// deferred settle's count claim. See
+    /// [`word_seqcst`](Self::word_seqcst).
+    fn cas_word(&mut self, addr: u32, expect: u32, new: u32) -> u32 {
+        let cur = self.word_seqcst(addr);
+        if cur == expect {
+            self.set_word_seqcst(addr, new);
+        }
+        cur
+    }
+
     /// Called once per display frame boundary, with the new frame count. The default
     /// ignores it; an engine that supports frame-armed diagnostics
     /// (`VITARS_ARM_AT_FRAME`) uses it to arm them at the requested frame, which is
@@ -255,7 +293,12 @@ pub trait GuestEngine {
 /// - and the engine's byte read/write is all that is available there.
 ///
 /// An unmapped address reads zero and swallows its write, which matches what a host call
-/// would do with the same address.
+/// would do with the same address. The SeqCst and CAS forms
+/// forward to the engine's own, never the plain defaults:
+/// the deferred settle publishes waiters and claims counts
+/// beside parallel fast forms, and a plain read-check-write
+/// there would clobber a barging holder exactly as the
+/// fast restore once did.
 struct EngineWords<'a, E: GuestEngine>(&'a mut E);
 
 impl<E: GuestEngine> crate::host_calls::GuestWords for EngineWords<'_, E> {
@@ -269,6 +312,15 @@ impl<E: GuestEngine> crate::host_calls::GuestWords for EngineWords<'_, E> {
     }
     fn set_word(&mut self, addr: u32, value: u32) {
         self.0.write_mem(addr, &value.to_le_bytes());
+    }
+    fn word_seqcst(&self, addr: u32) -> u32 {
+        self.0.word_seqcst(addr)
+    }
+    fn set_word_seqcst(&mut self, addr: u32, value: u32) {
+        self.0.set_word_seqcst(addr, value);
+    }
+    fn cas_word(&mut self, addr: u32, expect: u32, new: u32) -> u32 {
+        self.0.cas_word(addr, expect, new)
     }
 }
 
@@ -2441,5 +2493,81 @@ mod census_tests {
         let render_row = window.rows.iter().find(|r| r.thid == 0x42).unwrap();
         assert_eq!(render_row.retired, 150);
         assert_eq!(render_row.stops, [0, 0, 0, 1]);
+    }
+}
+
+#[cfg(test)]
+mod engine_words_tests {
+    use super::*;
+    use crate::host_calls::GuestWords;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct MockThread;
+    impl ThreadHandle for MockThread {
+        fn thid(&self) -> i32 {
+            1
+        }
+        fn priority(&self) -> i32 {
+            0x40
+        }
+    }
+
+    /// An engine whose atomic forms record themselves: the
+    /// deferred settle must reach these, never the plain
+    /// read/write defaults a barging holder could slip past.
+    struct AtomicEngine {
+        word: u32,
+        seqcst_loads: Rc<Cell<u32>>,
+        seqcst_stores: Rc<Cell<u32>>,
+        swaps: Rc<Cell<u32>>,
+    }
+
+    impl GuestEngine for AtomicEngine {
+        type Thread = MockThread;
+        fn spawn(&mut self, _r: &Reentry) -> Result<MockThread, ()> {
+            Ok(MockThread)
+        }
+        fn write_mem(&mut self, _addr: u32, _bytes: &[u8]) {
+            panic!("plain write reached the deferred settle");
+        }
+        fn read_mem(&self, _addr: u32, _out: &mut [u8]) -> bool {
+            panic!("plain read reached the deferred settle");
+        }
+        fn word_seqcst(&self, _addr: u32) -> u32 {
+            self.seqcst_loads.set(self.seqcst_loads.get() + 1);
+            self.word
+        }
+        fn set_word_seqcst(&mut self, _addr: u32, value: u32) {
+            self.seqcst_stores.set(self.seqcst_stores.get() + 1);
+            self.word = value;
+        }
+        fn cas_word(&mut self, _addr: u32, expect: u32, new: u32) -> u32 {
+            self.swaps.set(self.swaps.get() + 1);
+            let cur = self.word;
+            if cur == expect {
+                self.word = new;
+            }
+            cur
+        }
+    }
+
+    #[test]
+    fn engine_words_forwards_the_atomic_forms() {
+        let loads = Rc::new(Cell::new(0));
+        let stores = Rc::new(Cell::new(0));
+        let swaps = Rc::new(Cell::new(0));
+        let mut engine = AtomicEngine {
+            word: 3,
+            seqcst_loads: loads.clone(),
+            seqcst_stores: stores.clone(),
+            swaps: swaps.clone(),
+        };
+        let mut words = EngineWords(&mut engine);
+        assert_eq!(words.word_seqcst(0x1000), 3);
+        words.set_word_seqcst(0x1000, 0);
+        assert_eq!(words.cas_word(0x1000, 0, 1), 0, "the count claim swaps");
+        assert_eq!(words.cas_word(0x1000, 0, 1), 1, "a lost claim touches nothing");
+        assert_eq!((loads.get(), stores.get(), swaps.get()), (1, 1, 2));
     }
 }

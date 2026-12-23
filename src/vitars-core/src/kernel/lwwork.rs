@@ -86,8 +86,20 @@ fn get(w: &dyn GuestWords, work: u32, offset: u32) -> u32 {
     w.word(work.wrapping_add(offset))
 }
 
+/// SeqCst read: the identity/waiters/count/owner words a
+/// parallel fast form or park decision rests on.
+fn get_seqcst(w: &dyn GuestWords, work: u32, offset: u32) -> u32 {
+    w.word_seqcst(work.wrapping_add(offset))
+}
+
 fn set(w: &mut dyn GuestWords, work: u32, offset: u32, value: u32) {
     w.set_word(work.wrapping_add(offset), value);
+}
+
+/// SeqCst store: waiter publication and the count/owner
+/// stores paired with it (the Dekker pair in `sync`).
+fn set_seqcst(w: &mut dyn GuestWords, work: u32, offset: u32, value: u32) {
+    w.set_word_seqcst(work.wrapping_add(offset), value);
 }
 
 /// Lay a free, unowned mutex out at `work` and stamp its identity.
@@ -123,21 +135,21 @@ pub fn init_held(w: &mut dyn GuestWords, work: u32, owner: i32, count: u32, wait
         off::COUNT,
         count | if waiters > 0 { CONTENDED } else { 0 },
     );
-    set(w, work, off::WAITERS, waiters as u32);
-    set(w, work, off::ID, work);
+    set_seqcst(w, work, off::WAITERS, waiters as u32);
+    set_seqcst(w, work, off::ID, work);
 }
 
 /// Forget the mutex at `work` (`sceKernelDeleteLwMutex`): clear the identity stamp, so a
 /// stale work area cannot be taken inline by a guest that kept the pointer.
 pub fn clear(w: &mut dyn GuestWords, work: u32) {
-    set(w, work, off::ID, 0);
+    set_seqcst(w, work, off::ID, 0);
 }
 
 /// Whether the work area at `work` names ITSELF - i.e. this pointer is the canonical
 /// mutex rather than a byte copy of one (a copy carries the original's id) or a work area
 /// no create ever touched (zero).
 pub fn is_mutex(w: &dyn GuestWords, work: u32) -> bool {
-    work != 0 && get(w, work, off::ID) == work
+    work != 0 && get_seqcst(w, work, off::ID) == work
 }
 
 /// The id this work area carries, whoever it belongs to. Non-zero means it was copied
@@ -148,13 +160,14 @@ pub fn carried_id(w: &dyn GuestWords, work: u32) -> u32 {
 
 /// The recursion depth; zero means free. The [`CONTENDED`] bit is not part of it.
 pub fn count(w: &dyn GuestWords, work: u32) -> u32 {
-    get(w, work, off::COUNT) & !CONTENDED
+    get_seqcst(w, work, off::COUNT) & !CONTENDED
 }
+
 
 /// The count word as stored, [`CONTENDED`] bit and all - the value a compare-and-swap of it
 /// has to expect.
 pub fn count_word(w: &dyn GuestWords, work: u32) -> u32 {
-    get(w, work, off::COUNT)
+    get_seqcst(w, work, off::COUNT)
 }
 
 /// Take a FREE mutex for `thid`, atomically against the inline parallel form: a
@@ -169,7 +182,7 @@ pub fn take_free(
     depth: u32,
     contended: bool,
 ) -> bool {
-    let raw = get(w, work, off::COUNT);
+    let raw = get_seqcst(w, work, off::COUNT);
     if raw & !CONTENDED != 0 {
         return false;
     }
@@ -177,7 +190,7 @@ pub fn take_free(
     if w.cas_word(work.wrapping_add(off::COUNT), raw, new) != raw {
         return false;
     }
-    set(w, work, off::OWNER, thid as u32);
+    set_seqcst(w, work, off::OWNER, thid as u32);
     true
 }
 
@@ -186,7 +199,7 @@ pub fn take_free(
 /// [`CONTENDED`] bit stated. A plain store is exact here: only the owner changes a held count,
 /// and the owner is not running.
 pub fn set_held(w: &mut dyn GuestWords, work: u32, held: u32, contended: bool) {
-    set(
+    set_seqcst(
         w,
         work,
         off::COUNT,
@@ -204,19 +217,22 @@ pub fn mark_contended(w: &mut dyn GuestWords, work: u32, raw: u32) -> bool {
 
 /// Release fully: the owner word first ([`NO_OWNER`]), then the count - see [`NO_OWNER`].
 pub fn release(w: &mut dyn GuestWords, work: u32) {
-    set(w, work, off::OWNER, NO_OWNER);
-    set(w, work, off::COUNT, 0);
+    set_seqcst(w, work, off::OWNER, NO_OWNER);
+    set_seqcst(w, work, off::COUNT, 0);
 }
 
 /// The owning thread, meaningful only while [`count`] is non-zero.
 pub fn owner(w: &dyn GuestWords, work: u32) -> i32 {
-    get(w, work, off::OWNER) as i32
+    get_seqcst(w, work, off::OWNER) as i32
 }
 
 /// Publish how many threads the host has parked on this mutex. Written by the host from
 /// its own queue; the host never reads it back.
 pub fn set_waiters(w: &mut dyn GuestWords, work: u32, n: usize) {
-    set(w, work, off::WAITERS, n as u32);
+    // SeqCst publication: a parallel fast unlock either sees
+    // this count or its count CAS beats the park's contended
+    // mark, and the loser re-decides (see `CONTENDED`).
+    set_seqcst(w, work, off::WAITERS, n as u32);
 }
 
 /// HAND a mutex the releasing caller still holds to the parked thread `thid`, at the
@@ -224,7 +240,7 @@ pub fn set_waiters(w: &mut dyn GuestWords, work: u32, n: usize) {
 /// between: the owner word changes first, then the count (with the [`CONTENDED`] bit as
 /// the queue now stands).
 pub fn hand_to(w: &mut dyn GuestWords, work: u32, thid: i32, depth: u32, contended: bool) {
-    set(w, work, off::OWNER, thid as u32);
+    set_seqcst(w, work, off::OWNER, thid as u32);
     set_held(w, work, depth, contended);
 }
 
@@ -235,10 +251,10 @@ pub fn hand_to(w: &mut dyn GuestWords, work: u32, thid: i32, depth: u32, contend
 /// from the same words, and the only thing the host adds is what to do when the answer
 /// is no.
 pub fn fast_lock(w: &mut dyn GuestWords, work: u32, thid: i32, lock_count: u32) -> bool {
-    if lock_count != 1 || !is_mutex(w, work) || get(w, work, off::WAITERS) != 0 {
+    if lock_count != 1 || !is_mutex(w, work) || get_seqcst(w, work, off::WAITERS) != 0 {
         return false;
     }
-    let held = get(w, work, off::COUNT);
+    let held = get_seqcst(w, work, off::COUNT);
     if held & CONTENDED != 0 || held == i32::MAX as u32 {
         // Contended, or at the depth ceiling where the host defines the
         // overflow error instead of wrapping the count.
@@ -249,11 +265,11 @@ pub fn fast_lock(w: &mut dyn GuestWords, work: u32, thid: i32, lock_count: u32) 
         // (a single-baton backing's swap is a plain read and write - the same thing there).
         return take_free(w, work, thid, 1, false);
     }
-    if get(w, work, off::OWNER) != thid as u32 {
+    if get_seqcst(w, work, off::OWNER) != thid as u32 {
         return false;
     }
     // Recursion: only the owner changes a held count, and the owner is the caller.
-    set(w, work, off::COUNT, held + 1);
+    set_seqcst(w, work, off::COUNT, held + 1);
     true
 }
 
@@ -269,17 +285,17 @@ pub fn fast_lock(w: &mut dyn GuestWords, work: u32, thid: i32, lock_count: u32) 
 /// blamed on this window was MEASURED to be something else - an occupancy count kept beside
 /// the lock never saw two holders. See `jpeg::do_get_output_info`.)
 pub fn fast_unlock(w: &mut dyn GuestWords, work: u32, thid: i32, unlock_count: u32) -> bool {
-    if unlock_count != 1 || !is_mutex(w, work) || get(w, work, off::WAITERS) != 0 {
+    if unlock_count != 1 || !is_mutex(w, work) || get_seqcst(w, work, off::WAITERS) != 0 {
         return false;
     }
-    let held = get(w, work, off::COUNT);
-    if held == 0 || get(w, work, off::OWNER) != thid as u32 {
+    let held = get_seqcst(w, work, off::COUNT);
+    if held == 0 || get_seqcst(w, work, off::OWNER) != thid as u32 {
         return false;
     }
     if held == 1 {
-        set(w, work, off::OWNER, NO_OWNER);
+        set_seqcst(w, work, off::OWNER, NO_OWNER);
     }
-    set(w, work, off::COUNT, held - 1);
+    set_seqcst(w, work, off::COUNT, held - 1);
     true
 }
 

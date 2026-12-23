@@ -1939,7 +1939,7 @@ pub(super) fn msg_pipe_receive_vector(
 /// The read-modify-write each `sceKernelAtomic<Op><8|16|32>` performs (psp2/kernel/cpu.h).
 /// `XAndGet` returns the NEW value, `GetAndX` the OLD one; `Clear` is `& !value`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AtomicOp {
+pub enum AtomicOp {
     Set,
     CompareAndSet,
     AddAndGet,
@@ -1986,6 +1986,38 @@ pub(super) fn atomic(ctx: &mut GuestCtx, op: AtomicOp, bits: u32) -> SvcOutcome 
              faults here (no silent stub)"
         ));
     }
+    let word_addr = addr & !3;
+    let ret = loop {
+        let cur = ctx.word(word_addr);
+        let (new_word, ret) = atomic_step(op, bits, addr, cur, value, third);
+        let Some(new_word) = new_word else { break ret };
+        if ctx.cas_word(word_addr, cur, new_word) == cur {
+            break ret;
+        }
+    };
+    if let Some(ret) = ret {
+        ctx.ret(ret);
+    }
+    SvcOutcome::Continue
+}
+
+/// One atomic step over the aligned word `cur` holding the
+/// store at `addr`: the word to swap in (`None` when the
+/// operation stores nothing - a failed compare, an
+/// `AddUnless` that met its comparand) and the return value
+/// (`None` for `Set`/`ClearMask`, which write no return).
+/// The handler loops this under its CAS; the fast form plans
+/// one step and falls back whole when its CAS loses, so the
+/// two cannot disagree on old/new, sign extension, the
+/// `AddUnless` boolean or the narrow field's neighbours.
+pub(crate) fn atomic_step(
+    op: AtomicOp,
+    bits: u32,
+    addr: u32,
+    cur: u32,
+    value: u32,
+    third: u32,
+) -> (Option<u32>, Option<u32>) {
     let width_mask: u32 = if bits == 32 {
         u32::MAX
     } else {
@@ -1993,10 +2025,7 @@ pub(super) fn atomic(ctx: &mut GuestCtx, op: AtomicOp, bits: u32) -> SvcOutcome 
     };
     let shift = (addr & 3) * 8;
     let field = width_mask << shift;
-    let word_addr = addr & !3;
     let (v, c) = (value & width_mask, third & width_mask);
-    let (old, ret) = loop {
-        let cur = ctx.word(word_addr);
         let old = (cur & field) >> shift;
         let new = match op {
             AtomicOp::Set | AtomicOp::GetAndSet => Some(v),
@@ -2010,15 +2039,10 @@ pub(super) fn atomic(ctx: &mut GuestCtx, op: AtomicOp, bits: u32) -> SvcOutcome 
             AtomicOp::AddUnless => (old != c).then_some(old.wrapping_add(v)),
         }
         .map(|n| n & width_mask);
-        let Some(new) = new else { break (old, old) };
-        if ctx.cas_word(word_addr, cur, (cur & !field) | (new << shift)) == cur {
-            break (old, new);
-        }
-    };
     let sign_extend = |x: u32| ((x << (32 - bits)) as i32 >> (32 - bits)) as u32;
-    match op {
-        AtomicOp::Set | AtomicOp::ClearMask => {}
-        AtomicOp::AddUnless => ctx.ret((old != c) as u32),
+    let ret = match op {
+        AtomicOp::Set | AtomicOp::ClearMask => None,
+        AtomicOp::AddUnless => Some((old != c) as u32),
         AtomicOp::CompareAndSet
         | AtomicOp::GetAndSet
         | AtomicOp::GetAndAdd
@@ -2026,10 +2050,10 @@ pub(super) fn atomic(ctx: &mut GuestCtx, op: AtomicOp, bits: u32) -> SvcOutcome 
         | AtomicOp::GetAndAnd
         | AtomicOp::GetAndOr
         | AtomicOp::GetAndXor
-        | AtomicOp::GetAndClear => ctx.ret(sign_extend(old)),
-        _ => ctx.ret(sign_extend(ret)),
-    }
-    SvcOutcome::Continue
+        | AtomicOp::GetAndClear => Some(sign_extend(old)),
+        _ => Some(sign_extend(new.unwrap_or(old))),
+    };
+    (new.map(|n| (cur & !field) | (n << shift)), ret)
 }
 
 /// End the run as a guest abort; hardware does not return.

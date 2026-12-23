@@ -54,6 +54,18 @@ impl Ptr {
 pub trait GuestWords {
     fn word(&self, addr: u32) -> u32;
     fn set_word(&mut self, addr: u32, value: u32);
+    /// SeqCst load of one word: the waiter/count/owner reads a
+    /// parallel fast form or park decision rests on. The default
+    /// is exact for a single-baton backing.
+    fn word_seqcst(&self, addr: u32) -> u32 {
+        self.word(addr)
+    }
+    /// SeqCst store of one word: waiter publication and the
+    /// count/owner stores paired with it. The default is exact
+    /// for a single-baton backing.
+    fn set_word_seqcst(&mut self, addr: u32, value: u32) {
+        self.set_word(addr, value);
+    }
     /// Store `new` at `addr` if it reads `expect`; return what it read. Atomic where guest
     /// code on other workers can write the word concurrently - see
     /// [`GuestMemory::cas_u32`]. The default is exact for a single-baton backing.
@@ -160,6 +172,20 @@ pub trait GuestMemory {
             self.write_u32(off, new);
         }
         cur
+    }
+
+    /// SeqCst load at rebased offset `off`. In-process backings
+    /// override with [`load_u32_bytes`]; a backing no other
+    /// worker writes keeps the plain read.
+    fn load_u32_seqcst(&self, off: usize) -> u32 {
+        self.read_u32(off)
+    }
+
+    /// SeqCst store at rebased offset `off`, owing `write`'s
+    /// side effects. In-process backings override with
+    /// [`store_u32_bytes`].
+    fn store_u32_seqcst(&mut self, off: usize, v: u32) {
+        self.write_u32(off, v);
     }
 
     /// Borrow `len` bytes at rebased offset `off` directly, without copying, if this
@@ -614,6 +640,37 @@ cas_bytes!(cas_u16_bytes, u16, std::sync::atomic::AtomicU16);
 cas_bytes!(cas_u32_bytes, u32, std::sync::atomic::AtomicU32);
 cas_bytes!(cas_u64_bytes, u64, std::sync::atomic::AtomicU64);
 
+/// SeqCst load of the little-endian u32 in `bytes` (exactly 4),
+/// one atomic operation where naturally aligned on a
+/// little-endian host, as [`cas_u32_bytes`] swaps. Anything
+/// else keeps the plain read a single baton does today; the
+/// fast-plan gate refuses those shapes whole.
+pub fn load_u32_bytes(bytes: &[u8]) -> u32 {
+    debug_assert_eq!(bytes.len(), 4);
+    #[cfg(target_endian = "little")]
+    if (bytes.as_ptr() as usize).is_multiple_of(4) {
+        // SAFETY: as `cas_u32_bytes`: aligned, layout-identical,
+        // shared raw guest memory.
+        let atomic = unsafe { &*bytes.as_ptr().cast::<std::sync::atomic::AtomicU32>() };
+        return atomic.load(std::sync::atomic::Ordering::SeqCst);
+    }
+    u32::from_le_bytes(bytes.try_into().unwrap())
+}
+
+/// SeqCst store of `value` into `bytes` (exactly 4): the
+/// store half of [`load_u32_bytes`].
+pub fn store_u32_bytes(bytes: &mut [u8], value: u32) {
+    debug_assert_eq!(bytes.len(), 4);
+    #[cfg(target_endian = "little")]
+    if (bytes.as_ptr() as usize).is_multiple_of(4) {
+        // SAFETY: as `load_u32_bytes`.
+        let atomic = unsafe { &*bytes.as_ptr().cast::<std::sync::atomic::AtomicU32>() };
+        atomic.store(value, std::sync::atomic::Ordering::SeqCst);
+        return;
+    }
+    bytes.copy_from_slice(&value.to_le_bytes());
+}
+
 /// The native/zero-copy backing: guest memory the runtime can borrow directly
 /// (the guest's in-process memory, or any in-process buffer). A `Sized` newtype so it
 /// can coerce to `&mut dyn GuestMemory` (an unsized `[u8]` cannot back a trait
@@ -641,6 +698,12 @@ impl GuestMemory for SliceMemory<'_> {
     /// core's store to this word is a real concurrent writer.
     fn cas_u32(&mut self, off: usize, expect: u32, new: u32) -> u32 {
         cas_u32_bytes(&mut self.0[off..off + 4], expect, new)
+    }
+    fn load_u32_seqcst(&self, off: usize) -> u32 {
+        load_u32_bytes(&self.0[off..off + 4])
+    }
+    fn store_u32_seqcst(&mut self, off: usize, v: u32) {
+        store_u32_bytes(&mut self.0[off..off + 4], v);
     }
     fn borrow(&self, off: usize, len: usize) -> Option<&[u8]> {
         self.0.get(off..off.checked_add(len)?)
@@ -1316,6 +1379,20 @@ impl GuestWords for GuestCtx<'_> {
     }
     fn set_word(&mut self, addr: u32, value: u32) {
         self.write_u32(addr, value);
+    }
+    fn word_seqcst(&self, addr: u32) -> u32 {
+        match self.offset(addr) {
+            Some(o) if o + 4 <= self.mem.len() => self.mem.load_u32_seqcst(o),
+            _ => 0,
+        }
+    }
+    fn set_word_seqcst(&mut self, addr: u32, value: u32) {
+        if let Some(o) = self.offset(addr)
+            && o + 4 <= self.mem.len()
+        {
+            self.mem.store_u32_seqcst(o, value);
+            report_host_write(self, addr, 4, &value.to_le_bytes());
+        }
     }
     fn cas_word(&mut self, addr: u32, expect: u32, new: u32) -> u32 {
         match self.offset(addr) {
