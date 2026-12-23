@@ -78,6 +78,18 @@
 //! pending callbacks. One title's opening movie runs two 8 kHz
 //! poll loops over one kernel mutex - some 198 lock/unlock
 //! pairs a frame, each pair two host crossings before this.
+//! # Lightweight-cond signals
+//! `sceKernelSignalLwCond` / `SignalLwCondAll` / `SignalLwCondTo`
+//! with nobody parked are a bare `ret(0)`: a cond has no memory, so
+//! a signal no waiter hears changes nothing. The parked count is
+//! published in the work area (`crate::vita::lwcond`), stale-high at
+//! worst, so the fast form claims exactly the canonical stamped
+//! area reading zero waiters. A waiter, a byte copy, an unknown or
+//! deleted area all fall back whole - the first for its wake, the
+//! rest for the host's resolution and error. This is the crossing
+//! a producer poll loop (`lock; signalCond; unlock`, some 198
+//! iterations a frame in one title's opening movie) still paid
+//! after its mutex forms went fast.
 //!
 //! # Clock reads
 //! The process/system clock spellings (`GetProcessTime{,Wide,Low}`
@@ -183,7 +195,7 @@ use crate::nid::{
     display as dn, gxm as g, libkernel as lk, lwsync as lw, processmgr as pm, services as sv,
     sync as sy,
 };
-use crate::vita::{kmutex, lwwork};
+use crate::vita::{kmutex, lwcond, lwwork};
 use crate::{REG_COUNT, SP, VFP_ARG_COUNT};
 
 /// One fast import's shape. `offset` is a byte offset into the context
@@ -242,6 +254,10 @@ pub enum FastImport {
     /// Count-1 kernel-mutex take of a free table entry, or owner
     /// release with nobody parked. See the module docs.
     KernelMutex { lock: bool },
+    /// A lightweight-cond signal with nobody parked: the canonical
+    /// stamped work area whose published waiter count reads zero,
+    /// return 0. See the module docs.
+    LwCondSignal,
     /// `sceKernelGetProcessTime` and its `Core` twin: the cached
     /// clock's two words stored through r0, return 0. Uncached, it
     /// falls back (see the module docs).
@@ -588,6 +604,13 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
     ),
     (sy::TRY_LOCK_MUTEX, FastImport::KernelMutex { lock: true }),
     (sy::UNLOCK_MUTEX, FastImport::KernelMutex { lock: false }),
+    // Lightweight-cond signals, every spelling the dispatch routes
+    // to the same handlers (see the module docs).
+    (lw::SIGNAL_LW_COND, FastImport::LwCondSignal),
+    (lw::SIGNAL_LW_COND_UNDERSCORE, FastImport::LwCondSignal),
+    (lw::SIGNAL_LW_COND_ALL, FastImport::LwCondSignal),
+    (lw::SIGNAL_LW_COND_ALL_UNDERSCORE, FastImport::LwCondSignal),
+    (lw::SIGNAL_LW_COND_TO, FastImport::LwCondSignal),
     // Clock reads, every spelling the dispatch routes to the same
     // three handlers (see the module docs).
     (lk::GET_PROCESS_TIME, FastImport::ClockStore),
@@ -1138,6 +1161,22 @@ fn plan_gated(
                 push(entry.wrapping_add(kmutex::off::COUNT), held - 1);
             }
         }
+        FastImport::LwCondSignal => {
+            // Only the canonical stamped area with nobody parked:
+            // a copy resolves on the host, an unknown or deleted
+            // area errors there, and a waiter is woken there. The
+            // range check keeps a work area at the memory edge -
+            // whose waiter word would read as the zero an
+            // out-of-range read answers - on the host whole.
+            let work = regs[0];
+            if work == 0
+                || !range_inside(work as u64, 8, base, mem.len())
+                || word_at(mem, base, work.wrapping_add(lwcond::off::ID)) != work
+                || word_at(mem, base, work.wrapping_add(lwcond::off::WAITERS)) != 0
+            {
+                return None;
+            }
+        }
         FastImport::ClockStore => {
             let t = clock_us?;
             push(context, t as u32);
@@ -1675,6 +1714,7 @@ mod tests {
     const MUTEX_TABLE: u32 = BASE + 0x5000;
     const KM_FREE: u32 = 0x100;
     const KM_HELD: u32 = 0x101;
+    const COND: u32 = BASE + 0x1100;
     /// Bulk-copy fixtures: the SA bank the host places at
     /// `SA_BANK` (see `host_path`), a parameter record at
     /// register 4, 64 source components, the uniform buffer they
@@ -1762,6 +1802,12 @@ mod tests {
             put(entry + kmutex::off::COUNT, count);
             put(entry + kmutex::off::WAITERS, 0);
         }
+        // The cond work area as `create_lw_cond` lays it out:
+        // its own address stamped, nobody parked.
+        put(COND, COND);
+        put(COND + 4, 0);
+        put(COND + 8, 0);
+        put(COND + 12, 0);
         // The SA bank's high-water mark starts at zero, so the
         // uniform record raises it where both paths can see it.
         put(SA_BANK, 0);
@@ -1851,6 +1897,7 @@ mod tests {
                 regs[1] = 1;
                 regs[2] = 0;
             }
+            FastImport::LwCondSignal => regs[0] = COND,
             FastImport::UniformDataF => {
                 // Buffer, parameter, component offset 2 (so the
                 // run starts at register 6), 16 components, and
@@ -1918,6 +1965,12 @@ mod tests {
             // the seeded current thread, as seeded.
             assert_eq!(st.create_mutex(&mut ctx, "free", 0, 0), KM_FREE as i32);
             assert_eq!(st.create_mutex(&mut ctx, "held", 0, 1), KM_HELD as i32);
+        }
+        // The cond fixture is known to the host, bound to the free
+        // mutex, as a create would have left it.
+        if matches!(fast_import(func_nid), Some(FastImport::LwCondSignal)) {
+            st.lwmutex_register(&mut ctx, LW_FREE);
+            st.lwcond_bind_mutex(COND, LW_FREE);
         }
         crate::vita::dispatch(crate::nid::lib::SCE_GXM, func_nid, &mut ctx, &mut st);
     }
@@ -3006,6 +3059,7 @@ mod tests {
             ("texture-get-lod-bias", g::TEXTURE_GET_LOD_BIAS, 0),
             ("texture-set-u-addr-mode", g::TEXTURE_SET_U_ADDR_MODE, 0),
             ("texture-set-lod-min", g::TEXTURE_SET_LOD_MIN, 0),
+            ("lwcond-signal-no-waiters", lw::SIGNAL_LW_COND, 0),
         ] {
             let spec = fast_import(nid).unwrap();
             let (mut regs, mut vfp, mut mem) = seeded();
@@ -3025,6 +3079,11 @@ mod tests {
             env.state.set_current(0x1234);
             env.state.adopt_gxm_context(CTX);
             env.state.set_alloc_base(SA_BANK);
+            if nid == lw::SIGNAL_LW_COND {
+                // The cond fixture known to the host, as a create
+                // leaves it; nobody parked on it.
+                env.state.lwcond_bind_mutex(COND, LW_FREE);
+            }
             let mut old_call = |regs: &mut [u32; REG_COUNT], mem: &mut [u8]| {
                 use crate::ImportDispatch as _;
                 let mut slice = SliceMemory(mem);
@@ -3492,5 +3551,54 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// A lightweight-cond signal with nobody parked is a bare
+    /// return; with a waiter, on a copy, or on an unknown work
+    /// area it belongs to the host whole.
+    #[test]
+    fn lwcond_signal_plans_only_with_no_waiters() {
+        for nid in [
+            lw::SIGNAL_LW_COND,
+            lw::SIGNAL_LW_COND_UNDERSCORE,
+            lw::SIGNAL_LW_COND_ALL,
+            lw::SIGNAL_LW_COND_ALL_UNDERSCORE,
+            lw::SIGNAL_LW_COND_TO,
+        ] {
+            let spec = fast_import(nid).expect("lwcond signal form is fast");
+            let (mut regs, vfp, mut mem) = seeded();
+            regs[0] = COND;
+            let planned = plan(spec, &regs, &vfp, &mem, BASE, None, None, None, None, None, None, 0x1234)
+                .expect("no waiters plans");
+            assert_eq!(planned.ret, 0);
+            assert_eq!(planned.write_count, 0);
+            // A parked waiter: the host wakes it.
+            let at = (COND + 4 - BASE) as usize;
+            mem[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+            assert_eq!(
+                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, None, None, None, 0x1234),
+                None,
+                "a waiter falls back"
+            );
+            // A copy carries the stamp but is not the canonical
+            // work area; an unknown area has no stamp at all.
+            mem[at..at + 4].copy_from_slice(&0u32.to_le_bytes());
+            regs[0] = COND + 0x40;
+            let at = (regs[0] - BASE) as usize;
+            mem[at..at + 4].copy_from_slice(&COND.to_le_bytes());
+            assert_eq!(
+                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, None, None, None, 0x1234),
+                None,
+                "a copy falls back"
+            );
+            regs[0] = COND + 0x80;
+            let at = (regs[0] - BASE) as usize;
+            mem[at..at + 8].copy_from_slice(&[0u8; 8]);
+            assert_eq!(
+                plan(spec, &regs, &vfp, &mem, BASE, None, None, None, None, None, None, 0x1234),
+                None,
+                "an unknown cond falls back for its error"
+            );
+        }
     }
 }

@@ -62,6 +62,8 @@ pub mod libkernel;
 pub mod livearea;
 #[path = "input/location.rs"]
 pub mod location;
+#[path = "../kernel/lwcond.rs"]
+pub mod lwcond;
 #[path = "../kernel/lwsync.rs"]
 pub mod lwsync;
 #[path = "../kernel/lwwork.rs"]

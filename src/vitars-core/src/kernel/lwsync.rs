@@ -1312,6 +1312,44 @@ mod tests {
         });
     }
 
+    /// The work area's published waiter count tracks the queue:
+    /// zero at create, one while a waiter is parked, zero again
+    /// after the signal that wakes it, and the stamp cleared by
+    /// delete. This word is what the fast signal reads, so a park
+    /// that left it zero would lose the wakeup whole.
+    #[test]
+    fn lwcond_work_area_publishes_its_waiter_count() {
+        const COND: u32 = 0x820;
+        with(|ctx, st| {
+            st.set_current(3);
+            create(ctx, st, WORK);
+            ctx.regs[0] = COND;
+            ctx.regs[1] = 0;
+            ctx.regs[2] = 0;
+            ctx.regs[3] = WORK;
+            create_lw_cond(ctx, st);
+            assert_eq!(ctx.read_u32(COND), COND, "stamped at create");
+            assert_eq!(ctx.read_u32(COND + 4), 0, "nobody parked at create");
+            ctx.regs[0] = WORK;
+            ctx.regs[1] = 1;
+            assert!(matches!(lock_lw_mutex(ctx, st), SvcOutcome::Continue));
+            ctx.regs[0] = COND;
+            ctx.regs[1] = 0;
+            assert!(matches!(wait_lw_cond(ctx, st), SvcOutcome::Block));
+            assert_eq!(ctx.read_u32(COND + 4), 1, "the park publishes");
+            st.set_current(4);
+            ctx.regs[0] = COND;
+            signal_lw_cond(ctx, st, false);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(COND + 4), 0, "the signal republishes");
+            ctx.regs[0] = COND;
+            delete_lw_cond(ctx, st);
+            assert_eq!(ctx.regs[0], 0);
+            assert_eq!(ctx.read_u32(COND), 0, "delete clears the stamp");
+            assert_eq!(ctx.read_u32(COND + 4), 0);
+        });
+    }
+
     /// The ById info queries answer for the id the plain queries report (the canonical
     /// work address) and refuse unknown, null-info and deleted ids without adopting a
     /// never-created address.

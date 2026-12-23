@@ -2100,6 +2100,15 @@ impl SyncObjects {
         Some((name, attr, mutex_work, waiting))
     }
 
+    /// Live waiters parked on cond `work`, for the work area's
+    /// published count.
+    fn lwcond_waiter_count(&self, work: u32) -> usize {
+        self.lwcond_waiters
+            .iter()
+            .filter(|&&(_, w, _)| w == work)
+            .count()
+    }
+
     pub(super) fn lwcond_wait(
         &mut self,
         cx: &mut Sched,
@@ -2112,6 +2121,10 @@ impl SyncObjects {
         };
         let _ = self.lwmutex_unlock(cx, w, mutex_work, 1);
         self.lwcond_waiters.push((cx.current, work, deadline));
+        // Published before the caller suspends: the fast signal may
+        // read this word stale-high, never stale-zero (see
+        // `crate::vita::lwcond`).
+        crate::vita::lwcond::publish_waiters(w, work, self.lwcond_waiter_count(work));
         true
     }
 
@@ -2133,6 +2146,7 @@ impl SyncObjects {
                 true
             }
         });
+        crate::vita::lwcond::publish_waiters(w, work, self.lwcond_waiter_count(work));
         match self.lwcond_mutex_of(work) {
             Some(mutex_work) => {
                 for thid in woken {
@@ -2166,6 +2180,7 @@ impl SyncObjects {
             return;
         };
         self.lwcond_waiters.remove(pos);
+        crate::vita::lwcond::publish_waiters(w, work, self.lwcond_waiter_count(work));
         match self.lwcond_mutex_of(work) {
             Some(mutex_work) => self.lwmutex_acquire_for(cx, w, mutex_work, target),
             None => wake!(cx, target),
@@ -2196,6 +2211,10 @@ impl SyncObjects {
                 true
             }
         });
+        // The stamp goes with the binding: a signal on the area
+        // afterwards is the host's unknown-cond error, not a fast
+        // return over a cond that no longer exists.
+        crate::vita::lwcond::clear(w, work);
         for thid in woken {
             cx.resume_code(thid, SCE_KERNEL_ERROR_WAIT_DELETE_LW_COND);
             self.lwmutex_acquire_for(cx, w, mutex_work, thid);
@@ -2204,6 +2223,9 @@ impl SyncObjects {
     }
 
     /// Drop `thid` from the lightweight-cond wait list - its thread is gone.
+    /// No guest memory is reachable here, so the cond's published
+    /// waiter count is left standing high; the next host signal
+    /// republishes it (see `crate::vita::lwcond`).
     pub(super) fn forget_lwcond_waiter(&mut self, thid: i32) {
         self.lwcond_waiters.retain(|&(t, _, _)| t != thid);
     }
@@ -2885,6 +2907,10 @@ impl SyncObjects {
                 }
                 _ => true,
             });
+        // The conds' published waiter counts are left standing
+        // high, as the lightweight mutex's parked count is below:
+        // no guest memory is reachable here, and a high word only
+        // sends the next signal to the host, which republishes it.
         for (thid, work) in expired_lw {
             timeout_wakes.push(thid);
             cx.resume_code(thid, SCE_KERNEL_ERROR_WAIT_TIMEOUT);
