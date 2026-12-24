@@ -436,7 +436,7 @@ not just the frame you care about.
 | `VITARS_SIGNATURE` | src/vitars-android/src/lib.rs | No determinism signature unless asked: folding hashes every retired scene's geometry, and nothing on Android reads it. |
 | `VITARS_SIGNATURE_EVERY` | src/vitars-desktop/src/retail.rs | `VITARS_SIGNATURE_EVERY=<n>`: print the RUNNING determinism signature every `n` frames, as `sigtrace f<frame> <hash>` (see [`RetailGuest::trace_signature`]). |
 | `VITARS_SLOW_PAIRS` | src/vitars-shader/tests/corpus/profile.rs | ```text VITARS_SLOW_PAIRS=<dir> VITARS_LINK_PROFILE=1 \ cargo test --release -p vitars-shader --test corpus -- --ignored --nocapture profile_slow_pairs ``` |
-| `VITARS_SMP` | src/vitars-core/src/gpu/rtt_writeback.rs | Under `VITARS_SMP` other guest threads keep running while a readback is in flight, and MEASURED (a football title, `bis25a`/`bis25b`, 4 of 5 runs trapped at frame ~1255): the guest reused a 128x64 target's memory from row 8 on as a structure, the first row still held our pixels, and the next write-back painted `0xff353535` over a saved return address - the render thread then jumped to it. |
+| `VITARS_SMP` | src/vitars-desktop/src/shell.rs | A caller's own `VITARS_SMP` in the process environment is an explicit opt-in (a rig, a scripted run) and wins over the settings toggle, as it did before the toggle named the knob in both arms; the advanced knobs box, being the person's own record, still wins over both. |
 | `VITARS_SMP_ASYNC_RESOLVE` | src/vitars-core/src/host/state_resolve.rs | Called by the presenting worker (`VITARS_SMP_ASYNC_RESOLVE`) with the boundary the guest's flip left (see [`Self::resolve_at_flip`]). |
 | `VITARS_SMP_DEFER_TEXTURES` | src/vitars-core/src/host/resolve.rs | ON whenever a resolver or a stamp prover is attached (`VITARS_SMP_DEFER_TEXTURES=0` is the arm back), and only on the recompiled path (the fixed-function material reads the list at the draw). |
 | `VITARS_SMP_FORWARD` | src/vitars-core/src/hle/dispatch.rs | `VITARS_SMP_FORWARD` still wins - it is the bisection override. |
@@ -489,7 +489,7 @@ not just the frame you care about.
 | `VITARS_VIDEO_HARDWARE` | src/vitars-platform/src/video.rs | A GUEST MOVIE DECODES IN SOFTWARE ON THE DESKTOP. |
 | `VITARS_VIEWPORT_SCENE` | src/vitars-core/src/hle/gxm/handlers/scene.rs | - |
 | `VITARS_VPK` | src/vitars-package/src/stream.rs | A homebrew VPK (`VITARS_VPK=<file>`): probed as `vpk`, imported as files + a module the loader accepts. |
-| `VITARS_VSYNC` | src/vitars-android/src/gfx.rs | The `VITARS_*` map a run of these settings is configured with: the base set, then the checkbox-backed knobs, then the person's own knobs LAST so the advanced box can override anything. |
+| `VITARS_VSYNC` | src/vitars-android/src/gfx.rs | - |
 | `VITARS_VULKAN_PRESENT` | src/vitars-android/src/gfx.rs | `VITARS_VULKAN_PRESENT=0` (the Settings toggle, off) keeps the wgpu path; unset is on, matching the Settings default, so a surface created before the run knobs land still gets Vulkan. |
 | `VITARS_WARM_BY_FORMAT` | src/vitars-gpu/src/gpu_state.rs | Whether `warm_pipelines` predicts a never-encoded target's pipelines from its guest colour format (`GxmRenderer::pass_shapes_by_format`). |
 | `VITARS_WARM_NEW_TARGETS` | src/vitars-gpu/src/gpu_state.rs | Whether `warm_pipelines` guesses the shape of a target with no recorded one from the offscreen arm's rule (`GxmRenderer::offscreen_shape`) instead of leaving its pipelines to a synchronous build in the encode. |

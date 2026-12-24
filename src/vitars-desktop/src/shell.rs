@@ -301,11 +301,23 @@ struct Nav {
 
 /// Put a settings record's run knobs in the environment, where the engine reads them.
 /// The fast-forward knob is left out (the shell advances itself).
+/// A caller's own `VITARS_SMP` in the process environment is
+/// an explicit opt-in (a rig, a scripted run) and wins over
+/// the settings toggle, as it did before the toggle named
+/// the knob in both arms; the advanced knobs box, being the
+/// person's own record, still wins over both.
+fn smp_env_wins(env_present: bool, advanced_names_smp: bool) -> bool {
+    env_present && !advanced_names_smp
+}
+
 fn apply_run_knobs(s: &Settings) {
     // A TITLE'S KNOBS END WITH ITS RUN. Every knob an earlier apply set is put back to what
     // the process started with (or removed) first, so one title's advanced-box knob does not
     // follow the person into the next title they play.
     static SET: Mutex<Vec<(String, Option<std::ffi::OsString>)>> = Mutex::new(Vec::new());
+    static ENV_SMP: std::sync::OnceLock<Option<std::ffi::OsString>> =
+        std::sync::OnceLock::new();
+    let env_smp = ENV_SMP.get_or_init(|| std::env::var_os("VITARS_SMP")).is_some();
     let knobs = s.run_knobs();
     let mut set = SET.lock().unwrap_or_else(|e| e.into_inner());
     for (k, original) in set.iter() {
@@ -321,6 +333,9 @@ fn apply_run_knobs(s: &Settings) {
         if k == "VITARS_FAST_FORWARD" {
             continue;
         }
+        if k == "VITARS_SMP" && smp_env_wins(env_smp, s.knobs.contains_key("VITARS_SMP")) {
+            continue;
+        }
         if !set.iter().any(|(s, _)| *s == k) {
             set.push((k.clone(), std::env::var_os(&k)));
         }
@@ -329,6 +344,19 @@ fn apply_run_knobs(s: &Settings) {
         unsafe { std::env::set_var(&k, &v) };
     }
     crate::log::follow_env();
+}
+
+#[cfg(test)]
+mod smp_env_tests {
+    use super::smp_env_wins;
+
+    #[test]
+    fn caller_env_wins_over_toggle_but_not_advanced_box() {
+        assert!(smp_env_wins(true, false));
+        assert!(!smp_env_wins(true, true));
+        assert!(!smp_env_wins(false, false));
+        assert!(!smp_env_wins(false, true));
+    }
 }
 
 pub fn run() -> Result<(), String> {

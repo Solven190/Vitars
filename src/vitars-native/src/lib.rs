@@ -16,8 +16,8 @@ pub use vitars_core::{
 /// count resumed at once on worker threads over the shared guest
 /// memory, with the scheduler coordinator keeping every decision
 /// serial. Opt-in only - the deterministic baton stays the default
-/// everywhere, and Android forces the knob off until the mode is
-/// phone-proven there.
+/// everywhere; on Android the System settings toggle names the
+/// knob at boot (off unless turned on), frozen for the run.
 pub mod smp {
     /// Whether this run asked for parallel guest threads.
     pub fn enabled() -> bool {

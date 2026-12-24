@@ -803,7 +803,8 @@ fn native_init(
             ),
         }
     }
-    // Base knobs for every run; SMP stays off for v1.
+    // Base knobs before any title: SMP off until a boot applies
+    // the title's settings, which name it in both arms.
     apply_knob("VITARS_FRAME_TOPUP", "0");
     apply_knob("VITARS_GXP_LIVE", "1");
     apply_knob("VITARS_SMP", "0");
@@ -852,6 +853,32 @@ fn boot_content(files_dir: &str, game_dir: &str) -> BootContent {
         update: Some(update),
         repatch: Some(repatch),
     }
+}
+
+/// A title's settings patch (`titles/<title id>.json`), the
+/// per-title fallback over the global record: only the keys the
+/// person changed for that title, so `{"smp": false}` keeps one
+/// title on the baton under a global SMP on. The id is the
+/// library directory name, held to the same shape the Kotlin
+/// library requires, so a crafted game dir cannot walk out of
+/// the titles folder. A missing or unreadable patch is no patch.
+fn title_settings_patch(files_dir: &str, title_id: &str) -> Option<serde_json::Value> {
+    let valid = (1..=64).contains(&title_id.len())
+        && title_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !valid {
+        return None;
+    }
+    let text = std::fs::read_to_string(
+        std::path::Path::new(files_dir)
+            .join("titles")
+            .join(format!("{title_id}.json")),
+    )
+    .ok()?;
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .filter(|v| v.is_object())
 }
 
 fn native_boot(
@@ -947,8 +974,12 @@ fn native_boot_inner(
             state.files_dir.clone(),
         )
     };
-    // Settings: Kotlin already merged the global record with this title's
-    // patch, so the JSON here IS the effective settings for this run.
+    // Settings: Kotlin passes the global record; this title's
+    // patch overlays it here, so the per-title fallback (a title
+    // kept off SMP under a global on, or the reverse) is decided
+    // before the scheduler is built and frozen for the run.
+    let content = boot_content(&files_dir, &game_dir);
+    let patch = title_settings_patch(&files_dir, &content.title_id);
     let parsed = serde_json::from_str::<serde_json::Value>(&settings_json);
     if parsed.is_err() {
         set_error(
@@ -956,13 +987,21 @@ fn native_boot_inner(
             "boot: settings JSON unreadable, using defaults".to_string(),
         );
     }
+    // An unreadable global record still honours the title patch
+    // over the defaults, so a per-title SMP fallback survives it.
     let settings = parsed
-        .map(|global| effective(&global, None))
-        .unwrap_or_default();
+        .map(|global| effective(&global, patch.as_ref()))
+        .unwrap_or_else(|_| {
+            effective(
+                &serde_json::Value::Object(serde_json::Map::new()),
+                patch.as_ref(),
+            )
+        });
     apply_run_knobs(&settings);
     tracing::info!(
         target: "vitars::android",
-        "graphics settings scaling {:?} anti-aliasing {:?} anisotropy {} vsync {} internal-resolution {:?} present-filter {:?}",
+        "settings smp {} scaling {:?} anti-aliasing {:?} anisotropy {} vsync {} internal-resolution {:?} present-filter {:?}",
+        settings.smp,
         settings.scaling,
         settings.anti_aliasing,
         settings.texture_anisotropy,
@@ -970,15 +1009,12 @@ fn native_boot_inner(
         settings.internal_resolution,
         settings.present_filter
     );
-    // The port's own choice wins over the shared base set.
-    apply_knob("VITARS_SMP", "0");
     let scaling = match settings.scaling {
         vitars_frontend::settings::Scaling::Integer => gfx::Scaling::Integer,
         vitars_frontend::settings::Scaling::Stretch => gfx::Scaling::Stretch,
         vitars_frontend::settings::Scaling::Fit => gfx::Scaling::Fit,
     };
     let world = AndroidWorld::new(input);
-    let content = boot_content(&files_dir, &game_dir);
     let mut sched = match boot_retail_exec_content(
         &game_dir,
         Box::new(world),
@@ -1346,9 +1382,25 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
         return 2;
     };
     let _booting = ClearBootingOnDrop(lock_bridge().booting.clone());
+    // The new title's settings first: the scheduler reads SMP (and
+    // the hook its knobs) when it is built, so applying them after
+    // the boot would run this title on the previous title's choice.
+    let content = boot_content(&files_dir, &game_dir);
+    let global = std::fs::read_to_string(format!("{files_dir}/settings.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    let patch = title_settings_patch(&files_dir, &content.title_id);
+    let settings = effective(&global, patch.as_ref());
+    apply_run_knobs(&settings);
+    tracing::info!(
+        target: "vitars::android",
+        "sceAppMgrLoadExec settings smp {}",
+        settings.smp
+    );
     // Boot without the bridge lock, so input, pause, shutdown and
     // Diagnostics are not blocked on it.
-    let content = boot_content(&files_dir, &game_dir);
     let mut next = match boot_retail_exec_content(
         &game_dir,
         Box::new(AndroidWorld::new(input)),
@@ -1387,20 +1439,6 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
             return 2;
         }
     }
-    // New title's settings: global record overlaid with its per-title patch.
-    let global = std::fs::read_to_string(format!("{files_dir}/settings.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .filter(|v| v.is_object())
-        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
-    let patch = std::fs::read_to_string(format!("{files_dir}/titles/{title}.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .filter(|v| v.is_object());
-    let settings = effective(&global, patch.as_ref());
-    apply_run_knobs(&settings);
-    apply_knob("VITARS_SMP", "0");
-    // The hook read the previous title's knobs; this title's win.
     apply_signature_policy(&mut next);
     let scaling = match settings.scaling {
         vitars_frontend::settings::Scaling::Integer => gfx::Scaling::Integer,
@@ -3147,19 +3185,23 @@ pub unsafe extern "system" fn Java_org_vitars_android_NativeBridge_nativeEngineI
 
 fn native_engine_info() -> String {
     let state = lock_bridge();
-    let (frames, adapter) = match state.sched.as_ref() {
-        Some(sched) => (
-            sched.lock().unwrap_or_else(|e| e.into_inner()).frames(),
-            state
-                .pipe_meta
-                .as_ref()
-                .map(|meta| meta.adapter.clone())
-                .unwrap_or_default(),
-        ),
-        None => (0, String::new()),
+    let (frames, adapter, smp) = match state.sched.as_ref() {
+        Some(sched) => {
+            let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                sched.frames(),
+                state
+                    .pipe_meta
+                    .as_ref()
+                    .map(|meta| meta.adapter.clone())
+                    .unwrap_or_default(),
+                sched.is_smp(),
+            )
+        }
+        None => (0, String::new(), false),
     };
     format!(
-        "adapter={adapter} frames={frames} smp=false audio_dropped={} audio_underruns={} device_rate={DEVICE_SAMPLE_RATE} channels={DEVICE_CHANNELS}",
+        "adapter={adapter} frames={frames} smp={smp} audio_dropped={} audio_underruns={} device_rate={DEVICE_SAMPLE_RATE} channels={DEVICE_CHANNELS}",
         state.audio_ring.dropped(),
         state.audio_ring.underruns()
     )
@@ -3468,6 +3510,31 @@ mod stall_tests {
         assert!(result.is_err());
         // The worker survives a panicked job.
         assert_eq!(run_on_guest_worker(|| 7), 7);
+    }
+
+    #[test]
+    fn title_patch_is_read_by_library_id_and_cannot_walk_out() {
+        let dir = std::env::temp_dir().join(format!(
+            "vitars-title-patch-{}",
+            std::process::id()
+        ));
+        let titles = dir.join("titles");
+        std::fs::create_dir_all(&titles).unwrap();
+        std::fs::write(titles.join("PCSE00001.json"), "{\"smp\": false}").unwrap();
+        std::fs::write(titles.join("BROKEN.json"), "not json").unwrap();
+        std::fs::write(titles.join("LIST.json"), "[1]").unwrap();
+        let files = dir.to_string_lossy().into_owned();
+        let patch = title_settings_patch(&files, "PCSE00001").unwrap();
+        assert_eq!(patch["smp"], false);
+        // Missing, unreadable and non-object patches are no patch.
+        assert!(title_settings_patch(&files, "PCSE99999").is_none());
+        assert!(title_settings_patch(&files, "BROKEN").is_none());
+        assert!(title_settings_patch(&files, "LIST").is_none());
+        // An id outside the library shape never reaches the disk.
+        assert!(title_settings_patch(&files, "../settings").is_none());
+        assert!(title_settings_patch(&files, "").is_none());
+        assert!(title_settings_patch(&files, &"A".repeat(65)).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

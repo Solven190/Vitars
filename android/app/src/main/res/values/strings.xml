@@ -15,6 +15,9 @@
     <string name="show_fps">Show FPS</string>
     <string name="vulkan_present">Direct Vulkan presentation</string>
     <string name="vulkan_present_desc">Draws through Vulkan directly, with automatic fallback if it is unavailable. Applies when the game restarts.</string>
+    <string name="system">System</string>
+    <string name="smp">Parallel CPU threads (SMP)</string>
+    <string name="smp_desc">Runs the game CPU threads on several phone cores at once instead of one at a time. Can improve performance in games that use more than one core, but may cause glitches or crashes in some games. Applies when the game restarts.</string>
     <string name="scaling">Scaling</string>
     <string name="scaling_fit">Fit</string>
     <string name="scaling_integer">Integer</string>

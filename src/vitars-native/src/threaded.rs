@@ -429,7 +429,8 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
 
     /// Resume up to `cores` guest threads at once on worker threads
     /// from the next run call. The baton stays the default; this is
-    /// the `VITARS_SMP` opt-in, and Android never calls it yet.
+    /// the `VITARS_SMP` opt-in, decided once when the scheduler is
+    /// built so a settings change applies at the next boot.
     pub fn enable_smp(&mut self, cores: usize) {
         self.smp_cores = Some(cores.max(1));
         tracing::info!(

@@ -38,7 +38,9 @@ fn main() {
     console::attach_parent(args.len() > 1);
     // No `VITARS_SMP=1` default here: the deterministic baton is the default, and a
     // caller who sets the knob opts into parallel guest scheduling, whose
-    // interleaving is not deterministic (see `vitars_native::smp`).
+    // interleaving is not deterministic (see `vitars_native::smp`). The shell
+    // keeps a caller's own knob over the settings toggle; only the advanced
+    // knobs box in the record overrides it.
     // A PLAYBOOK OR TAPE RUN PACES AUDIO ON THE GUEST CLOCK unless told otherwise. Wall-paced
     // audio is a wall-clock input: it makes two runs of one playbook differ, and a headless clock
     // races the wall so a movie's audio never drains and the movie never ends.

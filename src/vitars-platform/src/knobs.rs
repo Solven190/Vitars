@@ -699,8 +699,8 @@ pub const OVERRIDABLE: &[&str] = &[
     // `=1`: resume up to the guest core count of threads IN PARALLEL on worker threads
     // instead of one at a time on the baton. OFF by default, and off is the DETERMINISTIC
     // engine every scripted A/B, capsule and bisection assumes: a parallel run's
-    // interleaving depends on host timing and does not replay. Android forces it off
-    // until the mode is phone-proven there.
+    // interleaving depends on host timing and does not replay. On Android the
+    // System settings toggle names it at boot, off unless turned on.
     "VITARS_SMP",
     // `1` moves the flip's geometry resolve from the guest render thread to the run worker.
     "VITARS_SMP_ASYNC_RESOLVE",

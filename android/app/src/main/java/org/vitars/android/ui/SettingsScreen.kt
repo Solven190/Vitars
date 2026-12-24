@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Monitor
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -280,6 +281,16 @@ fun SettingsScreen(
                     description = stringResource(R.string.vulkan_present_desc),
                     checked = current.vulkanPresent,
                     onChange = { update(current.copy(vulkanPresent = it)) }
+                )
+            }
+        )),
+        Triple(stringResource(R.string.system), Icons.Filled.Memory, listOf(
+            SettingRowDef(stringResource(R.string.smp)) {
+                SwitchRow(
+                    label = stringResource(R.string.smp),
+                    description = stringResource(R.string.smp_desc),
+                    checked = current.smp,
+                    onChange = { update(current.copy(smp = it)) }
                 )
             }
         )),

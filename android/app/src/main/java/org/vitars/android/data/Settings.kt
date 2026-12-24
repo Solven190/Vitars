@@ -101,6 +101,7 @@ data class Settings(
     @SerializedName("showFps") val showFps: Boolean = false,
     @SerializedName("scaling") val scaling: String = "fit",
     @SerializedName("vulkanPresent") val vulkanPresent: Boolean = true,
+    @SerializedName("smp") val smp: Boolean = false,
     @SerializedName("antiAliasing") val antiAliasing: String = "native",
     @SerializedName("textureAnisotropy") val textureAnisotropy: Int = 1,
     @SerializedName("vsync") val vsync: Boolean = true,

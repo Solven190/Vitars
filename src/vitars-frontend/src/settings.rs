@@ -144,6 +144,14 @@ pub struct Settings {
     /// Vulkan pipelines, with wgpu as the automatic fallback. On by
     /// default; off keeps the wgpu presentation.
     pub vulkan_present: bool,
+    /// Parallel guest threads (SMP): up to the guest core count
+    /// resumed at once on worker threads instead of one at a time
+    /// on the deterministic baton. Off by default; read once when
+    /// a title boots, so a change applies when the game restarts.
+    /// A title patch can turn it off under a global on (and the
+    /// reverse), which is the per-title fallback for a title the
+    /// parallel loop breaks.
+    pub smp: bool,
     /// Anti-aliasing, native by default like the device.
     pub anti_aliasing: AntiAliasing,
     /// Texture anisotropy cap: 1 is the device behaviour, 2/4/8/16 sharpen
@@ -195,6 +203,7 @@ impl Default for Settings {
             fps_in_title: false,
             scaling: Scaling::Fit,
             vulkan_present: true,
+            smp: false,
             anti_aliasing: AntiAliasing::Native,
             texture_anisotropy: 1,
             vsync: true,
@@ -253,10 +262,8 @@ pub fn base_knobs() -> BTreeMap<String, String> {
     [
         ("VITARS_FRAME_TOPUP", "0"),
         ("VITARS_GXP_LIVE", "1"),
-        // No `VITARS_SMP` here: parallel guest scheduling is opt-in
-        // only, never a settings default. A person's own knob above
-        // still wins on native hosts; Android forces it off until
-        // the mode is phone-proven there.
+        // No `VITARS_SMP` here: the `smp` setting names it in
+        // `run_knobs`, off unless the person turned it on.
     ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -282,6 +289,15 @@ impl Settings {
         k.insert(
             "VITARS_VULKAN_PRESENT".into(),
             if self.vulkan_present { "1" } else { "0" }.into(),
+        );
+        // Always named, both arms, like the Vulkan present knob
+        // above: overrides are process-wide and sticky across
+        // titles, so an unnamed off would inherit the previous
+        // title's on. The scheduler reads it once at boot, which
+        // is what freezes the choice for the run.
+        k.insert(
+            "VITARS_SMP".into(),
+            if self.smp { "1" } else { "0" }.into(),
         );
         // Always named, both arms, like the Vulkan present knob above:
         // overrides are process-wide and sticky across titles.
@@ -525,6 +541,34 @@ mod tests {
         let capped = Settings::from_value(&json!({ "frameRateLimit": 30 }));
         assert_eq!(capped.frame_rate_limit, 30);
         assert_eq!(capped.to_value()["frameRateLimit"], 30);
+    }
+
+    #[test]
+    fn smp_is_off_unless_turned_on() {
+        // A record stored before the setting existed stays on the
+        // deterministic baton, and the knob is named in both arms:
+        // overrides are process-wide and sticky across titles, so an
+        // unnamed off would inherit the previous title's on.
+        assert_eq!(Settings::default().run_knobs()["VITARS_SMP"], "0");
+        let old = Settings::from_value(&json!({ "showFps": true }));
+        assert_eq!(old.run_knobs()["VITARS_SMP"], "0");
+        let on = Settings::from_value(&json!({ "smp": true }));
+        assert_eq!(on.to_value()["smp"], true);
+        assert_eq!(on.run_knobs()["VITARS_SMP"], "1");
+        // A title patch is the per-title fallback both ways: it can
+        // turn SMP off under a global on, and on under a global off.
+        let global_on = json!({ "smp": true });
+        let title_off = effective(&global_on, Some(&json!({ "smp": false })));
+        assert_eq!(title_off.run_knobs()["VITARS_SMP"], "0");
+        let global_off = json!({ "smp": false });
+        let title_on = effective(&global_off, Some(&json!({ "smp": true })));
+        assert_eq!(title_on.run_knobs()["VITARS_SMP"], "1");
+        // The advanced box still wins over the toggle.
+        let arm = Settings::from_value(&json!({
+            "smp": true,
+            "knobs": { "VITARS_SMP": "0" }
+        }));
+        assert_eq!(arm.run_knobs()["VITARS_SMP"], "0");
     }
 
     #[test]

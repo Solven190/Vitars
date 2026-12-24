@@ -15,6 +15,9 @@
     <string name="show_fps">عرض معدل الإطارات</string>
     <string name="vulkan_present">العرض المباشر عبر Vulkan</string>
     <string name="vulkan_present_desc">يرسم عبر Vulkan مباشرة، مع رجوع تلقائي عند عدم توفره. يطبق عند إعادة تشغيل اللعبة.</string>
+    <string name="system">النظام</string>
+    <string name="smp">خيوط المعالج المتوازية (SMP)</string>
+    <string name="smp_desc">يشغل خيوط معالج اللعبة على عدة أنوية في الهاتف في الوقت نفسه بدلا من خيط واحد في كل مرة. قد يحسن الأداء في الألعاب التي تستخدم أكثر من نواة، لكنه قد يسبب خللا أو توقفا في بعض الألعاب. يطبق عند إعادة تشغيل اللعبة.</string>
     <string name="scaling">التحجيم</string>
     <string name="scaling_fit">ملاءمة</string>
     <string name="scaling_integer">تحجيم صحيح</string>
