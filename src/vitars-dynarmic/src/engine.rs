@@ -91,6 +91,10 @@ use crate::{
     CpuBackend, CpuState, Exit, GuestMemory, HintKind, MemFault, SvcAction, SvcState,
 };
 
+mod resolver_memory;
+
+pub use resolver_memory::ResolverMemory;
+
 /// Guest address of the return sentinel; outside every Vita mapping.
 const RETURN_ADDR: u32 = 0xFFFF_0000;
 /// CPSR IT-state bits ([26:25] and [15:10]). A trap that transfers
@@ -1107,16 +1111,26 @@ impl FastGlobals {
     }
 }
 
-struct Shared<H> {
-    host: Arc<Mutex<H>>,
+/// The guest-memory pieces every thread shares, as one
+/// lendable bundle: the bytes, their stamp tracker and page
+/// table, and the code-invalidation state a write owes. Every
+/// piece is already shared (`Arc` over atomics or a mutex taken
+/// only on transitions), so cloning the bundle lends the memory
+/// itself - a resolver worker's view ([`ResolverMemory`]) holds
+/// a clone and reaches the same bytes, stamps and protection
+/// the dispatch memory does, with no lock held across a resume
+/// for it to wait on. Nothing here names the host, so lending
+/// memory never lends the host lock.
+#[derive(Clone)]
+struct SharedMemory {
     base: u32,
     mem_len: usize,
     /// Pages code has been fetched from, one bit per page. Marked
     /// on fetch, never cleared: a page that once held code may hold
     /// compiled blocks on some thread until they are invalidated.
-    code_pages: Vec<AtomicU64>,
+    code_pages: Arc<[AtomicU64]>,
     /// Fetched words, for exact-overlap invalidation.
-    fetched: FetchedCode,
+    fetched: Arc<FetchedCode>,
     /// Page table over the guest region, when the base is page
     /// aligned. Entries for code pages are nulled on first fetch
     /// (see `read_code32`); the rest point into `mem`, which is
@@ -1130,8 +1144,21 @@ struct Shared<H> {
     dirty: Arc<DirtyTracker>,
     /// The stamp map as a lendable handle, built once over
     /// `dirty`: proving textures from stamps needs no guest
-    /// memory and must not wait for its lock.
+    /// bytes at all.
     stamp_map: Arc<dyn StampMap + Send + Sync>,
+    /// Live backends' handles, for code invalidation broadcasts.
+    handles: Arc<Mutex<Vec<JitHandle>>>,
+    stats: Arc<GuestStats>,
+    /// The shared guest memory, declared last so the page table
+    /// above drops before the allocation its entries point into.
+    /// A lent view may keep the allocation alive past the
+    /// engine's own backends; that is the safe direction, since
+    /// every page-table entry then still points at live bytes.
+    mem: Arc<SharedGuestMem>,
+}
+
+struct Shared<H> {
+    host: Arc<Mutex<H>>,
     externs: TrapMap<u32>,
     redirects: TrapMap<(u32, bool)>,
     /// Per-import-index fast form, built at construction from the
@@ -1146,7 +1173,6 @@ struct Shared<H> {
     /// arm it back between resumes; read once per run.
     inline_imports: AtomicBool,
     thumb_entries: bool,
-    handles: Mutex<Vec<JitHandle>>,
     /// Finished threads' backends, code cache warm, for the next spawn.
     backend_pool: Mutex<Vec<DynarmicBackend>>,
     monitor: Monitor,
@@ -1155,16 +1181,23 @@ struct Shared<H> {
     /// Breadcrumb counters; see [`BREADCRUMB_LIMIT`].
     spawn_count: AtomicU64,
     import_count: AtomicU64,
-    stats: GuestStats,
     first_run_logged: AtomicBool,
     first_exit_logged: AtomicBool,
-    /// The shared guest memory, declared last so the pooled
-    /// backends above drop before the allocation their page
-    /// tables point into.
-    mem: SharedGuestMem,
+    /// The guest-memory bundle, declared last so the pooled
+    /// backends above drop before the engine's own reference to
+    /// the allocation their page tables point into.
+    memory: SharedMemory,
 }
 
-impl<H> Shared<H> {
+impl<H> std::ops::Deref for Shared<H> {
+    type Target = SharedMemory;
+
+    fn deref(&self) -> &SharedMemory {
+        &self.memory
+    }
+}
+
+impl SharedMemory {
     fn with_handles(&self, apply: impl Fn(&JitHandle)) {
         let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
         handles.retain(|h| h.is_alive());
@@ -1256,7 +1289,9 @@ impl<H> Shared<H> {
         // arm and stamps.
         std::sync::atomic::fence(Ordering::SeqCst);
     }
+}
 
+impl<H> Shared<H> {
     /// Apply the writes tracked since the last boundary. The common
     /// case (no code page touched) takes no lock at all.
     fn invalidate_dirty(&self, dirty: DirtyRanges, writer: InvalWriter) {
@@ -1814,6 +1849,17 @@ impl<H> DynarmicEngine<H> {
         StampHandle::new(self.shared.stamp_map.clone(), self.shared.base)
     }
 
+    /// Guest memory as a lendable view for a resolver worker:
+    /// the same bytes, stamps, protection and code invalidation
+    /// the dispatch memory reaches, held over the shared pieces
+    /// alone, so the view is `Send` and a worker holding the
+    /// snapshot lock never waits on a guest resume or the host
+    /// lock to read it. Lending the view attaches nothing: no
+    /// worker is spawned and no job is routed to one here.
+    pub fn resolver_memory(&self) -> ResolverMemory {
+        ResolverMemory::new(self.shared.memory.clone())
+    }
+
     fn offset(&self, addr: u32, len: usize) -> Option<usize> {
         let off = addr.checked_sub(self.shared.base)? as usize;
         (off.checked_add(len)? <= self.shared.mem_len).then_some(off)
@@ -2055,30 +2101,35 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
         Some(Self {
             shared: Arc::new(Shared {
                 host,
-                mem_len: mem.len(),
-                code_pages: (0..code_page_words).map(|_| AtomicU64::new(0)).collect(),
-                fetched: FetchedCode::default(),
-                page_table,
-                dirty,
-                stamp_map,
-                base,
                 externs: extern_map,
                 redirects: redirect_map,
                 fast_imports: fast_table,
                 inline_imports: AtomicBool::new(inline_imports_enabled()),
                 thumb_entries,
-                handles: Mutex::new(Vec::new()),
                 backend_pool: Mutex::new(Vec::new()),
                 monitor,
                 quantum_ticks,
                 code_cache_size,
                 spawn_count: AtomicU64::new(0),
                 import_count: AtomicU64::new(0),
-                stats: GuestStats::default(),
                 first_run_logged: AtomicBool::new(false),
                 first_exit_logged: AtomicBool::new(false),
                 fast_globals: FastGlobals::default(),
-                mem,
+                memory: SharedMemory {
+                    base,
+                    mem_len: mem.len(),
+                    code_pages: (0..code_page_words)
+                        .map(|_| AtomicU64::new(0))
+                        .collect::<Vec<_>>()
+                        .into(),
+                    fetched: Arc::new(FetchedCode::default()),
+                    page_table,
+                    dirty,
+                    stamp_map,
+                    handles: Arc::new(Mutex::new(Vec::new())),
+                    stats: Arc::new(GuestStats::default()),
+                    mem: Arc::new(mem),
+                },
             }),
         })
     }
@@ -3963,14 +4014,6 @@ mod coherence_tests {
         let dirty = Arc::new(DirtyTracker::new(0x1_0000));
         let shared = Shared {
             host: host.clone(),
-            mem: SharedGuestMem::zeroed(0x1_0000),
-            base: BASE,
-            mem_len: 0x1_0000,
-            code_pages: vec![AtomicU64::new(0)],
-            fetched: FetchedCode::default(),
-            page_table: None,
-            stamp_map: Arc::new(EngineStampMap(dirty.clone())),
-            dirty,
             externs: TrapMap::default(),
             redirects: TrapMap::default(),
             // 0: thread id, 1: a host-only call, 2: a fast
@@ -3983,17 +4026,27 @@ mod coherence_tests {
             ],
             inline_imports: AtomicBool::new(true),
             thumb_entries: false,
-            handles: Mutex::new(Vec::new()),
             backend_pool: Mutex::new(Vec::new()),
             monitor: Monitor::new(16).expect("monitor"),
             quantum_ticks: 0,
             code_cache_size: 0,
             spawn_count: AtomicU64::new(0),
             import_count: AtomicU64::new(0),
-            stats: GuestStats::default(),
             first_run_logged: AtomicBool::new(false),
             first_exit_logged: AtomicBool::new(false),
             fast_globals: FastGlobals::default(),
+            memory: SharedMemory {
+                base: BASE,
+                mem_len: 0x1_0000,
+                code_pages: vec![AtomicU64::new(0)].into(),
+                fetched: Arc::new(FetchedCode::default()),
+                page_table: None,
+                stamp_map: Arc::new(EngineStampMap(dirty.clone())),
+                dirty,
+                handles: Arc::new(Mutex::new(Vec::new())),
+                stats: Arc::new(GuestStats::default()),
+                mem: Arc::new(SharedGuestMem::zeroed(0x1_0000)),
+            },
         };
         let mut cache = None;
         let mut tls_cache = None;
@@ -4119,14 +4172,6 @@ mod coherence_tests {
         let dirty = Arc::new(DirtyTracker::new(0x1_0000));
         let shared = Shared {
             host: host.clone(),
-            mem: SharedGuestMem::zeroed(0x1_0000),
-            base: BASE,
-            mem_len: 0x1_0000,
-            code_pages: vec![AtomicU64::new(0)],
-            fetched: FetchedCode::default(),
-            page_table: None,
-            stamp_map: Arc::new(EngineStampMap(dirty.clone())),
-            dirty,
             externs: TrapMap::default(),
             redirects: TrapMap::default(),
             // 0: fast clock, 1: host-only, 2: fast scalar store
@@ -4138,17 +4183,27 @@ mod coherence_tests {
             ],
             inline_imports: AtomicBool::new(true),
             thumb_entries: false,
-            handles: Mutex::new(Vec::new()),
             backend_pool: Mutex::new(Vec::new()),
             monitor: Monitor::new(16).expect("monitor"),
             quantum_ticks: 0,
             code_cache_size: 0,
             spawn_count: AtomicU64::new(0),
             import_count: AtomicU64::new(0),
-            stats: GuestStats::default(),
             first_run_logged: AtomicBool::new(false),
             first_exit_logged: AtomicBool::new(false),
             fast_globals: FastGlobals::default(),
+            memory: SharedMemory {
+                base: BASE,
+                mem_len: 0x1_0000,
+                code_pages: vec![AtomicU64::new(0)].into(),
+                fetched: Arc::new(FetchedCode::default()),
+                page_table: None,
+                stamp_map: Arc::new(EngineStampMap(dirty.clone())),
+                dirty,
+                handles: Arc::new(Mutex::new(Vec::new())),
+                stats: Arc::new(GuestStats::default()),
+                mem: Arc::new(SharedGuestMem::zeroed(0x1_0000)),
+            },
         };
         let mut mem = vec![0u8; 0x1_0000];
         // Two dispatchers over one Shared: two guest threads.

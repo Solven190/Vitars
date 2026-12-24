@@ -477,40 +477,41 @@ pub(super) static RESOLVER_ATTACHED: std::sync::atomic::AtomicBool = std::sync::
 /// the presenting worker. Set only once the worker is up - a queued job with nobody to take it
 /// would hold every sync point for ever.
 ///
-/// # The lock order an attach must satisfy
+/// # The lock order, and what still bars attaching on Android
 /// Computing a job holds the snapshot-cache lock (in chunks) while reading
-/// guest memory, so the worker's order is snaps -> guest memory. That is
-/// only safe on an engine where no other thread holds guest memory while
-/// reaching for the snapshot cache. The Android engine is NOT such an
-/// engine: a guest resume holds the guest-memory lock for its whole
-/// quantum and dispatches host calls inside it, and a draw's host call
-/// takes the host lock and then the snapshot cache - guest memory -> host
-/// -> snaps. Attaching a resolver there closes the cycle (worker holds
-/// snaps, waits for guest memory; guest holds guest memory, waits for
-/// snaps) and deadlocks on the first contended draw. The present-pipeline
-/// worker is under the same bar, which is why its job must not touch guest
-/// memory at all. Until guest memory is lendable without that lock (or the
-/// resume stops holding it across host calls), texture proving stays in
-/// `sceGxmDraw` on Android and only its counters move - see
-/// `Phase::always_timed`.
+/// guest memory, so the worker's order is snaps -> guest bytes. That order
+/// used to close a cycle on the Android engine, whose resume then held a
+/// guest-memory lock for its whole quantum while dispatching host calls
+/// that take the host lock and then the snapshot cache - guest memory ->
+/// host -> snaps against the worker's snaps -> guest memory. That bar is
+/// gone, in both halves: guest memory is shared and unlocked now, one
+/// allocation every resume, host access and page table reaches with no
+/// lock held across a resume (host dispatch takes the host lock per call,
+/// never across one), the dirty-stamp map is lendable without guest
+/// memory ([`StampMap`]), and guest bytes are lendable the same way - a
+/// `Send` view over the shared pieces, with the dispatch memory's stamps,
+/// protection and code invalidation, that a worker may hold under snaps
+/// while never waiting on anything a guest thread holds. No lock cycle
+/// remains for a resolver worker to close.
 ///
-/// The stamp edge of that cycle is gone: re-proving a kept texture
-/// set needs only the dirty-stamp map and the retained buffers, no
-/// guest bytes and no re-arming (`prove_inputs_clean_map`), and the map
-/// is now lendable without the guest-memory lock ([`StampMap`],
-/// [`prove_deferred_textures`]). A worker proving stamps alone
-/// holds snaps and never waits for guest memory, so it closes no
-/// cycle and may attach on Android - provided it proves through
-/// the lent handle, whose landing accounting is what makes a
-/// proof recorded while the guest writes sound (see
-/// [`StampMap`]); a set a landing overlaps declines to a `Miss`
-/// for the guest thread's ladder. What still cannot move is
-/// everything else a job reads - geometry, uniform windows, a set
-/// stamps cannot prove (building one reads guest pixels and the
-/// host's recorded formats): those stay with the guest thread,
-/// which takes the stamp worker's misses at apply. Attaching the
-/// FULL resolver here remains barred until guest bytes are
-/// lendable the same way.
+/// That does NOT make attaching the full resolver on Android safe yet,
+/// and nothing there sets this flag: the view existing routes no job to
+/// any worker. What still bars it is the compute's own terms, not locks.
+/// [`compute_resolve_job`] begins each scene on the shared cache, and
+/// `begin_scene` clears the checked marks, advances the scene sequence
+/// its entries' `valid_scene` names and resets the armed stamp - while
+/// the guest thread may be mid-scene on that cache recording the next
+/// frame, which is exactly what the stamp prover is careful never to do
+/// (see [`prove_deferred_textures`]). A texture set the compute cannot
+/// prove is finished at apply from the host's recorded texture formats
+/// under the host lock, so the miss finish and the scene-scoped marks
+/// have to move to terms a worker beside a recording guest can honour.
+/// And a taken flip job must be applied before the presenter takes the
+/// frame it belongs to, with sync points waiting for it - that ordering
+/// is not wired on Android, where no presenter boundary takes a job.
+/// Until those pieces land and a phone proves them, Android's worker is
+/// the stamp prover alone ([`set_stamp_prover_attached`]) and geometry
+/// stays with the guest thread's settle.
 pub fn set_resolver_attached(on: bool) {
     RESOLVER_ATTACHED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
@@ -531,19 +532,22 @@ pub(super) static STAMP_PROVER_ATTACHED: std::sync::atomic::AtomicBool =
 /// reads the geometry itself. Set only once the worker is up.
 ///
 /// This is NOT [`set_resolver_attached`], and setting that
-/// instead would deadlock Android: the resolver reads geometry
-/// and windows from guest memory under the snapshot lock,
-/// closing guest-memory -> host -> snaps against snaps ->
-/// guest-memory. The stamp prover holds only the snapshot
-/// lock (in chunks), takes the hand-off slot only to pop and
-/// post - releasing it before the snapshot lock - and never
-/// waits for guest memory or the host lock, so no cycle
-/// exists for it to close. The guest thread keeps
-/// `begin_scene` on the shared cache, because the prover's
-/// scene is a deferred one and the scene-scoped marks are the
-/// live scene's (see `set_validated_stamp_only`); a set stamps
-/// cannot prove is a miss the settle's full ladder decides,
-/// exactly as a resolver miss was.
+/// instead would hand the worker geometry and windows to read
+/// from guest memory and scenes to begin on the shared cache -
+/// work whose terms beside a recording guest are not settled
+/// yet (see there; the old guest-memory lock cycle is gone,
+/// guest memory being shared and unlocked, and guest bytes
+/// lendable, so locks are no longer the reason). The stamp
+/// prover holds only the snapshot lock (in chunks), takes the
+/// hand-off slot only to pop and post - releasing it before
+/// the snapshot lock - and never waits for guest memory or the
+/// host lock, so no cycle exists for it to close either. The
+/// guest thread keeps `begin_scene` on the shared cache,
+/// because the prover's scene is a deferred one and the
+/// scene-scoped marks are the live scene's (see
+/// `set_validated_stamp_only`); a set stamps cannot prove is a
+/// miss the settle's full ladder decides, exactly as a
+/// resolver miss was.
 pub fn set_stamp_prover_attached(on: bool) {
     STAMP_PROVER_ATTACHED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
@@ -986,9 +990,9 @@ pub(super) fn prove_scene_draws<'a>(
 }
 
 /// Prove a job's deferred texture sets from STAMPS ALONE, over a
-/// lent map - the half of the resolver that may run off the guest
-/// thread on an engine whose resume holds guest memory (see
-/// [`StampMap`] and `set_resolver_attached`). Holds only the
+/// lent map - the half of the resolver that runs off the guest
+/// thread today (see [`StampMap`] and `set_resolver_attached`
+/// for what still bars the rest). Holds only the
 /// snapshot lock, in [`resolve_chunk`] draws at a time so a draw
 /// on the guest thread waits for at most one chunk, and never
 /// waits for guest memory or the host lock: no lock cycle exists

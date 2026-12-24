@@ -2904,3 +2904,224 @@ fn concurrent_guest_threads_share_memory_exactly() {
         "no exclusive increment lost"
     );
 }
+
+/// Ranges the resolver-memory test asks every view about: clean,
+/// guest-stored, worker-written, authored, CAS/stored, stack, and
+/// the one-page overhang neighbours of each.
+const RESOLVER_RANGES: &[(usize, usize)] = &[
+    (0x7000, 0x1000),
+    (0x8000, 0x1000),
+    (0x9000, 0x1000),
+    (0xa000, 0x1000),
+    (0xb000, 0x1000),
+    (0xc000, 0x1000),
+    (0xd000, 0x1000),
+    (0xe000, 0x1000),
+    (0xf000, 0x1000),
+    (0x8000, 0),
+    (0x8ffc, 8),
+    (0x0000, 0x1000),
+];
+
+#[derive(Default)]
+struct ResolverMock {
+    stamp: u8,
+    answers: Vec<Option<bool>>,
+}
+
+impl ImportDispatch for ResolverMock {
+    fn dispatch(
+        &mut self,
+        _index: u32,
+        regs: &mut [u32; 16],
+        _vfp: &mut [u32; 16],
+        mem: &mut dyn RuntimeMemory,
+        _base: u32,
+    ) -> SvcOutcome {
+        // The dispatch memory's answers, recorded inside the
+        // guest's host call, for the lent view to match exactly.
+        self.answers = RESOLVER_RANGES
+            .iter()
+            .map(|&(off, len)| mem.dirty_since(off, len, self.stamp))
+            .collect();
+        regs[0] = 0;
+        SvcOutcome::Continue
+    }
+}
+
+/// The lendable resolver view: moved to a worker thread, it reads
+/// and borrows host-written bytes, arms pages so the guest's own
+/// store stamps, writes with the dispatch memory's stamp
+/// discipline (the guest then reads the worker's word), and
+/// answers dirty questions exactly as the dispatch memory does,
+/// one-page overhang included.
+#[test]
+fn resolver_memory_lends_to_a_worker_thread() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<vitars_dynarmic::engine::ResolverMemory>();
+
+    let mut code = vec![0u8; 0x200];
+    let mut put = |off: usize, word: u32| {
+        code[off..off + 4].copy_from_slice(&word.to_le_bytes());
+    };
+    put(0x00, 0xE92D_4000); // push {lr}
+    put(0x04, 0xE59F_1018); // ldr r1, [pc, #0x18] -> BASE+0x8000
+    put(0x08, 0xE3A0_205A); // mov r2, #0x5a
+    put(0x0C, 0xE581_2000); // str r2, [r1]
+    put(0x10, bl(BASE + 0x10, STUB)); // import 0: record dispatch answers
+    put(0x14, 0xE59F_100C); // ldr r1, [pc, #0xc] -> BASE+0xa000
+    put(0x18, 0xE591_0000); // ldr r0, [r1] (the worker's word)
+    put(0x1C, 0xE280_0007); // add r0, r0, #7
+    put(0x20, 0xE8BD_8000); // pop {pc}
+    put(0x24, BASE + 0x8000);
+    put(0x28, BASE + 0xa000);
+    let host = Arc::new(Mutex::new(ResolverMock::default()));
+    let engine = DynarmicEngine::with_defaults(
+        &code,
+        BASE,
+        0x4_0000,
+        &[(STUB, 0)],
+        &[],
+        host.clone(),
+    )
+    .expect("engine");
+    // Host-path bytes for the worker to read and borrow.
+    engine.write_guest(BASE + 0x9000, &[9, 8, 7, 6]);
+
+    let view = engine.resolver_memory();
+    assert_eq!(view.base(), BASE, "view paired with the region base");
+    let (view, stamp) = std::thread::spawn(move || {
+        let mut view = view;
+        assert_eq!(view.len(), 0x4_0000);
+        assert!(view.direct(), "in-process bytes lend in place");
+        assert!(!view.is_empty());
+        let mut buf = [0u8; 4];
+        view.read(0x9000, &mut buf);
+        assert_eq!(buf, [9, 8, 7, 6], "host-written bytes read back");
+        assert_eq!(view.borrow(0x9000, 4), Some(&[9, 8, 7, 6][..]));
+        assert_eq!(view.read_u32(0x9000), 0x0607_0809);
+        assert_eq!(view.read_u16(0x9000), 0x0809);
+        assert_eq!(view.borrow(0x4_0000, 1), None, "past the region");
+        assert_eq!(view.borrow(0x3_ffff, 2), None, "straddling the end");
+
+        // An authored picture: pre-stamp, then the unstamped
+        // write, exactly as the dispatch memory authors.
+        view.protect_range(0xd000, 0x1000);
+        view.stamp_authored_range(0xd000, 4);
+        view.write_authored(0xd000, &[0xaa; 4]);
+
+        let (stamp, wrapped) = view.bump_dirty_epoch().expect("stamps provided");
+        assert!(!wrapped);
+        assert_eq!(view.dirty_epoch(), Some(stamp));
+        assert_eq!(
+            view.dirty_since(0xd000, 0x1000, stamp),
+            Some(false),
+            "the authored write stamps nothing at the recorded epoch"
+        );
+        assert_eq!(
+            view.dirty_since(0xd000, 0x1000, stamp - 1),
+            Some(true),
+            "the authored pre-stamp dirties older proofs"
+        );
+
+        // Arm the pages the guest and the worker write next.
+        view.protect_range(0x8000, 0x1000);
+        view.protect_range(0xa000, 0x1000);
+        view.protect_range(0xe000, 0x1000);
+        assert_eq!(view.dirty_since(0x8000, 0x1000, stamp), Some(false));
+
+        // Worker writes stamp armed pages, as dispatch writes do.
+        view.write_u32(0xa000, 42);
+        assert_eq!(view.dirty_since(0xa000, 0x1000, stamp), Some(true));
+        assert_eq!(view.cas_u32(0xe000, 999, 1), 0, "mismatch stores nothing");
+        assert_eq!(
+            view.dirty_since(0xe000, 0x1000, stamp),
+            Some(true),
+            "a CAS stamps before the swap whether or not it stores"
+        );
+        assert_eq!(view.cas_u32(0xe000, 0, 0x1234), 0);
+        assert_eq!(view.load_u32_seqcst(0xe000), 0x1234);
+        view.store_u32_seqcst(0xe004, 0x5678);
+        assert_eq!(view.read_u32(0xe004), 0x5678);
+
+        view.note_stack_range(0xf000, 0x1000);
+        assert_eq!(view.dirty_since(0xf000, 0x1000, stamp), Some(true));
+
+        // The stamp map is present and answers as the view does.
+        let map = view.stamp_map().expect("stamp map lent with the view");
+        for &(off, len) in RESOLVER_RANGES {
+            assert_eq!(
+                map.dirty_since(off, len, stamp),
+                view.dirty_since(off, len, stamp),
+                "stamp map and view agree at {off:#x}+{len:#x}"
+            );
+        }
+        assert!(view.stamp_activity_range(0x8000, 0x1000).quiescent());
+        (view, stamp)
+    })
+    .join()
+    .expect("worker thread");
+
+    // The worker's bytes are the guest's bytes.
+    assert_eq!(engine.read_guest(BASE + 0xa000, 4), 42u32.to_le_bytes());
+    assert_eq!(engine.read_guest(BASE + 0xd000, 4), [0xaa; 4]);
+
+    host.lock().unwrap().stamp = stamp;
+    let main = engine
+        .spawn_main(BASE, BASE + 0x3_0000, 0x40, 0xA0)
+        .expect("main");
+    let mut scheduler = Scheduler::new(engine, host.clone(), main);
+    assert_eq!(
+        scheduler.run_frames(u64::MAX, 10_000),
+        RunReport::Finished(49),
+        "guest stored, then read the worker's 42 and added 7"
+    );
+
+    // Dirty answers match the dispatch memory's, range for range,
+    // and name the mechanism each one rests on.
+    let dispatch = host.lock().unwrap().answers.clone();
+    let lent: Vec<Option<bool>> = RESOLVER_RANGES
+        .iter()
+        .map(|&(off, len)| view.dirty_since(off, len, stamp))
+        .collect();
+    assert_eq!(lent, dispatch, "lent view matches dispatch memory");
+    assert_eq!(
+        lent,
+        vec![
+            Some(false), // 0x7000 untouched, page below clean
+            Some(true),  // 0x8000 guest store through the armed page
+            Some(true),  // 0x9000 one-page overhang from 0x8000 alone
+            Some(true),  // 0xa000 worker write
+            Some(true),  // 0xb000 one-page overhang from 0xa000 alone
+            Some(false), // 0xc000 untouched, page below clean
+            Some(false), // 0xd000 authored picture
+            Some(true),  // 0xe000 CAS and SeqCst store
+            Some(true),  // 0xf000 registered stack
+            Some(false), // empty range
+            Some(true),  // straddling the guest-stored page
+            Some(true),  // code page: the literal load stamps it
+        ]
+    );
+    // The guest's stored word, read and borrowed through the view.
+    assert_eq!(view.read_u32(0x8000), 0x5a);
+    assert_eq!(view.borrow(0x8000, 4), Some(&0x5au32.to_le_bytes()[..]));
+    // Runs: the guest-stored page and its overhang neighbour.
+    let mut runs = Vec::new();
+    assert_eq!(
+        view.dirty_runs_since(0x7000, 0x3000, stamp, &mut runs),
+        Some(())
+    );
+    assert_eq!(runs, vec![(0x1000, 0x3000)]);
+
+    // Epoch renumbering from another thread preserves the answers.
+    let view = std::thread::spawn(move || {
+        assert_eq!(view.rebase_dirty_epoch(stamp), Some(1));
+        assert_eq!(view.dirty_epoch(), Some(1));
+        assert_eq!(view.dirty_since(0x8000, 0x1000, 1), Some(true));
+        assert_eq!(view.dirty_since(0xc000, 0x1000, 1), Some(false));
+        view
+    })
+    .join()
+    .expect("rebase thread");
+    drop(view);
+}
