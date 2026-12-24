@@ -3412,6 +3412,93 @@ fn settle_help_bench() {
     eprintln!("settle bench: 20 settles of 16x40 draws in {total:?}");
 }
 
+/// One scene of `draws` deferred draws binding `binding`,
+/// ended on a fresh state with no kept set: every stamp
+/// proof misses and the settle's guest ladder decides.
+fn miss_scene_state(binding: &TextureBinding, scenes: usize, draws: usize) -> VitaState {
+    let mut st = VitaState::new(
+        0,
+        (64 * PAGE) as u32,
+        Box::new(DeterministicWorld::default()),
+    );
+    for _ in 0..scenes {
+        let mut scene_draws = Vec::new();
+        let mut geos = Vec::new();
+        for _ in 0..draws {
+            scene_draws.push(empty_draw());
+            let mut geo = deferred_draw(Some(Box::new(DeferredTextures {
+                span: Some(sampler_span(binding)),
+                fheader: 9,
+                want: 0,
+                albedo: None,
+                vert: None,
+            })));
+            geo.index_addr = (40 * PAGE) as u32;
+            geo.index_len = 6;
+            geo.index_elem = 2;
+            geo.bound_streams[0] = (41 * PAGE) as u32;
+            geo.stride = 4;
+            geo.single_stream = true;
+            geos.push(geo);
+        }
+        st.scene = Some(crate::capture::Scene {
+            draws: scene_draws,
+            ..Default::default()
+        });
+        st.deferred_geometry = geos;
+        st.end_scene();
+    }
+    st
+}
+
+/// Repeated stamp misses of one set in one settle enter the
+/// guest ladder once: the other draws reuse that build, and
+/// the settle counters name builds against dedup hits.
+#[test]
+fn settle_dedups_repeated_miss_builds() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let mut st = miss_scene_state(&binding, 1, 40);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    let first = st.capture.scenes[0].draws[0].textures.clone();
+    for draw in &st.capture.scenes[0].draws {
+        assert!(Arc::ptr_eq(&draw.textures, &first));
+        assert_eq!(draw.vertices.len(), 12);
+    }
+    let settle = st.async_resolve.settle_stats();
+    assert_eq!((settle.miss_builds, settle.miss_dedup), (1, 39));
+    let report = settle.report(&st.async_resolve.stamp_stats());
+    assert!(report.contains("miss-builds 1.0/settle dedup 39.0/settle"), "{report}");
+}
+
+/// Miss settle bench, ignored: sixteen scenes of forty draws
+/// whose stamp proofs all miss, settled by the guest ladder.
+/// Run with `--ignored --nocapture` for old-vs-new timings.
+#[test]
+#[ignore]
+fn settle_miss_bench() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut total = std::time::Duration::ZERO;
+    for _ in 0..20 {
+        let mut mem = stamped_mem_with_geometry();
+        let mut st = miss_scene_state(&binding, 16, 40);
+        let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+        let started = std::time::Instant::now();
+        {
+            let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+            st.resolve_deferred_geometry(&ctx);
+        }
+        total += started.elapsed();
+    }
+    eprintln!("settle miss bench: 20 settles of 16x40 draws in {total:?}");
+}
+
 /// A panicking proof posts its job back tex-failed instead of
 /// hanging the settle: the guest thread proves that scene
 /// inline, geometry still lands, and the worker lives to take

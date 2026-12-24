@@ -104,8 +104,22 @@ pub struct SettleStats {
     pub(super) draws: std::sync::atomic::AtomicU64,
     pub(super) stamp_outstanding: std::sync::atomic::AtomicU64,
     pub(super) wait_us: std::sync::atomic::AtomicU64,
+    /// Taking the pending geometry into a job, the job's
+    /// read, applying posted stamp jobs, and applying the
+    /// geometry job - split because each has a different
+    /// fix and one apply total hid which.
+    pub(super) take_us: std::sync::atomic::AtomicU64,
     pub(super) geometry_us: std::sync::atomic::AtomicU64,
-    pub(super) apply_us: std::sync::atomic::AtomicU64,
+    pub(super) posted_apply_us: std::sync::atomic::AtomicU64,
+    pub(super) geo_apply_us: std::sync::atomic::AtomicU64,
+    /// Guest-ladder entries for stamp misses at apply, the
+    /// repeats one settle's memo answered instead, and the
+    /// ladder time - the miss cost inside posted-apply.
+    pub(super) miss_builds: std::sync::atomic::AtomicU64,
+    pub(super) miss_dedup: std::sync::atomic::AtomicU64,
+    pub(super) miss_us: std::sync::atomic::AtomicU64,
+    /// The slowest single settle, the host-lock hold proxy.
+    pub(super) max_us: std::sync::atomic::AtomicU64,
     /// Stamp jobs the guest thread proved itself instead of
     /// waiting for the prover, and the time that took.
     pub(super) helped: std::sync::atomic::AtomicU64,
@@ -122,8 +136,14 @@ pub struct SettleStatsSnapshot {
     pub draws: u64,
     pub stamp_outstanding: u64,
     pub wait_us: u64,
+    pub take_us: u64,
     pub geometry_us: u64,
-    pub apply_us: u64,
+    pub posted_apply_us: u64,
+    pub geo_apply_us: u64,
+    pub miss_builds: u64,
+    pub miss_dedup: u64,
+    pub miss_us: u64,
+    pub max_us: u64,
     pub helped: u64,
     pub help_us: u64,
     pub stamp_left: u64,
@@ -137,8 +157,14 @@ impl SettleStats {
             draws: self.draws.load(Relaxed),
             stamp_outstanding: self.stamp_outstanding.load(Relaxed),
             wait_us: self.wait_us.load(Relaxed),
+            take_us: self.take_us.load(Relaxed),
             geometry_us: self.geometry_us.load(Relaxed),
-            apply_us: self.apply_us.load(Relaxed),
+            posted_apply_us: self.posted_apply_us.load(Relaxed),
+            geo_apply_us: self.geo_apply_us.load(Relaxed),
+            miss_builds: self.miss_builds.load(Relaxed),
+            miss_dedup: self.miss_dedup.load(Relaxed),
+            miss_us: self.miss_us.load(Relaxed),
+            max_us: self.max_us.load(Relaxed),
             helped: self.helped.load(Relaxed),
             help_us: self.help_us.load(Relaxed),
             stamp_left: self.stamp_left.load(Relaxed),
@@ -161,7 +187,7 @@ impl SettleStatsSnapshot {
             }
         };
         format!(
-            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms geometry {:.2}ms apply {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle | stamp hits {} misses {} backpressure {} failed {}",
+            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle | stamp hits {} misses {} backpressure {} failed {}",
             self.settles,
             if self.settles == 0 {
                 0.0
@@ -174,8 +200,22 @@ impl SettleStatsSnapshot {
                 self.stamp_outstanding as f64 / self.settles as f64
             },
             per(self.wait_us),
+            per(self.take_us),
             per(self.geometry_us),
-            per(self.apply_us),
+            per(self.posted_apply_us),
+            per(self.geo_apply_us),
+            if self.settles == 0 {
+                0.0
+            } else {
+                self.miss_builds as f64 / self.settles as f64
+            },
+            if self.settles == 0 {
+                0.0
+            } else {
+                self.miss_dedup as f64 / self.settles as f64
+            },
+            per(self.miss_us),
+            self.max_us as f64 / 1000.0,
             if self.settles == 0 {
                 0.0
             } else {

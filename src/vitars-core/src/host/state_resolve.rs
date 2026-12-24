@@ -1,5 +1,20 @@
 use super::*;
 
+/// Miss builds already finished in one apply batch, by set
+/// key, stage tag and albedo unit, verified against the
+/// exact bindings. One batch is one host call: the guest
+/// cannot run inside it, so a repeat miss of the same set
+/// would re-enter the ladder only to be handed the list the
+/// first build inserted - or, where that entry cannot be
+/// re-proven, to compare and decode the same textures again.
+pub(super) type FinishMemo = FxHashMap<
+    (u64, u64, Option<u32>),
+    (
+        Arc<[TextureBinding]>,
+        Arc<[crate::capture::BoundTexture]>,
+    ),
+>;
+
 impl VitaState {
     /// Read every deferred draw's vertices and indices, NOW - at `sceGxmEndScene`, which is
     /// when the GPU would. See [`defer_geometry`] for why this is not at the draw call.
@@ -102,6 +117,7 @@ impl VitaState {
     /// later ones (the next frame's, already ended) stay pending for their own flip - a
     /// kinematics job may still be filling their buffers (see the crowd note below).
     pub(super) fn resolve_deferred_geometry_upto(&mut self, ctx: &GuestCtx, upto: u64) {
+        let started = std::time::Instant::now();
         let outstanding = self.stamp_outstanding();
         if self.settle_overlaps() {
             let draws = self.read_geometry_upto(ctx, upto);
@@ -112,6 +128,18 @@ impl VitaState {
             let draws = self.read_geometry_upto(ctx, upto);
             self.note_settle(draws, outstanding, left);
         }
+        self.note_settle_max(started);
+    }
+
+    /// Record one settle's whole wall time as a max candidate.
+    fn note_settle_max(&self, started: std::time::Instant) {
+        self.async_resolve
+            .settle_stats
+            .max_us
+            .fetch_max(
+                started.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
     }
 
     /// Whether this settle reads geometry before waiting for
@@ -169,6 +197,11 @@ impl VitaState {
         let _all = crate::perf::scope(crate::perf::Phase::DrawTotal);
         let _x = crate::perf::exclude_scope();
         let mut job = self.take_resolve_job(upto);
+        SettleStats::note(
+            &self.async_resolve.settle_stats.take_us,
+            started.elapsed().as_micros() as u64,
+        );
+        let started = std::time::Instant::now();
         let draws: u64 = job.scenes.iter().map(|sc| sc.geo.len() as u64).sum();
         if job.scenes.is_empty() {
             return 0;
@@ -188,15 +221,16 @@ impl VitaState {
             started.elapsed().as_micros() as u64,
         );
         let started = std::time::Instant::now();
-        self.apply_resolve_job(ctx, job);
+        self.apply_resolve_job(ctx, job, &mut FinishMemo::default());
         SettleStats::note(
-            &self.async_resolve.settle_stats.apply_us,
+            &self.async_resolve.settle_stats.geo_apply_us,
             started.elapsed().as_micros() as u64,
         );
         draws
     }
 
     pub fn resolve_deferred_geometry(&mut self, ctx: &GuestCtx) {
+        let started = std::time::Instant::now();
         // Everything pending is read now, so no flip boundary is owed any more.
         self.flip_resolve_upto = None;
         let outstanding = self.stamp_outstanding();
@@ -210,6 +244,7 @@ impl VitaState {
             let draws = self.read_pending_geometry(ctx);
             let left = self.settle_async_resolve(ctx);
             self.note_settle(draws, outstanding, left);
+            self.note_settle_max(started);
             return;
         }
         // A job the presenting worker took at a flip boundary and is still reading holds
@@ -218,6 +253,7 @@ impl VitaState {
         let left = self.settle_async_resolve(ctx);
         let draws = self.read_pending_geometry(ctx);
         self.note_settle(draws, outstanding, left);
+        self.note_settle_max(started);
     }
 
     /// [`Self::read_geometry_upto`] for everything pending,
@@ -274,7 +310,8 @@ impl VitaState {
     /// [`Self::take_flip_resolve_job`]) to the scenes it came from. Under the host lock; cheap -
     /// it moves `Arc`s into draws.
     pub fn apply_posted_resolve(&mut self, ctx: &GuestCtx) {
-        self.apply_stamp_done(ctx);
+        let mut memo = FinishMemo::default();
+        self.apply_stamp_done(ctx, &mut memo);
         let done = std::mem::take(
             &mut self
                 .async_resolve
@@ -284,7 +321,7 @@ impl VitaState {
                 .done,
         );
         for job in done {
-            self.apply_resolve_job(ctx, job);
+            self.apply_resolve_job(ctx, job, &mut memo);
         }
     }
 
@@ -399,7 +436,10 @@ impl VitaState {
         };
         let started = std::time::Instant::now();
         self.apply_posted_resolve(ctx);
-        SettleStats::note(&stats.apply_us, started.elapsed().as_micros() as u64);
+        SettleStats::note(
+            &stats.posted_apply_us,
+            started.elapsed().as_micros() as u64,
+        );
         left
     }
 
@@ -450,7 +490,7 @@ impl VitaState {
     /// job (the proof panicked, or the worker stopped first) is
     /// proven inline here through the full ladder, on the same
     /// terms [`compute_resolve_job`] would have proven it.
-    pub(super) fn apply_stamp_done(&mut self, ctx: &GuestCtx) {
+    pub(super) fn apply_stamp_done(&mut self, ctx: &GuestCtx, memo: &mut FinishMemo) {
         let done = std::mem::take(
             &mut self
                 .async_resolve
@@ -460,11 +500,11 @@ impl VitaState {
                 .stamp_done,
         );
         for job in done {
-            self.apply_stamp_job(ctx, job);
+            self.apply_stamp_job(ctx, job, memo);
         }
     }
 
-    fn apply_stamp_job(&mut self, ctx: &GuestCtx, mut job: StampJob) {
+    fn apply_stamp_job(&mut self, ctx: &GuestCtx, mut job: StampJob, memo: &mut FinishMemo) {
         StampStats::note(&self.async_resolve.stamp_stats.applied);
         let applied = self
             .async_resolve
@@ -507,7 +547,7 @@ impl VitaState {
             )>,
         > = std::mem::take(&mut job.out)
             .into_iter()
-            .map(|t| t.map(|t| self.finish_textures(ctx, t)))
+            .map(|t| t.map(|t| self.finish_textures(ctx, t, memo)))
             .collect();
         let Some(scene) = self
             .capture
@@ -534,11 +574,13 @@ impl VitaState {
     }
 
     /// A resolved draw's `(fragment, vertex)` texture lists, building any set the resolver
-    /// could not prove - see [`DeferredTextures`].
+    /// could not prove - see [`DeferredTextures`]. A repeat miss in the same apply batch
+    /// reuses the first build through `memo` - see [`FinishMemo`].
     pub(super) fn finish_textures(
         &mut self,
         ctx: &GuestCtx,
         t: ResolvedTextures,
+        memo: &mut FinishMemo,
     ) -> (
         Arc<[crate::capture::BoundTexture]>,
         Arc<[crate::capture::BoundTexture]>,
@@ -546,50 +588,73 @@ impl VitaState {
         let frag = match t.frag {
             TexSet::Hit(list) => list,
             TexSet::Miss(key, binds) => {
-                // An earlier miss of this apply may already have built it.
-                let validated = snaps!(self).set_validated(ctx, key, t.fheader as u64, &binds);
-                match validated {
-                    Some(list) => list,
-                    None => {
-                        let _m = crate::perf::scope(crate::perf::Phase::DrawTexFragMiss);
-                        let mut textures = self.snapshot_bound_textures(ctx, &binds);
-                        // The albedo reorder `draw_textures_now` applies before it stores a set.
-                        if let Some(pos) = textures
-                            .iter()
-                            .position(|t| t.height > 1 && t.faces <= 1)
-                            .filter(|&p| p > 0)
-                        {
-                            textures[..=pos].rotate_right(1);
-                        }
-                        if let Some(unit) = t.albedo
-                            && let Some(pos) = textures.iter().position(|t| t.unit == unit)
-                        {
-                            textures[..=pos].rotate_right(1);
-                        }
-                        let set: Arc<[crate::capture::BoundTexture]> = textures.into();
-                        snaps!(self).set_insert(key, t.fheader as u64, &binds, set.clone());
-                        set
+                let albedo = t.albedo;
+                self.finish_miss(ctx, key, t.fheader as u64, albedo, binds, memo, |st, binds| {
+                    let _m = crate::perf::scope(crate::perf::Phase::DrawTexFragMiss);
+                    let mut textures = st.snapshot_bound_textures(ctx, binds);
+                    // The albedo reorder `draw_textures_now` applies before it stores a set.
+                    if let Some(pos) = textures
+                        .iter()
+                        .position(|t| t.height > 1 && t.faces <= 1)
+                        .filter(|&p| p > 0)
+                    {
+                        textures[..=pos].rotate_right(1);
                     }
-                }
+                    if let Some(unit) = albedo
+                        && let Some(pos) = textures.iter().position(|t| t.unit == unit)
+                    {
+                        textures[..=pos].rotate_right(1);
+                    }
+                    textures.into()
+                })
             }
         };
         let vert = match t.vert {
             None => crate::capture::no_textures(),
             Some(TexSet::Hit(list)) => list,
             Some(TexSet::Miss(key, binds)) => {
-                let validated = snaps!(self).set_validated(ctx, key, VERTEX_STAGE_TAG, &binds);
-                match validated {
-                    Some(list) => list,
-                    None => {
-                        let decoded = self.snapshot_bound_textures(ctx, &binds);
-                        let set: Arc<[crate::capture::BoundTexture]> = decoded.as_slice().into();
-                        snaps!(self).set_insert(key, VERTEX_STAGE_TAG, &binds, set.clone());
-                        set
-                    }
-                }
+                self.finish_miss(ctx, key, VERTEX_STAGE_TAG, None, binds, memo, |st, binds| {
+                    st.snapshot_bound_textures(ctx, binds).as_slice().into()
+                })
             }
         };
         (frag, vert)
+    }
+
+    /// One stamp miss through the guest ladder, or the same
+    /// miss already finished in this apply batch.
+    fn finish_miss(
+        &mut self,
+        ctx: &GuestCtx,
+        key: u64,
+        tag: u64,
+        albedo: Option<u32>,
+        binds: Arc<[TextureBinding]>,
+        memo: &mut FinishMemo,
+        build: impl FnOnce(&mut Self, &[TextureBinding]) -> Arc<[crate::capture::BoundTexture]>,
+    ) -> Arc<[crate::capture::BoundTexture]> {
+        if let Some((held, list)) = memo.get(&(key, tag, albedo))
+            && **held == *binds
+        {
+            SettleStats::note(&self.async_resolve.settle_stats.miss_dedup, 1);
+            return list.clone();
+        }
+        let started = std::time::Instant::now();
+        // An earlier miss of this apply may already have built it.
+        let validated = snaps!(self).set_validated(ctx, key, tag, &binds);
+        let list = match validated {
+            Some(list) => list,
+            None => {
+                let set = build(self, &binds);
+                snaps!(self).set_insert(key, tag, &binds, set.clone());
+                set
+            }
+        };
+        let stats = &self.async_resolve.settle_stats;
+        SettleStats::note(&stats.miss_builds, 1);
+        SettleStats::note(&stats.miss_us, started.elapsed().as_micros() as u64);
+        memo.insert((key, tag, albedo), (binds, list.clone()));
+        list
     }
 
     /// Take the pending geometry of every scene whose serial is `<= upto` into a job, with each
@@ -662,7 +727,12 @@ impl VitaState {
     }
 
     /// Put a computed job's bytes into the draws it was taken from.
-    pub(super) fn apply_resolve_job(&mut self, ctx: &GuestCtx, job: ResolveJob) {
+    pub(super) fn apply_resolve_job(
+        &mut self,
+        ctx: &GuestCtx,
+        job: ResolveJob,
+        memo: &mut FinishMemo,
+    ) {
         // Scenes a stamp job still owes textures to keep their
         // deferred id, so that job can find them when it posts:
         // the overlap settle applies geometry first. Host ->
@@ -699,7 +769,7 @@ impl VitaState {
                 )>,
             > = std::mem::take(&mut rs.tex_out)
                 .into_iter()
-                .map(|t| t.map(|t| self.finish_textures(ctx, t)))
+                .map(|t| t.map(|t| self.finish_textures(ctx, t, memo)))
                 .collect();
             let Some(scene) = self
                 .capture
