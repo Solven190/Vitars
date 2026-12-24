@@ -639,10 +639,13 @@ struct ChainTiming {
     // pixels whose depth attachment no reader touched:
     // the pass count prices per-pass submits and tile
     // flushes, the depth-unused pair prices a depthless
-    // pass spelling.
+    // pass spelling, and the colour-store-unread pair
+    // beside it prices a discard-store colour spelling.
     passes: u64,
     depth_unused_passes: u64,
     depth_unused_pixels: u64,
+    colour_store_unread_passes: u64,
+    colour_store_unread_pixels: u64,
     // Chains refused whole since the last line, by
     // reason: a refusal family named once in the log
     // carries no frequency, and frequency is what

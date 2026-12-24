@@ -1326,6 +1326,8 @@ impl GxmSceneRenderer {
                     stats.depth_dedup_bytes += flight.stats.depth_dedup_bytes;
                     stats.depth_unused_pixels += flight.stats.depth_unused_pixels;
                     stats.depth_unused_passes += flight.stats.depth_unused_passes;
+                    stats.colour_store_unread_pixels += flight.stats.colour_store_unread_pixels;
+                    stats.colour_store_unread_passes += flight.stats.colour_store_unread_passes;
                     stats.binds.add(flight.stats.binds);
                     scene_stats.set(stats);
                     if let Some(target) = scene.target.as_ref() {
@@ -1584,6 +1586,8 @@ impl GxmSceneRenderer {
                 depth_dedup_bytes: stats.depth_dedup_bytes,
                 depth_unused_pixels: stats.depth_unused_pixels,
                 depth_unused_passes: stats.depth_unused_passes,
+                colour_store_unread_pixels: stats.colour_store_unread_pixels,
+                colour_store_unread_passes: stats.colour_store_unread_passes,
                 binds: stats.binds,
                 vertex_hits: vertex_after.0 - vertex_before.0,
                 vertex_misses: vertex_after.1 - vertex_before.1,

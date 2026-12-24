@@ -451,6 +451,14 @@ pub(super) struct SceneStats {
     /// the depthless spelling's deciding size.
     pub(super) depth_unused_pixels: u64,
     pub(super) depth_unused_passes: u64,
+    /// Stored colour texels of a pass no reader touches,
+    /// zero where one does: the discard-store spelling's
+    /// deciding size. The stored image is single-sample
+    /// even where the pass multisamples - the samples
+    /// discard and the resolve stores - so no sample
+    /// multiplier stands here, unlike the depth pair.
+    pub(super) colour_store_unread_pixels: u64,
+    pub(super) colour_store_unread_passes: u64,
     pub(super) binds: BindCounts,
 }
 
@@ -2158,6 +2166,20 @@ impl GxmSceneRenderer {
                 0
             },
             depth_unused_passes: u64::from(planned.depth_unused),
+            colour_store_unread_pixels: if colour_store_unread(
+                planned.depth_only,
+                planned.retain_colour,
+                planned.readback,
+            ) {
+                u64::from(planned.width) * u64::from(planned.height)
+            } else {
+                0
+            },
+            colour_store_unread_passes: u64::from(colour_store_unread(
+                planned.depth_only,
+                planned.retain_colour,
+                planned.readback,
+            )),
             binds,
         };
         // The submit lists are dead once recording ends:

@@ -85,6 +85,38 @@ fn chain_retains_name_standing_and_later_read_surfaces() {
 }
 
 #[test]
+fn colour_store_unread_names_only_the_unretained_unread_pass() {
+    // The chain judgement the counter composes: a pass a
+    // depth store superseded, which no later pass reads
+    // and no writeback names, stores its colour for no
+    // reader; the final pass retains and reads back, so
+    // its store is read twice over.
+    let mut final_pass = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    final_pass.target.as_mut().expect("target").data_addr = 0x3000;
+    let mut stored = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    stored.depth_addr = 0x1000;
+    stored.zls_control = 0x4;
+    let chain = [stored, final_pass];
+    let retains = chain_retains(&chain);
+    let readbacks = chain_readbacks(&chain, 0);
+    assert_eq!(retains, [false, true]);
+    assert_eq!(readbacks, [false, true]);
+    let unread: Vec<bool> = retains
+        .iter()
+        .zip(&readbacks)
+        .map(|(retain, readback)| colour_store_unread(false, *retain, *readback))
+        .collect();
+    assert_eq!(unread, [true, false]);
+    // A writeback alone reads the store, a retention alone
+    // reads it, and a depth-only pass stores no colour
+    // however its other flags stand.
+    assert!(!colour_store_unread(false, false, true));
+    assert!(!colour_store_unread(false, true, false));
+    assert!(!colour_store_unread(true, false, false));
+    assert!(colour_store_unread(false, false, false));
+}
+
+#[test]
 fn direct_sample_is_exact_or_cpu() {
     let surface = TargetSurface {
         addr: 0x1000,
