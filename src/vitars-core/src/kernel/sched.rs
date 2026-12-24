@@ -1003,6 +1003,21 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// rely on (a higher-priority worker started by a lower-priority thread runs to its
     /// first block before the starter continues). `None` if nothing is runnable.
     pub fn pick_next(&mut self) -> Option<usize> {
+        // Live priorities first: a slot's priority was captured
+        // at spawn, and a guest priority change since then moved
+        // only the host's record. Refresh every live slot from
+        // the host so this pick - and the census and dumps that
+        // read the slot - order by the priority the title last
+        // asked for. One host lock for the live table, which the
+        // pick already pays at its end.
+        {
+            let host = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            for &i in &self.live {
+                if let Some(priority) = host.thread_priority(self.threads[i].thid) {
+                    self.threads[i].priority = priority;
+                }
+            }
+        }
         // Strict priority, but only among threads not on the spin cooldown: a CPU-bound
         // thread that just burned a whole quantum steps aside so peers get a turn. When
         // every runnable thread is cooled (all spinning), the cycle is complete - clear

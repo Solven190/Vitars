@@ -472,6 +472,16 @@ pub trait ImportDispatch {
         DEFAULT_THREAD_PRIORITY
     }
 
+    /// The CURRENT scheduler priority of thread `thid`, or
+    /// `None` when the host has no record of it. The scheduler
+    /// captured each slot's priority at spawn; a guest
+    /// `sceKernelChangeThreadPriority` after that moves the
+    /// host's record only, so the pick refreshes from here or
+    /// it orders by a priority the title already changed.
+    fn thread_priority(&self, _thid: i32) -> Option<i32> {
+        None
+    }
+
     fn dispatch(
         &mut self,
         index: u32,
@@ -814,6 +824,10 @@ pub trait ImportDispatch {
 impl ImportDispatch for VitaEnv {
     fn main_thread_priority(&self) -> i32 {
         self.state.main_thread_priority()
+    }
+
+    fn thread_priority(&self, thid: i32) -> Option<i32> {
+        self.state.thread_priority(thid)
     }
 
     fn dispatch(
@@ -1515,6 +1529,10 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn mutex_table(&self) -> u32 {
         self.borrow().mutex_table()
+    }
+
+    fn thread_priority(&self, thid: i32) -> Option<i32> {
+        self.borrow().thread_priority(thid)
     }
 
     fn set_current_thread(&mut self, thid: i32) {

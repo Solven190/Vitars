@@ -175,6 +175,9 @@ struct ParHost {
     /// script can wait until its step will be collected past that
     /// point (see [`wait_flag_then`]).
     signal: Option<Arc<AtomicBool>>,
+    /// Live priorities by thid, as the host's records hold
+    /// them after a guest priority change.
+    priorities: std::collections::HashMap<i32, i32>,
 }
 
 impl ImportDispatch for ParHost {
@@ -187,6 +190,9 @@ impl ImportDispatch for ParHost {
         _base: u32,
     ) -> crate::SvcOutcome {
         crate::SvcOutcome::Continue
+    }
+    fn thread_priority(&self, thid: i32) -> Option<i32> {
+        self.priorities.get(&thid).copied()
     }
     fn take_wakes(&mut self) -> Vec<i32> {
         if let Some(signal) = &self.signal {
@@ -593,5 +599,23 @@ fn a_cooled_high_priority_thread_still_takes_a_worker_first() {
     assert_eq!(
         sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
         RunReport::Finished(5)
+    );
+}
+
+/// A priority changed after spawn orders the next pick: the
+/// slot captured 0x40/0x80 at spawn, the guest then raised
+/// the second thread above the first, and the pick must run
+/// the raised thread first on both loops.
+#[test]
+fn a_live_priority_change_orders_the_next_pick() {
+    let (main, _, _) = par_thread(0x40, 0x40, vec![finish(7)]);
+    let (worker, _, _) = par_thread(0x41, 0x80, vec![finish(0)]);
+    let mut host = ParHost::default();
+    host.priorities.insert(0x41, 0x20);
+    let (mut sched, _host) = scheduler(main, vec![worker], Vec::new(), host);
+    assert_eq!(
+        sched.core.pick_next(),
+        Some(1),
+        "the raised thread outranks the spawn-time capture"
     );
 }

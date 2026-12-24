@@ -778,6 +778,19 @@ impl VitaState {
         }
     }
 
+    /// The current scheduler priority of thread `thid`, for
+    /// the scheduler's pick to refresh its spawn-time capture
+    /// from: `sceKernelChangeThreadPriority` moves this record,
+    /// and a pick ordering by the captured value would run a
+    /// thread the title demoted ahead of one it raised.
+    pub fn thread_priority(&self, thid: i32) -> Option<i32> {
+        match self.threads.iter().find(|t| t.uid == thid) {
+            Some(t) => Some(t.priority),
+            None if thid == MAIN_THID => Some(self.main_priority),
+            None => None,
+        }
+    }
+
     /// A thread's CPU affinity mask, or a negative error. See
     /// [`Self::set_thread_cpu_affinity`].
     pub fn thread_cpu_affinity(&self, thid: i32) -> i32 {
