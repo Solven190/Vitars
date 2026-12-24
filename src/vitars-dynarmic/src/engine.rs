@@ -2717,6 +2717,10 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
                 if let Some(hi) = plan.ret_hi {
                     state.regs[1] = hi;
                 }
+                if let Some((r2, r3)) = plan.ret_r2_r3 {
+                    state.regs[2] = r2;
+                    state.regs[3] = r3;
+                }
                 self.shared
                     .stats
                     .fast_imports

@@ -165,6 +165,25 @@
 //! (host-recorded state), `SetGammaMode` (its first-call report),
 //! and disabling normalize (its once-per-run report falls back).
 //!
+//! # AEABI compiler helpers
+//! The SceRtabi helpers (`__aeabi_idiv` and kin, both the
+//! SceLibKernel and SceSysmem spellings) are pure register
+//! arithmetic: the core has no hardware divide, so the
+//! compiler emits a call for every integer division, and the
+//! 64-bit multiply/shift/compare and float-to-long forms ride
+//! the same import table. Their handlers touch no guest
+//! memory and no host state, so the plan is the arithmetic
+//! itself, div0 extremes and wrapping minimum included; the
+//! long divmod remainder lands in r2/r3
+//! ([`FastPlan::ret_r2_r3`]), the one form writing past r1.
+//! The div0 hooks write nothing at all: the value the
+//! division yields is already in r0/r1, and the plan returns
+//! it unchanged. What the fast forms skip is only the
+//! dispatch wrapper's diagnostics, as every fast form does -
+//! but here that wrapper (host lock, timing, census, trace)
+//! was the whole cost of a division the guest makes in its
+//! inner loops.
+//!
 //! # Return-zero annotations
 //! The user markers and the validation toggle change nothing and
 //! write nothing; their handlers are a bare `ret(0)`, so the fast
@@ -330,6 +349,34 @@ pub enum FastImport {
     /// One `sceKernelAtomic<op><bits>` read-modify-write over
     /// the store at r0. See the module docs.
     Atomic { op: AtomicOp, bits: u8 },
+    /// One AEABI compiler helper: pure register arithmetic.
+    /// See the module docs.
+    Aeabi { op: AeabiOp },
+}
+
+/// Which AEABI helper a [`FastImport::Aeabi`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AeabiOp {
+    /// `__sce_aeabi_idiv0` / `__sce_aeabi_ldiv0`: return
+    /// r0/r1 unchanged.
+    Div0,
+    /// `__aeabi_idiv` / `__aeabi_uidiv`, and the `divmod`
+    /// forms whose remainder lands in r1.
+    Idiv { signed: bool, divmod: bool },
+    /// `__aeabi_ldivmod` / `__aeabi_uldivmod`: quotient in
+    /// r0/r1, remainder in r2/r3.
+    Ldivmod { signed: bool },
+    /// `__aeabi_lmul`: the wrapping 64-bit product.
+    Lmul,
+    /// `__aeabi_llsl` / `__aeabi_llsr` / `__aeabi_lasr`:
+    /// shift r0/r1 by the count in r2.
+    Lshift { left: bool, arithmetic: bool },
+    /// `__aeabi_lcmp` / `__aeabi_ulcmp`: -1, 0 or 1 in r0.
+    Lcmp { signed: bool },
+    /// `__aeabi_f2lz` / `f2ulz` / `d2lz` / `d2ulz`: the
+    /// float's bits (r0, or r0/r1 for double) truncated to
+    /// a 64-bit integer in r0/r1.
+    FloatToLong { double: bool, signed: bool },
 }
 
 /// Which texture field form a [`FastImport::TextureField`] is.
@@ -764,6 +811,38 @@ pub const FAST_IMPORTS: &[(u32, FastImport)] = &[
     (g::TEXTURE_GET_LOD_MIN, FastImport::TextureField { field: TextureField::GetLodMin }),
     (g::TEXTURE_SET_LOD_MIN, FastImport::TextureField { field: TextureField::SetLodMin }),
     (g::TEXTURE_VALIDATE, FastImport::TextureField { field: TextureField::Validate }),
+    // The AEABI compiler helpers, every spelling the dispatch
+    // routes to the same handlers (see the module docs).
+    (lk::AEABI_IDIV0, FastImport::Aeabi { op: AeabiOp::Div0 }),
+    (lk::AEABI_LDIV0, FastImport::Aeabi { op: AeabiOp::Div0 }),
+    (lk::AEABI_IDIV, FastImport::Aeabi { op: AeabiOp::Idiv { signed: true, divmod: false } }),
+    (lk::AEABI_IDIV_SYSMEM, FastImport::Aeabi { op: AeabiOp::Idiv { signed: true, divmod: false } }),
+    (lk::AEABI_IDIVMOD, FastImport::Aeabi { op: AeabiOp::Idiv { signed: true, divmod: true } }),
+    (lk::AEABI_IDIVMOD_SYSMEM, FastImport::Aeabi { op: AeabiOp::Idiv { signed: true, divmod: true } }),
+    (lk::AEABI_UIDIV, FastImport::Aeabi { op: AeabiOp::Idiv { signed: false, divmod: false } }),
+    (lk::AEABI_UIDIV_SYSMEM, FastImport::Aeabi { op: AeabiOp::Idiv { signed: false, divmod: false } }),
+    (lk::AEABI_UIDIVMOD, FastImport::Aeabi { op: AeabiOp::Idiv { signed: false, divmod: true } }),
+    (lk::AEABI_UIDIVMOD_SYSMEM, FastImport::Aeabi { op: AeabiOp::Idiv { signed: false, divmod: true } }),
+    (lk::AEABI_LDIVMOD, FastImport::Aeabi { op: AeabiOp::Ldivmod { signed: true } }),
+    (lk::AEABI_LDIVMOD_SYSMEM, FastImport::Aeabi { op: AeabiOp::Ldivmod { signed: true } }),
+    (lk::AEABI_ULDIVMOD, FastImport::Aeabi { op: AeabiOp::Ldivmod { signed: false } }),
+    (lk::AEABI_ULDIVMOD_SYSMEM, FastImport::Aeabi { op: AeabiOp::Ldivmod { signed: false } }),
+    (lk::AEABI_LMUL, FastImport::Aeabi { op: AeabiOp::Lmul }),
+    (lk::AEABI_LMUL_SYSMEM, FastImport::Aeabi { op: AeabiOp::Lmul }),
+    (lk::AEABI_LLSL, FastImport::Aeabi { op: AeabiOp::Lshift { left: true, arithmetic: false } }),
+    (lk::AEABI_LLSL_SYSMEM, FastImport::Aeabi { op: AeabiOp::Lshift { left: true, arithmetic: false } }),
+    (lk::AEABI_LLSR, FastImport::Aeabi { op: AeabiOp::Lshift { left: false, arithmetic: false } }),
+    (lk::AEABI_LLSR_SYSMEM, FastImport::Aeabi { op: AeabiOp::Lshift { left: false, arithmetic: false } }),
+    (lk::AEABI_LASR, FastImport::Aeabi { op: AeabiOp::Lshift { left: false, arithmetic: true } }),
+    (lk::AEABI_LASR_SYSMEM, FastImport::Aeabi { op: AeabiOp::Lshift { left: false, arithmetic: true } }),
+    (lk::AEABI_LCMP, FastImport::Aeabi { op: AeabiOp::Lcmp { signed: true } }),
+    (lk::AEABI_LCMP_SYSMEM, FastImport::Aeabi { op: AeabiOp::Lcmp { signed: true } }),
+    (lk::AEABI_ULCMP, FastImport::Aeabi { op: AeabiOp::Lcmp { signed: false } }),
+    (lk::AEABI_ULCMP_SYSMEM, FastImport::Aeabi { op: AeabiOp::Lcmp { signed: false } }),
+    (lk::AEABI_F2LZ, FastImport::Aeabi { op: AeabiOp::FloatToLong { double: false, signed: true } }),
+    (lk::AEABI_F2ULZ, FastImport::Aeabi { op: AeabiOp::FloatToLong { double: false, signed: false } }),
+    (lk::AEABI_D2LZ, FastImport::Aeabi { op: AeabiOp::FloatToLong { double: true, signed: true } }),
+    (lk::AEABI_D2ULZ, FastImport::Aeabi { op: AeabiOp::FloatToLong { double: true, signed: false } }),
 ];
 
 /// The fast form of `func_nid`, if it has one.
@@ -868,6 +947,9 @@ pub struct FastPlan {
     /// The r1 write, `Some` only where the handler writes r1 (the
     /// wide clock spellings); `None` leaves the caller's r1 alone.
     pub ret_hi: Option<u32>,
+    /// The r2/r3 writes, `Some` only for the AEABI long divmod
+    /// remainder; `None` leaves the caller's r2/r3 alone.
+    pub ret_r2_r3: Option<(u32, u32)>,
     /// The guard swap, executed before copies and writes.
     pub cas: Option<FastCas>,
     /// A best-effort swap after the writes (owner sentinel
@@ -1175,6 +1257,7 @@ fn plan_gated(
         copy_count: 0,
         ret: 0,
         ret_hi: None,
+        ret_r2_r3: None,
         cas: None,
         cas_after: None,
         recheck: None,
@@ -1229,6 +1312,115 @@ fn plan_gated(
             out.ret = tls_base?.wrapping_add(context * 4);
         }
         FastImport::ReturnZero => {}
+        FastImport::Aeabi { op } => {
+            // The handlers' arithmetic verbatim (see
+            // `crate::vita::libkernel`'s AEABI forms); the
+            // equivalence test dispatches both at the edges.
+            let pair = |lo: usize| u64::from(regs[lo]) | (u64::from(regs[lo + 1]) << 32);
+            let ret_pair = |out: &mut FastPlan, value: u64| {
+                out.ret = value as u32;
+                out.ret_hi = Some((value >> 32) as u32);
+            };
+            match op {
+                AeabiOp::Div0 => {
+                    out.ret = regs[0];
+                    out.ret_hi = Some(regs[1]);
+                }
+                AeabiOp::Idiv { signed, divmod } => {
+                    let (a, b) = (regs[0], regs[1]);
+                    let (quot, rem) = if signed {
+                        let (a, b) = (a as i32, b as i32);
+                        if b == 0 {
+                            let quot = match a.cmp(&0) {
+                                std::cmp::Ordering::Greater => i32::MAX,
+                                std::cmp::Ordering::Less => i32::MIN,
+                                std::cmp::Ordering::Equal => 0,
+                            };
+                            (quot as u32, a as u32)
+                        } else {
+                            (a.wrapping_div(b) as u32, a.wrapping_rem(b) as u32)
+                        }
+                    } else {
+                        match a.checked_div(b) {
+                            Some(quot) => (quot, a % b),
+                            None => (if a == 0 { 0 } else { u32::MAX }, a),
+                        }
+                    };
+                    out.ret = quot;
+                    if divmod {
+                        out.ret_hi = Some(rem);
+                    }
+                }
+                AeabiOp::Ldivmod { signed } => {
+                    let (a, b) = (pair(0), pair(2));
+                    let (quot, rem) = if signed {
+                        let (a, b) = (a as i64, b as i64);
+                        if b == 0 {
+                            let quot = match a.cmp(&0) {
+                                std::cmp::Ordering::Greater => i64::MAX,
+                                std::cmp::Ordering::Less => i64::MIN,
+                                std::cmp::Ordering::Equal => 0,
+                            };
+                            (quot as u64, a as u64)
+                        } else {
+                            (a.wrapping_div(b) as u64, a.wrapping_rem(b) as u64)
+                        }
+                    } else {
+                        match a.checked_div(b) {
+                            Some(quot) => (quot, a % b),
+                            None => (if a == 0 { 0 } else { u64::MAX }, a),
+                        }
+                    };
+                    ret_pair(&mut out, quot);
+                    out.ret_r2_r3 = Some((rem as u32, (rem >> 32) as u32));
+                }
+                AeabiOp::Lmul => {
+                    let product = pair(0).wrapping_mul(pair(2));
+                    ret_pair(&mut out, product);
+                }
+                AeabiOp::Lshift { left, arithmetic } => {
+                    let value = pair(0);
+                    let count = regs[2];
+                    let shifted = if count >= 64 {
+                        if arithmetic && (value as i64) < 0 {
+                            u64::MAX
+                        } else {
+                            0
+                        }
+                    } else if left {
+                        value << count
+                    } else if arithmetic {
+                        ((value as i64) >> count) as u64
+                    } else {
+                        value >> count
+                    };
+                    ret_pair(&mut out, shifted);
+                }
+                AeabiOp::Lcmp { signed } => {
+                    let (a, b) = (pair(0), pair(2));
+                    let ordering = if signed {
+                        (a as i64).cmp(&(b as i64))
+                    } else {
+                        a.cmp(&b)
+                    };
+                    out.ret = match ordering {
+                        std::cmp::Ordering::Less => u32::MAX,
+                        std::cmp::Ordering::Equal => 0,
+                        std::cmp::Ordering::Greater => 1,
+                    };
+                }
+                AeabiOp::FloatToLong { double, signed } => {
+                    let value = if double {
+                        let v = f64::from_bits(pair(0));
+                        if signed { v as i64 as u64 } else { v as u64 }
+                    } else {
+                        let v = f32::from_bits(regs[0]);
+                        if signed { v as i64 as u64 } else { v as u64 }
+                    };
+                    ret_pair(&mut out, value);
+                }
+            }
+        }
         FastImport::Texture { vertex } => {
             let adopted = adopted_context(gxm_context, context)?;
             let unit = regs[1];
@@ -2322,6 +2514,10 @@ mod tests {
         if let Some(hi) = plan.ret_hi {
             regs[1] = hi;
         }
+        if let Some((r2, r3)) = plan.ret_r2_r3 {
+            regs[2] = r2;
+            regs[3] = r3;
+        }
         let _ = vfp;
     }
 
@@ -2424,6 +2620,135 @@ mod tests {
             );
             assert_eq!(regs_a, regs_b, "registers differ for NID {nid:#010x}");
             assert_eq!(vfp_a, vfp_b, "VFP registers differ for NID {nid:#010x}");
+        }
+    }
+
+    /// The AEABI compiler helpers at their edges: div0, the
+    /// wrapping minimum, shift counts past the width, NaN and
+    /// saturating float conversions. Each is pure register
+    /// arithmetic, so each must plan, and the plan must land
+    /// exactly the handler's registers (r2/r3 included, where
+    /// the long divmod remainder lives).
+    #[test]
+    fn aeabi_helpers_plan_and_match_their_handlers() {
+        const NIDS: &[u32] = &[
+            lk::AEABI_IDIV0,
+            lk::AEABI_LDIV0,
+            lk::AEABI_IDIV,
+            lk::AEABI_IDIVMOD,
+            lk::AEABI_UIDIV,
+            lk::AEABI_UIDIVMOD,
+            lk::AEABI_LDIVMOD,
+            lk::AEABI_ULDIVMOD,
+            lk::AEABI_IDIV_SYSMEM,
+            lk::AEABI_IDIVMOD_SYSMEM,
+            lk::AEABI_UIDIV_SYSMEM,
+            lk::AEABI_UIDIVMOD_SYSMEM,
+            lk::AEABI_LDIVMOD_SYSMEM,
+            lk::AEABI_ULDIVMOD_SYSMEM,
+            lk::AEABI_LMUL,
+            lk::AEABI_LLSL,
+            lk::AEABI_LLSR,
+            lk::AEABI_LASR,
+            lk::AEABI_LCMP,
+            lk::AEABI_ULCMP,
+            lk::AEABI_LMUL_SYSMEM,
+            lk::AEABI_LLSL_SYSMEM,
+            lk::AEABI_LLSR_SYSMEM,
+            lk::AEABI_LASR_SYSMEM,
+            lk::AEABI_LCMP_SYSMEM,
+            lk::AEABI_ULCMP_SYSMEM,
+            lk::AEABI_F2LZ,
+            lk::AEABI_F2ULZ,
+            lk::AEABI_D2LZ,
+            lk::AEABI_D2ULZ,
+        ];
+        // (r0, r1, r2, r3): div0 both signs and zero, INT_MIN/-1,
+        // a shift count past 64, NaN and huge float bit patterns.
+        const EDGES: &[(u32, u32, u32, u32)] = &[
+            (0, 0, 0, 0),
+            (7, 0, 0, 0),
+            (0xffff_fff9, 0, 0, 0),
+            (0x8000_0000, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff),
+            (0x8000_0000, 0x8000_0000, 0, 0),
+            (0x7fc0_0000, 0x7ff8_0000, 65, 0),
+            (0xffff_ffff, 0x7fef_ffff, 63, 0),
+            (123_456_789, 987, 0x1111_1111, 0x2222_2222),
+        ];
+        for &nid in NIDS {
+            let spec = fast_import(nid)
+                .unwrap_or_else(|| panic!("AEABI NID {nid:#010x} has no fast form"));
+            for &(r0, r1, r2, r3) in EDGES {
+                let (mut regs_a, mut vfp_a, mut mem_a) = seeded();
+                let (mut regs_b, mut vfp_b, mut mem_b) = seeded();
+                for regs in [&mut regs_a, &mut regs_b] {
+                    regs[0] = r0;
+                    regs[1] = r1;
+                    regs[2] = r2;
+                    regs[3] = r3;
+                }
+                host_path(nid, &mut regs_a, &mut vfp_a, &mut mem_a);
+                fast_path(spec, &mut regs_b, &mut vfp_b, &mut mem_b);
+                assert_mem_eq(&mem_a, &mem_b, &format!("AEABI {nid:#010x} memory"));
+                assert_eq!(
+                    regs_a, regs_b,
+                    "AEABI {nid:#010x} registers for ({r0:#x}, {r1:#x}, {r2:#x}, {r3:#x})"
+                );
+                assert_eq!(vfp_a, vfp_b, "AEABI {nid:#010x} VFP registers");
+            }
+        }
+    }
+
+    /// Price one AEABI crossing: the host dispatch it used to
+    /// take against the fast plan that replaces it.
+    /// `cargo test --release -p vitars-core --lib aeabi_crossing_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn aeabi_crossing_bench() {
+        const ITERS: u32 = 200_000;
+        for nid in [lk::AEABI_IDIV, lk::AEABI_LDIVMOD, lk::AEABI_LMUL] {
+            let (mut regs, mut vfp, mut mem) = seeded();
+            regs[0] = 123_456_789;
+            regs[1] = 987;
+            regs[2] = 0x1111_1111;
+            regs[3] = 0x2222_2222;
+            // The crossing as the engine pays it: the host lock
+            // plus the dispatch wrapper (timing, census, trace)
+            // around the handler. The engine's publish and
+            // invalidation after it are not priced, so the old
+            // arm understates the crossing it replaces.
+            let env = std::sync::Mutex::new(crate::VitaEnv::with_default_world(
+                vec![(crate::nid::lib::SCE_GXM, nid)],
+                BASE,
+                0x80_0000,
+            ));
+            let started = std::time::Instant::now();
+            let mut acc = 0u32;
+            for i in 0..ITERS {
+                let mut r = regs;
+                r[0] = r[0].wrapping_add(i);
+                let mut host = env.lock().unwrap_or_else(|e| e.into_inner());
+                let mut slice = SliceMemory(&mut mem);
+                crate::ImportDispatch::dispatch(&mut *host, 0, &mut r, &mut vfp, &mut slice, BASE);
+                drop(host);
+                acc ^= r[0] ^ r[2];
+            }
+            let host = started.elapsed();
+            let spec = fast_import(nid).expect("AEABI form is fast");
+            let started = std::time::Instant::now();
+            for i in 0..ITERS {
+                let mut r = regs;
+                r[0] = r[0].wrapping_add(i);
+                fast_path(spec, &mut r, &mut vfp, &mut mem);
+                acc ^= r[0] ^ r[2];
+            }
+            let fast = started.elapsed();
+            println!(
+                "aeabi {nid:#010x}: host dispatch {host:?} ({:.0} ns/call), \
+                 fast plan {fast:?} ({:.0} ns/call), acc {acc:#x}",
+                host.as_nanos() as f64 / f64::from(ITERS),
+                fast.as_nanos() as f64 / f64::from(ITERS),
+            );
         }
     }
 
