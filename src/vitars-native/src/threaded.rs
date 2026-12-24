@@ -533,6 +533,16 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         self.inner.engine().stamp_handle()
     }
 
+    /// Guest memory lent to a geometry worker, with its
+    /// region base - see
+    /// `vitars_core::host_calls::run_geometry_worker`.
+    pub fn resolver_memory(&self) -> (vitars_dynarmic::engine::ResolverMemory, u32) {
+        (
+            self.inner.engine().resolver_memory(),
+            self.inner.engine().guest_region().0,
+        )
+    }
+
     /// Display frame boundaries (flips) observed so far.
     pub fn frames(&self) -> u64 {
         self.inner.frames()

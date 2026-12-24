@@ -25,6 +25,7 @@ pub(crate) const VBLANK_US: u64 = 1_000_000 / 60;
 /// period from wherever the guest happened to call over-waits by half a period on
 /// average and never phase-locks - see [`VitaState::vblank_park`].
 pub(super) fn wait_vblank_start_multi(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    st.geometry_sync_point(ctx);
     let vcount = ctx.arg(0);
     ctx.ret(0);
     if !st.is_preemptive() {
@@ -47,6 +48,7 @@ pub(super) fn wait_vblank_start_multi(ctx: &mut GuestCtx, st: &mut VitaState) ->
 /// a frame (see [`SvcOutcome::Flip`]), and letting a vblank wait advance the frame count
 /// runs the clock at the rate of the pacing loop rather than the rate of presentation.
 pub(super) fn wait_vblank_start(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    st.geometry_sync_point(ctx);
     ctx.ret(0);
     if !st.is_preemptive() {
         return SvcOutcome::Continue;
@@ -70,6 +72,7 @@ pub(super) fn wait_vblank_start(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOu
 /// decides whether the pointer changes mid-scan. See [`VitaState::set_display_sync`].
 /// Returns 0.
 pub(super) fn wait_set_frame_buf(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    st.geometry_sync_point(ctx);
     ctx.ret(0);
     if !st.is_preemptive() {
         return SvcOutcome::Continue;
@@ -129,6 +132,7 @@ pub(super) fn wait_set_frame_buf(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcO
 /// A `vcount` of 0 is a plain yield, exactly as in [`wait_vblank_start_multi`] - it asks
 /// for no wait, so it must not park a whole period, and it must not count a frame.
 pub(super) fn wait_set_frame_buf_multi(ctx: &mut GuestCtx, st: &mut VitaState) -> SvcOutcome {
+    st.geometry_sync_point(ctx);
     let vcount = ctx.arg(0);
     ctx.ret(0);
     if !st.is_preemptive() {

@@ -3056,6 +3056,7 @@ fn geometry_compute_leaves_live_scene_marks_and_declines_tex() {
 /// applied over empty geometry.
 #[test]
 fn failed_posted_job_recomputes_at_apply() {
+    let _guard = attach_none();
     let binding = stamp_binding();
     let mut mem = stamped_mem_with_geometry();
     let (mut st, _list) = state_with_kept_set(&mut mem, &binding);
@@ -3081,16 +3082,27 @@ fn failed_posted_job_recomputes_at_apply() {
 struct AttachGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
 
 fn attach_stamp_prover() -> AttachGuard {
+    let guard = attach_none();
+    set_stamp_prover_attached(true);
+    guard
+}
+
+/// The same lock with every attach flag off: a test whose
+/// scene must keep its descriptions cannot run beside a
+/// test that attaches a worker.
+fn attach_none() -> AttachGuard {
     static LOCK: Mutex<()> = Mutex::new(());
     let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     set_resolver_attached(false);
-    set_stamp_prover_attached(true);
+    set_geometry_worker_attached(false);
+    set_stamp_prover_attached(false);
     AttachGuard(guard)
 }
 
 impl Drop for AttachGuard {
     fn drop(&mut self) {
         set_stamp_prover_attached(false);
+        set_geometry_worker_attached(false);
         set_resolver_attached(false);
     }
 }
@@ -3312,6 +3324,73 @@ fn end_scene_queues_stamp_job_and_settle_reads_geometry() {
     assert_eq!((s.hits, s.misses, s.failed), (1, 0, 0));
     st.async_resolve.stop();
     worker.join().expect("stamp worker stops");
+}
+
+/// The geometry worker arm: a flip over a tex-free scene
+/// queues its geometry instead of reading it on the guest
+/// thread, the worker posts it, and the settle applies
+/// geometry and stamp-proven textures whole. A scene
+/// still carrying descriptions settles inline instead.
+#[test]
+fn flip_queues_tex_free_geometry_to_the_worker() {
+    let _guard = attach_stamp_prover();
+    set_geometry_worker_attached(true);
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    let stamp_handles = ResolverHandles {
+        post: st.async_resolve.clone(),
+        snaps: st.texture_snapshots.clone(),
+    };
+    let stamp_worker = std::thread::spawn(move || run_stamp_prover(stamp_handles, lent.handle(0)));
+    let geo_handles = ResolverHandles {
+        post: st.async_resolve.clone(),
+        snaps: st.texture_snapshots.clone(),
+    };
+    let mut worker_bytes = vec![0u8; 64 * PAGE];
+    worker_bytes[40 * PAGE..40 * PAGE + 6].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+    worker_bytes[41 * PAGE..41 * PAGE + 12].fill(7);
+    let geo_worker = std::thread::spawn(move || {
+        let mut worker_mem = SliceMemory(&mut worker_bytes);
+        run_geometry_worker(geo_handles, &mut worker_mem, 0)
+    });
+    end_scene_with_deferred_draw(&mut st, &binding);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_at_flip(&ctx);
+    }
+    assert!(st.pending_geometry.is_empty(), "flip took the geometry into a job");
+    assert_eq!(st.async_resolve.settle_stats().geometry_queued, 1);
+    st.async_resolve.wait_idle();
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.apply_posted_resolve(&ctx);
+    }
+    let scene = &st.capture.scenes[0];
+    assert_eq!(scene.deferred_id, 0);
+    assert!(Arc::ptr_eq(&scene.draws[0].textures, &list));
+    assert_eq!(&*scene.draws[0].indices, &[0, 0, 1, 0, 2, 0]);
+    assert_eq!(scene.draws[0].vertices.len(), 12);
+    st.async_resolve.stop();
+    stamp_worker.join().expect("stamp worker stops");
+    geo_worker.join().expect("geometry worker stops");
+
+    // Tex-carrying: no stamp prover took the descriptions,
+    // so the flip settles inline and queues nothing.
+    set_stamp_prover_attached(false);
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, _list) = state_with_kept_set(&mut mem, &binding);
+    end_scene_with_deferred_draw(&mut st, &binding);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_at_flip(&ctx);
+    }
+    assert_eq!(st.async_resolve.settle_stats().geometry_queued, 0);
+    assert_eq!(&*st.capture.scenes[0].draws[0].indices, &[0, 0, 1, 0, 2, 0]);
+    assert!(!st.capture.scenes[0].draws[0].textures.is_empty());
 }
 
 /// Backpressure at the cap: a whole frame's scenes queue for

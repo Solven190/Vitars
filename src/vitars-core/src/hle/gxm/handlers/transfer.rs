@@ -196,6 +196,7 @@ pub fn report_completed_early(addr: u32, w: u32, h: u32) {
 /// `int sceGxmDisplayQueueFinish(void)`: block until every display-queue entry submitted so
 /// far has had its callback run - see [`VitaState::display_queue_finish`].
 pub(in crate::vita) fn display_queue_finish(ctx: &mut GuestCtx, st: &mut VitaState) -> crate::SvcOutcome {
+    st.geometry_sync_point(ctx);
     ctx.ret(0);
     if st.display_queue_finish() {
         crate::SvcOutcome::Block

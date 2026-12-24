@@ -149,6 +149,15 @@ pub struct SettleStats {
     /// still carried deferred texture descriptions - see
     /// [`compute_geometry_job`].
     pub(super) geometry_declines: std::sync::atomic::AtomicU64,
+    /// Flip jobs queued to the geometry worker, and flips
+    /// that settled inline because the worker was behind.
+    pub(super) geometry_queued: std::sync::atomic::AtomicU64,
+    pub(super) geometry_backpressure: std::sync::atomic::AtomicU64,
+    /// Worker compute time and presenter wait for it: the
+    /// overlap proof. Compute near the old settle with
+    /// wait near it too means routing gained nothing.
+    pub(super) geometry_worker_us: std::sync::atomic::AtomicU64,
+    pub(super) geometry_present_wait_us: std::sync::atomic::AtomicU64,
 }
 
 /// One read of [`SettleStats`].
@@ -174,6 +183,10 @@ pub struct SettleStatsSnapshot {
     pub help_us: u64,
     pub stamp_left: u64,
     pub geometry_declines: u64,
+    pub geometry_queued: u64,
+    pub geometry_backpressure: u64,
+    pub geometry_worker_us: u64,
+    pub geometry_present_wait_us: u64,
 }
 
 impl SettleStats {
@@ -200,6 +213,10 @@ impl SettleStats {
             help_us: self.help_us.load(Relaxed),
             stamp_left: self.stamp_left.load(Relaxed),
             geometry_declines: self.geometry_declines.load(Relaxed),
+            geometry_queued: self.geometry_queued.load(Relaxed),
+            geometry_backpressure: self.geometry_backpressure.load(Relaxed),
+            geometry_worker_us: self.geometry_worker_us.load(Relaxed),
+            geometry_present_wait_us: self.geometry_present_wait_us.load(Relaxed),
         }
     }
 
@@ -219,7 +236,7 @@ impl SettleStatsSnapshot {
             }
         };
         format!(
-            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} | stamp hits {} misses {} backpressure {} failed {}",
+            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms | stamp hits {} misses {} backpressure {} failed {}",
             self.settles,
             if self.settles == 0 {
                 0.0
@@ -272,6 +289,10 @@ impl SettleStatsSnapshot {
                 self.stamp_left as f64 / self.settles as f64
             },
             self.geometry_declines,
+            self.geometry_queued,
+            self.geometry_backpressure,
+            per(self.geometry_worker_us),
+            per(self.geometry_present_wait_us),
             stamp.hits,
             stamp.misses,
             stamp.backpressure,
@@ -439,6 +460,16 @@ pub(super) struct AsyncResolveSlot {
     pub(super) done: Vec<ResolveJob>,
     /// Jobs a flip queued for the RESOLVER worker (see [`run_resolver`]) and it has not picked.
     pub(super) queue: std::collections::VecDeque<ResolveJob>,
+    /// Geometry-only flip jobs queued for the geometry
+    /// worker (see [`run_geometry_worker`]).
+    pub(super) geometry_queue: std::collections::VecDeque<ResolveJob>,
+    /// Scene ids the geometry worker has picked and not
+    /// yet posted: a stamp apply landing meanwhile keeps
+    /// the scene's deferred id for the geometry apply.
+    pub(super) geometry_proving: Vec<u64>,
+    /// Highest scene id ever queued to the geometry
+    /// worker: the boundary a present/sync wait scopes to.
+    pub(super) geometry_upto: u64,
     /// Stamp jobs queued at `sceGxmEndScene` and not yet picked
     /// by the stamp prover (see [`run_stamp_prover`]).
     pub(super) stamp_queue: std::collections::VecDeque<StampJob>,
@@ -462,6 +493,26 @@ impl AsyncResolve {
         while slot.in_flight > 0 || slot.stamp_in_flight > 0 {
             slot = self.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
         }
+    }
+
+    /// Block until every geometry job is posted and every
+    /// stamp job up to the last queued geometry boundary
+    /// is posted - the taken frame's work, not next
+    /// frame's stamp queue.
+    pub fn wait_geometry_applied(&self) {
+        let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        while slot.in_flight > 0
+            || slot.stamp_queue.iter().any(|j| j.id <= slot.geometry_upto)
+            || slot.stamp_proving.iter().any(|id| *id <= slot.geometry_upto)
+        {
+            slot = self.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// Charge one present head's wait for the geometry
+    /// worker - see [`SettleStats::geometry_worker_us`].
+    pub fn note_geometry_present_wait(&self, us: u64) {
+        SettleStats::note(&self.settle_stats.geometry_present_wait_us, us);
     }
 
     /// The stamp prover's counters so far.
@@ -572,6 +623,37 @@ pub fn set_stamp_prover_attached(on: bool) {
 
 pub(super) fn stamp_prover_attached() -> bool {
     STAMP_PROVER_ATTACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether a GEOMETRY WORKER is running
+/// [`run_geometry_worker`] - see
+/// [`set_geometry_worker_attached`]. Separate from both
+/// other flags: it reads geometry/windows only, never
+/// begins a scene, and a flip queues to it only when every
+/// pending scene is tex-free (descriptions already with
+/// the stamp prover), so its apply recompute can never
+/// begin a scene beside a recording guest.
+pub(super) static GEOMETRY_WORKER_ATTACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Tell the host a geometry worker is looping. Set only
+/// once the worker is up; clear before stopping it, so a
+/// flip after the clear settles inline. Ordering: a queued
+/// job is applied before the presenter takes its frame
+/// (the present head waits and applies) and every sync
+/// point waits for it through the settle, so guest bytes
+/// are final exactly where the inline settle made them
+/// final at those points - the read itself overlaps the
+/// next frame's recording, on the hardware's own
+/// flip-queues-the-frame terms, and every sync point a
+/// title could reuse buffers after settles the worker
+/// first (see `VitaState::geometry_sync_point`).
+pub fn set_geometry_worker_attached(on: bool) {
+    GEOMETRY_WORKER_ATTACHED.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn geometry_worker_attached() -> bool {
+    GEOMETRY_WORKER_ATTACHED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// `VITARS_FLIP_SETTLE_OVERLAP=0` - the arm back to the
@@ -774,6 +856,62 @@ pub fn run_stamp_prover(h: ResolverHandles, stamps: StampHandle) {
         slot.stamp_proving.retain(|id| *id != job.id);
         slot.stamp_done.push(job);
         slot.stamp_in_flight -= 1;
+        h.post.cv.notify_all();
+    }
+}
+
+/// THE GEOMETRY WORKER'S LOOP: read each queued flip's
+/// geometry/windows over lent guest memory, off every
+/// guest thread, and post it for the present head or the
+/// next sync settle to apply. Lock order is the stamp
+/// prover's: slot only to pop/post, released before the
+/// snapshot lock (held in chunks); the host lock is never
+/// taken, so a guest thread holding host -> {slot, snaps}
+/// queues and settles while this reads. A decline or
+/// panic posts `failed` and the apply recomputes inline.
+/// Returns when [`AsyncResolve::stop`] is called, posting
+/// queued jobs back failed first so no settle strands.
+/// Blocks; run it on a worker of its own.
+pub fn run_geometry_worker(h: ResolverHandles, mem: &mut dyn GuestMemory, base: u32) {
+    loop {
+        let job = {
+            let mut slot = h.post.slot.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if slot.stop {
+                    let drained: Vec<ResolveJob> = slot.geometry_queue.drain(..).collect();
+                    for mut job in drained {
+                        job.failed = true;
+                        slot.done.push(job);
+                        slot.in_flight -= 1;
+                    }
+                    h.post.cv.notify_all();
+                    return;
+                }
+                if let Some(j) = slot.geometry_queue.pop_front() {
+                    slot.geometry_proving
+                        .extend(j.scenes.iter().map(|rs| rs.id));
+                    break j;
+                }
+                slot = h.post.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let ids: Vec<u64> = job.scenes.iter().map(|rs| rs.id).collect();
+        let started = std::time::Instant::now();
+        compute_geometry_flip_resolve_job(
+            FlipResolveJob {
+                job,
+                post: h.post.clone(),
+                snaps: h.snaps.clone(),
+            },
+            mem,
+            base,
+        );
+        SettleStats::note(
+            &h.post.settle_stats.geometry_worker_us,
+            started.elapsed().as_micros() as u64,
+        );
+        let mut slot = h.post.slot.lock().unwrap_or_else(|e| e.into_inner());
+        slot.geometry_proving.retain(|id| !ids.contains(id));
         h.post.cv.notify_all();
     }
 }
@@ -1152,6 +1290,13 @@ pub(super) fn compute_geometry_job_chunked(
         job.failed = true;
         return false;
     }
+    // The inner compute mutates window bytes in place;
+    // keep every scene's original Arcs so a panic restore
+    // hands the apply recompute the windows as taken, not
+    // a torn partial read it would skip re-reading - in
+    // earlier scenes of the job as much as the panicking
+    // one.
+    let windows_orig: Vec<_> = job.scenes.iter().map(|rs| rs.windows.clone()).collect();
     for rs in job.scenes.iter_mut() {
         let n = rs.geo.len();
         let mut geo = std::mem::take(&mut rs.geo);
@@ -1187,12 +1332,12 @@ pub(super) fn compute_geometry_job_chunked(
                 let sc = part.scenes.pop().expect("one scene in, one out");
                 geo_back.extend(sc.geo);
                 geo_back.extend(geo);
-                win_back.extend(sc.windows);
-                win_back.extend(windows);
                 rs.geo = geo_back;
-                rs.windows = win_back;
                 rs.out.clear();
                 job.failed = true;
+                for (done, windows) in job.scenes.iter_mut().zip(windows_orig) {
+                    done.windows = windows;
+                }
                 return false;
             }
             let sc = part.scenes.pop().expect("one scene in, one out");
@@ -1220,6 +1365,7 @@ pub fn compute_geometry_flip_resolve_job(j: FlipResolveJob, mem: &mut dyn GuestM
     let mut vfp = [0u32; VFP_ARG_COUNT];
     let ctx = GuestCtx::new(&mut regs, &mut vfp, mem, base);
     let FlipResolveJob { mut job, post, snaps } = j;
+    let windows_orig: Vec<_> = job.scenes.iter().map(|rs| rs.windows.clone()).collect();
     let computed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _all = crate::perf::scope(crate::perf::Phase::DrawTotal);
         match resolve_chunk() {
@@ -1255,8 +1401,9 @@ pub fn compute_geometry_flip_resolve_job(j: FlipResolveJob, mem: &mut dyn GuestM
                 "geometry compute panicked; posting the job failed for the guest settle"
             );
             job.failed = true;
-            for rs in job.scenes.iter_mut() {
+            for (rs, windows) in job.scenes.iter_mut().zip(windows_orig) {
                 rs.out.clear();
+                rs.windows = windows;
             }
         }
     }
@@ -1819,11 +1966,12 @@ pub(super) fn async_flip_resolve() -> bool {
 /// it is a resolver nobody hands texture work to.
 pub fn deferral_report() -> String {
     format!(
-        "deferral: geometry {}, textures {} (resolver attached {}, stamp prover attached {}, flip resolve async {}, gxp live {}, fixed-function wanted {})",
+        "deferral: geometry {}, textures {} (resolver attached {}, stamp prover attached {}, geometry worker attached {}, flip resolve async {}, gxp live {}, fixed-function wanted {})",
         defer_geometry(),
         defer_textures(),
         resolver_attached(),
         stamp_prover_attached(),
+        geometry_worker_attached(),
         async_flip_resolve(),
         gxp_live_capture(),
         fixed_function_wanted()

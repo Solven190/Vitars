@@ -137,6 +137,10 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_FRAME_TOPUP",
     // Start the guest arena later by N bytes (host/state_kobjects.rs `galloc`): address-vs-timing A/B.
     "VITARS_GALLOC_SKEW",
+    // `1`: a geometry worker reads each flip's tex-free geometry
+    // off the guest thread on Android. Off by default until a
+    // phone A/B proves the overlap - see `spawn_geometry_worker`.
+    "VITARS_GEOMETRY_WORKER",
     // A drag begins only past this many panel units (`hle/input/gesture.rs`
     // `drag_slop`): the A/B for a
     // title whose taps stop landing while a drag recognizer is live.

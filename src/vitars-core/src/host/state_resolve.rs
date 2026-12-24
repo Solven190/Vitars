@@ -41,6 +41,63 @@ impl VitaState {
     /// that COULD make a rewrite safe (`sceGxmFinish`, a notification wait) still resolves
     /// everything first, through `resolve_deferred_geometry`.
     pub fn resolve_at_flip(&mut self, ctx: &GuestCtx) {
+        // A GEOMETRY worker is up and every pending scene is
+        // tex-free (its descriptions are with the stamp
+        // prover): queue the geometry read and let the guest
+        // record the next frame beside it. The present head
+        // waits and applies before taking the frame, and a
+        // sync point waits through the settle, so no byte is
+        // final later than the inline settle made it. A
+        // tex-carrying scene (stamp backpressure) settles
+        // inline whole: its apply recompute would begin a
+        // scene beside the recording guest. A worker two
+        // jobs behind declines the same way, counted.
+        if geometry_worker_attached() && !resolver_attached() && !self.pending_geometry.is_empty()
+        {
+            if self
+                .pending_geometry
+                .iter()
+                .any(|(_, geo)| geo.iter().any(|g| g.tex.is_some()))
+            {
+                SettleStats::note(&self.async_resolve.settle_stats.geometry_declines, 1);
+            } else {
+                // Queue under ONE slot hold, take included: a
+                // stop racing the flip either drains this job
+                // posted-failed or is seen here and the flip
+                // settles inline - never a job pushed into a
+                // dead queue. The take is cheap moves; the
+                // worker and stamp prover wait out the hold.
+                let post = self.async_resolve.clone();
+                let mut slot = post.slot.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.stop {
+                    drop(slot);
+                } else if slot.in_flight as usize + slot.done.len() >= 1 {
+                    drop(slot);
+                    SettleStats::note(
+                        &self.async_resolve.settle_stats.geometry_backpressure,
+                        1,
+                    );
+                } else {
+                    self.flip_resolve_upto = None;
+                    let job = self.take_resolve_job(u64::MAX);
+                    if !job.scenes.is_empty() {
+                        slot.geometry_upto = slot
+                            .geometry_upto
+                            .max(job.scenes.iter().map(|rs| rs.id).max().unwrap_or(0));
+                        slot.in_flight += 1;
+                        slot.geometry_queue.push_back(job);
+                        SettleStats::note(
+                            &self.async_resolve.settle_stats.geometry_queued,
+                            1,
+                        );
+                        post.cv.notify_all();
+                        return;
+                    }
+                    drop(slot);
+                    return;
+                }
+            }
+        }
         if !async_flip_resolve() {
             self.resolve_deferred_geometry(ctx);
             return;
@@ -69,6 +126,33 @@ impl VitaState {
         if !self.pending_geometry.is_empty() {
             self.flip_resolve_upto = Some(self.deferred_serial);
         }
+    }
+
+    /// A sync point after which a title may legally reuse
+    /// the flipped frame's buffers (display-queue finish,
+    /// vblank/set-framebuf latch, notification wait with
+    /// no carrier, wait-event): settle any geometry job
+    /// still reading before the caller returns, so the
+    /// reuse cannot race the worker. Pending geometry is
+    /// NOT read here - a vblank can precede the flip, and
+    /// reading then is the EndScene-too-early fault. No-op
+    /// without the geometry worker.
+    pub fn geometry_sync_point(&mut self, ctx: &GuestCtx) {
+        if !geometry_worker_attached() {
+            return;
+        }
+        let upto = {
+            let slot = self
+                .async_resolve
+                .slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.in_flight == 0 {
+                return;
+            }
+            slot.geometry_upto
+        };
+        self.settle_async_resolve_upto(ctx, upto);
     }
 
     /// A SYNC POINT'S RESOLVE, HANDED TO THE RESOLVER WORKER INSTEAD OF READ UNDER THE HOST
@@ -587,8 +671,23 @@ impl VitaState {
         // and that apply kept the scene's deferred id for this
         // job to find it by. Geometry already taken means this
         // was the last piece owed: clear the id here. Where the
-        // geometry is still pending, its apply clears it.
-        if !self.pending_geometry.iter().any(|(pid, _)| *pid == job.id) {
+        // geometry is still pending, its apply clears it. A
+        // geometry job queued to the worker or posted done
+        // still owes its apply the id, so it stays until then.
+        let geometry_owed = {
+            let slot = self
+                .async_resolve
+                .slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.geometry_queue
+                .iter()
+                .chain(slot.queue.iter())
+                .chain(slot.done.iter())
+                .any(|j| j.scenes.iter().any(|rs| rs.id == job.id))
+                || slot.geometry_proving.contains(&job.id)
+        };
+        if !geometry_owed && !self.pending_geometry.iter().any(|(pid, _)| *pid == job.id) {
             scene.deferred_id = 0;
         }
     }

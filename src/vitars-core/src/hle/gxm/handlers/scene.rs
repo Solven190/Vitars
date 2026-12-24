@@ -544,6 +544,7 @@ pub(in crate::vita) fn mid_scene_flush(ctx: &mut GuestCtx, st: &mut VitaState) {
 /// already hit here (34.3 million thread resumes to reach frame 3). Rescheduling costs
 /// nothing when the caller is alone and is the difference when it is not.
 pub(in crate::vita) fn wait_event(ctx: &mut GuestCtx, st: &mut VitaState) -> crate::SvcOutcome {
+    st.geometry_sync_point(ctx);
     ctx.ret(0);
     if st.is_preemptive() {
         crate::SvcOutcome::Reschedule
@@ -575,7 +576,10 @@ pub(in crate::vita) fn notification_wait(ctx: &mut GuestCtx, st: &mut VitaState)
         .rposition(|s| s.notifications.contains(&Some((address, value))));
     let blocked = match carrier {
         Some(i) if !st.capture.scenes[i].completed_early => complete_scenes_through(ctx, st, i + 1),
-        _ => false,
+        _ => {
+            st.geometry_sync_point(ctx);
+            false
+        }
     };
     if address != 0 && ctx.read_u32(address) != value {
         tracing::warn!(

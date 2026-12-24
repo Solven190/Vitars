@@ -111,6 +111,9 @@ struct BridgeState {
     /// the guest ends, so the process-wide attach flag never
     /// outlives its worker.
     stamp_worker: Option<StampWorker>,
+    /// The running title's geometry worker, when spawned
+    /// (`VITARS_GEOMETRY_WORKER=1`, off by default).
+    geometry_worker: Option<GeometryWorker>,
     save: Option<SaveStore>,
     /// The present state, idle or in flight on the present worker.
     /// Taken out whole for a present, so joining a job never holds
@@ -156,6 +159,7 @@ impl Default for BridgeState {
             audio_ring: shared_audio_ring().clone(),
             sched: None,
             stamp_worker: None,
+            geometry_worker: None,
             save: None,
             pipe: PresentPipe::new(),
             pipe_meta: None,
@@ -403,10 +407,81 @@ fn spawn_stamp_prover(sched: &ThreadedScheduler<VitaEnv>) -> Option<StampWorker>
     }
 }
 
-/// Stop the bridge's stamp prover, if one is running.
+/// One title's geometry worker: reads each flip's
+/// tex-free geometry over lent guest memory while the
+/// guest records the next frame. Shares the stamp
+/// prover's hand-off and stop; see
+/// `vitars_core::host_calls::run_geometry_worker`.
+struct GeometryWorker {
+    post: Arc<vitars_core::host_calls::AsyncResolve>,
+    join: std::thread::JoinHandle<()>,
+}
+
+/// Spawn the geometry worker beside the stamp prover,
+/// only under `VITARS_GEOMETRY_WORKER=1`: off by default
+/// until a phone A/B proves the overlap, because the
+/// read then races the guest's next-frame recording on
+/// the flip-queues-the-frame contract. Without the
+/// stamp prover textures are proven at the draw, scenes
+/// are tex-free, and flips still queue. Either way the
+/// log names the arm this title ran.
+fn spawn_geometry_worker(sched: &ThreadedScheduler<VitaEnv>) -> Option<GeometryWorker> {
+    if !vitars_platform::knobs::flag_or("VITARS_GEOMETRY_WORKER", false) {
+        tracing::info!(
+            target: "vitars::status",
+            "geometry worker off (VITARS_GEOMETRY_WORKER unset or 0); flip geometry read on the guest thread at settle"
+        );
+        return None;
+    }
+    let handles = sched.host().resolver_handles();
+    let post = handles.post();
+    let (mut mem, base) = sched.resolver_memory();
+    match std::thread::Builder::new()
+        .name("vitars-geometry".to_string())
+        .stack_size(4 * 1024 * 1024)
+        .spawn(move || vitars_core::host_calls::run_geometry_worker(handles, &mut mem, base))
+    {
+        Ok(join) => {
+            vitars_core::host_calls::set_geometry_worker_attached(true);
+            tracing::info!(
+                target: "vitars::status",
+                "geometry worker on (VITARS_GEOMETRY_WORKER=1); {}",
+                vitars_core::host_calls::deferral_report()
+            );
+            Some(GeometryWorker { post, join })
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "vitars::status",
+                "geometry worker spawn failed ({error}); flip geometry read on the guest thread at settle"
+            );
+            None
+        }
+    }
+}
+
+/// Stop the bridge's stamp prover and geometry worker, if
+/// running. Both attach flags go first, so no flip or
+/// scene queues to a leaving worker; the shared stop then
+/// posts queued jobs back failed for the inline settle.
 fn stop_stamp_worker(state: &mut BridgeState) {
+    vitars_core::host_calls::set_geometry_worker_attached(false);
+    let geometry = state.geometry_worker.take();
     if let Some(worker) = state.stamp_worker.take() {
         worker.stop();
+    } else if let Some(worker) = &geometry {
+        // No stamp prover to carry the shared stop; the
+        // geometry worker's own handle carries it, without
+        // locking the scheduler under the bridge lock.
+        worker.post.stop();
+    }
+    if let Some(worker) = geometry
+        && worker.join.join().is_err()
+    {
+        tracing::warn!(
+            target: "vitars::android",
+            "geometry worker panicked outside a compute"
+        );
     }
 }
 
@@ -469,6 +544,13 @@ fn apply_run_knobs(settings: &vitars_frontend::settings::Settings) {
     if !knobs.contains_key("VITARS_STAMP_PROVER") {
         let reset = pipeline_knob_reset(std::env::var("VITARS_STAMP_PROVER").ok());
         apply_knob("VITARS_STAMP_PROVER", &reset);
+    }
+    // Same reset for the geometry worker, whose default
+    // is off: an unnamed title gets the environment's
+    // value, else off - never a previous title's opt-in.
+    if !knobs.contains_key("VITARS_GEOMETRY_WORKER") {
+        let reset = std::env::var("VITARS_GEOMETRY_WORKER").unwrap_or_else(|_| "0".to_string());
+        apply_knob("VITARS_GEOMETRY_WORKER", &reset);
     }
 }
 
@@ -1068,6 +1150,7 @@ fn native_boot_inner(
     // reachable by a run: the attach flag and the worker come up
     // together, and no EndScene can queue before either.
     state.stamp_worker = spawn_stamp_prover(&sched);
+    state.geometry_worker = spawn_geometry_worker(&sched);
     state.sched = Some(Arc::new(Mutex::new(sched)));
     state.game_dir = game_dir;
     state.save_root = save_root;
@@ -1462,6 +1545,7 @@ fn native_run_frames(_max_frames: jlong, max_rounds: jlong) -> jint {
     }
     state.save = Some(save);
     state.stamp_worker = spawn_stamp_prover(&next);
+    state.geometry_worker = spawn_geometry_worker(&next);
     state.sched = Some(Arc::new(Mutex::new(next)));
     state.scaling = scaling;
     tracing::info!(target: "vitars::android", "sceAppMgrLoadExec booted {path}");
@@ -1511,6 +1595,20 @@ fn take_frame(
     oldest_only: bool,
 ) -> TakenFrame {
     let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
+    // A queued flip job must land before its frame is
+    // taken: wait for the geometry worker (and the stamp
+    // prover) and apply, guest stopped, before any scene
+    // leaves the capture. The overlap already happened -
+    // the guest recorded beside the read - so this wait
+    // is only for whatever the worker had not finished.
+    if vitars_core::host_calls::geometry_worker_attached() {
+        let handle = sched.host().async_resolve_handle();
+        let wait_started = Instant::now();
+        handle.wait_geometry_applied();
+        handle.note_geometry_present_wait(wait_started.elapsed().as_micros() as u64);
+        let (mut mem, base) = sched.resolver_memory();
+        sched.host().apply_posted_resolve(&mut mem, base);
+    }
     let mut host = sched.host();
     let display = host.state.display_size();
     // Present only a completed frame. The run slice returns on its
