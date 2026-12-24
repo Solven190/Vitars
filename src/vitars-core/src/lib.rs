@@ -99,7 +99,7 @@ pub use host_calls::{
 };
 pub use sched::{
     FiberEnd, GuestEngine, GuestThread, IdleStep, RunReport, SchedCore, Scheduler, Stop,
-    ThreadHandle, ThreadStep,
+    ThreadHandle, ThreadStep, WorkNotifier,
 };
 pub use timeline::{InputSegment, SharedTimeline, Timeline, TimelineWorld};
 pub use world::{

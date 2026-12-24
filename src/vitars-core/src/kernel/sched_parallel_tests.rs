@@ -126,11 +126,22 @@ fn rendezvous_step(
 }
 
 fn wait_flag(flag: &AtomicBool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    assert!(wait_flag_within(flag, Duration::from_secs(10)), "flag never set");
+}
+
+/// Like [`wait_flag`], but the caller decides what a timeout
+/// means: a producer that queued scheduler work mid-resume turns
+/// it into its trap verdict, so a coordinator that only drains
+/// on completions fails the test instead of hanging it.
+fn wait_flag_within(flag: &AtomicBool, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
     while !flag.load(Ordering::SeqCst) {
-        assert!(Instant::now() < deadline, "flag never set");
+        if Instant::now() >= deadline {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(1));
     }
+    true
 }
 
 fn wait_flag_step(flag: Arc<AtomicBool>) -> Box<dyn FnMut() -> ThreadStep + Send> {
@@ -182,9 +193,11 @@ struct ParHost {
     terminations: Vec<i32>,
     spawns: Vec<Reentry>,
     frames_seen: Vec<u64>,
-    /// Set when the coordinator drains or folds a flip, so a peer
-    /// script can wait until its step will be collected past that
-    /// point (see [`wait_flag_then`]).
+    /// Set when a coordinator drain actually takes queued work,
+    /// or folds a flip, so a peer script can wait until its step
+    /// will be collected past that point (see [`wait_flag_then`]).
+    /// An empty drain - the loop-entry one included - sets
+    /// nothing: no work was asked for yet.
     signal: Option<Arc<AtomicBool>>,
     /// Live priorities by thid, as the host's records hold
     /// them after a guest priority change.
@@ -193,6 +206,45 @@ struct ParHost {
     /// CPU id each thread was last picked on, shared so a
     /// scripted resume can read its own assignment.
     cpus: Arc<StdMutex<std::collections::HashMap<i32, u32>>>,
+    /// The coordinator's work notifier while the parallel loop
+    /// is live, as the real host holds it.
+    notifier: Option<WorkNotifier>,
+}
+
+impl ParHost {
+    /// Queue a wake the way a dispatch does, then notify the
+    /// coordinator as the real host does at dispatch end.
+    fn queue_wake(&mut self, thid: i32) {
+        self.wakes.push_back(vec![thid]);
+        self.notify_work();
+    }
+
+    /// Queue a spawn the way a dispatch does; see [`Self::queue_wake`].
+    fn queue_spawn(&mut self, reentry: Reentry) {
+        self.spawns.push(reentry);
+        self.notify_work();
+    }
+
+    /// Queue a termination the way a dispatch does; see
+    /// [`Self::queue_wake`].
+    fn queue_termination(&mut self, thid: i32) {
+        self.terminations.push(thid);
+        self.notify_work();
+    }
+
+    fn notify_work(&self) {
+        if let Some(notifier) = &self.notifier
+            && self.scheduler_work_pending()
+        {
+            notifier.notify();
+        }
+    }
+
+    fn signal_drain(&self) {
+        if let Some(signal) = &self.signal {
+            signal.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl ImportDispatch for ParHost {
@@ -216,16 +268,33 @@ impl ImportDispatch for ParHost {
         self.cpus.lock().unwrap().insert(thid, cpu_id);
     }
     fn take_wakes(&mut self) -> Vec<i32> {
-        if let Some(signal) = &self.signal {
-            signal.store(true, Ordering::SeqCst);
+        let wakes = self.wakes.pop_front().unwrap_or_default();
+        if !wakes.is_empty() {
+            self.signal_drain();
         }
-        self.wakes.pop_front().unwrap_or_default()
+        wakes
     }
     fn take_terminations(&mut self) -> Vec<i32> {
-        std::mem::take(&mut self.terminations)
+        let terminations = std::mem::take(&mut self.terminations);
+        if !terminations.is_empty() {
+            self.signal_drain();
+        }
+        terminations
     }
     fn take_spawns(&mut self) -> Vec<Reentry> {
-        std::mem::take(&mut self.spawns)
+        let spawns = std::mem::take(&mut self.spawns);
+        if !spawns.is_empty() {
+            self.signal_drain();
+        }
+        spawns
+    }
+    fn scheduler_work_pending(&self) -> bool {
+        self.wakes.iter().any(|batch| !batch.is_empty())
+            || !self.spawns.is_empty()
+            || !self.terminations.is_empty()
+    }
+    fn set_work_notifier(&mut self, notifier: Option<WorkNotifier>) {
+        self.notifier = notifier;
     }
     fn on_frame_boundary(&mut self, frame: u64) {
         if let Some(signal) = &self.signal {
@@ -276,14 +345,41 @@ fn two_resumes_overlap_and_both_finish() {
 
 #[test]
 fn block_wake_spawn_and_flip_fold_while_a_peer_runs() {
-    // Main blocks, flips, finishes. The host wakes it and spawns a
-    // second worker at the first drain; the first worker burns
-    // quanta throughout. One frame is requested first: the loop must
-    // stop at the flip, collect the peer, and resume cleanly after.
+    // Main blocks, flips, finishes. Work queued before the loop -
+    // a wake for main and a second worker's spawn - applies at the
+    // entry drain; the first worker burns quanta throughout. One
+    // frame is requested first: the loop must stop at the flip,
+    // collect the peer, and resume cleanly after.
+    let host = Arc::new(Mutex::new(ParHost {
+        // The entry drain banks this wake as a token main's block
+        // consumes.
+        wakes: vec![vec![0x40]].into(),
+        spawns: vec![Reentry {
+            entry: 0x1000,
+            arg_len: 0,
+            arg_ptr: 0,
+            r2: 0,
+            r3: 0,
+            stack_top: 0x8000,
+            thid: 0x42,
+            priority: 0x60,
+        }],
+        ..ParHost::default()
+    }));
+    let main_host = host.clone();
     let (main, _, _) = par_thread(
         0x40,
         0x40,
-        vec![step(Stop::Blocked), step(Stop::Flip), finish(7)],
+        vec![
+            step(Stop::Blocked),
+            // Queue the flip park's wake before flipping: it banks
+            // as a token the park consumes, in any interleaving.
+            Box::new(move || {
+                main_host.lock().unwrap().queue_wake(0x40);
+                ThreadStep::Suspended(Stop::Flip)
+            }),
+            finish(7),
+        ],
     );
     let (worker, _, _) = par_thread(
         0x41,
@@ -296,24 +392,16 @@ fn block_wake_spawn_and_flip_fold_while_a_peer_runs() {
         ],
     );
     let (spawned, spawned_resumes, _) = par_thread(0x42, 0x60, vec![finish(0)]);
-    let host = ParHost {
-        // Wake main from its block at the first drain, and from
-        // the flip park at a later one (the real host's timed
-        // vblank waiter delivers the second).
-        wakes: vec![vec![0x40], vec![0x40]].into(),
-        spawns: vec![Reentry {
-            entry: 0x1000,
-            arg_len: 0,
-            arg_ptr: 0,
-            r2: 0,
-            r3: 0,
-            stack_top: 0x8000,
-            thid: 0x42,
-            priority: 0x60,
-        }],
-        ..ParHost::default()
+    let engine = ParEngine {
+        prepared: vec![spawned].into(),
+        mirror: None,
     };
-    let (mut sched, host) = scheduler(main, vec![worker], vec![spawned], host);
+    let mut sched = Scheduler::new(engine, host.clone(), main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(worker, ThreadState::Runnable));
     assert_eq!(
         sched.run_frames_parallel(1, MAX_ROUNDS, 3, || false),
         RunReport::FramesReached(1)
@@ -355,29 +443,37 @@ fn a_process_halt_collects_the_peer_in_flight() {
 
 #[test]
 fn a_termination_asked_mid_resume_applies_when_the_step_returns() {
+    let host = Arc::new(Mutex::new(ParHost::default()));
     let flag = Arc::new(AtomicBool::new(false));
     let set = flag.clone();
+    let main_host = host.clone();
     let (main, _, _) = par_thread(
         0x40,
         0x40,
         vec![
             Box::new(move || {
+                main_host.lock().unwrap().queue_termination(0x41);
                 set.store(true, Ordering::SeqCst);
                 ThreadStep::Suspended(Stop::Quantum)
             }),
             finish(3),
         ],
     );
-    // The worker is mid-resume (waiting on the flag) when the drain
-    // after main's quantum asks to terminate it. It must not be
-    // resumed again after its step returns.
+    // The worker is mid-resume (waiting on the flag) when main's
+    // dispatch asks to terminate it. It must not be resumed again
+    // after its step returns.
     let (worker, worker_resumes, worker_released) =
         par_thread(0x41, 0x40, vec![wait_flag_step(flag), finish(99)]);
-    let host = ParHost {
-        terminations: vec![0x41],
-        ..ParHost::default()
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
     };
-    let (mut sched, _host) = scheduler(main, vec![worker], Vec::new(), host);
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(worker, ThreadState::Runnable));
     assert_eq!(
         sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
         RunReport::Finished(3)
@@ -483,16 +579,32 @@ fn a_trap_collected_past_a_flip_is_the_verdict() {
     assert!(worker_released.load(Ordering::SeqCst));
 }
 
-/// Main burns a quantum; the peer halts the process, but only
-/// after the coordinator has folded main and drained - so the
-/// halt is collected past whichever soft stop the caller armed
-/// (the round budget, or an interrupt the drain itself trips).
+/// Main queues a wake and burns a quantum; the peer halts the
+/// process, but only after a coordinator drain has taken that
+/// wake - so the halt is collected past whichever soft stop the
+/// caller armed (the round budget, or an interrupt the drain
+/// itself trips).
 fn halt_collected_past_a_soft_stop(
     max_rounds: u64,
     interrupt_on_drain: bool,
 ) -> (RunReport, (usize, usize)) {
     let signal = Arc::new(AtomicBool::new(false));
-    let (main, _, _) = par_thread(0x40, 0x40, vec![step(Stop::Quantum), finish(3)]);
+    let host = Arc::new(Mutex::new(ParHost {
+        signal: Some(signal.clone()),
+        ..ParHost::default()
+    }));
+    let main_host = host.clone();
+    let (main, _, _) = par_thread(
+        0x40,
+        0x40,
+        vec![
+            Box::new(move || {
+                main_host.lock().unwrap().queue_wake(0x41);
+                ThreadStep::Suspended(Stop::Quantum)
+            }),
+            finish(3),
+        ],
+    );
     let (worker, _, _) = par_thread(
         0x41,
         0x40,
@@ -501,11 +613,16 @@ fn halt_collected_past_a_soft_stop(
             ThreadStep::Finished(FiberEnd::ProcessHalt(9)),
         )],
     );
-    let host = ParHost {
-        signal: Some(signal.clone()),
-        ..ParHost::default()
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
     };
-    let (mut sched, _host) = scheduler(main, vec![worker], Vec::new(), host);
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(worker, ThreadState::Runnable));
     let interrupt = if interrupt_on_drain {
         signal
     } else {
@@ -536,27 +653,46 @@ fn a_halt_collected_past_an_interrupt_is_the_verdict() {
 
 #[test]
 fn a_trap_drops_its_deferred_termination() {
-    // The drain after main's quantum asks to terminate the worker
-    // mid-resume, so the termination defers; the worker then traps
-    // on its own. The trap is the verdict, the slot retires, and
-    // the deferred entry must not survive against a later thread
-    // that reuses the id.
+    // Main's dispatch asks to terminate the worker mid-resume, so
+    // the termination defers; the worker then traps on its own.
+    // The trap is the verdict, the slot retires, and the deferred
+    // entry must not survive against a later thread that reuses
+    // the id.
     let signal = Arc::new(AtomicBool::new(false));
-    let (main, _, _) = par_thread(0x40, 0x40, vec![step(Stop::Quantum), finish(3)]);
+    let host = Arc::new(Mutex::new(ParHost {
+        signal: Some(signal.clone()),
+        ..ParHost::default()
+    }));
+    let main_host = host.clone();
+    let (main, _, _) = par_thread(
+        0x40,
+        0x40,
+        vec![
+            Box::new(move || {
+                main_host.lock().unwrap().queue_termination(0x41);
+                ThreadStep::Suspended(Stop::Quantum)
+            }),
+            finish(3),
+        ],
+    );
     let (worker, _, worker_released) = par_thread(
         0x41,
         0x40,
         vec![wait_flag_then(
-            signal.clone(),
+            signal,
             ThreadStep::Finished(FiberEnd::Error("deferred trap".into())),
         )],
     );
-    let host = ParHost {
-        terminations: vec![0x41],
-        signal: Some(signal),
-        ..ParHost::default()
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
     };
-    let (mut sched, _host) = scheduler(main, vec![worker], Vec::new(), host);
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(worker, ThreadState::Runnable));
     let report = sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false);
     assert!(
         matches!(&report, RunReport::Error(m) if m.contains("deferred trap")),
@@ -782,12 +918,24 @@ fn a_flip_stops_a_peer_mid_resume_instead_of_waiting_out_its_quantum() {
 
 #[test]
 fn a_termination_asked_mid_resume_stops_the_peer() {
-    // The drain after main's quantum asks to terminate the peer
-    // mid-resume, so the termination defers until its step returns.
-    // The coordinator stops that resume instead of letting a thread
+    // Main's dispatch asks to terminate the peer mid-resume, so
+    // the termination defers until its step returns. The
+    // coordinator stops that resume instead of letting a thread
     // the guest already ended run out its quantum, and the deferred
     // termination then applies to the returned step.
-    let (main, _, _) = par_thread(0x40, 0x40, vec![step(Stop::Quantum), finish(7)]);
+    let host = Arc::new(Mutex::new(ParHost::default()));
+    let main_host = host.clone();
+    let (main, _, _) = par_thread(
+        0x40,
+        0x40,
+        vec![
+            Box::new(move || {
+                main_host.lock().unwrap().queue_termination(0x41);
+                ThreadStep::Suspended(Stop::Quantum)
+            }),
+            finish(7),
+        ],
+    );
     let (mut worker, _, worker_released) = par_thread(0x41, 0x40, Vec::new());
     let stopped = worker.stopped.clone();
     worker.script = vec![
@@ -806,15 +954,310 @@ fn a_termination_asked_mid_resume_stops_the_peer() {
         finish(0),
     ]
     .into();
-    let host = ParHost {
-        terminations: vec![0x41],
-        ..ParHost::default()
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
     };
-    let (mut sched, _host) = scheduler(main, vec![worker], Vec::new(), host);
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(worker, ThreadState::Runnable));
     assert_eq!(
         sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
         RunReport::Finished(7)
     );
     assert!(worker_released.load(Ordering::SeqCst), "peer terminated");
     assert_eq!(sched.thread_census(), (0, 2));
+}
+
+/// A wake queued by a dispatch mid-resume starts the consumer on
+/// the idle core while the producer is still in its resume: the
+/// producer queues the wake, then waits for the consumer to have
+/// run before it returns. A coordinator that only drains on
+/// completions cannot start the consumer until the producer
+/// returns, so the producer's wait times out into its trap
+/// verdict and this fails instead of hanging.
+#[test]
+fn a_wake_queued_mid_resume_starts_the_consumer_on_the_idle_core() {
+    let host = Arc::new(Mutex::new(ParHost::default()));
+    let consumer_ran = Arc::new(AtomicBool::new(false));
+    let producer_host = host.clone();
+    let producer_wait = consumer_ran.clone();
+    let (main, _, _) = par_thread(
+        0x40,
+        0x40,
+        vec![Box::new(move || {
+            producer_host.lock().unwrap().queue_wake(0x41);
+            if wait_flag_within(&producer_wait, Duration::from_secs(5)) {
+                ThreadStep::Finished(FiberEnd::Returned(7))
+            } else {
+                ThreadStep::Finished(FiberEnd::Error(
+                    "consumer never started beside the producer".into(),
+                ))
+            }
+        })],
+    );
+    let consumer_set = consumer_ran.clone();
+    let (consumer, consumer_resumes, _) = par_thread(
+        0x41,
+        0x40,
+        vec![Box::new(move || {
+            consumer_set.store(true, Ordering::SeqCst);
+            ThreadStep::Finished(FiberEnd::Returned(0))
+        })],
+    );
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
+    };
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(consumer, ThreadState::Blocked));
+    assert_eq!(
+        sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
+        RunReport::Finished(7),
+        "the consumer ran while the producer was still in its resume"
+    );
+    assert_eq!(consumer_resumes.load(Ordering::SeqCst), 1);
+    assert_eq!(sched.thread_census(), (0, 2));
+}
+
+/// The spawn half of the same shape: a thread created by a
+/// dispatch mid-resume starts on the idle core before the
+/// creator's resume ends.
+#[test]
+fn a_spawn_queued_mid_resume_starts_on_the_idle_core() {
+    let host = Arc::new(Mutex::new(ParHost::default()));
+    let spawned_ran = Arc::new(AtomicBool::new(false));
+    let producer_host = host.clone();
+    let producer_wait = spawned_ran.clone();
+    let (main, _, _) = par_thread(
+        0x40,
+        0x40,
+        vec![Box::new(move || {
+            producer_host.lock().unwrap().queue_spawn(Reentry {
+                entry: 0x1000,
+                arg_len: 0,
+                arg_ptr: 0,
+                r2: 0,
+                r3: 0,
+                stack_top: 0x8000,
+                thid: 0x41,
+                priority: 0x40,
+            });
+            if wait_flag_within(&producer_wait, Duration::from_secs(5)) {
+                ThreadStep::Finished(FiberEnd::Returned(7))
+            } else {
+                ThreadStep::Finished(FiberEnd::Error(
+                    "spawned thread never started beside its creator".into(),
+                ))
+            }
+        })],
+    );
+    let spawned_set = spawned_ran.clone();
+    let (spawned, spawned_resumes, _) = par_thread(
+        0x41,
+        0x40,
+        vec![Box::new(move || {
+            spawned_set.store(true, Ordering::SeqCst);
+            ThreadStep::Finished(FiberEnd::Returned(0))
+        })],
+    );
+    let engine = ParEngine {
+        prepared: vec![spawned].into(),
+        mirror: None,
+    };
+    let mut sched = Scheduler::new(engine, host, main);
+    assert_eq!(
+        sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
+        RunReport::Finished(7),
+        "the spawned thread ran while its creator was still in its resume"
+    );
+    assert_eq!(spawned_resumes.load(Ordering::SeqCst), 1);
+    assert_eq!(sched.thread_census(), (0, 2));
+}
+
+/// A termination queued mid-resume drains beside the producer,
+/// defers against the peer's live resume, and stops that resume
+/// through the same stopper a fold's drain uses: the producer
+/// waits for the peer's stopped step to return before it ends,
+/// which a completions-only coordinator cannot arrange.
+#[test]
+fn a_termination_queued_mid_resume_stops_the_peer() {
+    let host = Arc::new(Mutex::new(ParHost::default()));
+    let peer_returned = Arc::new(AtomicBool::new(false));
+    let producer_host = host.clone();
+    let producer_wait = peer_returned.clone();
+    let (main, _, _) = par_thread(
+        0x40,
+        0x40,
+        vec![Box::new(move || {
+            producer_host.lock().unwrap().queue_termination(0x41);
+            if wait_flag_within(&producer_wait, Duration::from_secs(5)) {
+                ThreadStep::Finished(FiberEnd::Returned(7))
+            } else {
+                ThreadStep::Finished(FiberEnd::Error(
+                    "terminated peer was never stopped".into(),
+                ))
+            }
+        })],
+    );
+    let (mut peer, peer_resumes, peer_released) = par_thread(0x41, 0x40, Vec::new());
+    let stopped = peer.stopped.clone();
+    let peer_set = peer_returned.clone();
+    peer.script = vec![
+        Box::new(move || {
+            if !wait_flag_within(&stopped, Duration::from_secs(10)) {
+                return ThreadStep::Finished(FiberEnd::Error(
+                    "peer was never stopped".into(),
+                ));
+            }
+            peer_set.store(true, Ordering::SeqCst);
+            ThreadStep::Suspended(Stop::Quantum)
+        }) as Box<dyn FnMut() -> ThreadStep + Send>,
+        finish(99),
+    ]
+    .into();
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
+    };
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(peer, ThreadState::Runnable));
+    assert_eq!(
+        sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
+        RunReport::Finished(7)
+    );
+    assert_eq!(peer_resumes.load(Ordering::SeqCst), 1, "peer not resumed again");
+    assert!(peer_released.load(Ordering::SeqCst), "peer terminated");
+    assert_eq!(sched.thread_census(), (0, 2));
+}
+
+/// Signal-then-spin handoffs, local and synthetic: the producer
+/// queues a wake for the blocked consumer, then spins for the
+/// consumer's done counter, giving up its quantum after 1 ms
+/// (about one production quantum of guest time) if the consumer
+/// has not run. Between handoffs the producer spins 100 us of
+/// guest work, so the consumer is fully parked before the next
+/// signal either way. With mid-resume drains the consumer starts
+/// on the idle core during the producer's spin; without them
+/// every handoff costs the producer's whole 1 ms spin first.
+/// Exact counts either way.
+#[test]
+#[ignore = "bench: run with --ignored --nocapture"]
+fn bench_signal_then_spin_handoffs() {
+    const ROUNDS: u64 = 1000;
+    let host = Arc::new(Mutex::new(ParHost::default()));
+    let signals = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicU64::new(0));
+    // Producer state shared across its script entries: without
+    // mid-resume drains each handoff ends the resume, with them
+    // one resume loops through every round.
+    let producer_state = Arc::new(StdMutex::new((0u64, 0u64)));
+    let make_producer_step = {
+        let host = host.clone();
+        let signals = signals.clone();
+        let done = done.clone();
+        let state = producer_state.clone();
+        move || {
+            let producer_host = host.clone();
+            let producer_signals = signals.clone();
+            let producer_done = done.clone();
+            let state = state.clone();
+            Box::new(move || {
+                let (mut round, mut signalled) = *state.lock().unwrap();
+                let step = 'producer: loop {
+                    if signalled > 0 && producer_done.load(Ordering::SeqCst) < signalled {
+                        // Ack still owed from a signal whose spin spent the
+                        // quantum: wait beside the consumer's resume.
+                        let deadline = Instant::now() + Duration::from_millis(1);
+                        while producer_done.load(Ordering::SeqCst) < signalled {
+                            if Instant::now() >= deadline {
+                                break 'producer ThreadStep::Suspended(Stop::Quantum);
+                            }
+                            std::hint::spin_loop();
+                        }
+                    }
+                    if signalled > 0 {
+                        // Guest work between handoffs; also lets the
+                        // consumer's block fold before the next signal.
+                        let until = Instant::now() + Duration::from_micros(100);
+                        while Instant::now() < until {
+                            std::hint::spin_loop();
+                        }
+                        signalled = 0;
+                    }
+                    if round >= ROUNDS {
+                        break 'producer ThreadStep::Finished(FiberEnd::Returned(7));
+                    }
+                    round += 1;
+                    signalled = round;
+                    producer_signals.store(round, Ordering::SeqCst);
+                    producer_host.lock().unwrap().queue_wake(0x41);
+                    let deadline = Instant::now() + Duration::from_millis(1);
+                    while producer_done.load(Ordering::SeqCst) < round {
+                        if Instant::now() >= deadline {
+                            break 'producer ThreadStep::Suspended(Stop::Quantum);
+                        }
+                        std::hint::spin_loop();
+                    }
+                };
+                *state.lock().unwrap() = (round, signalled);
+                step
+            }) as Box<dyn FnMut() -> ThreadStep + Send>
+        }
+    };
+    let producer_script: Vec<Box<dyn FnMut() -> ThreadStep + Send>> =
+        (0..=ROUNDS + 2).map(|_| make_producer_step()).collect();
+    let (main, _, _) = par_thread(0x40, 0x40, producer_script);
+    let consumer_script: Vec<Box<dyn FnMut() -> ThreadStep + Send>> = (1..=ROUNDS)
+        .map(|round| {
+            let signals = signals.clone();
+            let done = done.clone();
+            Box::new(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while signals.load(Ordering::SeqCst) < round {
+                    assert!(Instant::now() < deadline, "signal never arrived");
+                    std::hint::spin_loop();
+                }
+                done.store(round, Ordering::SeqCst);
+                if round == ROUNDS {
+                    ThreadStep::Finished(FiberEnd::Returned(0))
+                } else {
+                    ThreadStep::Suspended(Stop::Blocked)
+                }
+            }) as Box<dyn FnMut() -> ThreadStep + Send>
+        })
+        .collect();
+    let (consumer, consumer_resumes, _) = par_thread(0x41, 0x40, consumer_script);
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
+    };
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(consumer, ThreadState::Blocked));
+    let started = Instant::now();
+    let report = sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false);
+    let wall = started.elapsed();
+    assert_eq!(report, RunReport::Finished(7));
+    assert_eq!(done.load(Ordering::SeqCst), ROUNDS);
+    assert_eq!(consumer_resumes.load(Ordering::SeqCst), ROUNDS);
+    println!(
+        "signal-then-spin: {ROUNDS} handoffs in {wall:?} ({:.0} handoffs/sec, {:.1} us/handoff)",
+        ROUNDS as f64 / wall.as_secs_f64(),
+        wall.as_secs_f64() * 1e6 / ROUNDS as f64,
+    );
 }

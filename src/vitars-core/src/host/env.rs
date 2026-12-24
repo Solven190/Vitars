@@ -48,6 +48,10 @@ pub struct VitaEnv {
     /// The dispatch wrapper's diagnostic gates, resolved once on the
     /// first dispatch (see [`DispatchGates`]); `None` until then.
     gates: Option<DispatchGates>,
+    /// The parallel coordinator's work notifier, installed only
+    /// while the parallel loop is live (`None` on the baton, which
+    /// pays one `Option` check per dispatch and never notifies).
+    work_notifier: Option<crate::sched::WorkNotifier>,
 }
 
 /// The knob-gated diagnostics the dispatch wrapper checks on every host
@@ -164,6 +168,7 @@ impl VitaEnv {
             state: VitaState::new(base, mem_bytes, world),
             nid_digest: NidDigest::default(),
             gates: None,
+            work_notifier: None,
         }
     }
 
@@ -634,6 +639,25 @@ pub trait ImportDispatch {
     /// The default has no such cache.
     fn note_parallel_resumes(&mut self, _live: bool) {}
 
+    /// Whether scheduler work is queued for the next drain: a wake,
+    /// a spawn, a termination or a stat write a dispatch pushed.
+    /// The parallel loop's host checks this at the end of a
+    /// dispatch and notifies the coordinator, which drains beside
+    /// the still-running producer instead of at its resume's end.
+    /// The default queues nothing, so it never notifies.
+    fn scheduler_work_pending(&self) -> bool {
+        false
+    }
+
+    /// Install (or clear, with `None`) the parallel coordinator's
+    /// work notifier. Set only while the parallel loop is live,
+    /// beside [`note_parallel_resumes`](Self::note_parallel_resumes);
+    /// a host that keeps it notifies after a dispatch that left
+    /// [`scheduler_work_pending`](Self::scheduler_work_pending)
+    /// true. The default keeps nothing and never notifies, which
+    /// is the baton's shape exactly.
+    fn set_work_notifier(&mut self, _notifier: Option<crate::sched::WorkNotifier>) {}
+
     /// Settle any host state that was decided where no guest memory was reachable, and
     /// report how many items were settled.
     ///
@@ -979,6 +1003,20 @@ impl ImportDispatch for VitaEnv {
             entry.0 += 1;
             entry.1 = entry.1.saturating_add(handler_ns);
         }
+        // Scheduler work this dispatch queued - a wake, a spawn, a
+        // termination, a stat write - is the parallel coordinator's
+        // to drain beside this still-running resume, not at its
+        // end. Notify before every return below (the guest-call
+        // replay included: its handler already queued what it
+        // queued). The notify never blocks and takes no lock; the
+        // coordinator's drain queues on the host lock this dispatch
+        // still holds and takes the work when it releases. On the
+        // baton no notifier is installed and nothing is checked.
+        if let Some(notifier) = &self.work_notifier
+            && self.state.scheduler_work_pending()
+        {
+            notifier.notify();
+        }
         if self.state.guest_call_end() {
             (*regs, *vfp) = saved;
             // The dispatch replays when the guest call returns and
@@ -1085,6 +1123,14 @@ impl ImportDispatch for VitaEnv {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .set_parallel_resumes_live(live);
+    }
+
+    fn scheduler_work_pending(&self) -> bool {
+        self.state.scheduler_work_pending()
+    }
+
+    fn set_work_notifier(&mut self, notifier: Option<crate::sched::WorkNotifier>) {
+        self.work_notifier = notifier;
     }
 
     fn resolve_deferred(&mut self, words: &mut dyn GuestWords) -> usize {
@@ -1576,6 +1622,14 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn note_parallel_resumes(&mut self, live: bool) {
         self.borrow_mut().note_parallel_resumes(live);
+    }
+
+    fn scheduler_work_pending(&self) -> bool {
+        self.borrow().scheduler_work_pending()
+    }
+
+    fn set_work_notifier(&mut self, notifier: Option<crate::sched::WorkNotifier>) {
+        self.borrow_mut().set_work_notifier(notifier);
     }
 
     fn resolve_deferred(&mut self, words: &mut dyn GuestWords) -> usize {

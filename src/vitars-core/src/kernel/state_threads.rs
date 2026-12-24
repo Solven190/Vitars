@@ -46,6 +46,17 @@ impl VitaState {
         std::mem::take(&mut self.pending_wakes)
     }
 
+    /// Whether a dispatch left scheduler work queued for the next
+    /// drain: a wake, a spawn, a termination or a stat write. The
+    /// parallel coordinator is notified on this at dispatch end
+    /// and drains beside the producer's still-running resume.
+    pub fn scheduler_work_pending(&self) -> bool {
+        !self.pending_wakes.is_empty()
+            || !self.pending_spawns.is_empty()
+            || !self.pending_terminations.is_empty()
+            || !self.pending_stat_writes.is_empty()
+    }
+
     /// Take the PARKED threads the runtime has ended since the last call (scheduler hook):
     /// each is to be dropped without being resumed, as if it had ended with `ThreadExit` -
     /// see `retire_fiber_thread`. Their exit is already recorded here.

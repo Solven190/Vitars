@@ -32,6 +32,7 @@
 //! and on host calls serializing on the host lock. What it gives up is determinism,
 //! which is why nothing selects it without the SMP gate.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::census::{self, CensusRow, CensusWindow};
@@ -129,6 +130,35 @@ pub enum RunReport {
 /// the next resume stops at once and is re-picked, losing one round
 /// and nothing else.
 pub type StopHandle = Arc<dyn Fn() + Send + Sync>;
+
+/// Tells the parallel coordinator that a dispatch queued scheduler
+/// work - a wake, a spawn, a termination, a stat write - while its
+/// producer is still mid-resume, so the coordinator drains and
+/// picks on an idle core instead of waiting for some resume to end
+/// (up to a whole quantum with a runnable thread beside an idle
+/// worker). Installed on the host only while the parallel loop is
+/// live; the baton never sees one.
+///
+/// [`notify`](Self::notify) never blocks and never takes the host
+/// lock: it swaps a dedupe flag and, only on the false-to-true
+/// edge, sends on the coordinator's unbounded event channel. The
+/// coordinator clears the flag BEFORE the drain the notification
+/// asked for, and the drain takes the queues under the host lock,
+/// so no wake is lost: work pushed before the clear is in that
+/// drain's take (the push preceded the swap the clear followed),
+/// and work pushed after the clear swaps the flag false-to-true
+/// again and re-notifies.
+#[derive(Clone)]
+pub struct WorkNotifier {
+    notify: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl WorkNotifier {
+    /// Queue one coordinator drain, unless one is already queued.
+    pub fn notify(&self) {
+        (self.notify)();
+    }
+}
 
 /// The identity a scheduled thread must expose regardless of engine: its SceUID and
 /// its priority. The scheduler needs only this to run the priority/round-robin
@@ -2233,7 +2263,14 @@ where
     /// strict priority, round-robin within a level, and a woken
     /// higher-priority thread takes the next worker that frees
     /// (within one quantum of the wake, as a preemption would bound
-    /// it on hardware).
+    /// it on hardware). Work a dispatch queues mid-resume - a wake,
+    /// a spawn, a termination - does not wait for a resume to end:
+    /// the host notifies the coordinator (see [`WorkNotifier`]),
+    /// which drains and picks beside the still-running producer,
+    /// so a thread woken with a core idle starts at once. Every
+    /// drain, pick and fold stays on the coordinator in the same
+    /// order; a wake for a thread still running banks as a token,
+    /// exactly as a drain after a fold banks it.
     ///
     /// A stop - the frame budget, a halt or trap, the round budget,
     /// an interrupt - stops every resume still in flight through its
@@ -2277,12 +2314,25 @@ where
         self.core.parallel = true;
         // Peers may store beside a draw from here until the loop
         // has collected every resume: the host's scene-scoped
-        // snapshot shortcuts are off for exactly that span.
-        self.core.lock_host()
-            .note_parallel_resumes(true);
+        // snapshot shortcuts are off for exactly that span. The
+        // work notifier is installed for the same span and no
+        // longer, so a baton dispatch never notifies.
+        let notifier = self
+            .pool
+            .as_ref()
+            .expect("pool stood up above")
+            .work_notifier();
+        {
+            let mut host = self.core.lock_host();
+            host.note_parallel_resumes(true);
+            host.set_work_notifier(Some(notifier));
+        }
         let report = self.run_parallel_loop(max_frames, max_rounds, cores, &interrupt);
-        self.core.lock_host()
-            .note_parallel_resumes(false);
+        {
+            let mut host = self.core.lock_host();
+            host.set_work_notifier(None);
+            host.note_parallel_resumes(false);
+        }
         self.core.parallel = false;
         report
     }
@@ -2313,6 +2363,17 @@ where
         let mut free_cores: Vec<usize> = (0..cores).collect();
         let mut terminal: Option<RunReport> = None;
         let mut stopped = false;
+        // Work queued before the loop - by the baton span or a
+        // previous call's last folds - applies before the first
+        // pick, not after the first completion. The dedupe flag
+        // clears first, as it does for a notified drain.
+        self.pool
+            .as_ref()
+            .expect("pool stood up above")
+            .clear_work();
+        let drain = crate::perf::scope(crate::perf::Phase::SchedBook);
+        self.core.drain();
+        drop(drain);
         loop {
             // Fill every free worker before waiting: a completion is
             // folded and drained below, then the loop comes back here
@@ -2376,11 +2437,36 @@ where
                     IdleStep::Continue => continue,
                 }
             }
-            let (core, idx, thread, step, panicked) = self
+            let event = self
                 .pool
                 .as_ref()
                 .expect("pool stood up above")
                 .collect();
+            let (core, idx, thread, step, panicked) = match event {
+                PoolEvent::Work => {
+                    // A dispatch queued scheduler work mid-resume.
+                    // Clear the dedupe flag before the drain, so
+                    // work pushed from here on re-notifies instead
+                    // of riding a drain that may already have taken
+                    // its queue. Past a stop nothing new spawns or
+                    // wakes: the queued work rides the final drain
+                    // exactly as a fold's would.
+                    self.pool
+                        .as_ref()
+                        .expect("pool stood up above")
+                        .clear_work();
+                    if terminal.is_none() && !stopped {
+                        let drain = crate::perf::scope(crate::perf::Phase::SchedBook);
+                        self.core.drain();
+                        drop(drain);
+                        self.stop_deferred(&stoppers);
+                    }
+                    continue;
+                }
+                PoolEvent::Done(core, idx, thread, step, panicked) => {
+                    (core, idx, thread, step, panicked)
+                }
+            };
             in_flight -= 1;
             stoppers.retain(|&(i, _)| i != idx);
             free_cores.push(core);
@@ -2413,22 +2499,28 @@ where
             let drain = crate::perf::scope(crate::perf::Phase::SchedBook);
             self.core.drain();
             drop(drain);
-            // A termination the drain deferred against a resume in
-            // flight stops that resume now: the guest has ended the
-            // thread, and letting it run out its quantum is guest
-            // and host work after its death. The deferred entry
-            // applies when the stopped step is folded.
-            if !self.core.deferred_terminations.is_empty() {
-                for &(idx, ref stop) in &stoppers {
-                    if self
-                        .core
-                        .deferred_terminations
-                        .contains(&self.core.threads[idx].thid)
-                        && let Some(stop) = stop
-                    {
-                        stop();
-                    }
-                }
+            self.stop_deferred(&stoppers);
+        }
+    }
+
+    /// A termination a drain deferred against a resume in flight
+    /// stops that resume now: the guest has ended the thread, and
+    /// letting it run out its quantum is guest and host work after
+    /// its death. The deferred entry applies when the stopped step
+    /// is folded. Runs after every drain, whether a fold or a
+    /// mid-resume notification asked for it.
+    fn stop_deferred(&mut self, stoppers: &[(usize, Option<StopHandle>)]) {
+        if self.core.deferred_terminations.is_empty() {
+            return;
+        }
+        for &(idx, ref stop) in stoppers {
+            if self
+                .core
+                .deferred_terminations
+                .contains(&self.core.threads[idx].thid)
+                && let Some(stop) = stop
+            {
+                stop();
             }
         }
     }
@@ -2441,24 +2533,37 @@ struct ResumeJob<T> {
     thread: T,
 }
 
+/// What the coordinator waits on: a resume's completion, or a
+/// dispatch's word that scheduler work is queued mid-resume (see
+/// [`WorkNotifier`]). One channel for both, so the coordinator's
+/// wait is a single receive and a notification can never be
+/// stranded behind a completion it preceded.
+enum PoolEvent<T> {
+    Done(usize, usize, T, ThreadStep, bool),
+    Work,
+}
+
 /// Persistent workers for [`Scheduler::run_frames_parallel`]. One
 /// worker per guest core, each with its own job queue: affinity
 /// placement names the core a pick runs on, and that core's
 /// worker is the one that resumes it, so the CPU a thread is
 /// told it runs on is the worker actually running it. The
-/// coordinator is the only sender and the only collector, so a
-/// completion always names a slot whose thread is out.
+/// coordinator is the only job sender and the only collector, so
+/// a completion always names a slot whose thread is out.
 struct WorkerPool<T> {
     cores: usize,
     jobs: Vec<std::sync::mpsc::Sender<ResumeJob<T>>>,
-    done: std::sync::mpsc::Receiver<(usize, usize, T, ThreadStep, bool)>,
+    done: std::sync::mpsc::Receiver<PoolEvent<T>>,
+    /// A sender clone for [`WorkNotifier`]s, and the dedupe flag
+    /// they swap: at most one `Work` event is ever queued.
+    work_tx: std::sync::mpsc::Sender<PoolEvent<T>>,
+    work_pending: Arc<AtomicBool>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl<T: GuestThread + Send + 'static> WorkerPool<T> {
     fn new(cores: usize) -> WorkerPool<T> {
-        let (done_tx, done_rx) =
-            std::sync::mpsc::channel::<(usize, usize, T, ThreadStep, bool)>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<PoolEvent<T>>();
         let mut jobs = Vec::with_capacity(cores);
         let workers = (0..cores)
             .map(|core| {
@@ -2488,7 +2593,7 @@ impl<T: GuestThread + Send + 'static> WorkerPool<T> {
                             ),
                         };
                     if done
-                        .send((core, job.idx, job.thread, step, panicked))
+                        .send(PoolEvent::Done(core, job.idx, job.thread, step, panicked))
                         .is_err()
                     {
                         return;
@@ -2500,6 +2605,8 @@ impl<T: GuestThread + Send + 'static> WorkerPool<T> {
             cores,
             jobs,
             done: done_rx,
+            work_tx: done_tx,
+            work_pending: Arc::new(AtomicBool::new(false)),
             workers,
         }
     }
@@ -2510,10 +2617,30 @@ impl<T: GuestThread + Send + 'static> WorkerPool<T> {
             .expect("worker pool alive while scheduler runs");
     }
 
-    fn collect(&self) -> (usize, usize, T, ThreadStep, bool) {
+    /// The notifier a host holds while the parallel loop is live.
+    fn work_notifier(&self) -> WorkNotifier {
+        let pending = self.work_pending.clone();
+        let tx = self.work_tx.clone();
+        WorkNotifier {
+            notify: Arc::new(move || {
+                if !pending.swap(true, Ordering::SeqCst) {
+                    let _ = tx.send(PoolEvent::Work);
+                }
+            }),
+        }
+    }
+
+    /// Clear the dedupe flag: called by the coordinator BEFORE
+    /// the drain a notification asked for (and once at loop
+    /// entry), so work pushed from that point re-notifies.
+    fn clear_work(&self) {
+        self.work_pending.store(false, Ordering::SeqCst);
+    }
+
+    fn collect(&self) -> PoolEvent<T> {
         self.done
             .recv()
-            .expect("a dispatched resume always completes")
+            .expect("a dispatched resume always completes or work notifies")
     }
 }
 
