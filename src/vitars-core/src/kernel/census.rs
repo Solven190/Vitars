@@ -128,12 +128,16 @@ pub struct CensusWindow {
     pub block_reasons: [u64; BLOCK_REASONS.len()],
     /// Guest instructions retired in the window, summed over rows.
     pub retired: u64,
-    /// Picks that paid the live-slot priority/affinity refresh
-    /// under the host lock, and picks the generation gate
-    /// skipped it for: the pair says whether a title changes
-    /// priorities often enough to defeat the gate.
+    /// Refresh checks that paid the live-slot priority/affinity
+    /// refresh under the host lock, and checks the generation
+    /// gate skipped it for: the pair says whether a title
+    /// changes priorities often enough to defeat the gate.
     pub pick_refreshes: u64,
     pub pick_refresh_skips: u64,
+    /// Running resumes stopped early because a thread a drain
+    /// made runnable outranked them with no core free for it:
+    /// how often wake preemption actually fired in the window.
+    pub preempts: u64,
 }
 
 impl CensusWindow {
@@ -175,6 +179,7 @@ impl CensusWindow {
         self.pick_refresh_skips = self
             .pick_refresh_skips
             .saturating_add(other.pick_refresh_skips);
+        self.preempts = self.preempts.saturating_add(other.preempts);
     }
 
     /// Rows by window retired, most first, at most `n` of them.
@@ -307,8 +312,8 @@ impl CensusWindow {
         }
         let _ = write!(
             s,
-            " refresh {}/{}",
-            self.pick_refreshes, self.pick_refresh_skips
+            " refresh {}/{} preempt={}",
+            self.pick_refreshes, self.pick_refresh_skips, self.preempts
         );
         s
     }
@@ -362,6 +367,7 @@ mod tests {
             runnable_retired: [100, 200, 300, 400, 500],
             stops: [40, 30, 20, 10],
             retired: 3600,
+            preempts: 3,
             ..Default::default()
         };
         window.block_reasons[3] = 7;
@@ -371,6 +377,7 @@ mod tests {
             runnable_retired: [0, 0, 700, 0, 0],
             stops: [1, 1, 1, 1],
             retired: 450,
+            preempts: 4,
             ..Default::default()
         };
         later.block_reasons[8] = 3;
@@ -392,6 +399,7 @@ mod tests {
         assert!(line.contains("5+=10.0%"), "{line}");
         assert!(line.contains("stops q=41 b=31 flip=21 fin=11"), "{line}");
         assert!(line.contains("blocks sema=7 sleep=3"), "{line}");
+        assert!(line.contains("preempt=7"), "{line}");
         assert!(line.contains("aff=0x7"), "{line}");
         // The seventh thread by retired is not named.
         assert!(!line.contains("\"t7\""), "{line}");

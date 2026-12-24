@@ -651,6 +651,9 @@ pub struct SchedCore<E: GuestEngine, H: ImportDispatch> {
     /// generation gate (see [`ImportDispatch::thread_sched_generation`]).
     census_pick_refreshes: u64,
     census_pick_refresh_skips: u64,
+    /// Census-window wake preemptions (see
+    /// [`census::CensusWindow::preempts`]).
+    census_preempts: u64,
     /// The host's priority/affinity generation, read lock-free
     /// at the pick; `None` for a host that does not promise
     /// the bump, whose picks refresh every time.
@@ -690,6 +693,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             census_blocks: [0; census::BLOCK_REASONS.len()],
             census_pick_refreshes: 0,
             census_pick_refresh_skips: 0,
+            census_preempts: 0,
             sched_gen: None,
             sched_gen_seen: 0,
             faults: FaultLog::new(),
@@ -1018,6 +1022,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             block_reasons: std::mem::take(&mut self.census_blocks),
             pick_refreshes: std::mem::take(&mut self.census_pick_refreshes),
             pick_refresh_skips: std::mem::take(&mut self.census_pick_refresh_skips),
+            preempts: std::mem::take(&mut self.census_preempts),
         }
     }
 
@@ -1324,45 +1329,25 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         self.threads[idx].thread_mut().terminate();
     }
 
-    /// The next thread to run, advancing the round-robin cursor past it: the
-    /// highest-priority runnable thread (lowest priority number), round-robin among
-    /// threads sharing that priority. This is the real SceKernel discipline - a strict
-    /// priority scheduler with round-robin within a level - and the ordering titles
-    /// rely on (a higher-priority worker started by a lower-priority thread runs to its
-    /// first block before the starter continues). `None` if nothing is runnable.
-    pub fn pick_next(&mut self) -> Option<usize> {
-        self.pick_next_on(&[0]).map(|(idx, _core)| idx)
-    }
-
-    /// [`Self::pick_next`] for a caller with named free cores:
-    /// also answers the core the pick runs on. In parallel mode
-    /// a thread is only pickable onto a free core its affinity
-    /// mask names, so two threads pinned to one core never run
-    /// at once however many workers are free; a higher-priority
-    /// thread pinned to a busy core does not hold a free core
-    /// idle. When nothing runnable is placeable and nothing is
-    /// running - every runnable thread pinned past the worker
-    /// count - placement falls back to ignoring the mask, so
-    /// progress never waits on a core that does not exist.
-    pub fn pick_next_on(&mut self, free_cores: &[usize]) -> Option<(usize, usize)> {
-        // Live priorities first: a slot's priority was captured
-        // at spawn, and a guest priority change since then moved
-        // only the host's record. Refresh every live slot from
-        // the host so this pick - and the census and dumps that
-        // read the slot - order by the priority the title last
-        // asked for. The refresh is generation-gated: the host
-        // bumps a lock-free generation only when a priority or
-        // affinity actually changes, slots are seeded from the
-        // record as they spawn, so while the generation stands
-        // the slots already hold what the refresh would read
-        // and the pick pays neither the host lock - one queue
-        // behind a peer's host call per pick under parallel
-        // resumes, with a worker idle behind it - nor a probe
-        // per live slot. A host with no generation refreshes
-        // every pick, as before. The generation is read BEFORE
-        // the lock and remembered as read, so a change landing
-        // between the read and the lock is refreshed once more
-        // at the next pick, never skipped.
+    /// Live priorities first: a slot's priority was captured
+    /// at spawn, and a guest priority change since then moved
+    /// only the host's record. Refresh every live slot from
+    /// the host so a pick - and the census and dumps that
+    /// read the slot - order by the priority the title last
+    /// asked for. The refresh is generation-gated: the host
+    /// bumps a lock-free generation only when a priority or
+    /// affinity actually changes, slots are seeded from the
+    /// record as they spawn, so while the generation stands
+    /// the slots already hold what the refresh would read
+    /// and the check pays neither the host lock - one queue
+    /// behind a peer's host call per pick under parallel
+    /// resumes, with a worker idle behind it - nor a probe
+    /// per live slot. A host with no generation refreshes
+    /// every check, as before. The generation is read BEFORE
+    /// the lock and remembered as read, so a change landing
+    /// between the read and the lock is refreshed once more
+    /// at the next check, never skipped.
+    fn refresh_sched(&mut self) {
         let generation = self
             .sched_gen
             .as_ref()
@@ -1386,6 +1371,115 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 self.sched_gen_seen = generation;
             }
         }
+    }
+
+    /// The running slots a drain's newly runnable threads
+    /// preempt: every waiting thread the free cores cannot
+    /// seat, in strict-priority order, claims the
+    /// lowest-priority resume in flight on a core its
+    /// affinity names, when it outranks that resume. This is
+    /// the console's wake preemption - a woken thread that
+    /// outranks a running one takes its core at once, where
+    /// waiting for the next worker to free costs up to the
+    /// rest of a quantum (506,586 guest instructions) of
+    /// critical-path latency per handoff. Equal priority
+    /// preempts nobody, as on hardware. The free-core seating
+    /// is simulated pick by pick (strict priority onto the
+    /// lowest allowed core), so a thread a free core is
+    /// about to seat claims no victim, and a pinned thread
+    /// claims only a resume on its own core. A victim an
+    /// earlier drain already claimed - stopped, but not yet
+    /// folded, so its core is not free - seats a waiting
+    /// thread in the simulation the same way, in priority
+    /// order, and is never claimed again: without that, a
+    /// drain beside the still-stopping victim (a peer host
+    /// call notifying work while the victim finishes its
+    /// own) sees the waiter still unseatable and claims
+    /// afresh for the one wake. The diagnostic disciplines
+    /// keep their exact schedule: no preemption under the
+    /// round-robin or core-cap knobs. Parallel mode only -
+    /// the baton never calls this, so its order is unchanged.
+    fn wake_preempt_victims(
+        &mut self,
+        free_cores: &[usize],
+        running: &[usize],
+        claimed: &[(usize, usize)],
+    ) -> Vec<usize> {
+        if running.is_empty() || Self::sched_rr() || Self::sched_cores().is_some() {
+            return Vec::new();
+        }
+        if !self
+            .live
+            .iter()
+            .any(|&i| self.threads[i].state == ThreadState::Runnable)
+        {
+            return Vec::new();
+        }
+        self.refresh_sched();
+        let mut waiting: Vec<usize> = self
+            .live
+            .iter()
+            .copied()
+            .filter(|&i| self.threads[i].state == ThreadState::Runnable)
+            .collect();
+        waiting.sort_by_key(|&i| self.threads[i].priority);
+        // Free cores and claimed cores seat alike: a claimed
+        // core frees at its victim's fold, which is the seat
+        // the waiter that claimed it is already owed.
+        let mut free: Vec<usize> = free_cores.to_vec();
+        free.extend(claimed.iter().map(|&(_, core)| core));
+        free.sort_unstable();
+        free.dedup();
+        let mut victims: Vec<usize> = Vec::new();
+        for idx in waiting {
+            let affinity = self.threads[idx].affinity;
+            if let Some(at) = free
+                .iter()
+                .position(|&core| affinity_allows(affinity, core))
+            {
+                free.remove(at);
+                continue;
+            }
+            let priority = self.threads[idx].priority;
+            let victim = running
+                .iter()
+                .copied()
+                .filter(|&r| {
+                    !victims.contains(&r)
+                        && !claimed.iter().any(|&(slot, _)| slot == r)
+                        && self.threads[r].priority > priority
+                        && affinity_allows(affinity, self.threads[r].cpu)
+                })
+                .max_by_key(|&r| self.threads[r].priority);
+            if let Some(victim) = victim {
+                victims.push(victim);
+            }
+        }
+        victims
+    }
+
+    /// The next thread to run, advancing the round-robin cursor past it: the
+    /// highest-priority runnable thread (lowest priority number), round-robin among
+    /// threads sharing that priority. This is the real SceKernel discipline - a strict
+    /// priority scheduler with round-robin within a level - and the ordering titles
+    /// rely on (a higher-priority worker started by a lower-priority thread runs to its
+    /// first block before the starter continues). `None` if nothing is runnable.
+    pub fn pick_next(&mut self) -> Option<usize> {
+        self.pick_next_on(&[0]).map(|(idx, _core)| idx)
+    }
+
+    /// [`Self::pick_next`] for a caller with named free cores:
+    /// also answers the core the pick runs on. In parallel mode
+    /// a thread is only pickable onto a free core its affinity
+    /// mask names, so two threads pinned to one core never run
+    /// at once however many workers are free; a higher-priority
+    /// thread pinned to a busy core does not hold a free core
+    /// idle. When nothing runnable is placeable and nothing is
+    /// running - every runnable thread pinned past the worker
+    /// count - placement falls back to ignoring the mask, so
+    /// progress never waits on a core that does not exist.
+    pub fn pick_next_on(&mut self, free_cores: &[usize]) -> Option<(usize, usize)> {
+        self.refresh_sched();
         // Strict priority, but only among threads not on the spin cooldown: a CPU-bound
         // thread that just burned a whole quantum steps aside so peers get a turn. When
         // every runnable thread is cooled (all spinning), the cycle is complete - clear
@@ -1716,6 +1810,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                     self.census_blocks = [0; census::BLOCK_REASONS.len()];
                     self.census_pick_refreshes = 0;
                     self.census_pick_refresh_skips = 0;
+                    self.census_preempts = 0;
                 }
                 // Stamp the ENGINE-AGNOSTIC frame counter beside the scheduler's own, so a
                 // diagnostic that lives outside this crate can put a frame number on its
@@ -2650,9 +2745,10 @@ where
     /// takes [`SchedCore::pick_next`]'s choice among the threads not
     /// already running, so the running set is the top `cores` by
     /// strict priority, round-robin within a level, and a woken
-    /// higher-priority thread takes the next worker that frees
-    /// (within one quantum of the wake, as a preemption would bound
-    /// it on hardware). Work a dispatch queues mid-resume - a wake,
+    /// higher-priority thread preempts the lowest-priority
+    /// resume in flight on a core its affinity names, as on
+    /// hardware, instead of waiting out the rest of that
+    /// resume's quantum. Work a dispatch queues mid-resume - a wake,
     /// a spawn, a termination - does not wait for a resume to end:
     /// the host notifies the coordinator (see [`WorkNotifier`]),
     /// which drains and picks beside the still-running producer,
@@ -2750,6 +2846,12 @@ where
         // placement: a pick names its core and that core's
         // worker takes the job.
         let mut free_cores: Vec<usize> = (0..cores).collect();
+        // Victims a wake preemption already claimed, slot and
+        // core: stopped, but still in flight until their step
+        // folds, so their cores are owed to the waiters that
+        // claimed them and no later drain claims afresh for
+        // the same wake. An entry leaves at its Done.
+        let mut claimed: Vec<(usize, usize)> = Vec::new();
         let mut terminal: Option<RunReport> = None;
         let mut stopped = false;
         // Work queued before the loop - by the baton span or a
@@ -2849,6 +2951,7 @@ where
                         self.core.drain();
                         drop(drain);
                         self.stop_deferred(&stoppers);
+                        self.preempt_for_woken(&stoppers, &free_cores, &mut claimed);
                     }
                     continue;
                 }
@@ -2858,6 +2961,7 @@ where
             };
             in_flight -= 1;
             stoppers.retain(|&(i, _)| i != idx);
+            claimed.retain(|&(slot, _)| slot != idx);
             free_cores.push(core);
             debug_assert!(self.core.threads[idx].thread.is_none());
             self.core.threads[idx].thread = Some(thread);
@@ -2889,6 +2993,40 @@ where
             self.core.drain();
             drop(drain);
             self.stop_deferred(&stoppers);
+            self.preempt_for_woken(&stoppers, &free_cores, &mut claimed);
+        }
+    }
+
+    /// A drain made a thread runnable that outranks a resume
+    /// in flight with no free core to seat it: stop that
+    /// resume now, through the same handle a stop collects
+    /// with, so the woken thread takes its core at the fold
+    /// instead of at the quantum's end. The stopped resume
+    /// surfaces as a quantum stop and re-picks behind the
+    /// thread that preempted it, exactly as a hardware
+    /// preemption leaves it. Runs after every drain, whether
+    /// a fold or a mid-resume notification asked for it; a
+    /// victim with no stop handle keeps its quantum, as it
+    /// does at a run stop. A stopped victim is recorded in
+    /// `claimed` until its step folds, so a drain beside the
+    /// still-stopping resume seats the waiter on its core in
+    /// the simulation instead of claiming again.
+    fn preempt_for_woken(
+        &mut self,
+        stoppers: &[(usize, Option<StopHandle>)],
+        free_cores: &[usize],
+        claimed: &mut Vec<(usize, usize)>,
+    ) {
+        if stoppers.is_empty() {
+            return;
+        }
+        let running: Vec<usize> = stoppers.iter().map(|&(idx, _)| idx).collect();
+        for victim in self.core.wake_preempt_victims(free_cores, &running, claimed) {
+            if let Some((_, Some(stop))) = stoppers.iter().find(|&&(idx, _)| idx == victim) {
+                stop();
+                self.core.census_preempts += 1;
+                claimed.push((victim, self.core.threads[victim].cpu));
+            }
         }
     }
 

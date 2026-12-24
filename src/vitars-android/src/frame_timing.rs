@@ -177,6 +177,7 @@ static CENSUS: Mutex<CensusWindow> = Mutex::new(CensusWindow {
     retired: 0,
     pick_refreshes: 0,
     pick_refresh_skips: 0,
+    preempts: 0,
 });
 
 /// Merge one taken census window into the next summary line.

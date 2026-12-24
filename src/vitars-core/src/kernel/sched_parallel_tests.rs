@@ -22,6 +22,7 @@ struct ParThread {
     released: Arc<AtomicBool>,
     discarded: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    stop_calls: Arc<AtomicU64>,
 }
 
 impl ThreadHandle for ParThread {
@@ -39,7 +40,11 @@ impl ThreadHandle for ParThread {
     }
     fn stop_handle(&self) -> Option<StopHandle> {
         let stopped = self.stopped.clone();
-        Some(Arc::new(move || stopped.store(true, Ordering::SeqCst)))
+        let stop_calls = self.stop_calls.clone();
+        Some(Arc::new(move || {
+            stop_calls.fetch_add(1, Ordering::SeqCst);
+            stopped.store(true, Ordering::SeqCst);
+        }))
     }
     fn arm_retired(&mut self) -> Option<u64> {
         Some(self.resumes.load(Ordering::SeqCst) * 100)
@@ -72,6 +77,7 @@ fn par_thread(
             released: released.clone(),
             discarded: Arc::new(AtomicBool::new(false)),
             stopped: Arc::new(AtomicBool::new(false)),
+            stop_calls: Arc::new(AtomicU64::new(0)),
         },
         resumes,
         released,
@@ -1171,6 +1177,564 @@ fn a_termination_queued_mid_resume_stops_the_peer() {
     assert_eq!(peer_resumes.load(Ordering::SeqCst), 1, "peer not resumed again");
     assert!(peer_released.load(Ordering::SeqCst), "peer terminated");
     assert_eq!(sched.thread_census(), (0, 2));
+}
+
+/// A wake with every core busy: the woken thread outranks the
+/// lowest-priority resume in flight, so that resume is stopped
+/// at once - as hardware preempts - instead of the woken thread
+/// waiting out the rest of its quantum. The producer (mid
+/// priority) is not the victim; the spinner (lowest) is.
+#[test]
+fn a_wake_that_outranks_a_running_peer_preempts_it_when_cores_are_full() {
+    let host = Arc::new(Mutex::new(ParHost::default()));
+    let consumer_ran = Arc::new(AtomicBool::new(false));
+    let producer_host = host.clone();
+    let producer_wait = consumer_ran.clone();
+    let (main, _, _) = par_thread(
+        0x40,
+        0x80,
+        vec![Box::new(move || {
+            producer_host.lock().unwrap().queue_wake(0x42);
+            if wait_flag_within(&producer_wait, Duration::from_secs(2)) {
+                ThreadStep::Finished(FiberEnd::Returned(7))
+            } else {
+                ThreadStep::Finished(FiberEnd::Error(
+                    "woken consumer never preempted the spinner".into(),
+                ))
+            }
+        })],
+    );
+    let producer_stopped = main.stopped.clone();
+    let (mut spinner, _, _) = par_thread(0x41, 0xa0, Vec::new());
+    let spinner_stopped = spinner.stopped.clone();
+    let spinner_wait = spinner.stopped.clone();
+    spinner.script = vec![
+        Box::new(move || {
+            if wait_flag_within(&spinner_wait, Duration::from_secs(10)) {
+                ThreadStep::Suspended(Stop::Quantum)
+            } else {
+                ThreadStep::Finished(FiberEnd::Error("spinner was never stopped".into()))
+            }
+        }) as Box<dyn FnMut() -> ThreadStep + Send>,
+        finish(0),
+    ]
+    .into();
+    let consumer_set = consumer_ran.clone();
+    let (consumer, consumer_resumes, _) = par_thread(
+        0x42,
+        0x40,
+        vec![Box::new(move || {
+            consumer_set.store(true, Ordering::SeqCst);
+            ThreadStep::Finished(FiberEnd::Returned(0))
+        })],
+    );
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
+    };
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(spinner, ThreadState::Runnable));
+    sched.core.live.push(2);
+    sched
+        .core
+        .threads
+        .push(Slot::new(consumer, ThreadState::Blocked));
+    assert_eq!(
+        sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
+        RunReport::Finished(7),
+        "the consumer ran while both cores were busy"
+    );
+    assert_eq!(consumer_resumes.load(Ordering::SeqCst), 1);
+    assert!(
+        spinner_stopped.load(Ordering::SeqCst),
+        "the lowest-priority resume was the victim"
+    );
+    assert!(
+        !producer_stopped.load(Ordering::SeqCst),
+        "the producer kept its core"
+    );
+    assert_eq!(sched.thread_census(), (0, 3));
+    assert_eq!(sched.census_take().preempts, 1);
+}
+
+/// The affinity half of the victim choice: a woken thread
+/// pinned to the producer's core preempts the producer, not
+/// the lower-priority spinner on a core it cannot use.
+#[test]
+fn a_pinned_wake_preempts_the_resume_on_its_own_core() {
+    let mut par_host = ParHost::default();
+    par_host.affinities.insert(0x42, 0x0001_0000);
+    let host = Arc::new(Mutex::new(par_host));
+    let consumer_ran = Arc::new(AtomicBool::new(false));
+    let release_spinner = Arc::new(AtomicBool::new(false));
+    let producer_host = host.clone();
+    let producer_wait = consumer_ran.clone();
+    let producer_wait_again = consumer_ran.clone();
+    let (mut main, _, _) = par_thread(0x40, 0x80, Vec::new());
+    let producer_stopped = main.stopped.clone();
+    let producer_stop_wait = main.stopped.clone();
+    main.script = vec![
+        Box::new(move || {
+            producer_host.lock().unwrap().queue_wake(0x42);
+            // The external halt ends this resume, as in the
+            // engine; the consumer flag ends it if the wake
+            // was served some other way.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !producer_wait.load(Ordering::SeqCst)
+                && !producer_stop_wait.load(Ordering::SeqCst)
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if producer_wait.load(Ordering::SeqCst) {
+                ThreadStep::Finished(FiberEnd::Returned(7))
+            } else {
+                ThreadStep::Suspended(Stop::Quantum)
+            }
+        }) as Box<dyn FnMut() -> ThreadStep + Send>,
+        Box::new(move || {
+            if wait_flag_within(&producer_wait_again, Duration::from_secs(2)) {
+                ThreadStep::Finished(FiberEnd::Returned(7))
+            } else {
+                ThreadStep::Finished(FiberEnd::Error(
+                    "pinned consumer never took the producer's core".into(),
+                ))
+            }
+        }),
+    ]
+    .into();
+    let (mut spinner, _, _) = par_thread(0x41, 0xa0, Vec::new());
+    let spinner_stopped = spinner.stopped.clone();
+    let spinner_wait = release_spinner.clone();
+    spinner.script = vec![Box::new(move || {
+        wait_flag(&spinner_wait);
+        ThreadStep::Finished(FiberEnd::Returned(0))
+    }) as Box<dyn FnMut() -> ThreadStep + Send>]
+    .into();
+    let consumer_set = consumer_ran.clone();
+    let consumer_release = release_spinner.clone();
+    let (consumer, consumer_resumes, _) = par_thread(
+        0x42,
+        0x40,
+        vec![Box::new(move || {
+            consumer_set.store(true, Ordering::SeqCst);
+            consumer_release.store(true, Ordering::SeqCst);
+            ThreadStep::Finished(FiberEnd::Returned(0))
+        })],
+    );
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
+    };
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(spinner, ThreadState::Runnable));
+    sched.core.live.push(2);
+    // Seeded from the host record, as the drain seeds a spawn.
+    let mut consumer_slot = Slot::new(consumer, ThreadState::Blocked);
+    consumer_slot.affinity = 0x0001_0000;
+    sched.core.threads.push(consumer_slot);
+    assert_eq!(
+        sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
+        RunReport::Finished(7)
+    );
+    assert_eq!(consumer_resumes.load(Ordering::SeqCst), 1);
+    assert!(
+        producer_stopped.load(Ordering::SeqCst),
+        "the resume on the pinned core was the victim"
+    );
+    // The spinner may also stop in the cascade: once the
+    // consumer takes core 0, the waiting producer outranks
+    // it for core 1, as on hardware. What the pin decides
+    // is the first victim, asserted above.
+    let _ = spinner_stopped;
+    assert_eq!(sched.thread_census(), (0, 3));
+}
+
+/// A wake that outranks nobody running preempts nobody: the
+/// consumer waits for a core to free the ordinary way, even
+/// though it is runnable beside two busy cores.
+#[test]
+fn a_wake_that_does_not_outrank_a_running_peer_preempts_nobody() {
+    let host = Arc::new(Mutex::new(ParHost::default()));
+    let consumer_ran = Arc::new(AtomicBool::new(false));
+    let release_spinner = Arc::new(AtomicBool::new(false));
+    let producer_host = host.clone();
+    let producer_check = consumer_ran.clone();
+    let producer_release = release_spinner.clone();
+    let producer_wait = consumer_ran.clone();
+    let (main, _, _) = par_thread(
+        0x40,
+        0x40,
+        vec![Box::new(move || {
+            producer_host.lock().unwrap().queue_wake(0x42);
+            std::thread::sleep(Duration::from_millis(300));
+            if producer_check.load(Ordering::SeqCst) {
+                return ThreadStep::Finished(FiberEnd::Error(
+                    "consumer preempted a peer it does not outrank".into(),
+                ));
+            }
+            producer_release.store(true, Ordering::SeqCst);
+            if wait_flag_within(&producer_wait, Duration::from_secs(5)) {
+                ThreadStep::Finished(FiberEnd::Returned(7))
+            } else {
+                ThreadStep::Finished(FiberEnd::Error(
+                    "consumer never ran after a core freed".into(),
+                ))
+            }
+        })],
+    );
+    let (mut spinner, _, _) = par_thread(0x41, 0x80, Vec::new());
+    let spinner_stopped = spinner.stopped.clone();
+    let spinner_wait = release_spinner.clone();
+    spinner.script = vec![
+        Box::new(move || {
+            wait_flag(&spinner_wait);
+            ThreadStep::Suspended(Stop::Quantum)
+        }) as Box<dyn FnMut() -> ThreadStep + Send>,
+        finish(0),
+    ]
+    .into();
+    let consumer_set = consumer_ran.clone();
+    let (consumer, consumer_resumes, _) = par_thread(
+        0x42,
+        0x80,
+        vec![Box::new(move || {
+            consumer_set.store(true, Ordering::SeqCst);
+            ThreadStep::Finished(FiberEnd::Returned(0))
+        })],
+    );
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
+    };
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(spinner, ThreadState::Runnable));
+    sched.core.live.push(2);
+    sched
+        .core
+        .threads
+        .push(Slot::new(consumer, ThreadState::Blocked));
+    assert_eq!(
+        sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
+        RunReport::Finished(7)
+    );
+    assert_eq!(consumer_resumes.load(Ordering::SeqCst), 1);
+    assert!(
+        !spinner_stopped.load(Ordering::SeqCst),
+        "nobody was stopped for an equal-priority wake"
+    );
+    assert_eq!(sched.thread_census(), (0, 3));
+    assert_eq!(sched.census_take().preempts, 0);
+}
+
+/// A claimed victim that has not folded yet already owes its
+/// core to the woken thread: a later drain beside it - a peer
+/// host call notifying work while the victim is still inside
+/// its own long host call, past the stop - must seat the
+/// waiter on that claimed core in the simulation instead of
+/// claiming again. Three cores busy, the consumer outranks
+/// both lower resumes; the victim (lowest) parks after its
+/// stop until the producer has queued two more wake drains
+/// beside it, so the second drain's claim decision is known
+/// to have run before the victim can fold (the third drain
+/// cannot start until the second drain and its preemption
+/// pass finish on the coordinator). Exactly one stop, of the
+/// victim only, and preempt=1: re-claiming the victim would
+/// inflate the count, and excluding it without seating the
+/// waiter on its core would stop the peer instead.
+#[test]
+fn a_second_drain_beside_an_unfolded_victim_claims_no_second_core() {
+    let signal = Arc::new(AtomicBool::new(false));
+    let host = Arc::new(Mutex::new(ParHost {
+        signal: Some(signal.clone()),
+        ..ParHost::default()
+    }));
+    let consumer_ran = Arc::new(AtomicBool::new(false));
+    let release_victim = Arc::new(AtomicBool::new(false));
+    let (mut victim, _, _) = par_thread(0x42, 0xa0, Vec::new());
+    let victim_stopped = victim.stopped.clone();
+    let victim_stop_calls = victim.stop_calls.clone();
+    let victim_stop_wait = victim.stopped.clone();
+    let victim_release_wait = release_victim.clone();
+    victim.script = vec![
+        Box::new(move || {
+            // Parked in a host call past the stop: the stop
+            // lands, but the step does not return - and the
+            // core does not free - until released.
+            if !wait_flag_within(&victim_stop_wait, Duration::from_secs(10)) {
+                return ThreadStep::Finished(FiberEnd::Error(
+                    "victim was never stopped".into(),
+                ));
+            }
+            if wait_flag_within(&victim_release_wait, Duration::from_secs(10)) {
+                ThreadStep::Suspended(Stop::Quantum)
+            } else {
+                ThreadStep::Finished(FiberEnd::Error("victim was never released".into()))
+            }
+        }) as Box<dyn FnMut() -> ThreadStep + Send>,
+        finish(0),
+    ]
+    .into();
+    let producer_host = host.clone();
+    let producer_signal = signal.clone();
+    let producer_victim_stopped = victim_stopped.clone();
+    let producer_release = release_victim.clone();
+    let producer_wait = consumer_ran.clone();
+    let (main, _, _) = par_thread(
+        0x40,
+        0x80,
+        vec![Box::new(move || {
+            producer_host.lock().unwrap().queue_wake(0x43);
+            if !wait_flag_within(&producer_victim_stopped, Duration::from_secs(5)) {
+                return ThreadStep::Finished(FiberEnd::Error(
+                    "woken consumer claimed no victim".into(),
+                ));
+            }
+            // Two more drains while the victim is still
+            // parked: each queues a wake for the consumer,
+            // which banks as a token beside its runnable
+            // state, and waits for the coordinator to take it.
+            for _ in 0..2 {
+                producer_signal.store(false, Ordering::SeqCst);
+                producer_host.lock().unwrap().queue_wake(0x43);
+                if !wait_flag_within(&producer_signal, Duration::from_secs(5)) {
+                    return ThreadStep::Finished(FiberEnd::Error(
+                        "a later drain never ran beside the victim".into(),
+                    ));
+                }
+            }
+            producer_release.store(true, Ordering::SeqCst);
+            if !wait_flag_within(&producer_wait, Duration::from_secs(5)) {
+                return ThreadStep::Finished(FiberEnd::Error(
+                    "consumer never took the claimed core".into(),
+                ));
+            }
+            // Let the peer and victim fold and finish before
+            // the process ends, so the terminal collect stops
+            // nobody and the stop counts below price only the
+            // preemption pass.
+            std::thread::sleep(Duration::from_millis(500));
+            ThreadStep::Finished(FiberEnd::Returned(7))
+        })],
+    );
+    let producer_stopped = main.stopped.clone();
+    let peer_wait = consumer_ran.clone();
+    let (peer, _, _) = par_thread(
+        0x41,
+        0x90,
+        vec![
+            Box::new(move || {
+                wait_flag(&peer_wait);
+                ThreadStep::Suspended(Stop::Quantum)
+            }),
+            finish(0),
+        ],
+    );
+    let peer_stopped = peer.stopped.clone();
+    let consumer_set = consumer_ran.clone();
+    let (consumer, consumer_resumes, _) = par_thread(
+        0x43,
+        0x40,
+        vec![Box::new(move || {
+            consumer_set.store(true, Ordering::SeqCst);
+            ThreadStep::Finished(FiberEnd::Returned(0))
+        })],
+    );
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
+    };
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(peer, ThreadState::Runnable));
+    sched.core.live.push(2);
+    sched
+        .core
+        .threads
+        .push(Slot::new(victim, ThreadState::Runnable));
+    sched.core.live.push(3);
+    sched
+        .core
+        .threads
+        .push(Slot::new(consumer, ThreadState::Blocked));
+    assert_eq!(
+        sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 3, || false),
+        RunReport::Finished(7),
+        "the consumer took the claimed core once the victim folded"
+    );
+    assert_eq!(consumer_resumes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        victim_stop_calls.load(Ordering::SeqCst),
+        1,
+        "the claimed victim was stopped exactly once across later drains"
+    );
+    assert!(
+        !peer_stopped.load(Ordering::SeqCst),
+        "no second core was claimed for the same wake"
+    );
+    assert!(
+        !producer_stopped.load(Ordering::SeqCst),
+        "the producer kept its core"
+    );
+    assert_eq!(sched.thread_census(), (0, 4));
+    assert_eq!(sched.census_take().preempts, 1);
+}
+
+/// Wake-preemption handoffs, local and synthetic: both cores
+/// busy - the producer spin-waits for the consumer's ack with
+/// a 1 ms quantum (about one production quantum of guest
+/// time), a lower-priority spinner burns 1 ms quanta beside
+/// it - and the producer wakes the higher-priority consumer
+/// each round. Without wake preemption the consumer waits
+/// for the producer's spin to spend its quantum; with it the
+/// spinner is stopped at the wake and the consumer starts
+/// within the coordinator's drain. The waits yield-poll
+/// instead of spinning: on a small shared host, spinning
+/// script threads starve the coordinator and price the
+/// host's timeslice, not the scheduler's latency. Exact
+/// counts either way.
+#[test]
+#[ignore = "bench: run with --ignored --nocapture"]
+fn bench_wake_preemption_handoffs() {
+    const ROUNDS: u64 = 500;
+    let host = Arc::new(Mutex::new(ParHost::default()));
+    let done = Arc::new(AtomicU64::new(0));
+    let missed = Arc::new(AtomicU64::new(0));
+    // Producer state shared across its script entries: without
+    // wake preemption each handoff spends the producer's spin
+    // quantum and the ack lands in a later resume, with it one
+    // resume loops through every round.
+    let producer_state = Arc::new(StdMutex::new((0u64, 0u64)));
+    let make_producer_step = {
+        let host = host.clone();
+        let done = done.clone();
+        let missed = missed.clone();
+        let state = producer_state.clone();
+        move || {
+            let host = host.clone();
+            let done = done.clone();
+            let missed = missed.clone();
+            let state = state.clone();
+            Box::new(move || {
+                let (mut round, mut signalled) = *state.lock().unwrap();
+                let step = 'producer: loop {
+                    if signalled > 0 && done.load(Ordering::SeqCst) < signalled {
+                        let deadline = Instant::now() + Duration::from_millis(1);
+                        while done.load(Ordering::SeqCst) < signalled {
+                            if Instant::now() >= deadline {
+                                missed.fetch_add(1, Ordering::SeqCst);
+                                break 'producer ThreadStep::Suspended(Stop::Quantum);
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                    if signalled > 0 {
+                        // Guest work between handoffs; also lets the
+                        // consumer's block fold before the next wake.
+                        let until = Instant::now() + Duration::from_micros(50);
+                        while Instant::now() < until {
+                            std::thread::yield_now();
+                        }
+                        signalled = 0;
+                    }
+                    if round >= ROUNDS {
+                        break 'producer ThreadStep::Finished(FiberEnd::Returned(7));
+                    }
+                    round += 1;
+                    signalled = round;
+                    host.lock().unwrap().queue_wake(0x42);
+                    let deadline = Instant::now() + Duration::from_millis(1);
+                    while done.load(Ordering::SeqCst) < round {
+                        if Instant::now() >= deadline {
+                            missed.fetch_add(1, Ordering::SeqCst);
+                            break 'producer ThreadStep::Suspended(Stop::Quantum);
+                        }
+                        std::thread::yield_now();
+                    }
+                };
+                *state.lock().unwrap() = (round, signalled);
+                step
+            }) as Box<dyn FnMut() -> ThreadStep + Send>
+        }
+    };
+    let producer_script: Vec<Box<dyn FnMut() -> ThreadStep + Send>> =
+        (0..=ROUNDS + 2).map(|_| make_producer_step()).collect();
+    let (main, _, _) = par_thread(0x40, 0x80, producer_script);
+    let (mut spinner, _, _) = par_thread(0x41, 0xa0, Vec::new());
+    let spinner_stopped = spinner.stopped.clone();
+    spinner.script = (0..ROUNDS * 4 + 8)
+        .map(|_| {
+            let stopped = spinner_stopped.clone();
+            Box::new(move || {
+                stopped.store(false, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_millis(1);
+                while !stopped.load(Ordering::SeqCst) {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                ThreadStep::Suspended(Stop::Quantum)
+            }) as Box<dyn FnMut() -> ThreadStep + Send>
+        })
+        .collect();
+    let consumer_script: Vec<Box<dyn FnMut() -> ThreadStep + Send>> = (1..=ROUNDS)
+        .map(|round| {
+            let done = done.clone();
+            Box::new(move || {
+                done.store(round, Ordering::SeqCst);
+                if round == ROUNDS {
+                    ThreadStep::Finished(FiberEnd::Returned(0))
+                } else {
+                    ThreadStep::Suspended(Stop::Blocked)
+                }
+            }) as Box<dyn FnMut() -> ThreadStep + Send>
+        })
+        .collect();
+    let (consumer, consumer_resumes, _) = par_thread(0x42, 0x40, consumer_script);
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
+    };
+    let mut sched = Scheduler::new(engine, host, main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(spinner, ThreadState::Runnable));
+    sched.core.live.push(2);
+    sched
+        .core
+        .threads
+        .push(Slot::new(consumer, ThreadState::Blocked));
+    let started = Instant::now();
+    let report = sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false);
+    let wall = started.elapsed();
+    assert_eq!(report, RunReport::Finished(7));
+    assert_eq!(done.load(Ordering::SeqCst), ROUNDS);
+    assert_eq!(consumer_resumes.load(Ordering::SeqCst), ROUNDS);
+    println!(
+        "wake-preemption: {ROUNDS} handoffs in {wall:?} ({:.0} handoffs/sec, {:.1} us/handoff, {} preempts, {} missed quanta)",
+        ROUNDS as f64 / wall.as_secs_f64(),
+        wall.as_secs_f64() * 1e6 / ROUNDS as f64,
+        sched.census_take().preempts,
+        missed.load(Ordering::SeqCst),
+    );
 }
 
 /// Signal-then-spin handoffs, local and synthetic: the producer
