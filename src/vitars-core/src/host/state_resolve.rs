@@ -41,6 +41,24 @@ impl VitaState {
     /// that COULD make a rewrite safe (`sceGxmFinish`, a notification wait) still resolves
     /// everything first, through `resolve_deferred_geometry`.
     pub fn resolve_at_flip(&mut self, ctx: &GuestCtx) {
+        // Scenes stamp backpressure declined at EndScene
+        // still carry their descriptions, and one such scene
+        // used to settle the whole flip inline - geometry
+        // read and guest ladder on the guest thread - even
+        // with both workers up. At the flip the frame is
+        // complete and its settle is imminent, so queue
+        // those descriptions to the prover past the EndScene
+        // cap, bounded by the pending frame: the prover
+        // proves beside the geometry read (or the geometry
+        // worker), and a prover already a frame past the cap
+        // declines here too, so the guest settles inline and
+        // helps instead of growing the queue without bound.
+        // The resolver arm proves textures with the geometry
+        // and the presenter-boundary arm reads them itself;
+        // neither takes descriptions from here.
+        if !resolver_attached() && (geometry_worker_attached() || !async_flip_resolve()) {
+            self.queue_pending_stamp_jobs_past_cap();
+        }
         // A GEOMETRY worker is up and every pending scene is
         // tex-free (its descriptions are with the stamp
         // prover): queue the geometry read and let the guest
@@ -48,10 +66,11 @@ impl VitaState {
         // waits and applies before taking the frame, and a
         // sync point waits through the settle, so no byte is
         // final later than the inline settle made it. A
-        // tex-carrying scene (stamp backpressure) settles
-        // inline whole: its apply recompute would begin a
-        // scene beside the recording guest. A worker two
-        // jobs behind declines the same way, counted.
+        // tex-carrying scene (no prover, a stopped prover, or
+        // a prover a frame past its cap) settles inline
+        // whole: its apply recompute would begin a scene
+        // beside the recording guest. A worker two jobs
+        // behind declines the same way, counted.
         if geometry_worker_attached() && !resolver_attached() && !self.pending_geometry.is_empty()
         {
             if self
@@ -633,14 +652,53 @@ impl VitaState {
     /// exactly. No-op without a stamp prover, and under the
     /// full resolver, which proves textures with the geometry.
     pub(super) fn queue_stamp_job(&mut self, id: u64) {
+        self.queue_stamp_job_capped(id, stamp_queue_cap(), true);
+    }
+
+    /// Queue every pending scene still carrying descriptions
+    /// to the stamp prover past [`stamp_queue_cap`], at the
+    /// flip - see [`Self::resolve_at_flip`]. The bound is
+    /// the cap plus the pending frame, so one flip queues
+    /// its own scenes and no more; past that the scenes keep
+    /// their descriptions for the inline settle, whose help
+    /// throttles the guest to the prover. Counted as
+    /// `stamp-forced`, the scenes the EndScene cap would
+    /// have left to the guest ladder.
+    fn queue_pending_stamp_jobs_past_cap(&mut self) {
         if !stamp_prover_attached() || resolver_attached() {
             return;
         }
-        let Some((_, geo)) = self.pending_geometry.iter_mut().find(|(pid, _)| *pid == id) else {
+        let ids: Vec<u64> = self
+            .pending_geometry
+            .iter()
+            .filter(|(_, geo)| geo.iter().any(|g| g.tex.is_some()))
+            .map(|(id, _)| *id)
+            .collect();
+        if ids.is_empty() {
             return;
+        }
+        let bound = stamp_queue_cap() + self.pending_geometry.len() as u32;
+        for id in ids {
+            if self.queue_stamp_job_capped(id, bound, false) {
+                SettleStats::note(&self.async_resolve.settle_stats.stamp_forced, 1);
+            }
+        }
+    }
+
+    /// [`Self::queue_stamp_job`] against an explicit bound.
+    /// Returns whether the job queued past the EndScene cap;
+    /// `count_backpressure` is the EndScene form's counter,
+    /// which a flip-time decline must not double-count for a
+    /// scene EndScene already declined once.
+    fn queue_stamp_job_capped(&mut self, id: u64, bound: u32, count_backpressure: bool) -> bool {
+        if !stamp_prover_attached() || resolver_attached() {
+            return false;
+        }
+        let Some((_, geo)) = self.pending_geometry.iter_mut().find(|(pid, _)| *pid == id) else {
+            return false;
         };
         if geo.iter().all(|g| g.tex.is_none()) {
-            return;
+            return false;
         }
         // Host -> slot, and nothing else is taken inside: the
         // worker takes slot, releases it, then takes snaps.
@@ -654,12 +712,15 @@ impl VitaState {
         // in a dead queue nobody proves or posts. Decline
         // like backpressure, descriptions staying put.
         if slot.stop {
-            return;
+            return false;
         }
-        if slot.stamp_in_flight >= stamp_queue_cap() {
-            StampStats::note(&self.async_resolve.stamp_stats.backpressure);
-            return;
+        if slot.stamp_in_flight >= bound {
+            if count_backpressure {
+                StampStats::note(&self.async_resolve.stamp_stats.backpressure);
+            }
+            return false;
         }
+        let past_cap = slot.stamp_in_flight >= stamp_queue_cap();
         let tex = geo.iter_mut().map(|g| g.tex.take()).collect();
         slot.stamp_in_flight += 1;
         slot.stamp_queue.push_back(StampJob {
@@ -671,6 +732,7 @@ impl VitaState {
         });
         StampStats::note(&self.async_resolve.stamp_stats.queued);
         self.async_resolve.cv.notify_all();
+        past_cap
     }
 
     /// Apply every stamp job the prover has posted. A tex-failed

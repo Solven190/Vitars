@@ -164,6 +164,11 @@ pub struct SettleStats {
     /// pays back from the overlap.
     pub(super) geometry_sync_waits: std::sync::atomic::AtomicU64,
     pub(super) geometry_sync_wait_us: std::sync::atomic::AtomicU64,
+    /// Scenes queued to the stamp prover at the flip past
+    /// the EndScene cap - the scenes backpressure would
+    /// have left to the guest ladder and, with the geometry
+    /// worker up, settled the whole flip inline.
+    pub(super) stamp_forced: std::sync::atomic::AtomicU64,
 }
 
 /// One read of [`SettleStats`].
@@ -195,6 +200,7 @@ pub struct SettleStatsSnapshot {
     pub geometry_present_wait_us: u64,
     pub geometry_sync_waits: u64,
     pub geometry_sync_wait_us: u64,
+    pub stamp_forced: u64,
 }
 
 impl SettleStats {
@@ -227,6 +233,7 @@ impl SettleStats {
             geometry_present_wait_us: self.geometry_present_wait_us.load(Relaxed),
             geometry_sync_waits: self.geometry_sync_waits.load(Relaxed),
             geometry_sync_wait_us: self.geometry_sync_wait_us.load(Relaxed),
+            stamp_forced: self.stamp_forced.load(Relaxed),
         }
     }
 
@@ -246,7 +253,7 @@ impl SettleStatsSnapshot {
             }
         };
         format!(
-            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms geometry-sync-waits {} geometry-sync-wait {:.2}ms/wait compare-hits {:.1}/settle compare-declines {:.1}/settle compare {:.2}ms/settle | stamp hits {} misses {} backpressure {} failed {}",
+            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms geometry-sync-waits {} geometry-sync-wait {:.2}ms/wait compare-hits {:.1}/settle compare-declines {:.1}/settle stamp-forced {} compare {:.2}ms/settle | stamp hits {} misses {} backpressure {} failed {}",
             self.settles,
             if self.settles == 0 {
                 0.0
@@ -319,6 +326,7 @@ impl SettleStatsSnapshot {
             } else {
                 stamp.compare_declines as f64 / self.settles as f64
             },
+            self.stamp_forced,
             per(stamp.compare_us),
             stamp.hits,
             stamp.misses,
