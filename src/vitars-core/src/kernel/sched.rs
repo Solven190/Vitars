@@ -460,6 +460,17 @@ struct Slot<T> {
     stops_window: [u64; 4],
 }
 
+/// One gathered host-mirror snapshot: the contiguous slots
+/// in `buf` (gaps named by `seen`), any past the cap in
+/// `overflow`, and how many slots the host wrote.
+struct MirrorGather {
+    buf: [u8; 64 * 4],
+    seen: [bool; 64],
+    top: usize,
+    overflow: Vec<(u32, u32)>,
+    written: usize,
+}
+
 /// Whether affinity `mask` lets a thread run on `core`. The
 /// kernel names user cores in bits 16..18; a mask with none of
 /// those bits is read as its low bits naming the cores (the
@@ -636,6 +647,16 @@ pub struct SchedCore<E: GuestEngine, H: ImportDispatch> {
     census_runnable_retired: [u64; 5],
     census_stops: [u64; 4],
     census_blocks: [u64; census::BLOCK_REASONS.len()],
+    /// Census-window pick refreshes paid and skipped by the
+    /// generation gate (see [`ImportDispatch::thread_sched_generation`]).
+    census_pick_refreshes: u64,
+    census_pick_refresh_skips: u64,
+    /// The host's priority/affinity generation, read lock-free
+    /// at the pick; `None` for a host that does not promise
+    /// the bump, whose picks refresh every time.
+    sched_gen: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// The generation the slots were last seeded/refreshed at.
+    sched_gen_seen: u64,
     /// Trap/host faults recorded at thread end (see [`on_finished`](Self::on_finished)).
     /// Host-side faults (a guest abort) live on the host state instead - the scheduler
     /// cannot reach it, so the run-end summary merges both logs.
@@ -667,8 +688,33 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             census_runnable_retired: [0; 5],
             census_stops: [0; 4],
             census_blocks: [0; census::BLOCK_REASONS.len()],
+            census_pick_refreshes: 0,
+            census_pick_refresh_skips: 0,
+            sched_gen: None,
+            sched_gen_seen: 0,
             faults: FaultLog::new(),
         };
+        // Seed the main slot from the host record and take the
+        // generation handle, in one lock at construction: the
+        // pick gate may then skip its first refresh exactly as
+        // it skips later ones, because the slot already holds
+        // what that refresh would read (the drain seeds every
+        // spawned slot the same way).
+        {
+            let host_arc = core.host.clone();
+            let host = host_arc.lock().unwrap_or_else(|e| e.into_inner());
+            core.sched_gen = host.thread_sched_generation();
+            if let Some(generation) = &core.sched_gen {
+                core.sched_gen_seen = generation.load(Ordering::Acquire);
+            }
+            let (priority, affinity) = host.thread_sched(core.threads[0].thid);
+            if let Some(priority) = priority {
+                core.threads[0].priority = priority;
+            }
+            if let Some(affinity) = affinity {
+                core.threads[0].affinity = affinity;
+            }
+        }
         // If this build inlined any host-mirror read, the host must actually be filling
         // the block. Check it once, here, while the failure is still one line from its
         // cause: an unfilled mirror means every inlined read returns a word that never
@@ -697,6 +743,19 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         let Some(base) = self.engine.mirror_base() else {
             return 0;
         };
+        let gather = {
+            let mut host = self.lock_host();
+            Self::gather_mirror(&mut host)
+        };
+        self.write_mirror(base, gather)
+    }
+
+    /// The mirror snapshot gathered under a host lock the
+    /// caller already holds, so the pick's notes and the
+    /// mirror share one acquisition instead of queueing twice
+    /// behind a peer's host call. The write stays outside:
+    /// guest memory is not the host lock's to hold.
+    fn gather_mirror(host: &mut H) -> MirrorGather {
         // GATHER, THEN WRITE ONCE. This runs before EVERY resume, and a resume is the
         // scheduler's unit of work - MEASURED at 544-789 rounds a frame on one title.
         //
@@ -712,36 +771,49 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // with zeros - that would be a silent wrong answer, and this is a cache the guest
         // reads as truth.
         const CAP_SLOTS: usize = 64;
-        let mut buf = [0u8; CAP_SLOTS * 4];
-        let mut seen = [false; CAP_SLOTS];
-        let mut top = 0usize;
-        let mut overflow: Vec<(u32, u32)> = Vec::new();
-        let written = self.lock_host().refresh_mirror(&mut |slot, value| {
-                let s = slot as usize;
-                if s < CAP_SLOTS {
-                    buf[s * 4..s * 4 + 4].copy_from_slice(&value.to_le_bytes());
-                    seen[s] = true;
-                    top = top.max(s + 1);
-                } else {
-                    // A block this big means the "only values that cannot change while guest
-                    // code runs" rule was abandoned; carry it correctly and let the size show.
-                    overflow.push((slot, value));
-                }
-            });
-        if seen[..top].iter().all(|&s| s) {
-            self.engine.write_mem(base, &buf[..top * 4]);
+        let mut gather = MirrorGather {
+            buf: [0u8; CAP_SLOTS * 4],
+            seen: [false; CAP_SLOTS],
+            top: 0,
+            overflow: Vec::new(),
+            written: 0,
+        };
+        gather.written = host.refresh_mirror(&mut |slot, value| {
+            let at = slot as usize;
+            if at < CAP_SLOTS {
+                gather.buf[at * 4..at * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                gather.seen[at] = true;
+                gather.top = gather.top.max(at + 1);
+            } else {
+                // A block this big means the "only values that cannot change while guest
+                // code runs" rule was abandoned; carry it correctly and let the size show.
+                gather.overflow.push((slot, value));
+            }
+        });
+        gather
+    }
+
+    /// Write a gathered mirror snapshot into guest memory.
+    fn write_mirror(&mut self, base: u32, gather: MirrorGather) -> usize {
+        if gather.seen[..gather.top].iter().all(|&seen| seen) {
+            self.engine.write_mem(base, &gather.buf[..gather.top * 4]);
         } else {
-            for (s, _) in seen[..top].iter().enumerate().filter(|(_, set)| **set) {
-                let at = s * 4;
-                self.engine
-                    .write_mem(base.wrapping_add(s as u32 * 4), &buf[at..at + 4]);
+            for (at, _) in gather.seen[..gather.top]
+                .iter()
+                .enumerate()
+                .filter(|(_, seen)| **seen)
+            {
+                self.engine.write_mem(
+                    base.wrapping_add(at as u32 * 4),
+                    &gather.buf[at * 4..at * 4 + 4],
+                );
             }
         }
-        for (slot, value) in overflow {
+        for (slot, value) in gather.overflow {
             self.engine
                 .write_mem(base.wrapping_add(slot * 4), &value.to_le_bytes());
         }
-        written
+        gather.written
     }
 
     /// Borrow the engine (e.g. to read guest memory or the shared host after a run).
@@ -944,6 +1016,8 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             runnable_retired: std::mem::take(&mut self.census_runnable_retired),
             stops: std::mem::take(&mut self.census_stops),
             block_reasons: std::mem::take(&mut self.census_blocks),
+            pick_refreshes: std::mem::take(&mut self.census_pick_refreshes),
+            pick_refresh_skips: std::mem::take(&mut self.census_pick_refresh_skips),
         }
     }
 
@@ -1276,9 +1350,27 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // only the host's record. Refresh every live slot from
         // the host so this pick - and the census and dumps that
         // read the slot - order by the priority the title last
-        // asked for. One host lock for the live table, which the
-        // pick already pays at its end.
-        {
+        // asked for. The refresh is generation-gated: the host
+        // bumps a lock-free generation only when a priority or
+        // affinity actually changes, slots are seeded from the
+        // record as they spawn, so while the generation stands
+        // the slots already hold what the refresh would read
+        // and the pick pays neither the host lock - one queue
+        // behind a peer's host call per pick under parallel
+        // resumes, with a worker idle behind it - nor a probe
+        // per live slot. A host with no generation refreshes
+        // every pick, as before. The generation is read BEFORE
+        // the lock and remembered as read, so a change landing
+        // between the read and the lock is refreshed once more
+        // at the next pick, never skipped.
+        let generation = self
+            .sched_gen
+            .as_ref()
+            .map(|generation| generation.load(Ordering::Acquire));
+        if generation.is_some_and(|generation| generation == self.sched_gen_seen) {
+            self.census_pick_refresh_skips += 1;
+        } else {
+            self.census_pick_refreshes += 1;
             let host = self.host.lock().unwrap_or_else(|e| e.into_inner());
             for &i in &self.live {
                 let (priority, affinity) = host.thread_sched(self.threads[i].thid);
@@ -1288,6 +1380,10 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 if let Some(affinity) = affinity {
                     self.threads[i].affinity = affinity;
                 }
+            }
+            drop(host);
+            if let Some(generation) = generation {
+                self.sched_gen_seen = generation;
             }
         }
         // Strict priority, but only among threads not on the spin cooldown: a CPU-bound
@@ -1535,19 +1631,26 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         } else {
             0
         };
-        {
+        // Guest code is about to run, so the host-mirror block has to be current. This
+        // is the one place both schedulers (native and browser) pass through on their
+        // way to a resume, which is why the refresh lives here rather than in either
+        // loop - a resume path that skipped it would serve a stale clock. The notes
+        // and the mirror gather share one host lock, in the order they always ran:
+        // a second acquisition here is a second queue behind a peer's host call
+        // with the picked worker idle. The mirror write stays outside the lock.
+        let mirror = {
             let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
             h.note_runnable_others(thid, others);
             h.set_current_thread(thid);
             h.note_thread_cpu(thid, crate::vita::threadmgr::cpu_id(core));
-        }
-        // Guest code is about to run, so the host-mirror block has to be current. This
-        // is the one place both schedulers (native and browser) pass through on their
-        // way to a resume, which is why the refresh lives here rather than in either
-        // loop - a resume path that skipped it would serve a stale clock.
-        {
+            self.engine.mirror_base().map(|base| {
+                let _m = crate::perf::scope(crate::perf::Phase::SchedMirror);
+                (base, Self::gather_mirror(&mut h))
+            })
+        };
+        if let Some((base, gather)) = mirror {
             let _m = crate::perf::scope(crate::perf::Phase::SchedMirror);
-            self.refresh_mirror();
+            self.write_mirror(base, gather);
         }
         Some((idx, core))
     }
@@ -1564,7 +1667,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // workload-dependent. Measured before this: the game clock ran 1.08x on one title
         // and 4.34x on another, same build, same day. No flat per-quantum constant can fit
         // both, because a quantum is not a unit of work. Fuel is.
-        self.charge_guest_work(idx);
+        let charge = self.guest_work_charge(idx);
         let bucket = match stop {
             Stop::Quantum => census::STOP_QUANTUM,
             Stop::Blocked => census::STOP_BLOCKED,
@@ -1574,7 +1677,8 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         self.census_stops[bucket] += 1;
         match stop {
             Stop::Blocked => {
-                self.park_for_census(idx);
+                let owed = self.park_for_census(idx);
+                self.fold_host_calls(charge, owed, None);
                 None
             }
             Stop::Flip => {
@@ -1587,7 +1691,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 // The park may be zero (the guest is already late), in which case the
                 // sleep waiter fires on the next scheduler pass and this costs one
                 // reschedule - which is also what hardware does at a frame boundary.
-                self.park_for_census(idx);
+                let owed = self.park_for_census(idx);
                 // Count the frame and advance any frame-keyed input (a scripted input
                 // timeline) in lockstep with the render loop.
                 self.frames += 1;
@@ -1610,6 +1714,8 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                     self.census_runnable_retired = [0; 5];
                     self.census_stops = [0; 4];
                     self.census_blocks = [0; census::BLOCK_REASONS.len()];
+                    self.census_pick_refreshes = 0;
+                    self.census_pick_refresh_skips = 0;
                 }
                 // Stamp the ENGINE-AGNOSTIC frame counter beside the scheduler's own, so a
                 // diagnostic that lives outside this crate can put a frame number on its
@@ -1623,10 +1729,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 // Without it those lines are an undivided stream and "which frame flipped what"
                 // - the whole question behind a picture that strobes - cannot be read off them.
                 tracing::trace!(target: "vitars::display", frame = self.frames, "frame boundary");
-                {
-                    let _f = crate::perf::scope(crate::perf::Phase::FrameBoundary);
-                    self.lock_host().on_frame_boundary(self.frames);
-                }
+                self.fold_host_calls(charge, owed, Some(self.frames));
                 // Let the engine arm anything keyed to a frame (see
                 // [`GuestEngine::on_frame`]); a no-op in an ordinary build.
                 self.engine.on_frame(self.frames);
@@ -1641,6 +1744,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 self.threads[idx].state = ThreadState::Runnable;
                 self.threads[idx].cooled = true;
                 self.threads[idx].quanta += 1;
+                self.fold_host_calls(charge, None, None);
                 None
             }
         }
@@ -1670,7 +1774,15 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// slots itself, exactly as this charge always did there. `cooled` is an
     /// anti-starvation nudge inside our one-baton rotation and says nothing about whether a
     /// thread could run on hardware, so it is not consulted.
-    fn charge_guest_work(&mut self, idx: usize) {
+    /// The charge for thread `idx`'s resume, computed without
+    /// the host lock: `(divisor, fuel, retired)` for
+    /// [`ImportDispatch::on_guest_work`], or `None` when the
+    /// resume billed nothing. Split from applying it so a
+    /// fold's host calls - charge, wait bucket, frame
+    /// boundary, thread exit - share one lock acquisition in
+    /// their old order instead of queueing once per call
+    /// behind a peer's host call.
+    fn guest_work_charge(&mut self, idx: usize) -> Option<(usize, u64, Option<u64>)> {
         // The pick's divisor, taken so no later fold can spend it
         // twice; 0 when none was sampled (the baton, or a fold
         // driven without a pick), and the fold then counts for
@@ -1682,7 +1794,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         let fuel = self.threads[idx].thread_mut().fuel_used();
         if fuel.is_none() && self.threads[idx].thread_mut().arm_retired().is_none() {
             self.fuel_unreported += 1;
-            return;
+            return None;
         }
         // Saturating, not wrapping: an engine that reports a cumulative counter which ever
         // goes backwards is one whose accounting is wrong, and a huge bogus charge would
@@ -1711,7 +1823,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         };
         if burned == 0 && retired.unwrap_or(0) == 0 {
             self.fuel_idle += 1;
-            return;
+            return None;
         }
         // The divisor the pick sampled in parallel mode. The
         // fallback counts the LIVE slots at the fold - Runnable
@@ -1757,7 +1869,40 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             self.fuel_max = self.fuel_max.max(burned);
         }
         self.arm_total = self.arm_total.saturating_add(retired.unwrap_or(0));
-        self.lock_host().on_guest_work(divisor, burned, retired);
+        Some((divisor, burned, retired))
+    }
+
+    /// Apply a computed charge under a host lock the caller
+    /// already holds.
+    fn apply_guest_work(host: &mut H, charge: Option<(usize, u64, Option<u64>)>) {
+        if let Some((divisor, burned, retired)) = charge {
+            host.on_guest_work(divisor, burned, retired);
+        }
+    }
+
+    /// A fold's host calls under ONE lock acquisition, in the
+    /// order they always ran: the work charge, the parked
+    /// thread's wait bucket, the frame boundary.
+    fn fold_host_calls(
+        &mut self,
+        charge: Option<(usize, u64, Option<u64>)>,
+        bucket_thid: Option<i32>,
+        frame: Option<u64>,
+    ) {
+        if charge.is_none() && bucket_thid.is_none() && frame.is_none() {
+            return;
+        }
+        let host = self.host.clone();
+        let mut host = host.lock().unwrap_or_else(|e| e.into_inner());
+        Self::apply_guest_work(&mut host, charge);
+        if let Some(thid) = bucket_thid {
+            let bucket = host.thread_wait_bucket(thid);
+            self.census_blocks[bucket] += 1;
+        }
+        if let Some(frame) = frame {
+            let _f = crate::perf::scope(crate::perf::Phase::FrameBoundary);
+            host.on_frame_boundary(frame);
+        }
     }
 
     /// `(total fuel burned, samples, largest single burn)`.
@@ -1834,7 +1979,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // BEFORE release pools the backend and its counters read as
         // absent. Uncharged, every thread's last resume vanished from
         // the clock, the retired total and the census alike.
-        self.charge_guest_work(idx);
+        let charge = self.guest_work_charge(idx);
         self.threads[idx].stops_window[census::STOP_FINISHED] += 1;
         self.census_stops[census::STOP_FINISHED] += 1;
         let thid = self.threads[idx].thid;
@@ -1869,11 +2014,15 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 // rest of the run is a leak measured in gigabytes.
                 self.threads[idx].thread_mut().release();
                 // Tell the host this thread ended, so any sibling waiting on it can be
-                // woken (the wake is drained right after, by the caller).
-                self.lock_host().set_thread_exit(thid, code);
+                // woken (the wake is drained right after, by the caller). The charge
+                // rides the same lock acquisition, ahead of the exit as it always ran.
+                let mut host = self.lock_host();
+                Self::apply_guest_work(&mut host, charge);
+                host.set_thread_exit(thid, code);
                 None
             }
             FiberEnd::ProcessHalt(code) => {
+                Self::apply_guest_work(&mut self.lock_host(), charge);
                 self.threads[idx].state = ThreadState::Finished(code);
                 // The process is over: mark every other live thread finished too.
                 for t in self.threads.iter_mut() {
@@ -1900,6 +2049,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 Some(RunReport::Finished(code))
             }
             FiberEnd::Error(e) => {
+                Self::apply_guest_work(&mut self.lock_host(), charge);
                 self.record_error_fault(idx, thid, &e);
                 // The trapped thread is dead even though its peers
                 // are not: mark and retire its slot and release its
@@ -2093,16 +2243,30 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // that timed out - see `ImportDispatch::resolve_deferred`). It can push wakes of
         // its own, so it has to run ahead of the take below or they would sit until the
         // next drain, one whole scheduling round late.
-        let (spawns, wakes, terminations, stat_writes) =
-            self.with_host_words(|host, words| {
-                host.resolve_deferred(words);
-                (
-                    host.take_spawns(),
-                    host.take_wakes(),
-                    host.take_terminations(),
-                    host.take_stat_writes(),
-                )
-            });
+        let (spawns, wakes, terminations, stat_writes) = self.with_host_words(|host, words| {
+            host.resolve_deferred(words);
+            // Each spawn's priority/affinity as the host
+            // record holds them NOW, read inside this lock:
+            // the new slot is seeded from them, so its first
+            // pick needs no refresh to order or place it -
+            // which is what lets the pick gate skip refreshes
+            // across spawns. A change after this drain bumps
+            // the generation and the next pick refreshes.
+            let spawns = host
+                .take_spawns()
+                .into_iter()
+                .map(|sp| {
+                    let sched = host.thread_sched(sp.thid);
+                    (sp, sched)
+                })
+                .collect::<Vec<_>>();
+            (
+                spawns,
+                host.take_wakes(),
+                host.take_terminations(),
+                host.take_stat_writes(),
+            )
+        });
         for thid in terminations {
             self.terminate(thid);
         }
@@ -2114,7 +2278,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         for (addr, value) in stat_writes {
             self.engine.write_mem(addr, &value.to_le_bytes());
         }
-        for sp in spawns {
+        for (sp, (priority, affinity)) in spawns {
             let spawned =
                 crate::perf::time(crate::perf::Phase::ThreadSpawn, || self.engine.spawn(&sp));
             match spawned {
@@ -2129,7 +2293,14 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                     }
                     // A new slot is appended, so pushing its index keeps `live` ascending.
                     self.live.push(self.threads.len());
-                    self.threads.push(Slot::new(thread, ThreadState::Runnable))
+                    let mut slot = Slot::new(thread, ThreadState::Runnable);
+                    if let Some(priority) = priority {
+                        slot.priority = priority;
+                    }
+                    if let Some(affinity) = affinity {
+                        slot.affinity = affinity;
+                    }
+                    self.threads.push(slot)
                 }
                 // A spawn whose entry was not translated: record it as finished with
                 // code 0 so a later join does not hang.
@@ -2178,17 +2349,18 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// Blocking on a wait that has already been satisfied is the lost wakeup this whole
     /// mechanism exists to prevent; see [`SchedCore::wake_tokens`] for the ordering that
     /// produces it and the run it stopped dead.
-    /// Park thread `idx` for a Blocked/Flip stop and count why in the
-    /// census window: the host's wait bucket at the park (the one
-    /// moment it is certainly current), or the token bucket when a
-    /// banked wake consumed the block before it parked.
-    fn park_for_census(&mut self, idx: usize) {
+    /// Park thread `idx` for a Blocked/Flip stop. Returns the
+    /// thid whose host wait bucket the fold still owes the
+    /// census window (read under the fold's one host lock, at
+    /// the park - the one moment it is certainly current), or
+    /// `None` when a banked wake consumed the block before it
+    /// parked and the token bucket is counted here.
+    fn park_for_census(&mut self, idx: usize) -> Option<i32> {
         if self.block_or_consume_token(idx) {
-            let thid = self.threads[idx].thid;
-            let bucket = self.lock_host().thread_wait_bucket(thid);
-            self.census_blocks[bucket] += 1;
+            Some(self.threads[idx].thid)
         } else {
             self.census_blocks[census::BLOCK_TOKEN] += 1;
+            None
         }
     }
 
@@ -2272,7 +2444,8 @@ where
             .map(|at| self.deferred_terminations.remove(at))
             .is_some();
         if matches!(self.threads[idx].state, ThreadState::Finished(_)) {
-            self.charge_guest_work(idx);
+            let charge = self.guest_work_charge(idx);
+            Self::apply_guest_work(&mut self.lock_host(), charge);
             self.threads[idx].thread_mut().release();
             return None;
         }
@@ -2282,7 +2455,8 @@ where
                 | ThreadStep::Finished(FiberEnd::Error(_))
         );
         if deferred && !run_verdict {
-            self.charge_guest_work(idx);
+            let charge = self.guest_work_charge(idx);
+            Self::apply_guest_work(&mut self.lock_host(), charge);
             // Back to runnable so `terminate` applies it now instead
             // of deferring it a second time.
             self.threads[idx].state = ThreadState::Runnable;

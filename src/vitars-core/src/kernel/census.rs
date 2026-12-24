@@ -128,6 +128,12 @@ pub struct CensusWindow {
     pub block_reasons: [u64; BLOCK_REASONS.len()],
     /// Guest instructions retired in the window, summed over rows.
     pub retired: u64,
+    /// Picks that paid the live-slot priority/affinity refresh
+    /// under the host lock, and picks the generation gate
+    /// skipped it for: the pair says whether a title changes
+    /// priorities often enough to defeat the gate.
+    pub pick_refreshes: u64,
+    pub pick_refresh_skips: u64,
 }
 
 impl CensusWindow {
@@ -165,6 +171,10 @@ impl CensusWindow {
             *a = a.saturating_add(*b);
         }
         self.retired = self.retired.saturating_add(other.retired);
+        self.pick_refreshes = self.pick_refreshes.saturating_add(other.pick_refreshes);
+        self.pick_refresh_skips = self
+            .pick_refresh_skips
+            .saturating_add(other.pick_refresh_skips);
     }
 
     /// Rows by window retired, most first, at most `n` of them.
@@ -295,6 +305,11 @@ impl CensusWindow {
         if !any_block {
             s.push_str(" none");
         }
+        let _ = write!(
+            s,
+            " refresh {}/{}",
+            self.pick_refreshes, self.pick_refresh_skips
+        );
         s
     }
 }

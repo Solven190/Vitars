@@ -502,6 +502,20 @@ pub trait ImportDispatch {
         (self.thread_priority(thid), self.thread_affinity(thid))
     }
 
+    /// The generation of every thread's priority/affinity,
+    /// readable WITHOUT the host lock, bumped only when one
+    /// actually changes. The pick compares it against the
+    /// generation its last refresh read and skips the refresh -
+    /// the lock and a probe per live slot - while they match,
+    /// which is exact only if every change bumps it and every
+    /// new slot is seeded from [`thread_sched`](Self::thread_sched)
+    /// as it spawns (the drain does). `None` (the default)
+    /// refreshes at every pick, as a host that cannot promise
+    /// the bump must.
+    fn thread_sched_generation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
+
     /// Thread `thid` was picked to run on the guest CPU whose
     /// id is `cpu_id` (`SCE_KERNEL_CPU_ID_USER_0` shifted by
     /// the core index). What `sceKernelGetCpuId` and thread
@@ -885,6 +899,10 @@ impl ImportDispatch for VitaEnv {
 
     fn thread_sched(&self, thid: i32) -> (Option<i32>, Option<i32>) {
         self.state.thread_sched(thid)
+    }
+
+    fn thread_sched_generation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        Some(self.state.sched_generation())
     }
 
     fn note_thread_cpu(&mut self, thid: i32, cpu_id: u32) {
@@ -1624,6 +1642,10 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn thread_sched(&self, thid: i32) -> (Option<i32>, Option<i32>) {
         self.borrow().thread_sched(thid)
+    }
+
+    fn thread_sched_generation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        self.borrow().thread_sched_generation()
     }
 
     fn note_thread_cpu(&mut self, thid: i32, cpu_id: u32) {

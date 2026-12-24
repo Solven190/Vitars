@@ -203,6 +203,13 @@ struct ParHost {
     /// them after a guest priority change.
     priorities: std::collections::HashMap<i32, i32>,
     affinities: std::collections::HashMap<i32, i32>,
+    /// Bumped by a simulated guest priority/affinity change, as
+    /// the real host bumps its generation inside those calls.
+    sched_gen: Arc<AtomicU64>,
+    /// `thread_sched` probes the pick refresh paid.
+    sched_probes: Arc<AtomicU64>,
+    /// Coordinator host calls in order, for the fold-order pin.
+    host_calls: Arc<StdMutex<Vec<&'static str>>>,
     /// CPU id each thread was last picked on, shared so a
     /// scripted resume can read its own assignment.
     cpus: Arc<StdMutex<std::collections::HashMap<i32, u32>>>,
@@ -264,6 +271,23 @@ impl ImportDispatch for ParHost {
     fn thread_affinity(&self, thid: i32) -> Option<i32> {
         self.affinities.get(&thid).copied()
     }
+    fn thread_sched(&self, thid: i32) -> (Option<i32>, Option<i32>) {
+        self.sched_probes.fetch_add(1, Ordering::SeqCst);
+        (
+            self.priorities.get(&thid).copied(),
+            self.affinities.get(&thid).copied(),
+        )
+    }
+    fn thread_sched_generation(&self) -> Option<Arc<AtomicU64>> {
+        Some(self.sched_gen.clone())
+    }
+    fn on_guest_work(&mut self, _divisor: usize, _fuel: u64, _retired: Option<u64>) {
+        self.host_calls.lock().unwrap().push("guest_work");
+    }
+    fn thread_wait_bucket(&self, _thid: i32) -> usize {
+        self.host_calls.lock().unwrap().push("wait_bucket");
+        census::BLOCK_OTHER
+    }
     fn note_thread_cpu(&mut self, thid: i32, cpu_id: u32) {
         self.cpus.lock().unwrap().insert(thid, cpu_id);
     }
@@ -297,6 +321,7 @@ impl ImportDispatch for ParHost {
         self.notifier = notifier;
     }
     fn on_frame_boundary(&mut self, frame: u64) {
+        self.host_calls.lock().unwrap().push("frame_boundary");
         if let Some(signal) = &self.signal {
             signal.store(true, Ordering::SeqCst);
         }
@@ -318,10 +343,16 @@ fn scheduler(
     let mut sched = Scheduler::new(engine, host.clone(), main);
     for thread in extra {
         sched.core.live.push(sched.core.threads.len());
-        sched
-            .core
-            .threads
-            .push(Slot::new(thread, ThreadState::Runnable));
+        // Seed as the drain seeds a spawn, from the host record.
+        let (priority, affinity) = host.lock().unwrap().thread_sched(thread.thid);
+        let mut slot = Slot::new(thread, ThreadState::Runnable);
+        if let Some(priority) = priority {
+            slot.priority = priority;
+        }
+        if let Some(affinity) = affinity {
+            slot.affinity = affinity;
+        }
+        sched.core.threads.push(slot);
     }
     (sched, host)
 }
@@ -1259,5 +1290,147 @@ fn bench_signal_then_spin_handoffs() {
         "signal-then-spin: {ROUNDS} handoffs in {wall:?} ({:.0} handoffs/sec, {:.1} us/handoff)",
         ROUNDS as f64 / wall.as_secs_f64(),
         wall.as_secs_f64() * 1e6 / ROUNDS as f64,
+    );
+}
+
+/// The pick refresh is generation-gated: with no guest
+/// priority/affinity change since the last refresh, picks pay
+/// no host lock and no per-live-slot probe for it (the slots
+/// were seeded at construction/spawn, as the drain seeds a
+/// spawn). A change bumps the generation and the next pick
+/// refreshes and orders by the new priority.
+#[test]
+fn pick_refresh_is_generation_gated() {
+    let (main, _, _) = par_thread(0x40, 0x40, vec![finish(7)]);
+    let (worker, _, _) = par_thread(0x41, 0x80, vec![finish(0)]);
+    let mut host = ParHost::default();
+    host.priorities.insert(0x40, 0x40);
+    host.priorities.insert(0x41, 0x80);
+    let probes = host.sched_probes.clone();
+    let generation = host.sched_gen.clone();
+    let (mut sched, host) = scheduler(main, vec![worker], Vec::new(), host);
+    let seeded = probes.load(Ordering::SeqCst);
+    for _ in 0..8 {
+        assert_eq!(sched.core.pick_next(), Some(0));
+    }
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        seeded,
+        "unchanged generation: no refresh probes across picks"
+    );
+    // A guest priority change, as the real host records it:
+    // the record moves and the generation bumps.
+    {
+        let mut h = host.lock().unwrap();
+        h.priorities.insert(0x41, 0x20);
+        generation.fetch_add(1, Ordering::SeqCst);
+    }
+    assert_eq!(sched.core.pick_next(), Some(1), "raised thread picked");
+    assert!(
+        probes.load(Ordering::SeqCst) > seeded,
+        "changed generation refreshes"
+    );
+    let refreshed = probes.load(Ordering::SeqCst);
+    assert_eq!(sched.core.pick_next(), Some(1));
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        refreshed,
+        "gate closes again after the refresh"
+    );
+}
+
+/// A spawn is seeded from the host record inside the drain's
+/// own host lock, so its first pick needs no refresh to place
+/// it by its affinity.
+#[test]
+fn drain_seeds_spawn_sched_without_a_pick_refresh() {
+    let (main, _, _) = par_thread(0x40, 0x40, vec![finish(7)]);
+    let (spawned, _, _) = par_thread(0x42, 0x60, vec![finish(0)]);
+    let mut host = ParHost::default();
+    host.priorities.insert(0x42, 0x30);
+    host.affinities.insert(0x42, 0x0002_0000);
+    host.spawns.push(Reentry {
+        entry: 0x1000,
+        arg_len: 0,
+        arg_ptr: 0,
+        r2: 0,
+        r3: 0,
+        stack_top: 0x8000,
+        thid: 0x42,
+        priority: 0x60,
+    });
+    let probes = host.sched_probes.clone();
+    let (mut sched, _host) = scheduler(main, Vec::new(), vec![spawned], host);
+    sched.core.drain();
+    assert_eq!(sched.core.threads[1].priority, 0x30, "seeded priority");
+    assert_eq!(
+        sched.core.threads[1].affinity, 0x0002_0000,
+        "seeded affinity"
+    );
+    let seeded = probes.load(Ordering::SeqCst);
+    assert_eq!(sched.core.pick_next(), Some(1));
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        seeded,
+        "first pick after spawn pays no refresh"
+    );
+}
+
+/// The fold's host calls keep their order when they share one
+/// lock acquisition: charge, wait bucket, frame boundary.
+#[test]
+fn fold_host_calls_keep_their_order() {
+    let (main, resumes, _) = par_thread(0x40, 0x40, vec![finish(7)]);
+    let host = ParHost::default();
+    let calls = host.host_calls.clone();
+    let (mut sched, _host) = scheduler(main, Vec::new(), Vec::new(), host);
+    // One resume's worth of retired work, then a flip fold.
+    resumes.fetch_add(1, Ordering::SeqCst);
+    let _ = sched.core.on_suspended(0, Stop::Flip, u64::MAX);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec!["guest_work", "wait_bucket", "frame_boundary"]
+    );
+}
+
+/// Coordinator cycle, local and synthetic: one runnable
+/// thread burning quanta beside fifteen blocked live threads,
+/// so every round pays the fold, the drain and a pick whose
+/// refresh walks sixteen live slots. Instant resumes price
+/// the coordinator's own work - its host-lock acquisitions
+/// and refresh probes - with no guest work to hide in. Under
+/// parallel resumes each acquisition additionally queues
+/// behind a peer's host call, which this bench cannot price
+/// on a shared quota; the probe count is the exact part.
+#[test]
+#[ignore = "bench: run with --ignored --nocapture"]
+fn bench_coordinator_cycle() {
+    const ROUNDS: u64 = 100_000;
+    const LIVE: i32 = 16;
+    let mut host = ParHost::default();
+    for i in 0..LIVE {
+        host.priorities.insert(0x40 + i, 0x40);
+        host.affinities.insert(0x40 + i, 0x0007_0000);
+    }
+    let probes = host.sched_probes.clone();
+    let script = (0..=ROUNDS + 8).map(|_| step(Stop::Quantum)).collect();
+    let (main, _, _) = par_thread(0x40, 0x40, script);
+    let mut extra = Vec::new();
+    for i in 1..LIVE {
+        let (thread, _, _) = par_thread(0x40 + i, 0x40, vec![finish(0)]);
+        extra.push(thread);
+    }
+    let (mut sched, _host) = scheduler(main, extra, Vec::new(), host);
+    for slot in sched.core.threads.iter_mut().skip(1) {
+        slot.state = ThreadState::Blocked;
+    }
+    let started = Instant::now();
+    let report = sched.run_frames(u64::MAX, ROUNDS);
+    let wall = started.elapsed();
+    assert_eq!(report, RunReport::RoundLimit);
+    println!(
+        "coordinator cycle: {ROUNDS} rounds in {wall:?} ({:.2} us/round, {} refresh probes)",
+        wall.as_secs_f64() * 1e6 / ROUNDS as f64,
+        probes.load(Ordering::SeqCst),
     );
 }

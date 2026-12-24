@@ -175,6 +175,8 @@ static CENSUS: Mutex<CensusWindow> = Mutex::new(CensusWindow {
     stops: [0; 4],
     block_reasons: [0; vitars_core::census::BLOCK_REASONS.len()],
     retired: 0,
+    pick_refreshes: 0,
+    pick_refresh_skips: 0,
 });
 
 /// Merge one taken census window into the next summary line.

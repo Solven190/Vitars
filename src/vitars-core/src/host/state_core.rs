@@ -140,6 +140,7 @@ impl VitaState {
             process_param: 0,
             main_priority: DEFAULT_THREAD_PRIORITY,
             main_affinity: 0,
+            sched_gen: Arc::default(),
             main_cpu_id: crate::vita::threadmgr::CPU_ID_USER_0,
             modules: Vec::new(),
             sysmodule_unloaded: Vec::new(),
@@ -274,12 +275,30 @@ impl VitaState {
     /// main thread at [`Self::main_thread_priority`], and a thread the main thread creates
     /// with mask 0 inherits [`Self::main_affinity`].
     pub fn set_main_thread_request(&mut self, request: (Option<i32>, Option<i32>)) {
-        if let Some(p) = request.0 {
+        if let Some(p) = request.0
+            && p != self.main_priority
+        {
             self.main_priority = p;
+            self.note_sched_change();
         }
-        if let Some(m) = request.1 {
+        if let Some(m) = request.1
+            && m != self.main_affinity
+        {
             self.main_affinity = m;
+            self.note_sched_change();
         }
+    }
+
+    /// A thread record's priority or affinity actually changed:
+    /// move the generation the scheduler's pick gate reads.
+    pub(crate) fn note_sched_change(&self) {
+        self.sched_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The shared priority/affinity generation; see the field.
+    pub fn sched_generation(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.sched_gen.clone()
     }
 
     /// The priority the main thread starts at - [`DEFAULT_THREAD_PRIORITY`] unless the title's

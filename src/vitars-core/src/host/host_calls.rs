@@ -1233,6 +1233,16 @@ pub struct VitaState {
     /// every user core). The main thread has no create record, so these stand in for one.
     main_priority: i32,
     main_affinity: i32,
+    /// Generation of every thread record's priority/affinity
+    /// (the main thread's pair included), bumped only when one
+    /// actually changes. Shared outside the host lock so the
+    /// scheduler's pick can read it lock-free and skip its
+    /// live-slot refresh - a host-lock acquisition plus a probe
+    /// per live slot, queueing behind a peer's host call under
+    /// parallel resumes - while nothing it would read has moved.
+    /// A spawn needs no bump: the drain seeds the new slot from
+    /// the record inside its own host lock.
+    sched_gen: Arc<std::sync::atomic::AtomicU64>,
     /// The main thread's last-picked CPU, as `ThreadRec::cpu_id`
     /// is for a created thread.
     main_cpu_id: u32,

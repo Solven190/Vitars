@@ -477,14 +477,23 @@ impl VitaState {
             DEFAULT_THREAD_PRIORITY
         };
         let runner_mask = self.thread_cpu_affinity(logical_runner);
+        let mut sched_changed = false;
         if let Some(t) = self.thread_rec_mut(thid) {
             t.started = true;
             t.stack_top = stack_top;
+            sched_changed = t.priority != runner_priority;
             t.priority = runner_priority;
             t.init_priority = runner_priority;
             if runner_mask > 0 && fiber_runner_priority() {
+                sched_changed |= t.cpu_affinity != runner_mask;
                 t.cpu_affinity = runner_mask;
             }
+        }
+        if sched_changed {
+            // The drain seeds the spawn from this record, so the
+            // bump is belt to that brace: every priority/affinity
+            // mutation moves the pick gate's generation.
+            self.note_sched_change();
         }
         self.spawn_near.push((thid, logical_runner));
         self.pending_spawns.push(Reentry {
@@ -675,12 +684,21 @@ impl VitaState {
         match self.thread_rec_mut(thid) {
             Some(t) => {
                 let previous = t.priority;
-                t.priority = priority;
+                if priority != previous {
+                    t.priority = priority;
+                    self.note_sched_change();
+                }
                 Ok(previous)
             }
             // The INITIAL thread has no create record; its priority lives beside the table
             // (`current_priority` reads it from there too).
-            None if thid == MAIN_THID => Ok(std::mem::replace(&mut self.main_priority, priority)),
+            None if thid == MAIN_THID => {
+                let previous = std::mem::replace(&mut self.main_priority, priority);
+                if priority != previous {
+                    self.note_sched_change();
+                }
+                Ok(previous)
+            }
             None => Err(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID),
         }
     }
@@ -816,13 +834,19 @@ impl VitaState {
         let target = if thid == 0 { self.current } else { thid };
         match self.thread_rec_mut(target) {
             Some(t) => {
-                t.cpu_affinity = mask;
+                if t.cpu_affinity != mask {
+                    t.cpu_affinity = mask;
+                    self.note_sched_change();
+                }
                 0
             }
             // The INITIAL thread has no create record; its mask lives beside the
             // table, where the getter, placement and mask-0 inheritance read it.
             None if target == MAIN_THID => {
-                self.main_affinity = mask;
+                if self.main_affinity != mask {
+                    self.main_affinity = mask;
+                    self.note_sched_change();
+                }
                 0
             }
             None => SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID as i32,
@@ -1482,6 +1506,44 @@ mod thread_index_tests {
         // Main answers from beside the table, unknown from nowhere.
         assert_eq!(st.thread_sched(MAIN_THID).0, Some(DEFAULT_THREAD_PRIORITY));
         assert_eq!(st.thread_sched(0x9999), (None, None));
+    }
+
+    // The pick gate's generation moves only on an actual
+    // priority/affinity change - a same-value set, a refused
+    // change and a spawn (seeded by the drain) leave it, so a
+    // title re-asserting its priorities every frame does not
+    // defeat the gate, and no real change is skipped.
+    #[test]
+    fn sched_generation_moves_only_on_actual_change() {
+        let mut st = state_with_records(2);
+        let generation = st.sched_generation();
+        let read = || generation.load(std::sync::atomic::Ordering::Acquire);
+        let at = read();
+        // Same values: no move.
+        assert_eq!(st.change_thread_priority(0x100, 0x40), Ok(0x40));
+        assert_eq!(st.set_thread_cpu_affinity(0x100, 0x7), 0);
+        assert_eq!(read(), at);
+        // Refused: no move.
+        assert!(st.change_thread_priority(0x9999, 0x50).is_err());
+        assert_eq!(
+            st.set_thread_cpu_affinity(0x9999, 0x1),
+            SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID as i32
+        );
+        assert_eq!(read(), at);
+        // Real changes move it, main included.
+        assert_eq!(st.change_thread_priority(0x100, 0x50), Ok(0x40));
+        assert_eq!(read(), at + 1);
+        assert_eq!(st.set_thread_cpu_affinity(0x101, 0x1), 0);
+        assert_eq!(read(), at + 2);
+        assert_eq!(
+            st.change_thread_priority(MAIN_THID, 0x60),
+            Ok(DEFAULT_THREAD_PRIORITY)
+        );
+        assert_eq!(read(), at + 3);
+        assert_eq!(st.set_thread_cpu_affinity(MAIN_THID, 0x2), 0);
+        assert_eq!(read(), at + 4);
+        st.set_main_thread_request((Some(0x60), Some(0x2)));
+        assert_eq!(read(), at + 4, "same main request does not move it");
     }
 
     // Ignored synthetic bench: one pick's priority/affinity refresh
