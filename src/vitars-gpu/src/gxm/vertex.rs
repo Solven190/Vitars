@@ -764,8 +764,16 @@ const BLOB_MEMO_CAP: usize = 1024;
 /// a destination read that never splits the pass, or a split no draw needed. Dead
 /// entries are purged on the next miss and the map is capped, shedding its oldest
 /// quarter at the cap ([`evict_oldest`]) rather than clearing whole.
+///
+/// The key also carries the shader emission epoch: these verdicts are not functions
+/// of the blob alone - the destination-read and dual-source answers run the
+/// dest-blend lowering, the fold program is prepared from a recompile under the
+/// standing arms - so a verdict spelled under arms a setter has since flipped must
+/// never answer for the current spelling, exactly as the link memos key on the
+/// epoch. The epoch only moves forward, so an entry a flip crossed mid-compute is
+/// filed under a past epoch and never served again.
 struct BlobMemo<V> {
-    entries: HashMap<(usize, usize, u64), (std::sync::Weak<[u8]>, V, u64)>,
+    entries: HashMap<(usize, usize, u64, u64), (std::sync::Weak<[u8]>, V, u64)>,
     seq: u64,
     cap: usize,
 }
@@ -801,7 +809,12 @@ impl<V: Clone> BlobMemo<V> {
         extra: u64,
         compute: impl FnOnce(&[u8]) -> V,
     ) -> V {
-        let key = (std::sync::Arc::as_ptr(fprog) as *const u8 as usize, fprog.len(), extra);
+        let key = (
+            std::sync::Arc::as_ptr(fprog) as *const u8 as usize,
+            fprog.len(),
+            extra,
+            vitars_shader::emission_epoch(),
+        );
         self.get_or_insert_keyed(key, fprog, compute)
     }
 
@@ -810,7 +823,7 @@ impl<V: Clone> BlobMemo<V> {
     /// allocator itself will not promise on demand.
     fn get_or_insert_keyed(
         &mut self,
-        key: (usize, usize, u64),
+        key: (usize, usize, u64, u64),
         fprog: &std::sync::Arc<[u8]>,
         compute: impl FnOnce(&[u8]) -> V,
     ) -> V {
@@ -849,16 +862,21 @@ impl<V: Clone> BlobMemo<V> {
 pub(super) fn fragment_dual_plan(fprog: &std::sync::Arc<[u8]>) -> Option<std::sync::Arc<Vec<(u32, u32, u8)>>> {
     use std::sync::{Arc, Mutex, OnceLock};
     // Last blob asked on this thread, held weakly so a
-    // freed allocation can never answer for its reuse:
+    // freed allocation can never answer for its reuse, and
+    // stamped with the emission epoch it was planned under
+    // so an arm flip cannot be answered from it either:
     // consecutive draws of one program skip the memo lock.
     thread_local! {
         static LAST: std::cell::RefCell<
-            Option<(std::sync::Weak<[u8]>, Option<Arc<Vec<(u32, u32, u8)>>>)>,
+            Option<(std::sync::Weak<[u8]>, u64, Option<Arc<Vec<(u32, u32, u8)>>>)>,
         > = const { std::cell::RefCell::new(None) };
     }
+    let epoch = vitars_shader::emission_epoch();
     if let Some(plan) = LAST.with(|last| {
-        last.borrow().as_ref().and_then(|(weak, plan)| {
-            weak.upgrade()
+        last.borrow().as_ref().and_then(|(weak, held_epoch, plan)| {
+            (*held_epoch == epoch)
+                .then(|| weak.upgrade())
+                .flatten()
                 .filter(|held| Arc::ptr_eq(held, fprog))
                 .map(|_| plan.clone())
         })
@@ -885,7 +903,7 @@ pub(super) fn fragment_dual_plan(fprog: &std::sync::Arc<[u8]>) -> Option<std::sy
             }
         });
     LAST.with(|last| {
-        *last.borrow_mut() = Some((Arc::downgrade(fprog), plan.clone()));
+        *last.borrow_mut() = Some((Arc::downgrade(fprog), epoch, plan.clone()));
     });
     plan
 }
@@ -961,9 +979,10 @@ pub(crate) fn draw_dual_source(gxp: &GxpRecompile) -> bool {
 /// asks a frame on a baseball title's world pass - and every one of those misses used to
 /// re-run `recompile_fragment`: a full USSE decode AND a full WGSL emission, for a question
 /// about a few dozen bytes of blend coefficients. Every value that work produces is a pure
-/// function of the BLOB, so it belongs here, keyed on the blob's shared allocation exactly
-/// as [`fragment_reads_dest`] is. A miss now costs the fold's own evaluation and nothing
-/// else.
+/// function of the BLOB and the emission arms it recompiles under, so it belongs here,
+/// keyed on the blob's shared allocation and the epoch exactly as [`fragment_reads_dest`]
+/// is - a dest-blend flip reprepares it instead of serving the old arms' program. A miss
+/// now costs the fold's own evaluation and nothing else.
 pub(super) fn fragment_fold_program(
     fprog: &std::sync::Arc<[u8]>,
 ) -> Option<std::sync::Arc<vitars_shader::fold::FoldProgram>> {
@@ -1034,7 +1053,9 @@ pub(super) fn draw_colour_is_noop(gxp: &GxpRecompile) -> bool {
     // bytes - so the hash covers the base addresses too, and the fold is re-run for any
     // byte pattern not seen before. The SAME program is proven, not assumed from the
     // pointer: the memo holds the blob weakly as [`BlobMemo`] does, so a fresh program
-    // reusing a dropped one's address re-folds instead of inheriting its verdict.
+    // reusing a dropped one's address re-folds instead of inheriting its verdict, and
+    // its epoch key means a verdict folded from a program prepared under arms since
+    // flipped re-folds too.
     draw_colour_is_noop_by_bytes(gxp, &fp)
 }
 
@@ -1096,17 +1117,20 @@ pub(super) fn dual_gate_bytes(gxp: &GxpRecompile, source: u32, byte: u32, len: u
 
 pub(crate) fn fragment_reads_dest(fprog: &std::sync::Arc<[u8]>) -> bool {
     use std::sync::{Arc, Mutex, OnceLock};
-    // Last blob asked on this thread, held weakly as in
-    // `fragment_dual_plan`: the pre-scan and planning ask
-    // the same program back to back, and a hit skips the
-    // memo lock and hash.
+    // Last blob asked on this thread, held weakly and
+    // epoch-stamped as in `fragment_dual_plan`: the
+    // pre-scan and planning ask the same program back to
+    // back, and a hit skips the memo lock and hash.
     thread_local! {
-        static LAST: std::cell::RefCell<Option<(std::sync::Weak<[u8]>, bool)>> =
+        static LAST: std::cell::RefCell<Option<(std::sync::Weak<[u8]>, u64, bool)>> =
             const { std::cell::RefCell::new(None) };
     }
+    let epoch = vitars_shader::emission_epoch();
     if let Some(reads) = LAST.with(|last| {
-        last.borrow().as_ref().and_then(|(weak, reads)| {
-            weak.upgrade()
+        last.borrow().as_ref().and_then(|(weak, held_epoch, reads)| {
+            (*held_epoch == epoch)
+                .then(|| weak.upgrade())
+                .flatten()
                 .filter(|held| Arc::ptr_eq(held, fprog))
                 .map(|_| *reads)
         })
@@ -1125,7 +1149,7 @@ pub(crate) fn fragment_reads_dest(fprog: &std::sync::Arc<[u8]>) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(fprog, vitars_shader::fragment_reads_dest_color);
     LAST.with(|last| {
-        *last.borrow_mut() = Some((Arc::downgrade(fprog), reads));
+        *last.borrow_mut() = Some((Arc::downgrade(fprog), epoch, reads));
     });
     reads
 }
@@ -1212,7 +1236,7 @@ mod last_hit_tests {
         // blob. The verdict must be recomputed from the
         // blob in hand - in both directions - while the
         // same live blob still hits without recomputing.
-        let key = (0x5eedusize, 32usize, 0u64);
+        let key = (0x5eedusize, 32usize, 0u64, 0u64);
         let calls = std::cell::Cell::new(0u32);
         let verdict = |memo: &mut BlobMemo<bool>, blob: &std::sync::Arc<[u8]>| {
             memo.get_or_insert_keyed(key, blob, |bytes| {
@@ -1242,18 +1266,103 @@ mod last_hit_tests {
     }
 
     #[test]
+    fn a_blob_memo_verdict_is_keyed_on_the_emission_epoch() {
+        // Same blob, same extra, two epochs: the second epoch recomputes
+        // rather than serving the first epoch's verdict, and each epoch
+        // then hits its own entry without recomputing.
+        let blob: std::sync::Arc<[u8]> = std::sync::Arc::from(&[1u8; 32][..]);
+        let calls = std::cell::Cell::new(0u32);
+        let mut memo = BlobMemo::<u64>::default();
+        let verdict = |memo: &mut BlobMemo<u64>, epoch: u64| {
+            memo.get_or_insert_keyed((0x5eed, 32, 0, epoch), &blob, |_| {
+                calls.set(calls.get() + 1);
+                epoch
+            })
+        };
+        assert_eq!(verdict(&mut memo, 7), 7);
+        assert_eq!(verdict(&mut memo, 7), 7, "the same epoch hits");
+        assert_eq!(calls.get(), 1, "a hit does not recompute");
+        assert_eq!(verdict(&mut memo, 8), 8, "a moved epoch recomputes");
+        assert_eq!(verdict(&mut memo, 7), 7, "the old epoch keeps its entry");
+        assert_eq!(verdict(&mut memo, 8), 8);
+        assert_eq!(calls.get(), 2, "only the two epochs computed");
+    }
+
+    #[test]
+    fn flipping_dest_blend_after_memoisation_reprepares_the_fold_program() {
+        // `o0 * pa0` moved to the output whole: the modulate shape. With the
+        // dest-blend lowering standing it rewrites to pipeline state and reads
+        // no destination, so there is no fold program; with the lowering off
+        // the ALU form stands, linear in the destination, and there is one.
+        // The prepared program is a function of the arms it was prepared
+        // under, so flipping them after memoisation must reprepare it rather
+        // than serve the verdict the old arms spelled.
+        use vitars_shader::gxpwrite::{self, ContainerSpec, InterpolantSpec, ProgramSpec};
+        use vitars_shader::ir::Bank;
+        use vitars_shader::usse::asm::{self, Dest, Src};
+        let mul = asm::alu(
+            vitars_shader::ir::Op::Mul,
+            false,
+            Dest::new(Bank::Temp, 0),
+            [true; 4],
+            Src::reg(Bank::Output, 0),
+            Src::reg(Bank::PrimaryAttr, 0),
+        )
+        .expect("mul");
+        let mov = asm::vmov(
+            asm::MoveKind::Mov,
+            false,
+            Dest::new(Bank::Output, 0),
+            [true; 4],
+            (Bank::Temp, 0),
+            [0, 1, 2, 3],
+            None,
+            None,
+        )
+        .expect("vmov");
+        let blob: std::sync::Arc<[u8]> = gxpwrite::write(
+            &ProgramSpec::fragment(vec![mul, mov])
+                .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+                .with_default_uniform_regs(16)
+                .with_containers(vec![
+                    ContainerSpec { index: 14, base_sa: 0, size_regs: 16 },
+                    ContainerSpec { index: 16, base_sa: 16, size_regs: 4 },
+                ])
+                .with_registers(4, 20, 8),
+        )
+        .into();
+        use vitars_shader::module::{set_dest_blend_lowering, FORM_DEFAULT};
+        set_dest_blend_lowering(FORM_DEFAULT);
+        let lowered = fragment_fold_program(&blob).is_some();
+        // The flip window is the one prepare below: capture, restore, then
+        // assert, so no other test draws under the lowered-off arms longer
+        // than that call.
+        set_dest_blend_lowering(0);
+        let alu = fragment_fold_program(&blob);
+        let fresh = vitars_shader::fold::FoldProgram::prepare(&blob).is_some();
+        set_dest_blend_lowering(FORM_DEFAULT);
+        assert!(!lowered, "the lowered modulate reads no destination");
+        assert!(fresh, "the ALU modulate is linear in the destination");
+        assert!(alu.is_some(), "a memoised fold program must not outlive its arms");
+        assert!(
+            fragment_fold_program(&blob).is_none(),
+            "flipping back lowers it again"
+        );
+    }
+
+    #[test]
     fn blob_memo_purges_the_dead_and_stays_bounded() {
         let mut memo = BlobMemo::<bool>::default();
         // Dead entries go on the next miss, cap or no cap.
         let gone: Vec<std::sync::Arc<[u8]>> =
             (0..10).map(|_| std::sync::Arc::from(&[0u8; 8][..])).collect();
         for (i, blob) in gone.iter().enumerate() {
-            memo.get_or_insert_keyed((i, 8, 0), blob, |_| true);
+            memo.get_or_insert_keyed((i, 8, 0, 0), blob, |_| true);
         }
         assert_eq!(memo.entries.len(), 10);
         drop(gone);
         let live: std::sync::Arc<[u8]> = std::sync::Arc::from(&[0u8; 8][..]);
-        memo.get_or_insert_keyed((usize::MAX, 8, 0), &live, |_| false);
+        memo.get_or_insert_keyed((usize::MAX, 8, 0, 0), &live, |_| false);
         assert_eq!(memo.entries.len(), 1, "dead entries purged on a miss");
         // Live entries past the cap shed the oldest, never
         // grow past it.
@@ -1261,7 +1370,7 @@ mod last_hit_tests {
             .map(|_| std::sync::Arc::from(&[0u8; 8][..]))
             .collect();
         for (i, blob) in blobs.iter().enumerate() {
-            memo.get_or_insert_keyed((i, 8, 0), blob, |_| true);
+            memo.get_or_insert_keyed((i, 8, 0, 0), blob, |_| true);
             assert!(memo.entries.len() <= BLOB_MEMO_CAP, "memo outgrew its cap");
         }
     }

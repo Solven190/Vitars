@@ -903,6 +903,7 @@ mod window_tests {
     /// it validates. A program that fits keeps its uniform declaration byte for byte.
     #[test]
     fn an_oversized_window_is_cut_to_its_reach_and_bound_as_storage() {
+        let _guard = crate::arm_test_guard();
         let t = Bank::Temp;
         let code = vec![
             asm::imad_step(false, false, Dest::new(t, 8), (Bank::SecondaryAttr, 16), IntSrc::Reg(Bank::PrimaryAttr, 0), IntSrc::Reg(Bank::SecondaryAttr, 20))
@@ -930,6 +931,7 @@ mod window_tests {
     /// so no bound is established and the 4 MiB window binds whole.
     #[test]
     fn an_address_that_escapes_into_arithmetic_is_not_bounded() {
+        let _guard = crate::arm_test_guard();
         let t = Bank::Temp;
         let code = vec![
             asm::imad_step(false, false, Dest::new(t, 8), (Bank::PrimaryAttr, 0), IntSrc::Imm(16), IntSrc::Reg(Bank::SecondaryAttr, 20))

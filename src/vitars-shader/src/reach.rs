@@ -254,8 +254,8 @@ fn ones_above(x: u32) -> u32 {
 /// returned for the program, `sa_image`/`addrs`/`target` as [`DrawReach::extents`] takes them.
 ///
 /// The live capture (which reads that many guest bytes) and the renderer (which binds them) both
-/// ask this with the same inputs, so they agree. The analysis is built once per program and kept;
-/// a draw costs one walk of the program over ranges.
+/// ask this with the same inputs, so they agree. The analysis is built once per program and
+/// emission epoch and kept; a draw costs one walk of the program over ranges.
 ///
 /// [`MemWindow::per_draw`]: crate::module::MemWindow::per_draw
 /// [`MemWindow::bytes`]: crate::module::MemWindow::bytes
@@ -284,23 +284,34 @@ pub fn per_draw_extents_memo(
     if !crate::module::mem_window_per_draw(windows) {
         return fixed();
     }
-    type Memo = Mutex<HashMap<u64, Option<Arc<DrawReach>>>>;
+    // BOTH TABLES ARE KEYED ON THE EMISSION EPOCH BESIDE THE BLOB. The analysis fixes the
+    // emitter's readings at build (the IMA32-step halves, the load-offset width, the
+    // integer-MAD src1 width) and the windows it was built from were resolved under the
+    // standing arms, so an analysis - and every answer walked from it - is spelled under
+    // the arms of its epoch: serving either after a setter flipped one would size the
+    // window by a reading the emitted module no longer makes.
+    type Memo = Mutex<HashMap<(u64, u64), Option<Arc<DrawReach>>>>;
     static MEMO: OnceLock<Memo> = OnceLock::new();
     // AND EACH DRAW'S ANSWER, BY EXACTLY THE INPUTS THE WALK READS. A depth-reconstruct
     // pass draws with the same uniform image, the same window pointers and the same target
     // every frame, and both the capture and the renderer ask - so without this every such draw
     // walked the whole program over ranges twice a frame for an answer it already had. The key
     // is the inputs themselves, compared whole (no fingerprint), so a hit IS the walk's result.
-    type Answers = Mutex<HashMap<(u64, ReachInputs), Vec<u32>>>;
+    type Answers = Mutex<HashMap<(u64, u64, ReachInputs), Vec<u32>>>;
     static ANSWERS: OnceLock<Answers> = OnceLock::new();
-    // A pair's uniform image can move every draw (a per-object constant), so the table is
-    // bounded and shed whole: losing it costs one walk per draw, never an answer.
-    const ANSWERS_CAP: usize = 4096;
-    let mut key: u64 = 0xcbf2_9ce4_8422_2325;
+    // A pair's uniform image can move every draw (a per-object constant), and each epoch a
+    // program is asked under adds its own entries, so both tables are bounded and shed
+    // whole: losing one costs a rebuild or a walk, never an answer.
+    const MEMO_CAP: usize = 4096;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in blob {
-        key ^= u64::from(*b);
-        key = key.wrapping_mul(0x0000_0100_0000_01b3);
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+    // Captured before the lookup, as in the link memos: a result an arm flip crossed
+    // mid-build may mix readings and must not be stored under either epoch.
+    let epoch = crate::emission_epoch();
+    let key = (hash, epoch);
     let memo = MEMO.get_or_init(Default::default);
     let held = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned();
     let reach = match held {
@@ -310,7 +321,13 @@ pub fn per_draw_extents_memo(
                 .ok()
                 .and_then(|p| DrawReach::build(&p, &crate::usse::decode_shader(&p), windows))
                 .map(Arc::new);
-            memo.lock().unwrap_or_else(|e| e.into_inner()).insert(key, built.clone());
+            if crate::emission_epoch() == epoch {
+                let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
+                if g.len() >= MEMO_CAP {
+                    g.clear();
+                }
+                g.insert(key, built.clone());
+            }
             built
         }
     };
@@ -321,16 +338,18 @@ pub fn per_draw_extents_memo(
         return (r.extents(sa_image, addrs, target), false);
     }
     let answers = ANSWERS.get_or_init(Default::default);
-    let akey = (key, r.inputs(sa_image, addrs, target));
+    let akey = (hash, epoch, r.inputs(sa_image, addrs, target));
     if let Some(e) = answers.lock().unwrap_or_else(|e| e.into_inner()).get(&akey) {
         return (e.clone(), true);
     }
     let e = r.extents(sa_image, addrs, target);
-    let mut g = answers.lock().unwrap_or_else(|e| e.into_inner());
-    if g.len() >= ANSWERS_CAP {
-        g.clear();
+    if crate::emission_epoch() == epoch {
+        let mut g = answers.lock().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= MEMO_CAP {
+            g.clear();
+        }
+        g.insert(akey, e.clone());
     }
-    g.insert(akey, e.clone());
     (e, false)
 }
 
@@ -364,7 +383,8 @@ pub struct DrawReach {
     position: Option<(u32, u32)>,
     /// Each window's pointer register and declared (maximum) extent, in window order.
     windows: Vec<(u32, u32)>,
-    /// The emitter's readings, fixed at build so a per-draw evaluation reads no knob.
+    /// The emitter's readings, fixed at build so a per-draw evaluation reads no knob -
+    /// which is why the memo above keys this analysis on the emission epoch.
     halves_src1: bool,
     offset16: bool,
     src1_whole: bool,
@@ -870,6 +890,7 @@ mod tests {
     /// proportionally further, and both stay inside the declared 17 MiB.
     #[test]
     fn an_index_bounded_by_the_target_and_a_uniform_is_sized_per_draw() {
+        let _guard = crate::arm_test_guard();
         let blob = reader(vec![]);
         let w = windows(&blob);
         assert_eq!(w.len(), 1);
@@ -888,10 +909,45 @@ mod tests {
         assert_eq!(r.extents(&huge, &[at], (240, 136)), vec![DECLARED], "a product that can wrap reaches everything");
     }
 
+    /// The memoised analysis and answer are spelled under the emission arms standing when
+    /// they were built - [`DrawReach::build`] fixes the IMA32-step reading among them - so
+    /// flipping that arm after memoisation must re-derive both, not serve the extent the
+    /// old reading bounded. Under the `src0` reading the reader's second step halves the
+    /// index register instead of the `#32`, so the load sits within `0xffff * 32` of the
+    /// pointer whatever the first step made of the position - a different bound, and the
+    /// one a fresh build under the flipped arm answers.
+    #[test]
+    fn flipping_the_step_arm_after_memoisation_resizes_the_window() {
+        let _guard = crate::arm_test_guard();
+        crate::link::set_arm(crate::link::IMA32_STEP_SRC0_ARM, "0");
+        let blob = reader(vec![]);
+        let w = windows(&blob);
+        let at = 0x9000_0000u32;
+        let small = per_draw_extents(&blob, &w, &image(), &[at], (240, 136));
+        assert_eq!(small, vec![(960 * 136 + 240) * 32 + 32]);
+        // The same draw again, so the answer memo holds it too.
+        assert_eq!(per_draw_extents(&blob, &w, &image(), &[at], (240, 136)), small);
+        crate::link::set_arm(crate::link::IMA32_STEP_SRC0_ARM, "1");
+        let flipped = per_draw_extents(&blob, &w, &image(), &[at], (240, 136));
+        let p = Program::parse(&blob).unwrap();
+        let fresh = DrawReach::build(&p, &crate::usse::decode_shader(&p), &w)
+            .unwrap()
+            .extents(&image(), &[at], (240, 136));
+        crate::link::set_arm(crate::link::IMA32_STEP_SRC0_ARM, "0");
+        assert_eq!(fresh, vec![0xffff * 32 + 32], "the src0 reading halves the index");
+        assert_eq!(flipped, fresh, "a memoised extent must not outlive its arm");
+        assert_eq!(
+            per_draw_extents(&blob, &w, &image(), &[at], (240, 136)),
+            small,
+            "flipping back bounds it again"
+        );
+    }
+
     /// A program that BRANCHES is not walked straight through, so its window keeps the declared
     /// extent rather than a bound the walk could not establish.
     #[test]
     fn a_branching_program_is_not_sized_per_draw() {
+        let _guard = crate::arm_test_guard();
         let blob = reader(vec![asm::br(Predicate::IfP(0), 1).unwrap()]);
         let w = windows(&blob);
         assert!(!w[0].per_draw && w[0].bytes == DECLARED, "{w:?}");
@@ -901,6 +957,7 @@ mod tests {
     /// each window's extent and placement read from its header.
     #[test]
     fn the_per_draw_helper_validates() {
+        let _guard = crate::arm_test_guard();
         let w = windows(&reader(vec![]));
         let decl = crate::module::mem_window_decl(1, 1, "gxp_fmem", &w);
         assert_eq!(decl, "@group(1) @binding(1) var<storage, read> gxp_fmem: array<vec4<u32>>;\n");
