@@ -20,15 +20,18 @@
 //! front, and is counted below.
 //!
 //! The rest stays counted, not applied: the renderer
-//! rasterises every polygon filled and spells the border
-//! address modes as clamp-to-edge. A polygon mode may ask
-//! for a non-fill raster and a border mode for a border
-//! colour, but neither the non-fill mode values nor the
-//! border colours are named anywhere in this tree, so
-//! applying either would be guessing hardware semantics.
+//! rasterises every polygon filled and spells the
+//! half-border address mode as clamp-to-edge. Full-border
+//! clamp reads the border colour and ignore-border clamp
+//! is clamp-to-edge by name, so neither is silent; the
+//! half-border outside - half border, half edge under
+//! linear filtering - has no host spelling. A polygon
+//! mode may ask for a non-fill raster, but the non-fill
+//! mode values are not named anywhere in this tree, so
+//! applying one would be guessing hardware semantics.
 //! The counters name how often a title actually asks
 //! and with which values - the exact polygon mode
-//! words, the border modes by axis and stage, and the
+//! words, the half-border bindings by axis and stage, and the
 //! shape that left a back-face divergence unapplied -
 //! aggregated over a window of built scenes, so
 //! implementing any of them is decided by one phone
@@ -130,18 +133,18 @@ pub(super) struct SilentStateWindow {
     back_depth_write: u64,
     back_fragment: u64,
     back_depth_bias: u64,
-    /// Border address modes 5, 6 and 7, per bound
-    /// texture axis, fragment and vertex bindings alike.
-    /// Mode 4 is repeat-ignore-border, whose repeat
-    /// spelling is exact, so it is not counted.
-    border: [u64; 3],
-    /// The same border bindings split by axis, and how
-    /// many of them a vertex-stage binding carried: a
-    /// border spelling is a sampler state, and which
-    /// axis and stage ask decides where it must land.
-    border_u: [u64; 3],
-    border_v: [u64; 3],
-    border_vertex: u64,
+    /// Half-border address mode (7) bindings, per bound
+    /// texture axis, fragment and vertex alike. The
+    /// full-border (5) and ignore-border (6) clamps are
+    /// spelled exactly, so they are not counted.
+    half_border: u64,
+    /// The same bindings split by axis, and how many of
+    /// them a vertex-stage binding carried: a border
+    /// spelling is a sampler state, and which axis and
+    /// stage ask decides where it must land.
+    half_border_u: u64,
+    half_border_v: u64,
+    half_border_vertex: u64,
     /// Non-fill polygon draws by the exact mode word:
     /// values 1..=7 in their own slots, any larger word
     /// in the last. The values are what a mapping to a
@@ -237,15 +240,14 @@ impl SilentStateWindow {
         }
         for (u, v, vertex) in addr_modes {
             for (mode, axis) in [(u, 0), (v, 1)] {
-                if (5..=7).contains(&mode) {
-                    let slot = (mode - 5) as usize;
-                    self.border[slot] += 1;
+                if mode == 7 {
+                    self.half_border += 1;
                     if axis == 0 {
-                        self.border_u[slot] += 1;
+                        self.half_border_u += 1;
                     } else {
-                        self.border_v[slot] += 1;
+                        self.half_border_v += 1;
                     }
-                    self.border_vertex += u64::from(vertex);
+                    self.half_border_vertex += u64::from(vertex);
                 }
             }
         }
@@ -266,7 +268,7 @@ impl SilentStateWindow {
             && window.back_depth_write == 0
             && window.back_fragment == 0
             && window.back_depth_bias == 0
-            && window.border == [0; 3]
+            && window.half_border == 0
             && window.front_polygon_values == [0; 8]
             && window.back_polygon_values == [0; 8]
         {
@@ -275,9 +277,9 @@ impl SilentStateWindow {
         Some(format!(
             "gxm silent state over {} scenes: {} draws built, unapplied back-face \
              divergence under two-sided depth-func {} depth-write {} fragment {} \
-             depth-bias {}, border address modes 5/6/7 axis bindings {}/{}/{}, \
+             depth-bias {}, half-border address mode axis bindings {}, \
              non-fill polygon front {} back (two-sided) {} draws, front polygon \
-             values {} back polygon values {}, border u/v/vertex {}/{}/{}, \
+             values {} back polygon values {}, half-border u/v/vertex {}/{}/{}, \
              unapplied shapes non-mvp/faceless/no-payload/unknown-cull {}/{}/{}/{}; \
              rendered as front depth/fragment, fill and clamp-to-edge",
             window.scenes,
@@ -286,16 +288,14 @@ impl SilentStateWindow {
             window.back_depth_write,
             window.back_fragment,
             window.back_depth_bias,
-            window.border[0],
-            window.border[1],
-            window.border[2],
+            window.half_border,
             window.front_polygon_values.iter().sum::<u64>(),
             window.back_polygon_values.iter().sum::<u64>(),
             polygon_values(&window.front_polygon_values),
             polygon_values(&window.back_polygon_values),
-            window.border_u.iter().sum::<u64>(),
-            window.border_v.iter().sum::<u64>(),
-            window.border_vertex,
+            window.half_border_u,
+            window.half_border_v,
+            window.half_border_vertex,
             window.back_unapplied_shape[0],
             window.back_unapplied_shape[1],
             window.back_unapplied_shape[2],
@@ -334,18 +334,19 @@ mod tests {
                 window.back_depth_write,
                 window.back_fragment,
                 window.back_depth_bias,
-                window.border,
+                window.half_border,
                 window.front_polygon_values,
                 window.back_polygon_values,
                 window.back_unapplied_shape
             ),
-            (0, 0, 0, 0, [0; 3], [0; 8], [0; 8], [0; 4])
+            (0, 0, 0, 0, 0, [0; 8], [0; 8], [0; 4])
         );
         // Divergent back state with two-sided DISABLED
         // diverges from nothing: the hardware applies the
         // front state to both faces. The front non-fill
-        // mode and the border modes still count, mode 4
-        // (repeat-ignore-border, spelled exactly) does not.
+        // mode and the half-border mode still count; the
+        // full/ignore border clamps are spelled exactly
+        // and do not.
         let mut state = RenderState {
             back_depth_func: 0,
             back_depth_write: SCE_GXM_DEPTH_WRITE_DISABLED,
@@ -362,10 +363,10 @@ mod tests {
                 window.back_depth_write,
                 window.back_fragment,
                 window.back_depth_bias,
-                window.border,
-                window.border_u,
-                window.border_v,
-                window.border_vertex,
+                window.half_border,
+                window.half_border_u,
+                window.half_border_v,
+                window.half_border_vertex,
                 window.front_polygon_values,
                 window.back_polygon_values
             ),
@@ -374,9 +375,9 @@ mod tests {
                 0,
                 0,
                 0,
-                [2, 1, 1],
-                [1, 0, 1],
-                [1, 1, 0],
+                1,
+                1,
+                0,
                 1,
                 [1, 0, 0, 0, 0, 0, 0, 0],
                 [0; 8]
@@ -562,7 +563,7 @@ mod tests {
             true,
             PRIM_TRIANGLES,
             true,
-            [(5, 2, false)].into_iter(),
+            [(7, 2, false)].into_iter(),
         );
         for _ in 1..WINDOW_SCENES {
             assert_eq!(window.finish_scene(), None);
@@ -570,10 +571,10 @@ mod tests {
         let line = window.finish_scene().expect("aggregated line");
         assert!(
             line.contains("over 30 scenes: 1 draws built")
-                && line.contains("border address modes 5/6/7 axis bindings 1/0/0")
+                && line.contains("half-border address mode axis bindings 1")
                 && line.contains("non-fill polygon front 1 back (two-sided) 0")
                 && line.contains("front polygon values [3:1]")
-                && line.contains("border u/v/vertex 1/0/0"),
+                && line.contains("half-border u/v/vertex 1/0/0"),
             "{line}"
         );
         // The next window starts clean: a full window

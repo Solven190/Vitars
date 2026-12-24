@@ -1248,10 +1248,13 @@ fn guest_state_tables_map_exactly() {
         address_mode(1),
         Some(vk::SamplerAddressMode::MIRRORED_REPEAT)
     );
-    // Border modes clamp or repeat like the wgpu path; only an
+    // Full-border clamp reads the border colour, the
+    // ignore/half variants clamp to the edge; only an
     // out-of-range mode refuses.
     assert_eq!(address_mode(4), Some(vk::SamplerAddressMode::REPEAT));
-    assert_eq!(address_mode(5), Some(vk::SamplerAddressMode::CLAMP_TO_EDGE));
+    assert_eq!(address_mode(5), Some(vk::SamplerAddressMode::CLAMP_TO_BORDER));
+    assert_eq!(address_mode(6), Some(vk::SamplerAddressMode::CLAMP_TO_EDGE));
+    assert_eq!(address_mode(7), Some(vk::SamplerAddressMode::CLAMP_TO_EDGE));
     assert_eq!(address_mode(8), None);
     let attach = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
     assert_eq!(

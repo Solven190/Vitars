@@ -3891,6 +3891,79 @@ fn negative_x_scale_viewport_draws_like_its_magnitude() {
     assert_eq!(texel(&got, 0, 1), [0, 0, 255, 255]);
 }
 
+/// Full-border clamp (guest address mode 5) returns the
+/// border colour outside the texture, not the edge texel:
+/// a projected light or shadow lookup past its map reads
+/// black there, where clamp-to-edge smears the map's edge
+/// across everything outside it. The ignore-border clamp
+/// (6) and the plain clamp (2) keep the edge texel.
+#[test]
+fn full_border_clamp_reads_border_colour_outside() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 1.0, 1.0];
+    // The 2x1 red|green texture, point sampled, u running
+    // -1..2 across the quad: pixel centres land at u
+    // -0.8125, -0.4375, -0.0625, 0.3125, 0.6875, 1.0625,
+    // 1.4375, 1.8125, so three pixels sit outside each side.
+    let border = [0, 0, 0, 0];
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    for (mode, want) in [
+        (5, [border, border, border, red, green, border, border, border]),
+        (6, [red, red, red, red, green, green, green, green]),
+        (2, [red, red, red, red, green, green, green, green]),
+    ] {
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![textured_draw(mode, -1.0, 2.0)]), clear)
+                .expect("border clamp scene"),
+        );
+        for (x, want) in want.iter().enumerate() {
+            assert_eq!(&texel(&pixels, x, 1), want, "mode {mode} pixel {x}");
+        }
+    }
+}
+
+/// Ignored: a bench, run explicitly, median of repeated
+/// full-border textured scenes on the sampler path.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_full_border_textured_scenes() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let scene = scene(vec![textured_draw(5, -1.0, 2.0); 64]);
+    for _ in 0..3 {
+        drawn(
+            renderer
+                .draw_scene(&device, &scene, clear)
+                .expect("warm scene"),
+        );
+    }
+    let mut ms = Vec::new();
+    for _ in 0..15 {
+        let started = std::time::Instant::now();
+        drawn(
+            renderer
+                .draw_scene(&device, &scene, clear)
+                .expect("bench scene"),
+        );
+        ms.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    ms.sort_by(f64::total_cmp);
+    eprintln!(
+        "bench full-border 64 draws: median {:.3}ms",
+        ms[ms.len() / 2]
+    );
+}
+
 #[test]
 fn cube_and_float_texture_shapes_are_exact() {
     let limits = vk::PhysicalDeviceLimits {
@@ -5829,7 +5902,7 @@ fn block_texture_guest_ranges_are_exact() {
     assert_eq!(texture_guest_bytes(&tex), 1024 * 512 * 4);
     for (mode, want) in [
         (4, vk::SamplerAddressMode::REPEAT),
-        (5, vk::SamplerAddressMode::CLAMP_TO_EDGE),
+        (5, vk::SamplerAddressMode::CLAMP_TO_BORDER),
         (6, vk::SamplerAddressMode::CLAMP_TO_EDGE),
         (7, vk::SamplerAddressMode::CLAMP_TO_EDGE),
     ] {

@@ -254,18 +254,23 @@ pub(super) fn effective_cull_mode(space: &DrawSpace, mode: u32) -> u32 {
     }
 }
 
-/// One guest texture address mode as a Vulkan address mode. The
-/// border variants take the wgpu chain's spelling - repeat for
-/// repeat-ignore-border, clamp for the border clamps - since
-/// neither path models a border colour and refusing whole for
-/// an edge behaviour the other chain already spells only loses
-/// the frame. Past the guest's eight modes there is no spelling.
+/// One guest texture address mode as a Vulkan address mode.
+/// Full-border clamp (5) reads the border colour outside the
+/// texture - transparent black, as the sampler spells it -
+/// where clamp-to-edge would smear the edge texel across a
+/// projected lookup's outside. Ignore-border clamp (6) is
+/// clamp-to-edge by name. Half-border clamp (7) has no
+/// Vulkan spelling: its outside is half border, half edge
+/// under linear filtering, so it keeps clamp-to-edge and
+/// stays counted as silent state. Past the guest's eight
+/// modes there is no spelling.
 pub(super) fn address_mode(mode: u32) -> Option<vk::SamplerAddressMode> {
     Some(match mode {
         0 | 4 => vk::SamplerAddressMode::REPEAT,
         1 => vk::SamplerAddressMode::MIRRORED_REPEAT,
-        2 | 5..=7 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+        2 | 6 | 7 => vk::SamplerAddressMode::CLAMP_TO_EDGE,
         3 => vk::SamplerAddressMode::MIRROR_CLAMP_TO_EDGE,
+        5 => vk::SamplerAddressMode::CLAMP_TO_BORDER,
         _ => return None,
     })
 }

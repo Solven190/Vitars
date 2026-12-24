@@ -213,12 +213,14 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
         assert_eq!(texel(&pixels, 7, 0), right, "addr mode {addr_mode} right");
     }
 
-    // The border address modes spell clamp-to-edge, as
-    // on the wgpu chain: no border colour is captured,
-    // so the edge texels are what an out-of-range
-    // coordinate reads. Pinned exactly, so a border
-    // spelling changes this picture deliberately.
-    for addr_mode in [5, 6, 7] {
+    // Full-border clamp (5) reads the border colour
+    // outside; ignore-border (6) and half-border (7)
+    // keep the edge texels. Pinned exactly.
+    for (addr_mode, left, right) in [
+        (5, [0, 0, 0, 0], [0, 0, 0, 0]),
+        (6, [255, 0, 0, 255], [0, 255, 0, 255]),
+        (7, [255, 0, 0, 255], [0, 255, 0, 255]),
+    ] {
         let pixels = drawn(
             renderer
                 .draw_scene(
@@ -228,8 +230,8 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
                 )
                 .expect("border address mode scene"),
         );
-        assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255], "border mode {addr_mode} left");
-        assert_eq!(texel(&pixels, 7, 0), [0, 255, 0, 255], "border mode {addr_mode} right");
+        assert_eq!(texel(&pixels, 0, 0), left, "border mode {addr_mode} left");
+        assert_eq!(texel(&pixels, 7, 0), right, "border mode {addr_mode} right");
     }
 
     // A minified mip-filtered texture samples the generated chain:
@@ -545,14 +547,14 @@ fn the_host_draws_guest_scenes_on_vulkan_pipelines() {
             .expect("zero viewport scene"),
     );
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
-    // Border address modes take the wgpu chain's spelling
-    // (clamp) and draw; past the guest's eight modes refuses.
+    // Full-border clamp reads the border colour outside
+    // and draws; past the guest's eight modes refuses.
     let pixels = drawn(
         renderer
             .draw_scene(&device, &scene(vec![textured_draw(5, -1.25, 1.75)]), clear)
             .expect("border sampler scene"),
     );
-    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 0, 0), [0, 0, 0, 0]);
     assert_eq!(
         renderer
             .draw_scene(&device, &scene(vec![textured_draw(8, 0.25, 0.75)]), clear)

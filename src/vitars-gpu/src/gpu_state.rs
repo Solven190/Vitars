@@ -282,6 +282,12 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     // 260 MB copied PER FRAME on one menu screen, 70-102 splits per pass in gameplay, from
     // three such programs. The target device has the feature; where an adapter lacks it the
     // split path stays. See `vitars_shader::module::dual_source_eligible`.
+    // Full-border texture clamp reads the border colour
+    // outside the texture; without the feature that axis
+    // keeps clamp-to-edge (see `make_gxp_sampler`).
+    if have.contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER) {
+        want |= wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER;
+    }
     if have.contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
         want |= wgpu::Features::DUAL_SOURCE_BLENDING;
     } else {

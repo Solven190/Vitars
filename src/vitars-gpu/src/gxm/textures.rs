@@ -125,10 +125,13 @@ impl SamplerDim {
 /// fixed-function samplers.
 /// One `SceGxmTextureAddrMode` as a wgpu address mode.
 ///
-/// GXM's four "border" variants differ only in what a fetch outside the texture returns
-/// (a border colour we do not model); their EDGE behaviour is the clamp, which is what
-/// matters for the coordinates a shader actually produces. Mapping them to clamp is the
-/// closest available behaviour, and far closer than the repeat they used to get.
+/// Full-border clamp (5) reads the border colour outside the texture, as
+/// the Vulkan chain spells it; `make_gxp_sampler` gates that spelling on
+/// the device feature and falls back to clamp-to-edge without it.
+/// Ignore-border clamp (6) is clamp-to-edge by name. Half-border clamp
+/// (7) has no spelling here either: its outside is half border, half
+/// edge under linear filtering, so it keeps clamp-to-edge and stays
+/// counted as silent state.
 ///
 /// MIRROR_CLAMP (3) has no wgpu spelling at all: `wgpu::AddressMode` is
 /// WebGPU's four - clamp, repeat, mirror-repeat, clamp-to-border - where
@@ -144,7 +147,8 @@ pub(super) fn gxm_addr_mode(mode: u32) -> wgpu::AddressMode {
         1 => wgpu::AddressMode::MirrorRepeat, // MIRROR
         // MIRROR_CLAMP: no wgpu spelling - see above.
         3 => wgpu::AddressMode::MirrorRepeat,
-        2 | 5..=7 => wgpu::AddressMode::ClampToEdge, // CLAMP + the three border clamps
+        5 => wgpu::AddressMode::ClampToBorder, // CLAMP_FULL_BORDER
+        2 | 6 | 7 => wgpu::AddressMode::ClampToEdge, // CLAMP, ignore/half border
         _ => wgpu::AddressMode::Repeat,          // REPEAT, REPEAT_IGNORE_BORDER
     }
 }
@@ -225,10 +229,25 @@ pub(super) fn make_gxp_sampler(device: &wgpu::Device, filters: u8, u: u32, v: u3
     } else {
         1
     };
+    // Full-border clamp needs its device feature; without
+    // it the axis keeps clamp-to-edge rather than failing
+    // sampler creation whole.
+    let border_ok = device
+        .features()
+        .contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER);
+    let axis = |mode: u32| match gxm_addr_mode(mode) {
+        wgpu::AddressMode::ClampToBorder if !border_ok => wgpu::AddressMode::ClampToEdge,
+        mode => mode,
+    };
+    let address_mode_u =
+        axis(u & !(RAW_SAMPLER_FLAG | MIP_NEAREST_SAMPLER_FLAG | ANISOTROPY_SAMPLER_MASK));
+    let address_mode_v = axis(v & ((1 << LOD_MIN_SAMPLER_SHIFT) - 1));
+    let border = address_mode_u == wgpu::AddressMode::ClampToBorder
+        || address_mode_v == wgpu::AddressMode::ClampToBorder;
     device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some(if raw { "gxp-sampler-raw" } else { "gxp-sampler" }),
-        address_mode_u: gxm_addr_mode(u & !(RAW_SAMPLER_FLAG | MIP_NEAREST_SAMPLER_FLAG | ANISOTROPY_SAMPLER_MASK)),
-        address_mode_v: gxm_addr_mode(v & ((1 << LOD_MIN_SAMPLER_SHIFT) - 1)),
+        address_mode_u,
+        address_mode_v,
         address_mode_w: wgpu::AddressMode::Repeat,
         lod_min_clamp: ((v >> LOD_MIN_SAMPLER_SHIFT) & 0xf) as f32,
         mag_filter,
@@ -237,6 +256,7 @@ pub(super) fn make_gxp_sampler(device: &wgpu::Device, filters: u8, u: u32, v: u3
         // two levels only when the guest asked for that - see [`MIP_NEAREST_SAMPLER_FLAG`].
         mipmap_filter: if mip_nearest { wgpu::MipmapFilterMode::Nearest } else { wgpu::MipmapFilterMode::Linear },
         anisotropy_clamp: anisotropy,
+        border_color: border.then_some(wgpu::SamplerBorderColor::TransparentBlack),
         ..Default::default()
     })
 }

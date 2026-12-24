@@ -24,9 +24,9 @@ mod addr_mode_mapping_tests {
             (2, A::ClampToEdge),  // CLAMP
             (3, A::MirrorRepeat), // MIRROR_CLAMP, substituted - see above
             (4, A::Repeat),       // REPEAT_IGNORE_BORDER
-            (5, A::ClampToEdge),  // border clamps
-            (6, A::ClampToEdge),
-            (7, A::ClampToEdge),
+            (5, A::ClampToBorder), // CLAMP_FULL_BORDER
+            (6, A::ClampToEdge),   // CLAMP_IGNORE_BORDER
+            (7, A::ClampToEdge),   // CLAMP_HALF_BORDER, substituted
         ];
         for (mode, want) in table {
             assert_eq!(gxm_addr_mode(mode), want, "mode {mode}");
