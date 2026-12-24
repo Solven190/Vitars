@@ -1,4 +1,6 @@
-use super::snapshots::{StampDecline, StampSetOutcome, memo_sweep_stats, stack_offer_stats};
+use super::snapshots::{
+    StampDecline, StampSetOutcome, memo_sweep_stats, stack_offer_stats, tex_read_stats,
+};
 use super::*;
 
 /// [`dump_stream_bytes`] only: the (address, length, checksum) of every vertex-stream
@@ -118,6 +120,15 @@ pub struct SettleStats {
     pub(super) miss_builds: std::sync::atomic::AtomicU64,
     pub(super) miss_dedup: std::sync::atomic::AtomicU64,
     pub(super) miss_us: std::sync::atomic::AtomicU64,
+    /// The miss outcome split: entries the guest ladder
+    /// proved as they stood (its compare decided) against
+    /// entries it rebuilt, and the time in each half. The
+    /// two have different fixes, and one miss total hid
+    /// which the settle was paying for.
+    pub(super) miss_proved: std::sync::atomic::AtomicU64,
+    pub(super) miss_rebuilt: std::sync::atomic::AtomicU64,
+    pub(super) miss_ladder_us: std::sync::atomic::AtomicU64,
+    pub(super) miss_build_us: std::sync::atomic::AtomicU64,
     /// The slowest single settle, the host-lock hold proxy.
     pub(super) max_us: std::sync::atomic::AtomicU64,
     /// Stamp jobs the guest thread proved itself instead of
@@ -143,6 +154,10 @@ pub struct SettleStatsSnapshot {
     pub miss_builds: u64,
     pub miss_dedup: u64,
     pub miss_us: u64,
+    pub miss_proved: u64,
+    pub miss_rebuilt: u64,
+    pub miss_ladder_us: u64,
+    pub miss_build_us: u64,
     pub max_us: u64,
     pub helped: u64,
     pub help_us: u64,
@@ -164,6 +179,10 @@ impl SettleStats {
             miss_builds: self.miss_builds.load(Relaxed),
             miss_dedup: self.miss_dedup.load(Relaxed),
             miss_us: self.miss_us.load(Relaxed),
+            miss_proved: self.miss_proved.load(Relaxed),
+            miss_rebuilt: self.miss_rebuilt.load(Relaxed),
+            miss_ladder_us: self.miss_ladder_us.load(Relaxed),
+            miss_build_us: self.miss_build_us.load(Relaxed),
             max_us: self.max_us.load(Relaxed),
             helped: self.helped.load(Relaxed),
             help_us: self.help_us.load(Relaxed),
@@ -187,7 +206,7 @@ impl SettleStatsSnapshot {
             }
         };
         format!(
-            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle | stamp hits {} misses {} backpressure {} failed {}",
+            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle | stamp hits {} misses {} backpressure {} failed {}",
             self.settles,
             if self.settles == 0 {
                 0.0
@@ -209,6 +228,18 @@ impl SettleStatsSnapshot {
             } else {
                 self.miss_builds as f64 / self.settles as f64
             },
+            if self.settles == 0 {
+                0.0
+            } else {
+                self.miss_proved as f64 / self.settles as f64
+            },
+            per(self.miss_ladder_us),
+            if self.settles == 0 {
+                0.0
+            } else {
+                self.miss_rebuilt as f64 / self.settles as f64
+            },
+            per(self.miss_build_us),
             if self.settles == 0 {
                 0.0
             } else {
@@ -334,10 +365,17 @@ impl StampStats {
 }
 
 impl StampStatsSnapshot {
-    /// The one-line form the run log carries.
+    /// The one-line form the run log carries. The tex-read
+    /// exits are cumulative over the run, like the rest of
+    /// this line: which exit a texture snapshot read took,
+    /// and the bytes offered to its compare - the
+    /// split that says whether the compare phase is dirty
+    /// runs, whole textures a missing stamp forced, or
+    /// establishments that had to copy anyway.
     pub fn report(&self) -> String {
+        let tex = tex_read_stats();
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {}",
+            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} stamp-record-declined {}/{}",
             self.queued,
             self.applied,
             self.hits,
@@ -358,7 +396,23 @@ impl StampStatsSnapshot {
             stack_offer_stats().0,
             stack_offer_stats().1,
             memo_sweep_stats().0,
-            memo_sweep_stats().1
+            memo_sweep_stats().1,
+            tex.checked_scene,
+            tex.frame_checked,
+            tex.stamp_clean,
+            tex.dirty_runs_unchanged,
+            tex.dirty_runs_unchanged_bytes,
+            tex.dirty_runs_changed,
+            tex.dirty_runs_changed_bytes,
+            tex.whole_unchanged,
+            tex.whole_unchanged_bytes,
+            tex.whole_changed,
+            tex.whole_changed_bytes,
+            tex.unlent_unchanged,
+            tex.unlent_unchanged_bytes,
+            tex.fresh,
+            tex.stamp_record_declined,
+            tex.stamp_record_calls
         )
     }
 }

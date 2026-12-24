@@ -189,6 +189,99 @@ pub(super) fn memo_sweep_stats() -> (u64, u64) {
     (MEMO_SWEEPS.load(Relaxed), SETS_SWEPT.load(Relaxed))
 }
 
+/// Texture snapshot reads by exit, cumulative: which arm of
+/// `get_or_read` answered, and the bytes offered to its
+/// compare - dirty-run bytes whole, though the in-place
+/// compare early-exits, so an upper bound on compared bytes. The compare phase total cannot say whether it
+/// is dirty runs of written-but-unchanged textures, whole
+/// textures a missing stamp forced, or establishments that
+/// copied changed bytes anyway - each has a different fix,
+/// so the exits are counted instead of inferred. Process
+/// wide like the stack and memo counts above, and read off
+/// the stamp-prover line.
+static TEX_CHECKED_SCENE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEX_FRAME_CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEX_STAMP_CLEAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEX_DIRTY_RUNS_UNCHANGED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static TEX_DIRTY_RUNS_UNCHANGED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static TEX_DIRTY_RUNS_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEX_DIRTY_RUNS_CHANGED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static TEX_WHOLE_UNCHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEX_WHOLE_UNCHANGED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static TEX_WHOLE_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEX_WHOLE_CHANGED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static TEX_UNLENT_UNCHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEX_UNLENT_UNCHANGED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static TEX_FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Stamp recordings declined because a landing overlapped
+/// the establishment, over every recording decision (texture,
+/// vertex, index and window alike): a decline is paid back
+/// as one compare on the next use, so its rate is the price
+/// of landing overlap, read off the same line.
+static STAMP_RECORD_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STAMP_RECORD_DECLINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One read of the texture-exit counters above.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TexReadStats {
+    pub(super) checked_scene: u64,
+    pub(super) frame_checked: u64,
+    pub(super) stamp_clean: u64,
+    pub(super) dirty_runs_unchanged: u64,
+    pub(super) dirty_runs_unchanged_bytes: u64,
+    pub(super) dirty_runs_changed: u64,
+    pub(super) dirty_runs_changed_bytes: u64,
+    pub(super) whole_unchanged: u64,
+    pub(super) whole_unchanged_bytes: u64,
+    pub(super) whole_changed: u64,
+    pub(super) whole_changed_bytes: u64,
+    pub(super) unlent_unchanged: u64,
+    pub(super) unlent_unchanged_bytes: u64,
+    pub(super) fresh: u64,
+    pub(super) stamp_record_calls: u64,
+    pub(super) stamp_record_declined: u64,
+}
+
+/// The texture-exit counters so far.
+pub(super) fn tex_read_stats() -> TexReadStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    TexReadStats {
+        checked_scene: TEX_CHECKED_SCENE.load(Relaxed),
+        frame_checked: TEX_FRAME_CHECKED.load(Relaxed),
+        stamp_clean: TEX_STAMP_CLEAN.load(Relaxed),
+        dirty_runs_unchanged: TEX_DIRTY_RUNS_UNCHANGED.load(Relaxed),
+        dirty_runs_unchanged_bytes: TEX_DIRTY_RUNS_UNCHANGED_BYTES.load(Relaxed),
+        dirty_runs_changed: TEX_DIRTY_RUNS_CHANGED.load(Relaxed),
+        dirty_runs_changed_bytes: TEX_DIRTY_RUNS_CHANGED_BYTES.load(Relaxed),
+        whole_unchanged: TEX_WHOLE_UNCHANGED.load(Relaxed),
+        whole_unchanged_bytes: TEX_WHOLE_UNCHANGED_BYTES.load(Relaxed),
+        whole_changed: TEX_WHOLE_CHANGED.load(Relaxed),
+        whole_changed_bytes: TEX_WHOLE_CHANGED_BYTES.load(Relaxed),
+        unlent_unchanged: TEX_UNLENT_UNCHANGED.load(Relaxed),
+        unlent_unchanged_bytes: TEX_UNLENT_UNCHANGED_BYTES.load(Relaxed),
+        fresh: TEX_FRESH.load(Relaxed),
+        stamp_record_calls: STAMP_RECORD_CALLS.load(Relaxed),
+        stamp_record_declined: STAMP_RECORD_DECLINED.load(Relaxed),
+    }
+}
+
+fn note_tex_exit(
+    counter: &std::sync::atomic::AtomicU64,
+    bytes: Option<(&std::sync::atomic::AtomicU64, u64)>,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    counter.fetch_add(1, Relaxed);
+    if let Some((bytes_counter, n)) = bytes {
+        bytes_counter.fetch_add(n, Relaxed);
+    }
+}
+
 impl TextureSnapshots {
     /// A cache that knows no stacks - the unit tests' form; the engine builds one with its
     /// stacks ([`Self::with_stacks`]).
@@ -256,7 +349,13 @@ impl TextureSnapshots {
         len: usize,
         before: StampActivity,
     ) -> bool {
-        before.quiescent() && ctx.stamp_activity_range(addr, len) == before
+        use std::sync::atomic::Ordering::Relaxed;
+        STAMP_RECORD_CALLS.fetch_add(1, Relaxed);
+        let recordable = before.quiescent() && ctx.stamp_activity_range(addr, len) == before;
+        if !recordable {
+            STAMP_RECORD_DECLINED.fetch_add(1, Relaxed);
+        }
+        recordable
     }
 
     /// The current bytes of the texture of `len` bytes at guest address `addr`,
@@ -281,6 +380,9 @@ impl TextureSnapshots {
         // Whether this call already armed the whole range
         // before an establishment read of it.
         let mut establishment_armed = false;
+        // The whole compare proved a change: the establishment
+        // below is a changed exit, not a fresh one.
+        let mut whole_changed = false;
         // CLONED out of the map rather than borrowed from it: the page-granular re-read below
         // needs `&mut self` (it keeps a scratch buffer and re-stamps), and an `Arc` clone is a
         // refcount where holding the borrow is a restructuring of everything under it.
@@ -294,6 +396,7 @@ impl TextureSnapshots {
             // since - or be storing now - so the shortcut is not
             // taken and the repeat drops to the stamp proof below.
             if !self.checked_this_scene.insert((addr, len)) && !self.parallel_resumes_live {
+                note_tex_exit(&TEX_CHECKED_SCENE, None);
                 return p.clone();
             }
             // OPT-IN ONLY (`VITARS_TEXTURE_CHECK=frame`): compare a texture never
@@ -317,6 +420,7 @@ impl TextureSnapshots {
                 && !self.checked_this_frame.insert((addr, len))
             {
                 report_texture_check_per_frame();
+                note_tex_exit(&TEX_FRAME_CHECKED, None);
                 return p.clone();
             }
             // THE EXACT SHORTCUT: ask the engine whether the guest stored here at all.
@@ -368,6 +472,7 @@ impl TextureSnapshots {
                 if Self::stamp_recordable(ctx, addr, len, activity) {
                     self.record_stamp(addr, len);
                 }
+                note_tex_exit(&TEX_STAMP_CLEAN, None);
                 return current;
             }
             dirty_page_census(ctx, addr, len, &self.stamps);
@@ -390,8 +495,13 @@ impl TextureSnapshots {
                 // read them; a page outside them read clean, so
                 // it was never accessed and is still armed - see
                 // the untouched branch above.
+                let dirty_bytes: u64 = runs.iter().map(|&(a, b)| (b - a) as u64).sum();
                 match current {
                     Reread::Unchanged(p) => {
+                        note_tex_exit(
+                            &TEX_DIRTY_RUNS_UNCHANGED,
+                            Some((&TEX_DIRTY_RUNS_UNCHANGED_BYTES, dirty_bytes)),
+                        );
                         if Self::stamp_recordable(ctx, addr, len, activity) {
                             self.restamp_runs(ctx, addr, len, &runs);
                         }
@@ -399,6 +509,10 @@ impl TextureSnapshots {
                         return p;
                     }
                     Reread::Changed(bytes) => {
+                        note_tex_exit(
+                            &TEX_DIRTY_RUNS_CHANGED,
+                            Some((&TEX_DIRTY_RUNS_CHANGED_BYTES, dirty_bytes)),
+                        );
                         self.mutable.insert((addr, len));
                         crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
                         self.insert(addr, len, bytes.clone());
@@ -441,12 +555,17 @@ impl TextureSnapshots {
                     if Self::stamp_recordable(ctx, addr, len, activity) {
                         self.restamp(ctx, addr, len);
                     }
+                    note_tex_exit(
+                        &TEX_WHOLE_UNCHANGED,
+                        Some((&TEX_WHOLE_UNCHANGED_BYTES, len as u64)),
+                    );
                     return current;
                 }
                 // Seen to change ONCE is enough to keep it on the per-scene cadence for
                 // the rest of the run. This is the set the frame-cadence shortcut above
                 // deliberately does not apply to.
                 Some(true) => {
+                    whole_changed = true;
                     self.mutable.insert((addr, len));
                     // Already proved different - the re-read below must not compare again.
                     retained = None;
@@ -487,7 +606,23 @@ impl TextureSnapshots {
             if Self::stamp_recordable(ctx, addr, len, activity) {
                 self.restamp(ctx, addr, len);
             }
+            note_tex_exit(
+                &TEX_UNLENT_UNCHANGED,
+                Some((&TEX_UNLENT_UNCHANGED_BYTES, len as u64)),
+            );
             return p;
+        }
+        // A resident entry the copy proved different, or a
+        // whole compare that already did, is a changed
+        // establishment; no resident entry is a fresh one
+        // (an evicted return included - it establishes again).
+        if whole_changed || was_resident {
+            note_tex_exit(
+                &TEX_WHOLE_CHANGED,
+                Some((&TEX_WHOLE_CHANGED_BYTES, len as u64)),
+            );
+        } else {
+            note_tex_exit(&TEX_FRESH, None);
         }
         let bytes: Arc<[u8]> = raw;
         crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());

@@ -642,17 +642,29 @@ impl VitaState {
         let started = std::time::Instant::now();
         // An earlier miss of this apply may already have built it.
         let validated = snaps!(self).set_validated(ctx, key, tag, &binds);
+        let ladder_us = started.elapsed().as_micros() as u64;
+        let stats = self.async_resolve.settle_stats.clone();
+        SettleStats::note(&stats.miss_ladder_us, ladder_us);
+        let mut rebuilt = false;
         let list = match validated {
-            Some(list) => list,
+            Some(list) => {
+                SettleStats::note(&stats.miss_proved, 1);
+                list
+            }
             None => {
+                rebuilt = true;
+                SettleStats::note(&stats.miss_rebuilt, 1);
                 let set = build(self, &binds);
                 snaps!(self).set_insert(key, tag, &binds, set.clone());
                 set
             }
         };
-        let stats = &self.async_resolve.settle_stats;
+        let total_us = started.elapsed().as_micros() as u64;
         SettleStats::note(&stats.miss_builds, 1);
-        SettleStats::note(&stats.miss_us, started.elapsed().as_micros() as u64);
+        SettleStats::note(&stats.miss_us, total_us);
+        if rebuilt {
+            SettleStats::note(&stats.miss_build_us, total_us.saturating_sub(ladder_us));
+        }
         memo.insert((key, tag, albedo), (binds, list.clone()));
         list
     }

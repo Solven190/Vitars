@@ -3472,8 +3472,51 @@ fn settle_dedups_repeated_miss_builds() {
     }
     let settle = st.async_resolve.settle_stats();
     assert_eq!((settle.miss_builds, settle.miss_dedup), (1, 39));
+    // No kept set existed, so the one ladder entry rebuilt.
+    assert_eq!((settle.miss_proved, settle.miss_rebuilt), (0, 1));
     let report = settle.report(&st.async_resolve.stamp_stats());
-    assert!(report.contains("miss-builds 1.0/settle dedup 39.0/settle"), "{report}");
+    assert!(report.contains("miss-builds 1.0/settle"), "{report}");
+    assert!(report.contains("proved 0.0/settle"), "{report}");
+    assert!(report.contains("rebuilt 1.0/settle"), "{report}");
+    assert!(report.contains("dedup 39.0/settle"), "{report}");
+}
+
+/// A stamp miss the guest ladder proves without rebuilding:
+/// the guest rewrote the texture with the SAME bytes, so the
+/// stamp proof declines dirty and the ladder's compare is
+/// what decides. The settle counters name that outcome
+/// apart from a rebuild, because the two have different
+/// fixes - the compare is the cost of the first, the decode
+/// of the second.
+#[test]
+fn settle_counts_a_ladder_proved_miss_apart_from_a_rebuild() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    // Same byte, stamped page: written, but unchanged.
+    mem.guest_store(8 * PAGE, 3);
+    // A new live scene, so no valid-scene shortcut answers
+    // the ladder before its compare runs.
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    end_scene_with_deferred_draw(&mut st, &binding);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    assert!(
+        Arc::ptr_eq(&st.capture.scenes[0].draws[0].textures, &list),
+        "the ladder proved the kept list, not a rebuild"
+    );
+    let s = st.async_resolve.stamp_stats();
+    assert_eq!((s.hits, s.misses, s.decline_dirty), (0, 1, 1));
+    let settle = st.async_resolve.settle_stats();
+    assert_eq!((settle.miss_proved, settle.miss_rebuilt), (1, 0));
+    let report = s.report();
+    assert!(report.contains("tex-reads"), "{report}");
+    assert!(report.contains("dirty-runs-unchanged"), "{report}");
+    assert!(report.contains("stamp-record-declined"), "{report}");
 }
 
 /// Miss settle bench, ignored: sixteen scenes of forty draws
@@ -3517,6 +3560,21 @@ fn stamp_worker_panic_posts_tex_failed_and_settle_recovers() {
     };
     let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
     end_scene_with_deferred_draw(&mut st, &binding);
+    // The worker must pick the job before the settle: a job
+    // still queued is one the settle helps with itself, over
+    // a lent map that does not panic, and the failure this
+    // test names never happens. Picked is proving, and a
+    // proving job is not stealable.
+    for _ in 0..10_000 {
+        if st.async_resolve.slot.lock().unwrap().stamp_queue.is_empty() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        st.async_resolve.slot.lock().unwrap().stamp_queue.is_empty(),
+        "worker picked the job"
+    );
     let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
     {
         let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
