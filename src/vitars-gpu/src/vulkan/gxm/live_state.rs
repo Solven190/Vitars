@@ -67,18 +67,19 @@ pub(super) struct Graveyard {
 }
 
 impl Graveyard {
-    /// Destroy every held image, recycling colour by shape
-    /// for a later pass. The caller drained the chain or
-    /// waited the scene's fence, so nothing submitted can
-    /// still name a held image, and a recycled colour image
-    /// is only reused after that proof.
+    /// Destroy every held image, recycling colour and
+    /// depth by shape for a later pass. The caller drained
+    /// the chain or waited the scene's fence, so nothing
+    /// submitted can still name a held image, and a
+    /// recycled image is only reused after that proof.
     pub(super) fn flush(
         &mut self,
         device: &ash::Device,
         colour_pool: &mut Vec<ColourImage>,
+        depth_pool: &mut Vec<DepthImage>,
     ) {
         for image in self.depth.drain(..) {
-            image.destroy(device);
+            recycle_depth(depth_pool, device, image);
         }
         for image in self.textures.drain(..) {
             image.destroy(device);
@@ -230,8 +231,8 @@ pub(super) fn register_pass<T>(
 }
 
 impl GxmSceneRenderer {
-    /// Destroy every graveyard image, recycling colour by
-    /// shape. Callers drained the chain, waited the scene,
+    /// Destroy every graveyard image, recycling colour and
+    /// depth by shape. Callers drained the chain, waited the scene,
     /// or hold no flights, so nothing submitted names one.
     pub(super) fn flush_graveyard(&mut self) {
         if self.graveyard.depth.is_empty()
@@ -242,7 +243,7 @@ impl GxmSceneRenderer {
         }
         let device = self.state.device.clone();
         let mut graveyard = std::mem::take(&mut self.graveyard);
-        graveyard.flush(&device, &mut self.colour_pool);
+        graveyard.flush(&device, &mut self.colour_pool, &mut self.depth_pool);
     }
 
     /// Evict each full cache's coldest entries at a

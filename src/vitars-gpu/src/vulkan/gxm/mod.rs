@@ -567,6 +567,7 @@ struct ChainTiming {
     samplers_created: u64,
     passes_created: u64,
     resources_created: u64,
+    depth_images_created: u64,
     // Outside the record loop: chain preparation before
     // it, bookkeeping after it, and the finish commit
     // behind the drain. The frame's draw figure held
@@ -632,6 +633,9 @@ pub struct GxmSceneRenderer {
     /// Replaced retained colour images kept for reuse by
     /// shape, so a steady chain allocates none a frame.
     colour_pool: Vec<ColourImage>,
+    /// Replaced retained depth images kept for reuse by
+    /// shape, so a steady chain allocates none a frame.
+    depth_pool: Vec<DepthImage>,
     /// Converted images kept for reuse by exact shape, so
     /// a steady chain creates none a frame.
     convert_pool: Vec<ConvertedImage>,
@@ -678,6 +682,9 @@ impl Drop for GxmSceneRenderer {
         // still names a pooled image.
         let _ = unsafe { device.device_wait_idle() };
         for image in self.colour_pool.drain(..) {
+            image.destroy(&device);
+        }
+        for image in self.depth_pool.drain(..) {
             image.destroy(&device);
         }
         for image in self.convert_pool.drain(..) {

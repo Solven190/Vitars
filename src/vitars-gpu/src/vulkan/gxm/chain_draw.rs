@@ -30,6 +30,7 @@ impl GxmSceneRenderer {
                 samplers_created: 0,
                 passes_created: 0,
                 resources_created: 0,
+                depth_images_created: 0,
                 texture_hits: 0,
                 texture_misses: 0,
                 texture_upload_bytes: 0,
@@ -65,6 +66,7 @@ impl GxmSceneRenderer {
             },
             pooled: Vec::new(),
             colour_pool: Vec::new(),
+            depth_pool: Vec::new(),
             convert_pool: Vec::new(),
             graveyard: Graveyard::default(),
             convert_support: {
@@ -183,7 +185,7 @@ impl GxmSceneRenderer {
     /// store no drawn frame committed.
     pub(super) fn begin_depth_frame(&mut self) {
         let device = self.state.device.clone();
-        let mut destroy = |image: DepthImage| image.destroy(&device);
+        let mut destroy = depth_recycler(&mut self.depth_pool, device.clone());
         self.state.depth.begin_frame(&mut destroy);
         debug_assert!(self.state.pending_depth.entries.is_empty());
         self.state.pending_depth.discard(&mut destroy);
@@ -206,7 +208,7 @@ impl GxmSceneRenderer {
     /// depth store that aliases it.
     pub(super) fn commit_pending_depth_keeping(&mut self, keep_colour_addr: Option<u32>) {
         let device = self.state.device.clone();
-        let mut destroy = |image: DepthImage| image.destroy(&device);
+        let mut destroy = depth_recycler(&mut self.depth_pool, device.clone());
         let mut destroy_colour = colour_recycler(&mut self.colour_pool, device.clone());
         commit_depth(
             &mut self.state.pending_depth,
@@ -775,6 +777,7 @@ impl GxmSceneRenderer {
             self.state.samplers_created,
             self.state.passes_created,
             self.state.resources_created,
+            self.state.depth_images_created,
         );
         let plan_before = self.plan_time;
         let plan_split_before = self.state.plan_split;
@@ -1532,6 +1535,7 @@ impl GxmSceneRenderer {
                 samplers_created: self.state.samplers_created - created_before.1,
                 passes_created: self.state.passes_created - created_before.2,
                 resources_created: self.state.resources_created - created_before.3,
+                depth_images_created: self.state.depth_images_created - created_before.4,
                 draws: scenes.iter().map(|scene| scene.draws.len() as u64).sum(),
                 materialisations: materialisations.get(),
                 conversions: conversions.get(),
@@ -1710,7 +1714,7 @@ impl GxmSceneRenderer {
     /// scenes themselves are gone.
     pub(super) fn invalidate_metas(&mut self, metas: &[ChainSceneMeta]) {
         let device = self.state.device.clone();
-        let mut destroy = |image: DepthImage| image.destroy(&device);
+        let mut destroy = depth_recycler(&mut self.depth_pool, device.clone());
         let mut destroy_colour = colour_recycler(&mut self.colour_pool, device.clone());
         self.state.pending_depth.discard(&mut destroy);
         self.state.sampled_depth.discard(&mut destroy);
@@ -1754,6 +1758,7 @@ impl GxmSceneRenderer {
         }
         // Every caller drained the flights or holds none,
         // so the graveyard's images are unnamed now.
+        drop(destroy);
         drop(destroy_colour);
         self.flush_graveyard();
     }

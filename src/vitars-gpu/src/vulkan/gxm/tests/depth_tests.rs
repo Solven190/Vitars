@@ -1571,3 +1571,66 @@ fn bench_stencil_free_depth_scene() {
         times[1][times[1].len() / 2].as_secs_f64() * 1000.0,
     );
 }
+
+/// A depth store reuses the replaced surface's image
+/// from the pool instead of creating one a frame: the
+/// first two stores create (the second stages while the
+/// first still stands committed), every later store of
+/// the shape creates none, and the loaded surface still
+/// answers exact - a green draw at the stored depth
+/// fails LESS whole. A store at another extent is
+/// another shape and creates its own.
+#[test]
+fn depth_store_reuses_the_pooled_image_exactly() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut store = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    store.depth_addr = 0x4000;
+    store.zls_control = 0x4;
+    for round in 0..5 {
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &store, clear)
+                .expect("depth store scene"),
+        );
+        assert!(
+            pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]),
+            "store round {round} paints red whole: {pixels:?}"
+        );
+    }
+    assert_eq!(
+        renderer.state.depth_images_created, 2,
+        "steady stores reuse the pooled depth image"
+    );
+    // The stored depth loads exact: green at the same
+    // depth fails LESS against it whole.
+    let mut green = draw([0.0, 1.0, 0.0, 1.0]);
+    green.gxp.as_mut().expect("gxp").depth_func = 1 << 22;
+    let mut load = scene(vec![green]);
+    load.depth_addr = 0x4000;
+    load.zls_control = 0x2;
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &load, clear)
+            .expect("depth load scene"),
+    );
+    assert!(
+        pixels.chunks_exact(4).all(|px| px == [0, 0, 0, 255]),
+        "loaded depth rejects green whole: {pixels:?}"
+    );
+    // Another extent is another shape.
+    let mut wide = store.clone();
+    {
+        let target = wide.target.as_mut().expect("target");
+        target.width = 16;
+        target.stride_px = 16;
+    }
+    drawn(
+        renderer
+            .draw_scene(&device, &wide, clear)
+            .expect("wide depth store scene"),
+    );
+    assert_eq!(renderer.state.depth_images_created, 3);
+}

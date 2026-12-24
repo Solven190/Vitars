@@ -70,6 +70,9 @@ pub(super) struct SceneResources {
     /// this scene renders directly into; null when it renders
     /// into the pooled attachments `framebuffer` names.
     pub(super) direct_framebuffer: vk::Framebuffer,
+    /// The retained depth image's own view, where this
+    /// scene renders directly into it; borrowed, never
+    /// destroyed with the scene.
     pub(super) direct_depth_view: vk::ImageView,
     pub(super) command: vk::CommandBuffer,
     pub(super) arena_buffer: vk::Buffer,
@@ -197,9 +200,6 @@ impl Drop for SceneResources {
             }
             if self.direct_framebuffer != vk::Framebuffer::null() {
                 d.destroy_framebuffer(self.direct_framebuffer, None);
-            }
-            if self.direct_depth_view != vk::ImageView::null() {
-                d.destroy_image_view(self.direct_depth_view, None);
             }
             if self.framebuffer != vk::Framebuffer::null() {
                 d.destroy_framebuffer(self.framebuffer, None);
@@ -599,53 +599,62 @@ impl GxmSceneRenderer {
             }
         };
         // The image this scene's depth-stencil is retained in,
-        // for a hand-off store or a later sample alike. The
-        // creation helper binds a view copies never use, so it
-        // goes at once; the attachment usage stays because a
-        // view may not be created over a transfer-only image,
-        // and sampled usage rides along where the format
-        // allows it, for a later conversion to read.
+        // for a hand-off store or a later sample alike: pooled
+        // by shape where a replaced surface left one, created
+        // whole otherwise. The attachment usage stays because
+        // a view may not be created over a transfer-only
+        // image, and sampled usage rides along where the
+        // format allows it, for a later conversion to read.
+        // Its view is the depth attachment this scene renders
+        // directly into, and it stages on with the image
+        // instead of dying with `res` at the fence.
         if planned.adopt_depth {
             // The retained depth image is the attachment
-            // itself; only a view is this scene's, and
-            // ownership transfers at finish.
-            let (_, image) = planned.depth_load.expect("adopted depth loads");
-            let info = vk::ImageViewCreateInfo::default()
-                .image(image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(planned.depth_format)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: depth_aspect(planned.depth_format),
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            // SAFETY: info names the retained image, created
-            // with depth-stencil attachment usage.
-            res.direct_depth_view = unsafe { d.create_image_view(&info, None) }?;
+            // itself, through the view it already holds;
+            // ownership transfers at registration.
+            let (_, _, view) = planned.depth_load.expect("adopted depth loads");
+            res.direct_depth_view = view;
         } else if planned.depth_store.is_some() || planned.depth_sample_store.is_some() {
-            let (image, memory, view) = create_image_samples(
-                device,
+            staged.image = Some(match take_pooled_depth(
+                &mut self.depth_pool,
                 planned.width,
                 planned.height,
                 planned.depth_format,
-                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                    | vk::ImageUsageFlags::TRANSFER_SRC
-                    | vk::ImageUsageFlags::TRANSFER_DST
-                    | if planned.depth_store_sampleable {
-                        vk::ImageUsageFlags::SAMPLED
-                    } else {
-                        vk::ImageUsageFlags::empty()
-                    },
-                depth_aspect(planned.depth_format),
-                sample_flags(planned.samples),
-            )?;
-            // The view is the depth attachment this scene
-            // renders directly into; it dies with `res` after
-            // the fence, the image stages on without it.
-            res.direct_depth_view = view;
-            staged.image = Some(DepthImage { image, memory });
+                planned.samples,
+                planned.depth_store_sampleable,
+            ) {
+                Some(image) => image,
+                None => {
+                    let (image, memory, view) = create_image_samples(
+                        device,
+                        planned.width,
+                        planned.height,
+                        planned.depth_format,
+                        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                            | vk::ImageUsageFlags::TRANSFER_SRC
+                            | vk::ImageUsageFlags::TRANSFER_DST
+                            | if planned.depth_store_sampleable {
+                                vk::ImageUsageFlags::SAMPLED
+                            } else {
+                                vk::ImageUsageFlags::empty()
+                            },
+                        depth_aspect(planned.depth_format),
+                        sample_flags(planned.samples),
+                    )?;
+                    self.state.depth_images_created += 1;
+                    DepthImage {
+                        image,
+                        memory,
+                        view,
+                        width: planned.width,
+                        height: planned.height,
+                        format: planned.depth_format,
+                        samples: planned.samples,
+                        sampleable: planned.depth_store_sampleable,
+                    }
+                }
+            });
+            res.direct_depth_view = staged.image.as_ref().expect("staged above").view;
         }
         // The image this scene's colour is retained in, for
         // composition, sampling or the next frame: pooled by
@@ -2111,7 +2120,7 @@ impl GxmSceneRenderer {
         // an in-place colour load likewise leaves the
         // retained store, its ownership held by the flight.
         let adopted_depth = if planned.adopt_depth {
-            let (key, image) = planned.depth_load.expect("adopted depth loads");
+            let (key, image, _) = planned.depth_load.expect("adopted depth loads");
             if self
                 .state
                 .pending_depth
@@ -2146,7 +2155,7 @@ impl GxmSceneRenderer {
                 depth_payload: staged.image.take().or(adopted_depth),
                 stencil_addr: planned.stencil_addr,
                 depth_bytes: depth_bytes(planned.width, planned.height, planned.samples),
-                depth_load: planned.depth_load.map(|(key, _)| key),
+                depth_load: planned.depth_load.map(|(key, _, _)| key),
                 colour_write: planned
                     .writes_colour
                     .then_some((planned.colour_addr, planned.colour_range)),
@@ -4004,7 +4013,7 @@ impl GxmSceneRenderer {
                     depth_attachment,
                     depth_aspect(planned.depth_format),
                 );
-            } else if let Some((_, source)) = planned.depth_load {
+            } else if let Some((_, source, _)) = planned.depth_load {
                 // The retained image rests in transfer-source
                 // layout; this states the store copy's write
                 // against the load copy's read across submissions.

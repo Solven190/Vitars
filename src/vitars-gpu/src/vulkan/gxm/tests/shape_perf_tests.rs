@@ -714,3 +714,68 @@ fn bench_replicated_cube_upload() {
             / 56.0,
     );
 }
+
+/// The measured chain's depth shape: eight 720x408
+/// float passes, each storing its depth surface for a
+/// later reader and none loading one, so every pass
+/// stages a retained depth image of its own. Ignored:
+/// a bench, run explicitly, median submit-recording
+/// time a chain beside the depth images created a
+/// chain; a steady chain creates none where the pool
+/// serves every store.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_depth_store_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut scenes = Vec::new();
+    for scene_at in 0..8usize {
+        let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0]); 4]);
+        let target = scene.target.as_mut().expect("target");
+        target.data_addr = 0x8000_0000 + scene_at as u32 * 0x20_0000;
+        target.width = 720;
+        target.height = 408;
+        target.stride_px = 720;
+        target.format = 0x4100_0000;
+        scene.depth_addr = 0x9000_0000 + scene_at as u32 * 0x20_0000;
+        scene.zls_control = 0x4;
+        scenes.push(scene);
+    }
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    for _ in 0..5 {
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, clear, 0)
+                .expect("warm chain"),
+        );
+    }
+    let mut submit_ms = Vec::new();
+    let mut wall_ms = Vec::new();
+    let created_before = renderer.state.depth_images_created;
+    for _ in 0..31 {
+        let submit_before = renderer.submit_time;
+        let started = std::time::Instant::now();
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, clear, 0)
+                .expect("bench chain"),
+        );
+        assert_eq!(targets.len(), 8);
+        wall_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        submit_ms.push((renderer.submit_time - submit_before).as_secs_f64() * 1000.0);
+    }
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    assert_eq!(
+        renderer.state.depth_images_created, created_before,
+        "a steady depth-store chain creates no depth image"
+    );
+    eprintln!(
+        "bench depth-store chain: submit median {:.3}ms, wall median {:.3}ms, depth-new 0/chain",
+        median(&mut submit_ms),
+        median(&mut wall_ms),
+    );
+}

@@ -608,7 +608,7 @@ impl GxmSceneRenderer {
         );
         let depth_load = intent.load.and_then(|key| {
             depth_load(&self.state.pending_depth, &self.state.depth, &key)
-                .map(|image| (key, image.image))
+                .map(|image| (key, image.image, image.view))
         });
         // A load naming a surface retained at another
         // sample count or format has no exact spelling:
@@ -800,7 +800,7 @@ impl GxmSceneRenderer {
             }));
         // Depth likewise where the load and the store name
         // the same surface: the attachment is that image.
-        let adopt_depth = depth_load.is_some_and(|(key, _)| intent.store == Some(key));
+        let adopt_depth = depth_load.is_some_and(|(key, _, _)| intent.store == Some(key));
 
         // Arena reserve from the draws' uniform estimate,
         // capped: both SA banks, the depth block, alignment
