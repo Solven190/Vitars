@@ -158,6 +158,12 @@ pub struct SettleStats {
     /// wait near it too means routing gained nothing.
     pub(super) geometry_worker_us: std::sync::atomic::AtomicU64,
     pub(super) geometry_present_wait_us: std::sync::atomic::AtomicU64,
+    /// Diagnostics: sync points that had to settle the
+    /// geometry worker, and the guest thread's whole time
+    /// in that settle - the A/B cost a sync-heavy title
+    /// pays back from the overlap.
+    pub(super) geometry_sync_waits: std::sync::atomic::AtomicU64,
+    pub(super) geometry_sync_wait_us: std::sync::atomic::AtomicU64,
 }
 
 /// One read of [`SettleStats`].
@@ -187,6 +193,8 @@ pub struct SettleStatsSnapshot {
     pub geometry_backpressure: u64,
     pub geometry_worker_us: u64,
     pub geometry_present_wait_us: u64,
+    pub geometry_sync_waits: u64,
+    pub geometry_sync_wait_us: u64,
 }
 
 impl SettleStats {
@@ -217,6 +225,8 @@ impl SettleStats {
             geometry_backpressure: self.geometry_backpressure.load(Relaxed),
             geometry_worker_us: self.geometry_worker_us.load(Relaxed),
             geometry_present_wait_us: self.geometry_present_wait_us.load(Relaxed),
+            geometry_sync_waits: self.geometry_sync_waits.load(Relaxed),
+            geometry_sync_wait_us: self.geometry_sync_wait_us.load(Relaxed),
         }
     }
 
@@ -236,7 +246,7 @@ impl SettleStatsSnapshot {
             }
         };
         format!(
-            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms | stamp hits {} misses {} backpressure {} failed {}",
+            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms geometry-sync-waits {} geometry-sync-wait {:.2}ms/wait | stamp hits {} misses {} backpressure {} failed {}",
             self.settles,
             if self.settles == 0 {
                 0.0
@@ -293,6 +303,12 @@ impl SettleStatsSnapshot {
             self.geometry_backpressure,
             per(self.geometry_worker_us),
             per(self.geometry_present_wait_us),
+            self.geometry_sync_waits,
+            if self.geometry_sync_waits == 0 {
+                0.0
+            } else {
+                self.geometry_sync_wait_us as f64 / self.geometry_sync_waits as f64 / 1000.0
+            },
             stamp.hits,
             stamp.misses,
             stamp.backpressure,

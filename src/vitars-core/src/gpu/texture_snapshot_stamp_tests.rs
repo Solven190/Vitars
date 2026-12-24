@@ -3464,6 +3464,127 @@ fn flip_queues_tex_free_geometry_to_the_worker() {
     assert!(!st.capture.scenes[0].draws[0].textures.is_empty());
 }
 
+/// A geometry job posted to `done` while its stamp job is
+/// still proving: a sync point must wait for the proof and
+/// apply both, not return on `in_flight == 0` and let the
+/// title rewrite buffers the apply ladder then reads for the
+/// old scene. The posted-but-unapplied stamp form settles
+/// the same way.
+#[test]
+fn geometry_sync_point_settles_posted_geometry_and_proving_stamp() {
+    let _guard = attach_stamp_prover();
+    set_geometry_worker_attached(true);
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+
+    // Queue one flip's geometry, post it computed, and hold
+    // its stamp job proving until a poster lands it.
+    end_scene_with_deferred_draw(&mut st, &binding);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_at_flip(&ctx);
+    }
+    let mut stamp_job = {
+        let mut slot = st.async_resolve.slot.lock().unwrap();
+        let mut job = slot
+            .geometry_queue
+            .pop_front()
+            .expect("the flip queued its geometry");
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        assert!(compute_geometry_job_chunked(
+            &mut job,
+            &st.texture_snapshots,
+            &ctx,
+            16
+        ));
+        slot.done.push(job);
+        slot.in_flight -= 1;
+        let stamp_job = slot.stamp_queue.pop_front().expect("stamp job queued");
+        slot.stamp_proving.push(stamp_job.id);
+        stamp_job
+    };
+    stamp_job.out = vec![Some(ResolvedTextures {
+        frag: TexSet::Hit(list.clone()),
+        vert: None,
+        fheader: 9,
+        albedo: None,
+    })];
+    let post = st.async_resolve.clone();
+    let poster = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut slot = post.slot.lock().unwrap();
+        slot.stamp_proving.retain(|id| *id != stamp_job.id);
+        slot.stamp_done.push(stamp_job);
+        slot.stamp_in_flight -= 1;
+        post.cv.notify_all();
+    });
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.geometry_sync_point(&ctx);
+    }
+    poster.join().expect("stamp poster lands");
+    let scene = &st.capture.scenes[0];
+    assert_eq!(scene.deferred_id, 0, "the sync point applied both jobs");
+    assert!(Arc::ptr_eq(&scene.draws[0].textures, &list));
+    assert_eq!(&*scene.draws[0].indices, &[0, 0, 1, 0, 2, 0]);
+    assert_eq!(scene.draws[0].vertices.len(), 12);
+    let settle = st.async_resolve.settle_stats();
+    assert_eq!(settle.geometry_sync_waits, 1, "one sync settle counted");
+    assert!(
+        settle.geometry_sync_wait_us >= 50_000,
+        "the sync wait covers the proving stamp job: {}us",
+        settle.geometry_sync_wait_us
+    );
+
+    // The stamp job already posted, geometry posted, nothing
+    // in flight: the sync point still applies before return.
+    end_scene_with_deferred_draw(&mut st, &binding);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_at_flip(&ctx);
+    }
+    {
+        let mut slot = st.async_resolve.slot.lock().unwrap();
+        let mut job = slot
+            .geometry_queue
+            .pop_front()
+            .expect("the flip queued its geometry");
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        assert!(compute_geometry_job_chunked(
+            &mut job,
+            &st.texture_snapshots,
+            &ctx,
+            16
+        ));
+        slot.done.push(job);
+        slot.in_flight -= 1;
+        let mut stamp_job = slot.stamp_queue.pop_front().expect("stamp job queued");
+        stamp_job.out = vec![Some(ResolvedTextures {
+            frag: TexSet::Hit(list.clone()),
+            vert: None,
+            fheader: 9,
+            albedo: None,
+        })];
+        slot.stamp_done.push(stamp_job);
+        slot.stamp_in_flight -= 1;
+    }
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.geometry_sync_point(&ctx);
+    }
+    let scene = &st.capture.scenes[1];
+    assert_eq!(scene.deferred_id, 0, "posted jobs applied at the sync point");
+    assert!(Arc::ptr_eq(&scene.draws[0].textures, &list));
+    assert_eq!(&*scene.draws[0].indices, &[0, 0, 1, 0, 2, 0]);
+    let settle = st.async_resolve.settle_stats();
+    assert_eq!(settle.geometry_sync_waits, 2, "both sync settles counted");
+    let report = settle.report(&st.async_resolve.stamp_stats());
+    assert!(report.contains("geometry-sync-waits 2"), "{report}");
+    assert!(report.contains("geometry-sync-wait"), "{report}");
+}
+
 /// Backpressure at the cap: a whole frame's scenes queue for
 /// the prover, the scene past the cap keeps its textures with
 /// its geometry for the guest settle's full ladder - counted,

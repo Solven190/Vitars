@@ -133,10 +133,17 @@ impl VitaState {
     /// vblank/set-framebuf latch, notification wait with
     /// no carrier, wait-event): settle any geometry job
     /// still reading before the caller returns, so the
-    /// reuse cannot race the worker. Pending geometry is
-    /// NOT read here - a vblank can precede the flip, and
-    /// reading then is the EndScene-too-early fault. No-op
-    /// without the geometry worker.
+    /// reuse cannot race the worker. Posted-but-unapplied
+    /// work settles too, on the same boundary
+    /// `wait_geometry_applied` waits on: a geometry job in
+    /// `done` while its stamp job still proves is not final
+    /// until both apply, and returning on `in_flight == 0`
+    /// would let the title rewrite textures the apply
+    /// ladder then reads for the old scene. Pending
+    /// geometry is NOT read here - a vblank can precede
+    /// the flip, and reading then is the
+    /// EndScene-too-early fault. No-op without the
+    /// geometry worker.
     pub fn geometry_sync_point(&mut self, ctx: &GuestCtx) {
         if !geometry_worker_attached() {
             return;
@@ -147,12 +154,26 @@ impl VitaState {
                 .slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if slot.in_flight == 0 {
+            let upto = slot.geometry_upto;
+            let needed = slot.in_flight > 0
+                || !slot.done.is_empty()
+                || slot.stamp_queue.iter().any(|j| j.id <= upto)
+                || slot.stamp_proving.iter().any(|id| *id <= upto)
+                || slot.stamp_done.iter().any(|j| j.id <= upto);
+            if !needed {
                 return;
             }
-            slot.geometry_upto
+            upto
         };
+        // Diagnostics: what the sync settle cost the guest.
+        let started = std::time::Instant::now();
         self.settle_async_resolve_upto(ctx, upto);
+        let stats = &self.async_resolve.settle_stats;
+        SettleStats::note(&stats.geometry_sync_waits, 1);
+        SettleStats::note(
+            &stats.geometry_sync_wait_us,
+            started.elapsed().as_micros() as u64,
+        );
     }
 
     /// A SYNC POINT'S RESOLVE, HANDED TO THE RESOLVER WORKER INSTEAD OF READ UNDER THE HOST
