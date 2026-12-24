@@ -591,6 +591,11 @@ struct ChainTiming {
     overlay_seeds: u64,
     sets: u64,
     writes: u64,
+    // Candidate descriptor groups that split a set a
+    // draw, and their draws, summed over the line's
+    // chains: zero where every group shared.
+    fallback_groups: u64,
+    fallback_draws: u64,
     arena_bytes: ArenaBytes,
     sa_dedup_hits: u64,
     sa_dedup_bytes: u64,

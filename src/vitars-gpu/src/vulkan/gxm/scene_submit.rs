@@ -417,6 +417,11 @@ pub(super) fn index_bind(offset: u64, index_type: vk::IndexType) -> (u64, u32) {
 pub(super) struct SceneStats {
     pub(super) sets: u64,
     pub(super) writes: u64,
+    /// Candidate descriptor groups that split a set a
+    /// draw, and their draws: the timing line's fallback
+    /// frequency and cost.
+    pub(super) fallback_groups: u64,
+    pub(super) fallback_draws: u64,
     pub(super) arena_bytes: ArenaBytes,
     pub(super) sa_dedup_hits: u64,
     pub(super) sa_dedup_bytes: u64,
@@ -544,9 +549,9 @@ impl GxmSceneRenderer {
         };
         let set_plan_started = std::time::Instant::now();
         // The scene's descriptor sets planned whole: shared
-        // per pipeline where dynamic offsets carry them,
-        // texture sets deduplicated, counts exact for the
-        // pool accounting below.
+        // per judged group where dynamic offsets carry
+        // them, texture sets deduplicated, counts exact
+        // for the pool accounting below.
         let bindings: Vec<DrawBinding> = planned
             .draws
             .iter()
@@ -2080,6 +2085,8 @@ impl GxmSceneRenderer {
         let stats = SceneStats {
             sets: sets.len() as u64,
             writes: writes.len() as u64,
+            fallback_groups: set_plan.fallback_groups as u64,
+            fallback_draws: set_plan.fallback_draws as u64,
             arena_bytes: planned.arena_bytes,
             sa_dedup_hits: planned.sa_dedup_hits,
             sa_dedup_bytes: planned.sa_dedup_bytes,

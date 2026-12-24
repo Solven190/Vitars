@@ -1985,6 +1985,8 @@ fn scaled_cpu_seed_staging_buffer_holds_the_upscale() {
             sets: 1,
             writes: 0,
             arena_pad: 0,
+            fallback_groups: 0,
+            fallback_draws: 0,
         },
     );
     assert!(

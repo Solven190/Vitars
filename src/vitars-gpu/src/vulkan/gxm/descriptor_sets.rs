@@ -3,18 +3,20 @@
 //! A draw used to own four sets, so a chain allocated and
 //! wrote over a thousand sets a frame for buffer bindings
 //! that differ only in arena offset. Where the device
-//! carries dynamic buffer descriptors, draws through one
-//! pipeline now share its sets 0, 1 and 3: the shared
-//! descriptor names the arena at offset zero with the
-//! scene's largest range for that binding, and each draw
-//! binds its own offsets dynamically. A memory window's
-//! range varies per draw, but its header bounds every
-//! access to the draw's own block, so the larger shared
-//! range only has to stay inside the buffer: the arena
-//! buffer grows a tail pad for it, and a pad past the cap
-//! falls back to a set a draw. Texture sets deduplicate
-//! within the scene by their exact contents and sampler
-//! split, in either mode.
+//! carries dynamic buffer descriptors, draws of one group
+//! now share its sets 0, 1 and 3: the shared descriptor
+//! names the arena at offset zero with the group's largest
+//! range for that binding, and each draw binds its own
+//! offsets dynamically. A memory window's range varies per
+//! draw, but its header bounds every access to the draw's
+//! own block, so the larger shared range only has to stay
+//! inside the buffer: the arena buffer grows a tail pad
+//! for it. Groups form by pipeline, destination need and
+//! binding shape, and are judged one by one: a group whose
+//! pad passes the cap, or whose layouts are not dynamic,
+//! splits a set a draw while its neighbours keep sharing.
+//! Texture sets deduplicate within the scene by their
+//! exact contents and sampler split, in either mode.
 
 use super::*;
 
@@ -35,8 +37,9 @@ pub(super) struct DrawBinding<'a> {
     pub(super) needs_dest: bool,
 }
 
-/// One group of draws sharing sets 0, 1 and 3: a pipeline's
-/// draws in shared mode, one draw in the fallback.
+/// One group of draws sharing sets 0, 1 and 3: a judged
+/// group's draws where it shares, one draw where its
+/// group fell back.
 pub(super) struct SetGroup {
     pub(super) pipeline: usize,
     pub(super) needs_dest: bool,
@@ -66,6 +69,11 @@ pub(super) struct SceneSetPlan {
     pub(super) sets: u32,
     pub(super) writes: u32,
     pub(super) arena_pad: u64,
+    /// Candidate groups that split a set a draw, and the
+    /// draws in them: the fallback's frequency and cost,
+    /// counted for the timing line.
+    pub(super) fallback_groups: u32,
+    pub(super) fallback_draws: u32,
 }
 
 /// Set-plan buffers kept for reuse: the plan's lists and
@@ -76,8 +84,10 @@ pub(super) struct SceneSetPlan {
 pub(super) struct SetPlanSpares {
     texture_buckets: HashMap<u64, Vec<usize>>,
     bucket_pool: Vec<Vec<usize>>,
-    group_index: HashMap<usize, usize>,
+    group_index: HashMap<GroupKey, usize>,
     ordered: Vec<([Binding; 5], usize)>,
+    candidates: Vec<SetGroup>,
+    candidate_state: Vec<Candidate>,
     groups: Vec<SetGroup>,
     binding_pool: Vec<Vec<Binding>>,
     draw_group: Vec<usize>,
@@ -151,6 +161,33 @@ fn pool_slot(ty: vk::DescriptorType) -> usize {
 }
 
 type Binding = (u32, u32, u64, u64, vk::DescriptorType);
+
+/// A candidate group's identity: pipeline, destination
+/// need, and the ordered binding shape, `(set, binding,
+/// type)` a binding with the shape's length. Offsets and
+/// ranges differ a draw and ride the dynamic offsets; the
+/// shape is what one shared set can spell.
+type GroupKey = (usize, bool, [(u32, u32, i32); 5], usize);
+
+/// One candidate group under judgement: its shared
+/// ranges' worst arena overhang, its draw count, whether
+/// it splits a set a draw, and its emitted group slot
+/// once a draw has claimed it.
+#[derive(Clone, Copy)]
+struct Candidate {
+    pad: u64,
+    draws: u32,
+    fallback: bool,
+    slot: usize,
+}
+
+fn group_key(draw: &DrawBinding, bindings: &[Binding]) -> GroupKey {
+    let mut shape = [(0, 0, 0); 5];
+    for (slot, &(set, binding, _, _, ty)) in shape.iter_mut().zip(bindings) {
+        *slot = (set, binding, ty.as_raw());
+    }
+    (draw.pipeline, draw.needs_dest, shape, bindings.len())
+}
 
 /// A draw's buffer bindings in dynamic-offset order, in a
 /// fixed array: planning a scene allocates none a draw.
@@ -233,125 +270,151 @@ pub(super) fn plan_scene_sets(
     ordered_draws.clear();
     ordered_draws.extend(draws.iter().map(ordered));
 
-    // Shared groups, where every pipeline is dynamic and
-    // every draw of a pipeline spells the same bindings.
-    let mut shared = !draws.is_empty()
-        && draws
-            .iter()
-            .all(|draw| draw.dynamic && draw.uniforms.len() <= 5);
+    // Candidate groups by pipeline, destination need and
+    // binding shape, indexed instead of rescanned for
+    // every draw; candidate order is first-appearance.
+    // A group shares its sets where every draw's layouts
+    // are dynamic and its pad fits the cap; a group that
+    // fails either splits a set a draw, alone.
+    let mut candidates = std::mem::take(&mut spares.candidates);
+    candidates.clear();
+    let mut candidate_state = std::mem::take(&mut spares.candidate_state);
+    candidate_state.clear();
     let mut groups = std::mem::take(&mut spares.groups);
     groups.clear();
     let mut draw_group = std::mem::take(&mut spares.draw_group);
     draw_group.clear();
     draw_group.reserve(draws.len());
-    let mut arena_pad = 0u64;
     let mut group_index = std::mem::take(&mut spares.group_index);
     group_index.clear();
-    if shared {
-        // One group a pipeline, indexed instead of rescanned
-        // for every draw; group order is first-appearance,
-        // as the scan left it.
-        for (draw, (bindings, count)) in draws.iter().zip(&ordered_draws) {
-            let bindings = &bindings[..*count];
-            let slot = match group_index.get(&draw.pipeline) {
-                Some(&slot) => slot,
-                None => {
-                    let mut held = spares.bindings();
-                    held.extend(
-                        bindings
-                            .iter()
-                            .map(|&(set, binding, _, range, ty)| (set, binding, 0, range, ty)),
-                    );
-                    groups.push(SetGroup {
-                        pipeline: draw.pipeline,
-                        needs_dest: draw.needs_dest,
-                        bindings: held,
-                    });
-                    let slot = groups.len() - 1;
-                    group_index.insert(draw.pipeline, slot);
-                    slot
-                }
-            };
-            let group = &mut groups[slot];
-            let same_shape = group.needs_dest == draw.needs_dest
-                && group.bindings.len() == bindings.len()
-                && group
-                    .bindings
-                    .iter()
-                    .zip(bindings)
-                    .all(|(held, new)| (held.0, held.1, held.4) == (new.0, new.1, new.4));
-            if !same_shape {
-                shared = false;
-                break;
+    for (draw, (bindings, count)) in draws.iter().zip(&ordered_draws) {
+        let bindings = &bindings[..*count];
+        let key = group_key(draw, bindings);
+        let slot = match group_index.get(&key) {
+            Some(&slot) => slot,
+            None => {
+                let mut held = spares.bindings();
+                held.extend(
+                    bindings
+                        .iter()
+                        .map(|&(set, binding, _, range, ty)| (set, binding, 0, range, ty)),
+                );
+                candidates.push(SetGroup {
+                    pipeline: draw.pipeline,
+                    needs_dest: draw.needs_dest,
+                    bindings: held,
+                });
+                candidate_state.push(Candidate {
+                    pad: 0,
+                    draws: 0,
+                    fallback: false,
+                    slot: usize::MAX,
+                });
+                let slot = candidates.len() - 1;
+                group_index.insert(key, slot);
+                slot
             }
-            for (held, new) in group.bindings.iter_mut().zip(bindings) {
-                held.3 = held.3.max(new.3);
-            }
-            draw_group.push(slot);
+        };
+        // A draw whose layouts are not dynamic, or whose
+        // bindings outrun the dynamic-offset array, refuses
+        // sharing for its whole group: one shared set
+        // cannot spell its descriptors.
+        let state = &mut candidate_state[slot];
+        state.draws += 1;
+        state.fallback |= !(draw.dynamic && draw.uniforms.len() <= 5);
+        for (held, new) in candidates[slot].bindings.iter_mut().zip(bindings) {
+            held.3 = held.3.max(new.3);
         }
+        draw_group.push(slot);
     }
     group_index.clear();
     spares.group_index = group_index;
-    if shared {
-        // The shared range at a draw's offset must stay in
-        // the buffer; the tail pad is the worst overhang.
-        for ((bindings, count), &slot) in ordered_draws.iter().zip(&draw_group) {
-            for &(set, binding, offset, _, _) in &bindings[..*count] {
-                let range = groups[slot]
-                    .bindings
-                    .iter()
-                    .find(|held| (held.0, held.1) == (set, binding))
-                    .map_or(0, |held| held.3);
-                arena_pad = arena_pad.max((offset + range).saturating_sub(arena_len));
-            }
+    // The pad judged a group: the shared range at a draw's
+    // offset must stay in the buffer, so the group's tail
+    // pad is its draws' worst overhang. Shape order aligns
+    // a draw's bindings with the group's one for one.
+    for ((bindings, count), &slot) in ordered_draws.iter().zip(&draw_group) {
+        if candidate_state[slot].fallback {
+            continue;
         }
-        if arena_pad > PAD_CAP {
-            shared = false;
+        let pad = bindings[..*count]
+            .iter()
+            .zip(&candidates[slot].bindings)
+            .map(|(&(_, _, offset, _, _), held)| {
+                offset.saturating_add(held.3).saturating_sub(arena_len)
+            })
+            .max()
+            .unwrap_or(0);
+        let state = &mut candidate_state[slot];
+        state.pad = state.pad.max(pad);
+    }
+    let mut arena_pad = 0u64;
+    let mut fallback_groups = 0u32;
+    let mut fallback_draws = 0u32;
+    for state in &mut candidate_state {
+        if state.pad > PAD_CAP {
+            state.fallback = true;
+        }
+        if state.fallback {
+            fallback_groups += 1;
+            fallback_draws += state.draws;
+        } else {
+            arena_pad = arena_pad.max(state.pad);
         }
     }
+    // Final groups in draw order: a sharing group emitted
+    // at its first draw with its candidate bindings whole,
+    // a fallen group a set a draw naming exact offsets
+    // and binding zero dynamically. An all-sharing scene
+    // and an all-fallback scene plan exactly as before.
     let mut offsets = std::mem::take(&mut spares.offsets);
     offsets.clear();
-    if shared {
-        offsets.extend(ordered_draws.iter().map(|(bindings, count)| {
-            let mut offsets = [0u32; 5];
-            for (slot, &(_, _, offset, _, _)) in offsets.iter_mut().zip(&bindings[..*count]) {
-                *slot = offset as u32;
-            }
-            (offsets, *count)
-        }));
-    } else {
-        arena_pad = 0;
-        // The shared attempt's groups return their
-        // binding lists to the pool before the fallback
-        // refills the same group list per draw.
-        for group in &mut groups {
-            let mut bindings = std::mem::take(&mut group.bindings);
-            bindings.clear();
-            spares.binding_pool.push(bindings);
-        }
-        groups.clear();
-        for (draw, (bindings, count)) in draws.iter().zip(&ordered_draws) {
+    offsets.reserve(draws.len());
+    for (index, (draw, (bindings, count))) in draws.iter().zip(&ordered_draws).enumerate() {
+        let bindings = &bindings[..*count];
+        let candidate = draw_group[index];
+        if candidate_state[candidate].fallback {
             let mut held = spares.bindings();
-            held.extend_from_slice(&bindings[..*count]);
+            held.extend_from_slice(bindings);
             groups.push(SetGroup {
                 pipeline: draw.pipeline,
                 needs_dest: draw.needs_dest,
                 bindings: held,
             });
+            draw_group[index] = groups.len() - 1;
+            offsets.push(([0; 5], if draw.dynamic { *count } else { 0 }));
+        } else {
+            if candidate_state[candidate].slot == usize::MAX {
+                let held = std::mem::take(&mut candidates[candidate].bindings);
+                groups.push(SetGroup {
+                    pipeline: draw.pipeline,
+                    needs_dest: draw.needs_dest,
+                    bindings: held,
+                });
+                candidate_state[candidate].slot = groups.len() - 1;
+            }
+            draw_group[index] = candidate_state[candidate].slot;
+            let mut dynamic = [0u32; 5];
+            for (slot, &(_, _, offset, _, _)) in dynamic.iter_mut().zip(bindings) {
+                *slot = offset as u32;
+            }
+            offsets.push((dynamic, *count));
         }
-        draw_group.clear();
-        draw_group.extend(0..draws.len());
-        offsets.extend(draws.iter().map(|draw| {
-            (
-                [0; 5],
-                if draw.dynamic {
-                    draw.uniforms.len().min(5)
-                } else {
-                    0
-                },
-            )
-        }));
     }
+    // Candidate shells return cleared; a fallen group's
+    // binding list pools, a sharing group's moved whole
+    // into the plan and returns with it.
+    for candidate in &mut candidates {
+        let mut bindings = std::mem::take(&mut candidate.bindings);
+        if bindings.capacity() > 0 {
+            bindings.clear();
+            spares.binding_pool.push(bindings);
+        }
+    }
+    candidates.clear();
+    spares.candidates = candidates;
+    candidate_state.clear();
+    spares.candidate_state = candidate_state;
     // Planning maps and the ordered list return cleared
     // with their capacities; bucket lists pool.
     for (_, mut bucket) in texture_buckets.drain() {
@@ -390,6 +453,8 @@ pub(super) fn plan_scene_sets(
         descriptors,
         writes,
         arena_pad,
+        fallback_groups,
+        fallback_draws,
     }
 }
 
@@ -453,6 +518,7 @@ mod tests {
         assert_eq!(plan.descriptors, [0, 0, 1, 1, 0, 3, 1]);
         assert_eq!(plan.writes, 4 + 2);
         assert_eq!(plan.draw_texture_set, [0, 0, 1]);
+        assert_eq!((plan.fallback_groups, plan.fallback_draws), (0, 0));
     }
 
     #[test]
@@ -479,10 +545,12 @@ mod tests {
         assert_eq!(plan.groups.len(), 2);
         assert_eq!(plan.offsets[0].1, 2);
         assert_eq!(plan.descriptors[5], 4);
+        assert_eq!((plan.fallback_groups, plan.fallback_draws), (1, 2));
 
         let plan = plan_scene_sets(&[draw(1, false, &small, &[])], false, arena, &mut SetPlanSpares::default());
         assert_eq!(plan.offsets[0].1, 0);
         assert_eq!(plan.descriptors, [2, 0, 0, 0, 0, 0, 0]);
+        assert_eq!((plan.fallback_groups, plan.fallback_draws), (1, 1));
     }
 
     #[test]
@@ -533,6 +601,170 @@ mod tests {
         assert_eq!(plan.draw_group, [0, 1, 0, 2, 1, 0]);
         assert_eq!(plan.texture_sets, [0, 1, 2]);
         assert_eq!(plan.draw_texture_set, [0, 1, 2, 0, 1, 0]);
+    }
+
+    #[test]
+    fn mixed_dest_and_shape_group_within_one_pipeline() {
+        // One pipeline whose draws alternate destination
+        // need: two shared groups, not a set a draw.
+        let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+        let a = [(3, 0, 0, 112, uniform)];
+        let b = [(3, 0, 4096, 112, uniform)];
+        let mut draws = [
+            draw(7, true, &a, &[]),
+            draw(7, true, &b, &[]),
+            draw(7, true, &b, &[]),
+            draw(7, true, &a, &[]),
+        ];
+        draws[1].needs_dest = true;
+        draws[3].needs_dest = true;
+        let plan = plan_scene_sets(&draws, false, 8192, &mut SetPlanSpares::default());
+        assert_eq!(plan.groups.len(), 2);
+        assert_eq!(plan.draw_group, [0, 1, 0, 1]);
+        assert!(!plan.groups[0].needs_dest && plan.groups[1].needs_dest);
+        assert_eq!(plan.offsets[1], ([4096, 0, 0, 0, 0], 1));
+        assert_eq!(plan.sets, 2 * 3 + 1);
+        // One dynamic uniform a group, one destination
+        // sampled image on the group that reads it.
+        assert_eq!(plan.descriptors, [0, 0, 1, 0, 0, 2, 0]);
+        assert_eq!(plan.writes, 3);
+        assert_eq!((plan.fallback_groups, plan.fallback_draws), (0, 0));
+
+        // The same pipeline spelling two binding shapes
+        // groups by shape the same way.
+        let wide = [(1, 0, 0, 32, uniform), (3, 0, 256, 112, uniform)];
+        let draws = [
+            draw(7, true, &a, &[]),
+            draw(7, true, &wide, &[]),
+            draw(7, true, &a, &[]),
+            draw(7, true, &wide, &[]),
+        ];
+        let plan = plan_scene_sets(&draws, false, 8192, &mut SetPlanSpares::default());
+        assert_eq!(plan.groups.len(), 2);
+        assert_eq!(plan.draw_group, [0, 1, 0, 1]);
+        assert_eq!(plan.groups[1].bindings.len(), 2);
+    }
+
+    #[test]
+    fn pad_overflow_group_falls_back_alone() {
+        // The first pipeline's shared range overhangs past
+        // the pad cap; it alone splits a set a draw while
+        // the sibling pipeline stays grouped, pad and all.
+        let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+        let arena = PAD_CAP + 8192;
+        let huge = [
+            (1, 1, 512, PAD_CAP + 4096, uniform),
+            (3, 0, 256, 112, uniform),
+        ];
+        let small = [
+            (1, 1, arena - 16, 16, uniform),
+            (3, 0, arena - 128, 112, uniform),
+        ];
+        let sibling_a = [(3, 0, 4096, 112, uniform)];
+        let sibling_b = [(3, 0, arena - 64, 112, uniform)];
+        let draws = [
+            draw(1, true, &huge, &[]),
+            draw(2, true, &sibling_a, &[]),
+            draw(1, true, &small, &[]),
+            draw(2, true, &sibling_b, &[]),
+        ];
+        let plan = plan_scene_sets(&draws, false, arena, &mut SetPlanSpares::default());
+        assert_eq!(plan.groups.len(), 3);
+        assert_eq!(plan.draw_group, [0, 1, 2, 1]);
+        // The sibling's own overhang is the scene pad.
+        assert_eq!(plan.arena_pad, 48);
+        // Fallback draws name exact offsets in their sets
+        // and bind zero dynamically; the sibling binds its
+        // offsets against the shared set at zero.
+        assert_eq!(plan.groups[0].bindings[0].2, 512);
+        assert_eq!(plan.offsets[0], ([0; 5], 2));
+        assert_eq!(plan.groups[1].bindings[0].2, 0);
+        assert_eq!(plan.offsets[3], ([(arena - 64) as u32, 0, 0, 0, 0], 1));
+        assert_eq!(plan.sets, 3 * 3 + 1);
+        assert_eq!(plan.descriptors[5], 5);
+        assert_eq!((plan.fallback_groups, plan.fallback_draws), (1, 2));
+    }
+
+    #[test]
+    fn non_dynamic_group_does_not_unshare_the_scene() {
+        // A pipeline without dynamic layouts splits a set
+        // a draw; the dynamic sibling still shares.
+        let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+        let a = [(3, 0, 0, 112, uniform)];
+        let b = [(3, 0, 4096, 112, uniform)];
+        let draws = [
+            draw(1, false, &a, &[]),
+            draw(2, true, &a, &[]),
+            draw(1, false, &b, &[]),
+            draw(2, true, &b, &[]),
+        ];
+        let plan = plan_scene_sets(&draws, false, 8192, &mut SetPlanSpares::default());
+        assert_eq!(plan.groups.len(), 3);
+        assert_eq!(plan.draw_group, [0, 1, 2, 1]);
+        assert_eq!(plan.offsets[0].1, 0);
+        assert_eq!(plan.offsets[3], ([4096, 0, 0, 0, 0], 1));
+        // Two plain uniforms, one dynamic.
+        assert_eq!(plan.descriptors, [2, 0, 0, 0, 0, 1, 0]);
+        assert_eq!((plan.fallback_groups, plan.fallback_draws), (1, 2));
+    }
+
+    /// Synthetic thousand-draw mixed scene: eight
+    /// pipelines alternating destination need, four
+    /// bindings a draw. Prints planning time and the
+    /// plan's sets and writes a scene.
+    #[test]
+    #[ignore = "bench: run explicitly with --ignored"]
+    fn bench_plan_mixed_thousand_draws() {
+        let uniform = vk::DescriptorType::UNIFORM_BUFFER;
+        let storage = vk::DescriptorType::STORAGE_BUFFER;
+        let blocks: Vec<[(u32, u32, u64, u64, vk::DescriptorType); 4]> = (0..1000u64)
+            .map(|index| {
+                let base = index * 256;
+                [
+                    (0, 0, base, 64, uniform),
+                    (1, 0, base + 64, 32, uniform),
+                    (1, 1, base + 96, 100 + index % 7 * 16, storage),
+                    (3, 0, base + 128, 112, uniform),
+                ]
+            })
+            .collect();
+        let draws: Vec<DrawBinding> = blocks
+            .iter()
+            .enumerate()
+            .map(|(index, uniforms)| DrawBinding {
+                pipeline: index % 8,
+                dynamic: true,
+                samplers: (0, 0),
+                uniforms,
+                textures: &[],
+                needs_dest: index / 8 % 2 == 0,
+            })
+            .collect();
+        let arena = 1000 * 256 + 4096;
+        let mut spares = SetPlanSpares::default();
+        let mut groups = 0usize;
+        let mut sets = 0u32;
+        let mut writes = 0u32;
+        for _ in 0..50 {
+            let plan = plan_scene_sets(&draws, false, arena, &mut spares);
+            groups = plan.groups.len();
+            sets = plan.sets;
+            writes = plan.writes;
+            spares.absorb(plan);
+        }
+        let started = std::time::Instant::now();
+        let rounds = 2000;
+        let mut checksum = 0usize;
+        for _ in 0..rounds {
+            let plan = plan_scene_sets(&draws, false, arena, &mut spares);
+            checksum += std::hint::black_box(plan.draw_group.len());
+            spares.absorb(plan);
+        }
+        let per_plan = started.elapsed().as_nanos() as f64 / f64::from(rounds);
+        println!(
+            "plan mixed 1000 draws: {per_plan:.0} ns/plan, {groups} groups, \
+             {sets} sets, {writes} writes (checksum {checksum})"
+        );
     }
 
     #[test]

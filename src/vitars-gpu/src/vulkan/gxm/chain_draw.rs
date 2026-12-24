@@ -1295,6 +1295,8 @@ impl GxmSceneRenderer {
                     let mut stats = scene_stats.get();
                     stats.sets += flight.stats.sets;
                     stats.writes += flight.stats.writes;
+                    stats.fallback_groups += flight.stats.fallback_groups;
+                    stats.fallback_draws += flight.stats.fallback_draws;
                     stats.arena_bytes += flight.stats.arena_bytes;
                     stats.sa_dedup_hits += flight.stats.sa_dedup_hits;
                     stats.sa_dedup_bytes += flight.stats.sa_dedup_bytes;
@@ -1546,6 +1548,8 @@ impl GxmSceneRenderer {
                 encode_parts: encode_parts.get(),
                 sets: stats.sets,
                 writes: stats.writes,
+                fallback_groups: stats.fallback_groups,
+                fallback_draws: stats.fallback_draws,
                 arena_bytes: stats.arena_bytes,
                 sa_dedup_hits: stats.sa_dedup_hits,
                 sa_dedup_bytes: stats.sa_dedup_bytes,
