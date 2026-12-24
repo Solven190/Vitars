@@ -1025,26 +1025,49 @@ impl SharedGuestMem {
 #[derive(Default)]
 struct FastGlobals {
     gxm_context: AtomicU32,
+    /// The published clock plus one; zero is unpublished. One
+    /// word, so a snapshot on another core reads a value and
+    /// its validity as published together, never a validity
+    /// from one publish over a value from another (or over an
+    /// invalidation that landed between the two loads the
+    /// split form needed). The one unencodable clock,
+    /// `u64::MAX`, publishes as unpublished and its reads
+    /// fall back whole.
     clock_us: AtomicU64,
-    clock_valid: AtomicBool,
     sa_bank: AtomicU32,
     mutex_table: AtomicU32,
+}
+
+/// Store only a change. Publish runs after every host-path
+/// dispatch, and most dispatches move no global; an unchanged
+/// store still takes the cache line exclusive, which under
+/// SMP is a coherence round trip against every other core's
+/// snapshot for a value they already hold. The compare load
+/// is relaxed: publishers are serialized by the host lock,
+/// and the one writer outside it (clock invalidation) either
+/// lands before the compare and is seen, or after a skipped
+/// store and stands, or races a changed store and one of
+/// the two single-word values wins whole.
+fn store_if_changed(slot: &AtomicU32, value: u32) {
+    if slot.load(Ordering::Relaxed) != value {
+        slot.store(value, Ordering::SeqCst);
+    }
 }
 
 impl FastGlobals {
     /// Publish the host's current globals. Called with the host
     /// lock held, after a dispatch.
     fn publish<H: ImportDispatch>(&self, host: &H) {
-        self.gxm_context.store(host.gxm_context(), Ordering::SeqCst);
-        match host.fast_clock_us() {
-            Some(clock) => {
-                self.clock_us.store(clock, Ordering::SeqCst);
-                self.clock_valid.store(true, Ordering::SeqCst);
-            }
-            None => self.clock_valid.store(false, Ordering::SeqCst),
+        store_if_changed(&self.gxm_context, host.gxm_context());
+        let clock = host
+            .fast_clock_us()
+            .and_then(|clock| clock.checked_add(1))
+            .unwrap_or(0);
+        if self.clock_us.load(Ordering::Relaxed) != clock {
+            self.clock_us.store(clock, Ordering::SeqCst);
         }
-        self.sa_bank.store(host.sa_bank(), Ordering::SeqCst);
-        self.mutex_table.store(host.mutex_table(), Ordering::SeqCst);
+        store_if_changed(&self.sa_bank, host.sa_bank());
+        store_if_changed(&self.mutex_table, host.mutex_table());
     }
 
     /// Seed the placed-before-the-guest-runs globals at spawn:
@@ -1061,7 +1084,9 @@ impl FastGlobals {
     /// Drop the published clock at a resume boundary (see the
     /// type docs).
     fn invalidate_clock(&self) {
-        self.clock_valid.store(false, Ordering::SeqCst);
+        if self.clock_us.load(Ordering::Relaxed) != 0 {
+            self.clock_us.store(0, Ordering::SeqCst);
+        }
     }
 
     /// The globals as `fast_imports::plan` takes them. A zero
@@ -1070,10 +1095,7 @@ impl FastGlobals {
     /// clock does, since `None` (spellings disagree) and
     /// `Some(0)` are different answers.
     fn snapshot(&self) -> (Option<u32>, Option<u64>, Option<u32>, Option<u32>) {
-        let clock = self
-            .clock_valid
-            .load(Ordering::SeqCst)
-            .then(|| self.clock_us.load(Ordering::SeqCst));
+        let clock = self.clock_us.load(Ordering::SeqCst).checked_sub(1);
         (
             Some(self.gxm_context.load(Ordering::SeqCst)),
             clock,
@@ -2511,8 +2533,11 @@ impl<H: ImportDispatch> ImportDispatcher<'_, H> {
             .get(index as usize)
             .copied()
             .flatten();
-        let globals = self.shared.fast_globals.snapshot();
+        // Only a fast form reads the globals; a host-only
+        // import pays no snapshot loads for them.
+        let globals = spec.map(|_| self.shared.fast_globals.snapshot());
         if let Some(spec) = spec
+            && let Some(globals) = globals
             && let Some(plan) = fast_imports::plan(
                 spec,
                 &state.regs,
@@ -4143,5 +4168,100 @@ mod coherence_tests {
         assert_eq!(dispatches(&host), 3, "resume-invalidated clock crossed");
         assert_eq!(run(7, 0, 0, 0, &mut mem), 222);
         assert_eq!(dispatches(&host), 3, "refilled clock is fast again");
+    }
+
+    /// The published clock is one atomic word, so a snapshot
+    /// under SMP reads a value-and-validity pair that was
+    /// published together, never a validity from one publish
+    /// over a value from another (or an invalidation). Zero
+    /// is a real clock and stays distinct from unpublished;
+    /// the one unencodable value falls back whole.
+    #[test]
+    fn fast_globals_clock_publishes_atomically() {
+        struct MockHost {
+            clock: Option<u64>,
+        }
+        impl ImportDispatch for MockHost {
+            fn dispatch(
+                &mut self,
+                _index: u32,
+                _regs: &mut [u32; 16],
+                _vfp: &mut [u32; 16],
+                _mem: &mut dyn RuntimeMemory,
+                _base: u32,
+            ) -> SvcOutcome {
+                SvcOutcome::Continue
+            }
+            fn fast_clock_us(&self) -> Option<u64> {
+                self.clock
+            }
+        }
+        let globals = FastGlobals::default();
+        assert_eq!(globals.snapshot().1, None, "unpublished");
+        for (published, expected) in [
+            (Some(0), Some(0)),
+            (Some(111), Some(111)),
+            (Some(u64::MAX - 1), Some(u64::MAX - 1)),
+            (Some(u64::MAX), None),
+            (None, None),
+            (Some(222), Some(222)),
+        ] {
+            globals.publish(&MockHost { clock: published });
+            assert_eq!(globals.snapshot().1, expected, "publish {published:?}");
+        }
+        globals.invalidate_clock();
+        assert_eq!(globals.snapshot().1, None, "invalidated");
+    }
+
+    /// Old against new pricing for the globals traffic every
+    /// host-path import pays: one snapshot plus one publish of
+    /// unchanged values. Run in release:
+    /// `cargo test --release -p vitars-dynarmic --lib fast_globals_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench"]
+    fn fast_globals_bench() {
+        struct MockHost;
+        impl ImportDispatch for MockHost {
+            fn dispatch(
+                &mut self,
+                _index: u32,
+                _regs: &mut [u32; 16],
+                _vfp: &mut [u32; 16],
+                _mem: &mut dyn RuntimeMemory,
+                _base: u32,
+            ) -> SvcOutcome {
+                SvcOutcome::Continue
+            }
+            fn gxm_context(&self) -> u32 {
+                0x8100_4000
+            }
+            fn fast_clock_us(&self) -> Option<u64> {
+                Some(123_456_789)
+            }
+            fn sa_bank(&self) -> u32 {
+                0x8100_8000
+            }
+            fn mutex_table(&self) -> u32 {
+                0x8100_c000
+            }
+        }
+        const ITERS: u32 = 5_000_000;
+        let globals = FastGlobals::default();
+        globals.publish(&MockHost);
+        for _ in 0..10_000 {
+            std::hint::black_box(globals.snapshot());
+            globals.publish(&MockHost);
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..ITERS {
+            std::hint::black_box(globals.snapshot());
+            globals.publish(&MockHost);
+        }
+        let elapsed = start.elapsed();
+        println!(
+            "fast_globals snapshot+publish unchanged: {:?} for {ITERS} ({:.1} ns/pair)",
+            elapsed,
+            elapsed.as_nanos() as f64 / f64::from(ITERS)
+        );
     }
 }
