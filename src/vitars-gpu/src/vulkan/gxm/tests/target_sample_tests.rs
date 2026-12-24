@@ -2006,12 +2006,28 @@ fn colour_conversion_shaders_translate() {
                 selector,
                 float_texels: false,
                 byte_texels: false,
+                raw_texels: false,
             };
             assert!(
                 wgsl_to_spirv(&guest_decode_wgsl(spec)).is_ok(),
                 "guest decode for descriptor {base_format:#x} selector {selector} translates"
             );
         }
+    }
+    // The raw-half decode spellings a NaN-capable
+    // float seed builds translate whole too.
+    for base_format in [0x0b, 0x11, 0x12] {
+        let spec = GuestDecodeSpec {
+            base_format,
+            selector: 0,
+            float_texels: false,
+            byte_texels: false,
+            raw_texels: true,
+        };
+        assert!(
+            wgsl_to_spirv(&guest_decode_wgsl(spec)).is_ok(),
+            "raw guest decode for descriptor {base_format:#x} translates"
+        );
     }
     // Every guest encode spelling the composite gate
     // builds, at every normalised colour selector: the
@@ -2335,6 +2351,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
             byte_decode_range: 0,
             byte_encode: false,
             byte_encode_raw: false,
+            raw_seed: false,
             mip_unorm: true,
             mip_srgb: true,
             mip_half: true,

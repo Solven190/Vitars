@@ -911,12 +911,20 @@ pub(super) fn scene_needs(
             height: planned.height,
             colour_format: planned.colour.format(),
             // Mutable format only where a GPU seed
-            // writes the sRGB attachment through its
-            // UNORM view; the seed judgement never reads
-            // the pool, so eligibility cannot run
+            // writes the attachment through a
+            // reinterpretation view - the sRGB
+            // attachment through its UNORM view, a
+            // NaN-capable float attachment through its
+            // integer view; the seed judgement never
+            // reads the pool, so eligibility cannot run
             // backwards from what a pooled set holds.
-            colour_mutable: planned.colour == ColourKind::Srgb8
-                && matches!(planned.start, ColourStart::LoadSeed(_)),
+            colour_mutable: matches!(planned.start, ColourStart::LoadSeed(_))
+                && (planned.colour == ColourKind::Srgb8
+                    || matches!(
+                        &planned.start,
+                        ColourStart::LoadSeed(SeedPlan::Decode { spec, .. })
+                            if spec.raw_texels
+                    )),
             depth_format: planned.depth_format,
             samples: planned.samples,
             colour_usage,
@@ -984,12 +992,15 @@ pub(super) fn create_scene_resources(
         sets: needs.sets,
     });
     if !planned.depth_only {
-        // An sRGB attachment a GPU seed writes through
-        // its UNORM view, so its bytes land raw as the
-        // CPU seed's upload spelled them: mutable
-        // format at creation, as a retained sRGB image
-        // already spells it. The shape names it, so a
-        // plain sRGB scene creates the plain image.
+        // An attachment a GPU seed writes through a
+        // reinterpretation view - sRGB through its
+        // UNORM view, so its bytes land raw as the CPU
+        // seed's upload spelled them, a NaN-capable
+        // float through its integer view, so a NaN
+        // half's bits land whole: mutable format at
+        // creation, as a retained image already spells
+        // it. The shape names it, so a plain scene
+        // creates the plain image.
         (res.colour_image, res.colour_memory, res.colour_view) =
             if needs.shape.colour_mutable {
                 create_image_mutable(

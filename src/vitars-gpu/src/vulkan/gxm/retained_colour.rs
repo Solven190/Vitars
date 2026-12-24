@@ -232,24 +232,34 @@ pub(super) struct GuestDecodeSpec {
     /// the seam its descriptor declares.
     pub(super) float_texels: bool,
     /// Write byte texels for a byte attachment seeded
-    /// from a signed-wide descriptor, whose sampled
-    /// decode writes half texels whole: the CPU seed
-    /// decodes the signed lanes to the attachment's
-    /// bytes, and this decode spells those bytes exact.
-    /// Only that seed sets it.
+    /// from a wide descriptor, whose sampled decode
+    /// writes half texels whole: the CPU seed decodes
+    /// the wide lanes to the attachment's bytes, and
+    /// this decode spells those bytes exact. Only
+    /// that seed sets it.
     pub(super) byte_texels: bool,
+    /// Write raw half texels through the integer view
+    /// of a float attachment seeded from a NaN-capable
+    /// descriptor: the CPU seed carries a NaN half's
+    /// sign and payload whole, where a fragment store
+    /// of the float lane canonicalises it, so the
+    /// decode writes the half bits themselves. Only
+    /// that seed sets it.
+    pub(super) raw_texels: bool,
 }
 
 impl GuestDecodeSpec {
     /// Whether the decode writes half texels: a wide
     /// descriptor's lanes whole, the four-half identity
-    /// spelling, or a float seed's lanes whole. A
-    /// signed-wide byte seed writes byte texels
-    /// instead, as every other spelling writes the byte
+    /// spelling, or a float seed's lanes whole. A wide
+    /// byte seed writes byte texels and a NaN-capable
+    /// float seed raw half texels instead, as every
+    /// other spelling writes the byte
     /// image the CPU reconstruction uploads, gamma
     /// sampled through its sRGB view.
     pub(super) fn float_output(self) -> bool {
         !self.byte_texels
+            && !self.raw_texels
             && (self.float_texels
                 || super::target_sample::descriptor_is_wide(self.base_format)
                 || self.base_format == 0x1b)
@@ -421,6 +431,15 @@ pub(super) struct ConvertSupport {
     /// it keeps the CPU overlay for those writers
     /// alone and every other encode whole.
     pub(super) byte_encode_raw: bool,
+    /// A NaN-capable float target seeds through the
+    /// integer view of its half attachment: that view's
+    /// format can attach, and the half image can be
+    /// created mutable-format under every usage its
+    /// creation may carry, input attachment included.
+    /// Judged apart from `byte_encode_raw`, so a device
+    /// missing it keeps the CPU seed for those targets
+    /// alone and every other seed whole.
+    pub(super) raw_seed: bool,
     /// The converted image's format can generate its
     /// mip chain by blitting each level down from the
     /// one below, judged per format a chain conversion
@@ -529,6 +548,26 @@ pub(super) fn convert_support(device: &Device) -> ConvertSupport {
         // the judgement did not cover.
         byte_encode_raw: features(vk::Format::R32G32_UINT)
             .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+            && device
+                .image_format_properties(
+                    vk::Format::R16G16B16A16_SFLOAT,
+                    vk::ImageUsageFlags::SAMPLED
+                        | vk::ImageUsageFlags::COLOR_ATTACHMENT
+                        | vk::ImageUsageFlags::INPUT_ATTACHMENT
+                        | vk::ImageUsageFlags::TRANSFER_SRC
+                        | vk::ImageUsageFlags::TRANSFER_DST,
+                    vk::ImageCreateFlags::MUTABLE_FORMAT,
+                )
+                .is_some(),
+        // The seed attachment is created under the
+        // same whole usage - retained or pooled, input
+        // attachment included - so the mutable-format
+        // spelling is asked with it, and the integer
+        // view the raw decode writes through must
+        // attach: a device that cannot carry either
+        // keeps the CPU seed whole.
+        raw_seed: features(vk::Format::R16G16B16A16_UINT)
+            .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT)
             && device
                 .image_format_properties(
                     vk::Format::R16G16B16A16_SFLOAT,

@@ -675,7 +675,16 @@ impl GxmSceneRenderer {
             };
             // Only a NaN-capable float surface encodes
             // from its raw halves, so only its image pays
-            // mutable format for the integer view.
+            // mutable format for the integer view; a raw
+            // seed into this surface writes through the
+            // integer view of the same image, so it pays
+            // mutable format too, and a pooled image
+            // serves it only where its integer view
+            // proves the mutable creation.
+            let raw_seed = matches!(
+                &planned.start,
+                ColourStart::LoadSeed(SeedPlan::Decode { spec, .. }) if spec.raw_texels
+            );
             let raw_view = sampleable
                 && planned.colour == ColourKind::Float16
                 && self.convert_support.byte_encode_raw
@@ -690,7 +699,7 @@ impl GxmSceneRenderer {
                     planned.stored_height,
                     planned.colour,
                     sampleable,
-                    raw_view,
+                    raw_view || raw_seed,
                 ) {
                     Some(image) => image,
                     None => {
@@ -713,12 +722,13 @@ impl GxmSceneRenderer {
                         // UNORM view of the same texels, a
                         // raw64 surface samples through half and
                         // float views of its words, and a float
-                        // surface encodes through an integer
-                        // view of its raw halves; each needs
-                        // mutable format at creation, the float
-                        // surface only where that encode can
-                        // run.
+                        // surface encodes or seeds through an
+                        // integer view of its raw halves; each
+                        // needs mutable format at creation, the
+                        // float surface only where that encode
+                        // or seed can run.
                         let (image, memory, view) = if planned.colour == ColourKind::Srgb8
+                            || raw_seed
                             || (sampleable
                                 && (planned.colour != ColourKind::Float16 || raw_view))
                         {
@@ -1189,6 +1199,9 @@ impl GxmSceneRenderer {
         // An sRGB attachment takes the seed through its
         // UNORM view: the bytes land raw, as the CPU
         // seed's upload spelled them, never re-encoded.
+        // A NaN-capable float attachment takes it
+        // through its integer view: the half bits land
+        // whole, a NaN's sign and payload included.
         let gpu_seed = match &planned.start {
             ColourStart::LoadSeed(plan) => {
                 let (render_pass, pipeline) = match plan {
@@ -1211,16 +1224,29 @@ impl GxmSceneRenderer {
                         (self.state.colour_converts[index].render_pass, index)
                     }
                 };
-                let attach_view = if planned.colour == ColourKind::Srgb8 {
+                let reinterpret = if planned.colour == ColourKind::Srgb8 {
+                    Some(vk::Format::R8G8B8A8_UNORM)
+                } else if matches!(
+                    plan,
+                    SeedPlan::Decode { spec, .. } if spec.raw_texels
+                ) {
+                    Some(vk::Format::R16G16B16A16_UINT)
+                } else {
+                    None
+                };
+                let attach_view = if let Some(format) = reinterpret {
                     match staged_colour.image.as_ref() {
-                        Some(image) if image.present_view != vk::ImageView::null() => {
+                        Some(image)
+                            if format == vk::Format::R8G8B8A8_UNORM
+                                && image.present_view != vk::ImageView::null() =>
+                        {
                             image.present_view
                         }
                         staged => {
                             let info = vk::ImageViewCreateInfo::default()
                                 .image(staged.map_or(res.colour_image, |image| image.image))
                                 .view_type(vk::ImageViewType::TYPE_2D)
-                                .format(vk::Format::R8G8B8A8_UNORM)
+                                .format(format)
                                 .subresource_range(vk::ImageSubresourceRange {
                                     aspect_mask: vk::ImageAspectFlags::COLOR,
                                     base_mip_level: 0,

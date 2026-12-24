@@ -1149,10 +1149,8 @@ fn byte_copies(
 /// seeds on the GPU that the CPU would refuse.
 /// Multisampled and raw64 targets keep the CPU seed:
 /// their load spells per-sample or raw words no
-/// fullscreen decode writes. A NaN-capable float
-/// descriptor keeps it too, for the reason named at
-/// the gate below. The pipelines are probed here,
-/// where the CPU seed can still answer.
+/// fullscreen decode writes. The pipelines are probed
+/// here, where the CPU seed can still answer.
 pub(super) fn gpu_seed(
     target: &RttTarget,
     live: &[LiveColour],
@@ -1195,13 +1193,14 @@ pub(super) fn gpu_seed(
     if touching.is_empty() || touching.iter().any(|&index| live[index].gpu.is_none()) {
         return None;
     }
-    // A float attachment seeds half texels whole, a
-    // byte attachment the quantised byte: the output
-    // spelling must be the attachment's own, or the
-    // CPU seed answers.
+    // A float attachment seeds half texels whole, so
+    // only a float descriptor spells it; a byte
+    // attachment takes the quantised byte whatever
+    // descriptor names it, wide lanes included, as
+    // the CPU seed decodes them to the byte seam.
     let float_output = kind == ColourKind::Float16;
     if float_output
-        != matches!(
+        && !matches!(
             descriptor.base_format,
             0x0b | 0x11 | 0x12 | 0x19 | 0x1a | 0x9a
         )
@@ -1210,45 +1209,52 @@ pub(super) fn gpu_seed(
     }
     // A wide descriptor's sampled conversion and
     // decode pipelines write half texels whole, signed
-    // lanes unclamped, so over a byte attachment they
-    // would draw through a half-texel pass into a byte
-    // framebuffer. The signed-wide descriptors are
-    // exactly the wide ones the float list above lets
-    // past on a byte target, and the CPU seed decodes
-    // their lanes to the attachment's bytes. Where the
-    // byte decode spells those bytes exact - S8 and
-    // S8S8S8S8 raw under their swizzle, S16 and S16S16
-    // by the integer signed lane, S8S8 by a lane whose
-    // scaled value never ties - the seed decode writes
-    // byte texels instead and lands the CPU seed's
-    // bytes whole. S5S5U6 rounds through a float lane
-    // whose tie spelling no integer form reproduces,
-    // so it and every other wide spelling keep the CPU
-    // seed whole.
-    let signed_byte_seed = !float_output
-        && matches!(descriptor.base_format, 0x01 | 0x08 | 0x0a | 0x0d | 0x10);
-    if descriptor_is_wide(descriptor.base_format) && !float_output && !signed_byte_seed {
+    // and HDR lanes unclamped, so over a byte
+    // attachment they would draw through a half-texel
+    // pass into a byte framebuffer. The seed decode
+    // writes byte texels instead, spelling the CPU
+    // seed's byte decode lane for lane: the signed
+    // lanes raw, by their integer form or by a scaled
+    // lane whose value never ties, S5S5U6 by its
+    // tabled bytes, and the float lanes clamped to
+    // the byte with the CPU round whole. Every wide
+    // spelling a target descriptor can name is one
+    // of these, so none keeps the CPU seed for its
+    // width alone.
+    let wide_byte_seed = !float_output
+        && matches!(
+            descriptor.base_format,
+            0x01 | 0x06 | 0x08 | 0x0a | 0x0d | 0x10 | 0x0b | 0x11 | 0x12 | 0x19 | 0x1a | 0x9a
+        );
+    if descriptor_is_wide(descriptor.base_format) && !float_output && !wide_byte_seed {
         return None;
     }
     // F16, F16F16 and F32 guest texels can spell a
     // NaN, whose sign and payload the CPU seed carries
     // into the half texel whole; a fragment store of
-    // the same NaN canonicalises it, so the GPU seed
-    // would not land the CPU seed's bytes. The packed
-    // float descriptors spell no NaN - every lane is
-    // a finite small float - and keep the GPU seed.
-    if float_output && matches!(descriptor.base_format, 0x0b | 0x11 | 0x12) {
+    // the same NaN canonicalises it, so the seed
+    // decode writes the half bits through the
+    // attachment's integer view instead, where the
+    // device carries that spelling. The packed float
+    // descriptors spell no NaN - every lane is a
+    // finite small float - and seed through the float
+    // decode as before. A device without the raw
+    // spelling keeps the CPU seed whole.
+    let raw_seed = float_output && matches!(descriptor.base_format, 0x0b | 0x11 | 0x12);
+    if raw_seed && !support.raw_seed {
         return None;
     }
     // One touching surface converts whole where its
     // texel width spells the descriptor's: no scratch,
     // no copies, the encode and decode replayed per
-    // texel exactly as the overlay paints them. A
-    // signed byte seed never converts: the conversion
-    // pipeline writes the half texels a sampled wide
-    // descriptor spells, so the decode composite below
+    // texel exactly as the overlay paints them. A wide
+    // byte seed and a raw float seed never convert:
+    // the conversion pipeline writes the half texels a
+    // sampled wide descriptor spells, canonicalising
+    // a NaN on the way, so the decode composite below
     // spells even one touching surface.
-    if !signed_byte_seed
+    if !wide_byte_seed
+        && !raw_seed
         && touching.len() == 1
         && support.shader
         && (!float_output || support.float_shader)
@@ -1272,8 +1278,9 @@ pub(super) fn gpu_seed(
         return None;
     }
     let mut spec = guest_decode_spec(&descriptor)?;
-    spec.float_texels = float_output;
-    spec.byte_texels = signed_byte_seed;
+    spec.float_texels = float_output && !raw_seed;
+    spec.byte_texels = wide_byte_seed;
+    spec.raw_texels = raw_seed;
     let parts = guest_decode_parts(&descriptor, &surfaces)?;
     if !decode_range_fits(&descriptor, &parts, support) {
         return None;
@@ -2080,7 +2087,7 @@ fn note_materialisation(
         .collect();
     note_once_keyed(
         format!(
-            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} encode {} raw-encode {} surfaces [{}]",
+            "materialisation {site} offset {} tex [{}] selector {} mip_filter {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} encode {} raw-encode {} raw-seed {} surfaces [{}]",
             offset,
             texture_shape_key(texture),
             selector(texture),
@@ -2094,6 +2101,7 @@ fn note_materialisation(
             support.byte_decode,
             support.byte_encode,
             support.byte_encode_raw,
+            support.raw_seed,
             key_surfaces.join(" ")
         ),
         || {
@@ -2113,7 +2121,7 @@ fn note_materialisation(
                 })
                 .collect();
             format!(
-                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} encode {} raw-encode {} surfaces [{}]",
+                "materialisation {site} tex {:#x} offset {} {}x{} row {} format {:#x} selector {} texel {:?} faces {} levels {} mip_filter {} gamma {} unwritten {} support shader {} byte {} lane {} word-snorm {} word-float {} float32 {} decode {} encode {} raw-encode {} raw-seed {} surfaces [{}]",
                 texture.data_addr,
                 offset,
                 texture.width,
@@ -2136,6 +2144,7 @@ fn note_materialisation(
                 support.byte_decode,
                 support.byte_encode,
                 support.byte_encode_raw,
+                support.raw_seed,
                 surfaces.join(" ")
             )
         },
@@ -3705,22 +3714,24 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     let offset = i64::from(window.0) - i64::from(surface.addr);
                     note_once_keyed(
                         format!(
-                            "materialisation window len {} offset {} support shader {} byte {} surface [{} kind {:?}]",
+                            "materialisation window len {} offset {} support shader {} byte {} raw-seed {} surface [{} kind {:?}]",
                             window.1.len(),
                             offset,
                             support.shader,
                             support.byte,
+                            support.raw_seed,
                             surface_shape_key(&surface),
                             surface_kind(&surface)
                         ),
                         || {
                             format!(
-                                "materialisation window {:#x}+{} offset {} support shader {} byte {} surface [{:#x} {}x{} stride {} format {:#x} gamma {} kind {:?}]",
+                                "materialisation window {:#x}+{} offset {} support shader {} byte {} raw-seed {} surface [{:#x} {}x{} stride {} format {:#x} gamma {} kind {:?}]",
                                 window.0,
                                 window.1.len(),
                                 offset,
                                 support.shader,
                                 support.byte,
+                                support.raw_seed,
                                 surface.addr,
                                 surface.width,
                                 surface.height,

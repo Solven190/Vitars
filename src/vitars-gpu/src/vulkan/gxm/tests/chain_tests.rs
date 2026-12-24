@@ -3310,6 +3310,7 @@ fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
             byte_decode_range: 0,
             byte_encode: false,
             byte_encode_raw: false,
+            raw_seed: false,
             mip_unorm: true,
             mip_srgb: true,
             mip_half: true,
@@ -3452,6 +3453,7 @@ fn logged_byte_view_overlay_converts_on_the_gpu() {
             byte_decode_range: 0,
             byte_encode: true,
             byte_encode_raw: true,
+            raw_seed: true,
             mip_unorm: true,
             mip_srgb: true,
             mip_half: true,
@@ -3548,6 +3550,7 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
         byte_decode_range: 0,
         byte_encode: true,
         byte_encode_raw: true,
+        raw_seed: true,
         mip_unorm: true,
         mip_srgb: true,
         mip_half: true,
@@ -6672,7 +6675,7 @@ fn bench_composite_s16_seed_chain() {
 /// converts, a composite decodes with its packed
 /// writers encoded into the scratch, and every shape
 /// it cannot spell whole - multisample, raw64, a
-/// NaN-capable float target, a CPU-only surface, a
+/// CPU-only surface, a
 /// device without the support - leaves the CPU seed
 /// to answer, never a refusal of its own.
 #[test]
@@ -6712,6 +6715,7 @@ fn gpu_seed_judgement_falls_back_whole() {
         byte_decode_range: u64::MAX,
         byte_encode: true,
         byte_encode_raw: true,
+        raw_seed: true,
         mip_unorm: true,
         mip_srgb: true,
         mip_half: true,
@@ -6793,7 +6797,7 @@ fn gpu_seed_judgement_falls_back_whole() {
     // spells would not land in a byte attachment. The
     // conversion arm never spells it, so the decode
     // composite answers even one touching surface.
-    for format in [0xE080_0000, 0x2080_0000, 0x9080_0000, 0xC080_0000, 0x3080_0000] {
+    for format in [0xE080_0000, 0x2080_0000, 0x9080_0000, 0xC080_0000, 0x3080_0000, 0xA080_0000] {
         assert!(
             matches!(
                 judge(&target(4, 2, format), &[slot(8, 4, 8, format)], support),
@@ -6813,19 +6817,12 @@ fn gpu_seed_judgement_falls_back_whole() {
             "signed-wide composite {format:#x} seeds byte texels"
         );
     }
-    // S5S5U6 keeps the CPU seed whole: its byte decode
-    // rounds through a float lane whose tie spelling
-    // no integer form reproduces, so it is not one of
-    // the signed spellings above. A device without the
+    // S5S5U6 seeds with the signed spellings above:
+    // its signed lanes decode by their tabled CPU
+    // bytes, ties included. A device without the
     // byte decode, or an encode pipeline the probe
     // cannot build for the S16 writer, likewise leaves
     // the CPU seed whole.
-    assert!(judge(
-        &target(4, 2, 0xA080_0000),
-        &[slot(8, 4, 8, 0xA080_0000)],
-        support
-    )
-    .is_none());
     let mut no_decode = support;
     no_decode.byte_decode = false;
     assert!(judge(
@@ -6844,15 +6841,42 @@ fn gpu_seed_judgement_falls_back_whole() {
     )
     .is_none());
     // A float descriptor whose guest texels can spell
-    // a NaN - F16, F16F16, F32 - keeps the CPU seed
-    // whole: the CPU seed carries the NaN's sign and
+    // a NaN - F16, F16F16, F32 - seeds through the
+    // raw-half decode, single surface and composite
+    // alike: the CPU seed carries the NaN's sign and
     // payload spelling, a fragment store of the same
-    // NaN canonicalises it. The packed float formats
-    // spell no NaN and seed on the GPU as before.
+    // NaN canonicalises it, so the conversion arm
+    // never spells it. A device without the raw
+    // spelling keeps the CPU seed whole.
     for format in [0xF000_0000, 0x0080_0000, 0x1080_0000] {
+        // The writer encodes from its raw halves, so
+        // its slot carries the integer view.
+        let mut writer = slot(8, 4, 8, format);
+        writer.gpu.as_mut().expect("gpu").sample_views[1] =
+            <vk::ImageView as ash::vk::Handle>::from_raw(1);
+        let mut no_raw_seed = support;
+        no_raw_seed.raw_seed = false;
         assert!(
-            judge(&target(4, 2, format), &[slot(8, 4, 8, format)], support).is_none(),
-            "nan-capable float {format:#x} keeps the CPU seed"
+            judge(&target(4, 2, format), std::slice::from_ref(&writer), no_raw_seed).is_none(),
+            "nan-capable float {format:#x} without raw support keeps the CPU seed"
+        );
+        assert!(
+            matches!(
+                judge(&target(4, 2, format), &[writer], support),
+                Some(SeedPlan::Decode { spec, .. }) if spec.raw_texels
+            ),
+            "nan-capable float single {format:#x} seeds raw texels"
+        );
+        assert!(
+            matches!(
+                judge(
+                    &target(8, 4, format),
+                    &[slot(8, 4, 8, 0), slot(4, 4, 4, 0)],
+                    support
+                ),
+                Some(SeedPlan::Decode { spec, .. }) if spec.raw_texels
+            ),
+            "nan-capable float composite {format:#x} seeds raw texels"
         );
     }
     // A CPU-only surface and a device without the
@@ -6927,6 +6951,10 @@ fn overlap_seed_signed_wide_seeds_on_gpu() {
         // seed's lane spelled it.
         ("s8s8", 0xC080_0000, [0, 0, 0, 255], [129, 64, 0, 255]),
         ("s16s16", 0x3080_0000, [0, 0, 0, 255], [128, 64, 0, 255]),
+        // S5S5U6 mid lanes land the CPU decode's bytes:
+        // the signed lanes -11 and -7 decode to 34 and
+        // 68, the 6-bit lane 32 truncates to 129.
+        ("s5s5u6", 0xA080_0000, [0, 0, 255, 255], [129, 68, 34, 255]),
     ] {
         let (targets, counters) = run(&[
             writer([1.0, 0.0, 0.0, 1.0], 8, format),
@@ -6993,6 +7021,155 @@ fn overlap_seed_signed_wide_seeds_on_gpu() {
     }
 }
 
+/// A NaN-capable float overlap seed seeds on the GPU
+/// through the raw-half decode, single surface: the
+/// seeded NaN half keeps its sign and payload whole,
+/// where a fragment store of the float lane would
+/// canonicalise it, and no materialisation, seed fence
+/// or reconstruction is paid. The reader chain then
+/// encodes the seeded surface back to the guest bytes
+/// it seeded from, byte for byte.
+#[test]
+fn overlap_seed_nan_float_seeds_on_gpu() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let writer = |colour: [f32; 4], width: u32, stride_px: u32, format: u32| {
+        let mut pass = scene(vec![draw(colour)]);
+        let target = pass.target.as_mut().expect("target");
+        target.width = width;
+        target.stride_px = stride_px;
+        target.format = format;
+        pass
+    };
+    let reader = || {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x1000;
+        tex.width = 8;
+        tex.height = 1;
+        tex.base_format = 0x0c;
+        tex.row_bytes = 32;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0; 8 * 4]);
+        let mut pass = scene(vec![bound]);
+        pass.target.as_mut().expect("target").data_addr = 0x3000;
+        pass
+    };
+    for (label, under, format, row) in [
+        (
+            "f16-nan",
+            [1, 126, 0, 255],
+            0xF000_0000,
+            [
+                [0, 60, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [0, 60, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+            ],
+        ),
+        (
+            "f16f16-nan",
+            [1, 126, 0, 255],
+            0x0080_0000,
+            [
+                [0, 60, 0, 0],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+                [1, 126, 0, 255],
+            ],
+        ),
+        // The F32 seed spells the CPU seed's
+        // f32-to-half conversion whole: a NaN guest
+        // word saturates to signed infinity, the
+        // smallest subnormal word rounds to the
+        // smallest subnormal half and widens back.
+        (
+            "f32-nan",
+            [1, 0, 192, 255],
+            0x1080_0000,
+            [
+                [0, 0, 128, 63],
+                [0, 0, 128, 255],
+                [0, 0, 128, 255],
+                [0, 0, 128, 255],
+                [1, 0, 192, 255],
+                [1, 0, 192, 255],
+                [1, 0, 192, 255],
+                [1, 0, 192, 255],
+            ],
+        ),
+        (
+            "f32-subnormal",
+            [0, 0, 128, 51],
+            0x1080_0000,
+            [
+                [0, 0, 128, 63],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+                [0, 0, 128, 51],
+            ],
+        ),
+    ] {
+        let under: [u8; 4] = under;
+        let under = writer(
+            [
+                f32::from(under[0]) / 255.0,
+                f32::from(under[1]) / 255.0,
+                f32::from(under[2]) / 255.0,
+                f32::from(under[3]) / 255.0,
+            ],
+            8,
+            8,
+            0,
+        );
+        let mut pass = writer([1.0, 0.0, 0.0, 1.0], 4, 8, format);
+        pass.draws[0].region_clip = RegionClip {
+            mode: RegionClip::INSIDE,
+            rect: [0, 0, 0, 3],
+        };
+        let mut renderer = GxmSceneRenderer::new(&device);
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &[under, pass], [0.0, 0.0, 0.0, 1.0], 32)
+                .expect("seeded chain"),
+        );
+        let timing = &renderer.chain_timing;
+        assert_eq!(
+            (
+                timing.materialisations,
+                timing.mat_seed,
+                timing.cpu_distinct,
+                timing.overlay_seeds
+            ),
+            (0, 0, 0, 1),
+            "{label} seed counters"
+        );
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &[reader()], [0.0, 0.0, 0.0, 1.0], 32)
+                .expect("reader chain"),
+        );
+        for y in 0..4 {
+            for x in 0..8 {
+                assert_eq!(texel(&targets[0].rgba, x, y), row[x], "{label} {x},{y}");
+            }
+        }
+    }
+}
+
+
 /// The scratch a fill clears is a whole number of
 /// words: `vkCmdFillBuffer` takes a size multiple of
 /// four, so both scratch spellings - the byte
@@ -7045,6 +7222,7 @@ fn scratch_fill_size_is_whole_words() {
                 selector: 0,
                 float_texels: false,
                 byte_texels: false,
+                raw_texels: false,
             },
             pipeline: 0,
         }))
@@ -7076,6 +7254,7 @@ fn scratch_fill_size_is_whole_words() {
             selector: 0,
             float_texels: false,
             byte_texels: false,
+            raw_texels: false,
         },
     };
     assert_eq!(seed.scratch_bytes(3, 2), 16);
@@ -7087,9 +7266,7 @@ fn scratch_fill_size_is_whole_words() {
 /// it that draw nothing, so the CPU seed's fence,
 /// reconstruction and upload price against the GPU
 /// seed on the same workload.
-#[test]
-#[ignore = "bench: run explicitly with --ignored"]
-fn bench_overlap_seed_chain() {
+fn bench_overlap_seed_chain_format(label: &str, format: u32) {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else {
         return;
@@ -7119,6 +7296,7 @@ fn bench_overlap_seed_chain() {
         target.width = 720;
         target.height = height;
         target.stride_px = 720;
+        target.format = format;
         chain.push(seeded);
     }
     let rounds = 30;
@@ -7139,7 +7317,7 @@ fn bench_overlap_seed_chain() {
     }
     let timing = &renderer.chain_timing;
     eprintln!(
-        "bench_overlap_seed_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
+        "bench_overlap_seed_{label}_chain: {} rounds in {:.1}ms ({:.2}ms/chain), \
          materialisations {}, mat_seed {}, cpu_distinct {}, overlay_seeds {}",
         rounds,
         started.elapsed().as_secs_f64() * 1000.0,
@@ -7149,6 +7327,18 @@ fn bench_overlap_seed_chain() {
         timing.cpu_distinct,
         timing.overlay_seeds
     );
+}
+
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_overlap_seed_chain() {
+    bench_overlap_seed_chain_format("identity", 0);
+}
+
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_overlap_seed_f16_chain() {
+    bench_overlap_seed_chain_format("f16", 0xF000_0000);
 }
 
 /// A far composite two surfaces cover between them -
