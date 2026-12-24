@@ -128,6 +128,14 @@ pub(super) struct CompareRange {
     /// generation, where one translates: only its dirty
     /// runs need comparing. `None` compares the whole range.
     pub(super) recorded: Option<u8>,
+    /// Which of the set's deps this range belongs to, and
+    /// whether it is that dep's palette range rather than
+    /// its snapshot range: where a compare hit records the
+    /// stamp it earned. A paletted dep names two ranges, so
+    /// the flattened list cannot recover this from order
+    /// alone once the lock has been released and re-taken.
+    pub(super) dep: usize,
+    pub(super) palette: bool,
 }
 
 /// A stamp miss's compare plan, taken under the snapshot
@@ -138,6 +146,15 @@ pub(super) struct ComparePlan {
     pub(super) ranges: Vec<CompareRange>,
     pub(super) dep_keys: Vec<(u32, [u32; 4])>,
     pub(super) generation: u64,
+    /// The scene stamp armed when the plan was taken: the
+    /// stamp a compare hit records, where it records one.
+    /// Zero records nothing - no epoch was armed for the
+    /// compare, so no stamp names it. Captured here, under
+    /// the lock, because the compare runs with the lock
+    /// released and a guest scene may arm a newer stamp
+    /// meanwhile; the verify records only while this is
+    /// still the armed stamp.
+    pub(super) scene_stamp: u8,
 }
 
 /// Why a stamp proof declined, named so the prover's miss
@@ -4059,7 +4076,9 @@ impl TextureSnapshots {
     /// decode gone or holding another buffer, a resident
     /// snapshot holding another buffer, a held buffer shorter
     /// than its range). Read-only: no scene mark, checked
-    /// range or stamp is written here or in the verify.
+    /// range or stamp is written here; the plan captures the
+    /// armed scene stamp and generation the verify may
+    /// record under.
     pub(super) fn set_compare_plan(
         &self,
         key: u64,
@@ -4073,6 +4092,7 @@ impl TextureSnapshots {
             ranges,
             dep_keys,
             generation: self.stamp_generation,
+            scene_stamp: self.scene_stamp,
         })
     }
 
@@ -4081,14 +4101,46 @@ impl TextureSnapshots {
     /// list and every held buffer must still be the ones the
     /// plan named, in the same stamp generation, or the set
     /// was rebuilt meanwhile and the miss declines whole.
-    /// Recency only is written, as a stamp hit writes it, and
-    /// the null-handle drop notes are re-issued.
+    /// Recency is written, as a stamp hit writes it, and the
+    /// null-handle drop notes are re-issued.
+    ///
+    /// `recordable` is the compare's own verdict that a
+    /// stamp may be recorded for the bytes it read: every
+    /// range armed before it was compared, and the landing
+    /// accounting over each range quiescent and unchanged
+    /// across the compare (see `compare_ranges`). Where it
+    /// holds, and the stamp armed at plan time is still the
+    /// armed stamp, the hit records that stamp exactly as a
+    /// stamp hit records its refreshed one
+    /// ([`Self::prove_stamp_clean_map`]): the resident
+    /// snapshot's stamp where the resident entry is the very
+    /// buffer compared, and this set's dep and palette
+    /// stamps. An evicted range gets no orphan stamp, as
+    /// there. Without the recording a dirty-but-identical
+    /// set re-compared its dirty runs every scene for ever:
+    /// the stamp proof declined dirty, the compare proved
+    /// the bytes, and nothing advanced the stamp either
+    /// proof reads. Where recording declines - a landing
+    /// overlapped, no epoch was armed, a newer scene armed
+    /// its own meanwhile - the hit stands and only the
+    /// recording is skipped; the next scene compares again,
+    /// as every scene did before.
+    ///
+    /// No scene-scoped mark is written either way:
+    /// `valid_scene` and the checked ranges name the guest
+    /// thread's live scene, and this proof is for a deferred
+    /// one, under parallel resumes exactly as on the baton -
+    /// the recorded stamp is the mechanism that stays exact
+    /// while a peer core stores, because the range was armed
+    /// before the compare and a later store stamps at or
+    /// after it.
     pub(super) fn set_compare_verify(
         &mut self,
         key: u64,
         tag: u64,
         bindings: &[TextureBinding],
         plan: &ComparePlan,
+        recordable: bool,
     ) -> Option<Arc<[crate::capture::BoundTexture]>> {
         if plan.generation != self.stamp_generation {
             return None;
@@ -4096,12 +4148,44 @@ impl TextureSnapshots {
         let (list, _, ranges, _) = self.compare_shape(key, tag, bindings)?;
         if !Arc::ptr_eq(&list, &plan.list)
             || ranges.len() != plan.ranges.len()
-            || ranges
-                .iter()
-                .zip(&plan.ranges)
-                .any(|(now, then)| now.addr != then.addr || !Arc::ptr_eq(&now.held, &then.held))
+            || ranges.iter().zip(&plan.ranges).any(|(now, then)| {
+                now.addr != then.addr
+                    || now.dep != then.dep
+                    || now.palette != then.palette
+                    || !Arc::ptr_eq(&now.held, &then.held)
+            })
         {
             return None;
+        }
+        if recordable && plan.scene_stamp != 0 && self.scene_stamp == plan.scene_stamp {
+            let recorded = (plan.scene_stamp, plan.generation);
+            for range in &plan.ranges {
+                let snap = (range.addr, range.held.len());
+                if self
+                    .entries
+                    .get(&snap)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &range.held))
+                {
+                    self.stamps.insert(snap, plan.scene_stamp);
+                }
+            }
+            if let Some(deps) = self
+                .snapshot_sets
+                .get_mut(&key)
+                .and_then(|e| e.deps.as_mut())
+            {
+                for range in &plan.ranges {
+                    if let Some(dep) = deps.get_mut(range.dep) {
+                        if range.palette {
+                            if let Some(palette) = &mut dep.palette {
+                                palette.stamp = Some(recorded);
+                            }
+                        } else {
+                            dep.stamp = Some(recorded);
+                        }
+                    }
+                }
+            }
         }
         for dep_key in &plan.dep_keys {
             if let Some(e) = self.decoded.get_mut(dep_key) {
@@ -4149,7 +4233,7 @@ impl TextureSnapshots {
         let deps = entry.deps.as_ref()?;
         let mut ranges = Vec::with_capacity(deps.len());
         let mut dep_keys = Vec::with_capacity(deps.len());
-        for dep in deps {
+        for (index, dep) in deps.iter().enumerate() {
             let decoded = self.decoded.get(&dep.key)?;
             if decoded.degraded
                 || decoded.snap != Some(dep.snap)
@@ -4159,16 +4243,20 @@ impl TextureSnapshots {
             }
             dep_keys.push(dep.key);
             match (&dep.palette, &decoded.palette) {
-                (None, None) => {
-                    ranges.push(self.compare_range(dep.snap, &dep.pixels, dep.stamp)?)
-                }
+                (None, None) => ranges.push(self.compare_range(
+                    dep.snap,
+                    &dep.pixels,
+                    dep.stamp,
+                    index,
+                    false,
+                )?),
                 (Some(p), Some(d))
                     if p.snap == d.snap
                         && Arc::ptr_eq(&p.indices, &d.indices)
                         && Arc::ptr_eq(&p.palette, &d.palette) =>
                 {
-                    ranges.push(self.compare_range(dep.snap, &p.indices, dep.stamp)?);
-                    ranges.push(self.compare_range(p.snap, &p.palette, p.stamp)?);
+                    ranges.push(self.compare_range(dep.snap, &p.indices, dep.stamp, index, false)?);
+                    ranges.push(self.compare_range(p.snap, &p.palette, p.stamp, index, true)?);
                 }
                 _ => return None,
             }
@@ -4189,6 +4277,8 @@ impl TextureSnapshots {
         snap: (u32, usize),
         held: &Arc<[u8]>,
         stamp: Option<(u8, u64)>,
+        dep: usize,
+        palette: bool,
     ) -> Option<CompareRange> {
         if held.len() != snap.1 {
             return None;
@@ -4205,6 +4295,8 @@ impl TextureSnapshots {
             addr: snap.0,
             held: held.clone(),
             recorded,
+            dep,
+            palette,
         })
     }
 

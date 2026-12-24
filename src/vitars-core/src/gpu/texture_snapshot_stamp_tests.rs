@@ -4206,11 +4206,14 @@ fn deferred_tex(binding: &TextureBinding, span: bool) -> Option<Box<DeferredText
 
 /// A stamp miss written with identical bytes proves by
 /// compare on the prover: the kept list answers, only the
-/// dirty run is compared, and no scene mark, checked range
-/// or recorded stamp moves - recency aside, the cache is as
-/// the stamp decline left it.
+/// dirty run is compared, and the hit records the armed
+/// scene stamp on the resident snapshot and the set's dep -
+/// so the next scene stamp-proves instead of comparing the
+/// same dirty page again - while no scene mark or checked
+/// range moves: those belong to the guest thread's live
+/// scene, and this proof is for a deferred one.
 #[test]
-fn compare_proves_dirty_identical_without_scene_marks() {
+fn compare_proves_dirty_identical_and_records_the_stamp() {
     let binding = stamp_binding();
     let mut mem = stamped_mem_with_geometry();
     let (st, list) = state_with_kept_set(&mut mem, &binding);
@@ -4225,18 +4228,24 @@ fn compare_proves_dirty_identical_without_scene_marks() {
             s.snapshot_sets.get(&key).map(|e| e.valid_scene),
             s.checked_this_scene.clone(),
             s.checked_this_frame.clone(),
-            s.stamps.clone(),
-            s.snapshot_sets
-                .get(&key)
-                .and_then(|e| e.deps.as_ref())
-                .and_then(|deps| deps.first())
-                .and_then(|dep| dep.stamp),
             s.decoded
                 .get(&(binding.addr, binding.words))
                 .map(|e| (e.valid_scene, e.stamp)),
         )
     };
+    let dep_stamp = |st: &VitaState| {
+        st.texture_snapshots
+            .lock()
+            .unwrap()
+            .snapshot_sets
+            .get(&key)
+            .and_then(|e| e.deps.as_ref())
+            .and_then(|deps| deps.first())
+            .and_then(|dep| dep.stamp)
+    };
     let before = marks(&st);
+    let stamp_before = dep_stamp(&st).expect("dep stamp recorded at establishment");
+    let protects_before = mem.c.protect_ranges.borrow().len();
     let mut job = StampJob::for_test(1, vec![deferred_tex(&binding, true)]);
     let stats = StampStats::default();
     prove_stamp_job(
@@ -4260,14 +4269,122 @@ fn compare_proves_dirty_identical_without_scene_marks() {
         s.compare_bytes, PAGE as u64,
         "only the dirty page compares, not the whole texture"
     );
+    assert_eq!(marks(&st), before, "compare writes no scene marks");
+    // The range was armed before it was compared, and the
+    // armed scene stamp is now recorded on both the resident
+    // snapshot and the dep the next proof reads.
+    assert!(
+        mem.c.protect_ranges.borrow()[protects_before..].contains(&(8 * PAGE, 2 * PAGE)),
+        "compare arms the range before comparing it"
+    );
+    let (recorded, resident) = {
+        let snaps = st.texture_snapshots.lock().unwrap();
+        assert_ne!(snaps.scene_stamp, 0, "the stamp pass armed the epoch");
+        (
+            (snaps.scene_stamp, snaps.stamp_generation),
+            snaps.stamps.get(&(binding.addr, 2 * PAGE)).copied(),
+        )
+    };
+    assert_ne!(recorded, stamp_before, "the dep stamp advanced");
+    assert_eq!(dep_stamp(&st), Some(recorded));
     assert_eq!(
-        marks(&st),
-        before,
-        "compare writes no scene marks or stamps"
+        resident,
+        Some(recorded.0),
+        "the resident snapshot carries the recorded stamp"
     );
     let report = s.report();
     assert!(report.contains("compare-hits 1"), "{report}");
     assert!(report.contains("compare-bytes 4096"), "{report}");
+
+    // The next scene stamp-proves the same set: no compare
+    // bytes at all, where the marks-free compare paid the
+    // dirty page every scene for ever.
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(2, vec![deferred_tex(&binding, true)]);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    match job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag) {
+        Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, &list), "kept list answers"),
+        _ => panic!("the recorded stamp must prove the next scene"),
+    }
+    let s = stats.snapshot();
+    assert_eq!((s.hits, s.misses), (1, 0), "a stamp hit, not a miss");
+    assert_eq!(
+        (s.compare_hits, s.compare_bytes),
+        (0, 0),
+        "zero compare bytes on the next scene"
+    );
+}
+
+/// A write after a compare hit that recorded its stamp is
+/// not masked by the recording: the range was armed before
+/// the compare, so the write stamps at or after the recorded
+/// stamp, the next job declines dirty and by compare, and
+/// the guest ladder rebuilds over the new byte.
+#[test]
+fn a_write_after_a_recorded_compare_hit_misses_and_rebuilds() {
+    use super::state_resolve::FinishMemo;
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    mem.guest_store(8 * PAGE, 3);
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(1, vec![deferred_tex(&binding, true)]);
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &StampStats::default(),
+    );
+    assert!(matches!(
+        job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag),
+        Some(TexSet::Hit(got)) if Arc::ptr_eq(got, &list)
+    ));
+    mem.guest_store(8 * PAGE, 0xAB);
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(2, vec![deferred_tex(&binding, true)]);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    assert!(
+        matches!(
+            job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag),
+            Some(TexSet::Miss(..))
+        ),
+        "the post-compare write misses"
+    );
+    let s = stats.snapshot();
+    assert_eq!((s.hits, s.compare_hits, s.compare_declines), (0, 0, 1));
+    let key = fold_set_key(9, std::slice::from_ref(&binding));
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let (live, _) = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.finish_textures(
+            &ctx,
+            ResolvedTextures {
+                frag: TexSet::Miss(key, Arc::from([binding])),
+                vert: None,
+                fheader: 9,
+                albedo: None,
+            },
+            &mut FinishMemo::default(),
+        )
+    };
+    assert!(!Arc::ptr_eq(&live, &list), "the ladder rebuilds");
+    assert!(live[0].pixels.contains(&0xAB), "over the new byte");
 }
 
 /// Changed bytes decline the compare whole, entry and decode
@@ -4482,8 +4599,28 @@ fn compare_proves_a_paletted_set_over_both_ranges() {
         _ => panic!("identical palette bytes must compare-prove"),
     }
     assert_eq!(stats.snapshot().compare_bytes, PAGE as u64);
-    mem.guest_store(12 * PAGE, 9);
+    // The compare hit recorded both ranges' stamps, the
+    // palette's beside the indices': the next scene
+    // stamp-proves with no compare bytes, where recording
+    // only the index dep would compare the palette again.
+    snaps.lock().unwrap().begin_scene();
     let mut job = StampJob::for_test(2, vec![deferred_tex(&binding, true)]);
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    match job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag) {
+        Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, &list)),
+        _ => panic!("the recorded palette stamp must prove the next scene"),
+    }
+    let s = stats.snapshot();
+    assert_eq!((s.hits, s.compare_hits), (1, 1));
+    assert_eq!(s.compare_bytes, PAGE as u64, "no second compare");
+    mem.guest_store(12 * PAGE, 9);
+    let mut job = StampJob::for_test(3, vec![deferred_tex(&binding, true)]);
     prove_stamp_job(
         &snaps,
         &lent.handle(0),
@@ -4536,6 +4673,133 @@ impl GuestMemory for BlockingCompareMemory {
         out.push((0, len));
         Some(())
     }
+}
+
+/// Lent memory whose first borrow completes a stamp
+/// landing: the overlap fixture for recording a compare
+/// hit's stamp. The bytes are the kept set's own, the dirty
+/// run is its first page, and the epoch is the stamped
+/// memory's, so only the landing accounting differs.
+struct LandingCompareMemory {
+    bytes: Vec<u8>,
+    epoch: Arc<AtomicU8>,
+    activity: Cell<StampActivity>,
+    protects: Cell<u32>,
+}
+
+impl GuestMemory for LandingCompareMemory {
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+    fn note_stack_range(&self, _off: usize, _len: usize) {}
+    fn read(&self, off: usize, buf: &mut [u8]) {
+        buf.copy_from_slice(&self.bytes[off..off + buf.len()]);
+    }
+    fn write(&mut self, off: usize, bytes: &[u8]) {
+        self.bytes[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+    fn borrow(&self, off: usize, len: usize) -> Option<&[u8]> {
+        // A stamper that overlapped the compare completes
+        // inside it: it loaded its epoch before the compare
+        // armed anything, so its stamp may sit under the one
+        // the hit would record.
+        let mut activity = self.activity.get();
+        activity.completed += 1;
+        self.activity.set(activity);
+        self.bytes.get(off..off.checked_add(len)?)
+    }
+    fn dirty_runs_since(
+        &self,
+        _off: usize,
+        _len: usize,
+        _stamp: u8,
+        out: &mut Vec<(usize, usize)>,
+    ) -> Option<()> {
+        out.push((0, PAGE));
+        Some(())
+    }
+    fn protect_range(&self, _off: usize, _len: usize) {
+        self.protects.set(self.protects.get() + 1);
+    }
+    fn dirty_epoch(&self) -> Option<u8> {
+        Some(self.epoch.load(Ordering::SeqCst))
+    }
+    fn stamp_activity_range(&self, _off: usize, _len: usize) -> StampActivity {
+        self.activity.get()
+    }
+}
+
+/// A stamp landing overlapping the compare declines the
+/// recording, not the hit: the kept list still answers the
+/// ended scene, but no stamp is recorded over a landing
+/// that may stamp under it, so the next scene compares the
+/// dirty page again instead of stamp-proving over it.
+#[test]
+fn a_landing_overlapping_the_compare_records_no_stamp() {
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    mem.guest_store(8 * PAGE, 3);
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let key = fold_set_key(9, std::slice::from_ref(&binding));
+    let stamps = |st: &VitaState| {
+        let s = st.texture_snapshots.lock().unwrap();
+        (
+            s.stamps.clone(),
+            s.snapshot_sets
+                .get(&key)
+                .and_then(|e| e.deps.as_ref())
+                .and_then(|deps| deps.first())
+                .and_then(|dep| dep.stamp),
+        )
+    };
+    let before = stamps(&st);
+    let mut landing = LandingCompareMemory {
+        bytes: mem.bytes.clone(),
+        epoch: mem.epoch.clone(),
+        activity: Cell::new(StampActivity::default()),
+        protects: Cell::new(0),
+    };
+    let mut job = StampJob::for_test(1, vec![deferred_tex(&binding, true)]);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        Some((&mut landing, 0)),
+        &mut job,
+        &stats,
+    );
+    match job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag) {
+        Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, &list), "the hit stands"),
+        _ => panic!("a landing overlap must not decline the compare hit"),
+    }
+    assert_eq!(stats.snapshot().compare_hits, 1);
+    assert_eq!(landing.protects.get(), 1, "the range was still armed first");
+    assert_eq!(stamps(&st), before, "no stamp recorded over the landing");
+    // And the next scene pays the compare again, proving no
+    // stamp was left behind to prove it from.
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(2, vec![deferred_tex(&binding, true)]);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    assert!(matches!(
+        job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag),
+        Some(TexSet::Hit(got)) if Arc::ptr_eq(got, &list)
+    ));
+    let s = stats.snapshot();
+    assert_eq!(
+        (s.hits, s.compare_hits),
+        (0, 1),
+        "compared again, not stamped"
+    );
+    assert_eq!(s.compare_bytes, PAGE as u64);
 }
 
 /// The compare holds no snapshot lock: while it is blocked
@@ -4784,6 +5048,80 @@ fn settle_compare_bench() {
             }
         );
     }
+}
+
+/// Compare-record bench, ignored, local synthetic: the
+/// same thirty-two dirty-identical 128 KiB sets proved over
+/// fifty scenes. The first scene compare-proves each set;
+/// a compare hit that records its stamp leaves the other
+/// forty-nine to stamp-prove at zero compare bytes, where
+/// the marks-free compare paid one dirty page per set per
+/// scene for ever. Run with `--ignored --nocapture`;
+/// counts are asserted exact, times are this host's, not a
+/// phone's.
+#[test]
+#[ignore]
+fn compare_record_bench() {
+    const SETS: usize = 32;
+    const LEN: usize = 32 * PAGE;
+    const SCENES: usize = 50;
+    let mut mem = StampedMemory::new(1400 * PAGE, Counters::default());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let mut bindings = Vec::new();
+    for i in 0..SETS {
+        let addr = ((8 + i * 40) * PAGE) as u32;
+        mem.bytes[addr as usize..addr as usize + LEN].fill(3);
+        let key = fold_set_key(
+            9,
+            std::slice::from_ref(&TextureBinding {
+                unit: 0,
+                addr,
+                words: [0x1111_2222, 0x3333_4444, 0, 0],
+                from_precomputed: false,
+            }),
+        );
+        let (binding, _) = kept_set(
+            &mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, LEN, key, 9,
+        );
+        bindings.push(binding);
+    }
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    for binding in &bindings {
+        mem.guest_store(binding.addr as usize, 3);
+    }
+    let stats = StampStats::default();
+    let started = std::time::Instant::now();
+    for scene in 0..SCENES {
+        snaps.lock().unwrap().begin_scene();
+        let tex: Vec<_> = bindings.iter().map(|b| deferred_tex(b, true)).collect();
+        let mut job = StampJob::for_test(scene as u64 + 1, tex);
+        prove_stamp_job(
+            &snaps,
+            &lent.handle(0),
+            Some((&mut mem, 0)),
+            &mut job,
+            &stats,
+        );
+        for out in &job.out {
+            assert!(matches!(
+                out.as_ref().map(|t| &t.frag),
+                Some(TexSet::Hit(_))
+            ));
+        }
+    }
+    let s = stats.snapshot();
+    eprintln!(
+        "compare record bench (local synthetic): {SCENES} scenes of {SETS} dirty-identical sets in {:?}, stamp hits {}, compare hits {}, compare bytes {}",
+        started.elapsed(),
+        s.hits,
+        s.compare_hits,
+        s.compare_bytes
+    );
+    assert_eq!(s.compare_hits, SETS as u64, "one compare per set, ever");
+    assert_eq!(s.hits, (SETS * (SCENES - 1)) as u64);
+    assert_eq!(s.compare_bytes, (SETS * PAGE) as u64);
 }
 
 /// Miss settle bench, ignored: sixteen scenes of forty draws

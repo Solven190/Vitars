@@ -1331,12 +1331,20 @@ const COMPARE_CHUNK_BYTES: usize = 256 * 1024;
 /// nested in the flip settle - and declines whole to that
 /// ladder where it is not, or where the bytes differ.
 ///
-/// The compare is marks-free: it writes neither `valid_scene`
-/// nor the checked ranges, removes no entry on a mismatch,
-/// and records no stamp, so a guest write after the proof is
-/// seen by the live scene's own draw exactly as after a stamp
-/// hit, and the ladder still decides every rebuild (which
-/// needs the host's recorded formats). It answers the kept
+/// The compare writes no scene mark: neither `valid_scene`
+/// nor the checked ranges, and it removes no entry on a
+/// mismatch, so a guest write after the proof is seen by
+/// the live scene's own draw exactly as after a stamp hit,
+/// and the ladder still decides every rebuild (which needs
+/// the host's recorded formats). A hit does record the
+/// armed scene stamp, on the stamp proof's own terms -
+/// every range armed before it was compared, the landing
+/// accounting over each range quiescent and unchanged
+/// across the compare, the armed stamp and generation
+/// still current at the verify - so a dirty-but-identical
+/// set stamp-proves the next scene instead of re-comparing
+/// its dirty runs every scene for ever; where any term
+/// fails the hit stands unrecorded. It answers the kept
 /// list only where the ladder would have proven it: entry,
 /// bindings and per-binding decodes verified, every
 /// dependency's live bytes equal to the held buffer - dirty
@@ -1477,12 +1485,10 @@ fn compare_convert(
         s.set_compare_plan(key, tag, &binds)
     };
     let proven = plan.and_then(|plan| {
-        if !compare_ranges(mem, base, &plan.ranges, stats, scratch) {
-            return None;
-        }
+        let recordable = compare_ranges(mem, base, &plan.ranges, stats, scratch)?;
         let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
         crate::perf::snaps_taken(crate::site!());
-        s.set_compare_verify(key, tag, &binds, &plan)
+        s.set_compare_verify(key, tag, &binds, &plan, recordable)
             .map(|list| (list, plan.null_drops))
     });
     StampStats::note_by(&stats.compare_us, started.elapsed().as_micros() as u64);
@@ -1501,20 +1507,44 @@ fn compare_convert(
 }
 
 /// Live guest bytes against each held buffer, dirty runs
-/// only where the plan's recorded stamp names them. False
-/// on any difference, unmapped range or run the map will
-/// not answer for as a whole-range compare instead.
+/// only where the plan's recorded stamp names them. `None`
+/// on any difference or unmapped range; a run the map will
+/// not answer for compares whole instead. `Some` carries
+/// whether a stamp may be recorded for the bytes read.
+///
+/// Every range is armed with `protect_range` before any of
+/// them is compared, whole range and not only its dirty
+/// runs: the stamp a hit records certifies the whole range,
+/// so a store into a page the compare never read - clean
+/// under the old recorded stamp, and remapped by an access
+/// that stamped under the stamp being recorded - must trap
+/// and stamp at or after it instead of landing direct and
+/// leaving the recording proving stale bytes clean. Arming
+/// one range only before its own compare would leave the
+/// later ranges open while the earlier ones compare.
+///
+/// The landing accounting over each range is captured
+/// after the arming and before the compare, and recording
+/// requires it quiescent and unchanged after: a stamper
+/// overlapping the compare loaded its epoch before the
+/// arming and may stamp under the recorded stamp, exactly
+/// the interleaving the stamp proof declines on. A stamper
+/// starting after the final check loads an epoch at or
+/// after the armed stamp - the advance that produced it is
+/// ordered before the check - so its stamp reads dirty
+/// against the recording. A backing that tracks no epoch
+/// records nothing: its arming and accounting are the
+/// trait defaults' claims, not a map's.
 fn compare_ranges(
     mem: &mut (dyn GuestMemory + '_),
     base: u32,
     ranges: &[super::snapshots::CompareRange],
     stats: &StampStats,
     scratch: &mut Vec<u8>,
-) -> bool {
+) -> Option<bool> {
     let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for range in ranges {
-        let Some(off) = range
+    let offset = |range: &super::snapshots::CompareRange| {
+        range
             .addr
             .checked_sub(base)
             .map(|off| off as usize)
@@ -1522,9 +1552,27 @@ fn compare_ranges(
                 off.checked_add(range.held.len())
                     .is_some_and(|end| end <= mem.len())
             })
-        else {
-            return false;
-        };
+    };
+    // Validate every range before arming any: an unmapped
+    // range declines the compare whole, and arming a prefix
+    // of a declined plan would still be safe but is work
+    // no proof asked for.
+    for range in ranges {
+        offset(range)?;
+    }
+    for range in ranges {
+        let off = offset(range).expect("validated above");
+        mem.protect_range(off, range.held.len());
+    }
+    let activity: Vec<_> = ranges
+        .iter()
+        .map(|range| {
+            mem.stamp_activity_range(offset(range).expect("validated above"), range.held.len())
+        })
+        .collect();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for range in ranges {
+        let off = offset(range).expect("validated above");
         runs.clear();
         let named = range.recorded.is_some_and(|epoch| {
             mem.dirty_runs_since(off, range.held.len(), epoch, &mut runs)
@@ -1553,13 +1601,22 @@ fn compare_ranges(
                     }
                 };
                 if !equal {
-                    return false;
+                    return None;
                 }
                 at += n;
             }
         }
     }
-    true
+    Some(
+        mem.dirty_epoch().is_some()
+            && ranges.iter().zip(&activity).all(|(range, before)| {
+                before.quiescent()
+                    && mem.stamp_activity_range(
+                        offset(range).expect("validated above"),
+                        range.held.len(),
+                    ) == *before
+            }),
+    )
 }
 
 /// One set from stamps alone, with the activity decline
