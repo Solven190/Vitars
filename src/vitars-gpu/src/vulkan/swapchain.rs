@@ -12,10 +12,7 @@
 
 use ash::vk;
 
-use super::draw::{
-    SceneDraw, ScenePipeline, check_scene, create_image, create_scene, create_scene_pipeline,
-    device_depth_format,
-};
+use super::draw::{SceneDraw, ScenePipeline, check_scene, create_scene, create_scene_pipeline};
 use super::gxm::GxmFinalImage;
 use super::{Device, VulkanError, choose_index, enumerate, open_instance};
 
@@ -149,12 +146,6 @@ pub struct Swapchain {
     framebuffers: Vec<vk::Framebuffer>,
     finished: Vec<vk::Semaphore>,
     render_pass: vk::RenderPass,
-    /// One depth attachment shared by every image's framebuffer: only
-    /// one frame is in flight, so images never draw concurrently.
-    depth_format: vk::Format,
-    depth_image: vk::Image,
-    depth_memory: vk::DeviceMemory,
-    depth_view: vk::ImageView,
 }
 
 impl Swapchain {
@@ -184,12 +175,6 @@ impl Swapchain {
         self.transform
     }
 
-    /// The depth attachment format a scene drawn into an image tests
-    /// against.
-    pub fn depth_format(&self) -> vk::Format {
-        self.depth_format
-    }
-
     /// The swapchain images, in index order.
     pub fn images(&self) -> &[vk::Image] {
         &self.images
@@ -213,9 +198,6 @@ impl Swapchain {
                 device.destroy_semaphore(semaphore, None);
             }
             device.destroy_render_pass(self.render_pass, None);
-            device.destroy_image_view(self.depth_view, None);
-            device.destroy_image(self.depth_image, None);
-            device.free_memory(self.depth_memory, None);
             self.loader.destroy_swapchain(self.handle, None);
         }
     }
@@ -449,8 +431,8 @@ impl Presentation {
         }
     }
 
-    /// Present one frame cleared to `colour` and far depth, through
-    /// the same cycle a drawn scene uses.
+    /// Present one frame cleared to `colour`, through the same
+    /// cycle a drawn scene uses.
     pub fn present_clear(&mut self, colour: [f32; 4]) -> Result<PresentOutcome, VulkanError> {
         if !colour.iter().all(|channel| channel.is_finite()) {
             return Err(VulkanError::InvalidDraw("clear colour is not finite"));
@@ -482,9 +464,10 @@ impl Presentation {
     }
 
     /// Draw a textured GXM scene into the acquired swapchain image and
-    /// present it: clear to `clear_colour` and far depth, draw the
-    /// vertices sampling the RGBA8 texture against the swapchain's
-    /// depth attachment, in the image's own format. Inputs are refused
+    /// present it: clear to `clear_colour`, draw the vertices
+    /// sampling the RGBA8 texture, in the image's own format. The
+    /// quad is one triangle pair at one depth, so the pass carries
+    /// no depth attachment to clear or test against. Inputs are refused
     /// before anything is acquired. The scene's resources are
     /// retained across presents and rewritten in place; `picture`
     /// names the caller's picture identity, and a picture the
@@ -599,6 +582,7 @@ impl Presentation {
                 extent,
                 clear_colour,
                 upload,
+                false,
                 (texture_width, texture_height),
                 vitars_platform::knobs::present_filter(),
             );
@@ -1240,8 +1224,6 @@ fn create_swapchain(
         return Err((false, VulkanError::SurfaceUnsized));
     }
     let format = choose_format(&formats);
-    let (depth_format, depth_aspect) =
-        device_depth_format(device).map_err(|error| (false, error))?;
     let create_info = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
         .min_image_count(choose_image_count(&caps))
@@ -1275,40 +1257,27 @@ fn create_swapchain(
     };
     // The pass a presented frame clears or draws through: colour
     // contents are discarded on entry, stored, and left ready to
-    // present, with the shared depth attachment cleared far beside
-    // them. The entry dependency orders the clears and depth test
-    // after the acquire semaphore's wait stage, so a tile-based GPU
+    // present. No depth attachment stands beside them: the quad
+    // is one triangle pair at one depth, and a panel-sized depth
+    // clear and test every present bought nothing a tile-based
+    // GPU could skip. The entry dependency orders the clear
+    // after the acquire semaphore's wait stage, so the GPU
     // cannot clear an image still displayed.
     let d = device.handle();
-    let attachments = present_attachments(format.format, depth_format);
+    let attachments = present_attachments(format.format);
     let colour_refs = [vk::AttachmentReference::default()
         .attachment(0)
         .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-    let depth_ref = vk::AttachmentReference::default()
-        .attachment(1)
-        .layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     let subpasses = [vk::SubpassDescription::default()
         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-        .color_attachments(&colour_refs)
-        .depth_stencil_attachment(&depth_ref)];
+        .color_attachments(&colour_refs)];
     let dependencies = [vk::SubpassDependency::default()
         .src_subpass(vk::SUBPASS_EXTERNAL)
         .dst_subpass(0)
-        .src_stage_mask(
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-        )
-        .dst_stage_mask(
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-        )
+        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
         .src_access_mask(vk::AccessFlags::empty())
-        .dst_access_mask(
-            vk::AccessFlags::COLOR_ATTACHMENT_WRITE
-                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-        )];
+        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
     let pass_info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
         .subpasses(&subpasses)
@@ -1320,24 +1289,6 @@ fn create_swapchain(
             // SAFETY: nothing was acquired from the new swapchain.
             unsafe { loader.destroy_swapchain(handle, None) };
             return Err((true, error.into()));
-        }
-    };
-    let (depth_image, depth_memory, depth_view) = match create_image(
-        device,
-        extent.width,
-        extent.height,
-        depth_format,
-        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-        depth_aspect,
-    ) {
-        Ok(depth) => depth,
-        Err(error) => {
-            // SAFETY: nothing was acquired or submitted.
-            unsafe {
-                d.destroy_render_pass(render_pass, None);
-                loader.destroy_swapchain(handle, None);
-            }
-            return Err((true, error));
         }
     };
     let mut views = Vec::with_capacity(images.len());
@@ -1359,7 +1310,7 @@ fn create_swapchain(
             // SAFETY: view_info outlives the call and names a swapchain
             // image of this device.
             views.push(unsafe { d.create_image_view(&view_info, None) }?);
-            let view = [views[views.len() - 1], depth_view];
+            let view = [views[views.len() - 1]];
             let framebuffer_info = vk::FramebufferCreateInfo::default()
                 .render_pass(render_pass)
                 .attachments(&view)
@@ -1389,9 +1340,6 @@ fn create_swapchain(
                 d.destroy_semaphore(semaphore, None);
             }
             d.destroy_render_pass(render_pass, None);
-            d.destroy_image_view(depth_view, None);
-            d.destroy_image(depth_image, None);
-            d.free_memory(depth_memory, None);
             loader.destroy_swapchain(handle, None);
         }
         return Err((true, error));
@@ -1409,54 +1357,29 @@ fn create_swapchain(
         framebuffers,
         finished,
         render_pass,
-        depth_format,
-        depth_image,
-        depth_memory,
-        depth_view,
     })
 }
 
-/// The presented pass's attachments: the swapchain colour image, then
-/// the shared depth attachment a drawn scene tests against.
-fn present_attachments(
-    colour_format: vk::Format,
-    depth_format: vk::Format,
-) -> [vk::AttachmentDescription; 2] {
-    [
-        vk::AttachmentDescription::default()
-            .format(colour_format)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
-        vk::AttachmentDescription::default()
-            .format(depth_format)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .stencil_load_op(vk::AttachmentLoadOp::CLEAR)
-            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .initial_layout(vk::ImageLayout::UNDEFINED)
-            .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
-    ]
+/// The presented pass's one attachment: the swapchain colour
+/// image. The quad tests no depth, so no depth attachment is
+/// cleared, tested or stored beside it.
+fn present_attachments(colour_format: vk::Format) -> [vk::AttachmentDescription; 1] {
+    [vk::AttachmentDescription::default()
+        .format(colour_format)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .final_layout(vk::ImageLayout::PRESENT_SRC_KHR)]
 }
 
 /// Clear values for the presented pass, in attachment order.
-fn present_clear_values(colour: [f32; 4]) -> [vk::ClearValue; 2] {
-    [
-        vk::ClearValue {
-            color: vk::ClearColorValue { float32: colour },
-        },
-        vk::ClearValue {
-            depth_stencil: vk::ClearDepthStencilValue {
-                depth: 1.0,
-                stencil: 0,
-            },
-        },
-    ]
+fn present_clear_values(colour: [f32; 4]) -> [vk::ClearValue; 1] {
+    [vk::ClearValue {
+        color: vk::ClearColorValue { float32: colour },
+    }]
 }
 
 /// Release an acquired image after a failure past the acquire: transition
@@ -1829,9 +1752,12 @@ mod tests {
     }
 
     #[test]
-    fn presented_pass_clears_colour_and_depth_and_leaves_presentable() {
-        let attachments =
-            present_attachments(vk::Format::B8G8R8A8_UNORM, vk::Format::D32_SFLOAT);
+    fn presented_pass_clears_colour_only_and_leaves_presentable() {
+        // The present quad is one triangle pair at one depth: a
+        // depth attachment would clear and test a full panel of
+        // depth nothing reads, every present.
+        let attachments = present_attachments(vk::Format::B8G8R8A8_UNORM);
+        assert_eq!(attachments.len(), 1);
         assert_eq!(attachments[0].format, vk::Format::B8G8R8A8_UNORM);
         assert_eq!(attachments[0].load_op, vk::AttachmentLoadOp::CLEAR);
         assert_eq!(attachments[0].store_op, vk::AttachmentStoreOp::STORE);
@@ -1839,20 +1765,12 @@ mod tests {
             attachments[0].final_layout,
             vk::ImageLayout::PRESENT_SRC_KHR
         );
-        assert_eq!(attachments[1].format, vk::Format::D32_SFLOAT);
-        assert_eq!(attachments[1].load_op, vk::AttachmentLoadOp::CLEAR);
-        assert_eq!(attachments[1].store_op, vk::AttachmentStoreOp::DONT_CARE);
-        assert_eq!(
-            attachments[1].final_layout,
-            vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-        );
         let clears = present_clear_values([0.25, 0.5, 0.75, 1.0]);
         // SAFETY: each clear value was written through the union field
         // read back here.
         unsafe {
+            assert_eq!(clears.len(), 1);
             assert_eq!(clears[0].color.float32, [0.25, 0.5, 0.75, 1.0]);
-            assert_eq!(clears[1].depth_stencil.depth, 1.0);
-            assert_eq!(clears[1].depth_stencil.stencil, 0);
         }
     }
 
