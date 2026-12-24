@@ -277,11 +277,17 @@ pub(super) fn stencil_face(words: &[u32; 14], offset: usize) -> vk::StencilOpSta
         .reference(words[offset + 6] & 0xff)
 }
 
-/// The depth format a GXM scene attachment takes: stencil-capable
-/// first, unlike the presentation quad, because guest stencil state
-/// must have somewhere to land.
+/// The depth format a GXM scene attachment takes. Where
+/// guest stencil state must have somewhere to land, a
+/// stencil-capable format comes first, unlike the
+/// presentation quad. Where nothing in the scene touches
+/// stencil - the caller judges that whole - float depth
+/// alone comes first: its depth values are the
+/// depth-stencil format's own, at half the texel, and no
+/// stencil plane is loaded, tested, written or stored.
 pub(super) fn choose_gxm_depth_format(
     offered: &[(vk::Format, vk::FormatFeatureFlags)],
+    stencil_needed: bool,
 ) -> Option<vk::Format> {
     const PREFERRED: [vk::Format; 4] = [
         vk::Format::D32_SFLOAT_S8_UINT,
@@ -289,7 +295,18 @@ pub(super) fn choose_gxm_depth_format(
         vk::Format::D32_SFLOAT,
         vk::Format::D16_UNORM,
     ];
-    PREFERRED.into_iter().find(|format| {
+    const STENCIL_FREE: [vk::Format; 4] = [
+        vk::Format::D32_SFLOAT,
+        vk::Format::D32_SFLOAT_S8_UINT,
+        vk::Format::D24_UNORM_S8_UINT,
+        vk::Format::D16_UNORM,
+    ];
+    let preferred = if stencil_needed {
+        PREFERRED
+    } else {
+        STENCIL_FREE
+    };
+    preferred.into_iter().find(|format| {
         offered.iter().any(|(candidate, features)| {
             candidate == format
                 && features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)

@@ -418,6 +418,36 @@ impl GxmSceneRenderer {
         // none refuses the multisampling by name rather than
         // rasterising single-sample under a multisampled
         // target.
+        // Whether anything in this scene can touch a
+        // stencil plane: a named stencil surface, a draw
+        // whose stencil state is not the guest default
+        // (a draw without a program refuses whole later,
+        // and keeps the stencil spelling it refused
+        // under), a depth hand-off whose retained surface
+        // a later load or sample may name either plane
+        // of, or a surface retained for a later sample.
+        // The hand-off's presence is `depth_intent`'s own
+        // judgement, which the format choice below feeds
+        // only through the retained key. Where none
+        // stands, the attachment is float depth alone
+        // (see `choose_gxm_depth_format`): the stencil
+        // plane of the eight-byte texel was cleared,
+        // loaded and stored for no reader, every pass.
+        let stencil_needed = scene.stencil_addr != 0
+            || pass_intent.retain_depth_sample
+            || (crate::gpu_state::zls_on()
+                && scene.depth_addr != 0
+                && !scene.draws.is_empty()
+                && scene.zls_control & 0x6 != 0)
+            || scene
+                .draws
+                .iter()
+                .filter(|draw| !skipped(draw))
+                .any(|draw| {
+                    draw.gxp
+                        .as_ref()
+                        .is_none_or(|gxp| !stencil_is_default(&gxp.stencil, gxp.two_sided))
+                });
         let depth_candidates = [
             vk::Format::D32_SFLOAT_S8_UINT,
             vk::Format::D24_UNORM_S8_UINT,
@@ -428,7 +458,7 @@ impl GxmSceneRenderer {
             &depth_candidates.map(|format| {
                 let features = if samples == 1
                     || device
-                    .image_sample_counts(format, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
+                        .image_sample_counts(format, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)
                         .is_some_and(|counts| counts.contains(sample_flags(samples)))
                 {
                     device.format_features(format)
@@ -436,13 +466,15 @@ impl GxmSceneRenderer {
                     vk::FormatFeatureFlags::empty()
                 };
                 (format, features)
-        }))
+            }),
+            stencil_needed,
+        )
         .ok_or_else(|| {
             refuse_err(if samples > 1 {
-            IneligibleReason::TargetMsaa
-        } else {
-            IneligibleReason::ResourceLimit
-        })
+                IneligibleReason::TargetMsaa
+            } else {
+                IneligibleReason::ResourceLimit
+            })
         })?;
         if samples > 1 {
             // The colour attachment and its resolve, at the

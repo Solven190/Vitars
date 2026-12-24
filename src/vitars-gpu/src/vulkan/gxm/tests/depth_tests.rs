@@ -146,7 +146,11 @@ fn multisampled_targets_resolve_and_seed_on_vulkan() {
     assert!(pixels.chunks_exact(4).any(|t| t == [255, 0, 0, 255]));
     assert!(pixels.chunks_exact(4).any(|t| t == [0, 0, 0, 255]));
     // The same pair at one sample is another pipeline: the
-    // cache key names the count.
+    // cache key names the count. It names the depth
+    // spelling too: the stored hand-off above kept the
+    // depth-stencil attachment while the plain scenes
+    // attached float depth alone, where the device
+    // carries it.
     let single = scene(vec![diagonal([1.0, 0.0, 0.0, 1.0])]);
     let pixels = drawn(
         renderer
@@ -159,7 +163,10 @@ fn multisampled_targets_resolve_and_seed_on_vulkan() {
             .all(|t| t == [255, 0, 0, 255] || t == [0, 0, 0, 255]),
         "a single-sample edge steps: {pixels:?}"
     );
-    assert_eq!(renderer.cached_pipelines(), 2);
+    let float_depth = device
+        .format_features(vk::Format::D32_SFLOAT)
+        .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT);
+    assert_eq!(renderer.cached_pipelines(), if float_depth { 3 } else { 2 });
 
     // The anti-aliasing setting end to end: forcing MSAA on
     // the single-sample guest target blends its diagonal edge
@@ -1248,10 +1255,37 @@ fn guest_state_tables_map_exactly() {
     assert_eq!(address_mode(8), None);
     let attach = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
     assert_eq!(
-        choose_gxm_depth_format(&[
-            (vk::Format::D32_SFLOAT, attach),
-            (vk::Format::D24_UNORM_S8_UINT, attach),
-        ]),
+        choose_gxm_depth_format(
+            &[
+                (vk::Format::D32_SFLOAT, attach),
+                (vk::Format::D24_UNORM_S8_UINT, attach),
+            ],
+            true,
+        ),
+        Some(vk::Format::D24_UNORM_S8_UINT)
+    );
+    // Stencil-free, float depth alone wins over either
+    // stencil spelling, and a device without it keeps
+    // the stencil-carrying format rather than dropping
+    // to sixteen-bit depth.
+    assert_eq!(
+        choose_gxm_depth_format(
+            &[
+                (vk::Format::D32_SFLOAT_S8_UINT, attach),
+                (vk::Format::D32_SFLOAT, attach),
+            ],
+            false,
+        ),
+        Some(vk::Format::D32_SFLOAT)
+    );
+    assert_eq!(
+        choose_gxm_depth_format(
+            &[
+                (vk::Format::D16_UNORM, attach),
+                (vk::Format::D24_UNORM_S8_UINT, attach),
+            ],
+            false,
+        ),
         Some(vk::Format::D24_UNORM_S8_UINT)
     );
 }
@@ -1319,5 +1353,221 @@ fn depth_clamp_is_per_fragment_not_per_vertex() {
         &pixels[centre..centre + 4],
         [255, 0, 0, 255],
         "centre keeps the clamped red plane, green at 0.3 fails LESS"
+    );
+}
+
+/// A scene that never touches stencil draws into a
+/// stencil-free depth attachment: every draw's stencil
+/// state is the guest default, no stencil surface is
+/// named, and the depth neither loads, stores nor is
+/// retained for a sample, so the eight-byte
+/// depth-stencil texel buys nothing over the four-byte
+/// float depth whose values are identical. A scene
+/// whose draws use stencil, and a scene storing its
+/// depth for a later load or sample, keep the
+/// stencil-carrying spelling whole. Exact texels pin
+/// the depth and stencil behaviour either way.
+/// Hosts without Vulkan skip.
+#[test]
+fn stencil_free_scene_draws_into_float_depth_alone() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    if !device
+        .format_features(vk::Format::D32_SFLOAT)
+        .contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)
+    {
+        eprintln!("device cannot attach D32_SFLOAT - skipping");
+        return;
+    }
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // Plain: red then green at one depth under
+    // LESS_OR_EQUAL with depth write, so green wins
+    // every texel exactly.
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let pixels = drawn(
+        renderer
+            .draw_scene(
+                &device,
+                &scene(vec![draw([1.0, 0.0, 0.0, 1.0]), draw([0.0, 1.0, 0.0, 1.0])]),
+                clear,
+            )
+            .expect("stencil-free scene"),
+    );
+    assert!(
+        pixels.chunks_exact(4).all(|px| px == [0, 255, 0, 255]),
+        "green wins the equal-depth test whole: {:?}",
+        texel(&pixels, 0, 0)
+    );
+    assert!(
+        renderer
+            .state
+            .pipelines
+            .iter()
+            .all(|p| p.key.depth_format == vk::Format::D32_SFLOAT),
+        "stencil-free pipelines attach float depth alone: {:?}",
+        renderer
+            .state
+            .pipelines
+            .iter()
+            .map(|p| p.key.depth_format)
+            .collect::<Vec<_>>()
+    );
+    // Stencil in use: mark 1, green where equal to 1,
+    // blue where equal to 2 must not paint.
+    let stencil_draw = |colour: [f32; 4], func: u32, pass: u32, reference: u32| {
+        let mut d = draw(colour);
+        let words = [
+            func << 25,
+            0,
+            0,
+            pass,
+            0xff,
+            0xff,
+            reference,
+            7 << 25,
+            0,
+            0,
+            0,
+            0xff,
+            0xff,
+            0,
+        ];
+        d.stencil = words;
+        let gxp = d.gxp.as_mut().expect("gxp");
+        gxp.stencil = words;
+        gxp.depth_write = false;
+        d
+    };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let pixels = drawn(
+        renderer
+            .draw_scene(
+                &device,
+                &scene(vec![
+                    stencil_draw([1.0, 0.0, 0.0, 1.0], 7, 2, 1),
+                    stencil_draw([0.0, 1.0, 0.0, 1.0], 2, 0, 1),
+                    stencil_draw([0.0, 0.0, 1.0, 1.0], 2, 0, 2),
+                ]),
+                clear,
+            )
+            .expect("stencil scene"),
+    );
+    assert!(
+        pixels.chunks_exact(4).all(|px| px == [0, 255, 0, 255]),
+        "stencil probe lands green whole: {:?}",
+        texel(&pixels, 0, 0)
+    );
+    assert!(
+        renderer
+            .state
+            .pipelines
+            .iter()
+            .all(|p| has_stencil(p.key.depth_format)),
+        "stencil pipelines keep a stencil attachment"
+    );
+    // Depth stored for a later load: the retained
+    // spelling stands, stencil plane and all.
+    let mut stored = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    stored.depth_addr = 0x4000;
+    stored.zls_control = 0x4;
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &stored, clear)
+            .expect("depth store scene"),
+    );
+    assert!(
+        pixels.chunks_exact(4).all(|px| px == [255, 0, 0, 255]),
+        "stored scene paints red whole: {:?}",
+        texel(&pixels, 0, 0)
+    );
+    assert!(
+        renderer
+            .state
+            .pipelines
+            .iter()
+            .all(|p| has_stencil(p.key.depth_format)),
+        "depth-store pipelines keep the retained spelling"
+    );
+}
+
+/// Ignored: a bench, run explicitly. One 960x544
+/// scene of 24 fullscreen depth-tested, depth-writing
+/// draws, spelled both ways in one process: plain,
+/// which attaches float depth alone, and naming a
+/// stencil surface no draw touches, which keeps the
+/// depth-stencil attachment the plain scene used to
+/// pay. Rounds alternate the order, median of 15
+/// whole `draw_scene` calls a spelling after warm-up,
+/// readback included, exact texels asserted.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_stencil_free_depth_scene() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut draws = Vec::new();
+    for at in 0..24 {
+        let colour = if at % 2 == 0 {
+            [1.0, 0.0, 0.0, 1.0]
+        } else {
+            [0.0, 1.0, 0.0, 1.0]
+        };
+        let mut d = draw(colour);
+        d.viewport = [480.0, 480.0, 272.0, -272.0, 0.5, 0.5];
+        d.gxp.as_mut().expect("gxp").viewport = d.viewport;
+        draws.push(d);
+    }
+    let mut plain = scene(draws);
+    {
+        let target = plain.target.as_mut().expect("target");
+        target.width = 960;
+        target.height = 544;
+        target.stride_px = 960;
+    }
+    let mut named = plain.clone();
+    named.stencil_addr = 0x8000;
+    let scenes = [&plain, &named];
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let run = |renderer: &mut GxmSceneRenderer, at: usize| {
+        let started = std::time::Instant::now();
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, scenes[at], clear)
+                .expect("bench scene"),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            pixels.chunks_exact(4).all(|px| px == [0, 255, 0, 255]),
+            "bench texels spelling {at}: corner {:?} len {}",
+            texel(&pixels, 0, 0),
+            pixels.len()
+        );
+        elapsed
+    };
+    for _ in 0..3 {
+        run(&mut renderer, 0);
+        run(&mut renderer, 1);
+    }
+    let mut times: [Vec<std::time::Duration>; 2] = [Vec::new(), Vec::new()];
+    for round in 0..15 {
+        for at in [round % 2, 1 - round % 2] {
+            let elapsed = run(&mut renderer, at);
+            times[at].push(elapsed);
+        }
+    }
+    for at in 0..2 {
+        times[at].sort();
+    }
+    let formats: Vec<_> = renderer
+        .state
+        .pipelines
+        .iter()
+        .map(|p| p.key.depth_format)
+        .collect();
+    eprintln!(
+        "bench stencil-free depth scene: float-depth median {:.3}ms, depth-stencil median {:.3}ms, formats {formats:?}",
+        times[0][times[0].len() / 2].as_secs_f64() * 1000.0,
+        times[1][times[1].len() / 2].as_secs_f64() * 1000.0,
     );
 }
