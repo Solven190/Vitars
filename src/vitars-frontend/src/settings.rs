@@ -253,9 +253,10 @@ pub fn base_knobs() -> BTreeMap<String, String> {
     [
         ("VITARS_FRAME_TOPUP", "0"),
         ("VITARS_GXP_LIVE", "1"),
-        // No `VITARS_SMP` here: the parallel engine belonged to the retired browser
-        // alone (the native hosts run Dynarmic's deterministic baton and warn that
-        // SMP is ignored). A person's own knob above still wins on every host.
+        // No `VITARS_SMP` here: parallel guest scheduling is opt-in
+        // only, never a settings default. A person's own knob above
+        // still wins on native hosts; Android forces it off until
+        // the mode is phone-proven there.
     ]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))

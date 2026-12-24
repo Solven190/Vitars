@@ -321,9 +321,8 @@ impl RetailGuest {
         // took from them. Dropped here rather than at the end of the function because link is
         // an allocation peak of the whole system.
         drop(game_modules);
-        // Whether its guest threads will run AT ONCE (`VITARS_SMP`): never on this
-        // Dynarmic-only build, whose scheduler is the deterministic baton - asking is warned
-        // about and ignored. See `vitars_native::smp`.
+        // Whether its guest threads will run AT ONCE (`VITARS_SMP`): opt-in only,
+        // the deterministic baton is the default. See `vitars_native::smp`.
         let smp = vitars_native::smp::enabled();
         let linked = link(modules).map_err(|e| format!("link: {e:?}"))?;
 

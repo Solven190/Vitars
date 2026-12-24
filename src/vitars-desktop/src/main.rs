@@ -36,9 +36,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     // Before anything prints: a terminal entry point's output goes where it was started from.
     console::attach_parent(args.len() > 1);
-    // No `VITARS_SMP=1` default here: the parallel engine was the Wasm engine's shape,
-    // and this build carries Dynarmic only, which runs the deterministic baton. A caller
-    // who sets it anyway is warned that it is ignored (see `vitars_native::smp`).
+    // No `VITARS_SMP=1` default here: the deterministic baton is the default, and a
+    // caller who sets the knob opts into parallel guest scheduling, whose
+    // interleaving is not deterministic (see `vitars_native::smp`).
     // A PLAYBOOK OR TAPE RUN PACES AUDIO ON THE GUEST CLOCK unless told otherwise. Wall-paced
     // audio is a wall-clock input: it makes two runs of one playbook differ, and a headless clock
     // races the wall so a movie's audio never drains and the movie never ends.

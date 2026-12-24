@@ -5,13 +5,15 @@
 //! counting) is in `vitars_core::sched`; this module stands the
 //! engine and the main thread up and delegates.
 //!
-//! Cooperative and single-threaded by design: only one guest thread
+//! Cooperative and single-threaded by default: only one guest thread
 //! runs at any instant, a thread yields control only at a host call
 //! (a blocking primitive, or a tick-quantum preemption), and
 //! scheduling is deterministic - the same inputs drive the same
 //! interleaving, which every scripted run, capsule and test depends
-//! on. The parallel SMP engine was a Wasm-engine shape and is gone;
-//! `VITARS_SMP` is warned about and ignored (see [`crate::smp`]).
+//! on. `VITARS_SMP` opts into the parallel loop instead (see
+//! [`crate::smp`]): up to the guest core count resumed at once on
+//! worker threads, every scheduling decision still made serially by
+//! the coordinator, interleaving no longer deterministic.
 //!
 //! # The switch points
 //! Each host call returns an [`SvcOutcome`]. [`Continue`] keeps the
@@ -81,6 +83,9 @@ fn main_stack_top(base: u32, mem_bytes: u32) -> u32 {
 /// the scheduling loop.
 pub struct ThreadedScheduler<H: ImportDispatch + Send + 'static> {
     inner: Box<Scheduler<DynarmicEngine<H>, H>>,
+    /// Guest threads resumed at once when SMP is on; `None` is the
+    /// deterministic baton, the default on every host.
+    smp_cores: Option<usize>,
 }
 
 /// Warn when a knob asks for an engine this build does not carry, so
@@ -108,7 +113,7 @@ fn code_cache_size() -> usize {
     size
 }
 
-fn warn_ignored_engine_knobs(smp: bool) {
+fn warn_ignored_engine_knobs() {
     let value = vitars_core::knobs::var("VITARS_DYNARMIC").ok();
     let off = matches!(
         value.as_deref().map(str::trim),
@@ -118,12 +123,6 @@ fn warn_ignored_engine_knobs(smp: bool) {
         tracing::warn!(
             target: "vitars::status",
             "VITARS_DYNARMIC=0 is set but Dynarmic is the only engine; using Dynarmic"
-        );
-    }
-    if smp {
-        tracing::warn!(
-            target: "vitars::status",
-            "Dynarmic runs the deterministic baton; VITARS_SMP is ignored"
         );
     }
 }
@@ -208,9 +207,13 @@ impl ThreadedScheduler<vitars_core::VitaEnv> {
         quantum_fuel: u64,
         smp: bool,
     ) -> Result<(Self, Vec<(u32, u32)>), RunError> {
-        warn_ignored_engine_knobs(smp);
-        Self::from_linked_dynarmic(linked, host, quantum_fuel)
-            .map_err(|(_, why)| RunError::Engine(format!("Dynarmic construction failed ({why})")))
+        warn_ignored_engine_knobs();
+        let (mut sched, stubs) = Self::from_linked_dynarmic(linked, host, quantum_fuel)
+            .map_err(|(_, why)| RunError::Engine(format!("Dynarmic construction failed ({why})")))?;
+        if smp {
+            sched.enable_smp(vitars_core::host_calls::guest_cores());
+        }
+        Ok((sched, stubs))
     }
 }
 
@@ -288,6 +291,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
             .ok_or_else(|| RunError::Engine("Dynarmic main thread construction refused".into()))?;
         Ok(ThreadedScheduler {
             inner: Box::new(Scheduler::new(engine, host, main)),
+            smp_cores: None,
         })
     }
 
@@ -390,6 +394,7 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         Ok((
             ThreadedScheduler {
                 inner: Box::new(Scheduler::new(engine, host, main)),
+                smp_cores: None,
             },
             Vec::new(),
         ))
@@ -416,10 +421,22 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         crate::RuntimeStats::default()
     }
 
-    /// Whether this run is the parallel engine. Never: Dynarmic
-    /// runs the deterministic baton.
+    /// Whether this run resumes guest threads in parallel
+    /// (`VITARS_SMP`); false is the deterministic baton.
     pub fn is_smp(&self) -> bool {
-        false
+        self.smp_cores.is_some()
+    }
+
+    /// Resume up to `cores` guest threads at once on worker threads
+    /// from the next run call. The baton stays the default; this is
+    /// the `VITARS_SMP` opt-in, and Android never calls it yet.
+    pub fn enable_smp(&mut self, cores: usize) {
+        self.smp_cores = Some(cores.max(1));
+        tracing::info!(
+            target: "vitars::status",
+            "smp: parallel guest scheduling on {} workers (baton off; interleaving not deterministic)",
+            cores.max(1)
+        );
     }
 
     /// Whether this run is the Dynarmic engine. Always.
@@ -428,14 +445,16 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
     }
 
     /// Whether a frame's scenes must be taken through its flip only.
-    /// Never on the one-at-a-time engine.
+    /// Never yet: the parallel loop collects every in-flight resume
+    /// at the frame boundary, so no guest builds the next frame
+    /// while this one presents.
     pub fn overlapped(&self) -> bool {
         false
     }
 
     /// Stop the guest at a switch point for a write into memory it
-    /// may be writing. Nothing on the one-at-a-time engine, where no
-    /// guest runs between frames.
+    /// may be writing. Nothing to do between frames on either loop:
+    /// a run call returns only with no guest thread live.
     pub fn pause_guest(&mut self) {}
 
     pub fn resume_guest(&mut self) {}
@@ -464,9 +483,15 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         0
     }
 
-    /// The parallel engine's per-worker report line; `None` here.
+    /// The parallel loop's report line; `None` on the baton.
     pub fn smp_report(&self) -> Option<String> {
-        None
+        self.smp_cores.map(|cores| {
+            format!(
+                "smp: {cores} workers, {} resumes, {} frames",
+                self.inner.rounds_total(),
+                self.inner.frames()
+            )
+        })
     }
 
     /// Run `f` against the host with guest memory in hand.
@@ -559,16 +584,17 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         self.inner.arm_report()
     }
 
-    /// Run cooperatively until the process halts, every thread
-    /// finishes, or the run deadlocks / errors.
+    /// Run until the process halts, every thread finishes, or the
+    /// run deadlocks / errors. Parallel when SMP is on, the
+    /// deterministic baton otherwise.
     pub fn run(&mut self) -> RunReport {
-        self.inner.run()
+        self.run_frames_interruptible(u64::MAX, vitars_core::sched::MAX_ROUNDS, || false)
     }
 
     /// Like [`run`](Self::run) but stop after `max_frames` frame
     /// boundaries; `max_rounds` caps thread resumes.
     pub fn run_frames(&mut self, max_frames: u64, max_rounds: u64) -> RunReport {
-        self.inner.run_frames(max_frames, max_rounds)
+        self.run_frames_interruptible(max_frames, max_rounds, || false)
     }
 
     /// Like [`run_frames`](Self::run_frames), checking `interrupt`
@@ -579,8 +605,14 @@ impl<H: ImportDispatch + Send + 'static> ThreadedScheduler<H> {
         max_rounds: u64,
         interrupt: impl Fn() -> bool,
     ) -> RunReport {
-        self.inner
-            .run_frames_interruptible(max_frames, max_rounds, interrupt)
+        match self.smp_cores {
+            Some(cores) => self
+                .inner
+                .run_frames_parallel(max_frames, max_rounds, cores, interrupt),
+            None => self
+                .inner
+                .run_frames_interruptible(max_frames, max_rounds, interrupt),
+        }
     }
 }
 

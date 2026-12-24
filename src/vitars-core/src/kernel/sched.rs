@@ -18,15 +18,19 @@
 //! same policy from an async loop; comments naming it describe that history,
 //! and the traits stay because the native host is built on them.)
 //!
-//! # Why cooperative and single-guest-at-a-time
-//! Only one guest thread runs at any instant; a thread yields control only at a host
-//! call (a blocking primitive, or a preemption slice). Because no two guest threads
-//! ever touch memory truly concurrently, the shared memory needs no atomics for
-//! correctness, and scheduling stays deterministic - the same inputs drive the same
-//! interleaving. That invariant is the engine's job to uphold (a single OS thread
-//! holding the baton), and the policy here relies on it: a
-//! [`resume`](GuestThread::resume) call runs exactly one thread to its next switch
-//! point with no other thread live.
+//! # Why cooperative and single-guest-at-a-time by default
+//! On the baton only one guest thread runs at any instant; a thread yields control
+//! only at a host call (a blocking primitive, or a preemption slice), and scheduling
+//! stays deterministic - the same inputs drive the same interleaving. Scripted runs,
+//! capsules and tests depend on that order, so the baton is the default everywhere.
+//!
+//! [`Scheduler::run_frames_parallel`] is the opt-in widening: up to `cores` threads
+//! resumed at once on worker threads, with every scheduling decision still made
+//! serially by the coordinator here. It relies on the substrate the engine now
+//! guarantees - shared guest memory safe under concurrent access, atomic sync and
+//! fast-import forms, a shared exclusive monitor, invalidation that may race a run -
+//! and on host calls serializing on the host lock. What it gives up is determinism,
+//! which is why nothing selects it without the SMP gate.
 
 use std::sync::{Arc, Mutex};
 
@@ -82,6 +86,12 @@ pub enum ThreadStep {
 enum ThreadState {
     /// On the run queue; the scheduler may resume it.
     Runnable,
+    /// Resumed on a parallel worker right now; its engine thread is
+    /// out of the slot until the step comes back. Only the parallel
+    /// loop produces it - the baton leaves a resumed thread
+    /// [`ThreadState::Runnable`] - and everywhere a count asks "could
+    /// this thread be running on hardware" it counts beside Runnable.
+    Running,
     /// Parked at a blocking primitive; not resumed until a wake makes it runnable.
     Blocked,
     /// Done. The value is its exit code.
@@ -326,7 +336,13 @@ impl<E: GuestEngine> crate::host_calls::GuestWords for EngineWords<'_, E> {
 
 /// One entry in the live thread table: the engine's thread plus the policy's state.
 struct Slot<T> {
-    thread: T,
+    /// The engine thread, `None` only while a parallel worker holds
+    /// it mid-resume. Identity lives in the two fields below so the
+    /// coordinator never needs the thread itself to pick, wake,
+    /// terminate or report on the slot while it runs.
+    thread: Option<T>,
+    thid: i32,
+    priority: i32,
     state: ThreadState,
     /// Anti-starvation cooldown. Set when this thread was preempted by exhausting a
     /// full quantum WITHOUT ever blocking - i.e. it is CPU-bound (a busy spin), not
@@ -364,10 +380,12 @@ struct Slot<T> {
     stops_window: [u64; 4],
 }
 
-impl<T> Slot<T> {
+impl<T: ThreadHandle> Slot<T> {
     fn new(thread: T, state: ThreadState) -> Slot<T> {
         Slot {
-            thread,
+            thid: thread.thid(),
+            priority: thread.priority(),
+            thread: Some(thread),
             state,
             cooled: false,
             picks: 0,
@@ -379,6 +397,14 @@ impl<T> Slot<T> {
             picks_window: 0,
             stops_window: [0; 4],
         }
+    }
+
+    /// The engine thread. Coordinator paths that read fuel, trap
+    /// detail or release state call this only with the thread back
+    /// in its slot (never mid-resume), so absence is a scheduler bug,
+    /// not a guest state.
+    fn thread_mut(&mut self) -> &mut T {
+        self.thread.as_mut().expect("thread in slot")
     }
 }
 
@@ -439,6 +465,15 @@ pub struct SchedCore<E: GuestEngine, H: ImportDispatch> {
     /// thread consumes the token instead of parking. That is the same contract a condition
     /// variable's wakeup token has, and for the same reason.
     wake_tokens: std::collections::HashSet<i32>,
+    /// Terminations the host asked for while the thread was mid-resume
+    /// on a parallel worker; applied by `fold_step` when the step
+    /// returns. Empty on the baton, where a drain never meets a
+    /// running thread.
+    deferred_terminations: Vec<i32>,
+    /// True only inside [`Scheduler::run_frames_parallel`]: picks are
+    /// strict-priority (see `pick_next`), because the workers ARE the
+    /// cores the baton's spin cooldown was modelling.
+    parallel: bool,
     /// THE SLOTS THAT ARE NOT FINISHED, ASCENDING. Every scheduler pass iterates THIS,
     /// never `threads`.
     ///
@@ -511,6 +546,8 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     pub fn new(engine: E, host: Arc<Mutex<H>>, main: E::Thread) -> Self {
         let mut core = SchedCore {
             wake_tokens: std::collections::HashSet::new(),
+            deferred_terminations: Vec::new(),
+            parallel: false,
             engine,
             host,
             threads: vec![Slot::new(main, ThreadState::Runnable)],
@@ -638,8 +675,8 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             .iter()
             .map(|t| {
                 (
-                    t.thread.thid(),
-                    t.thread.priority(),
+                    t.thid,
+                    t.priority,
                     t.picks,
                     t.quanta,
                     t.retired_total,
@@ -774,11 +811,11 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             let host = self.host.lock().unwrap();
             for slot in self.threads.iter_mut() {
                 if slot.retired_window > 0 || slot.picks_window > 0 {
-                    let (name, affinity) = host.thread_identity(slot.thread.thid());
+                    let (name, affinity) = host.thread_identity(slot.thid);
                     rows.push(CensusRow {
-                        thid: slot.thread.thid(),
+                        thid: slot.thid,
                         name,
-                        priority: slot.thread.priority(),
+                        priority: slot.priority,
                         affinity,
                         retired: slot.retired_window,
                         picks: slot.picks_window,
@@ -816,7 +853,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// (the browser async loop resumes `thread_mut(idx)` itself, then folds the result
     /// back with [`on_suspended`](Self::on_suspended)/[`on_finished`](Self::on_finished)).
     pub fn thread_mut(&mut self, idx: usize) -> &mut E::Thread {
-        &mut self.threads[idx].thread
+        self.threads[idx].thread_mut()
     }
 
     /// `VITARS_SCHED_CORES=<n>`: cap the baton to the top `n` runnable PRIORITIES, as the
@@ -930,10 +967,21 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             .live
             .iter()
             .copied()
-            .find(|&i| self.threads[i].thread.thid() == thid)
+            .find(|&i| self.threads[i].thid == thid)
         else {
             return;
         };
+        // A thread mid-resume on a parallel worker cannot be dropped
+        // under its own stack: remember the termination and apply it
+        // when its step comes back (`fold_step`), exactly as hardware
+        // ends a running thread asynchronously. The baton never has
+        // a running slot at a drain, so its path is unchanged.
+        if self.threads[idx].state == ThreadState::Running {
+            if !self.deferred_terminations.contains(&thid) {
+                self.deferred_terminations.push(thid);
+            }
+            return;
+        }
         if self.sched_trace_on() {
             self.sched_trace(&format!("TERMINATE t{thid:#x} (parked; ended by the runtime)"));
         }
@@ -945,7 +993,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         self.threads[idx].state = ThreadState::Finished(0);
         self.retire_slot(idx);
         self.wake_tokens.remove(&thid);
-        self.threads[idx].thread.terminate();
+        self.threads[idx].thread_mut().terminate();
     }
 
     /// The next thread to run, advancing the round-robin cursor past it: the
@@ -982,7 +1030,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             let mut order: Vec<usize> = Self::rotation(&self.live, self.cursor)
                 .filter(|&i| self.threads[i].state == ThreadState::Runnable)
                 .collect();
-            order.sort_by_key(|&i| self.threads[i].thread.priority());
+            order.sort_by_key(|&i| self.threads[i].priority);
             order.truncate(cores);
             order
         });
@@ -996,8 +1044,17 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         let mut best_uncooled: Option<i32> = None;
         let mut best_admitted: Option<i32> = None;
         let mut runnable_total = 0usize;
+        let mut running_total = 0usize;
         for &i in &self.live {
             let slot = &self.threads[i];
+            if slot.state == ThreadState::Running {
+                // Mid-resume on a parallel worker: not pickable, but
+                // it is another thread that could run instead, which
+                // is what the host is told below. The baton never has
+                // one, so its count is unchanged.
+                running_total += 1;
+                continue;
+            }
             if slot.state != ThreadState::Runnable {
                 continue;
             }
@@ -1005,7 +1062,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             if admitted.as_ref().is_some_and(|a| !a.contains(&i)) {
                 continue;
             }
-            let priority = slot.thread.priority();
+            let priority = slot.priority;
             best_admitted = Some(best_admitted.map_or(priority, |best| best.min(priority)));
             if !slot.cooled {
                 admitted_uncooled = true;
@@ -1019,16 +1076,41 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 self.threads[self.live[k]].cooled = false;
             }
         }
+        // On the baton the cooldown steps a CPU-bound thread aside
+        // for EVERY peer: that models a lower-priority worker making
+        // progress on another core while this one spins. In parallel
+        // mode the workers are those cores, and the same rule would
+        // admit a low-priority thread over cooled higher ones the
+        // hardware would keep running - so there the pick is strict
+        // priority, and the cooldown only rotates within the best
+        // level (an uncooled peer at that level goes first).
+        let parallel = self.parallel;
+        let uncooled_at_best = parallel
+            && best_admitted.is_some_and(|best| {
+                self.live.iter().any(|&i| {
+                    let slot = &self.threads[i];
+                    slot.state == ThreadState::Runnable
+                        && !slot.cooled
+                        && slot.priority == best
+                        && admitted.as_ref().is_none_or(|a| a.contains(&i))
+                })
+            });
         let runnable = |i: usize, t: &Slot<E::Thread>| {
             t.state == ThreadState::Runnable
-                && !t.cooled
                 && admitted.as_ref().is_none_or(|a| a.contains(&i))
+                && if parallel {
+                    !t.cooled || !uncooled_at_best
+                } else {
+                    !t.cooled
+                }
         };
         // EXPERIMENT (`VITARS_SCHED_RR=1`): ignore priority entirely and round-robin every
         // runnable thread. Not a model of anything - it exists to answer whether a defect
         // depends on strict priority placing a whole frame of the top thread's work ahead of
         // the first instruction of a lower-priority thread woken by the SAME event.
-        let best = if admitted_uncooled {
+        let best = if parallel {
+            best_admitted
+        } else if admitted_uncooled {
             best_uncooled
         } else {
             best_admitted
@@ -1036,7 +1118,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         let best = if Self::sched_rr() { i32::MIN } else { best };
         let idx = Self::rotation(&self.live, self.cursor).find(|&i| {
             runnable(i, &self.threads[i])
-                && (best == i32::MIN || self.threads[i].thread.priority() == best)
+                && (best == i32::MIN || self.threads[i].priority == best)
         })?;
         self.cursor = idx + 1;
         self.threads[idx].picks += 1;
@@ -1046,19 +1128,19 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 .live
                 .iter()
                 .filter(|&&i| self.threads[i].state == ThreadState::Runnable)
-                .map(|&i| self.threads[i].thread.thid())
+                .map(|&i| self.threads[i].thid)
                 .collect();
             self.sched_trace(&format!(
                 "PICK t{:#x} prio={:#x} (runnable {runnable_now:x?})",
-                self.threads[idx].thread.thid(),
-                self.threads[idx].thread.priority()
+                self.threads[idx].thid,
+                self.threads[idx].priority
             ));
         }
         // The host's idea of the current thread is now a PROPERTY OF THE PICK, not of the
         // next dispatch. It is mirrored into guest memory below, for the inlined
         // lightweight-mutex take, and a resumed thread must read its own id from the first
         // instruction - not the previous thread's until it happens to call the host.
-        let thid = self.threads[idx].thread.thid();
+        let thid = self.threads[idx].thid;
         // HOW MANY OTHER THREADS COULD RUN INSTEAD, told to the host AT THE PICK.
         //
         // A `sceKernelDelayThread(0)` is "give someone else the CPU", and with nobody to give
@@ -1075,8 +1157,9 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // suspension - and the ENGINE's fuel preemption still forces those, so nothing this
         // elides can be deferred longer than one preemption interval.
         // The picked thread is itself runnable, so the
-        // others are the scan's runnable total less it.
-        let others = runnable_total - 1;
+        // others are the scan's runnable total less it, plus any
+        // peers already running on parallel workers.
+        let others = runnable_total - 1 + running_total;
         {
             let mut h = self.host.lock().unwrap();
             h.note_runnable_others(others);
@@ -1179,6 +1262,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             // cooldown so peers run before it does again (anti-starvation; see
             // [`Slot::cooled`]).
             Stop::Quantum => {
+                self.threads[idx].state = ThreadState::Runnable;
                 self.threads[idx].cooled = true;
                 self.threads[idx].quanta += 1;
                 None
@@ -1211,8 +1295,8 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // Fuel and retired are differenced independently: an engine
         // reporting only one still gets that one billed. Returning on
         // absent fuel used to discard a reported retired count whole.
-        let fuel = self.threads[idx].thread.fuel_used();
-        if fuel.is_none() && self.threads[idx].thread.arm_retired().is_none() {
+        let fuel = self.threads[idx].thread_mut().fuel_used();
+        if fuel.is_none() && self.threads[idx].thread_mut().arm_retired().is_none() {
             self.fuel_unreported += 1;
             return;
         }
@@ -1230,7 +1314,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // The GUEST INSTRUCTIONS this resume retired, which is what the emulated CPU clock
         // is billed in. Differenced exactly as fuel is. An engine with no such counter
         // falls back to fuel below, which is the pre-2026-08-16 behaviour.
-        let retired = match self.threads[idx].thread.arm_retired() {
+        let retired = match self.threads[idx].thread_mut().arm_retired() {
             Some(t) => {
                 let d = t.saturating_sub(self.threads[idx].arm_seen);
                 self.threads[idx].arm_seen = t;
@@ -1247,10 +1331,19 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         }
         // Over the LIVE slots: this runs on every suspension, and a finished thread is not
         // runnable, so scanning the whole table was thousands of loads per resume.
+        // Running counts beside Runnable: a peer mid-resume on
+        // another worker is exactly a thread hardware would be
+        // retiring this work beside. The baton has no Running slots,
+        // so its divisor is unchanged.
         let runnable = self
             .live
             .iter()
-            .filter(|&&i| self.threads[i].state == ThreadState::Runnable)
+            .filter(|&&i| {
+                matches!(
+                    self.threads[i].state,
+                    ThreadState::Runnable | ThreadState::Running
+                )
+            })
             .count();
         if self.runnable_hist.len() <= runnable {
             self.runnable_hist.resize(runnable + 1, 0);
@@ -1315,7 +1408,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// fault with no known location.
     fn record_error_fault(&mut self, idx: usize, thid: i32, message: &str) {
         let first = message.lines().next().unwrap_or(message);
-        match self.threads[idx].thread.take_trap_slot() {
+        match self.threads[idx].thread_mut().take_trap_slot() {
             Some(slot) => {
                 let location = slot.guest_block.map_or_else(
                     || "?".to_string(),
@@ -1360,7 +1453,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         self.charge_guest_work(idx);
         self.threads[idx].stops_window[census::STOP_FINISHED] += 1;
         self.census_stops[census::STOP_FINISHED] += 1;
-        let thid = self.threads[idx].thread.thid();
+        let thid = self.threads[idx].thid;
         // A thread ending is reported UNCONDITIONALLY, on both engines, in one place.
         // It used to be silent, and that is how "the browser's threads all finish, one
         // per frame" could only be seen as a live/finished COUNT in a per-frame telemetry
@@ -1390,7 +1483,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 // recorded as finished. See [`ThreadHandle::release`]: on the browser
                 // this is a whole module instance, and holding one per thread for the
                 // rest of the run is a leak measured in gigabytes.
-                self.threads[idx].thread.release();
+                self.threads[idx].thread_mut().release();
                 // Tell the host this thread ended, so any sibling waiting on it can be
                 // woken (the wake is drained right after, by the caller).
                 self.host.lock().unwrap().set_thread_exit(thid, code);
@@ -1400,19 +1493,34 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 self.threads[idx].state = ThreadState::Finished(code);
                 // The process is over: mark every other live thread finished too.
                 for t in self.threads.iter_mut() {
-                    if let ThreadState::Runnable | ThreadState::Blocked = t.state {
+                    if let ThreadState::Runnable | ThreadState::Running | ThreadState::Blocked =
+                        t.state
+                    {
                         t.state = ThreadState::Finished(code);
                     }
                 }
                 self.live.clear();
                 // Every thread is finished now, so every engine allocation can go.
+                // A peer still mid-resume on a parallel worker has no
+                // thread in its slot; `fold_step` releases it when the
+                // step comes back.
                 for t in self.threads.iter_mut() {
-                    t.thread.release();
+                    if let Some(thread) = t.thread.as_mut() {
+                        thread.release();
+                    }
                 }
                 Some(RunReport::Finished(code))
             }
             FiberEnd::Error(e) => {
                 self.record_error_fault(idx, thid, &e);
+                // The trapped thread is dead even though its peers
+                // are not: mark and retire its slot and release its
+                // engine state, as a clean finish does. Left live it
+                // stays `Running` under the parallel loop, and a
+                // later run call would resume a trapped thread.
+                self.threads[idx].state = ThreadState::Finished(0);
+                self.retire_slot(idx);
+                self.threads[idx].thread_mut().release();
                 Some(RunReport::Error(format!("thread {thid:#x}: {e}")))
             }
         }
@@ -1454,7 +1562,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             .live
             .iter()
             .filter(|&&i| self.threads[i].state == ThreadState::Blocked)
-            .map(|&i| self.threads[i].thread.thid())
+            .map(|&i| self.threads[i].thid)
             .collect();
         if blocked.is_empty() {
             return IdleStep::Done(RunReport::Finished(self.main_exit_code()));
@@ -1607,8 +1715,10 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             self.terminate(thid);
         }
         // Deliver any exit codes owed to a blocked `sceKernelWaitThreadEnd` joiner's
-        // `stat` out-parameter. Done here (no thread runs during a drain) before the
-        // woken joiner resumes.
+        // `stat` out-parameter. Done here, before the wakes below are applied, so the
+        // woken joiner cannot resume ahead of its exit code. Peers may be mid-resume
+        // on parallel workers while this writes, as they may while the kernel writes
+        // it on hardware; the joiner itself is still blocked.
         for (addr, value) in stat_writes {
             self.engine.write_mem(addr, &value.to_le_bytes());
         }
@@ -1639,7 +1749,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             // thread id, and searching the whole table meant walking every thread the title
             // has ever spawned to find one of the thirteen that still exist.
             let found = self.live.iter().copied().find(|&i| {
-                self.threads[i].thread.thid() == thid
+                self.threads[i].thid == thid
                     && self.threads[i].state == ThreadState::Blocked
             });
             let trace_on = self.sched_trace_on();
@@ -1650,7 +1760,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                     // work (it blocked), so it must not inherit a stale spin cooldown.
                     t.cooled = false;
                     if trace_on {
-                        let prio = t.thread.priority();
+                        let prio = t.priority;
                         self.sched_trace(&format!("WAKE  t{thid:#x} prio={prio:#x}"));
                     }
                 }
@@ -1661,7 +1771,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                     if self
                         .live
                         .iter()
-                        .any(|&i| self.threads[i].thread.thid() == thid)
+                        .any(|&i| self.threads[i].thid == thid)
                     {
                         self.wake_tokens.insert(thid);
                     }
@@ -1682,7 +1792,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// banked wake consumed the block before it parked.
     fn park_for_census(&mut self, idx: usize) {
         if self.block_or_consume_token(idx) {
-            let thid = self.threads[idx].thread.thid();
+            let thid = self.threads[idx].thid;
             let bucket = self.host.lock().unwrap().thread_wait_bucket(thid);
             self.census_blocks[bucket] += 1;
         } else {
@@ -1693,7 +1803,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// True when the thread actually parked, false when a banked wake
     /// token consumed the block.
     fn block_or_consume_token(&mut self, idx: usize) -> bool {
-        let thid = self.threads[idx].thread.thid();
+        let thid = self.threads[idx].thid;
         if self.wake_tokens.remove(&thid) {
             self.threads[idx].state = ThreadState::Runnable;
             self.threads[idx].cooled = false;
@@ -1736,7 +1846,58 @@ where
     /// loop calls [`on_suspended`](Self::on_suspended)/[`on_finished`](Self::on_finished)
     /// itself after awaiting its own resume.
     fn resume_sync(&mut self, idx: usize, max_frames: u64) -> Option<RunReport> {
-        match self.threads[idx].thread.resume() {
+        let step = self.threads[idx].thread_mut().resume();
+        self.fold_step(idx, step, max_frames)
+    }
+
+    /// Fold one completed resume of slot `idx` back into the table.
+    /// The thread must be back in its slot. Two parallel-only cases
+    /// land here beside the ordinary suspend/finish fold:
+    ///
+    /// - The slot is already finished: a peer halted the process
+    ///   while this thread was mid-resume, and `on_finished`
+    ///   marked every live slot finished without it. Its step is
+    ///   discarded, its work still charged, its engine state
+    ///   released - the process verdict already stands. A peer
+    ///   trap does not do this: it retires only its own slot, so
+    ///   peers collected past it fold normally.
+    /// - A termination was deferred while it ran: charge the work,
+    ///   then end it as `terminate` would have, discarding the step
+    ///   (a process halt or trap it reached on its own still wins,
+    ///   since that verdict is the run's).
+    ///
+    /// Either way the deferred entry is taken out up front: this
+    /// step returning is the moment it was deferred to, so every
+    /// exit applies it or is superseded by a verdict or an
+    /// already-finished slot - none may leave it queued against a
+    /// later thread that reuses the id.
+    fn fold_step(&mut self, idx: usize, step: ThreadStep, max_frames: u64) -> Option<RunReport> {
+        let thid = self.threads[idx].thid;
+        let deferred = self
+            .deferred_terminations
+            .iter()
+            .position(|&t| t == thid)
+            .map(|at| self.deferred_terminations.remove(at))
+            .is_some();
+        if matches!(self.threads[idx].state, ThreadState::Finished(_)) {
+            self.charge_guest_work(idx);
+            self.threads[idx].thread_mut().release();
+            return None;
+        }
+        let run_verdict = matches!(
+            step,
+            ThreadStep::Finished(FiberEnd::ProcessHalt(_))
+                | ThreadStep::Finished(FiberEnd::Error(_))
+        );
+        if deferred && !run_verdict {
+            self.charge_guest_work(idx);
+            // Back to runnable so `terminate` applies it now instead
+            // of deferring it a second time.
+            self.threads[idx].state = ThreadState::Runnable;
+            self.terminate(thid);
+            return None;
+        }
+        match step {
             ThreadStep::Finished(end) => self.on_finished(idx, end),
             ThreadStep::Suspended(stop) => self.on_suspended(idx, stop, max_frames),
         }
@@ -1749,6 +1910,12 @@ where
 /// the browser's async loop.
 pub struct Scheduler<E: GuestEngine, H: ImportDispatch> {
     core: SchedCore<E, H>,
+    /// The parallel loop's worker pool, stood up on its first use
+    /// and kept across `run_frames` calls: a front-end steps one
+    /// frame at a time, and respawning the workers per frame would
+    /// charge thread creation to every present. `None` on the baton,
+    /// which never pays for it.
+    pool: Option<WorkerPool<E::Thread>>,
     /// Thread resumes over the scheduler's whole life. One round is a pick plus a
     /// fiber switch plus a drain, so rounds-per-frame is the scheduler's own share of
     /// a frame - the part of "guest CPU" that is not the guest at all.
@@ -1765,6 +1932,7 @@ where
     pub fn new(engine: E, host: Arc<Mutex<H>>, main: E::Thread) -> Self {
         Scheduler {
             core: SchedCore::new(engine, host, main),
+            pool: None,
             rounds_total: 0,
         }
     }
@@ -1894,6 +2062,261 @@ where
     }
 }
 
+impl<E, H> Scheduler<E, H>
+where
+    E: GuestEngine,
+    E::Thread: GuestThread + Send + 'static,
+    H: ImportDispatch,
+{
+    /// Run with up to `cores` guest threads resumed AT ONCE on worker
+    /// threads - the console's shape, against the baton's one. The
+    /// coordinator keeps every scheduling decision: picks, folds,
+    /// drains, frame counting, idle clock jumps and the verdict all
+    /// stay on this thread in the same order the baton makes them,
+    /// and a worker does exactly one thing - resume the thread it was
+    /// handed to its next switch point and hand it back. Host calls
+    /// still serialize on the host lock inside each resume, and guest
+    /// memory is the engine's shared allocation, so what overlaps is
+    /// guest execution between host calls - which is the whole guest
+    /// cost the baton serializes.
+    ///
+    /// Scheduling discipline is the console's: each free worker
+    /// takes [`SchedCore::pick_next`]'s choice among the threads not
+    /// already running, so the running set is the top `cores` by
+    /// strict priority, round-robin within a level, and a woken
+    /// higher-priority thread takes the next worker that frees
+    /// (within one quantum of the wake, as a preemption would bound
+    /// it on hardware).
+    ///
+    /// Interleaving is NOT deterministic - that is the point of the
+    /// mode, and why it is opt-in: scripted runs, capsules and tests
+    /// that depend on the baton's exact order stay on
+    /// [`run_frames`](Self::run_frames). A run that stops (frame
+    /// budget, round budget, interrupt, halt, trap) first collects
+    /// every in-flight resume and folds it, so no guest thread is
+    /// live when this returns and the next call - baton or parallel -
+    /// starts from the same table either way. Peers in flight past a
+    /// frame boundary may flip again before they are collected; those
+    /// frames are counted, because the guest really presented them,
+    /// and a peer that halts or traps past a softer stop makes that
+    /// the verdict instead of the stop it was collected past.
+    ///
+    /// An engine reporting a host-mirror block falls back to the
+    /// baton whole: the mirror's contract is one live thread (its
+    /// current-thread and exclusive-monitor slots are single words),
+    /// and no parallel loop may break it silently.
+    pub fn run_frames_parallel(
+        &mut self,
+        max_frames: u64,
+        max_rounds: u64,
+        cores: usize,
+        interrupt: impl Fn() -> bool,
+    ) -> RunReport {
+        let cores = cores.max(1);
+        if cores == 1 || self.core.engine().mirror_base().is_some() {
+            return self.run_frames_interruptible(max_frames, max_rounds, interrupt);
+        }
+        if self.pool.as_ref().is_none_or(|pool| pool.cores != cores) {
+            self.pool = Some(WorkerPool::new(cores));
+        }
+        self.core.parallel = true;
+        let report = self.run_parallel_loop(max_frames, max_rounds, cores, &interrupt);
+        self.core.parallel = false;
+        report
+    }
+
+    fn run_parallel_loop(
+        &mut self,
+        max_frames: u64,
+        max_rounds: u64,
+        cores: usize,
+        interrupt: &impl Fn() -> bool,
+    ) -> RunReport {
+        let mut rounds = 0u64;
+        let mut in_flight = 0usize;
+        let mut terminal: Option<RunReport> = None;
+        let mut stopped = false;
+        loop {
+            // Fill every free worker before waiting: a completion is
+            // folded and drained below, then the loop comes back here
+            // and the freed worker takes the next pick - which is how
+            // a thread a drain just woke starts within one fold of
+            // its wake instead of at the next frame.
+            while terminal.is_none() && !stopped && in_flight < cores {
+                if interrupt() || rounds >= max_rounds {
+                    stopped = true;
+                    break;
+                }
+                let Some(idx) = self.core.pick_next() else {
+                    break;
+                };
+                rounds += 1;
+                self.rounds_total += 1;
+                self.core.threads[idx].state = ThreadState::Running;
+                let thread = self.core.threads[idx]
+                    .thread
+                    .take()
+                    .expect("picked thread in slot");
+                self.pool
+                    .as_ref()
+                    .expect("pool stood up above")
+                    .dispatch(idx, thread);
+                in_flight += 1;
+            }
+            if in_flight == 0 {
+                if let Some(report) = terminal {
+                    return match report {
+                        // Peers collected past the boundary may have
+                        // flipped again; the count is the truth. The
+                        // final drain applies the wakes and spawns
+                        // their folds queued, so the next call picks
+                        // from the table the baton would have left.
+                        RunReport::FramesReached(_) => {
+                            self.core.drain();
+                            RunReport::FramesReached(self.core.frames())
+                        }
+                        other => other,
+                    };
+                }
+                if stopped {
+                    self.core.drain();
+                    return RunReport::RoundLimit;
+                }
+                let idle = crate::perf::scope(crate::perf::Phase::SchedIdle);
+                let step = self.core.handle_idle();
+                drop(idle);
+                match step {
+                    IdleStep::Done(report) => return report,
+                    IdleStep::Continue => continue,
+                }
+            }
+            let (idx, thread, step) = self
+                .pool
+                .as_ref()
+                .expect("pool stood up above")
+                .collect();
+            in_flight -= 1;
+            debug_assert!(self.core.threads[idx].thread.is_none());
+            self.core.threads[idx].thread = Some(thread);
+            if terminal.is_some() || stopped {
+                // Collecting past the stop: fold for charge and
+                // release, but spawn and wake nothing new - the run
+                // is over, and a drain here could start a thread
+                // after a process halt. A halt or trap reached in
+                // this resume still happened, so it outranks the
+                // softer stop being collected past (a frame
+                // boundary, the round budget, an interrupt); a halt
+                // or trap already standing is not replaced by a
+                // peer's later one - fold order decides.
+                if let Some(report) = self.core.fold_step(idx, step, max_frames)
+                    && matches!(report, RunReport::Finished(_) | RunReport::Error(_))
+                    && !matches!(terminal, Some(RunReport::Finished(_) | RunReport::Error(_)))
+                {
+                    terminal = Some(report);
+                }
+                continue;
+            }
+            if let Some(report) = self.core.fold_step(idx, step, max_frames) {
+                terminal = Some(report);
+                continue;
+            }
+            let drain = crate::perf::scope(crate::perf::Phase::SchedBook);
+            self.core.drain();
+            drop(drain);
+        }
+    }
+}
+
+/// One resume handed to a worker: the slot it came from and the
+/// engine thread itself, moved so the worker owns it for the resume.
+struct ResumeJob<T> {
+    idx: usize,
+    thread: T,
+}
+
+/// Persistent workers for [`Scheduler::run_frames_parallel`]. Each
+/// worker loops on the shared job queue: resume one guest thread to
+/// its switch point, hand it back on the completion queue. The
+/// coordinator is the only sender and the only collector, so a
+/// completion always names a slot whose thread is out.
+struct WorkerPool<T> {
+    cores: usize,
+    jobs: std::sync::mpsc::Sender<ResumeJob<T>>,
+    done: std::sync::mpsc::Receiver<(usize, T, ThreadStep)>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl<T: GuestThread + Send + 'static> WorkerPool<T> {
+    fn new(cores: usize) -> WorkerPool<T> {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<ResumeJob<T>>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<(usize, T, ThreadStep)>();
+        let queue = Arc::new(Mutex::new(job_rx));
+        let workers = (0..cores)
+            .map(|_| {
+                let queue = queue.clone();
+                let done = done_tx.clone();
+                std::thread::spawn(move || loop {
+                    let job = {
+                        let rx = queue.lock().unwrap_or_else(|e| e.into_inner());
+                        rx.recv()
+                    };
+                    let Ok(mut job) = job else {
+                        return; // queue closed: the pool is dropping
+                    };
+                    // A panicking resume must not take the worker (and
+                    // with it the coordinator's collect) down: the
+                    // baton propagates the panic, but here the thread
+                    // object has to come back for the table to stay
+                    // whole, so the panic becomes the thread's trap.
+                    let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        job.thread.resume()
+                    }))
+                    .unwrap_or_else(|_| {
+                        ThreadStep::Finished(FiberEnd::Error(
+                            "guest thread panicked mid-resume".to_string(),
+                        ))
+                    });
+                    if done.send((job.idx, job.thread, step)).is_err() {
+                        return;
+                    }
+                })
+            })
+            .collect();
+        WorkerPool {
+            cores,
+            jobs: job_tx,
+            done: done_rx,
+            workers,
+        }
+    }
+
+    fn dispatch(&self, idx: usize, thread: T) {
+        self.jobs
+            .send(ResumeJob { idx, thread })
+            .expect("worker pool alive while scheduler runs");
+    }
+
+    fn collect(&self) -> (usize, T, ThreadStep) {
+        self.done
+            .recv()
+            .expect("a dispatched resume always completes")
+    }
+}
+
+impl<T> Drop for WorkerPool<T> {
+    fn drop(&mut self) {
+        // Close the job queue by replacing the sender with a dead
+        // one, then join: workers exit on the closed queue. The pool
+        // only drops between runs (or with the scheduler), when no
+        // resume is in flight, so no job is stranded.
+        let (dead, _) = std::sync::mpsc::channel::<ResumeJob<T>>();
+        drop(std::mem::replace(&mut self.jobs, dead));
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Whether the modelled storage device completes its earliest outstanding transfer
 /// BEFORE the next timed wait expires, given the game clock reads `now_us`.
 ///
@@ -1916,6 +2339,10 @@ pub fn storage_completes_first(
         (Some(io), Some(t)) => io <= t.saturating_sub(now_us),
     }
 }
+
+#[cfg(test)]
+#[path = "sched_parallel_tests.rs"]
+mod sched_parallel_tests;
 
 #[cfg(test)]
 mod idle_order_tests {
@@ -2273,7 +2700,7 @@ mod termination_tests {
         core.drain();
         assert_eq!(core.thread_census(), (2, 0));
         // The fiber runs and parks (its svc returned Block).
-        let idx = core.threads.iter().position(|s| s.thread.thid() == FIBER).unwrap();
+        let idx = core.threads.iter().position(|s| s.thid == FIBER).unwrap();
         assert_eq!(core.on_suspended(idx, Stop::Blocked, u64::MAX), None);
 
         // The runtime ends it - and a wake for it that raced in must not resurrect it.

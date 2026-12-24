@@ -12,27 +12,22 @@ pub use vitars_core::{
     software_rasterizer,
 };
 
-/// Parallel guest threads on OS threads were a Wasm-engine shape
-/// (shared linear memory, one instance per thread). Dynarmic runs
-/// the deterministic baton, so this stub keeps one spelling for the
-/// boot path and the presenters: asking for SMP is warned about and
-/// ignored, never silently honoured.
+/// Parallel guest threads (`VITARS_SMP`): up to the guest core
+/// count resumed at once on worker threads over the shared guest
+/// memory, with the scheduler coordinator keeping every decision
+/// serial. Opt-in only - the deterministic baton stays the default
+/// everywhere, and Android forces the knob off until the mode is
+/// phone-proven there.
 pub mod smp {
-    /// Whether this run asked for parallel guest threads. Always
-    /// false; asking is warned about rather than silently dropped.
+    /// Whether this run asked for parallel guest threads.
     pub fn enabled() -> bool {
-        if vitars_core::knobs::flag("VITARS_SMP") {
-            tracing::warn!(
-                target: "vitars::status",
-                "VITARS_SMP is set but Dynarmic runs the deterministic baton; SMP is ignored"
-            );
-        }
-        false
+        vitars_core::knobs::flag("VITARS_SMP")
     }
 
-    /// The presenter's late-present handle. Never handed out on the
-    /// one-at-a-time engine; the type exists so the presenter keeps
-    /// one signature.
+    /// The presenter's late-present handle. Never handed out: the
+    /// parallel loop collects every in-flight resume before it
+    /// returns, so presents never overlap guest execution yet. The
+    /// type exists so the presenter keeps one signature.
     pub struct LatePresent {
         _private: (),
     }
@@ -42,8 +37,8 @@ pub mod smp {
         pub fn end(&self) {}
     }
 
-    /// Whether presents overlap the next frame's build. Never on the
-    /// one-at-a-time engine.
+    /// Whether presents overlap the next frame's build. Not yet:
+    /// the parallel loop stops at the frame boundary like the baton.
     pub fn overlap() -> bool {
         false
     }

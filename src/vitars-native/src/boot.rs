@@ -121,8 +121,8 @@ pub fn boot_retail_exec_content(
         .iter()
         .map(|m| loader::load(&m.elf).map_err(|e| format!("load module: {e:?}")))
         .collect::<Result<_, _>>()?;
-    // Parallel guest threads (`VITARS_SMP`) are warned about and ignored:
-    // Dynarmic runs the deterministic baton. See `crate::smp`.
+    // Parallel guest threads (`VITARS_SMP`), opt-in; the baton is
+    // the default. See `crate::smp`.
     let smp = crate::smp::enabled();
     let linked = link(modules).map_err(|e| format!("link: {e:?}"))?;
     let mut env = VitaEnv::new(linked.imports.clone(), linked.base, linked.mem_bytes, world);
