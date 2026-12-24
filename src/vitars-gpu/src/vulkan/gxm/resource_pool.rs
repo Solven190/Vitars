@@ -1194,11 +1194,14 @@ pub(super) fn create_scene_resources(
 
 /// Return a set that drew whole to the pool: its per-scene
 /// texture objects are destroyed, its converted images
-/// return to their pool by shape, its pools and fence reset
-/// for the next scene of its shape. A set past the cap, or
-/// one a reset refuses, drops whole instead; the converted
-/// images are already pooled by then, fence waited either
-/// way.
+/// return to their pool by shape, its command pool and
+/// fence reset for the next scene of its shape. Its
+/// descriptor pool is not reset: the sets it holds stay
+/// allocated for a later scene spelling their layouts,
+/// and a different spelling resets the pool at its own
+/// allocation. A set past the cap, or one a reset refuses,
+/// drops whole instead; the converted images are already
+/// pooled by then, fence waited either way.
 pub(super) fn recycle_scene_resources(
     device: &ash::Device,
     pooled: &mut Vec<SceneResources>,
@@ -1247,9 +1250,6 @@ pub(super) fn recycle_scene_resources(
         // Resets first: a set a reset refuses drops whole
         // without evicting pooled sets for it.
         if device
-                .reset_descriptor_pool(res.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
-                .is_err()
-            || device
                 .reset_command_pool(res.command_pool, vk::CommandPoolResetFlags::empty())
                 .is_err()
             || device.reset_fences(&[res.fence]).is_err()

@@ -590,6 +590,7 @@ struct ChainTiming {
     f11_seeds: u64,
     overlay_seeds: u64,
     sets: u64,
+    sets_reused: u64,
     writes: u64,
     // Candidate descriptor groups that split a set a
     // draw, and their draws, summed over the line's

@@ -4663,6 +4663,11 @@ pub(super) struct GxmState {
     /// presentation that owns the device.
     pub(super) device: ash::Device,
     pub(super) pipelines: Vec<CachedPipeline>,
+    /// Bumped where pipeline eviction destroys set
+    /// layouts: descriptor sets a pooled resource set
+    /// holds from an older epoch name layouts that may
+    /// be gone, so they are never reused across it.
+    pub(super) layout_epoch: u64,
     /// Pipeline indices by `PipelineKey::index_hash`
     /// bucket, cleared with `pipelines` wherever it is.
     pub(super) pipeline_index: HashMap<u64, Vec<usize>>,

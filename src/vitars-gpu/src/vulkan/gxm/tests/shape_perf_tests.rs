@@ -982,3 +982,189 @@ fn bench_arena_geometry_fill() {
         median(&mut filled_ms),
     );
 }
+
+/// A steady chain's descriptor sets hold with their
+/// pooled resource sets: after the load-variant shapes
+/// settle, every set a chain binds is one its resource
+/// set already held, so no scene resets a descriptor
+/// pool or allocates sets whole. The covered texel
+/// stays exact on the reused sets. Hosts without
+/// Vulkan skip.
+#[test]
+fn steady_chain_reuses_held_descriptor_sets_exact_pixels() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let chain = |renderer: &mut GxmSceneRenderer| {
+        let scenes: Vec<RenderScene> = (0..8u32)
+            .map(|at| {
+                let mut s = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+                let target = s.target.as_mut().expect("target");
+                target.data_addr = 0x8000_0000 + at * 0x20_0000;
+                target.width = 720;
+                target.height = 408;
+                target.format = 0x4100_0000;
+                target.stride_px = 720;
+                s
+            })
+            .collect();
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, clear, 720 * 408 * 4)
+                .expect("measured chain"),
+        )
+    };
+    // Two chains absorb load-variant shapes; the third
+    // is the steady state whose sets must all be held.
+    let _ = chain(&mut renderer);
+    let _ = chain(&mut renderer);
+    let (sets_before, reused_before) = (
+        renderer.chain_timing.sets,
+        renderer.chain_timing.sets_reused,
+    );
+    let targets = chain(&mut renderer);
+    assert_eq!(targets.len(), 8);
+    let sets = renderer.chain_timing.sets - sets_before;
+    let reused = renderer.chain_timing.sets_reused - reused_before;
+    assert!(sets > 0, "the chain binds descriptor sets");
+    assert_eq!(
+        reused, sets,
+        "a steady chain allocates no descriptor set, {reused}/{sets} reused"
+    );
+    // The float surface's own spelling of the covered
+    // texel: red and alpha one as halves, green and
+    // blue zero, exact on the reused sets.
+    assert_eq!(targets[7].rgba.len(), 720 * 408 * 8);
+    assert_eq!(&targets[7].rgba[..8], &[0, 60, 0, 0, 0, 0, 0, 60]);
+}
+
+/// Submit cost of the measured chain shape at a small
+/// extent, so the software rasteriser does not swamp
+/// the CPU splits: eight scenes, 37 draws each (296
+/// whole), eight draw states rotating a scene, a
+/// distinct SA bank and geometry allocation a draw.
+/// The descriptor sets a steady chain binds are the
+/// ones its pooled resource sets hold, counted exact
+/// beside the alloc-update split they used to pay
+/// allocation in. Ignored: a bench, run explicitly,
+/// median submit splits a chain.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_measured_chain_descriptor_reuse() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let solid = draw([1.0, 0.0, 0.0, 1.0]);
+    let textured = textured_draw(2, 0.0, 1.0);
+    let mut scenes = Vec::new();
+    for scene_at in 0..8usize {
+        let mut draws = Vec::new();
+        for at in 0..37usize {
+            let variant = at % 8;
+            let mut draw = if variant % 2 == 0 {
+                solid.clone()
+            } else {
+                textured.clone()
+            };
+            {
+                let gxp = draw.gxp.as_mut().expect("gxp");
+                gxp.vert_sa = vec![at as u8; 128].into();
+                gxp.frag_sa = vec![at as u8; 128].into();
+                gxp.vertices = Arc::from(&gxp.vertices[..]);
+                gxp.indices = Arc::from(&gxp.indices[..]);
+                if variant & 2 != 0 {
+                    gxp.blend_state = [15, 1, 1, 4, 5, 4, 5];
+                }
+                if variant & 4 != 0 {
+                    gxp.depth_write = false;
+                    gxp.depth_func = 7 << 22;
+                    gxp.stencil[6] = 3;
+                    gxp.cull_mode = 1;
+                    draw.space = DrawSpace::Mvp([0.0; 16]);
+                }
+                let viewport = if variant & 1 == 0 {
+                    [16.0, 16.0, 18.0, -18.0, 0.5, 0.5]
+                } else {
+                    [48.0, 16.0, 18.0, -18.0, 0.5, 0.5]
+                };
+                gxp.viewport = viewport;
+                draw.viewport = viewport;
+            }
+            if variant & 2 != 0 {
+                draw.region_clip = RegionClip {
+                    mode: RegionClip::INSIDE,
+                    rect: [0, 0, 31, 35],
+                };
+            }
+            draws.push(draw);
+        }
+        let mut scene = scene(draws);
+        let target = scene.target.as_mut().expect("target");
+        target.data_addr = 0x8000_0000 + scene_at as u32 * 0x20_0000;
+        target.width = 64;
+        target.height = 36;
+        target.stride_px = 64;
+        target.format = 0x4100_0000;
+        scenes.push(scene);
+    }
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    for _ in 0..5 {
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, clear, 1024)
+                .expect("warm chain"),
+        );
+    }
+    let mut submit_ms = Vec::new();
+    let mut alloc_update_ms = Vec::new();
+    let mut record_ms = Vec::new();
+    let mut sets_total = 0u64;
+    for _ in 0..24 {
+        let before = (
+            renderer.submit_time,
+            renderer.state.submit_split.alloc_update,
+            renderer.state.submit_split.record,
+            renderer.chain_timing.sets,
+            renderer.chain_timing.sets_reused,
+            renderer.state.resources_created,
+        );
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, clear, 1024)
+                .expect("bench chain"),
+        );
+        // Warm and measured chains stay under the
+        // timing window's thirty-chain reset, so its
+        // deltas are this chain's own.
+        let sets = renderer.chain_timing.sets - before.3;
+        assert_eq!(
+            sets,
+            renderer.chain_timing.sets_reused - before.4,
+            "every steady set is a held set"
+        );
+        sets_total += sets;
+        assert_eq!(
+            renderer.state.resources_created, before.5,
+            "a steady chain creates no scene resource set"
+        );
+        submit_ms.push((renderer.submit_time - before.0).as_secs_f64() * 1000.0);
+        alloc_update_ms.push(
+            (renderer.state.submit_split.alloc_update - before.1).as_secs_f64() * 1000.0,
+        );
+        record_ms.push(
+            (renderer.state.submit_split.record - before.2).as_secs_f64() * 1000.0,
+        );
+    }
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    eprintln!(
+        "bench measured chain descriptor reuse: submit median {:.3}ms, alloc-update {:.3}ms, record {:.3}ms a chain, sets {}/chain all reused",
+        median(&mut submit_ms),
+        median(&mut alloc_update_ms),
+        median(&mut record_ms),
+        sets_total / 24,
+    );
+}

@@ -107,6 +107,17 @@ pub(super) struct SceneResources {
     pub(super) convert_views: Vec<vk::ImageView>,
     pub(super) convert_framebuffers: Vec<vk::Framebuffer>,
     pub(super) descriptor_pool: vk::DescriptorPool,
+    /// Descriptor sets allocated from `descriptor_pool`
+    /// for `held_layouts`, kept with the pooled set: a
+    /// later scene spelling the same layouts in the same
+    /// order binds these again instead of resetting the
+    /// pool and allocating its sets whole. Their contents
+    /// are rewritten whole before every bind, so nothing
+    /// a previous scene named is read through them.
+    pub(super) held_sets: Vec<vk::DescriptorSet>,
+    pub(super) held_layouts: Vec<vk::DescriptorSetLayout>,
+    /// The layout epoch `held_sets` were allocated in.
+    pub(super) held_epoch: u64,
     pub(super) command_pool: vk::CommandPool,
     pub(super) fence: vk::Fence,
     pub(super) submitted: bool,
@@ -151,6 +162,9 @@ impl SceneResources {
             convert_views: Vec::new(),
             convert_framebuffers: Vec::new(),
             descriptor_pool: vk::DescriptorPool::null(),
+            held_sets: Vec::new(),
+            held_layouts: Vec::new(),
+            held_epoch: 0,
             command_pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             submitted: false,
@@ -416,6 +430,9 @@ pub(super) fn index_bind(offset: u64, index_type: vk::IndexType) -> (u64, u32) {
 #[derive(Clone, Copy, Default)]
 pub(super) struct SceneStats {
     pub(super) sets: u64,
+    /// Of `sets`, how many the pooled resource set
+    /// already held from its previous scene.
+    pub(super) sets_reused: u64,
     pub(super) writes: u64,
     /// Candidate descriptor groups that split a set a
     /// draw, and their draws: the timing line's fallback
@@ -1390,15 +1407,48 @@ impl GxmSceneRenderer {
         if let Some(index) = planned.expand {
             layouts.push(self.state.expands[index].set_layout);
         }
+        // The pooled set's held descriptor sets serve
+        // again where this scene spells their layouts in
+        // their order: allocation was the submit split's
+        // heavy family, a driver call a scene for sets a
+        // steady chain respells whole. A different
+        // spelling resets the pool - freeing the held
+        // sets - and allocates its own, which then hold
+        // for the next scene of that spelling. An empty
+        // spelling leaves the held sets standing.
+        let mut sets_reused = 0u64;
         let sets = if layouts.is_empty() {
             Vec::new()
+        } else if res.held_epoch == self.state.layout_epoch
+            && res.held_layouts == layouts
+            && res.held_sets.len() == layouts.len()
+        {
+            sets_reused = layouts.len() as u64;
+            std::mem::take(&mut res.held_sets)
         } else {
+            if !res.held_sets.is_empty() {
+                // SAFETY: the fence of the scene that last
+                // bound the held sets was waited before
+                // this set recycled, so nothing submitted
+                // still names them or the pool.
+                unsafe {
+                    d.reset_descriptor_pool(
+                        res.descriptor_pool,
+                        vk::DescriptorPoolResetFlags::empty(),
+                    )
+                }?;
+                res.held_sets.clear();
+                res.held_layouts.clear();
+            }
             let set_info = vk::DescriptorSetAllocateInfo::default()
                 .descriptor_pool(res.descriptor_pool)
                 .set_layouts(&layouts);
             // SAFETY: set_info outlives the call; the pool holds
             // at least these sets and descriptors.
-            unsafe { d.allocate_descriptor_sets(&set_info) }?
+            let allocated = unsafe { d.allocate_descriptor_sets(&set_info) }?;
+            res.held_layouts.clone_from(&layouts);
+            res.held_epoch = self.state.layout_epoch;
+            allocated
         };
         let mut group_sets = std::mem::take(&mut spares.group_sets);
         group_sets.clear();
@@ -2084,6 +2134,7 @@ impl GxmSceneRenderer {
         debug_assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
         let stats = SceneStats {
             sets: sets.len() as u64,
+            sets_reused,
             writes: writes.len() as u64,
             fallback_groups: set_plan.fallback_groups as u64,
             fallback_draws: set_plan.fallback_draws as u64,
@@ -2117,6 +2168,12 @@ impl GxmSceneRenderer {
         recycle(&mut spares.convert_writes, convert_writes);
         recycle(&mut spares.decode_writes, decode_writes);
         self.state.submit_spares = spares;
+        // The scene's sets hold with its resources for
+        // the next scene of the same spelling; an empty
+        // spelling left the held sets standing above.
+        if !sets.is_empty() {
+            res.held_sets = sets;
+        }
         // Register the pass in the surface stores now, at
         // submission, in the order its finish used to: the
         // depth store stages where the next pass's load or

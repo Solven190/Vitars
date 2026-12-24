@@ -23,6 +23,7 @@ impl GxmSceneRenderer {
             state: GxmState {
                 device: device.handle().clone(),
                 pipelines: Vec::new(),
+                layout_epoch: 0,
                 pipeline_index: HashMap::with_capacity(128),
                 samplers: HashMap::new(),
                 cache_tick: 0,
@@ -1294,6 +1295,7 @@ impl GxmSceneRenderer {
                     }
                     let mut stats = scene_stats.get();
                     stats.sets += flight.stats.sets;
+                    stats.sets_reused += flight.stats.sets_reused;
                     stats.writes += flight.stats.writes;
                     stats.fallback_groups += flight.stats.fallback_groups;
                     stats.fallback_draws += flight.stats.fallback_draws;
@@ -1547,6 +1549,7 @@ impl GxmSceneRenderer {
                 overlay_seeds: overlay_seeds.get(),
                 encode_parts: encode_parts.get(),
                 sets: stats.sets,
+                sets_reused: stats.sets_reused,
                 writes: stats.writes,
                 fallback_groups: stats.fallback_groups,
                 fallback_draws: stats.fallback_draws,
