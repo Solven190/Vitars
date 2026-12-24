@@ -21,6 +21,7 @@ struct ParThread {
     resumes: Arc<AtomicU64>,
     released: Arc<AtomicBool>,
     discarded: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl ThreadHandle for ParThread {
@@ -35,6 +36,10 @@ impl ThreadHandle for ParThread {
     }
     fn discard(&mut self) {
         self.discarded.store(true, Ordering::SeqCst);
+    }
+    fn stop_handle(&self) -> Option<StopHandle> {
+        let stopped = self.stopped.clone();
+        Some(Arc::new(move || stopped.store(true, Ordering::SeqCst)))
     }
     fn arm_retired(&mut self) -> Option<u64> {
         Some(self.resumes.load(Ordering::SeqCst) * 100)
@@ -66,6 +71,7 @@ fn par_thread(
             resumes: resumes.clone(),
             released: released.clone(),
             discarded: Arc::new(AtomicBool::new(false)),
+            stopped: Arc::new(AtomicBool::new(false)),
         },
         resumes,
         released,
@@ -728,4 +734,87 @@ fn a_panicked_resume_recovers_the_host_lock_and_discards_its_backend() {
         "the panicked backend is not released for reuse"
     );
     let _ = main_released;
+}
+
+#[test]
+fn a_flip_stops_a_peer_mid_resume_instead_of_waiting_out_its_quantum() {
+    // Main flips at once; the peer's resume only ends when its stop
+    // handle is called (or a deadline turns the wait into a trap, so
+    // a loop that never stops it fails instead of hanging). The
+    // frame collect must stop the peer, then a later run resumes
+    // both threads to their finishes: a stopped resume is a quantum
+    // suspend, not lost work.
+    let (main, _, _) = par_thread(0x40, 0x40, vec![step(Stop::Flip), finish(7)]);
+    let (mut worker, _, _) = par_thread(0x41, 0x40, Vec::new());
+    let stopped = worker.stopped.clone();
+    worker.script = vec![
+        Box::new(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stopped.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    return ThreadStep::Finished(FiberEnd::Error(
+                        "peer was never stopped".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            ThreadStep::Suspended(Stop::Quantum)
+        }) as Box<dyn FnMut() -> ThreadStep + Send>,
+        finish(0),
+    ]
+    .into();
+    let host = ParHost {
+        wakes: vec![vec![0x40]].into(),
+        ..ParHost::default()
+    };
+    let (mut sched, _host) = scheduler(main, vec![worker], Vec::new(), host);
+    assert_eq!(
+        sched.run_frames_parallel(1, MAX_ROUNDS, 2, || false),
+        RunReport::FramesReached(1),
+        "the flip collected without waiting out the peer"
+    );
+    assert_eq!(
+        sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
+        RunReport::Finished(7),
+        "the stopped peer and the flipping thread both resume"
+    );
+}
+
+#[test]
+fn a_termination_asked_mid_resume_stops_the_peer() {
+    // The drain after main's quantum asks to terminate the peer
+    // mid-resume, so the termination defers until its step returns.
+    // The coordinator stops that resume instead of letting a thread
+    // the guest already ended run out its quantum, and the deferred
+    // termination then applies to the returned step.
+    let (main, _, _) = par_thread(0x40, 0x40, vec![step(Stop::Quantum), finish(7)]);
+    let (mut worker, _, worker_released) = par_thread(0x41, 0x40, Vec::new());
+    let stopped = worker.stopped.clone();
+    worker.script = vec![
+        Box::new(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stopped.load(Ordering::SeqCst) {
+                if Instant::now() >= deadline {
+                    return ThreadStep::Finished(FiberEnd::Error(
+                        "terminated peer was never stopped".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            ThreadStep::Suspended(Stop::Quantum)
+        }) as Box<dyn FnMut() -> ThreadStep + Send>,
+        finish(0),
+    ]
+    .into();
+    let host = ParHost {
+        terminations: vec![0x41],
+        ..ParHost::default()
+    };
+    let (mut sched, _host) = scheduler(main, vec![worker], Vec::new(), host);
+    assert_eq!(
+        sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
+        RunReport::Finished(7)
+    );
+    assert!(worker_released.load(Ordering::SeqCst), "peer terminated");
+    assert_eq!(sched.thread_census(), (0, 2));
 }

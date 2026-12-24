@@ -78,7 +78,9 @@ use vitars_core::host_calls::{
     cas_u16_bytes, cas_u32_bytes, cas_u64_bytes, dirty_runs_from_pages, load_u32_bytes,
     store_u32_bytes,
 };
-use vitars_core::sched::{FiberEnd, GuestEngine, GuestThread, Stop, ThreadHandle, ThreadStep};
+use vitars_core::sched::{
+    FiberEnd, GuestEngine, GuestThread, Stop, StopHandle, ThreadHandle, ThreadStep,
+};
 use vitars_core::vita::fast_imports::{self, FastImport};
 use vitars_core::{ImportDispatch, Reentry, SvcOutcome};
 
@@ -2249,6 +2251,10 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
                 entries.len()
             );
         }
+        let stop = {
+            let handle = backend.handle();
+            Arc::new(move || handle.halt_external()) as StopHandle
+        };
         Some(DynarmicThread {
             backend: Some(backend),
             shared: self.shared.clone(),
@@ -2267,6 +2273,7 @@ impl<H: ImportDispatch> DynarmicEngine<H> {
             last_import: None,
             thread_id_cache: None,
             tls_base_cache: None,
+            stop,
         })
     }
 }
@@ -2349,6 +2356,13 @@ pub struct DynarmicThread<H> {
     /// only observably change at the same points (see
     /// `FastImport::TlsAddr`).
     tls_base_cache: Option<u32>,
+    /// This backend's external-halt handle, built once at spawn so
+    /// taking it per parallel dispatch is an `Arc` clone, not an
+    /// allocation. It names the backend this thread was spawned
+    /// with; the coordinator only calls it for a resume in flight,
+    /// before any release could pool that backend for another
+    /// thread.
+    stop: StopHandle,
 }
 
 struct CallFrame {
@@ -2406,6 +2420,15 @@ impl<H> ThreadHandle for DynarmicThread<H> {
     }
     fn arm_retired(&mut self) -> Option<u64> {
         self.backend.as_ref().map(|b| b.ticks_used_total())
+    }
+    fn stop_handle(&self) -> Option<StopHandle> {
+        // The backend's external halt: atomic in Dynarmic, safe
+        // while the resume runs on a worker. The resume surfaces it
+        // as `Exit::External`, clears it, and suspends as a quantum
+        // stop, so the thread re-picks exactly as a preemption
+        // would leave it. A halt landing after the resume finished
+        // stops the next resume at once instead (see `StopHandle`).
+        self.backend.as_ref().map(|_| self.stop.clone())
     }
 }
 

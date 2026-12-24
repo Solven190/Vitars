@@ -117,6 +117,19 @@ pub enum RunReport {
     FramesReached(u64),
 }
 
+/// A handle that asks a thread mid-resume on another host thread to
+/// stop at its next switch point, as if its quantum had ended. The
+/// parallel loop calls it for every resume still in flight when the
+/// run reaches a stop (a frame boundary, a halt, a trap, the round
+/// budget, an interrupt), so collecting those resumes costs a switch
+/// point, not the rest of a quantum - and a peer does not keep
+/// mutating guest and host state after the process has halted.
+/// Calling it when no resume is live must be harmless: the resume it
+/// names may have finished a moment before the call, in which case
+/// the next resume stops at once and is re-picked, losing one round
+/// and nothing else.
+pub type StopHandle = Arc<dyn Fn() + Send + Sync>;
+
 /// The identity a scheduled thread must expose regardless of engine: its SceUID and
 /// its priority. The scheduler needs only this to run the priority/round-robin
 /// discipline; how the thread is actually resumed differs by engine (a sync
@@ -206,6 +219,14 @@ pub trait ThreadHandle {
     /// nothing - an engine with no trap site (or a fatal pass-through, which never
     /// sets the slot) has no detail to hand over.
     fn take_trap_slot(&mut self) -> Option<TrapSlot> {
+        None
+    }
+
+    /// The [`StopHandle`] for this thread, taken before a parallel
+    /// resume moves the thread to a worker. `None` from an engine
+    /// that cannot interrupt a resume: collecting it then waits out
+    /// its quantum, as the loop always did.
+    fn stop_handle(&self) -> Option<StopHandle> {
         None
     }
 }
@@ -2214,6 +2235,14 @@ where
     /// (within one quantum of the wake, as a preemption would bound
     /// it on hardware).
     ///
+    /// A stop - the frame budget, a halt or trap, the round budget,
+    /// an interrupt - stops every resume still in flight through its
+    /// [`StopHandle`] before collecting it, so the collect costs a
+    /// switch point rather than the rest of each peer's quantum, and
+    /// no peer keeps running guest or host code after a halt. A peer
+    /// inside a host call finishes that call first; the stop lands
+    /// before its next guest instruction.
+    ///
     /// Interleaving is NOT deterministic - that is the point of the
     /// mode, and why it is opt-in: scripted runs, capsules and tests
     /// that depend on the baton's exact order stay on
@@ -2267,6 +2296,17 @@ where
     ) -> RunReport {
         let mut rounds = 0u64;
         let mut in_flight = 0usize;
+        // The stop handle of every resume in flight, by slot: the
+        // thread itself is on a worker, so this is the coordinator's
+        // only way to cut its quantum short at a stop.
+        let mut stoppers: Vec<(usize, Option<StopHandle>)> = Vec::new();
+        let halt_in_flight = |stoppers: &[(usize, Option<StopHandle>)]| {
+            for (_, stop) in stoppers {
+                if let Some(stop) = stop {
+                    stop();
+                }
+            }
+        };
         // The cores no resume is running on, for affinity
         // placement: a pick names its core and that core's
         // worker takes the job.
@@ -2282,6 +2322,7 @@ where
             while terminal.is_none() && !stopped && in_flight < cores {
                 if interrupt() || rounds >= max_rounds {
                     stopped = true;
+                    halt_in_flight(&stoppers);
                     break;
                 }
                 let Some((idx, core)) = self.core.pick_next_on(&free_cores) else {
@@ -2291,6 +2332,13 @@ where
                 rounds += 1;
                 self.rounds_total += 1;
                 self.core.threads[idx].state = ThreadState::Running;
+                stoppers.push((
+                    idx,
+                    self.core.threads[idx]
+                        .thread
+                        .as_ref()
+                        .and_then(|t| t.stop_handle()),
+                ));
                 let thread = self.core.threads[idx]
                     .thread
                     .take()
@@ -2334,6 +2382,7 @@ where
                 .expect("pool stood up above")
                 .collect();
             in_flight -= 1;
+            stoppers.retain(|&(i, _)| i != idx);
             free_cores.push(core);
             debug_assert!(self.core.threads[idx].thread.is_none());
             self.core.threads[idx].thread = Some(thread);
@@ -2358,11 +2407,29 @@ where
             }
             if let Some(report) = self.core.fold_step(idx, step, max_frames) {
                 terminal = Some(report);
+                halt_in_flight(&stoppers);
                 continue;
             }
             let drain = crate::perf::scope(crate::perf::Phase::SchedBook);
             self.core.drain();
             drop(drain);
+            // A termination the drain deferred against a resume in
+            // flight stops that resume now: the guest has ended the
+            // thread, and letting it run out its quantum is guest
+            // and host work after its death. The deferred entry
+            // applies when the stopped step is folded.
+            if !self.core.deferred_terminations.is_empty() {
+                for &(idx, ref stop) in &stoppers {
+                    if self
+                        .core
+                        .deferred_terminations
+                        .contains(&self.core.threads[idx].thid)
+                        && let Some(stop) = stop
+                    {
+                        stop();
+                    }
+                }
+            }
         }
     }
 }
