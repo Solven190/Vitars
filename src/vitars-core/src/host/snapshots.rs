@@ -257,6 +257,11 @@ static TEX_UNLENT_UNCHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 static TEX_UNLENT_UNCHANGED_BYTES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static TEX_FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Re-reads a compare's changed verdict decided, taken
+/// without a second compare on this thread.
+static TEX_COMPARE_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEX_COMPARE_CHANGED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// Stamp recordings declined because a landing overlapped
 /// the establishment, over every recording decision (texture,
 /// vertex, index and window alike): a decline is paid back
@@ -282,6 +287,8 @@ pub(super) struct TexReadStats {
     pub(super) unlent_unchanged: u64,
     pub(super) unlent_unchanged_bytes: u64,
     pub(super) fresh: u64,
+    pub(super) compare_changed: u64,
+    pub(super) compare_changed_bytes: u64,
     pub(super) stamp_record_calls: u64,
     pub(super) stamp_record_declined: u64,
 }
@@ -304,6 +311,8 @@ pub(super) fn tex_read_stats() -> TexReadStats {
         unlent_unchanged: TEX_UNLENT_UNCHANGED.load(Relaxed),
         unlent_unchanged_bytes: TEX_UNLENT_UNCHANGED_BYTES.load(Relaxed),
         fresh: TEX_FRESH.load(Relaxed),
+        compare_changed: TEX_COMPARE_CHANGED.load(Relaxed),
+        compare_changed_bytes: TEX_COMPARE_CHANGED_BYTES.load(Relaxed),
         stamp_record_calls: STAMP_RECORD_CALLS.load(Relaxed),
         stamp_record_declined: STAMP_RECORD_DECLINED.load(Relaxed),
     }
@@ -396,6 +405,30 @@ impl TextureSnapshots {
         recordable
     }
 
+    /// Note ranges a compare proved changed, for the rebuild
+    /// that follows: see [`Self::compare_changed`].
+    pub(super) fn note_compare_changed(&mut self, ranges: &[(u32, usize)]) {
+        self.compare_changed.extend(ranges.iter().copied());
+    }
+
+    /// Drop notes the rebuild did not consume.
+    pub(super) fn clear_compare_changed(&mut self, ranges: &[(u32, usize)]) {
+        for range in ranges {
+            self.compare_changed.remove(range);
+        }
+    }
+
+    /// Whether a noted changed range is one this decode is a
+    /// function of, so no scene or stamp shortcut may answer
+    /// for it ahead of the re-read.
+    fn decoded_compare_changed(&self, e: &DecodedEntry) -> bool {
+        !self.compare_changed.is_empty()
+            && (e.snap.is_some_and(|s| self.compare_changed.contains(&s))
+                || e.palette
+                    .as_ref()
+                    .is_some_and(|p| self.compare_changed.contains(&p.snap)))
+    }
+
     /// The current bytes of the texture of `len` bytes at guest address `addr`,
     /// reusing the retained snapshot when guest memory still holds the same bytes.
     pub(super) fn get_or_read(&mut self, ctx: &GuestCtx, addr: u32, len: usize) -> Arc<[u8]> {
@@ -425,6 +458,30 @@ impl TextureSnapshots {
         // needs `&mut self` (it keeps a scratch buffer and re-stamps), and an `Arc` clone is a
         // refcount where holding the borrow is a restructuring of everything under it.
         let existing = self.entries.get(&(addr, len)).cloned();
+        // A compare already proved this range changed against
+        // the resident buffer: re-read it whole, with no
+        // second compare of bytes already decided. The copy
+        // is the one a changed exit owed anyway; what goes
+        // is the memcmp in front of it. Consumed here even
+        // where a scene shortcut would have answered, so a
+        // stale checked mark cannot serve the held bytes
+        // over the verdict.
+        if existing.is_some() && self.compare_changed.remove(&(addr, len)) {
+            self.checked_this_scene.insert((addr, len));
+            self.mutable.insert((addr, len));
+            self.arm_range(ctx, addr, len);
+            let bytes = ctx.read_bytes_arc(addr, len);
+            note_tex_exit(
+                &TEX_COMPARE_CHANGED,
+                Some((&TEX_COMPARE_CHANGED_BYTES, len as u64)),
+            );
+            crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
+            self.insert_inner(addr, len, bytes.clone(), None);
+            if Self::stamp_recordable(ctx, addr, len, activity) {
+                self.restamp(ctx, addr, len);
+            }
+            return bytes;
+        }
         if let Some(p) = existing {
             let p = &p;
             retained = Some(p.clone());
@@ -3734,8 +3791,12 @@ impl TextureSnapshots {
         // ~1,150 times a frame on a race.
         let (snap, degraded, stamp, mut used_frame, mut palette) = match self.decoded.get(&key) {
             None => return None,
-            Some(e) if e.valid_scene == self.scene_seq && !self.parallel_resumes_live => {
-                return Some(e.res.clone())
+            Some(e)
+                if e.valid_scene == self.scene_seq
+                    && !self.parallel_resumes_live
+                    && !self.decoded_compare_changed(e) =>
+            {
+                return Some(e.res.clone());
             }
             Some(e) => (e.snap, e.degraded, e.stamp, e.used_frame, e.palette.clone()),
         };
@@ -3747,7 +3808,13 @@ impl TextureSnapshots {
             .get(&key)
             .and_then(|e| e.res.as_ref().ok())
             .map(|t| t.pixels.clone());
+        let noted_changed = !self.compare_changed.is_empty()
+            && (snap.is_some_and(|s| self.compare_changed.contains(&s))
+                || palette
+                    .as_ref()
+                    .is_some_and(|p| self.compare_changed.contains(&p.snap)));
         if !degraded
+            && !noted_changed
             && let Some(snap) = snap
             && let Some(held) = &held_pixels
             && let Some(stamp) = self.prove_inputs_clean(

@@ -134,6 +134,10 @@ pub struct SettleStats {
     /// which the settle was paying for.
     pub(super) miss_proved: std::sync::atomic::AtomicU64,
     pub(super) miss_rebuilt: std::sync::atomic::AtomicU64,
+    /// Rebuilds whose changed verdict the prover's compare
+    /// carried into `finish_miss`, skipping the guest ladder
+    /// and its second compare of the decided range.
+    pub(super) miss_changed: std::sync::atomic::AtomicU64,
     pub(super) miss_ladder_us: std::sync::atomic::AtomicU64,
     pub(super) miss_build_us: std::sync::atomic::AtomicU64,
     /// The slowest single settle, the host-lock hold proxy.
@@ -187,6 +191,7 @@ pub struct SettleStatsSnapshot {
     pub miss_us: u64,
     pub miss_proved: u64,
     pub miss_rebuilt: u64,
+    pub miss_changed: u64,
     pub miss_ladder_us: u64,
     pub miss_build_us: u64,
     pub max_us: u64,
@@ -220,6 +225,7 @@ impl SettleStats {
             miss_us: self.miss_us.load(Relaxed),
             miss_proved: self.miss_proved.load(Relaxed),
             miss_rebuilt: self.miss_rebuilt.load(Relaxed),
+            miss_changed: self.miss_changed.load(Relaxed),
             miss_ladder_us: self.miss_ladder_us.load(Relaxed),
             miss_build_us: self.miss_build_us.load(Relaxed),
             max_us: self.max_us.load(Relaxed),
@@ -253,7 +259,7 @@ impl SettleStatsSnapshot {
             }
         };
         format!(
-            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms geometry-sync-waits {} geometry-sync-wait {:.2}ms/wait compare-hits {:.1}/settle compare-declines {:.1}/settle stamp-forced {} compare {:.2}ms/settle | stamp hits {} misses {} backpressure {} failed {}",
+            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) changed {:.1}/settle dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms geometry-sync-waits {} geometry-sync-wait {:.2}ms/wait compare-hits {:.1}/settle compare-declines {:.1}/settle stamp-forced {} compare {:.2}ms/settle | stamp hits {} misses {} backpressure {} failed {}",
             self.settles,
             if self.settles == 0 {
                 0.0
@@ -287,6 +293,11 @@ impl SettleStatsSnapshot {
                 self.miss_rebuilt as f64 / self.settles as f64
             },
             per(self.miss_build_us),
+            if self.settles == 0 {
+                0.0
+            } else {
+                self.miss_changed as f64 / self.settles as f64
+            },
             if self.settles == 0 {
                 0.0
             } else {
@@ -380,6 +391,9 @@ pub struct StampStats {
     pub(super) compare_hits: std::sync::atomic::AtomicU64,
     pub(super) compare_dedup: std::sync::atomic::AtomicU64,
     pub(super) compare_declines: std::sync::atomic::AtomicU64,
+    /// Declines the compare decided by differing bytes, whose
+    /// changed range rides the miss to the apply rebuild.
+    pub(super) compare_changed: std::sync::atomic::AtomicU64,
     pub(super) compare_no_lent: std::sync::atomic::AtomicU64,
     pub(super) compare_bytes: std::sync::atomic::AtomicU64,
     pub(super) compare_us: std::sync::atomic::AtomicU64,
@@ -408,6 +422,7 @@ pub struct StampStatsSnapshot {
     pub compare_hits: u64,
     pub compare_dedup: u64,
     pub compare_declines: u64,
+    pub compare_changed: u64,
     pub compare_no_lent: u64,
     pub compare_bytes: u64,
     pub compare_us: u64,
@@ -437,6 +452,7 @@ impl StampStats {
             compare_hits: self.compare_hits.load(Relaxed),
             compare_dedup: self.compare_dedup.load(Relaxed),
             compare_declines: self.compare_declines.load(Relaxed),
+            compare_changed: self.compare_changed.load(Relaxed),
             compare_no_lent: self.compare_no_lent.load(Relaxed),
             compare_bytes: self.compare_bytes.load(Relaxed),
             compare_us: self.compare_us.load(Relaxed),
@@ -478,7 +494,7 @@ impl StampStatsSnapshot {
     pub fn report(&self) -> String {
         let tex = tex_read_stats();
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-declines {} compare-no-lent {} compare-bytes {} compare-us {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} stamp-record-declined {}/{}",
+            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
             self.queued,
             self.applied,
             self.hits,
@@ -499,6 +515,7 @@ impl StampStatsSnapshot {
             self.compare_hits,
             self.compare_dedup,
             self.compare_declines,
+            self.compare_changed,
             self.compare_no_lent,
             self.compare_bytes,
             self.compare_us,
@@ -520,6 +537,8 @@ impl StampStatsSnapshot {
             tex.unlent_unchanged,
             tex.unlent_unchanged_bytes,
             tex.fresh,
+            tex.compare_changed,
+            tex.compare_changed_bytes,
             tex.stamp_record_declined,
             tex.stamp_record_calls
         )
@@ -1227,7 +1246,7 @@ pub(super) fn prove_scene_draws<'a>(
                 let key = fold_set_key(t.fheader as u64, &binds);
                 match validate(snaps, key, t.fheader as u64, &binds) {
                     Some(list) => TexSet::Hit(list),
-                    None => TexSet::Miss(key, binds.into()),
+                    None => TexSet::miss(key, binds.into()),
                 }
             }
         };
@@ -1238,7 +1257,7 @@ pub(super) fn prove_scene_draws<'a>(
                 let key = fold_set_key(VERTEX_STAGE_TAG, binds);
                 let set = match validate(snaps, key, VERTEX_STAGE_TAG, binds) {
                     Some(list) => TexSet::Hit(list),
-                    None => TexSet::Miss(key, binds.clone()),
+                    None => TexSet::miss(key, binds.clone()),
                 };
                 *prev_vert = Some((*generation, set.clone()));
                 set
@@ -1321,6 +1340,8 @@ pub(super) fn prove_stamp_job(
 /// against the exact bindings before a repeat set takes it.
 enum CompareOutcome {
     Hit(Arc<[crate::capture::BoundTexture]>, u32),
+    /// Bytes differ: the changed snapshot range.
+    Changed(Arc<[(u32, usize)]>),
     Declined,
 }
 
@@ -1456,7 +1477,7 @@ fn compare_convert(
     tag: u64,
     set: TexSet,
 ) -> TexSet {
-    let TexSet::Miss(key, binds) = set else {
+    let TexSet::Miss(key, binds, _) = set else {
         return set;
     };
     if let Some(outcome) = dedup
@@ -1472,7 +1493,8 @@ fn compare_convert(
                 StampStats::note(&stats.compare_dedup);
                 TexSet::Hit(list.clone())
             }
-            CompareOutcome::Declined => TexSet::Miss(key, binds),
+            CompareOutcome::Changed(changed) => TexSet::Miss(key, binds, changed.clone()),
+            CompareOutcome::Declined => TexSet::miss(key, binds),
         };
     }
     let remember = |dedup: &mut FxHashMap<_, Vec<_>>, outcome: CompareOutcome| {
@@ -1484,7 +1506,7 @@ fn compare_convert(
     let Some((mem, base)) = lent.filter(|(_, base)| *base == stamp_base) else {
         StampStats::note(&stats.compare_no_lent);
         remember(dedup, CompareOutcome::Declined);
-        return TexSet::Miss(key, binds);
+        return TexSet::miss(key, binds);
     };
     let started = std::time::Instant::now();
     let plan = {
@@ -1493,32 +1515,55 @@ fn compare_convert(
         s.set_compare_plan(key, tag, &binds)
     };
     let proven = plan.and_then(|plan| {
-        let recordable = compare_ranges(mem, base, &plan.ranges, stats, scratch)?;
+        let recordable = match compare_ranges(mem, base, &plan.ranges, stats, scratch) {
+            CompareRanges::Equal(recordable) => recordable,
+            CompareRanges::Changed(addr, len) => {
+                return Some(Err(Arc::<[(u32, usize)]>::from([(addr, len)])));
+            }
+            CompareRanges::Declined => return None,
+        };
         let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
         crate::perf::snaps_taken(crate::site!());
         s.set_compare_verify(key, tag, &binds, &plan, recordable)
-            .map(|list| (list, plan.null_drops))
+            .map(|list| Ok((list, plan.null_drops)))
     });
     StampStats::note_by(&stats.compare_us, started.elapsed().as_micros() as u64);
     match proven {
-        Some((list, null_drops)) => {
+        Some(Ok((list, null_drops))) => {
             StampStats::note(&stats.compare_hits);
             remember(dedup, CompareOutcome::Hit(list.clone(), null_drops));
             TexSet::Hit(list)
         }
+        Some(Err(changed)) => {
+            StampStats::note(&stats.compare_declines);
+            StampStats::note(&stats.compare_changed);
+            remember(dedup, CompareOutcome::Changed(changed.clone()));
+            TexSet::Miss(key, binds, changed)
+        }
         None => {
             StampStats::note(&stats.compare_declines);
             remember(dedup, CompareOutcome::Declined);
-            TexSet::Miss(key, binds)
+            TexSet::miss(key, binds)
         }
     }
 }
 
+/// One compare over a plan's ranges.
+enum CompareRanges {
+    /// Every range equal; carries whether a stamp may be
+    /// recorded for the bytes read.
+    Equal(bool),
+    /// Live bytes differ from the held buffer of this
+    /// snapshot range: the verdict the apply rebuild takes
+    /// instead of comparing the range a second time.
+    Changed(u32, usize),
+    /// An unmapped range: no verdict either way.
+    Declined,
+}
+
 /// Live guest bytes against each held buffer, dirty runs
-/// only where the plan's recorded stamp names them. `None`
-/// on any difference or unmapped range; a run the map will
-/// not answer for compares whole instead. `Some` carries
-/// whether a stamp may be recorded for the bytes read.
+/// only where the plan's recorded stamp names them. A run
+/// the map will not answer for compares whole instead.
 ///
 /// Every range is armed with `protect_range` before any of
 /// them is compared, whole range and not only its dirty
@@ -1549,7 +1594,7 @@ fn compare_ranges(
     ranges: &[super::snapshots::CompareRange],
     stats: &StampStats,
     scratch: &mut Vec<u8>,
-) -> Option<bool> {
+) -> CompareRanges {
     let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
     let offset = |range: &super::snapshots::CompareRange| {
         range
@@ -1566,7 +1611,9 @@ fn compare_ranges(
     // of a declined plan would still be safe but is work
     // no proof asked for.
     for range in ranges {
-        offset(range)?;
+        if offset(range).is_none() {
+            return CompareRanges::Declined;
+        }
     }
     for range in ranges {
         let off = offset(range).expect("validated above");
@@ -1609,13 +1656,13 @@ fn compare_ranges(
                     }
                 };
                 if !equal {
-                    return None;
+                    return CompareRanges::Changed(range.addr, range.held.len());
                 }
                 at += n;
             }
         }
     }
-    Some(
+    CompareRanges::Equal(
         mem.dirty_epoch().is_some()
             && ranges.iter().zip(&activity).all(|(range, before)| {
                 before.quiescent()
@@ -2252,7 +2299,17 @@ pub(super) struct DeferredTextures {
 #[derive(Clone)]
 pub(super) enum TexSet {
     Hit(Arc<[crate::capture::BoundTexture]>),
-    Miss(u64, Arc<[TextureBinding]>),
+    /// Key, bindings, and the snapshot ranges the prover's
+    /// compare proved changed - empty where no compare
+    /// decided, so the guest ladder still decides those.
+    Miss(u64, Arc<[TextureBinding]>, Arc<[(u32, usize)]>),
+}
+
+impl TexSet {
+    /// A miss no compare decided.
+    pub(super) fn miss(key: u64, binds: Arc<[TextureBinding]>) -> Self {
+        TexSet::Miss(key, binds, Arc::from([]))
+    }
 }
 
 /// One draw's resolved textures - see [`DeferredTextures`].

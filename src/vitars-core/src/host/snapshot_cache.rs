@@ -195,6 +195,11 @@ pub(super) struct TextureSnapshots {
     /// compared once, not fifty times. The cache's claim is "these bytes are
     /// unchanged since the last frame", and once per scene is what tests it.
     pub(super) checked_this_scene: FxHashSet<(u32, usize)>,
+    /// Snapshot ranges a compare proved changed, noted for
+    /// one rebuild: `get_or_read` re-reads a noted range
+    /// without comparing it again, and the note is consumed
+    /// there or cleared by the rebuild that noted it.
+    pub(super) compare_changed: FxHashSet<(u32, usize)>,
     /// Guest threads are resumed in parallel right now, so a peer
     /// may store into a texture between two draws of one scene -
     /// or during the host call serving one. The scene-scoped

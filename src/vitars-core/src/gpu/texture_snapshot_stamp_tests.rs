@@ -3198,7 +3198,7 @@ fn delayed_apply_beside_open_scene_leaves_no_live_marks() {
         }))],
     );
     job.out = vec![Some(ResolvedTextures {
-        frag: TexSet::Miss(key, Arc::from([binding])),
+        frag: TexSet::miss(key, Arc::from([binding])),
         vert: None,
         fheader: 9,
         albedo: None,
@@ -3230,7 +3230,7 @@ fn delayed_apply_beside_open_scene_leaves_no_live_marks() {
                 st.finish_textures(
                     &ctx,
                     ResolvedTextures {
-                        frag: TexSet::Miss(key, Arc::from([binding])),
+                        frag: TexSet::miss(key, Arc::from([binding])),
                         vert: None,
                         fheader: 9,
                         albedo: None,
@@ -3300,7 +3300,7 @@ fn inline_settle_beside_open_scene_leaves_no_live_marks() {
                 st.finish_textures(
                     &ctx,
                     ResolvedTextures {
-                        frag: TexSet::Miss(key, Arc::from([binding])),
+                        frag: TexSet::miss(key, Arc::from([binding])),
                         vert: None,
                         fheader: 9,
                         albedo: None,
@@ -4322,7 +4322,7 @@ fn a_peer_store_between_repeat_misses_is_seen_while_parallel_resumes_are_live() 
         .set_parallel_resumes_live(true);
     let key = fold_set_key(9, std::slice::from_ref(&binding));
     let miss = || ResolvedTextures {
-        frag: TexSet::Miss(key, Arc::from([binding])),
+        frag: TexSet::miss(key, Arc::from([binding])),
         vert: None,
         fheader: 9,
         albedo: None,
@@ -4579,7 +4579,7 @@ fn a_write_after_a_recorded_compare_hit_misses_and_rebuilds() {
         st.finish_textures(
             &ctx,
             ResolvedTextures {
-                frag: TexSet::Miss(key, Arc::from([binding])),
+                frag: TexSet::miss(key, Arc::from([binding])),
                 vert: None,
                 fheader: 9,
                 albedo: None,
@@ -4632,6 +4632,102 @@ fn compare_declines_changed_bytes_and_keeps_the_entry() {
     );
 }
 
+/// The compare's changed verdict rides the miss into
+/// `finish_miss`: the guest ladder is skipped and the build
+/// re-reads the changed range without comparing it a second
+/// time on the guest thread, where the ladder-plus-build
+/// path compared the same dirty page the prover had
+/// already decided.
+#[test]
+fn compare_changed_verdict_skips_the_guest_compare() {
+    use super::state_resolve::FinishMemo;
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    mem.guest_store(8 * PAGE, 9);
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(1, vec![deferred_tex(&binding, true)]);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    let s = stats.snapshot();
+    assert_eq!((s.compare_declines, s.compare_changed), (1, 1));
+    let resolved = job
+        .out
+        .into_iter()
+        .next()
+        .flatten()
+        .expect("one resolved draw");
+    match &resolved.frag {
+        TexSet::Miss(_, _, changed) => assert_eq!(
+            &**changed,
+            &[(binding.addr, 2 * PAGE)],
+            "the changed range rides the miss"
+        ),
+        TexSet::Hit(_) => panic!("changed bytes must miss"),
+    }
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let (live, _) = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.finish_textures(&ctx, resolved, &mut FinishMemo::default())
+    };
+    assert!(!Arc::ptr_eq(&live, &list), "the set rebuilds");
+    assert!(live[0].pixels.contains(&9), "over the new byte");
+    let settle = st.async_resolve.settle_stats();
+    assert_eq!(
+        (settle.miss_changed, settle.miss_rebuilt, settle.miss_proved),
+        (1, 1, 0)
+    );
+}
+
+/// A noted changed range re-reads with one borrow - the
+/// copy - where the same range unnoted borrows twice: once
+/// to compare whole, once to copy the change it found.
+#[test]
+fn a_noted_changed_range_rereads_without_the_whole_compare() {
+    let c = Counters::default();
+    let len = 3 * PAGE;
+    let mut mem = StampedMemory::new(16 * PAGE, c.clone());
+    for (i, b) in mem.bytes.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    for addr in [0u32, (4 * PAGE) as u32] {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        std::hint::black_box(snaps.get_or_read(&ctx, addr, len));
+    }
+    snaps.begin_scene();
+    snaps.end_scene_for_test();
+    // No recorded stamp: the dirty-run path cannot answer,
+    // so an unnoted re-read pays the whole compare.
+    snaps.stamps.clear();
+    mem.guest_store(7, 0xAB);
+    mem.guest_store(4 * PAGE + 7, 0xCD);
+    snaps.note_compare_changed(&[(0, len)]);
+    let borrows = c.borrows.get();
+    let noted = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.get_or_read(&ctx, 0, len)
+    };
+    assert_eq!(noted[7], 0xAB);
+    assert_eq!(c.borrows.get() - borrows, 1, "copy only, no compare");
+    assert!(snaps.compare_changed.is_empty(), "the note is consumed");
+    let borrows = c.borrows.get();
+    let unnoted = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.get_or_read(&ctx, (4 * PAGE) as u32, len)
+    };
+    assert_eq!(unnoted[7], 0xCD);
+    assert_eq!(c.borrows.get() - borrows, 2, "compare, then copy");
+}
+
 /// A guest write after the worker's compare proof is seen by
 /// the live scene's next draw: the proof claimed no scene
 /// mark, so the draw re-proves over the new bytes and
@@ -4665,7 +4761,7 @@ fn a_write_after_compare_proof_is_seen_by_the_live_scene() {
         st.finish_textures(
             &ctx,
             ResolvedTextures {
-                frag: TexSet::Miss(key, Arc::from([binding])),
+                frag: TexSet::miss(key, Arc::from([binding])),
                 vert: None,
                 fheader: 9,
                 albedo: None,
@@ -6182,6 +6278,57 @@ fn authored_picture_bench() {
     eprintln!(
         "authored bench {rounds} rounds of {len} bytes: author {author:?}, clean proof {clean:?}, dirty compare {dirty:?}"
     );
+}
+
+/// Changed-verdict bench, ignored: one 2 MiB texture the
+/// guest rewrote, differing only at the last byte, re-read
+/// with and without the compare's changed verdict noted.
+/// Without it the guest thread compares the dirty bytes a
+/// second time before the copy it owes either way; with it
+/// only the copy remains. Synthetic and local - it prices
+/// the removed memcmp, not a phone frame. Run with
+/// `--ignored --nocapture`, release for the numbers.
+#[test]
+#[ignore]
+fn compare_changed_bench() {
+    let len = 2 * 1024 * 1024;
+    let rounds = 60;
+    for (name, dirty_every) in [("whole-dirty", 1usize), ("half-dirty", 2usize)] {
+        for noted in [false, true] {
+            let c = Counters::default();
+            let mut mem = StampedMemory::new(len + PAGE, c);
+            for (i, b) in mem.bytes.iter_mut().enumerate() {
+                *b = (i % 251) as u8;
+            }
+            let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+            let mut snaps = TextureSnapshots::new();
+            {
+                let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+                std::hint::black_box(snaps.get_or_read(&ctx, 0, len));
+            }
+            let mut total = std::time::Duration::ZERO;
+            for round in 0..rounds {
+                snaps.begin_scene();
+                snaps.end_scene_for_test();
+                for page in (0..len / PAGE).step_by(dirty_every) {
+                    let same = mem.bytes[page * PAGE];
+                    mem.guest_store(page * PAGE, same);
+                }
+                mem.guest_store(len - 1, round as u8);
+                if noted {
+                    snaps.note_compare_changed(&[(0, len)]);
+                }
+                let started = std::time::Instant::now();
+                let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+                std::hint::black_box(snaps.get_or_read(&ctx, 0, len));
+                total += started.elapsed();
+            }
+            eprintln!(
+                "compare-changed bench {name} noted={noted}: {rounds} rounds of {len} bytes in {total:?} ({:.1} us/round)",
+                total.as_micros() as f64 / rounds as f64
+            );
+        }
+    }
 }
 
 /// A peer core storing into a texture between two draws of

@@ -851,42 +851,69 @@ impl VitaState {
     ) {
         let frag = match t.frag {
             TexSet::Hit(list) => list,
-            TexSet::Miss(key, binds) => {
+            TexSet::Miss(key, binds, changed) => {
                 let albedo = t.albedo;
-                self.finish_miss(ctx, key, t.fheader as u64, albedo, binds, memo, |st, binds| {
-                    let _m = crate::perf::scope(crate::perf::Phase::DrawTexFragMiss);
-                    let mut textures = st.snapshot_bound_textures(ctx, binds);
-                    // The albedo reorder `draw_textures_now` applies before it stores a set.
-                    if let Some(pos) = textures
-                        .iter()
-                        .position(|t| t.height > 1 && t.faces <= 1)
-                        .filter(|&p| p > 0)
-                    {
-                        textures[..=pos].rotate_right(1);
-                    }
-                    if let Some(unit) = albedo
-                        && let Some(pos) = textures.iter().position(|t| t.unit == unit)
-                    {
-                        textures[..=pos].rotate_right(1);
-                    }
-                    textures.into()
-                })
+                self.finish_miss(
+                    ctx,
+                    key,
+                    t.fheader as u64,
+                    albedo,
+                    binds,
+                    &changed,
+                    memo,
+                    |st, binds| {
+                        let _m = crate::perf::scope(crate::perf::Phase::DrawTexFragMiss);
+                        let mut textures = st.snapshot_bound_textures(ctx, binds);
+                        // The albedo reorder `draw_textures_now` applies before it stores a set.
+                        if let Some(pos) = textures
+                            .iter()
+                            .position(|t| t.height > 1 && t.faces <= 1)
+                            .filter(|&p| p > 0)
+                        {
+                            textures[..=pos].rotate_right(1);
+                        }
+                        if let Some(unit) = albedo
+                            && let Some(pos) = textures.iter().position(|t| t.unit == unit)
+                        {
+                            textures[..=pos].rotate_right(1);
+                        }
+                        textures.into()
+                    },
+                )
             }
         };
         let vert = match t.vert {
             None => crate::capture::no_textures(),
             Some(TexSet::Hit(list)) => list,
-            Some(TexSet::Miss(key, binds)) => {
-                self.finish_miss(ctx, key, VERTEX_STAGE_TAG, None, binds, memo, |st, binds| {
-                    st.snapshot_bound_textures(ctx, binds).as_slice().into()
-                })
-            }
+            Some(TexSet::Miss(key, binds, changed)) => self.finish_miss(
+                ctx,
+                key,
+                VERTEX_STAGE_TAG,
+                None,
+                binds,
+                &changed,
+                memo,
+                |st, binds| st.snapshot_bound_textures(ctx, binds).as_slice().into(),
+            ),
         };
         (frag, vert)
     }
 
     /// One stamp miss through the guest ladder, or the same
-    /// miss already finished in this apply batch.
+    /// miss already finished in this apply batch. A miss the
+    /// prover's compare proved changed skips the ladder: its
+    /// verdict already decided the kept list stale, and the
+    /// changed ranges are noted on the snapshot cache so the
+    /// build re-reads them without comparing them again -
+    /// the second compare of the same dirty bytes, on the
+    /// guest thread inside the flip settle, is the cost the
+    /// prover's compare exists to move. The build still reads
+    /// live bytes and `set_insert` still replaces the entry,
+    /// so a range rewritten since the compare - even back to
+    /// the held bytes - answers current, at worst with a
+    /// fresh buffer identity where the ladder would have
+    /// kept the old one.
+    #[allow(clippy::too_many_arguments)]
     fn finish_miss(
         &mut self,
         ctx: &GuestCtx,
@@ -894,6 +921,7 @@ impl VitaState {
         tag: u64,
         albedo: Option<u32>,
         binds: Arc<[TextureBinding]>,
+        changed: &[(u32, usize)],
         memo: &mut FinishMemo,
         build: impl FnOnce(&mut Self, &[TextureBinding]) -> Arc<[crate::capture::BoundTexture]>,
     ) -> Arc<[crate::capture::BoundTexture]> {
@@ -909,10 +937,15 @@ impl VitaState {
             return list.clone();
         }
         let started = std::time::Instant::now();
-        // An earlier miss of this apply may already have built it.
-        let validated = snaps!(self).set_validated(ctx, key, tag, &binds);
-        let ladder_us = started.elapsed().as_micros() as u64;
         let stats = self.async_resolve.settle_stats.clone();
+        // An earlier miss of this apply may already have built it.
+        let validated = if changed.is_empty() {
+            snaps!(self).set_validated(ctx, key, tag, &binds)
+        } else {
+            SettleStats::note(&stats.miss_changed, 1);
+            None
+        };
+        let ladder_us = started.elapsed().as_micros() as u64;
         SettleStats::note(&stats.miss_ladder_us, ladder_us);
         let mut rebuilt = false;
         let list = match validated {
@@ -923,8 +956,16 @@ impl VitaState {
             None => {
                 rebuilt = true;
                 SettleStats::note(&stats.miss_rebuilt, 1);
+                if !changed.is_empty() {
+                    snaps!(self).note_compare_changed(changed);
+                }
                 let set = build(self, &binds);
-                snaps!(self).set_insert(key, tag, &binds, set.clone());
+                let mut snaps = snaps!(self);
+                // A range the build never read (a dropped or
+                // degraded binding) must not force a later
+                // scene's read to skip its compare.
+                snaps.clear_compare_changed(changed);
+                snaps.set_insert(key, tag, &binds, set.clone());
                 set
             }
         };
