@@ -2392,6 +2392,15 @@ impl<H> ThreadHandle for DynarmicThread<H> {
         self.frames.clear();
         self.pending_entries.clear();
     }
+    fn discard(&mut self) {
+        // A panicked resume may have left the backend mid-run:
+        // drop it whole instead of pooling it for the next
+        // thread. `Drop` would pool a backend still held, so
+        // take it out first.
+        drop(self.backend.take());
+        self.frames.clear();
+        self.pending_entries.clear();
+    }
     fn fuel_used(&mut self) -> Option<u64> {
         self.backend.as_ref().map(|b| b.ticks_used_total())
     }

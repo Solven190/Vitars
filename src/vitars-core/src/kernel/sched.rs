@@ -156,6 +156,17 @@ pub trait ThreadHandle {
         self.release();
     }
 
+    /// Drop everything the ENGINE holds for a thread whose
+    /// resume PANICKED, without pooling or resetting any of it
+    /// for reuse: the panic may have left the backend mid-run
+    /// in a state no reset contract covers, and handing it to
+    /// the next thread would run that thread on a corrupt
+    /// engine. The default is a plain terminate, right for an
+    /// engine whose release pools nothing.
+    fn discard(&mut self) {
+        self.terminate();
+    }
+
     /// Total engine FUEL this thread has burned since it started, or `None` from an
     /// engine with no fuel accounting.
     ///
@@ -348,6 +359,9 @@ struct Slot<T> {
     affinity: i32,
     /// The core this slot was last picked on.
     cpu: usize,
+    /// Its last resume panicked: the backend is discarded,
+    /// never released for reuse.
+    panicked: bool,
     state: ThreadState,
     /// Anti-starvation cooldown. Set when this thread was preempted by exhausting a
     /// full quantum WITHOUT ever blocking - i.e. it is CPU-bound (a busy spin), not
@@ -410,6 +424,7 @@ impl<T: ThreadHandle> Slot<T> {
             priority: thread.priority(),
             affinity: 0,
             cpu: 0,
+            panicked: false,
             thread: Some(thread),
             state,
             cooled: false,
@@ -601,7 +616,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             // Where the block IS, told to the host once: everything behind the mirrored slots
             // is shared state the host reads and writes directly - today the kernel mutex
             // table - and it needs the address, not the slot writer.
-            core.host.lock().unwrap().set_mirror_base(base);
+            core.lock_host().set_mirror_base(base);
             // THE BLOCK EXISTING IS NOT EVIDENCE THAT A READ WAS INLINED, and a host
             // with no mirror writer is an ordinary build - a mock in a scheduler test -
             // not the defect this used to guard, so the assertion that every such build
@@ -639,11 +654,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         let mut seen = [false; CAP_SLOTS];
         let mut top = 0usize;
         let mut overflow: Vec<(u32, u32)> = Vec::new();
-        let written = self
-            .host
-            .lock()
-            .unwrap()
-            .refresh_mirror(&mut |slot, value| {
+        let written = self.lock_host().refresh_mirror(&mut |slot, value| {
                 let s = slot as usize;
                 if s < CAP_SLOTS {
                     buf[s * 4..s * 4 + 4].copy_from_slice(&value.to_le_bytes());
@@ -785,6 +796,16 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         &self.host
     }
 
+    /// The host, recovering a poisoned lock: a resume that
+    /// panicked inside a host call held this lock, and the
+    /// coordinator folding its trap must not panic on the
+    /// poison and strand every peer in flight. The state
+    /// behind it may be mid-update, which is why the panic is
+    /// the run's verdict - but collecting the run comes first.
+    fn lock_host(&self) -> std::sync::MutexGuard<'_, H> {
+        self.host.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Run `f` against the host WITH guest memory in hand, between resumes.
     ///
     /// The accessor for anything that has to reach guest-resident state from outside a host
@@ -796,8 +817,9 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         &mut self,
         f: impl FnOnce(&mut H, &mut dyn crate::host_calls::GuestWords) -> R,
     ) -> R {
+        let host = self.host.clone();
         let mut words = EngineWords(&mut self.engine);
-        let mut host = self.host.lock().unwrap();
+        let mut host = host.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut host, &mut words)
     }
 
@@ -833,7 +855,8 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     pub fn census_take(&mut self) -> CensusWindow {
         let mut rows = Vec::new();
         {
-            let host = self.host.lock().unwrap();
+            let host = self.host.clone();
+            let host = host.lock().unwrap_or_else(|e| e.into_inner());
             for slot in self.threads.iter_mut() {
                 if slot.retired_window > 0 || slot.picks_window > 0 {
                     let (name, affinity) = host.thread_identity(slot.thid);
@@ -943,7 +966,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         if self.frames < from || self.frames > to {
             return;
         }
-        let now = self.host.lock().unwrap().clock_us();
+        let now = self.lock_host().clock_us();
         eprintln!("[sched] frame={} us={now} {what}", self.frames);
     }
 
@@ -1346,7 +1369,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 tracing::trace!(target: "vitars::display", frame = self.frames, "frame boundary");
                 {
                     let _f = crate::perf::scope(crate::perf::Phase::FrameBoundary);
-                    self.host.lock().unwrap().on_frame_boundary(self.frames);
+                    self.lock_host().on_frame_boundary(self.frames);
                 }
                 // Let the engine arm anything keyed to a frame (see
                 // [`GuestEngine::on_frame`]); a no-op in an ordinary build.
@@ -1467,9 +1490,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             self.fuel_max = self.fuel_max.max(burned);
         }
         self.arm_total = self.arm_total.saturating_add(retired.unwrap_or(0));
-        self.host
-            .lock()
-            .unwrap()
+        self.lock_host()
             .on_guest_work(runnable, burned, retired);
     }
 
@@ -1583,7 +1604,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 self.threads[idx].thread_mut().release();
                 // Tell the host this thread ended, so any sibling waiting on it can be
                 // woken (the wake is drained right after, by the caller).
-                self.host.lock().unwrap().set_thread_exit(thid, code);
+                self.lock_host().set_thread_exit(thid, code);
                 None
             }
             FiberEnd::ProcessHalt(code) => {
@@ -1603,7 +1624,11 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 // step comes back.
                 for t in self.threads.iter_mut() {
                     if let Some(thread) = t.thread.as_mut() {
-                        thread.release();
+                        if t.panicked {
+                            thread.discard();
+                        } else {
+                            thread.release();
+                        }
                     }
                 }
                 Some(RunReport::Finished(code))
@@ -1617,7 +1642,11 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 // later run call would resume a trapped thread.
                 self.threads[idx].state = ThreadState::Finished(0);
                 self.retire_slot(idx);
-                self.threads[idx].thread_mut().release();
+                if self.threads[idx].panicked {
+                    self.threads[idx].thread_mut().discard();
+                } else {
+                    self.threads[idx].thread_mut().release();
+                }
                 Some(RunReport::Error(format!("thread {thid:#x}: {e}")))
             }
         }
@@ -1665,7 +1694,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             return IdleStep::Done(RunReport::Finished(self.main_exit_code()));
         }
         let (deadline, io_remaining, now) = {
-            let h = self.host.lock().unwrap();
+            let h = self.lock_host();
             (
                 h.earliest_deadline(),
                 h.earliest_io_remaining_us(),
@@ -1696,7 +1725,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // and the game clock can no longer LEAP over a load, because a far-away timeout
         // does not win against a nearer transfer.
         if storage_completes_first(io_remaining, deadline, now)
-            && self.host.lock().unwrap().release_earliest_io()
+            && self.lock_host().release_earliest_io()
         {
             self.drain();
             return IdleStep::Continue;
@@ -1712,7 +1741,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 // only thing that says whether the leap is the cause or a bystander.
                 if let Ok(min) = std::env::var("VITARS_CLOCK_TRACE") {
                     let min: u64 = min.parse().unwrap_or(16_667);
-                    let now = self.host.lock().unwrap().clock_us();
+                    let now = self.lock_host().clock_us();
                     if t.saturating_sub(now) >= min {
                         eprintln!(
                             "CLOCKJUMP +{}us (now {}us, {} blocked)",
@@ -1723,11 +1752,11 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                     }
                 }
                 if self.sched_trace_on() {
-                    let now = self.host.lock().unwrap().clock_us();
+                    let now = self.lock_host().clock_us();
                     self.sched_trace(&format!("IDLE-JUMP to {t} (+{}us)", t.saturating_sub(now)));
                 }
                 {
-                    let mut h = self.host.lock().unwrap();
+                    let mut h = self.lock_host();
                     // The device was reading across this idle interval too. Without this
                     // the storage clock advances only on flips and quanta, so a title
                     // waiting on a load - which is idle by definition - never pays the
@@ -1755,7 +1784,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 // a lost wakeup in this emulator, not a guest deadlock, and calling it a
                 // deadlock has sent several sessions looking at the guest's locking.
                 let (dump, orphans) = {
-                    let h = self.host.lock().unwrap();
+                    let h = self.lock_host();
                     let orphans: Vec<i32> = blocked
                         .iter()
                         .copied()
@@ -1838,7 +1867,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 }
                 // A spawn whose entry was not translated: record it as finished with
                 // code 0 so a later join does not hang.
-                Err(()) => self.host.lock().unwrap().set_thread_exit(sp.thid, 0),
+                Err(()) => self.lock_host().set_thread_exit(sp.thid, 0),
             }
         }
         for thid in wakes {
@@ -1890,7 +1919,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     fn park_for_census(&mut self, idx: usize) {
         if self.block_or_consume_token(idx) {
             let thid = self.threads[idx].thid;
-            let bucket = self.host.lock().unwrap().thread_wait_bucket(thid);
+            let bucket = self.lock_host().thread_wait_bucket(thid);
             self.census_blocks[bucket] += 1;
         } else {
             self.census_blocks[census::BLOCK_TOKEN] += 1;
@@ -1913,7 +1942,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         }
         self.threads[idx].state = ThreadState::Blocked;
         if self.sched_trace_on() {
-            let why = self.host.lock().unwrap().thread_wait_reason(thid);
+            let why = self.lock_host().thread_wait_reason(thid);
             self.sched_trace(&format!("BLOCK t{thid:#x} on {why}"));
         }
         true
@@ -2220,16 +2249,10 @@ where
         // Peers may store beside a draw from here until the loop
         // has collected every resume: the host's scene-scoped
         // snapshot shortcuts are off for exactly that span.
-        self.core
-            .host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.core.lock_host()
             .note_parallel_resumes(true);
         let report = self.run_parallel_loop(max_frames, max_rounds, cores, &interrupt);
-        self.core
-            .host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        self.core.lock_host()
             .note_parallel_resumes(false);
         self.core.parallel = false;
         report
@@ -2305,7 +2328,7 @@ where
                     IdleStep::Continue => continue,
                 }
             }
-            let (core, idx, thread, step) = self
+            let (core, idx, thread, step, panicked) = self
                 .pool
                 .as_ref()
                 .expect("pool stood up above")
@@ -2314,6 +2337,7 @@ where
             free_cores.push(core);
             debug_assert!(self.core.threads[idx].thread.is_none());
             self.core.threads[idx].thread = Some(thread);
+            self.core.threads[idx].panicked = panicked;
             if terminal.is_some() || stopped {
                 // Collecting past the stop: fold for charge and
                 // release, but spawn and wake nothing new - the run
@@ -2360,14 +2384,14 @@ struct ResumeJob<T> {
 struct WorkerPool<T> {
     cores: usize,
     jobs: Vec<std::sync::mpsc::Sender<ResumeJob<T>>>,
-    done: std::sync::mpsc::Receiver<(usize, usize, T, ThreadStep)>,
+    done: std::sync::mpsc::Receiver<(usize, usize, T, ThreadStep, bool)>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl<T: GuestThread + Send + 'static> WorkerPool<T> {
     fn new(cores: usize) -> WorkerPool<T> {
         let (done_tx, done_rx) =
-            std::sync::mpsc::channel::<(usize, usize, T, ThreadStep)>();
+            std::sync::mpsc::channel::<(usize, usize, T, ThreadStep, bool)>();
         let mut jobs = Vec::with_capacity(cores);
         let workers = (0..cores)
             .map(|core| {
@@ -2384,15 +2408,22 @@ impl<T: GuestThread + Send + 'static> WorkerPool<T> {
                     // baton propagates the panic, but here the thread
                     // object has to come back for the table to stay
                     // whole, so the panic becomes the thread's trap.
-                    let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        job.thread.resume()
-                    }))
-                    .unwrap_or_else(|_| {
-                        ThreadStep::Finished(FiberEnd::Error(
-                            "guest thread panicked mid-resume".to_string(),
-                        ))
-                    });
-                    if done.send((core, job.idx, job.thread, step)).is_err() {
+                    let (step, panicked) =
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            job.thread.resume()
+                        })) {
+                            Ok(step) => (step, false),
+                            Err(_) => (
+                                ThreadStep::Finished(FiberEnd::Error(
+                                    "guest thread panicked mid-resume".to_string(),
+                                )),
+                                true,
+                            ),
+                        };
+                    if done
+                        .send((core, job.idx, job.thread, step, panicked))
+                        .is_err()
+                    {
                         return;
                     }
                 })
@@ -2412,7 +2443,7 @@ impl<T: GuestThread + Send + 'static> WorkerPool<T> {
             .expect("worker pool alive while scheduler runs");
     }
 
-    fn collect(&self) -> (usize, usize, T, ThreadStep) {
+    fn collect(&self) -> (usize, usize, T, ThreadStep, bool) {
         self.done
             .recv()
             .expect("a dispatched resume always completes")

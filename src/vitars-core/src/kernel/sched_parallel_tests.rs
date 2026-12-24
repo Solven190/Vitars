@@ -20,6 +20,7 @@ struct ParThread {
     script: VecDeque<Box<dyn FnMut() -> ThreadStep + Send>>,
     resumes: Arc<AtomicU64>,
     released: Arc<AtomicBool>,
+    discarded: Arc<AtomicBool>,
 }
 
 impl ThreadHandle for ParThread {
@@ -31,6 +32,9 @@ impl ThreadHandle for ParThread {
     }
     fn release(&mut self) {
         self.released.store(true, Ordering::SeqCst);
+    }
+    fn discard(&mut self) {
+        self.discarded.store(true, Ordering::SeqCst);
     }
     fn arm_retired(&mut self) -> Option<u64> {
         Some(self.resumes.load(Ordering::SeqCst) * 100)
@@ -61,6 +65,7 @@ fn par_thread(
             script: script.into(),
             resumes: resumes.clone(),
             released: released.clone(),
+            discarded: Arc::new(AtomicBool::new(false)),
         },
         resumes,
         released,
@@ -679,4 +684,48 @@ fn affinity_pins_threads_to_their_core_and_names_it() {
         Some(&0x0001_0000),
         "the pinned thread only ever ran on core 0"
     );
+}
+
+/// A resume that panics while holding the host lock: the
+/// coordinator must recover the poisoned lock, fold the trap
+/// as the verdict, and discard the panicked thread's backend
+/// instead of releasing it for reuse.
+#[test]
+fn a_panicked_resume_recovers_the_host_lock_and_discards_its_backend() {
+    let host = Arc::new(Mutex::new(ParHost::default()));
+    let (main, _, main_released) = par_thread(0x40, 0x40, vec![finish(7)]);
+    let host_in_panic = host.clone();
+    let (worker, _, worker_released) = par_thread(
+        0x41,
+        0x40,
+        vec![Box::new(move || {
+            let _held = host_in_panic.lock().unwrap();
+            panic!("host call panicked mid-resume");
+        })],
+    );
+    let worker_discarded = worker.discarded.clone();
+    let engine = ParEngine {
+        prepared: VecDeque::new(),
+        mirror: None,
+    };
+    let mut sched = Scheduler::new(engine, host.clone(), main);
+    sched.core.live.push(1);
+    sched
+        .core
+        .threads
+        .push(Slot::new(worker, ThreadState::Runnable));
+    let report = sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false);
+    assert!(
+        matches!(report, RunReport::Error(_)),
+        "the panic is the verdict, not a coordinator panic: {report:?}"
+    );
+    assert!(
+        worker_discarded.load(Ordering::SeqCst),
+        "the panicked backend is discarded"
+    );
+    assert!(
+        !worker_released.load(Ordering::SeqCst),
+        "the panicked backend is not released for reuse"
+    );
+    let _ = main_released;
 }
