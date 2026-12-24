@@ -1350,6 +1350,34 @@ fn a_zero_affinity_mask_inherits_the_creators() {
     );
 }
 
+/// The main thread has no create record, so changing ITS affinity
+/// must land in the beside-the-table mask the getter, the
+/// scheduler's placement and mask-0 inheritance all read - the
+/// same main arm `change_thread_priority` already has. Without
+/// it the call answered unknown-thread and a title pinning its
+/// main thread at runtime stayed unpinned under SMP.
+#[test]
+fn the_main_thread_can_change_its_own_affinity() {
+    let mut st = state();
+    st.set_current(MAIN_THID);
+    assert_eq!(st.set_thread_cpu_affinity(0, 0x20000), 0);
+    assert_eq!(st.thread_cpu_affinity(0), 0x20000);
+    assert_eq!(st.thread_affinity(MAIN_THID), Some(0x20000));
+    let child = st.create_thread(0x2000, 0x1000, 0x8e, 0, 0);
+    assert_eq!(
+        st.thread_cpu_affinity(child),
+        0x20000,
+        "mask 0 inherits the mask main just set"
+    );
+    assert_eq!(st.set_thread_cpu_affinity(MAIN_THID, 0x10000), 0);
+    assert_eq!(st.thread_cpu_affinity(MAIN_THID), 0x10000);
+    assert_eq!(
+        st.set_thread_cpu_affinity(0x7777, 0x10000),
+        SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID as i32,
+        "an unknown id still refuses"
+    );
+}
+
 #[test]
 fn join_parks_until_the_target_thread_exits() {
     let mut st = state();

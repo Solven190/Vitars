@@ -764,10 +764,10 @@ impl VitaState {
 
     /// Record a thread's requested CPU affinity mask (`sceKernelChangeThreadCpuAffinityMask`).
     ///
-    /// Stored, not obeyed: this scheduler interleaves guest threads on one baton, so there
-    /// is no per-core placement to honour. What matters is that the getter agrees with the
-    /// setter - a title that sets an affinity and reads it back must not be contradicted.
-    /// The `cpu_affinity` field is the same one `sceKernelCreateThread` fills and
+    /// The parallel scheduler places by this mask at every pick; on the baton it is
+    /// recorded only. Either way the getter must agree with the setter - a title that
+    /// sets an affinity and reads it back must not be contradicted. The `cpu_affinity`
+    /// field is the same one `sceKernelCreateThread` fills and
     /// `sceKernelGetThreadInfo` already reports, so all three now tell one story.
     pub fn set_thread_cpu_affinity(&mut self, thid: i32, mask: i32) -> i32 {
         // 0 addresses the CALLING thread throughout the threadmgr API.
@@ -775,6 +775,12 @@ impl VitaState {
         match self.threads.iter_mut().find(|t| t.uid == target) {
             Some(t) => {
                 t.cpu_affinity = mask;
+                0
+            }
+            // The INITIAL thread has no create record; its mask lives beside the
+            // table, where the getter, placement and mask-0 inheritance read it.
+            None if target == MAIN_THID => {
+                self.main_affinity = mask;
                 0
             }
             None => SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID as i32,
