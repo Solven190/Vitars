@@ -271,14 +271,21 @@ pub(super) fn clamp_indices_into(
     index_u32: bool,
     vertex_count: usize,
 ) -> bool {
-    dst.copy_from_slice(indices);
+    assert_eq!(dst.len(), indices.len());
     let index_bytes = if index_u32 { 4 } else { 2 };
     let mut clamped = false;
-    for chunk in dst.chunks_exact_mut(index_bytes) {
+    // Written from the guest bytes alone, every byte of
+    // `dst` whole: the arena reservation it lands in is
+    // filled in place, with no zero-fill under it and no
+    // read of what it held.
+    for (chunk, guest) in dst
+        .chunks_exact_mut(index_bytes)
+        .zip(indices.chunks_exact(index_bytes))
+    {
         let index = if index_u32 {
-            u32::from_le_bytes(chunk.try_into().expect("four bytes"))
+            u32::from_le_bytes(guest.try_into().expect("four bytes"))
         } else {
-            u16::from_le_bytes(chunk.try_into().expect("two bytes")) as u32
+            u16::from_le_bytes(guest.try_into().expect("two bytes")) as u32
         };
         if index as usize >= vertex_count {
             clamped = true;
@@ -287,7 +294,14 @@ pub(super) fn clamp_indices_into(
             } else {
                 chunk.copy_from_slice(&(vertex_count as u16).to_le_bytes());
             }
+        } else {
+            chunk.copy_from_slice(guest);
         }
+    }
+    let tail = dst.len() % index_bytes;
+    if tail > 0 {
+        let at = dst.len() - tail;
+        dst[at..].copy_from_slice(&indices[at..]);
     }
     clamped
 }
@@ -1204,14 +1218,16 @@ impl GxmSceneRenderer {
                 {
                     *offset
                 } else {
-                    let offset =
-                        planned.arena_reserve(
+                    // SAFETY: the copy writes every
+                    // reserved byte and reads none of it.
+                    let offset = unsafe {
+                        planned.arena_reserve_filled(
                             ArenaFamily::Geometry,
                             packed.len(),
                             packed_stride as usize,
-                        )?;
-                    planned.arena[offset as usize..offset as usize + packed.len()]
-                        .copy_from_slice(&packed);
+                            |dst| dst.copy_from_slice(&packed),
+                        )?
+                    };
                     planned.arena_append_zero(ArenaFamily::Geometry, packed_stride as usize);
                     planned.geometry.insert(
                         (packed.as_ptr() as usize, packed.len()),
@@ -1243,27 +1259,33 @@ impl GxmSceneRenderer {
                     // static enough to hold: build it once
                     // and insert, for the next hit to
                     // promote resident.
-                    let mut built = vec![0u8; packed_len];
-                    repack_vertices_into(
-                        &mut built,
-                        &gxp.vertices,
-                        guest_stride,
-                        &guest_attrs,
-                    );
+                    let mut built: Vec<u8> = Vec::new();
+                    // SAFETY: the repack writes every
+                    // packed byte - a lane a component, the
+                    // fill whole where nothing is bound -
+                    // and reads none of the reservation.
+                    unsafe {
+                        arena_reserve_filled(&mut built, packed_len, 1, |dst| {
+                            repack_vertices_into(dst, &gxp.vertices, guest_stride, &guest_attrs)
+                        })
+                        .expect("packed length priced by the arena budget");
+                    }
                     let (packed, layout) = self.state.vertices.insert_packed(
                         &gxp.vertices,
                         gxp.vertex_stride,
                         layout,
                         built,
                     );
-                    let offset =
-                        planned.arena_reserve(
+                    // SAFETY: the copy writes every
+                    // reserved byte and reads none of it.
+                    let offset = unsafe {
+                        planned.arena_reserve_filled(
                             ArenaFamily::Geometry,
                             packed.len(),
                             packed_stride as usize,
-                        )?;
-                    planned.arena[offset as usize..offset as usize + packed.len()]
-                        .copy_from_slice(&packed);
+                            |dst| dst.copy_from_slice(&packed),
+                        )?
+                    };
                     planned.arena_append_zero(ArenaFamily::Geometry, packed_stride as usize);
                     planned.geometry.insert(
                         (packed.as_ptr() as usize, packed.len()),
@@ -1271,17 +1293,42 @@ impl GxmSceneRenderer {
                     );
                     (None, offset, layout)
                 } else {
-                    let offset = planned.arena_reserve(
-                        ArenaFamily::Geometry,
-                        packed_len + packed_stride as usize,
-                        packed_stride as usize,
-                    )?;
-                    repack_vertices_into(
-                        &mut planned.arena[offset as usize..offset as usize + packed_len],
-                        &gxp.vertices,
-                        guest_stride,
-                        &guest_attrs,
-                    );
+                    // The zero vertex's tail priced with
+                    // the packed bytes, as the one zeroed
+                    // reservation priced them: past the
+                    // planning budget the scene refuses
+                    // whole, tail included.
+                    if planned
+                        .arena
+                        .len()
+                        .next_multiple_of(packed_stride as usize)
+                        + packed_len
+                        + packed_stride as usize
+                        > 512 * 1024 * 1024
+                    {
+                        return refuse(IneligibleReason::ResourceLimit);
+                    }
+                    // SAFETY: as the second sighting's
+                    // build, the repack writes every
+                    // packed byte whole; the zero vertex a
+                    // clamped index fetches appends after
+                    // it, zeroed as before.
+                    let offset = unsafe {
+                        planned.arena_reserve_filled(
+                            ArenaFamily::Geometry,
+                            packed_len,
+                            packed_stride as usize,
+                            |dst| {
+                                repack_vertices_into(
+                                    dst,
+                                    &gxp.vertices,
+                                    guest_stride,
+                                    &guest_attrs,
+                                )
+                            },
+                        )?
+                    };
+                    planned.arena_append_zero(ArenaFamily::Geometry, packed_stride as usize);
                     planned
                         .dynamic_packed
                         .insert(dynamic_key, (gxp.vertices.clone(), offset));
@@ -1346,10 +1393,16 @@ impl GxmSceneRenderer {
                 {
                     *offset
                 } else {
-                    let offset =
-                        planned.arena_reserve(ArenaFamily::Geometry, indices.len(), 4)?;
-                    planned.arena[offset as usize..offset as usize + indices.len()]
-                        .copy_from_slice(&indices);
+                    // SAFETY: the copy writes every
+                    // reserved byte and reads none of it.
+                    let offset = unsafe {
+                        planned.arena_reserve_filled(
+                            ArenaFamily::Geometry,
+                            indices.len(),
+                            4,
+                            |dst| dst.copy_from_slice(&indices),
+                        )?
+                    };
                     planned.geometry.insert(
                         (indices.as_ptr() as usize, indices.len()),
                         (indices.clone(), offset),
@@ -1372,13 +1425,19 @@ impl GxmSceneRenderer {
                         vertex_count,
                     )
                 {
-                    let mut built = vec![0u8; gxp.indices.len()];
-                    let any_clamped = clamp_indices_into(
-                        &mut built,
-                        &gxp.indices,
-                        gxp.index_u32,
-                        vertex_count,
-                    );
+                    let mut built: Vec<u8> = Vec::new();
+                    let mut any_clamped = false;
+                    // SAFETY: the clamp writes every
+                    // index byte whole from the guest
+                    // bytes and reads none of the
+                    // reservation.
+                    unsafe {
+                        arena_reserve_filled(&mut built, gxp.indices.len(), 1, |dst| {
+                            any_clamped =
+                                clamp_indices_into(dst, &gxp.indices, gxp.index_u32, vertex_count)
+                        })
+                        .expect("index length priced by the arena budget");
+                    }
                     let indices = self.state.vertices.insert_clamped(
                         &gxp.indices,
                         gxp.index_u32,
@@ -1386,25 +1445,41 @@ impl GxmSceneRenderer {
                         built,
                         any_clamped,
                     );
-                    let offset =
-                        planned.arena_reserve(ArenaFamily::Geometry, indices.len(), 4)?;
-                    planned.arena[offset as usize..offset as usize + indices.len()]
-                        .copy_from_slice(&indices);
+                    // SAFETY: the copy writes every
+                    // reserved byte and reads none of it.
+                    let offset = unsafe {
+                        planned.arena_reserve_filled(
+                            ArenaFamily::Geometry,
+                            indices.len(),
+                            4,
+                            |dst| dst.copy_from_slice(&indices),
+                        )?
+                    };
                     planned.geometry.insert(
                         (indices.as_ptr() as usize, indices.len()),
                         (indices.clone(), offset),
                     );
                     (None, offset, any_clamped)
                 } else {
-                    let offset =
-                        planned.arena_reserve(ArenaFamily::Geometry, gxp.indices.len(), 4)?;
-                    let any_clamped = clamp_indices_into(
-                        &mut planned.arena
-                            [offset as usize..offset as usize + gxp.indices.len()],
-                        &gxp.indices,
-                        gxp.index_u32,
-                        vertex_count,
-                    );
+                    let mut any_clamped = false;
+                    // SAFETY: as the second sighting's
+                    // build, the clamp writes every index
+                    // byte whole.
+                    let offset = unsafe {
+                        planned.arena_reserve_filled(
+                            ArenaFamily::Geometry,
+                            gxp.indices.len(),
+                            4,
+                            |dst| {
+                                any_clamped = clamp_indices_into(
+                                    dst,
+                                    &gxp.indices,
+                                    gxp.index_u32,
+                                    vertex_count,
+                                )
+                            },
+                        )?
+                    };
                     planned.dynamic_clamped.insert(
                         dynamic_key,
                         (gxp.indices.clone(), offset, any_clamped),
@@ -1699,12 +1774,20 @@ impl GxmSceneRenderer {
                 *offset
             }
             None => {
-                let offset =
-                    planned.arena_reserve(ArenaFamily::Depth, 28 * 4, uniform_align)?;
-                for (index, word) in words.into_iter().enumerate() {
-                    let at = offset as usize + index * 4;
-                    planned.arena[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                }
+                // SAFETY: the twenty-eight words write
+                // every reserved byte whole.
+                let offset = unsafe {
+                    planned.arena_reserve_filled(
+                        ArenaFamily::Depth,
+                        28 * 4,
+                        uniform_align,
+                        |dst| {
+                            for (chunk, word) in dst.chunks_exact_mut(4).zip(words) {
+                                chunk.copy_from_slice(&word.to_le_bytes());
+                            }
+                        },
+                    )?
+                };
                 planned.depth_blocks.insert(depth_key, offset);
                 offset
             }
@@ -2719,20 +2802,28 @@ impl GxmSceneRenderer {
                     let mut planned_patch = Vec::with_capacity(patch.len());
                     for group in patch {
                         let entries_bytes = (group.bytes.len() * 16) as u64;
-                        let entries_offset = planned.arena_reserve(
-                            ArenaFamily::Depth,
-                            entries_bytes as usize,
-                            limits.min_storage_buffer_offset_alignment as usize,
-                        )?;
-                        let entries = &mut planned.arena
-                            [entries_offset as usize..(entries_offset + entries_bytes) as usize];
-                        for (byte, entry) in group.bytes.iter().zip(entries.chunks_exact_mut(16)) {
-                            for (word, value) in
-                                entry.chunks_exact_mut(4).zip([byte.dst, byte.x, byte.y, byte.lane])
-                            {
-                                word.copy_from_slice(&value.to_le_bytes());
-                            }
-                        }
+                        // SAFETY: each entry's four words
+                        // write its sixteen bytes whole,
+                        // every entry of the reservation.
+                        let entries_offset = unsafe {
+                            planned.arena_reserve_filled(
+                                ArenaFamily::Depth,
+                                entries_bytes as usize,
+                                limits.min_storage_buffer_offset_alignment as usize,
+                                |entries| {
+                                    for (byte, entry) in
+                                        group.bytes.iter().zip(entries.chunks_exact_mut(16))
+                                    {
+                                        for (word, value) in entry
+                                            .chunks_exact_mut(4)
+                                            .zip([byte.dst, byte.x, byte.y, byte.lane])
+                                        {
+                                            word.copy_from_slice(&value.to_le_bytes());
+                                        }
+                                    }
+                                },
+                            )?
+                        };
                         planned_patch.push(PlannedPlanePatch {
                             group: group.clone(),
                             pipeline: self.plane_patch(device, group.spec())?,

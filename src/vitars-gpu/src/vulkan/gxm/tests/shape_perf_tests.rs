@@ -883,3 +883,102 @@ fn bench_measured_chain_scene_sets() {
         (renderer.state.resources_created - created_before) / 30,
     );
 }
+
+/// Geometry landing in the arena filled in place, at
+/// every sighting: the first repacks and clamps straight
+/// into its reservation, the second builds the cache's
+/// blob the same way and copies it in, the third copies
+/// the held blob in or promotes it resident. The texels
+/// are the fullscreen red triangle exact at each
+/// sighting, so a reservation byte the fill left
+/// unwritten - a lane, an index, the zero vertex's tail
+/// - would paint from whatever the arena held before.
+/// Hosts without Vulkan skip.
+#[test]
+fn filled_arena_geometry_draws_exact_texels_at_every_sighting() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // One allocation pair named by every round: the
+    // sightings are the cache's, in order.
+    let held = draw([1.0, 0.0, 0.0, 1.0]);
+    for sighting in 0..4 {
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![held.clone()]), clear)
+                .expect("filled geometry scene"),
+        );
+        assert_eq!(
+            pixels,
+            [255, 0, 0, 255].repeat(32),
+            "sighting {sighting} paints the triangle exact"
+        );
+    }
+    let (hits, misses) = renderer.state.vertices.stats();
+    assert!(
+        hits >= 2 && misses >= 2,
+        "sightings walked miss then hit: {hits} hits {misses} misses"
+    );
+}
+
+/// The arena geometry fill the logged chain pays: 296
+/// placements of 12,352 bytes, 3,660 KB a chain, copied
+/// over a zero-fill first as the zeroed reservation
+/// spelled it, then filled in place as it spells now,
+/// alternating rounds in one process so host contention
+/// prices both. Ignored: a bench, run explicitly,
+/// median a chain a spelling; the bytes are asserted
+/// exact a round, so the cheaper spelling is the same
+/// arena.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_arena_geometry_fill() {
+    const PLACEMENTS: usize = 296;
+    const BYTES: usize = 12_352;
+    let source: Vec<u8> = (0..BYTES).map(|at| (at % 251) as u8).collect();
+    let mut arena: Vec<u8> = Vec::with_capacity(PLACEMENTS * BYTES);
+    let mut zeroed_ms = Vec::new();
+    let mut filled_ms = Vec::new();
+    for round in 0..31 {
+        for filled in [false, true] {
+            arena.clear();
+            let started = std::time::Instant::now();
+            for _ in 0..PLACEMENTS {
+                if filled {
+                    // SAFETY: the copy writes every
+                    // reserved byte and reads none of it.
+                    unsafe {
+                        arena_reserve_filled(&mut arena, BYTES, 32, |dst| {
+                            dst.copy_from_slice(&source)
+                        })
+                        .expect("filled placement");
+                    }
+                } else {
+                    let offset = arena_reserve(&mut arena, BYTES, 32).expect("zeroed placement");
+                    arena[offset as usize..offset as usize + BYTES].copy_from_slice(&source);
+                }
+            }
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(arena.len(), PLACEMENTS * BYTES);
+            assert_eq!(&arena[..BYTES], &source[..]);
+            assert_eq!(&arena[arena.len() - BYTES..], &source[..]);
+            if round >= 5 {
+                if filled {
+                    filled_ms.push(elapsed);
+                } else {
+                    zeroed_ms.push(elapsed);
+                }
+            }
+        }
+    }
+    let median = |values: &mut Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        values[values.len() / 2]
+    };
+    eprintln!(
+        "bench arena geometry fill: zeroed median {:.3}ms, filled median {:.3}ms a chain",
+        median(&mut zeroed_ms),
+        median(&mut filled_ms),
+    );
+}

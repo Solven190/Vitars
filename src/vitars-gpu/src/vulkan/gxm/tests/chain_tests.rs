@@ -4188,7 +4188,7 @@ fn geometry_writers_spell_exact_bytes() {
         .iter()
         .flat_map(|index| index.to_le_bytes())
         .collect();
-    let mut dst = vec![0u8; indices.len()];
+    let mut dst = vec![0xffu8; indices.len()];
     assert!(clamp_indices_into(&mut dst, &indices, true, 3));
     let clamped: Vec<u32> = dst
         .chunks_exact(4)
@@ -4199,14 +4199,14 @@ fn geometry_writers_spell_exact_bytes() {
         .iter()
         .flat_map(|index| index.to_le_bytes())
         .collect();
-    let mut dst = vec![0u8; indices.len()];
+    let mut dst = vec![0xffu8; indices.len()];
     assert!(clamp_indices_into(&mut dst, &indices, false, 2));
     let clamped: Vec<u16> = dst
         .chunks_exact(2)
         .map(|index| u16::from_le_bytes(index.try_into().expect("two bytes")))
         .collect();
     assert_eq!(clamped, [0, 1, 2]);
-    let mut dst = vec![0u8; indices.len()];
+    let mut dst = vec![0xffu8; indices.len()];
     assert!(!clamp_indices_into(&mut dst, &indices, false, 8));
     assert_eq!(dst, indices);
 }

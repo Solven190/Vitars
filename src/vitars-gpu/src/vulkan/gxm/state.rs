@@ -4439,6 +4439,37 @@ impl PlannedScene {
         Ok(offset)
     }
 
+    /// Reserve `len` arena bytes for `family` at
+    /// `align`, filled by `fill` in place, counting the
+    /// bytes and the alignment padding before them as
+    /// [`Self::arena_reserve`] counts its zeroed
+    /// reservation: a writer that overwrites every
+    /// reserved byte - packed geometry, clamped indices,
+    /// a depth block - pays no zero-fill pass over bytes
+    /// it is about to replace. The logged chain's arena
+    /// geometry alone runs to megabytes a chain, every
+    /// byte of it copied or repacked over the zeros.
+    ///
+    /// # Safety
+    ///
+    /// `fill` must write every byte of the slice it is
+    /// given and read none of it, as
+    /// [`arena_reserve_filled`] requires.
+    pub(super) unsafe fn arena_reserve_filled(
+        &mut self,
+        family: ArenaFamily,
+        len: usize,
+        align: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> PlanResult<u64> {
+        let before = self.arena.len() as u64;
+        // SAFETY: the caller's contract, forwarded.
+        let offset = unsafe { arena_reserve_filled(&mut self.arena, len, align, fill)? };
+        self.arena_bytes.pad += offset - before;
+        self.arena_bytes.add(family, len as u64);
+        Ok(offset)
+    }
+
     /// Append `len` zeroed arena bytes for `family` with
     /// no alignment gap: the zero vertex after packed
     /// vertices, which must follow them exact.
