@@ -246,7 +246,7 @@ impl SettleStatsSnapshot {
             }
         };
         format!(
-            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms geometry-sync-waits {} geometry-sync-wait {:.2}ms/wait | stamp hits {} misses {} backpressure {} failed {}",
+            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms geometry-sync-waits {} geometry-sync-wait {:.2}ms/wait compare-hits {:.1}/settle compare-declines {:.1}/settle compare {:.2}ms/settle | stamp hits {} misses {} backpressure {} failed {}",
             self.settles,
             if self.settles == 0 {
                 0.0
@@ -309,6 +309,17 @@ impl SettleStatsSnapshot {
             } else {
                 self.geometry_sync_wait_us as f64 / self.geometry_sync_waits as f64 / 1000.0
             },
+            if self.settles == 0 {
+                0.0
+            } else {
+                stamp.compare_hits as f64 / self.settles as f64
+            },
+            if self.settles == 0 {
+                0.0
+            } else {
+                stamp.compare_declines as f64 / self.settles as f64
+            },
+            per(stamp.compare_us),
             stamp.hits,
             stamp.misses,
             stamp.backpressure,
@@ -318,10 +329,13 @@ impl SettleStatsSnapshot {
 }
 
 /// The stamp prover's counters, cumulative for the run. They
-/// are the A/B evidence: hits are sets proven off the guest
-/// thread, misses are sets the guest ladder still decided at
-/// settle, and backpressure is scenes the bounded queue
-/// declined - a run where misses plus backpressure dominate
+/// are the A/B evidence: hits are sets stamps proved off the
+/// guest thread, compare-hits are stamp misses the prover's
+/// byte compare then proved, misses are stamp misses (the
+/// compare declines among them are the sets the guest ladder
+/// still decided at settle), and backpressure is scenes the
+/// bounded queue declined - a run where misses plus
+/// backpressure dominate
 /// is a run the worker is not paying for. The decline
 /// counters split the misses by cause, so a dominant reason
 /// is read off the log rather than inferred from the total;
@@ -347,6 +361,20 @@ pub struct StampStats {
     pub(super) decline_dirty: std::sync::atomic::AtomicU64,
     pub(super) decline_check_mode: std::sync::atomic::AtomicU64,
     pub(super) decline_range: std::sync::atomic::AtomicU64,
+    /// Stamp misses the prover then proved by comparing live
+    /// guest bytes against the held buffers over lent memory,
+    /// repeats of one set a job's dedup answered from the
+    /// first compare, attempts that declined whole to the
+    /// guest ladder, and misses no lent memory was there to
+    /// compare. Bytes and time are the compare's own, so the
+    /// log splits a miss proved off-thread from one the
+    /// settle's ladder still paid for.
+    pub(super) compare_hits: std::sync::atomic::AtomicU64,
+    pub(super) compare_dedup: std::sync::atomic::AtomicU64,
+    pub(super) compare_declines: std::sync::atomic::AtomicU64,
+    pub(super) compare_no_lent: std::sync::atomic::AtomicU64,
+    pub(super) compare_bytes: std::sync::atomic::AtomicU64,
+    pub(super) compare_us: std::sync::atomic::AtomicU64,
 }
 
 /// One read of [`StampStats`].
@@ -369,6 +397,12 @@ pub struct StampStatsSnapshot {
     pub decline_dirty: u64,
     pub decline_check_mode: u64,
     pub decline_range: u64,
+    pub compare_hits: u64,
+    pub compare_dedup: u64,
+    pub compare_declines: u64,
+    pub compare_no_lent: u64,
+    pub compare_bytes: u64,
+    pub compare_us: u64,
 }
 
 impl StampStats {
@@ -392,11 +426,21 @@ impl StampStats {
             decline_dirty: self.decline_dirty.load(Relaxed),
             decline_check_mode: self.decline_check_mode.load(Relaxed),
             decline_range: self.decline_range.load(Relaxed),
+            compare_hits: self.compare_hits.load(Relaxed),
+            compare_dedup: self.compare_dedup.load(Relaxed),
+            compare_declines: self.compare_declines.load(Relaxed),
+            compare_no_lent: self.compare_no_lent.load(Relaxed),
+            compare_bytes: self.compare_bytes.load(Relaxed),
+            compare_us: self.compare_us.load(Relaxed),
         }
     }
 
     pub(super) fn note(counter: &std::sync::atomic::AtomicU64) {
         counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn note_by(counter: &std::sync::atomic::AtomicU64, by: u64) {
+        counter.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Count one miss under its decline reason.
@@ -426,7 +470,7 @@ impl StampStatsSnapshot {
     pub fn report(&self) -> String {
         let tex = tex_read_stats();
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} stamp-record-declined {}/{}",
+            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-declines {} compare-no-lent {} compare-bytes {} compare-us {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} stamp-record-declined {}/{}",
             self.queued,
             self.applied,
             self.hits,
@@ -444,6 +488,12 @@ impl StampStatsSnapshot {
             self.decline_dirty,
             self.decline_check_mode,
             self.decline_range,
+            self.compare_hits,
+            self.compare_dedup,
+            self.compare_declines,
+            self.compare_no_lent,
+            self.compare_bytes,
+            self.compare_us,
             stack_offer_stats().0,
             stack_offer_stats().1,
             memo_sweep_stats().0,
@@ -623,16 +673,17 @@ pub(super) static STAMP_PROVER_ATTACHED: std::sync::atomic::AtomicBool =
 /// yet (see there; the old guest-memory lock cycle is gone,
 /// guest memory being shared and unlocked, and guest bytes
 /// lendable, so locks are no longer the reason). The stamp
-/// prover holds only the snapshot lock (in chunks), takes the
+/// prover holds only the snapshot lock (in chunks, released
+/// for its compare over lent guest memory), takes the
 /// hand-off slot only to pop and post - releasing it before
-/// the snapshot lock - and never waits for guest memory or the
-/// host lock, so no cycle exists for it to close either. The
-/// guest thread keeps `begin_scene` on the shared cache,
-/// because the prover's scene is a deferred one and the
-/// scene-scoped marks are the live scene's (see
-/// `set_validated_stamp_only`); a set stamps cannot prove is a
-/// miss the settle's full ladder decides, exactly as a
-/// resolver miss was.
+/// the snapshot lock - and never waits for the host lock, so
+/// no cycle exists for it to close either. The guest thread
+/// keeps `begin_scene` on the shared cache, because the
+/// prover's scene is a deferred one and the scene-scoped
+/// marks are the live scene's (see
+/// `set_validated_stamp_only`); a set neither stamps nor the
+/// compare can prove is a miss the settle's full ladder
+/// decides, exactly as a resolver miss was.
 pub fn set_stamp_prover_attached(on: bool) {
     STAMP_PROVER_ATTACHED.store(on, std::sync::atomic::Ordering::SeqCst);
 }
@@ -767,9 +818,11 @@ impl ResolverHandles {
 
     /// Prove `job`'s deferred texture sets from stamps alone -
     /// see [`prove_deferred_textures`]. The worker form: holds
-    /// only the snapshot lock, never guest memory.
+    /// only the snapshot lock, never guest memory, so a stamp
+    /// miss declines its compare whole (counted) to the apply
+    /// ladder.
     pub fn prove_textures(&self, stamps: &StampHandle, job: &mut ResolveJob) {
-        prove_deferred_textures(&self.snaps, stamps, job, &self.post.stamp_stats);
+        prove_deferred_textures(&self.snaps, stamps, None, job, &self.post.stamp_stats);
     }
 
     /// The stamp prover's counters so far.
@@ -806,8 +859,21 @@ pub fn run_resolver(h: ResolverHandles, mem: &mut dyn GuestMemory, base: u32) {
     }
 }
 
+/// Reborrow lent guest memory for one proof, so a worker
+/// loop can lend it again to the next job.
+fn lent_reborrow<'a, 'm, 'n>(
+    lent: &'a mut Option<(&'m mut (dyn GuestMemory + 'n), u32)>,
+) -> Option<(&'a mut (dyn GuestMemory + 'n), u32)> {
+    lent.as_mut().map(|(mem, base)| (&mut **mem, *base))
+}
+
 /// THE STAMP PROVER'S LOOP: prove each ended scene's deferred
-/// texture sets from the lent stamp map, off the guest thread.
+/// texture sets from the lent stamp map, off the guest thread,
+/// and - where guest memory is lent beside the map - prove a
+/// stamp miss by comparing live guest bytes against the held
+/// buffers (see [`prove_tex_chunks`]). Without lent memory the
+/// compare declines whole, counted, and the miss is the guest
+/// ladder's exactly as before.
 /// The guest thread queues a scene at `sceGxmEndScene`
 /// ([`VitaState::queue_stamp_job`]) and settles the posted
 /// lists at its flip or sync point, reading the geometry
@@ -815,11 +881,12 @@ pub fn run_resolver(h: ResolverHandles, mem: &mut dyn GuestMemory, base: u32) {
 ///
 /// Lock order is the whole design: the hand-off slot is taken
 /// only to pop a job and to post it back, and is released
-/// before the snapshot lock is taken for the proof; guest
-/// memory and the host lock are never taken at all. A guest
-/// thread holding guest memory -> host -> {slot, snaps} can
-/// therefore queue and settle while this worker proves, and
-/// the worker never waits on anything that thread holds.
+/// before the snapshot lock is taken for the proof; the host
+/// lock is never taken, and lent guest memory is read only
+/// with the snapshot lock released, so the worker never waits
+/// on anything a guest thread holds. A guest thread holding
+/// guest memory -> host -> {slot, snaps} can therefore queue
+/// and settle while this worker proves.
 ///
 /// A panicking proof does not take the worker or the settle
 /// with it: the job is posted back tex-failed and the settle
@@ -827,7 +894,11 @@ pub fn run_resolver(h: ResolverHandles, mem: &mut dyn GuestMemory, base: u32) {
 /// [`AsyncResolve::stop`] is called, posting any queued jobs
 /// back tex-failed first. Blocks; run it on a worker of its
 /// own.
-pub fn run_stamp_prover(h: ResolverHandles, stamps: StampHandle) {
+pub fn run_stamp_prover(
+    h: ResolverHandles,
+    stamps: StampHandle,
+    mut lent: Option<(&mut (dyn GuestMemory + '_), u32)>,
+) {
     loop {
         let job = {
             let mut slot = h.post.slot.lock().unwrap_or_else(|e| e.into_inner());
@@ -855,7 +926,13 @@ pub fn run_stamp_prover(h: ResolverHandles, stamps: StampHandle) {
         // see the lock-order note above.
         let mut job = job;
         let proven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            prove_stamp_job(&h.snaps, &stamps, &mut job, &h.post.stamp_stats);
+            prove_stamp_job(
+                &h.snaps,
+                &stamps,
+                lent_reborrow(&mut lent),
+                &mut job,
+                &h.post.stamp_stats,
+            );
         }));
         if proven.is_err() {
             tracing::warn!(
@@ -946,7 +1023,13 @@ impl FlipResolveJob {
     /// [`compute_flip_resolve_job`]. See
     /// [`prove_deferred_textures`].
     pub fn prove_textures(&mut self, stamps: &StampHandle) {
-        prove_deferred_textures(&self.snaps, stamps, &mut self.job, &self.post.stamp_stats);
+        prove_deferred_textures(
+            &self.snaps,
+            stamps,
+            None,
+            &mut self.job,
+            &self.post.stamp_stats,
+        );
     }
 }
 
@@ -1087,8 +1170,9 @@ pub(super) fn compute_resolve_job_chunked(
 
 /// One scene's deferred texture sets, proven draw by draw through
 /// `validate` - the full ladder over live memory in
-/// [`compute_resolve_job`], stamps alone in
-/// [`prove_deferred_textures`]. `prev`/`prev_vert` carry the
+/// [`compute_resolve_job`], stamps in
+/// [`prove_deferred_textures`] (whose compare pass then
+/// converts a miss the bytes prove). `prev`/`prev_vert` carry the
 /// previous draw's answer across calls, so a caller may chunk a
 /// scene across snapshot-lock holds without changing an answer.
 pub(super) fn prove_scene_draws<'a>(
@@ -1162,14 +1246,17 @@ pub(super) fn prove_scene_draws<'a>(
     tex_out
 }
 
-/// Prove a job's deferred texture sets from STAMPS ALONE, over a
-/// lent map - the half of the resolver that runs off the guest
-/// thread today (see [`StampMap`] and `set_resolver_attached`
-/// for what still bars the rest). Holds only the
-/// snapshot lock, in [`resolve_chunk`] draws at a time so a draw
-/// on the guest thread waits for at most one chunk, and never
-/// waits for guest memory or the host lock: no lock cycle exists
-/// for it to close.
+/// Prove a job's deferred texture sets from stamps over a lent
+/// map, and a stamp miss by byte compare where guest memory is
+/// lent beside it - the half of the resolver that runs off the
+/// guest thread today (see [`StampMap`] and
+/// `set_resolver_attached` for what still bars the rest).
+/// Holds only the snapshot lock, in [`resolve_chunk`] draws at
+/// a time so a draw on the guest thread waits for at most one
+/// chunk, releases it for the compare itself, and never waits
+/// for the host lock: no lock cycle exists for it to close.
+/// `lent` must name the same guest region as `stamps`; a
+/// mismatched base declines the compare whole.
 ///
 /// Fills each scene's `tex_out` as [`compute_resolve_job`]
 /// does - a set stamps cannot prove is a `Miss` for the apply
@@ -1195,6 +1282,7 @@ pub(super) fn prove_scene_draws<'a>(
 pub(super) fn prove_deferred_textures(
     snaps: &std::sync::Mutex<TextureSnapshots>,
     stamps: &StampHandle,
+    mut lent: Option<(&mut (dyn GuestMemory + '_), u32)>,
     job: &mut ResolveJob,
     stats: &StampStats,
 ) {
@@ -1204,7 +1292,7 @@ pub(super) fn prove_deferred_textures(
         }
         let tex: Vec<Option<&DeferredTextures>> =
             rs.geo.iter().map(|g| g.tex.as_deref()).collect();
-        rs.tex_out = prove_tex_chunks(snaps, stamps, &tex, stats);
+        rs.tex_out = prove_tex_chunks(snaps, stamps, lent_reborrow(&mut lent), &tex, stats);
     }
 }
 
@@ -1213,19 +1301,64 @@ pub(super) fn prove_deferred_textures(
 pub(super) fn prove_stamp_job(
     snaps: &std::sync::Mutex<TextureSnapshots>,
     stamps: &StampHandle,
+    lent: Option<(&mut (dyn GuestMemory + '_), u32)>,
     job: &mut StampJob,
     stats: &StampStats,
 ) {
     let tex: Vec<Option<&DeferredTextures>> = job.tex.iter().map(|t| t.as_deref()).collect();
-    job.out = prove_tex_chunks(snaps, stamps, &tex, stats);
+    job.out = prove_tex_chunks(snaps, stamps, lent, &tex, stats);
 }
+
+/// One compare outcome a job's dedup remembers, verified
+/// against the exact bindings before a repeat set takes it.
+enum CompareOutcome {
+    Hit(Arc<[crate::capture::BoundTexture]>, u32),
+    Declined,
+}
+
+/// Bytes compared per chunk of one range. The snapshot lock is
+/// already released for the compare, so the chunk bounds the
+/// scratch a backing that cannot lend its bytes needs, and
+/// the examined-byte count a mismatch is charged.
+const COMPARE_CHUNK_BYTES: usize = 256 * 1024;
 
 /// The chunked stamp proof both job forms share: snapshot
 /// lock held for [`resolve_chunk`] draws at a time, released
-/// between chunks so a guest draw waits for at most one.
+/// between chunks so a guest draw waits for at most one. A
+/// set stamps decline is then compare-proven where guest
+/// memory is lent - the compare the apply ladder's
+/// `finish_miss` would otherwise run on the guest thread,
+/// nested in the flip settle - and declines whole to that
+/// ladder where it is not, or where the bytes differ.
+///
+/// The compare is marks-free: it writes neither `valid_scene`
+/// nor the checked ranges, removes no entry on a mismatch,
+/// and records no stamp, so a guest write after the proof is
+/// seen by the live scene's own draw exactly as after a stamp
+/// hit, and the ladder still decides every rebuild (which
+/// needs the host's recorded formats). It answers the kept
+/// list only where the ladder would have proven it: entry,
+/// bindings and per-binding decodes verified, every
+/// dependency's live bytes equal to the held buffer - dirty
+/// runs only where a recorded stamp names them, the whole
+/// range where none translates. The plan is taken under the
+/// snapshot lock, the bytes compared with it released in
+/// [`COMPARE_CHUNK_BYTES`] chunks, and the entry re-verified
+/// under the lock before the hit is answered, so one large
+/// texture never holds the lock against a guest draw and a
+/// set rebuilt meanwhile declines instead of answering stale.
+///
+/// Safety rests on the stamp proof's own terms, one step
+/// earlier: the scene ended, and no rewrite of its textures
+/// may land before the apply that installs the list - every
+/// sync point that could make a rewrite safe settles first.
+/// A torn read that differs declines; a torn read that
+/// compares equal holds the ended scene's bytes, which is
+/// the list being answered.
 fn prove_tex_chunks(
     snaps: &std::sync::Mutex<TextureSnapshots>,
     stamps: &StampHandle,
+    mut lent: Option<(&mut (dyn GuestMemory + '_), u32)>,
     tex: &[Option<&DeferredTextures>],
     stats: &StampStats,
 ) -> Vec<Option<ResolvedTextures>> {
@@ -1245,7 +1378,188 @@ fn prove_tex_chunks(
             &mut |snaps, key, tag, binds| stamp_validate(snaps, stamps, stats, key, tag, binds),
         ));
     }
+    // The compare pass, in draw order: a span-less draw takes
+    // the previous draw's converted answer, as the stamp pass
+    // cloned its unconverted one, and a repeat set takes the
+    // job dedup's outcome instead of comparing again.
+    let mut dedup: FxHashMap<(u64, u64), Vec<(Arc<[TextureBinding]>, CompareOutcome)>> =
+        FxHashMap::default();
+    let mut scratch: Vec<u8> = Vec::new();
+    let mut prev: Option<TexSet> = None;
+    for (t, out) in tex.iter().zip(tex_out.iter_mut()) {
+        let (Some(t), Some(res)) = (t, out) else {
+            continue;
+        };
+        if t.span.is_none() {
+            if let Some(p) = &prev {
+                res.frag = p.clone();
+            }
+        } else {
+            let frag = std::mem::replace(&mut res.frag, TexSet::Hit(crate::capture::no_textures()));
+            res.frag = compare_convert(
+                snaps,
+                stamps.base(),
+                lent_reborrow(&mut lent),
+                stats,
+                &mut dedup,
+                &mut scratch,
+                t.fheader as u64,
+                frag,
+            );
+        }
+        if let Some(vert) = &mut res.vert {
+            let set = std::mem::replace(vert, TexSet::Hit(crate::capture::no_textures()));
+            *vert = compare_convert(
+                snaps,
+                stamps.base(),
+                lent_reborrow(&mut lent),
+                stats,
+                &mut dedup,
+                &mut scratch,
+                VERTEX_STAGE_TAG,
+                set,
+            );
+        }
+        prev = Some(res.frag.clone());
+    }
     tex_out
+}
+
+/// One stamp miss through the compare, or the same set's
+/// outcome already decided in this job. A hit is the kept
+/// list; anything else is the miss as found, for the apply
+/// ladder. Counted either way, once per distinct set.
+#[allow(clippy::too_many_arguments)]
+fn compare_convert(
+    snaps: &std::sync::Mutex<TextureSnapshots>,
+    stamp_base: u32,
+    lent: Option<(&mut (dyn GuestMemory + '_), u32)>,
+    stats: &StampStats,
+    dedup: &mut FxHashMap<(u64, u64), Vec<(Arc<[TextureBinding]>, CompareOutcome)>>,
+    scratch: &mut Vec<u8>,
+    tag: u64,
+    set: TexSet,
+) -> TexSet {
+    let TexSet::Miss(key, binds) = set else {
+        return set;
+    };
+    if let Some(outcome) = dedup
+        .get(&(key, tag))
+        .and_then(|seen| seen.iter().find(|(held, _)| **held == *binds))
+        .map(|(_, outcome)| outcome)
+    {
+        return match outcome {
+            CompareOutcome::Hit(list, null_drops) => {
+                for _ in 0..*null_drops {
+                    note_texture_drop(0);
+                }
+                StampStats::note(&stats.compare_dedup);
+                TexSet::Hit(list.clone())
+            }
+            CompareOutcome::Declined => TexSet::Miss(key, binds),
+        };
+    }
+    let remember = |dedup: &mut FxHashMap<_, Vec<_>>, outcome: CompareOutcome| {
+        dedup
+            .entry((key, tag))
+            .or_default()
+            .push((binds.clone(), outcome));
+    };
+    let Some((mem, base)) = lent.filter(|(_, base)| *base == stamp_base) else {
+        StampStats::note(&stats.compare_no_lent);
+        remember(dedup, CompareOutcome::Declined);
+        return TexSet::Miss(key, binds);
+    };
+    let started = std::time::Instant::now();
+    let plan = {
+        let s = snaps.lock().unwrap_or_else(|e| e.into_inner());
+        crate::perf::snaps_taken(crate::site!());
+        s.set_compare_plan(key, tag, &binds)
+    };
+    let proven = plan.and_then(|plan| {
+        if !compare_ranges(mem, base, &plan.ranges, stats, scratch) {
+            return None;
+        }
+        let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
+        crate::perf::snaps_taken(crate::site!());
+        s.set_compare_verify(key, tag, &binds, &plan)
+            .map(|list| (list, plan.null_drops))
+    });
+    StampStats::note_by(&stats.compare_us, started.elapsed().as_micros() as u64);
+    match proven {
+        Some((list, null_drops)) => {
+            StampStats::note(&stats.compare_hits);
+            remember(dedup, CompareOutcome::Hit(list.clone(), null_drops));
+            TexSet::Hit(list)
+        }
+        None => {
+            StampStats::note(&stats.compare_declines);
+            remember(dedup, CompareOutcome::Declined);
+            TexSet::Miss(key, binds)
+        }
+    }
+}
+
+/// Live guest bytes against each held buffer, dirty runs
+/// only where the plan's recorded stamp names them. False
+/// on any difference, unmapped range or run the map will
+/// not answer for as a whole-range compare instead.
+fn compare_ranges(
+    mem: &mut (dyn GuestMemory + '_),
+    base: u32,
+    ranges: &[super::snapshots::CompareRange],
+    stats: &StampStats,
+    scratch: &mut Vec<u8>,
+) -> bool {
+    let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for range in ranges {
+        let Some(off) = range
+            .addr
+            .checked_sub(base)
+            .map(|off| off as usize)
+            .filter(|off| {
+                off.checked_add(range.held.len())
+                    .is_some_and(|end| end <= mem.len())
+            })
+        else {
+            return false;
+        };
+        runs.clear();
+        let named = range.recorded.is_some_and(|epoch| {
+            mem.dirty_runs_since(off, range.held.len(), epoch, &mut runs)
+                .is_some()
+                && runs
+                    .iter()
+                    .all(|&(start, end)| start < end && end <= range.held.len())
+        });
+        if !named {
+            runs.clear();
+            runs.push((0, range.held.len()));
+        }
+        for &(start, end) in &runs {
+            let mut at = start;
+            while at < end {
+                let n = (end - at).min(COMPARE_CHUNK_BYTES);
+                StampStats::note_by(&stats.compare_bytes, n as u64);
+                crate::perf::note_bytes(crate::perf::Phase::DrawTextureCompare, n);
+                let held = &range.held[at..at + n];
+                let equal = match mem.borrow(off + at, n) {
+                    Some(live) => live == held,
+                    None => {
+                        scratch.resize(n, 0);
+                        mem.read(off + at, scratch);
+                        scratch.as_slice() == held
+                    }
+                };
+                if !equal {
+                    return false;
+                }
+                at += n;
+            }
+        }
+    }
+    true
 }
 
 /// One set from stamps alone, with the activity decline

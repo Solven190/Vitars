@@ -123,8 +123,9 @@ impl VitaEnv {
 
     /// Handles for a stamp prover worker's [`run_stamp_prover`]:
     /// the same hand-off and snapshot cache, lent with the
-    /// engine's stamp handle. The prover never takes this host
-    /// or guest memory - see [`set_stamp_prover_attached`].
+    /// engine's stamp handle and, where the host lends it,
+    /// guest memory for the compare proof. The prover never
+    /// takes this host - see [`set_stamp_prover_attached`].
     pub fn stamp_prover_handles(&self) -> ResolverHandles {
         self.resolver_handles()
     }

@@ -11,7 +11,7 @@ line of that code's own documentation. A knob read only when a run starts
 (or when its shader or pipeline is built) must be set for the whole run,
 not just the frame you care about.
 
-498 knobs.
+499 knobs.
 
 | knob | read in | what it does |
 |---|---|---|
@@ -451,6 +451,7 @@ not just the frame you care about.
 | `VITARS_STALL_WAKE` | src/vitars-native/tests/retail_boot_probe.rs | - |
 | `VITARS_STALL_WATCHDOG` | src/vitars-native/src/watchdog.rs | The configured stall budget in seconds, from `VITARS_STALL_WATCHDOG`. |
 | `VITARS_STALL_WAVES` | src/vitars-native/tests/retail_boot_probe.rs | - |
+| `VITARS_STAMP_COMPARE` | src/vitars-android/src/lib.rs | `VITARS_STAMP_COMPARE=0` is the compare's own arm back: the prover then proves from stamps alone and every miss is the ladder's, as before the compare. |
 | `VITARS_STAMP_PROVER` | src/vitars-android/src/lib.rs | Spawn the stamp prover for a scheduler about to be installed, unless `VITARS_STAMP_PROVER=0`. |
 | `VITARS_STAMP_VERIFY` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_STAMP_VERIFY=1` - see the check in `TextureSnapshots::get_or_read`. |
 | `VITARS_STRICT_DRAWS` | src/vitars-core/src/gpu/software_rasterizer/builder.rs | `VITARS_STRICT_DRAWS`: turn any dropped draw into a hard failure instead of a report. |

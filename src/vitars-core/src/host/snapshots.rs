@@ -119,6 +119,27 @@ const IDENTITY_STREAM_MISSES: u8 = 8;
 /// a range that stops streaming gets its reclaim back.
 const IDENTITY_STREAM_REPROBE: u8 = 72;
 
+/// One guest range a compare proof checks against the
+/// buffer the kept set holds for it.
+pub(super) struct CompareRange {
+    pub(super) addr: u32,
+    pub(super) held: Arc<[u8]>,
+    /// The recorded stamp translated to the current
+    /// generation, where one translates: only its dirty
+    /// runs need comparing. `None` compares the whole range.
+    pub(super) recorded: Option<u8>,
+}
+
+/// A stamp miss's compare plan, taken under the snapshot
+/// lock and checked with it released.
+pub(super) struct ComparePlan {
+    pub(super) list: Arc<[crate::capture::BoundTexture]>,
+    pub(super) null_drops: u32,
+    pub(super) ranges: Vec<CompareRange>,
+    pub(super) dep_keys: Vec<(u32, [u32; 4])>,
+    pub(super) generation: u64,
+}
+
 /// Why a stamp proof declined, named so the prover's miss
 /// count splits by cause in the log instead of being guessed
 /// at from a total.
@@ -4028,6 +4049,163 @@ impl TextureSnapshots {
             }
         }
         outcome
+    }
+
+    /// The compare plan for a stamp miss - see
+    /// [`super::resolve::prove_tex_chunks`]: the kept list and
+    /// every guest range its dependencies hold, or `None`
+    /// where the apply ladder would not have proven the set
+    /// either (no entry, a fold collision, a per-scene set, a
+    /// decode gone or holding another buffer, a resident
+    /// snapshot holding another buffer, a held buffer shorter
+    /// than its range). Read-only: no scene mark, checked
+    /// range or stamp is written here or in the verify.
+    pub(super) fn set_compare_plan(
+        &self,
+        key: u64,
+        tag: u64,
+        bindings: &[TextureBinding],
+    ) -> Option<ComparePlan> {
+        let (list, null_drops, ranges, dep_keys) = self.compare_shape(key, tag, bindings)?;
+        Some(ComparePlan {
+            list,
+            null_drops,
+            ranges,
+            dep_keys,
+            generation: self.stamp_generation,
+        })
+    }
+
+    /// Re-verify a compare plan after its bytes compared
+    /// equal with the snapshot lock released: the entry, its
+    /// list and every held buffer must still be the ones the
+    /// plan named, in the same stamp generation, or the set
+    /// was rebuilt meanwhile and the miss declines whole.
+    /// Recency only is written, as a stamp hit writes it, and
+    /// the null-handle drop notes are re-issued.
+    pub(super) fn set_compare_verify(
+        &mut self,
+        key: u64,
+        tag: u64,
+        bindings: &[TextureBinding],
+        plan: &ComparePlan,
+    ) -> Option<Arc<[crate::capture::BoundTexture]>> {
+        if plan.generation != self.stamp_generation {
+            return None;
+        }
+        let (list, _, ranges, _) = self.compare_shape(key, tag, bindings)?;
+        if !Arc::ptr_eq(&list, &plan.list)
+            || ranges.len() != plan.ranges.len()
+            || ranges
+                .iter()
+                .zip(&plan.ranges)
+                .any(|(now, then)| now.addr != then.addr || !Arc::ptr_eq(&now.held, &then.held))
+        {
+            return None;
+        }
+        for dep_key in &plan.dep_keys {
+            if let Some(e) = self.decoded.get_mut(dep_key) {
+                e.used_frame = self.frame_seq;
+            }
+        }
+        if let Some(e) = self.snapshot_sets.get_mut(&key) {
+            e.proven_frame = self.frame_seq;
+        }
+        for _ in 0..plan.null_drops {
+            note_texture_drop(0);
+        }
+        Some(list)
+    }
+
+    /// The kept list and compare ranges for `key`, verified
+    /// as the ladder verifies them minus its scene shortcut:
+    /// bindings exact, dependencies present, each decode
+    /// still holding the buffer the list holds. A paletted
+    /// dependency names both its ranges, indices and colour
+    /// table, as its stamp proof does.
+    fn compare_shape(
+        &self,
+        key: u64,
+        tag: u64,
+        bindings: &[TextureBinding],
+    ) -> Option<(
+        Arc<[crate::capture::BoundTexture]>,
+        u32,
+        Vec<CompareRange>,
+        Vec<(u32, [u32; 4])>,
+    )> {
+        let entry = self.snapshot_sets.get(&key)?;
+        if entry.tag != tag
+            || entry.bindings.len() != bindings.len()
+            || !entry
+                .bindings
+                .iter()
+                .zip(bindings)
+                .all(|(&(u, a, w), b)| u == b.unit && a == b.addr && w == b.words)
+        {
+            report_set_key_collision();
+            return None;
+        }
+        let deps = entry.deps.as_ref()?;
+        let mut ranges = Vec::with_capacity(deps.len());
+        let mut dep_keys = Vec::with_capacity(deps.len());
+        for dep in deps {
+            let decoded = self.decoded.get(&dep.key)?;
+            if decoded.degraded
+                || decoded.snap != Some(dep.snap)
+                || !matches!(&decoded.res, Ok(t) if Arc::ptr_eq(&t.pixels, &dep.pixels))
+            {
+                return None;
+            }
+            dep_keys.push(dep.key);
+            match (&dep.palette, &decoded.palette) {
+                (None, None) => {
+                    ranges.push(self.compare_range(dep.snap, &dep.pixels, dep.stamp)?)
+                }
+                (Some(p), Some(d))
+                    if p.snap == d.snap
+                        && Arc::ptr_eq(&p.indices, &d.indices)
+                        && Arc::ptr_eq(&p.palette, &d.palette) =>
+                {
+                    ranges.push(self.compare_range(dep.snap, &p.indices, dep.stamp)?);
+                    ranges.push(self.compare_range(p.snap, &p.palette, p.stamp)?);
+                }
+                _ => return None,
+            }
+        }
+        Some((entry.list.clone(), entry.null_drops, ranges, dep_keys))
+    }
+
+    /// One range of a compare plan. A resident snapshot
+    /// holding a different buffer declines, as the stamp
+    /// proof declines it; an evicted one does not, because
+    /// the held buffer is compared against live bytes either
+    /// way. The recorded stamp is the dependency's translated
+    /// to the current generation, or - where that does not
+    /// translate - the snapshot map's own for a resident
+    /// buffer it certifies.
+    fn compare_range(
+        &self,
+        snap: (u32, usize),
+        held: &Arc<[u8]>,
+        stamp: Option<(u8, u64)>,
+    ) -> Option<CompareRange> {
+        if held.len() != snap.1 {
+            return None;
+        }
+        let resident = match self.entries.get(&snap) {
+            Some(entry) if Arc::ptr_eq(entry, held) => true,
+            Some(_) => return None,
+            None => false,
+        };
+        let recorded = stamp
+            .and_then(|stamp| self.translate_stamp(stamp))
+            .or_else(|| resident.then(|| self.stamps.get(&snap).copied()).flatten());
+        Some(CompareRange {
+            addr: snap.0,
+            held: held.clone(),
+            recorded,
+        })
     }
 
     /// Just the PIXELS of a memoised decode, proven current for this scene.

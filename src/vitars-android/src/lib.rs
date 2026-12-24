@@ -332,7 +332,8 @@ fn guest_worker_id() -> &'static OnceLock<std::thread::ThreadId> {
 }
 
 /// One title's stamp prover worker: proves each ended scene's
-/// deferred texture sets from the engine's dirty stamps, off
+/// deferred texture sets from the engine's dirty stamps - and
+/// a stamp miss by byte compare over lent guest memory - off
 /// the guest thread, while the guest settles geometry itself.
 /// See `vitars_core::host_calls::run_stamp_prover` for the lock
 /// order that makes this safe where the full resolver was not.
@@ -367,11 +368,17 @@ impl StampWorker {
 /// unless `VITARS_STAMP_PROVER=0`. Default on: the split-flag
 /// design is proven by the core tests (queue cap, panic post,
 /// bounded activity retry, slot released before the snapshot
-/// lock, guest `begin_scene` preserved), and a set stamps cannot
-/// prove still falls to the guest ladder at settle. The attach
-/// flag is set only once the worker is up - set before a failed
-/// spawn, it would queue scenes to nobody and hang the settle.
-/// Either way the log names the arm this title ran.
+/// lock, guest `begin_scene` preserved), and a set neither
+/// stamps nor the compare can prove still falls to the guest
+/// ladder at settle. `VITARS_STAMP_COMPARE=0` is the compare's
+/// own arm back: the prover then proves from stamps alone and
+/// every miss is the ladder's, as before the compare. It
+/// follows the prover's default - on where the prover runs -
+/// because the compare is the prover's miss half, not a
+/// separate worker. The attach flag is set only once the
+/// worker is up - set before a failed spawn, it would queue
+/// scenes to nobody and hang the settle. Either way the log
+/// names the arm this title ran.
 fn spawn_stamp_prover(sched: &ThreadedScheduler<VitaEnv>) -> Option<StampWorker> {
     if !vitars_platform::knobs::flag_or("VITARS_STAMP_PROVER", true) {
         tracing::info!(
@@ -383,16 +390,27 @@ fn spawn_stamp_prover(sched: &ThreadedScheduler<VitaEnv>) -> Option<StampWorker>
     let handles = sched.host().stamp_prover_handles();
     let post = handles.post();
     let stamps = sched.stamp_handle();
+    let compare = vitars_platform::knobs::flag_or("VITARS_STAMP_COMPARE", true);
+    let mut lent = compare.then(|| sched.resolver_memory());
     match std::thread::Builder::new()
         .name("vitars-stamp".to_string())
         .stack_size(4 * 1024 * 1024)
-        .spawn(move || vitars_core::host_calls::run_stamp_prover(handles, stamps))
-    {
+        .spawn(move || {
+            vitars_core::host_calls::run_stamp_prover(
+                handles,
+                stamps,
+                lent.as_mut().map(|(mem, base)| {
+                    (mem as &mut dyn vitars_core::host_calls::GuestMemory, *base)
+                }),
+            )
+        }) {
         Ok(join) => {
             vitars_core::host_calls::set_stamp_prover_attached(true);
             tracing::info!(
                 target: "vitars::status",
-                "stamp prover on (VITARS_STAMP_PROVER unset or on); {}",
+                "stamp prover on (VITARS_STAMP_PROVER unset or on), compare offload {} (VITARS_STAMP_COMPARE {}); {}",
+                if compare { "on" } else { "off" },
+                if compare { "unset or on" } else { "=0" },
                 vitars_core::host_calls::deferral_report()
             );
             Some(StampWorker { post, join })
@@ -544,6 +562,13 @@ fn apply_run_knobs(settings: &vitars_frontend::settings::Settings) {
     if !knobs.contains_key("VITARS_STAMP_PROVER") {
         let reset = pipeline_knob_reset(std::env::var("VITARS_STAMP_PROVER").ok());
         apply_knob("VITARS_STAMP_PROVER", &reset);
+    }
+    // Same reset for the compare offload, whose default
+    // follows the prover's: on unless the environment says
+    // otherwise, never a previous title's opt-out.
+    if !knobs.contains_key("VITARS_STAMP_COMPARE") {
+        let reset = pipeline_knob_reset(std::env::var("VITARS_STAMP_COMPARE").ok());
+        apply_knob("VITARS_STAMP_COMPARE", &reset);
     }
     // Same reset for the geometry worker, whose default
     // is off: an unnamed title gets the environment's

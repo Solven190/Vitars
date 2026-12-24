@@ -518,7 +518,10 @@ impl VitaState {
     /// proves it itself instead of idling until the prover
     /// reaches it: the proof is the prover's own
     /// ([`prove_stamp_job`] over the lent stamp map, snapshot
-    /// lock in chunks, slot released first), so the lock
+    /// lock in chunks, slot released first; no lent memory,
+    /// so its compare declines counted and a miss is the
+    /// ladder's - helping must not move the compare back
+    /// onto the guest thread it was offloaded from), so the lock
     /// order is the prover's and no cycle closes - the guest
     /// already takes snaps under the host lock for its
     /// geometry. The prover keeps proving its own scene in
@@ -576,7 +579,13 @@ impl VitaState {
                 let stamps = stamps.as_ref().expect("a steal needs the lent map");
                 let snaps = self.texture_snapshots.clone();
                 let proven = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    prove_stamp_job(&snaps, stamps, &mut job, &self.async_resolve.stamp_stats);
+                    prove_stamp_job(
+                        &snaps,
+                        stamps,
+                        None,
+                        &mut job,
+                        &self.async_resolve.stamp_stats,
+                    );
                 }));
                 if proven.is_err() {
                     tracing::warn!(

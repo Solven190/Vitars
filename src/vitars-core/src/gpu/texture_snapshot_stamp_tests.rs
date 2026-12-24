@@ -2983,7 +2983,13 @@ fn prove_deferred_textures_chunks_without_touching_the_live_scene() {
             tex_out: Vec::new(),
         }],
     };
-    prove_deferred_textures(&snaps, &lent.handle(base), &mut job, &StampStats::default());
+    prove_deferred_textures(
+        &snaps,
+        &lent.handle(base),
+        None,
+        &mut job,
+        &StampStats::default(),
+    );
     let tex_out = &job.scenes[0].tex_out;
     assert_eq!(tex_out.len(), 40, "every draw positional");
     for (i, out) in tex_out.iter().enumerate() {
@@ -3466,13 +3472,22 @@ fn stamp_worker_retries_activity_declines_bounded() {
         }))],
     );
     let stats = StampStats::default();
-    prove_stamp_job(&st.texture_snapshots, &lent.handle(0), &mut job, &stats);
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        None,
+        &mut job,
+        &stats,
+    );
     match job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag) {
         Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, &list)),
         _ => panic!("the third attempt must prove from stamps"),
     }
     let s = stats.snapshot();
-    assert_eq!((s.hits, s.misses, s.activity_declines, s.retries), (1, 0, 2, 2));
+    assert_eq!(
+        (s.hits, s.misses, s.activity_declines, s.retries),
+        (1, 0, 2, 2)
+    );
 
     // Never quiescent: four attempts, then a miss for the ladder.
     lent.complete_on_scan.store(100, Ordering::SeqCst);
@@ -3486,7 +3501,13 @@ fn stamp_worker_retries_activity_declines_bounded() {
             vert: None,
         }))],
     );
-    prove_stamp_job(&st.texture_snapshots, &lent.handle(0), &mut job, &stats);
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        None,
+        &mut job,
+        &stats,
+    );
     assert!(matches!(
         job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag),
         Some(TexSet::Miss(..))
@@ -3538,9 +3559,13 @@ fn end_scene_queues_stamp_job_and_settle_reads_geometry() {
         post: st.async_resolve.clone(),
         snaps: st.texture_snapshots.clone(),
     };
-    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0), None));
     end_scene_with_deferred_draw(&mut st, &binding);
-    assert_eq!(st.async_resolve.stamp_stats().queued, 1, "queued at EndScene");
+    assert_eq!(
+        st.async_resolve.stamp_stats().queued,
+        1,
+        "queued at EndScene"
+    );
     assert!(
         st.pending_geometry[0].1[0].tex.is_none(),
         "texture descriptions moved to the stamp job"
@@ -3579,7 +3604,8 @@ fn flip_queues_tex_free_geometry_to_the_worker() {
         post: st.async_resolve.clone(),
         snaps: st.texture_snapshots.clone(),
     };
-    let stamp_worker = std::thread::spawn(move || run_stamp_prover(stamp_handles, lent.handle(0)));
+    let stamp_worker =
+        std::thread::spawn(move || run_stamp_prover(stamp_handles, lent.handle(0), None));
     let geo_handles = ResolverHandles {
         post: st.async_resolve.clone(),
         snaps: st.texture_snapshots.clone(),
@@ -3778,7 +3804,7 @@ fn stamp_queue_backpressure_leaves_scene_past_cap_to_the_guest() {
         post: st.async_resolve.clone(),
         snaps: st.texture_snapshots.clone(),
     };
-    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0), None));
     let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
     {
         let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
@@ -3810,7 +3836,7 @@ fn overlap_settle_chunks_geometry_and_counts_the_split() {
         post: st.async_resolve.clone(),
         snaps: st.texture_snapshots.clone(),
     };
-    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0), None));
     // One scene of forty draws: past two resolve chunks.
     let mut draws = Vec::new();
     let mut geos = Vec::new();
@@ -3963,7 +3989,7 @@ fn settle_help_bench() {
             post: st.async_resolve.clone(),
             snaps: st.texture_snapshots.clone(),
         };
-        let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+        let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0), None));
         for _ in 0..16 {
             let mut draws = Vec::new();
             let mut geos = Vec::new();
@@ -4166,6 +4192,600 @@ fn settle_counts_a_ladder_proved_miss_apart_from_a_rebuild() {
     assert!(report.contains("stamp-record-declined"), "{report}");
 }
 
+/// One deferred draw's textures for `binding`, with or
+/// without its own sampler span.
+fn deferred_tex(binding: &TextureBinding, span: bool) -> Option<Box<DeferredTextures>> {
+    Some(Box::new(DeferredTextures {
+        span: span.then(|| sampler_span(binding)),
+        fheader: 9,
+        want: 0,
+        albedo: None,
+        vert: None,
+    }))
+}
+
+/// A stamp miss written with identical bytes proves by
+/// compare on the prover: the kept list answers, only the
+/// dirty run is compared, and no scene mark, checked range
+/// or recorded stamp moves - recency aside, the cache is as
+/// the stamp decline left it.
+#[test]
+fn compare_proves_dirty_identical_without_scene_marks() {
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    mem.guest_store(8 * PAGE, 3);
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let key = fold_set_key(9, std::slice::from_ref(&binding));
+    let marks = |st: &VitaState| {
+        let s = st.texture_snapshots.lock().unwrap();
+        (
+            s.scene_seq,
+            s.snapshot_sets.get(&key).map(|e| e.valid_scene),
+            s.checked_this_scene.clone(),
+            s.checked_this_frame.clone(),
+            s.stamps.clone(),
+            s.snapshot_sets
+                .get(&key)
+                .and_then(|e| e.deps.as_ref())
+                .and_then(|deps| deps.first())
+                .and_then(|dep| dep.stamp),
+            s.decoded
+                .get(&(binding.addr, binding.words))
+                .map(|e| (e.valid_scene, e.stamp)),
+        )
+    };
+    let before = marks(&st);
+    let mut job = StampJob::for_test(1, vec![deferred_tex(&binding, true)]);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    match job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag) {
+        Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, &list), "kept list answers"),
+        _ => panic!("dirty-identical bytes must compare-prove"),
+    }
+    let s = stats.snapshot();
+    assert_eq!((s.hits, s.misses, s.decline_dirty), (0, 1, 1));
+    assert_eq!(
+        (s.compare_hits, s.compare_declines, s.compare_no_lent),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        s.compare_bytes, PAGE as u64,
+        "only the dirty page compares, not the whole texture"
+    );
+    assert_eq!(
+        marks(&st),
+        before,
+        "compare writes no scene marks or stamps"
+    );
+    let report = s.report();
+    assert!(report.contains("compare-hits 1"), "{report}");
+    assert!(report.contains("compare-bytes 4096"), "{report}");
+}
+
+/// Changed bytes decline the compare whole, entry and decode
+/// kept for the guest ladder to decide - the compare removes
+/// nothing, because a rebuild needs the host's formats.
+#[test]
+fn compare_declines_changed_bytes_and_keeps_the_entry() {
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (st, _list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    mem.guest_store(8 * PAGE, 9);
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(1, vec![deferred_tex(&binding, true)]);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    assert!(matches!(
+        job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag),
+        Some(TexSet::Miss(..))
+    ));
+    let s = stats.snapshot();
+    assert_eq!((s.compare_hits, s.compare_declines), (0, 1));
+    let key = fold_set_key(9, std::slice::from_ref(&binding));
+    let snaps = st.texture_snapshots.lock().unwrap();
+    assert!(
+        snaps
+            .snapshot_sets
+            .get(&key)
+            .is_some_and(|e| e.deps.is_some()),
+        "entry kept whole on a compare decline"
+    );
+    assert!(
+        snaps.decoded.contains_key(&(binding.addr, binding.words)),
+        "decode kept on a compare decline"
+    );
+}
+
+/// A guest write after the worker's compare proof is seen by
+/// the live scene's next draw: the proof claimed no scene
+/// mark, so the draw re-proves over the new bytes and
+/// rebuilds instead of taking the kept list.
+#[test]
+fn a_write_after_compare_proof_is_seen_by_the_live_scene() {
+    use super::state_resolve::FinishMemo;
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    mem.guest_store(8 * PAGE, 3);
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(1, vec![deferred_tex(&binding, true)]);
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &StampStats::default(),
+    );
+    assert!(matches!(
+        job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag),
+        Some(TexSet::Hit(got)) if Arc::ptr_eq(got, &list)
+    ));
+    mem.guest_store(8 * PAGE, 0xAB);
+    let key = fold_set_key(9, std::slice::from_ref(&binding));
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let (live, _) = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.finish_textures(
+            &ctx,
+            ResolvedTextures {
+                frag: TexSet::Miss(key, Arc::from([binding])),
+                vert: None,
+                fheader: 9,
+                albedo: None,
+            },
+            &mut FinishMemo::default(),
+        )
+    };
+    assert!(
+        !Arc::ptr_eq(&live, &list),
+        "live draw does not take the kept list"
+    );
+    assert!(
+        live[0].pixels.contains(&0xAB),
+        "live draw sees the post-proof write"
+    );
+}
+
+/// Repeat sets in one job compare once: span-less draws take
+/// the converted previous answer and span repeats take the
+/// bindings-verified dedup outcome.
+#[test]
+fn compare_dedups_repeat_sets_within_a_job() {
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    mem.guest_store(8 * PAGE, 3);
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let mut tex = vec![
+        deferred_tex(&binding, true),
+        deferred_tex(&binding, false),
+        deferred_tex(&binding, false),
+    ];
+    tex.extend((0..37).map(|_| deferred_tex(&binding, true)));
+    let mut job = StampJob::for_test(1, tex);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    for out in &job.out {
+        match out.as_ref().map(|t| &t.frag) {
+            Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, &list)),
+            _ => panic!("every repeat answers the kept list"),
+        }
+    }
+    let s = stats.snapshot();
+    assert_eq!((s.misses, s.decline_dirty), (38, 38));
+    assert_eq!((s.compare_hits, s.compare_dedup), (1, 37));
+    assert_eq!(s.compare_bytes, PAGE as u64, "one compare for forty draws");
+}
+
+/// A paletted set compare-proves over both its ranges: the
+/// palette written identically proves, the palette changed
+/// declines, and only the palette's dirty page compares.
+#[test]
+fn compare_proves_a_paletted_set_over_both_ranges() {
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    mem.bytes[12 * PAGE..13 * PAGE].fill(5);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let (addr, len, pal) = (binding.addr, 2 * PAGE, (12 * PAGE) as u32);
+    let list = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        let indices = snaps.get_or_read(&ctx, addr, len);
+        let palette = snaps.get_or_read(&ctx, pal, PAGE);
+        let tex = crate::capture::BoundTexture {
+            unit: 0,
+            base_format: 0x0c,
+            swizzle: 0,
+            tex_type: 3,
+            width: 64,
+            height: 64,
+            stride: 256,
+            faces: 1,
+            face_bytes: len as u32,
+            levels: 1,
+            declared_levels: 1,
+            data_addr: addr,
+            pixels: Arc::from(vec![7u8; len]),
+            pixels_id: 7,
+            u_addr_mode: 0,
+            v_addr_mode: 0,
+            lod_bias: 0,
+            lod_min: 0,
+            min_filter: 0,
+            mag_filter: 0,
+            mip_filter: 0,
+            gamma: 0,
+            yuv_profile: 0,
+        };
+        snaps.decoded.insert(
+            (addr, binding.words),
+            DecodedEntry {
+                res: Ok(tex.clone()),
+                snap: Some((addr, len)),
+                degraded: false,
+                valid_scene: snaps.scene_seq,
+                stamp: snaps.proof_stamp((addr, len)),
+                used_frame: snaps.frame_seq,
+                palette: Some(PaletteDep {
+                    snap: (pal, PAGE),
+                    stamp: snaps.proof_stamp((pal, PAGE)),
+                    used_frame: snaps.frame_seq,
+                    indices,
+                    palette,
+                }),
+            },
+        );
+        let list: Arc<[crate::capture::BoundTexture]> = vec![tex].into();
+        let key = fold_set_key(9, std::slice::from_ref(&binding));
+        snaps.set_insert(key, 9, std::slice::from_ref(&binding), list.clone());
+        list
+    };
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    mem.guest_store(12 * PAGE, 5);
+    snaps.lock().unwrap().begin_scene();
+    let stats = StampStats::default();
+    let mut job = StampJob::for_test(1, vec![deferred_tex(&binding, true)]);
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    match job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag) {
+        Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, &list)),
+        _ => panic!("identical palette bytes must compare-prove"),
+    }
+    assert_eq!(stats.snapshot().compare_bytes, PAGE as u64);
+    mem.guest_store(12 * PAGE, 9);
+    let mut job = StampJob::for_test(2, vec![deferred_tex(&binding, true)]);
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    assert!(matches!(
+        job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag),
+        Some(TexSet::Miss(..))
+    ));
+    let s = stats.snapshot();
+    assert_eq!((s.compare_hits, s.compare_declines), (1, 1));
+}
+
+/// Lent memory whose first borrow blocks until released:
+/// the lock-order fixture for the compare.
+struct BlockingCompareMemory {
+    bytes: Vec<u8>,
+    entered: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    blocked: AtomicBool,
+}
+
+impl GuestMemory for BlockingCompareMemory {
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+    fn note_stack_range(&self, _off: usize, _len: usize) {}
+    fn read(&self, off: usize, buf: &mut [u8]) {
+        buf.copy_from_slice(&self.bytes[off..off + buf.len()]);
+    }
+    fn write(&mut self, off: usize, bytes: &[u8]) {
+        self.bytes[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+    fn borrow(&self, off: usize, len: usize) -> Option<&[u8]> {
+        if !self.blocked.swap(true, Ordering::SeqCst) {
+            let _ = self.entered.send(());
+            let _ = self.release.lock().unwrap().recv();
+        }
+        self.bytes.get(off..off.checked_add(len)?)
+    }
+    fn dirty_runs_since(
+        &self,
+        _off: usize,
+        len: usize,
+        _stamp: u8,
+        out: &mut Vec<(usize, usize)>,
+    ) -> Option<()> {
+        out.push((0, len));
+        Some(())
+    }
+}
+
+/// The compare holds no snapshot lock: while it is blocked
+/// inside a borrow, a guest draw can take the lock.
+#[test]
+fn compare_releases_the_snapshot_lock() {
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    mem.guest_store(8 * PAGE, 3);
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let mut bytes = vec![0u8; 64 * PAGE];
+    bytes[8 * PAGE..10 * PAGE].fill(3);
+    let mut blocking = BlockingCompareMemory {
+        bytes,
+        entered: entered_tx,
+        release: Mutex::new(release_rx),
+        blocked: AtomicBool::new(false),
+    };
+    let snaps = st.texture_snapshots.clone();
+    let worker = std::thread::spawn(move || {
+        let mut job = StampJob::for_test(1, vec![deferred_tex(&binding, true)]);
+        prove_stamp_job(
+            &snaps,
+            &lent.handle(0),
+            Some((&mut blocking, 0)),
+            &mut job,
+            &StampStats::default(),
+        );
+        job
+    });
+    entered_rx.recv().expect("compare entered its borrow");
+    assert!(
+        st.texture_snapshots.try_lock().is_ok(),
+        "snapshot lock free during the compare"
+    );
+    release_tx.send(()).unwrap();
+    let job = worker.join().expect("compare worker joins");
+    match job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag) {
+        Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, &list)),
+        _ => panic!("released compare must prove"),
+    }
+}
+
+/// Wait until the prover has picked every queued stamp job,
+/// so a settle cannot help with it itself.
+fn wait_stamp_picked(st: &VitaState) {
+    for _ in 0..100_000 {
+        if st.async_resolve.slot.lock().unwrap().stamp_queue.is_empty() {
+            return;
+        }
+        std::thread::yield_now();
+    }
+    panic!("stamp worker picked the job");
+}
+
+/// End to end: a dirty-identical miss compare-proven on the
+/// worker applies with zero guest-ladder miss builds, and
+/// the settle line splits it from a ladder-proved miss.
+#[test]
+fn worker_compare_proof_applies_with_zero_miss_builds() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    mem.guest_store(8 * PAGE, 3);
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let handles = ResolverHandles {
+        post: st.async_resolve.clone(),
+        snaps: st.texture_snapshots.clone(),
+    };
+    let mut worker_bytes = vec![0u8; 64 * PAGE];
+    worker_bytes[8 * PAGE..10 * PAGE].fill(3);
+    let worker = std::thread::spawn(move || {
+        let mut worker_mem = SliceMemory(&mut worker_bytes);
+        run_stamp_prover(handles, lent.handle(0), Some((&mut worker_mem, 0)))
+    });
+    end_scene_with_deferred_draw(&mut st, &binding);
+    wait_stamp_picked(&st);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    assert!(Arc::ptr_eq(&st.capture.scenes[0].draws[0].textures, &list));
+    let settle = st.async_resolve.settle_stats();
+    assert_eq!(
+        (settle.miss_builds, settle.miss_proved, settle.miss_rebuilt),
+        (0, 0, 0),
+        "worker-proved miss records no miss build"
+    );
+    let s = st.async_resolve.stamp_stats();
+    assert_eq!((s.hits, s.misses, s.compare_hits), (0, 1, 1));
+    assert_eq!(
+        s.compare_bytes,
+        (2 * PAGE) as u64,
+        "a backing with no dirty runs compares the whole range"
+    );
+    let report = settle.report(&s);
+    assert!(report.contains("compare-hits 1.0/settle"), "{report}");
+    st.async_resolve.stop();
+    worker.join().expect("stamp worker stops");
+}
+
+/// A prover spawned without lent memory declines the compare
+/// whole, counted, and the guest ladder proves the miss at
+/// settle exactly as before the compare existed.
+#[test]
+fn prover_without_lent_memory_declines_compare_counted() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    mem.guest_store(8 * PAGE, 3);
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let handles = ResolverHandles {
+        post: st.async_resolve.clone(),
+        snaps: st.texture_snapshots.clone(),
+    };
+    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0), None));
+    end_scene_with_deferred_draw(&mut st, &binding);
+    wait_stamp_picked(&st);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    assert!(Arc::ptr_eq(&st.capture.scenes[0].draws[0].textures, &list));
+    let settle = st.async_resolve.settle_stats();
+    assert_eq!((settle.miss_builds, settle.miss_proved), (1, 1));
+    let s = st.async_resolve.stamp_stats();
+    assert_eq!((s.compare_hits, s.compare_no_lent), (0, 1));
+    st.async_resolve.stop();
+    worker.join().expect("stamp worker stops");
+}
+
+/// Compare bench, ignored, local synthetic: thirty-two
+/// distinct 128 KiB sets a scene, each written identically
+/// on one page. Old arm: stamp misses proven by the guest
+/// ladder at apply. New arm: the same misses compare-proven
+/// on the prover, apply answering hits. Run with
+/// `--ignored --nocapture`; counts are asserted exact, times
+/// are this host's, not a phone's.
+#[test]
+#[ignore]
+fn settle_compare_bench() {
+    use super::state_resolve::FinishMemo;
+    const SETS: usize = 32;
+    const LEN: usize = 32 * PAGE;
+    for compare in [false, true] {
+        let (mut prove_total, mut apply_total) =
+            (std::time::Duration::ZERO, std::time::Duration::ZERO);
+        for _ in 0..20 {
+            let mut mem = StampedMemory::new(1400 * PAGE, Counters::default());
+            let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+            let mut snaps = TextureSnapshots::new();
+            let mut bindings = Vec::new();
+            for i in 0..SETS {
+                let addr = ((8 + i * 40) * PAGE) as u32;
+                mem.bytes[addr as usize..addr as usize + LEN].fill(3);
+                let key = fold_set_key(
+                    9,
+                    std::slice::from_ref(&TextureBinding {
+                        unit: 0,
+                        addr,
+                        words: [0x1111_2222, 0x3333_4444, 0, 0],
+                        from_precomputed: false,
+                    }),
+                );
+                let (binding, _) = kept_set(
+                    &mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, LEN, key, 9,
+                );
+                bindings.push(binding);
+            }
+            let mut st = VitaState::new(
+                0,
+                (1400 * PAGE) as u32,
+                Box::new(DeterministicWorld::default()),
+            );
+            st.texture_snapshots = Arc::new(Mutex::new(snaps));
+            let lent = mem.lent();
+            for binding in &bindings {
+                mem.guest_store(binding.addr as usize, 3);
+            }
+            st.texture_snapshots.lock().unwrap().begin_scene();
+            let tex: Vec<_> = bindings.iter().map(|b| deferred_tex(b, true)).collect();
+            let mut job = StampJob::for_test(1, tex);
+            let stats = StampStats::default();
+            let started = std::time::Instant::now();
+            if compare {
+                prove_stamp_job(
+                    &st.texture_snapshots,
+                    &lent.handle(0),
+                    Some((&mut mem, 0)),
+                    &mut job,
+                    &stats,
+                );
+            } else {
+                prove_stamp_job(
+                    &st.texture_snapshots,
+                    &lent.handle(0),
+                    None,
+                    &mut job,
+                    &stats,
+                );
+            }
+            prove_total += started.elapsed();
+            let s = stats.snapshot();
+            assert_eq!(s.misses, SETS as u64);
+            if compare {
+                assert_eq!(s.compare_hits, SETS as u64);
+                assert_eq!(s.compare_bytes, (SETS * PAGE) as u64);
+            } else {
+                assert_eq!(s.compare_no_lent, SETS as u64);
+            }
+            let started = std::time::Instant::now();
+            {
+                let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+                let mut memo = FinishMemo::default();
+                for out in job.out.into_iter().flatten() {
+                    st.finish_textures(&ctx, out, &mut memo);
+                }
+            }
+            apply_total += started.elapsed();
+            let settle = st.async_resolve.settle_stats();
+            if compare {
+                assert_eq!(settle.miss_builds, 0);
+            } else {
+                assert_eq!(
+                    (settle.miss_builds, settle.miss_proved),
+                    (SETS as u64, SETS as u64)
+                );
+            }
+        }
+        eprintln!(
+            "settle compare bench ({}): 20 scenes of {SETS} dirty-identical sets, prover {prove_total:?}, guest apply {apply_total:?}",
+            if compare {
+                "worker compare"
+            } else {
+                "apply ladder"
+            }
+        );
+    }
+}
+
 /// Miss settle bench, ignored: sixteen scenes of forty draws
 /// whose stamp proofs all miss, settled by the guest ladder.
 /// Run with `--ignored --nocapture` for old-vs-new timings.
@@ -4205,7 +4825,7 @@ fn stamp_worker_panic_posts_tex_failed_and_settle_recovers() {
         post: st.async_resolve.clone(),
         snaps: st.texture_snapshots.clone(),
     };
-    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0), None));
     end_scene_with_deferred_draw(&mut st, &binding);
     // The worker must pick the job before the settle: a job
     // still queued is one the settle helps with itself, over
@@ -4253,7 +4873,7 @@ fn stamp_worker_releases_slot_before_snapshot_lock() {
         post: st.async_resolve.clone(),
         snaps: st.texture_snapshots.clone(),
     };
-    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0)));
+    let worker = std::thread::spawn(move || run_stamp_prover(handles, lent.handle(0), None));
     {
         let mut slot = st.async_resolve.slot.lock().unwrap();
         slot.stamp_in_flight += 1;

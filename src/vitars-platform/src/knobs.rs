@@ -758,6 +758,11 @@ pub const OVERRIDABLE: &[&str] = &[
     "VITARS_SNAPSHOT_BUDGET_MB",
     // `0`: surplus free staging-belt chunks are never destroyed (the old unbounded free list).
     "VITARS_STAGING_TRIM",
+    // `0`: the stamp prover proves from stamps alone; a stamp miss is
+    // compare-proven by the guest ladder at settle instead of on the
+    // prover over lent guest memory. On by default with the prover -
+    // see `spawn_stamp_prover` in the Android host.
+    "VITARS_STAMP_COMPARE",
     // `0`: no stamp prover worker on Android; deferred texture sets are
     // proven on the guest thread at settle, as before the worker. On by
     // default - see `spawn_stamp_prover` in the Android host.
