@@ -1541,3 +1541,26 @@ fn start_thread_queues_a_spawn_not_a_synchronous_reentry() {
     assert_eq!(spawns[0].arg_len, 4);
     assert_eq!(spawns[0].arg_ptr, 0x1234);
 }
+
+/// Yield elision is per thread: a peer's pick (with peers waiting
+/// for a core) must not overwrite the answer for a thread already
+/// running beside its peers, whose `delay(0)` has nobody to give
+/// its core to and so does not suspend.
+#[test]
+fn a_peers_pick_does_not_overwrite_this_threads_yield_answer() {
+    let mut st = state();
+    // Thread A picked with every peer running or taking a free core.
+    st.set_current(0x40);
+    st.note_runnable_others(0x40, 0);
+    // Thread B picked next, with two peers waiting for a core.
+    st.set_current(0x41);
+    st.note_runnable_others(0x41, 2);
+    // A's delay(0) still elides; B's still suspends.
+    st.set_current(0x40);
+    assert!(st.yield_would_repick_this_thread());
+    st.set_current(0x41);
+    assert!(!st.yield_would_repick_this_thread());
+    // And A's elided run was not reset by B's pick or B's yield.
+    st.set_current(0x40);
+    assert_eq!(st.elided_run_word(), 1);
+}

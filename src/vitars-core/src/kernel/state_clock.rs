@@ -454,12 +454,13 @@ impl VitaState {
         !self.wall_waiters.is_empty()
     }
 
-    /// Record the scheduler's runnable set size at the pick - see
+    /// Record how many peers were left waiting for a core at
+    /// `thid`'s pick - see
     /// [`crate::sched::ImportDispatch::note_runnable_others`].
     #[inline]
-    pub fn note_runnable_others(&mut self, n: usize) {
+    pub fn note_runnable_others(&mut self, thid: i32, n: usize) {
         // A pick means a real suspend has just happened, so the run of elided ones is over.
-        self.yields.note_pick(n);
+        self.yields.note_pick(thid, n);
     }
 
     /// Consecutive `delay(0)` yields one thread may have returned to it before the next one
@@ -503,7 +504,7 @@ impl VitaState {
     /// terms, minus the run cap, which the emitted code tests against its own slot.
     pub fn yield_free_word(&self) -> u32 {
         (yield_elide_on()
-            && self.yields.alone()
+            && self.yields.alone(self.current)
             && self.pending_wakes.is_empty()
             && self.pending_spawns.is_empty()) as u32
     }
@@ -513,7 +514,7 @@ impl VitaState {
     /// [`Self::ELIDE_RUN_CAP`], where the handler takes over with its own count.
     #[inline]
     pub fn elided_run_word(&self) -> u32 {
-        self.yields.elided_run()
+        self.yields.elided_run(self.current)
     }
 
     /// Where the mirror block is, so [`Self::publish_yield_free_change`] can write into it.
@@ -558,7 +559,7 @@ impl VitaState {
     /// host calls - which are these.
     #[inline]
     pub fn note_thread_woken(&mut self) {
-        self.yields.note_woken();
+        self.yields.note_woken(self.current);
     }
 
     /// WHETHER A `sceKernelDelayThread(0)` HAS ANYONE TO GIVE THE CPU TO.
@@ -571,12 +572,14 @@ impl VitaState {
     /// baseball title's 4, and its call-site histogram puts **10.4 million** of them at ONE
     /// guest address inside its lock code.
     ///
-    /// The answer is exact rather than heuristic. The count comes from the PICK that resumed
-    /// this thread, and this scheduler runs one thread at a time, so the only thing that can
-    /// make another thread runnable in between is this thread's own host calls - which report
-    /// it through [`Self::note_thread_woken`]. A TIMED wake needs the clock to advance and the
-    /// clock advances at suspensions, and the ENGINE's own fuel preemption still takes those,
-    /// so no wake can be deferred past one preemption interval by this.
+    /// The answer is exact at the pick rather than heuristic. The count is THIS thread's
+    /// own, from the pick that resumed it - peers running beside it or taking a free core
+    /// beside it are not waiting and do not count - and on the baton the only thing that can
+    /// make another thread runnable in between is this thread's own host calls, which the
+    /// pending-wake check below sees. Under parallel resumes a peer can also wake a thread
+    /// beside this one; that wake waits at most for the elide cap or the ENGINE's fuel
+    /// preemption, as a timed wake does - the clock advances at suspensions, and preemption
+    /// still takes those, so no wake can be deferred past one preemption interval by this.
     ///
     /// `VITARS_YIELD_ELIDE=0` is the arm back to always suspending.
     pub fn yield_would_repick_this_thread(&mut self) -> bool {
@@ -584,7 +587,7 @@ impl VitaState {
             YIELDS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
-        if !self.yields.alone() {
+        if !self.yields.alone(self.current) {
             YIELDS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }
@@ -598,7 +601,7 @@ impl VitaState {
         }
         // ...and the bound, which is what keeps a spin that waits on something outside this
         // reasoning from never giving the loop back. See `ELIDE_RUN_CAP`.
-        if !self.yields.elide_within(Self::ELIDE_RUN_CAP) {
+        if !self.yields.elide_within(self.current, Self::ELIDE_RUN_CAP) {
             YIELDS_TAKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
         }

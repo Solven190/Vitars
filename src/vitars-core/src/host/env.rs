@@ -623,12 +623,15 @@ pub trait ImportDispatch {
     /// happened to make a host call.
     fn set_current_thread(&mut self, _thid: i32) {}
 
-    /// How many OTHER threads are RUNNABLE at the pick that is about to resume this one.
+    /// How many OTHER threads are left WAITING for a core at the pick that is about to
+    /// resume `thid`: runnable peers that neither already run beside it nor take a free
+    /// core beside it.
     ///
     /// The host cannot see the scheduler's runnable set, and one question needs it: whether a
     /// `sceKernelDelayThread(0)` - "give someone else the CPU" - has anyone to give it to. See
-    /// `VitaState::yield_would_repick_this_thread`.
-    fn note_runnable_others(&mut self, _n: usize) {}
+    /// `VitaState::yield_would_repick_this_thread`. Keyed by `thid` because under parallel
+    /// resumes the next pick is a peer's, and it must not overwrite this thread's answer.
+    fn note_runnable_others(&mut self, _thid: i32, _n: usize) {}
 
     /// Guest threads are about to be resumed in parallel (`true`),
     /// or the parallel loop has collected every resume and is
@@ -823,11 +826,12 @@ pub trait ImportDispatch {
     /// flips did guest work on the way there and must be billed for it, and a thread that
     /// yielded immediately must not be billed for a quantum it never used.
     ///
-    /// `runnable` is how many threads were ready to run at that moment, INCLUDING the
-    /// one that just stopped. The scheduler runs one at a time; the device does not, so
-    /// this is what lets the host divide the WALL time among the cores that would have
-    /// been executing it in parallel. See [`VitaEnv::on_guest_work`].
-    fn on_guest_work(&mut self, _runnable: usize, _fuel: u64, _retired: Option<u64>) {}
+    /// `divisor` is how wide the cohort retiring this work at once was, sampled at the
+    /// pick that resumed the thread: itself, the peers running beside it and the peers
+    /// taking free cores beside it (on the baton, every runnable thread - the peers the
+    /// device would have run in parallel and the baton serializes). This is what lets
+    /// the host divide the WALL time among those cores. See [`VitaEnv::on_guest_work`].
+    fn on_guest_work(&mut self, _divisor: usize, _fuel: u64, _retired: Option<u64>) {}
 
     /// The `r0` value owed to thread `thid` as it resumes from a block (a timed wait
     /// that expired, returning `SCE_KERNEL_ERROR_WAIT_TIMEOUT`), if any. The engine
@@ -1111,8 +1115,8 @@ impl ImportDispatch for VitaEnv {
         self.state.set_current(thid);
     }
 
-    fn note_runnable_others(&mut self, n: usize) {
-        self.state.note_runnable_others(n);
+    fn note_runnable_others(&mut self, thid: i32, n: usize) {
+        self.state.note_runnable_others(thid, n);
     }
 
     fn note_parallel_resumes(&mut self, live: bool) {
@@ -1228,14 +1232,14 @@ impl ImportDispatch for VitaEnv {
     /// quanta in guest code, waiting on nothing, and the clock billing every one of them
     /// as if it had a machine to itself.
     ///
-    /// So the charge is the quantum divided by the cores that would have been busy:
-    /// `runnable` of them, capped at [`GUEST_CORES`], and never fewer than one (a lone
-    /// runnable thread really does have the machine to itself, and the other two cores
+    /// So the charge is the quantum divided by the cores that were busy: the divisor
+    /// sampled at the resume's pick, capped at [`GUEST_CORES`], and never fewer than one
+    /// (a lone thread really does have the machine to itself, and the other two cores
     /// are idle). The STORAGE clock divides by exactly the same figure and for exactly
     /// the same reason - it charges for elapsed wall time too, and the device does not
     /// get three times the bandwidth because three threads are running.
-    fn on_guest_work(&mut self, runnable: usize, fuel: u64, retired: Option<u64>) {
-        let cores = runnable.clamp(1, guest_cores()) as u64;
+    fn on_guest_work(&mut self, divisor: usize, fuel: u64, retired: Option<u64>) {
+        let cores = divisor.clamp(1, guest_cores()) as u64;
         // A QUANTUM OF GUEST WORK, IN THE UNIT THE ENGINE CAN REPORT.
         //
         // GUEST INSTRUCTIONS when the engine reports a retired count, which is the whole
@@ -1616,8 +1620,8 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
         self.borrow_mut().set_current_thread(thid);
     }
 
-    fn note_runnable_others(&mut self, n: usize) {
-        self.borrow_mut().note_runnable_others(n);
+    fn note_runnable_others(&mut self, thid: i32, n: usize) {
+        self.borrow_mut().note_runnable_others(thid, n);
     }
 
     fn note_parallel_resumes(&mut self, live: bool) {
@@ -1680,8 +1684,8 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
         self.borrow_mut().charge_io_idle(us);
     }
 
-    fn on_guest_work(&mut self, runnable: usize, fuel: u64, retired: Option<u64>) {
-        self.borrow_mut().on_guest_work(runnable, fuel, retired);
+    fn on_guest_work(&mut self, divisor: usize, fuel: u64, retired: Option<u64>) {
+        self.borrow_mut().on_guest_work(divisor, fuel, retired);
     }
 
     fn take_resume_code(&mut self, thid: i32) -> Option<u32> {

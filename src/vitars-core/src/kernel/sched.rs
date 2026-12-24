@@ -430,6 +430,16 @@ struct Slot<T> {
     /// this thread's share of the single baton - see [`SchedCore::cpu_share_report`].
     picks: u64,
     quanta: u64,
+    /// Clock divisor sampled at the pick that resumed this thread
+    /// in parallel mode (0 = none sampled, so the fold counts for
+    /// itself - always the case on the baton). Sampled at the
+    /// pick, not the fold: work retired beside peers that have
+    /// since blocked was still retired beside them, and dividing
+    /// it by whoever remains at the fold overcharges it up to the
+    /// core count. The baton samples nothing: its fold count is
+    /// the arithmetic it always charged, a peer woken mid-resume
+    /// included.
+    charge_divisor: usize,
     /// Cumulative [`GuestThread::fuel_used`] as of this thread's last suspend, so the
     /// next one can be charged for the DIFFERENCE - the work this resume actually did.
     fuel_seen: u64,
@@ -481,6 +491,7 @@ impl<T: ThreadHandle> Slot<T> {
             cooled: false,
             picks: 0,
             quanta: 0,
+            charge_divisor: 0,
             fuel_seen: 0,
             arm_seen: 0,
             retired_total: 0,
@@ -1030,6 +1041,150 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         }
     }
 
+    /// How many runnable peers of the pick `picked` the
+    /// coordinator's next picks place on the `cores_beside` left
+    /// free beside it, simulated pick by pick rather than
+    /// matched: the coordinator takes strict priority first and
+    /// puts each pick on its lowest allowed core, so with cores
+    /// {1, 2} free a high peer allowed both takes core 1 and a
+    /// low peer allowed only core 1 waits - a maximum matching
+    /// seats both and would call nobody waiting. The simulation
+    /// replays [`Self::pick_next_on`]'s own rules for each
+    /// simulated pick - admission cap, placeability on the cores
+    /// still free, cooldown gating, priority level, rotation
+    /// order, lowest allowed core - over a snapshot of the
+    /// peers, mutating nothing. The ignore-affinity progress
+    /// fallback is not replayed in parallel mode: it needs
+    /// nothing running, and the pick itself is about to run, so
+    /// a peer pinned past the worker count waits beside it
+    /// however the pick was seated.
+    fn peers_the_coordinator_places_beside(&self, picked: usize, cores_beside: &[usize]) -> usize {
+        struct Peer {
+            idx: usize,
+            priority: i32,
+            affinity: i32,
+            cooled: bool,
+            placed: bool,
+        }
+        fn placeable(peer: &Peer, free: &[usize], ignore_affinity: bool) -> bool {
+            ignore_affinity
+                || free
+                    .iter()
+                    .any(|&core| affinity_allows(peer.affinity, core))
+        }
+        let mut peers: Vec<Peer> = self
+            .live
+            .iter()
+            .filter(|&&i| i != picked && self.threads[i].state == ThreadState::Runnable)
+            .map(|&i| Peer {
+                idx: i,
+                priority: self.threads[i].priority,
+                affinity: self.threads[i].affinity,
+                cooled: self.threads[i].cooled,
+                placed: false,
+            })
+            .collect();
+        let ignore_affinity = !self.parallel;
+        let mut free: Vec<usize> = cores_beside.to_vec();
+        let mut cursor = self.cursor;
+        let mut placed = 0;
+        while !free.is_empty() {
+            // Admission, recomputed as each simulated pick
+            // recomputes it: the placed peers leave the runnable
+            // set, so a peer capped out beside the pick can be
+            // admitted beside the next one.
+            let admitted: Option<Vec<usize>> = Self::sched_cores().map(|cap| {
+                let mut order: Vec<usize> = Self::rotation(&self.live, cursor)
+                    .filter(|&i| {
+                        peers.iter().any(|peer| {
+                            peer.idx == i && !peer.placed && placeable(peer, &free, ignore_affinity)
+                        })
+                    })
+                    .collect();
+                order.sort_by_key(|&i| {
+                    peers
+                        .iter()
+                        .find(|peer| peer.idx == i)
+                        .map_or(i32::MAX, |peer| peer.priority)
+                });
+                order.truncate(cap);
+                order
+            });
+            let mut admitted_uncooled = false;
+            let mut best_uncooled: Option<i32> = None;
+            let mut best_admitted: Option<i32> = None;
+            for peer in peers.iter().filter(|peer| {
+                !peer.placed
+                    && placeable(peer, &free, ignore_affinity)
+                    && admitted.as_ref().is_none_or(|a| a.contains(&peer.idx))
+            }) {
+                best_admitted =
+                    Some(best_admitted.map_or(peer.priority, |best| best.min(peer.priority)));
+                if !peer.cooled {
+                    admitted_uncooled = true;
+                    best_uncooled =
+                        Some(best_uncooled.map_or(peer.priority, |best| best.min(peer.priority)));
+                }
+            }
+            let Some(best_admitted) = best_admitted else {
+                break;
+            };
+            if !admitted_uncooled {
+                for peer in &mut peers {
+                    peer.cooled = false;
+                }
+            }
+            let uncooled_at_best = self.parallel
+                && peers.iter().any(|peer| {
+                    !peer.placed
+                        && placeable(peer, &free, ignore_affinity)
+                        && admitted.as_ref().is_none_or(|a| a.contains(&peer.idx))
+                        && !peer.cooled
+                        && peer.priority == best_admitted
+                });
+            let best = if self.parallel {
+                best_admitted
+            } else if admitted_uncooled {
+                best_uncooled.unwrap_or(best_admitted)
+            } else {
+                best_admitted
+            };
+            let best = if Self::sched_rr() { i32::MIN } else { best };
+            let Some(next) = Self::rotation(&self.live, cursor).find(|&i| {
+                peers.iter().find(|peer| peer.idx == i).is_some_and(|peer| {
+                    !peer.placed
+                        && placeable(peer, &free, ignore_affinity)
+                        && admitted.as_ref().is_none_or(|a| a.contains(&i))
+                        && if self.parallel {
+                            !peer.cooled || !uncooled_at_best
+                        } else {
+                            !peer.cooled
+                        }
+                        && (best == i32::MIN || peer.priority == best)
+                })
+            }) else {
+                break;
+            };
+            let affinity = peers
+                .iter()
+                .find(|peer| peer.idx == next)
+                .map_or(0, |peer| peer.affinity);
+            let core = free
+                .iter()
+                .copied()
+                .filter(|&core| ignore_affinity || affinity_allows(affinity, core))
+                .min()
+                .unwrap_or(0);
+            free.retain(|&c| c != core);
+            if let Some(peer) = peers.iter_mut().find(|peer| peer.idx == next) {
+                peer.placed = true;
+            }
+            cursor = next + 1;
+            placed += 1;
+        }
+        placed
+    }
+
     /// The next thread to run, advancing the round-robin cursor past it: the
     /// highest-priority runnable thread (lowest priority number), round-robin among
     /// threads sharing that priority. This is the real SceKernel discipline - a strict
@@ -1202,10 +1357,11 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         for &i in &self.live {
             let slot = &self.threads[i];
             if slot.state == ThreadState::Running {
-                // Mid-resume on a parallel worker: not pickable, but
-                // it is another thread that could run instead, which
-                // is what the host is told below. The baton never has
-                // one, so its count is unchanged.
+                // Mid-resume on a parallel worker: not pickable and
+                // not a yield target - it already has a core - but
+                // it retires work beside this pick, so it widens
+                // the clock divisor sampled below. The baton never
+                // has one, so its counts are unchanged.
                 running_total += 1;
                 continue;
             }
@@ -1299,7 +1455,18 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // lightweight-mutex take, and a resumed thread must read its own id from the first
         // instruction - not the previous thread's until it happens to call the host.
         let thid = self.threads[idx].thid;
-        // HOW MANY OTHER THREADS COULD RUN INSTEAD, told to the host AT THE PICK.
+        // The core this pick runs on: the lowest free core the
+        // mask names, or the lowest free core under the
+        // progress fallback (and on the baton, core 0).
+        let core = free_cores
+            .iter()
+            .copied()
+            .filter(|&core| ignore_affinity || affinity_allows(self.threads[idx].affinity, core))
+            .min()
+            .unwrap_or(0);
+        self.threads[idx].cpu = core;
+        // WHO IS WAITING FOR A CORE, AND HOW WIDE THIS RESUME RUNS,
+        // both sampled AT THE PICK.
         //
         // A `sceKernelDelayThread(0)` is "give someone else the CPU", and with nobody to give
         // it to the kernel returns to the caller. This scheduler could not say that: every
@@ -1309,30 +1476,67 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // scheduler round does on the browser. The host cannot see the runnable set, so the
         // pick - the one place both schedulers pass through - hands it the count.
         //
-        // It is exact at the moment of the pick, and the only thing that can make another
-        // thread runnable while this one runs is this one's OWN host calls, which go through
-        // the same state and bump it. A timed wake needs the clock to advance, which needs a
-        // suspension - and the ENGINE's fuel preemption still forces those, so nothing this
-        // elides can be deferred longer than one preemption interval.
-        // The picked thread is itself runnable, so the
-        // others are the scan's runnable total less it, plus any
-        // peers already running on parallel workers.
-        let others = runnable_total - 1 + running_total;
-        // The core this pick runs on: the lowest free core the
-        // mask names, or the lowest free core under the
-        // progress fallback (and on the baton, core 0).
-        let core = free_cores
-            .iter()
-            .copied()
-            .filter(|&core| {
-                ignore_affinity || affinity_allows(self.threads[idx].affinity, core)
-            })
-            .min()
-            .unwrap_or(0);
-        self.threads[idx].cpu = core;
+        // The count is the runnable peers left WAITING once the
+        // coordinator's next picks have placed the peers they
+        // place on the free cores beside this pick - simulated
+        // as the coordinator actually places them, strict
+        // priority onto the lowest allowed core, not matched
+        // for the most seats (see
+        // `peers_the_coordinator_places_beside`). A peer already
+        // running has a core, and a peer about to be placed is
+        // getting a core without this thread yielding its own,
+        // so neither is a yield target; counting them (as the
+        // runnable total does) suspends a `delay(0)`
+        // pointlessly beside peers that are running anyway. A
+        // peer pinned to this core, past the last free core, or
+        // left waiting by the placement is waiting and counts.
+        // On the baton no core is free beside the pick, so every
+        // runnable peer counts - the old arithmetic exactly.
+        //
+        // In parallel mode the same placement samples the clock
+        // divisor this resume will be charged at
+        // (`Slot::charge_divisor`): itself, the peers already
+        // running, and the peers about to be placed beside it
+        // are the cohort retiring work at once. Sampling it
+        // here rather than at the fold is the correction - a
+        // resume that ran beside two peers and folds after both
+        // blocked was charged whole, up to three times its
+        // share, so the same retired work cost different game
+        // time depending on fold order. On the baton nothing is
+        // sampled and the fold counts for itself, as it always
+        // did: a peer this resume wakes mid-resume is runnable
+        // at the fold and divides the charge, where the
+        // runnable total at the pick would charge it whole.
+        //
+        // Both answers are exact at the pick. A peer made
+        // runnable later - by this thread's own host calls,
+        // which the host sees as pending wakes, or beside it
+        // by a parallel peer, which it cannot - is deferred at
+        // most to the elide cap or the engine's preemption,
+        // and a waiting peer that takes a core a peer frees
+        // mid-resume costs this thread one needless suspend.
+        // No core free beside the pick (the baton always, the
+        // last parallel worker often): nothing can be placed,
+        // and the waiting count is the runnable peers whole -
+        // no simulation, and no allocation on the baton's pick.
+        let (others, placed) = if free_cores.len() <= 1 {
+            (runnable_total - 1, 0)
+        } else {
+            let mut cores_beside: Vec<usize> = free_cores.to_vec();
+            if let Some(at) = cores_beside.iter().position(|&c| c == core) {
+                cores_beside.remove(at);
+            }
+            let placed = self.peers_the_coordinator_places_beside(idx, &cores_beside);
+            (runnable_total - 1 - placed, placed)
+        };
+        self.threads[idx].charge_divisor = if parallel {
+            1 + running_total + placed
+        } else {
+            0
+        };
         {
             let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
-            h.note_runnable_others(others);
+            h.note_runnable_others(thid, others);
             h.set_current_thread(thid);
             h.note_thread_cpu(thid, crate::vita::threadmgr::cpu_id(core));
         }
@@ -1456,13 +1660,21 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// constant instead measures how OFTEN a title suspends, which is a property of its
     /// host-call density and its blocking pattern, not of its workload.
     ///
-    /// # Why the runnable count divides it
+    /// # Why the cohort width divides it
     /// The device has three CPUs for the game, so up to three threads would have retired
-    /// this work AT ONCE and only one span of wall time would have passed. `cooled` is an
+    /// this work AT ONCE and only one span of wall time would have passed. In parallel
+    /// mode the width is the divisor sampled at the pick (`Slot::charge_divisor`): the
+    /// cohort that ran beside this resume, not whoever is still runnable at its fold.
+    /// On the baton no divisor is sampled and the fold counts the runnable and running
+    /// slots itself, exactly as this charge always did there. `cooled` is an
     /// anti-starvation nudge inside our one-baton rotation and says nothing about whether a
-    /// thread could run on hardware, so it is not consulted; the thread that just stopped is
-    /// still counted, since it was running.
+    /// thread could run on hardware, so it is not consulted.
     fn charge_guest_work(&mut self, idx: usize) {
+        // The pick's divisor, taken so no later fold can spend it
+        // twice; 0 when none was sampled (the baton, or a fold
+        // driven without a pick), and the fold then counts for
+        // itself.
+        let sampled = std::mem::replace(&mut self.threads[idx].charge_divisor, 0);
         // Fuel and retired are differenced independently: an engine
         // reporting only one still gets that one billed. Returning on
         // absent fuel used to discard a reported retired count whole.
@@ -1500,36 +1712,39 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             self.fuel_idle += 1;
             return;
         }
-        // Over the LIVE slots: this runs on every suspension, and a finished thread is not
-        // runnable, so scanning the whole table was thousands of loads per resume.
-        // Running counts beside Runnable: a peer mid-resume on
-        // another worker is exactly a thread hardware would be
-        // retiring this work beside. The baton has no Running slots,
-        // so its divisor is unchanged.
-        let runnable = self
-            .live
-            .iter()
-            .filter(|&&i| {
-                matches!(
-                    self.threads[i].state,
-                    ThreadState::Runnable | ThreadState::Running
-                )
-            })
-            .count();
-        if self.runnable_hist.len() <= runnable {
-            self.runnable_hist.resize(runnable + 1, 0);
+        // The divisor the pick sampled in parallel mode. The
+        // fallback counts the LIVE slots at the fold - Runnable
+        // and Running beside each other, as this charge always
+        // did on the baton - for a baton fold, or one no pick
+        // preceded.
+        let divisor = if sampled > 0 {
+            sampled
+        } else {
+            self.live
+                .iter()
+                .filter(|&&i| {
+                    matches!(
+                        self.threads[i].state,
+                        ThreadState::Runnable | ThreadState::Running
+                    )
+                })
+                .count()
+                .max(1)
+        };
+        if self.runnable_hist.len() <= divisor {
+            self.runnable_hist.resize(divisor + 1, 0);
         }
-        self.runnable_hist[runnable] += 1;
-        // The census window's runnable bucket, sampled at this same
-        // charged suspension so its cap-3 mean is the clock divisor.
+        self.runnable_hist[divisor] += 1;
+        // The census window's runnable bucket, taken from this same
+        // divisor so its cap-3 mean is the clock divisor.
         // The work-weighted twin beside it: this suspension's retired
         // (fuel where no retired count exists, as the clock charge
         // falls back), so the window can say how parallel the WORK
         // was, not only how the suspensions sampled.
-        let bucket = runnable.clamp(1, 5) - 1;
+        let bucket = divisor.clamp(1, 5) - 1;
         self.census_runnable[bucket] += 1;
-        self.census_runnable_retired[bucket] = self.census_runnable_retired[bucket]
-            .saturating_add(retired.unwrap_or(burned));
+        self.census_runnable_retired[bucket] =
+            self.census_runnable_retired[bucket].saturating_add(retired.unwrap_or(burned));
         // The fuel accounting's own totals, which are what say whether a clock built on them
         // is measuring guest work or measuring a bug. A per-suspend burn above the preemption
         // interval is impossible (the engine preempts AT it), so seeing one means the reading
@@ -1541,8 +1756,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             self.fuel_max = self.fuel_max.max(burned);
         }
         self.arm_total = self.arm_total.saturating_add(retired.unwrap_or(0));
-        self.lock_host()
-            .on_guest_work(runnable, burned, retired);
+        self.lock_host().on_guest_work(divisor, burned, retired);
     }
 
     /// `(total fuel burned, samples, largest single burn)`.
@@ -3114,6 +3328,7 @@ mod census_tests {
     #[derive(Default)]
     struct MockHost {
         charges: Arc<Mutex<Vec<(usize, u64, Option<u64>)>>>,
+        others: Arc<Mutex<Vec<(i32, usize)>>>,
         waits: std::collections::HashMap<i32, String>,
         identities: std::collections::HashMap<i32, (String, i32)>,
     }
@@ -3129,8 +3344,11 @@ mod census_tests {
         ) -> SvcOutcome {
             SvcOutcome::Continue
         }
-        fn on_guest_work(&mut self, runnable: usize, fuel: u64, retired: Option<u64>) {
-            self.charges.lock().unwrap().push((runnable, fuel, retired));
+        fn on_guest_work(&mut self, divisor: usize, fuel: u64, retired: Option<u64>) {
+            self.charges.lock().unwrap().push((divisor, fuel, retired));
+        }
+        fn note_runnable_others(&mut self, thid: i32, n: usize) {
+            self.others.lock().unwrap().push((thid, n));
         }
         fn thread_wait_reason(&self, thid: i32) -> String {
             self.waits.get(&thid).cloned().unwrap_or_default()
@@ -3191,6 +3409,208 @@ mod census_tests {
             "{}",
             core.cpu_share_report()
         );
+    }
+
+    /// Three threads resumed beside each other retire equal quanta
+    /// and block in stagger: the clock is charged ONE quantum-time
+    /// for the cohort, each resume divided by the three cores that
+    /// were busy while it ran - not by whoever is still runnable
+    /// when its fold happens to land. And none of the three has a
+    /// yield target: every peer either runs beside it or takes a
+    /// free core, so a `delay(0)` from any of them elides.
+    #[test]
+    fn a_staggered_parallel_cohort_charges_one_quantum_time() {
+        let host = Arc::new(Mutex::new(MockHost::default()));
+        let (charges, others) = {
+            let h = host.lock().unwrap();
+            (h.charges.clone(), h.others.clone())
+        };
+        let (a, a_ticks) = thread(0x40, 0x40);
+        let (b, b_ticks) = thread(0x41, 0x40);
+        let (c, c_ticks) = thread(0x42, 0x40);
+        let mut core = core_with(a, &host, vec![b, c]);
+        core.parallel = true;
+        // The coordinator fills the three workers in pick order.
+        for (free, want) in [(&[0, 1, 2][..], 0), (&[1, 2][..], 1), (&[2][..], 2)] {
+            assert_eq!(core.pick_next_on(free), Some((want, free[0])));
+            core.threads[want].state = ThreadState::Running;
+        }
+        assert_eq!(
+            *others.lock().unwrap(),
+            vec![(0x40, 0), (0x41, 0), (0x42, 0)],
+            "no runnable peer is left waiting for a core"
+        );
+        // Equal quanta, staggered blocks.
+        for ticks in [&a_ticks, &b_ticks, &c_ticks] {
+            ticks.set(900);
+        }
+        for idx in 0..3 {
+            assert_eq!(core.on_suspended(idx, Stop::Blocked, u64::MAX), None);
+        }
+        let charges = charges.lock().unwrap().clone();
+        assert_eq!(
+            charges,
+            vec![
+                (3, 900, Some(900)),
+                (3, 900, Some(900)),
+                (3, 900, Some(900))
+            ],
+            "each resume divides by the cohort it ran in"
+        );
+        let quantum_time: u64 = charges
+            .iter()
+            .map(|(divisor, _, retired)| retired.unwrap() / *divisor as u64)
+            .sum();
+        assert_eq!(quantum_time, 900, "one quantum-time for three quanta");
+    }
+
+    /// The baton is unchanged: three runnable threads, one pick,
+    /// two yield targets, and the resume charged at divisor three
+    /// (the cores hardware would have run the peers on).
+    #[test]
+    fn the_baton_pick_and_charge_are_unchanged() {
+        let host = Arc::new(Mutex::new(MockHost::default()));
+        let (charges, others) = {
+            let h = host.lock().unwrap();
+            (h.charges.clone(), h.others.clone())
+        };
+        let (a, a_ticks) = thread(0x40, 0x40);
+        let (b, _b_ticks) = thread(0x41, 0x40);
+        let (c, _c_ticks) = thread(0x42, 0x40);
+        let mut core = core_with(a, &host, vec![b, c]);
+        assert_eq!(core.pick_next(), Some(0));
+        assert_eq!(*others.lock().unwrap(), vec![(0x40, 2)]);
+        a_ticks.set(900);
+        assert_eq!(core.on_suspended(0, Stop::Quantum, u64::MAX), None);
+        assert_eq!(*charges.lock().unwrap(), vec![(3, 900, Some(900))]);
+    }
+
+    /// A runnable peer pinned to the picked thread's own core has
+    /// no free core to take however idle the others are: it IS a
+    /// yield target, and it does not widen the clock divisor.
+    #[test]
+    fn a_peer_pinned_to_the_picked_core_is_a_yield_target() {
+        let host = Arc::new(Mutex::new(MockHost::default()));
+        let (charges, others) = {
+            let h = host.lock().unwrap();
+            (h.charges.clone(), h.others.clone())
+        };
+        let (a, a_ticks) = thread(0x40, 0x40);
+        let (b, _b_ticks) = thread(0x41, 0x40);
+        let mut core = core_with(a, &host, vec![b]);
+        core.parallel = true;
+        // Both pinned to core 0 (bit 16 names the first user core).
+        core.threads[0].affinity = 1 << 16;
+        core.threads[1].affinity = 1 << 16;
+        assert_eq!(core.pick_next_on(&[0, 1, 2]), Some((0, 0)));
+        assert_eq!(*others.lock().unwrap(), vec![(0x40, 1)]);
+        core.threads[0].state = ThreadState::Running;
+        a_ticks.set(900);
+        assert_eq!(core.on_suspended(0, Stop::Blocked, u64::MAX), None);
+        assert_eq!(*charges.lock().unwrap(), vec![(1, 900, Some(900))]);
+    }
+
+    /// The baton divisor is counted at the fold, as it always was:
+    /// a peer the picked thread wakes mid-resume (a mutex unlock)
+    /// is runnable at the fold and divides the charge, even
+    /// though nobody was runnable beside the pick. Sampling the
+    /// runnable total at the pick would charge this resume whole.
+    #[test]
+    fn a_baton_peer_woken_mid_resume_still_divides_the_charge() {
+        let host = Arc::new(Mutex::new(MockHost::default()));
+        let (charges, others) = {
+            let h = host.lock().unwrap();
+            (h.charges.clone(), h.others.clone())
+        };
+        let (a, a_ticks) = thread(0x40, 0x40);
+        let (b, _b_ticks) = thread(0x41, 0x40);
+        let mut core = core_with(a, &host, vec![b]);
+        core.threads[1].state = ThreadState::Blocked;
+        assert_eq!(core.pick_next(), Some(0));
+        assert_eq!(*others.lock().unwrap(), vec![(0x40, 0)]);
+        // The resume unlocks the mutex B was parked on.
+        core.threads[1].state = ThreadState::Runnable;
+        a_ticks.set(900);
+        assert_eq!(core.on_suspended(0, Stop::Quantum, u64::MAX), None);
+        assert_eq!(
+            *charges.lock().unwrap(),
+            vec![(2, 900, Some(900))],
+            "the fold counts the woken peer, as the baton always did"
+        );
+    }
+
+    /// The waiting count and the divisor follow the coordinator's
+    /// actual placement, not a maximum matching: beside the pick
+    /// the free cores are {1, 2}, the higher-priority peer H may
+    /// take either and the lower L only core 1. A matching seats
+    /// both (H on 2, L on 1), but the coordinator picks H first
+    /// and puts it on its lowest allowed core, 1 - so L is left
+    /// waiting: it is a yield target and does not widen the
+    /// divisor.
+    #[test]
+    fn a_peer_the_coordinator_leaves_waiting_counts_as_waiting() {
+        let host = Arc::new(Mutex::new(MockHost::default()));
+        let (charges, others) = {
+            let h = host.lock().unwrap();
+            (h.charges.clone(), h.others.clone())
+        };
+        let (p, p_ticks) = thread(0x40, 0x40);
+        let (h, _h_ticks) = thread(0x41, 0x50);
+        let (l, _l_ticks) = thread(0x42, 0x60);
+        let mut core = core_with(p, &host, vec![h, l]);
+        core.parallel = true;
+        core.threads[0].affinity = 1 << 16;
+        core.threads[1].affinity = (1 << 17) | (1 << 18);
+        core.threads[2].affinity = 1 << 17;
+        assert_eq!(core.pick_next_on(&[0, 1, 2]), Some((0, 0)));
+        assert_eq!(
+            *others.lock().unwrap(),
+            vec![(0x40, 1)],
+            "L is left waiting for a core"
+        );
+        // The coordinator's own next picks prove the placement
+        // the count assumed: H takes core 1, then L cannot take
+        // the core that is left.
+        core.threads[0].state = ThreadState::Running;
+        assert_eq!(core.pick_next_on(&[1, 2]), Some((1, 1)));
+        core.threads[1].state = ThreadState::Running;
+        assert_eq!(core.pick_next_on(&[2]), None);
+        p_ticks.set(900);
+        assert_eq!(core.on_suspended(0, Stop::Blocked, u64::MAX), None);
+        assert_eq!(
+            *charges.lock().unwrap(),
+            vec![(2, 900, Some(900))],
+            "the divisor is the pick and H; L never ran beside it"
+        );
+    }
+
+    /// The ignore-affinity progress fallback seats the pick when
+    /// nothing runnable can take a free core and nothing is
+    /// running - with fewer workers than user cores, every
+    /// runnable thread pinned past them. It does not seat the
+    /// peer beside the pick: once the pick is running the
+    /// fallback is gone, so the peer waits and counts.
+    #[test]
+    fn the_affinity_fallback_does_not_place_the_peer_beside_the_pick() {
+        let host = Arc::new(Mutex::new(MockHost::default()));
+        let (charges, others) = {
+            let h = host.lock().unwrap();
+            (h.charges.clone(), h.others.clone())
+        };
+        let (a, a_ticks) = thread(0x40, 0x40);
+        let (b, _b_ticks) = thread(0x41, 0x40);
+        let mut core = core_with(a, &host, vec![b]);
+        core.parallel = true;
+        // Both pinned to core 2; only cores 0 and 1 are free.
+        core.threads[0].affinity = 1 << 18;
+        core.threads[1].affinity = 1 << 18;
+        assert_eq!(core.pick_next_on(&[0, 1]), Some((0, 0)));
+        assert_eq!(*others.lock().unwrap(), vec![(0x40, 1)]);
+        core.threads[0].state = ThreadState::Running;
+        assert_eq!(core.pick_next_on(&[1]), None, "the fallback is gone");
+        a_ticks.set(900);
+        assert_eq!(core.on_suspended(0, Stop::Blocked, u64::MAX), None);
+        assert_eq!(*charges.lock().unwrap(), vec![(1, 900, Some(900))]);
     }
 
     #[test]

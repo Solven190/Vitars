@@ -1168,6 +1168,7 @@ impl VitaState {
     /// thread ends). In preemptive mode this also wakes any thread parked joining
     /// it (`sceKernelWaitThreadEnd`).
     pub fn set_thread_exit(&mut self, thid: i32, code: u32) {
+        self.yields.forget(thid);
         let flip = self.flip_pacer.flip_count();
         if let Some(t) = self.threads.iter_mut().find(|t| t.uid == thid) {
             // A thread ENDING is reported (`RUST_LOG=vitars::thread=debug`) for the

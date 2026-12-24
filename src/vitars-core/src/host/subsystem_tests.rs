@@ -643,20 +643,30 @@ fn precomputed_records_claim_blocks_ladder_and_shadow() {
 
 // YieldElision
 
-/// A pick sets the runnable count and ends the run, a wake makes the thread not alone, and the
-/// run is capped: the yield AT the cap suspends and starts a fresh run.
+/// A pick sets the waiting count and ends the run, a wake makes the thread not alone, and the
+/// run is capped: the yield AT the cap suspends and starts a fresh run. All of it is per
+/// thread: a peer's pick, wake and run move nothing of this thread's.
 #[test]
 fn yield_elision_counts_picks_wakes_and_caps_the_run() {
     let mut y = YieldElision::default();
-    y.note_pick(0);
-    assert!(y.alone());
-    assert!(y.elide_within(2) && y.elide_within(2));
-    assert!(!y.elide_within(2), "the yield at the cap suspends");
-    assert_eq!(y.elided_run(), 0);
-    y.note_woken();
-    assert!(!y.alone());
-    y.note_pick(0);
-    assert!(y.alone() && y.elided_run() == 0);
+    y.note_pick(0x40, 0);
+    assert!(y.alone(0x40));
+    assert!(y.elide_within(0x40, 2) && y.elide_within(0x40, 2));
+    // A peer picked with threads waiting, mid-run of the first.
+    y.note_pick(0x41, 2);
+    assert!(!y.alone(0x41));
+    assert!(y.alone(0x40), "the peer's pick does not overwrite");
+    assert_eq!(y.elided_run(0x40), 2, "nor reset the elided run");
+    assert!(!y.elide_within(0x40, 2), "the yield at the cap suspends");
+    assert_eq!(y.elided_run(0x40), 0);
+    y.note_woken(0x40);
+    assert!(!y.alone(0x40));
+    y.note_pick(0x40, 0);
+    assert!(y.alone(0x40) && y.elided_run(0x40) == 0);
+    // An ended thread is forgotten; a reused id starts alone.
+    y.note_pick(0x41, 3);
+    y.forget(0x41);
+    assert!(y.alone(0x41) && y.elided_run(0x41) == 0);
     assert_eq!(y.mirror_base(), None);
     y.set_mirror_base(0x100);
     y.set_published(true);
