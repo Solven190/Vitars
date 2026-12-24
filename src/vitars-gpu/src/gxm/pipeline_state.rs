@@ -895,17 +895,21 @@ pub(super) fn report_unmapped_blend(what: &str) {
 /// The blend for a single-channel ALPHA target (`alpha_single_color_format`): the guest's
 /// ALPHA component drives every host channel. The stored alpha lives in the host's RED
 /// channel, so a factor naming the DESTINATION ALPHA has to read the destination colour
-/// instead; source-alpha factors are unchanged because the source is an alpha splat.
+/// instead, and the saturate factor, whose alpha component is one, is spelled one:
+/// copied whole into the host colour equation it would read the host destination alpha
+/// and lose the term. Other source-alpha factors are unchanged because the source is an
+/// alpha splat.
 pub(super) fn alpha_single_blend(b: wgpu::BlendState) -> wgpu::BlendState {
     use wgpu::BlendFactor as F;
-    let dst_as_red = |f: F| match f {
+    let host_factor = |f: F| match f {
         F::DstAlpha => F::Dst,
         F::OneMinusDstAlpha => F::OneMinusDst,
+        F::SrcAlphaSaturated => F::One,
         other => other,
     };
     let c = wgpu::BlendComponent {
-        src_factor: dst_as_red(b.alpha.src_factor),
-        dst_factor: dst_as_red(b.alpha.dst_factor),
+        src_factor: host_factor(b.alpha.src_factor),
+        dst_factor: host_factor(b.alpha.dst_factor),
         operation: b.alpha.operation,
     };
     wgpu::BlendState { color: c, alpha: c }

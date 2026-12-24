@@ -970,8 +970,11 @@ impl PipelineKey {
     /// with no faces, the primitive spellings sharing
     /// one topology, depth-func bits past the compare
     /// code, blend mask bits past the four channels,
-    /// and blend equations no written channel blends
-    /// with, replace and min/max factors included.
+    /// blend equations no written channel blends
+    /// with, replace and min/max factors included,
+    /// and the alpha-single alpha factors creation
+    /// respells (destination alpha as the stored
+    /// channel, saturate as one).
     /// The draw-state key keeps the raw spelling
     /// whole: its entry carries the per-draw stencil
     /// references and geometry lists this key drops.
@@ -1033,6 +1036,20 @@ impl PipelineKey {
                 self.blend_state[5],
                 self.blend_state[6],
             );
+            // Alpha-single creation respells these alpha
+            // factors (see the pipeline blend): spell
+            // them as creation reads them.
+            let alpha = if self.alpha_single {
+                let respell = |f: u8| match f {
+                    8 => 6,
+                    9 => 7,
+                    10 => 1,
+                    other => other,
+                };
+                (alpha.0, respell(alpha.1), respell(alpha.2))
+            } else {
+                alpha
+            };
             self.blend_state = [
                 self.blend_state[0], colour.0, alpha.0, colour.1, colour.2, alpha.1, alpha.2,
             ];
@@ -5288,5 +5305,31 @@ mod tests {
         let mut other = pipeline_key();
         other.vertex_layout[0].2 = vk::Format::R8G8B8A8_UNORM;
         assert_ne!(key.index_hash(), other.index_hash());
+    }
+
+    #[test]
+    fn alpha_single_blend_spellings_canonicalise_together() {
+        // Creation spells the alpha equation's saturate
+        // factor as one and its destination-alpha factors
+        // as the stored channel, so those spellings and
+        // the direct ones are one canonical key; the
+        // colour equation an alpha-single target never
+        // blends with drops whole.
+        let mut saturate = pipeline_key();
+        saturate.alpha_single = true;
+        saturate.blend_state = [15, 1, 1, 11, 11, 10, 8];
+        saturate.canonicalize();
+        assert_eq!(saturate.blend_state, [1, 0, 1, 0, 0, 1, 6]);
+        let mut direct = pipeline_key();
+        direct.alpha_single = true;
+        direct.blend_state = [15, 1, 1, 4, 5, 1, 6];
+        direct.canonicalize();
+        assert!(saturate == direct);
+        assert_eq!(saturate.index_hash(), direct.index_hash());
+        // A plain target keeps saturate in both equations.
+        let mut plain = pipeline_key();
+        plain.blend_state = [15, 1, 1, 10, 0, 10, 0];
+        plain.canonicalize();
+        assert_eq!(plain.blend_state, [15, 1, 1, 10, 0, 10, 0]);
     }
 }

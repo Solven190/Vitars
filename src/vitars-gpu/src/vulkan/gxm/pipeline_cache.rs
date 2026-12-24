@@ -474,11 +474,16 @@ impl GxmSceneRenderer {
             };
             // Raw64 words cannot blend; alpha-single blends its
             // one channel by the guest alpha equation, with
-            // destination alpha read as that channel.
+            // destination alpha read as that channel and the
+            // saturate factor, whose alpha component is one,
+            // spelled one: copied whole into the host colour
+            // equation it would read the host destination
+            // alpha instead and lose the term.
             let (cs, cd, co, asrc, adst, ao) = if key.alpha_single {
                 let red = |f: vk::BlendFactor| match f {
                     vk::BlendFactor::DST_ALPHA => vk::BlendFactor::DST_COLOR,
                     vk::BlendFactor::ONE_MINUS_DST_ALPHA => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+                    vk::BlendFactor::SRC_ALPHA_SATURATE => vk::BlendFactor::ONE,
                     other => other,
                 };
                 (red(asrc), red(adst), ao, red(asrc), red(adst), ao)

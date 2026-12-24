@@ -99,7 +99,7 @@ mod color_mask_tests {
 
 #[cfg(test)]
 mod blend_mapping_tests {
-    use super::gxm_blend_state;
+    use super::{alpha_single_blend, gxm_blend_state};
     use wgpu::{BlendFactor as F, BlendOperation as O};
 
     #[test]
@@ -119,6 +119,24 @@ mod blend_mapping_tests {
         assert_eq!(alpha_none.alpha.src_factor, F::One);
         assert_eq!(alpha_none.alpha.dst_factor, F::Zero);
         assert_eq!(alpha_none.alpha.operation, O::Add);
+    }
+
+    #[test]
+    fn alpha_single_saturate_blends_as_one() {
+        // The saturate factor's alpha component is one; copied into the host colour
+        // equation it would read the host destination alpha and lose the term.
+        let saturate = alpha_single_blend(gxm_blend_state([15, 1, 1, 1, 0, 10, 10]).unwrap());
+        assert_eq!(saturate.color.src_factor, F::One);
+        assert_eq!(saturate.color.dst_factor, F::One);
+        assert_eq!(saturate.alpha, saturate.color);
+        // Destination alpha reads the stored channel, as before.
+        let dst_alpha = alpha_single_blend(gxm_blend_state([15, 1, 1, 1, 0, 8, 9]).unwrap());
+        assert_eq!(dst_alpha.color.src_factor, F::Dst);
+        assert_eq!(dst_alpha.color.dst_factor, F::OneMinusDst);
+        // A plain target keeps the native factor.
+        let plain = gxm_blend_state([15, 1, 1, 10, 0, 10, 0]).unwrap();
+        assert_eq!(plain.color.src_factor, F::SrcAlphaSaturated);
+        assert_eq!(plain.alpha.src_factor, F::SrcAlphaSaturated);
     }
 }
 

@@ -5444,6 +5444,86 @@ fn the_host_draws_unused_factor11_blend_state() {
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
 }
 
+/// `SRC_ALPHA_SATURATE` in the alpha equation of an
+/// alpha-single target: the factor's alpha component is
+/// one, so the stored channel takes the term whole. The
+/// host colour equation the alpha equation is copied into
+/// would instead read the host destination alpha (one,
+/// under the red-only write mask) and zero the term.
+/// Both factor positions, the canonical pipeline the
+/// `ONE` spelling shares, and the native factor on a
+/// plain target are pinned exact. Hosts without Vulkan
+/// skip.
+#[test]
+fn the_host_blends_alpha_single_saturate_as_one() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let single = |draws| {
+        let mut pass = scene(draws);
+        pass.target.as_mut().expect("target").format = 0x8090_0000;
+        pass
+    };
+    let alpha_blend = |colour: [f32; 4], src: u8, dst: u8| {
+        let mut one = draw(colour);
+        one.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 1, 0, src, dst];
+        one
+    };
+
+    // Source position: alpha one under saturate/zero
+    // stores 255, not the zero the host factor gives.
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &single(vec![alpha_blend([0.0, 0.0, 0.0, 1.0], 10, 0)]), clear)
+            .expect("alpha-single saturate source scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    // The ONE spelling is the same canonical pipeline.
+    let pipelines = renderer.state.pipelines.len();
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &single(vec![alpha_blend([0.0, 0.0, 0.0, 1.0], 1, 0)]), clear)
+            .expect("alpha-single one source scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+    assert_eq!(renderer.state.pipelines.len(), pipelines);
+
+    // Destination position: a seeded 128 under zero/
+    // saturate is kept whole by a zero-alpha draw.
+    let pixels = drawn(
+        renderer
+            .draw_scene(
+                &device,
+                &single(vec![
+                    alpha_blend([0.0, 0.0, 0.0, 0.5], 1, 0),
+                    alpha_blend([0.0, 0.0, 0.0, 0.0], 0, 10),
+                ]),
+                clear,
+            )
+            .expect("alpha-single saturate destination scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [128, 0, 0, 255]));
+
+    // A plain target keeps the native factor in its
+    // colour equation: destination alpha one zeroes the
+    // red term, destination alpha zero passes it whole.
+    let mut colour_blend = draw([1.0, 0.0, 0.0, 1.0]);
+    colour_blend.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 10, 0, 1, 0];
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![colour_blend.clone()]), clear)
+            .expect("plain saturate scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 0, 0, 255]));
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![colour_blend]), [0.0, 0.0, 0.0, 0.0])
+            .expect("plain saturate clear-alpha scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
+}
+
 /// Guest-memory windows and vertex samplers draw on the real
 /// loader: a vertex window, a fragment window, a vertex
 /// sampler, and an unbound fragment unit's zero texel. Each
