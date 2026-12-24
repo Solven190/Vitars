@@ -18,9 +18,12 @@ fn uncovered(len: usize, cover: &[(u32, u32)]) -> impl Iterator<Item = (usize, u
 /// A [`GuestCtx`]'s stamp operations as a [`StampMap`], for the
 /// engines whose map is not lendable: the proof code runs one
 /// form, and only a lent map may leave the guest thread. Its
-/// `stamp_activity` keeps the trait default - no stamper can
-/// overlap a proof inside a host call - which is the claim that
-/// confines this adapter to the guest thread.
+/// landing accounting forwards the memory's own: under
+/// parallel resumes a peer core's stamper overlaps a proof
+/// inside a host call exactly as it overlaps a worker's, and
+/// the trait default's claim that none can was the hole that
+/// let the guest-thread proof record a stamp over a landing
+/// still in flight.
 struct CtxStampMap<'a, 'b>(&'a GuestCtx<'b>);
 
 impl StampMap for CtxStampMap<'_, '_> {
@@ -40,6 +43,10 @@ impl StampMap for CtxStampMap<'_, '_> {
     fn note_stack_range(&self, off: usize, len: usize) {
         self.0
             .note_stack_range(self.0.base.wrapping_add(off as u32), len);
+    }
+    fn stamp_activity_range(&self, off: usize, len: usize) -> StampActivity {
+        self.0
+            .stamp_activity_range(self.0.base.wrapping_add(off as u32), len)
     }
 }
 
@@ -233,6 +240,25 @@ impl TextureSnapshots {
         self.parallel_resumes_live = live;
     }
 
+    /// May a stamp be recorded for `[addr, addr + len)` against
+    /// bytes just read or proved, given the landing accounting
+    /// captured before the read? Only when no stamper overlapped
+    /// it: a writer that loaded the epoch before the scene armed
+    /// its stamp stamps that old epoch under the recorded one,
+    /// and the range then reads clean over changed bytes for
+    /// ever. A stamper starting after this check loads an epoch
+    /// at or after the recorded stamp, so its stamp reads dirty.
+    /// Declining costs one compare on the next use, never an
+    /// answer. See `StampMap`'s landing contract.
+    fn stamp_recordable(
+        ctx: &GuestCtx,
+        addr: u32,
+        len: usize,
+        before: StampActivity,
+    ) -> bool {
+        before.quiescent() && ctx.stamp_activity_range(addr, len) == before
+    }
+
     /// The current bytes of the texture of `len` bytes at guest address `addr`,
     /// reusing the retained snapshot when guest memory still holds the same bytes.
     pub(super) fn get_or_read(&mut self, ctx: &GuestCtx, addr: u32, len: usize) -> Arc<[u8]> {
@@ -240,6 +266,9 @@ impl TextureSnapshots {
         // One epoch per scene, taken at the scene's first snapshot - see `restamp` for why this
         // is not per texture, and what it cost when it was.
         self.arm_scene_stamp(ctx);
+        // The landing accounting before any read or proof below:
+        // a stamp is recorded only if no stamper overlapped it.
+        let activity = ctx.stamp_activity_range(addr, len);
         // A USE, RECORDED BEFORE ANY OF THE LADDER BELOW. This is what makes eviction
         // possible at all: without it the only orders available are insertion and hash order,
         // and neither says which textures the title is still drawing. Every exit from this
@@ -336,7 +365,9 @@ impl TextureSnapshots {
                 // at or after the recorded stamp and would have read dirty here.
                 // The same argument `prove_stamp_clean_map` already rests on.
                 let current = retained.clone().expect("set whenever an entry exists");
-                self.record_stamp(addr, len);
+                if Self::stamp_recordable(ctx, addr, len, activity) {
+                    self.record_stamp(addr, len);
+                }
                 return current;
             }
             dirty_page_census(ctx, addr, len, &self.stamps);
@@ -361,7 +392,9 @@ impl TextureSnapshots {
                 // the untouched branch above.
                 match current {
                     Reread::Unchanged(p) => {
-                        self.restamp_runs(ctx, addr, len, &runs);
+                        if Self::stamp_recordable(ctx, addr, len, activity) {
+                            self.restamp_runs(ctx, addr, len, &runs);
+                        }
                         self.run_scratch = runs;
                         return p;
                     }
@@ -369,7 +402,9 @@ impl TextureSnapshots {
                         self.mutable.insert((addr, len));
                         crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
                         self.insert(addr, len, bytes.clone());
-                        self.restamp_runs(ctx, addr, len, &runs);
+                        if Self::stamp_recordable(ctx, addr, len, activity) {
+                            self.restamp_runs(ctx, addr, len, &runs);
+                        }
                         self.run_scratch = runs;
                         return bytes;
                     }
@@ -403,7 +438,9 @@ impl TextureSnapshots {
                     // so stamp them: without this the shortcut above could never take
                     // hold for a texture whose stamp was dropped (a wrapped epoch, a
                     // cleared cache), and it would pay the full compare for ever.
-                    self.restamp(ctx, addr, len);
+                    if Self::stamp_recordable(ctx, addr, len, activity) {
+                        self.restamp(ctx, addr, len);
+                    }
                     return current;
                 }
                 // Seen to change ONCE is enough to keep it on the per-scene cadence for
@@ -447,7 +484,9 @@ impl TextureSnapshots {
         if let Some(p) = retained
             && bytes_eq(&raw, &p)
         {
-            self.restamp(ctx, addr, len);
+            if Self::stamp_recordable(ctx, addr, len, activity) {
+                self.restamp(ctx, addr, len);
+            }
             return p;
         }
         let bytes: Arc<[u8]> = raw;
@@ -461,7 +500,9 @@ impl TextureSnapshots {
             .then(|| self.stamp_restored_identity(ctx, addr, len))
             .flatten();
         self.insert_inner(addr, len, bytes.clone(), proven);
-        self.restamp(ctx, addr, len);
+        if Self::stamp_recordable(ctx, addr, len, activity) {
+            self.restamp(ctx, addr, len);
+        }
         bytes
     }
 
@@ -973,6 +1014,10 @@ impl TextureSnapshots {
         // Before the bump, so overlapping proofs dirty and
         // the authored stamp below stays above the stamp.
         ctx.stamp_authored_range(addr, len);
+        // Captured after our own pre-stamp landed: a peer stamper
+        // overlapping the bump, arm and write below loaded the
+        // pre-bump epoch and would stamp under the authored one.
+        let activity = ctx.stamp_activity_range(addr, len);
         // `None` is an engine that tracks no stores: it has no fast path to arm, the entry is
         // still the right bytes, and the ordinary compare will confirm it and cost one pass.
         let Some((stamp, wrapped)) = ctx.bump_dirty_epoch() else {
@@ -1011,6 +1056,11 @@ impl TextureSnapshots {
         self.stamps.insert((addr, len), stamp);
         ctx.protect_range(addr, len);
         ctx.write_bytes_authored(addr, &bytes);
+        if !Self::stamp_recordable(ctx, addr, len, activity) {
+            // A landing overlapped the authoring: the bytes are
+            // the picture, but no stamp may certify them.
+            self.stamps.remove(&(addr, len));
+        }
     }
 
     /// The current bytes of the VERTEX buffer of `len` bytes at guest address `addr`, reusing
@@ -1210,6 +1260,7 @@ impl TextureSnapshots {
             return Arc::from(&[][..]);
         }
         self.arm_scene_stamp(ctx);
+        let activity = ctx.stamp_activity_range(addr, len);
         let key = (addr, len);
         if let Some((bytes, stamp)) = self.window_entries.get(&key)
             && *stamp != 0
@@ -1230,7 +1281,11 @@ impl TextureSnapshots {
             && live.len() == held.len()
             && bytes_eq(live, held)
         {
-            *st = self.scene_stamp;
+            *st = if Self::stamp_recordable(ctx, addr, len, activity) {
+                self.scene_stamp
+            } else {
+                0
+            };
             crate::perf::note_hit(phases.1);
             if count_hit_bytes {
                 crate::perf::note_bytes(phases.1, len);
@@ -1240,7 +1295,11 @@ impl TextureSnapshots {
         crate::perf::note_hit(phases.2);
         crate::perf::note_bytes(phases.2, len);
         let raw = ctx.read_bytes_arc(addr, len);
-        let stamp = self.scene_stamp;
+        let stamp = if Self::stamp_recordable(ctx, addr, len, activity) {
+            self.scene_stamp
+        } else {
+            0
+        };
         if let Some((held, st)) = self.window_entries.get_mut(&key) {
             if bytes_eq(&raw, held) {
                 *st = stamp;
@@ -2285,6 +2344,7 @@ impl TextureSnapshots {
             return Arc::from(&[][..]);
         }
         self.arm_scene_stamp(ctx);
+        let activity = ctx.stamp_activity_range(addr, len);
         // A use - see the same stamp in `get_or_read`.
         self.vertex_used.insert((addr, len), self.frame_seq);
         // NO once-a-scene shortcut here - see `vertex_entries` for why geometry cannot take one.
@@ -2313,7 +2373,9 @@ impl TextureSnapshots {
             && bytes_eq(live, p)
         {
             let same = p.clone();
-            self.stamp_vertices(ctx, addr, len);
+            if Self::stamp_recordable(ctx, addr, len, activity) {
+                self.stamp_vertices(ctx, addr, len);
+            }
             return same;
         }
         // Straight into an `Arc` - see `read_bytes_arc` for the pass this saves on a path
@@ -2328,7 +2390,9 @@ impl TextureSnapshots {
             && bytes_eq(&raw, p)
         {
             let same = p.clone();
-            self.stamp_vertices(ctx, addr, len);
+            if Self::stamp_recordable(ctx, addr, len, activity) {
+                self.stamp_vertices(ctx, addr, len);
+            }
             return same;
         }
         // ...and the same bytes held under a DIFFERENT address, which is what a title that
@@ -2420,7 +2484,9 @@ impl TextureSnapshots {
             }
             self.vertex_content_bytes += bytes.len();
         }
-        self.stamp_vertices(ctx, addr, len);
+        if Self::stamp_recordable(ctx, addr, len, activity) {
+                self.stamp_vertices(ctx, addr, len);
+            }
         bytes
     }
 
@@ -2460,6 +2526,7 @@ impl TextureSnapshots {
             };
         }
         self.arm_scene_stamp(ctx);
+        let activity = ctx.stamp_activity_range(addr, len);
         let key = (addr, len, elem);
         // A use - see the same stamp in `get_or_read`.
         self.index_used.insert(key, self.frame_seq);
@@ -2497,7 +2564,9 @@ impl TextureSnapshots {
                     })
             });
             if unchanged {
-                if self.scene_stamp != 0 {
+                if self.scene_stamp != 0
+                    && Self::stamp_recordable(ctx, addr, len, activity)
+                {
                     self.index_stamps.insert(key, self.scene_stamp);
                 }
                 return v.clone();
@@ -2580,7 +2649,7 @@ impl TextureSnapshots {
             self.index_bytes -= old.held_bytes();
         }
         self.index_bytes += value.held_bytes();
-        if self.scene_stamp != 0 {
+        if self.scene_stamp != 0 && Self::stamp_recordable(ctx, addr, len, activity) {
             self.index_stamps.insert(key, self.scene_stamp);
         }
         value

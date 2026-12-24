@@ -426,6 +426,20 @@ pub trait GuestMemory {
     fn stamp_map(&self) -> Option<Arc<dyn StampMap + Send + Sync>> {
         None
     }
+
+    /// The stamp-landing accounting over rebased
+    /// `[off, off + len)` - [`StampMap::stamp_activity_range`]
+    /// through the memory itself, for a proof or an
+    /// establishment running on the guest thread while peer
+    /// cores store beside it. The default claims no stamper
+    /// can overlap, exact only for a backing whose stores
+    /// cannot run beside a host call; a backing that lends a
+    /// stamp map MUST override this with the same accounting
+    /// the lent map reports, or the guest-thread form of the
+    /// proof records stamps the lent form would decline.
+    fn stamp_activity_range(&self, _off: usize, _len: usize) -> StampActivity {
+        StampActivity::default()
+    }
 }
 
 /// THE DIRTY-STAMP MAP, LENT WITHOUT GUEST MEMORY.
@@ -1027,6 +1041,9 @@ impl GuestMemory for PrefetchedMemory<'_> {
     fn stamp_map(&self) -> Option<Arc<dyn StampMap + Send + Sync>> {
         self.base.stamp_map()
     }
+    fn stamp_activity_range(&self, off: usize, len: usize) -> StampActivity {
+        self.base.stamp_activity_range(off, len)
+    }
 }
 
 #[cfg(test)]
@@ -1420,6 +1437,18 @@ impl<'a> GuestCtx<'a> {
 
     /// The lendable stamp map with this context's base - see
     /// [`GuestMemory::stamp_map`] and [`StampHandle`].
+    /// The stamp-landing accounting over `[addr, addr + len)`
+    /// - see [`GuestMemory::stamp_activity_range`]. An address
+    /// below the region base answers the whole-map default of
+    /// no accounting, which is what a range the map cannot
+    /// name already gets from `dirty_since`'s `None`.
+    pub fn stamp_activity_range(&self, addr: u32, len: usize) -> StampActivity {
+        match self.offset(addr) {
+            Some(off) => self.mem.stamp_activity_range(off, len),
+            None => StampActivity::default(),
+        }
+    }
+
     pub fn stamp_handle(&self) -> Option<StampHandle> {
         self.mem
             .stamp_map()

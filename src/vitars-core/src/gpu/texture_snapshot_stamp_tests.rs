@@ -3760,6 +3760,10 @@ struct RacingShared {
     epoch: AtomicU8,
     race: Mutex<Option<(Option<usize>, usize, u8)>>,
     race_write: Mutex<Option<(usize, u8)>>,
+    /// Stamp-landing accounting, as a lendable map reports it:
+    /// a test holds a stamper in flight across an establishment
+    /// by setting `in_flight` before it.
+    activity: Mutex<StampActivity>,
 }
 
 impl RacingShared {
@@ -3784,6 +3788,7 @@ impl RacingMemory {
                 epoch: AtomicU8::new(1),
                 race: Mutex::new(None),
                 race_write: Mutex::new(None),
+                activity: Mutex::new(StampActivity::default()),
             }),
         }
     }
@@ -3953,6 +3958,9 @@ impl GuestMemory for RacingMemory {
         }
         self.shared.epoch.store(next, Ordering::SeqCst);
         Some((next, false))
+    }
+    fn stamp_activity_range(&self, _off: usize, _len: usize) -> StampActivity {
+        *self.shared.activity.lock().unwrap()
     }
     fn rebase_dirty_epoch(&self, floor: u8) -> Option<u8> {
         for s in &self.shared.map {
@@ -4344,4 +4352,45 @@ fn a_peer_store_mid_scene_is_seen_while_parallel_resumes_are_live() {
         "a same-scene repeat under parallel resumes re-proves from stamps"
     );
     snaps.set_parallel_resumes_live(false);
+}
+
+/// A stamper that loaded the epoch BEFORE the scene armed its
+/// stamp and lands after the establishment read: it stamps
+/// the old epoch under the recorded scene stamp, so the page
+/// reads clean over the new bytes for ever - unless the
+/// establishment validates the landing accounting across its
+/// read and records no stamp while a landing overlaps it.
+#[test]
+fn an_establishment_overlapping_a_stamp_landing_records_no_stamp() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    // The peer's stamper is in flight, holding the pre-scene
+    // epoch, while the snapshot is established.
+    mem.shared.activity.lock().unwrap().in_flight = 1;
+    let first = {
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        snaps.get_or_read(&ctx, addr, 2048)
+    };
+    assert_eq!(first[7], 0, "the read may miss the in-flight store");
+    // The landing completes: bytes land, stamped at the epoch
+    // it loaded before the scene bump - below the scene stamp.
+    {
+        let mut activity = mem.shared.activity.lock().unwrap();
+        activity.in_flight = 0;
+        activity.completed += 1;
+    }
+    mem.shared.map[8].store(1, Ordering::SeqCst);
+    mem.shared.bytes.lock().unwrap()[8 * PAGE + 7] = 0xAB;
+    // Next scene must see the store, not prove the stale
+    // bytes clean from a stamp recorded over the landing.
+    let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+    snaps.begin_scene();
+    let second = snaps.get_or_read(&ctx, addr, 2048);
+    assert_eq!(
+        second[7], 0xAB,
+        "no stamp may be recorded over an overlapping landing"
+    );
 }

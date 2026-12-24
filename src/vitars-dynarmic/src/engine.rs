@@ -1591,6 +1591,9 @@ impl RuntimeMemory for HostMem<'_> {
     fn stamp_map(&self) -> Option<Arc<dyn StampMap + Send + Sync>> {
         self.stamp_map.cloned()
     }
+    fn stamp_activity_range(&self, off: usize, len: usize) -> StampActivity {
+        self.tracker.activity_range(off, len)
+    }
 }
 
 macro_rules! mem_impl {
