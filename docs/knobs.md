@@ -332,9 +332,9 @@ not just the frame you care about.
 | `VITARS_IO_WALL_FLOOR` | src/vitars-core/src/host/snapshot_cache.rs | `VITARS_IO_WALL_FLOOR` (default on): the wall-clock floor that advances the game clock advances the storage clock too - see `VitaState::wall_floor_tick`. |
 | `VITARS_JPEG_BENCH` | src/vitars-core/src/hle/media/jpeg.rs | `VITARS_JPEG_BENCH=<path to a .jpg>` selects the image. |
 | `VITARS_LATE_RETIRE_SUPERSEDED` | src/vitars-core/src/capture/capture.rs | `VITARS_LATE_RETIRE_SUPERSEDED=0`: the arm back for [`Capture::retire_oldest_untaken_frame`] - retire every resolved scene of an old untaken frame and keep every pending one. |
-| `VITARS_LINK_NO_BODY_MEMO` | src/vitars-shader/src/link/mod.rs | A stage body's WGSL text, emitted once per distinct program blob: the text is a function of the program alone, and a title links each program into many pairs (22% of a link was this emission, repeated for every pair). |
+| `VITARS_LINK_NO_BODY_MEMO` | src/vitars-shader/src/link/mod.rs | A stage body's WGSL text, emitted once per distinct program blob and emission epoch: the text is a function of the program and the standing arms, and a title links each program into many pairs (22% of a link was this emission, repeated for every pair). |
 | `VITARS_LINK_NO_MEMO` | src/vitars-shader/src/link/mod.rs | - |
-| `VITARS_LINK_NO_RC_MEMO` | src/vitars-shader/src/link/mod.rs | A program's decode, done once per distinct blob. |
+| `VITARS_LINK_NO_RC_MEMO` | src/vitars-shader/src/link/mod.rs | A program's recompile, done once per distinct blob and emission epoch. |
 | `VITARS_LINK_OLD_F16` | src/vitars-shader/src/link/emit.rs | Whether `expr` can only ever hold a value that is ALREADY exactly a 16-bit float, so the store rounding it would round nothing. |
 | `VITARS_LINK_OLD_PARSE` | src/vitars-shader/src/link/emit.rs | Split `line` into the store it performs, if it is one of the recognised shapes, and the right-hand text that store did not account for. |
 | `VITARS_LINK_OLD_REWRITE` | src/vitars-shader/src/link/emit.rs | [`rewrite_half_line`] appended to `out` - and a line with nothing to rewrite (no kept store, no half read at all) appended AS IS, with no allocation: most lines of a module. |

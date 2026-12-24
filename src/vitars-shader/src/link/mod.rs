@@ -427,13 +427,15 @@ pub struct PatcherPair {
     pub attrs: Vec<(u32, u8, u8)>,
 }
 
-/// The last key field is the native-f16 arm the module was
-/// linked under: the arm is a global the renderer sets from
-/// its device, and a module linked for one arm must never
-/// be served to a device on the other.
-pub(super) type MemoEntry = (std::sync::Arc<[u8]>, std::sync::Arc<[u8]>, LinkOptions, bool, Result<std::sync::Arc<LinkedProgram>, LinkError>);
+/// The last key field is the emission epoch the module was
+/// linked under ([`crate::emission_epoch`]): the emission
+/// arms are globals the renderer sets from its device and
+/// knobs, and a module spelled under arms that no longer
+/// stand must never be served as the current spelling.
+pub(super) type MemoEntry = (std::sync::Arc<[u8]>, std::sync::Arc<[u8]>, LinkOptions, u64, Result<std::sync::Arc<LinkedProgram>, LinkError>);
 
-/// Translations by `(vertex blob, fragment blob, options)` - see [`link_programs_memo`].
+/// Translations by `(vertex blob, fragment blob, options, emission epoch)` - see
+/// [`link_programs_memo`].
 pub(super) static LINK_MEMO: std::sync::Mutex<Option<std::collections::HashMap<(u64, u64), Vec<MemoEntry>>>> =
     std::sync::Mutex::new(None);
 /// Entries across all buckets, for the bound.
@@ -485,7 +487,7 @@ pub(super) fn memo_find(v: &[u8], f: &[u8], opts: &LinkOptions) -> Option<Result
     let key = (blob_hash(v), blob_hash(f));
     let g = LINK_MEMO.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref()?.get(&key)?.iter().find(|e| {
-        e.3 == crate::wgsl::native_f16_arm()
+        e.3 == crate::emission_epoch()
             && opts_scalars_eq(&e.2, opts)
             && &*e.0 == v
             && &*e.1 == f
@@ -493,7 +495,7 @@ pub(super) fn memo_find(v: &[u8], f: &[u8], opts: &LinkOptions) -> Option<Result
     }).map(|e| e.4.clone())
 }
 
-pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, arm: bool, r: Result<std::sync::Arc<LinkedProgram>, LinkError>) {
+pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, epoch: u64, r: Result<std::sync::Arc<LinkedProgram>, LinkError>) {
     let key = (blob_hash(v), blob_hash(f));
     let mut g = LINK_MEMO.lock().unwrap_or_else(|e| e.into_inner());
     let map = g.get_or_insert_with(Default::default);
@@ -503,7 +505,7 @@ pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, arm: bool, r: Re
     }
     let bucket = map.entry(key).or_default();
     if bucket.iter().any(|e| {
-        e.3 == arm
+        e.3 == epoch
             && opts_scalars_eq(&e.2, &opts)
             && &*e.0 == v
             && &*e.1 == f
@@ -511,7 +513,7 @@ pub(super) fn memo_store(v: &[u8], f: &[u8], opts: LinkOptions, arm: bool, r: Re
     }) {
         return;
     }
-    bucket.push((v.into(), f.into(), opts, arm, r));
+    bucket.push((v.into(), f.into(), opts, epoch, r));
     LINK_MEMO_LEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -528,7 +530,7 @@ pub(super) struct IdentityEntry {
     v: std::sync::Arc<[u8]>,
     f: std::sync::Arc<[u8]>,
     opts: LinkOptions,
-    arm: bool,
+    epoch: u64,
     result: Result<std::sync::Arc<LinkedProgram>, LinkError>,
 }
 
@@ -563,9 +565,9 @@ fn identity_entry_matches(
     v: &std::sync::Arc<[u8]>,
     f: &std::sync::Arc<[u8]>,
     opts: &LinkOptions,
-    arm: bool,
+    epoch: u64,
 ) -> bool {
-    e.arm == arm
+    e.epoch == epoch
         && std::sync::Arc::ptr_eq(&e.v, v)
         && std::sync::Arc::ptr_eq(&e.f, f)
         && opts_scalars_eq(&e.opts, opts)
@@ -577,12 +579,12 @@ fn identity_find(
     f: &std::sync::Arc<[u8]>,
     opts: &LinkOptions,
 ) -> Option<Result<std::sync::Arc<LinkedProgram>, LinkError>> {
-    let arm = crate::wgsl::native_f16_arm();
+    let epoch = crate::emission_epoch();
     let g = IDENTITY_MEMO.lock().unwrap_or_else(|e| e.into_inner());
     g.as_ref()?
         .get(&identity_key(v, f))?
         .iter()
-        .find(|e| identity_entry_matches(e, v, f, opts, arm))
+        .find(|e| identity_entry_matches(e, v, f, opts, epoch))
         .map(|e| e.result.clone())
 }
 
@@ -590,7 +592,7 @@ fn identity_store(
     v: std::sync::Arc<[u8]>,
     f: std::sync::Arc<[u8]>,
     opts: LinkOptions,
-    arm: bool,
+    epoch: u64,
     result: Result<std::sync::Arc<LinkedProgram>, LinkError>,
 ) {
     let key = identity_key(&v, &f);
@@ -603,18 +605,19 @@ fn identity_store(
     let bucket = map.entry(key).or_default();
     if bucket
         .iter()
-        .any(|e| identity_entry_matches(e, &v, &f, &opts, arm))
+        .any(|e| identity_entry_matches(e, &v, &f, &opts, epoch))
     {
         return;
     }
-    bucket.push(IdentityEntry { v, f, opts, arm, result });
+    bucket.push(IdentityEntry { v, f, opts, epoch, result });
     IDENTITY_MEMO_LEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// A TRANSLATION IS A FUNCTION OF ITS INPUTS, SO IT IS DONE ONCE AND AHEAD WHEN IT CAN BE.
 ///
-/// [`link_programs_with`], memoised on EXACTLY its inputs - both blobs by content and the whole
-/// [`LinkOptions`] - so a hit is by construction the module a fresh link would produce.
+/// [`link_programs_with`], memoised on EXACTLY its inputs - both blobs by content, the whole
+/// [`LinkOptions`] and the emission epoch the arms stand at - so a hit is by construction the
+/// module a fresh link would produce.
 ///
 /// MEASURED: a golf title's session spent 731-780 ms of in-frame time in OUR translation (USSE ->
 /// IR -> WGSL), against 20-45 ms in the browser's compile and pipeline creation - every new pair
@@ -629,13 +632,13 @@ pub fn link_programs_memo(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Re
         MEMO_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return r;
     }
-    // The arm emission will read, captured before linking:
-    // if a device creation flips it mid-link, the module
-    // may mix arms and must not be memoised under either.
-    let arm = crate::wgsl::native_f16_arm();
+    // The epoch emission will read under, captured before
+    // linking: if a setter flips an arm mid-link, the module
+    // may mix spellings and must not be memoised under either.
+    let epoch = crate::emission_epoch();
     let r = link_programs_with(vbytes, fbytes, opts.clone()).map(std::sync::Arc::new);
-    if crate::wgsl::native_f16_arm() == arm {
-        memo_store(vbytes, fbytes, opts, arm, r.clone());
+    if crate::emission_epoch() == epoch {
+        memo_store(vbytes, fbytes, opts, epoch, r.clone());
     }
     r
 }
@@ -644,7 +647,7 @@ pub fn link_programs_memo(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Re
 /// `Arc`s, as the capture hands one allocation per program
 /// to every draw bound to it. An identity hit - the same
 /// vertex, fragment and patched-against allocations under
-/// the same scalar options, guest attributes and f16 arm -
+/// the same scalar options, guest attributes and emission epoch -
 /// answers without hashing or comparing either blob, which
 /// the content memo paid per draw. An identity miss falls
 /// through to the content memo unchanged, then records the
@@ -664,11 +667,11 @@ pub fn link_programs_memo_arc(
     }
     // Captured before the content lookup, as in
     // `link_programs_memo`: an arm flip under it must not
-    // record the result under either arm.
-    let arm = crate::wgsl::native_f16_arm();
+    // record the result under either spelling.
+    let epoch = crate::emission_epoch();
     let r = link_programs_memo(v, f, opts.clone());
-    if crate::wgsl::native_f16_arm() == arm {
-        identity_store(v.clone(), f.clone(), opts, arm, r.clone());
+    if crate::emission_epoch() == epoch {
+        identity_store(v.clone(), f.clone(), opts, epoch, r.clone());
     }
     r
 }
@@ -682,27 +685,29 @@ pub fn prelink(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions, now_ms: fn() -> 
         return;
     }
     let t0 = now_ms();
-    let arm = crate::wgsl::native_f16_arm();
+    let epoch = crate::emission_epoch();
     let r = link_programs_with(vbytes, fbytes, opts.clone()).map(std::sync::Arc::new);
     PRELINK_US.fetch_add(((now_ms() - t0).max(0.0) * 1000.0) as u64, std::sync::atomic::Ordering::Relaxed);
     PRELINK_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if crate::wgsl::native_f16_arm() == arm {
-        memo_store(vbytes, fbytes, opts, arm, r);
+    if crate::emission_epoch() == epoch {
+        memo_store(vbytes, fbytes, opts, epoch, r);
     }
 }
 
 /// Why a draw-time lookup for these inputs would MISS: `None` on a hit, else either "never
-/// translated" or the [`LinkOptions`] fields that differ from each translation already held for
-/// the same two blobs - i.e. which option a [`prelink`] guessed wrong. For the slow-link line.
+/// translated" or what differs from each translation already held for the same two blobs - the
+/// [`LinkOptions`] fields a [`prelink`] guessed wrong, or the emission epoch an arm flip moved.
+/// For the slow-link line.
 pub fn memo_miss_reason(v: &[u8], f: &[u8], opts: &LinkOptions) -> Option<String> {
     let key = (blob_hash(v), blob_hash(f));
     let g = LINK_MEMO.lock().unwrap_or_else(|e| e.into_inner());
-    let held: Vec<&LinkOptions> = g
+    let epoch = crate::emission_epoch();
+    let held: Vec<(&LinkOptions, u64)> = g
         .as_ref()
         .and_then(|m| m.get(&key))
-        .map(|b| b.iter().filter(|e| &*e.0 == v && &*e.1 == f).map(|e| &e.2).collect())
+        .map(|b| b.iter().filter(|e| &*e.0 == v && &*e.1 == f).map(|e| (&e.2, e.3)).collect())
         .unwrap_or_default();
-    if held.contains(&opts) {
+    if held.iter().any(|(o, e)| *o == opts && *e == epoch) {
         return None;
     }
     if held.is_empty() {
@@ -710,8 +715,9 @@ pub fn memo_miss_reason(v: &[u8], f: &[u8], opts: &LinkOptions) -> Option<String
     }
     let diffs: Vec<String> = held
         .iter()
-        .map(|o| {
+        .map(|(o, e)| {
             let mut d = Vec::new();
+            if *e != epoch { d.push(format!("emission epoch {e}->{epoch}")); }
             if o.dual_source != opts.dual_source { d.push(format!("dual_source {}->{}", o.dual_source, opts.dual_source)); }
             if o.raw_units != opts.raw_units { d.push(format!("raw_units {:#x}->{:#x}", o.raw_units, opts.raw_units)); }
             if o.raw64_output != opts.raw64_output { d.push(format!("raw64_output {}->{}", o.raw64_output, opts.raw64_output)); }
@@ -738,16 +744,17 @@ pub fn prelink_stats() -> (f64, u64, u64) {
     (PRELINK_US.load(Relaxed) as f64 / 1000.0, PRELINK_N.load(Relaxed), MEMO_HITS.load(Relaxed))
 }
 
-pub(super) type RcMemo<T> = std::sync::Mutex<Option<std::collections::HashMap<u64, Vec<(std::sync::Arc<[u8]>, std::sync::Arc<T>)>>>>;
-/// Decoded programs by blob CONTENT - see [`recompile_memo`].
+pub(super) type RcMemo<T> = std::sync::Mutex<Option<std::collections::HashMap<u64, Vec<(std::sync::Arc<[u8]>, u64, std::sync::Arc<T>)>>>>;
+/// Recompiled programs by blob content and emission epoch - see [`recompile_memo`].
 pub(super) static VERTEX_RC_MEMO: RcMemo<crate::RecompiledVertex> = std::sync::Mutex::new(None);
 pub(super) static FRAGMENT_RC_MEMO: RcMemo<crate::RecompiledFragment> = std::sync::Mutex::new(None);
 
-/// A program's decode, done once per distinct blob. A title pairs one program with many (a golf
-/// title creates 1,087 fragment programs against a few hundred vertex programs), and every link
-/// of every pair used to decode BOTH from scratch - 22% of a link's time on a 596-pair corpus.
-/// The decode is a function of the blob's bytes alone, so the memo is exact; failures are not
-/// kept (they are rare and report on each attempt, as before).
+/// A program's recompile, done once per distinct blob and emission epoch. A title pairs one
+/// program with many (a golf title creates 1,087 fragment programs against a few hundred vertex
+/// programs), and every link of every pair used to redo BOTH from scratch - 22% of a link's time
+/// on a 596-pair corpus. A recompile is not a function of the blob alone - the fragment one
+/// lowers the destination blend and both emit a body under the standing arms - so the epoch is
+/// part of the key; failures are not kept (they are rare and report on each attempt, as before).
 pub(super) fn recompile_memo<T>(
     memo: &RcMemo<T>,
     bytes: &[u8],
@@ -757,47 +764,53 @@ pub(super) fn recompile_memo<T>(
         return Ok(std::sync::Arc::new(f(bytes)?));
     }
     let key = blob_hash(bytes);
+    let epoch = crate::emission_epoch();
     {
         let g = memo.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = g.as_ref().and_then(|m| m.get(&key)).and_then(|b| b.iter().find(|e| &*e.0 == bytes)) {
-            return Ok(hit.1.clone());
+        if let Some(hit) = g.as_ref().and_then(|m| m.get(&key)).and_then(|b| b.iter().find(|e| e.1 == epoch && &*e.0 == bytes)) {
+            return Ok(hit.2.clone());
         }
     }
     let rc = std::sync::Arc::new(f(bytes)?);
-    let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
-    let m = g.get_or_insert_with(Default::default);
-    if m.len() >= LINK_MEMO_CAP {
-        m.clear();
+    if crate::emission_epoch() == epoch {
+        let mut g = memo.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Default::default);
+        if m.len() >= LINK_MEMO_CAP {
+            m.clear();
+        }
+        m.entry(key).or_default().push((bytes.into(), epoch, rc.clone()));
     }
-    m.entry(key).or_default().push((bytes.into(), rc.clone()));
     Ok(rc)
 }
 
-/// Emitted stage bodies by `(stage, blob content)` - see [`body_memo`].
-pub(super) static BODY_MEMO: std::sync::Mutex<Option<std::collections::HashMap<(u8, u64), Vec<(std::sync::Arc<[u8]>, std::sync::Arc<str>)>>>> =
+/// Emitted stage bodies by `(stage, blob content, emission epoch)` - see [`body_memo`].
+pub(super) static BODY_MEMO: std::sync::Mutex<Option<std::collections::HashMap<(u8, u64), Vec<(std::sync::Arc<[u8]>, u64, std::sync::Arc<str>)>>>> =
     std::sync::Mutex::new(None);
 
-/// A stage body's WGSL text, emitted once per distinct program blob: the text is a function of
-/// the program alone, and a title links each program into many pairs (22% of a link was this
-/// emission, repeated for every pair). Failures are not kept.
+/// A stage body's WGSL text, emitted once per distinct program blob and emission epoch: the
+/// text is a function of the program and the standing arms, and a title links each program into
+/// many pairs (22% of a link was this emission, repeated for every pair). Failures are not kept.
 pub(super) fn body_memo(stage: u8, bytes: &[u8], emit: impl FnOnce() -> Result<String, LinkError>) -> Result<std::sync::Arc<str>, LinkError> {
     if std::env::var_os("VITARS_LINK_NO_BODY_MEMO").is_some() {
         return Ok(emit()?.into());
     }
     let key = (stage, blob_hash(bytes));
+    let epoch = crate::emission_epoch();
     {
         let g = BODY_MEMO.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = g.as_ref().and_then(|m| m.get(&key)).and_then(|b| b.iter().find(|e| &*e.0 == bytes)) {
-            return Ok(hit.1.clone());
+        if let Some(hit) = g.as_ref().and_then(|m| m.get(&key)).and_then(|b| b.iter().find(|e| e.1 == epoch && &*e.0 == bytes)) {
+            return Ok(hit.2.clone());
         }
     }
     let body: std::sync::Arc<str> = emit()?.into();
-    let mut g = BODY_MEMO.lock().unwrap_or_else(|e| e.into_inner());
-    let m = g.get_or_insert_with(Default::default);
-    if m.len() >= LINK_MEMO_CAP {
-        m.clear();
+    if crate::emission_epoch() == epoch {
+        let mut g = BODY_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        let m = g.get_or_insert_with(Default::default);
+        if m.len() >= LINK_MEMO_CAP {
+            m.clear();
+        }
+        m.entry(key).or_default().push((bytes.into(), epoch, body.clone()));
     }
-    m.entry(key).or_default().push((bytes.into(), body.clone()));
     Ok(body)
 }
 

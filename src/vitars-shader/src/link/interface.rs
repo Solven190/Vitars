@@ -265,8 +265,9 @@ pub fn link_programs_with(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Re
     // the primary reads, so skipping it does not lose a detail - it leaves those registers
     // holding whatever the default uniform buffer had, which is how an unrelated matrix element
     // ends up scaling a surface's colour to black.
-    // Both bodies are functions of their own program alone (its secondary program and its
-    // decoded IR), so they are emitted once per distinct blob - see `body_memo`.
+    // Both bodies are functions of their own program (its secondary program and its decoded
+    // IR) and the standing emission arms, so they are emitted once per distinct blob and
+    // emission epoch - see `body_memo`.
     let vbody = body_memo(0, vbytes, || {
         Ok(format!(
             "{}{}",

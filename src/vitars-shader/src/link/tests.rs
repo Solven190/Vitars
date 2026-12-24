@@ -1391,6 +1391,7 @@ mod identity_memo_tests {
     // of the very next one.
     #[test]
     fn identity_front_memo_answers_without_rehashing() {
+        let _guard = crate::arm_test_guard();
         let (v, f) = pair();
         let hits = || IDENTITY_HITS.load(Relaxed);
         let call = |v: &Arc<[u8]>, f: &Arc<[u8]>, opts: LinkOptions| {
@@ -1468,5 +1469,109 @@ mod identity_memo_tests {
         let e1 = call(&bad_v, &bad_f, LinkOptions::default()).unwrap_err();
         let e2 = identity_hit(&bad_v, &bad_f, &LinkOptions::default()).unwrap_err();
         assert_eq!(e1, e2);
+    }
+
+    // A memoised translation is spelled under the emission
+    // arms standing when it linked. Flipping an arm, the
+    // destination-read lowering or dual-source blending
+    // after memoisation must relink, never serve the stale
+    // WGSL - and the miss reason must say so. The arms are
+    // process-wide and neighbouring tests flip some of
+    // them, so a phase whose epoch moved under it for a
+    // reason other than its own flip is retried, as above.
+    #[test]
+    fn flipping_an_emission_arm_after_memoisation_relinks() {
+        let _guard = crate::arm_test_guard();
+        // The pair's fragment packs through F16, so its
+        // module carries the half helpers whose spelling
+        // the rounding arm moves.
+        let (v, _) = pair();
+        let containers = vec![
+            ContainerSpec { index: 14, base_sa: 0, size_regs: 16 },
+            ContainerSpec { index: 16, base_sa: 16, size_regs: 4 },
+        ];
+        let to_half = asm::pack(
+            Dest::new(Bank::Temp, 0),
+            asm::PackFmt::F16,
+            Bank::PrimaryAttr,
+            0,
+            asm::PackFmt::F32,
+            [0, 1, 2, 3],
+            [true; 4],
+            false,
+        )
+        .expect("pack to half");
+        let to_colour = asm::pack(
+            Dest::new(Bank::Output, 0),
+            asm::PackFmt::U8,
+            Bank::Temp,
+            0,
+            asm::PackFmt::F16,
+            [0, 1, 2, 3],
+            [true; 4],
+            true,
+        )
+        .expect("pack to colour");
+        let f: Arc<[u8]> = Arc::from(gxpwrite::write(
+            &ProgramSpec::fragment(vec![to_half, to_colour])
+                .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+                .with_default_uniform_regs(16)
+                .with_containers(containers)
+                .with_registers(4, 20, 8),
+        ));
+        let opts = LinkOptions::default();
+        for _ in 0..16 {
+            // `portable` and `0` are the same native-f16
+            // answer (false) with different helper text, so
+            // only the epoch can tell the spellings apart.
+            set_arm(F16_ROUND_ARM, "portable");
+            let epoch = crate::emission_epoch();
+            let before = link_programs_memo_arc(&v, &f, opts.clone()).expect("pair links");
+            if crate::emission_epoch() != epoch {
+                continue;
+            }
+            set_arm(F16_ROUND_ARM, "0");
+            let reason = memo_miss_reason(&v, &f, &opts);
+            let after = link_programs_memo_arc(&v, &f, opts.clone()).expect("pair links");
+            let fresh = link_programs_with(&v, &f, opts.clone()).expect("pair links");
+            let repeat = link_programs_memo_arc(&v, &f, opts.clone()).expect("pair links");
+            if crate::emission_epoch() != epoch + 1 {
+                continue;
+            }
+            assert!(
+                reason.as_deref().is_some_and(|r| r.contains("emission epoch")),
+                "the miss names the moved epoch: {reason:?}"
+            );
+            assert!(!Arc::ptr_eq(&before, &after), "an arm flip relinks");
+            assert_ne!(before.wgsl, after.wgsl, "the helper spelling moved");
+            assert_eq!(after.wgsl, fresh.wgsl, "the memo serves the fresh spelling");
+            assert!(Arc::ptr_eq(&after, &repeat), "the new spelling then hits");
+            assert_eq!(memo_miss_reason(&v, &f, &opts), None);
+
+            // The destination and dual-source setters move
+            // the same epoch, so they relink on the same
+            // terms even where this pair's text cannot move.
+            let epoch = crate::emission_epoch();
+            crate::module::set_dest_color_read(false);
+            let dest = link_programs_memo_arc(&v, &f, opts.clone()).expect("pair links");
+            crate::module::set_dest_color_read(true);
+            if crate::emission_epoch() != epoch + 2 {
+                continue;
+            }
+            assert!(!Arc::ptr_eq(&after, &dest), "a dest-read flip relinks");
+            crate::module::set_dual_source_blend(true);
+            let dual_on = link_programs_memo_arc(&v, &f, opts.clone()).expect("pair links");
+            let epoch = crate::emission_epoch();
+            crate::module::set_dual_source_blend(false);
+            let dual_off = link_programs_memo_arc(&v, &f, opts.clone()).expect("pair links");
+            crate::module::set_dual_source_blend(true);
+            if crate::emission_epoch() != epoch + 2 {
+                continue;
+            }
+            assert!(!Arc::ptr_eq(&dual_on, &dual_off), "a dual-source flip relinks");
+            set_arm(F16_ROUND_ARM, "1");
+            return;
+        }
+        panic!("no quiet epoch in 16 attempts");
     }
 }

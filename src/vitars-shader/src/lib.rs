@@ -64,6 +64,16 @@ pub(crate) fn bump_emission_epoch() {
     EMISSION_EPOCH.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Tests that flip an emission arm, or assert under one
+/// standing, take turns: the arms are process-wide, so a
+/// flip landing mid-assertion changes the spelling the
+/// assertion is about.
+#[cfg(test)]
+pub(crate) fn arm_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The maximum number of `@location` varying outputs a recompiled vertex module may declare.
 /// WebGPU guarantees at least 16 inter-stage variables; a vertex program that needs more than
 /// this is rejected (hard-fail) rather than emitting a module that would fail pipeline creation.

@@ -342,6 +342,7 @@ mod tests {
     /// term on its destination alpha and drew its HUD wrong when it was folded.
     #[test]
     fn the_cross_channel_gates_name_the_coefficient_or_refuse() {
+        let _guard = crate::arm_test_guard();
         set_dual_source_blend(true);
         let dst_w = || Operand { swizzle: [3, 3, 3, 3], ..Operand::plain(Bank::Output, 0, 1) };
         let dst = || Operand::plain(Bank::Output, 0, 1);
