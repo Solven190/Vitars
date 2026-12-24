@@ -3696,7 +3696,7 @@ fn pipeline_key_equality_is_exact() {
         fprog: Arc::from([2u8; 8]),
         patched: Arc::from([]),
         colour_masked_off: false,
-        vertex_layout: vec![(0, 0, 1, 4, [0; 4])],
+        vertex_layout: vec![(0, 0, vk::Format::R32G32B32A32_SFLOAT)],
         sampler_units: vec![0],
         vertex_sampler_units: Vec::new(),
         mem_windows: [None, None],
@@ -4159,11 +4159,13 @@ fn geometry_writers_spell_exact_bytes() {
     // two lanes and one unbound: fill above the guest
     // lanes, the fill whole where nothing is bound.
     let attrs = [
-        (Some(guest), [0.0, 0.0, 0.5, 1.0]),
-        (None, [0.25, 0.5, 0.75, 1.0]),
+        (Some(guest), [0.0, 0.0, 0.5, 1.0], [true; 4]),
+        (None, [0.25, 0.5, 0.75, 1.0], [true; 4]),
     ];
+    let (packed, stride) = pack_vertex_layout(&attrs, |_| true);
+    assert_eq!(stride, 32, "a surplus fill keeps both lanes repacked");
     let mut dst = vec![0xffu8; 2 * 32];
-    repack_vertices_into(&mut dst, &vertices, 8, &attrs);
+    repack_vertices_into(&mut dst, &vertices, 8, &attrs, &packed, stride);
     let lanes: Vec<f32> = dst
         .chunks_exact(4)
         .map(|lane| f32::from_le_bytes(lane.try_into().expect("four bytes")))
@@ -4178,7 +4180,7 @@ fn geometry_writers_spell_exact_bytes() {
     // No linked attribute: a zero vec4 a vertex, over
     // whatever the reservation held.
     let mut dst = vec![0xffu8; 32];
-    repack_vertices_into(&mut dst, &vertices, 8, &[]);
+    repack_vertices_into(&mut dst, &vertices, 8, &[], &[], 16);
     assert!(dst.iter().all(|byte| *byte == 0));
 
     // The clamp at both widths: in-range indices copy
@@ -4209,6 +4211,61 @@ fn geometry_writers_spell_exact_bytes() {
     let mut dst = vec![0xffu8; indices.len()];
     assert!(!clamp_indices_into(&mut dst, &indices, false, 8));
     assert_eq!(dst, indices);
+}
+
+/// The real loader, where the host has one: a triangle
+/// whose colour attribute the guest binds as `u8n x4`
+/// and whose position it binds `f32x3` draws the exact
+/// pixels the same triangle spelled `f32x4`/`f32x4`
+/// draws - the vertex stage fetches the guest formats
+/// natively, surplus lanes and all, and no repacked lane
+/// stands between the guest bytes and the picture.
+#[test]
+fn native_vertex_fetch_draws_the_repacked_pixels() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let colour = [128.0 / 255.0, 64.0 / 255.0, 1.0, 1.0];
+    let reference = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![draw(colour)]), clear)
+            .expect("reference scene"),
+    );
+    assert!(reference.chunks_exact(4).all(|t| t == [128, 64, 255, 255]));
+    let mut native = draw(colour);
+    {
+        let gxp = native.gxp.as_mut().expect("gxp");
+        let mut bytes = Vec::new();
+        for position in [[-1.0f32, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]] {
+            for value in position {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(&[128, 64, 255, 255]);
+        }
+        gxp.vertices = bytes.into();
+        gxp.vertex_stride = 16;
+        gxp.attributes = Arc::from([
+            GxpAttr {
+                reg_index: 0,
+                offset: 0,
+                gxm_format: 9,
+                components: 3,
+            },
+            GxpAttr {
+                reg_index: 4,
+                offset: 12,
+                gxm_format: 4,
+                components: 4,
+            },
+        ]);
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![native]), clear)
+            .expect("native scene"),
+    );
+    assert_eq!(pixels, reference, "native fetch moved a pixel");
 }
 
 /// The real loader, where the host has one: a cube map

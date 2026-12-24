@@ -483,6 +483,7 @@ mod surface_stats;
 mod target_sample;
 mod texture_cache;
 mod vertex_cache;
+mod vertex_pack;
 
 pub use chain_pending::{ChainSubmission, PendingChain};
 use chain_pending::*;
@@ -509,7 +510,7 @@ use resource_pool::*;
 use retained_colour::*;
 use scene_plan::TextureDedup;
 #[cfg(test)]
-use scene_plan::{clamp_indices_into, repack_vertices_into};
+use scene_plan::clamp_indices_into;
 use scene_submit::*;
 use self_window::*;
 use state::*;
@@ -517,6 +518,7 @@ use surface_stats::*;
 use target_sample::*;
 use texture_cache::*;
 use vertex_cache::*;
+use vertex_pack::*;
 
 /// Plan time outside the three timed per-draw families:
 /// scene setup, uniforms, arena appends and the draw

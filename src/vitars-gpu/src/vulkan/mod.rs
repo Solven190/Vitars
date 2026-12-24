@@ -319,6 +319,13 @@ pub struct Device {
     features_cache: std::sync::Mutex<
         std::collections::HashMap<vk::Format, vk::FormatFeatureFlags>,
     >,
+    /// Buffer features by format, cached beside the
+    /// optimal-tiling answers: vertex planning asks per
+    /// attribute spelling, and the answer cannot change
+    /// for a device.
+    buffer_features_cache: std::sync::Mutex<
+        std::collections::HashMap<vk::Format, vk::FormatFeatureFlags>,
+    >,
     /// Lock-free front slots for `features_cache`, one
     /// packed (format, features) pair each: planning asks
     /// per texture binding, and a slot hit skips the mutex
@@ -561,6 +568,7 @@ impl Device {
             limits,
             format_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             features_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            buffer_features_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             features_slots: std::array::from_fn(|_| {
                 std::sync::atomic::AtomicU64::new(FEATURE_SLOT_EMPTY)
             }),
@@ -651,6 +659,31 @@ impl Device {
             features
         };
         slot.store(pack_features(format, features), Relaxed);
+        features
+    }
+
+    /// Buffer features of one format on this device: what
+    /// a vertex buffer may fetch it as, among the rest.
+    pub(crate) fn buffer_format_features(&self, format: vk::Format) -> vk::FormatFeatureFlags {
+        if let Some(features) = self
+            .buffer_features_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&format)
+        {
+            return *features;
+        }
+        // SAFETY: the physical device came from this device's instance.
+        let features = unsafe {
+            self.instance
+                .instance
+                .get_physical_device_format_properties(self.physical, format)
+        }
+        .buffer_features;
+        self.buffer_features_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(format, features);
         features
     }
 

@@ -46,7 +46,14 @@ const SEEN_CAP: usize = 16384;
 
 /// What one repack is a function of besides the source
 /// allocation and stride, per linked attribute.
-pub(super) type LayoutKey = Vec<(u32, u8, u8, [u32; 4])>;
+/// One attribute's geometry-cache spelling: guest offset,
+/// guest format, guest components, surplus fill bits and
+/// the packed format the row fetches it with. The packed
+/// format stands in the key because the packed bytes are
+/// its function: a device that cannot fetch a format
+/// repacks the lane, and its bytes must never answer a
+/// draw planned native, or the reverse.
+pub(super) type LayoutKey = Vec<(u32, u8, u8, [u32; 4], u32)>;
 
 /// Cap on resident geometry bytes, and on resident buffers:
 /// past either, geometry keeps the arena path it always had.
@@ -653,7 +660,7 @@ mod tests {
     fn identity_hits_and_change_misses() {
         let mut cache = VertexCache::new();
         let source: Arc<[u8]> = Arc::from([1u8; 32]);
-        let layout = vec![(0, 1, 4, [0; 4])];
+        let layout = vec![(0, 1, 4, [0; 4], 44)];
         // A first sighting misses and inserts nothing:
         // the layout returns intact for the arena write.
         let (hit, returned) = cache.lookup_packed(&source, 32, layout.clone());
@@ -691,6 +698,12 @@ mod tests {
         assert!(key.is_none() && failed);
         assert!(returned.is_empty());
         assert_eq!(returned.as_ptr(), probe_ptr);
+        // The same allocation under another packed
+        // spelling is another packed blob: bytes packed
+        // native must never answer a repacked draw.
+        let respelled = vec![(0, 1, 4, [0; 4], 37)];
+        let (hit, _) = cache.lookup_packed(&source, 32, respelled);
+        assert!(hit.is_none(), "packed spelling divides the cache");
         // Another allocation with the same bytes is
         // another mesh until proven otherwise: it misses,
         // and its first sighting is its own.
@@ -718,7 +731,7 @@ mod tests {
     #[test]
     fn a_dead_sighting_note_never_proves_a_recycled_address() {
         let mut cache = VertexCache::new();
-        let layout = vec![(0, 1, 4, [0; 4])];
+        let layout = vec![(0, 1, 4, [0; 4], 44)];
         let source: Arc<[u8]> = Arc::from([1u8; 32]);
         // A note left by an allocation that died, under
         // the address a live one now holds: the live
@@ -745,7 +758,7 @@ mod tests {
     fn clearing_retires_resident_buffers_instead_of_dropping_them() {
         let mut cache = VertexCache::new();
         let source: Arc<[u8]> = Arc::from([1u8; 32]);
-        let layout = vec![(0, 1, 4, [0; 4])];
+        let layout = vec![(0, 1, 4, [0; 4], 44)];
         let _ = cache.insert_packed(&source, 32, layout.clone(), vec![9; 16]);
         let key = RepackKey::new(&source, 32, layout);
         // A resident buffer under a fabricated handle: the

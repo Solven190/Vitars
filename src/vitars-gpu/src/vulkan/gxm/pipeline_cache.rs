@@ -298,10 +298,18 @@ impl GxmSceneRenderer {
                     .module(module)
                     .name(c"fs_main"),
             ];
-            // Every attribute repacks to vec4<f32>: the linked module
-            // declares that type (no guest attribute spec was handed to
-            // the link), so one format serves every layout.
-            let stride = (key.vertex_layout.len() as u32 * 16).max(16);
+            // Every attribute reads as vec4<f32> in the
+            // linked module; the packed row spells each in
+            // the guest format the vertex stage converts
+            // exactly, or the repacked lane where it cannot
+            // (see `vertex_pack`). The key carries the
+            // spelling whole, so creation derives the row
+            // stride planning packed by.
+            let stride = packed_stride_of(
+                key.vertex_layout
+                    .iter()
+                    .map(|&(_, offset, format)| (offset, format)),
+            );
             let vertex_bindings = [vk::VertexInputBindingDescription::default()
                 .binding(0)
                 .stride(stride)
@@ -309,13 +317,12 @@ impl GxmSceneRenderer {
             let vertex_attributes: Vec<vk::VertexInputAttributeDescription> = key
                 .vertex_layout
                 .iter()
-                .enumerate()
-                .map(|(i, (location, ..))| {
+                .map(|&(location, offset, format)| {
                     vk::VertexInputAttributeDescription::default()
-                        .location(*location)
+                        .location(location)
                         .binding(0)
-                        .format(vk::Format::R32G32B32A32_SFLOAT)
-                        .offset(i as u32 * 16)
+                        .format(format)
+                        .offset(offset)
                 })
                 .collect();
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()

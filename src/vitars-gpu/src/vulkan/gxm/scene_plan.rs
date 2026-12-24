@@ -221,46 +221,6 @@ fn depth_block_head(
     .map(f32::to_bits)
 }
 
-/// Repack guest vertices into `dst`, one vec4 a linked
-/// attribute: the guest lane where bound, the linker's
-/// surplus fill above its component count, and a zero
-/// vec4 where no attribute is linked. Every byte of
-/// `dst` is written, so an arena reservation and a
-/// built blob spell the same vertices.
-pub(super) fn repack_vertices_into(
-    dst: &mut [u8],
-    vertices: &[u8],
-    guest_stride: usize,
-    guest_attrs: &[(Option<GxpAttr>, [f32; 4])],
-) {
-    let packed_stride = (guest_attrs.len() * 16).max(16);
-    debug_assert_eq!(dst.len() % packed_stride, 0);
-    for (vertex, out) in dst.chunks_exact_mut(packed_stride).enumerate() {
-        let base = vertex * guest_stride;
-        if guest_attrs.is_empty() {
-            out.fill(0);
-            continue;
-        }
-        for (attr, (guest, fill)) in guest_attrs.iter().enumerate() {
-            for component in 0..4 {
-                let value = match guest {
-                    Some(guest) if component < guest.components.min(4) as usize => {
-                        read_attr_component(
-                            vertices,
-                            base + guest.offset as usize,
-                            guest.gxm_format,
-                            component,
-                        )
-                    }
-                    _ => fill[component],
-                };
-                let at = attr * 16 + component * 4;
-                out[at..at + 4].copy_from_slice(&value.to_le_bytes());
-            }
-        }
-    }
-}
-
 /// Copy guest indices into `dst`, clamping every index
 /// past the captured stream to the appended zero vertex
 /// a robust fetch would have read, and whether any
@@ -1127,6 +1087,7 @@ impl GxmSceneRenderer {
         let PlannedDrawState {
             linked,
             mut guest_attrs,
+            mut packed,
             layout_key,
             pipeline,
             pair_key,
@@ -1147,11 +1108,14 @@ impl GxmSceneRenderer {
             self.state.pipe_stats.hits += 1;
             let mut guest_attrs = std::mem::take(&mut self.state.spares.guest_attrs);
             guest_attrs.extend_from_slice(&entry.state.guest_attrs);
+            let mut packed = std::mem::take(&mut self.state.spares.packed);
+            packed.extend_from_slice(&entry.state.packed);
             let mut layout_key = std::mem::take(&mut self.state.spares.layout_key);
             layout_key.extend_from_slice(&entry.state.layout_key);
             PlannedDrawState {
                 linked: entry.state.linked.clone(),
                 guest_attrs,
+                packed,
                 layout_key,
                 pipeline: entry.state.pipeline,
                 pair_key: entry.state.pair_key,
@@ -1183,7 +1147,7 @@ impl GxmSceneRenderer {
             &linked.vertex_bindings.mem_windows,
             &linked.fragment_bindings.mem_windows,
         ];
-        // Vertices, repacked.
+        // Vertices, packed native where exact.
         let guest_stride = gxp.vertex_stride as usize;
         if guest_stride == 0 {
             return refuse(IneligibleReason::Attribute);
@@ -1194,7 +1158,9 @@ impl GxmSceneRenderer {
         // placement as a whole-row `vertexOffset` instead
         // of rebinding per draw; the pad is under one row.
         if packed_stride > limits.max_vertex_input_binding_stride
-            || packed_stride - 16 > limits.max_vertex_input_attribute_offset
+            || packed
+                .iter()
+                .any(|attr| attr.offset > limits.max_vertex_input_attribute_offset)
         {
             return refuse(IneligibleReason::ResourceLimit);
         }
@@ -1284,7 +1250,14 @@ impl GxmSceneRenderer {
                     // and reads none of the reservation.
                     unsafe {
                         arena_reserve_filled(&mut built, packed_len, 1, |dst| {
-                            repack_vertices_into(dst, &gxp.vertices, guest_stride, &guest_attrs)
+                            repack_vertices_into(
+                                dst,
+                                &gxp.vertices,
+                                guest_stride,
+                                &guest_attrs,
+                                &packed,
+                                packed_stride,
+                            )
                         })
                         .expect("packed length priced by the arena budget");
                     }
@@ -1342,6 +1315,8 @@ impl GxmSceneRenderer {
                                     &gxp.vertices,
                                     guest_stride,
                                     &guest_attrs,
+                                    &packed,
+                                    packed_stride,
                                 )
                             },
                         )?
@@ -1365,6 +1340,10 @@ impl GxmSceneRenderer {
         guest_attrs.clear();
         if guest_attrs.capacity() >= self.state.spares.guest_attrs.capacity() {
             self.state.spares.guest_attrs = guest_attrs;
+        }
+        packed.clear();
+        if packed.capacity() >= self.state.spares.packed.capacity() {
+            self.state.spares.packed = packed;
         }
 
         // Indices: whole primitives, exact bytes, every index in
@@ -2141,9 +2120,12 @@ impl GxmSceneRenderer {
             }
         }
 
-        // Vertex layout: every linked attribute fed by the guest
-        // attribute at its base lane, repacked to vec4<f32> with the
-        // linker's surplus fill above the guest's component count.
+        // Vertex layout: every linked attribute fed by the
+        // guest attribute at its base lane, packed native
+        // where the vertex stage fetches the guest format
+        // exactly and repacked to vec4<f32> where it cannot
+        // (see `vertex_pack`), the linker's surplus fill
+        // above the guest's component count either way.
         // Recycled buffers: a cache hit returns these
         // allocations, so a steady frame allocates none.
         let mut vertex_layout = std::mem::take(&mut self.state.spares.vertex_layout);
@@ -2151,10 +2133,11 @@ impl GxmSceneRenderer {
         let mut guest_attrs = std::mem::take(&mut self.state.spares.guest_attrs);
         guest_attrs.reserve(linked.vertex_bindings.attributes.len());
         for attr in &linked.vertex_bindings.attributes {
-            // An integer-fetched attribute repacks through the
-            // float seam exactly (plain integer formats top out
-            // at 65535, exact in f32), and two attributes may
-            // read one guest lane; neither refuses the scene.
+            // An integer-fetched attribute fetches through
+            // the scaled spelling exactly (plain integer
+            // formats top out at 65535, exact in f32), and
+            // two attributes may read one guest lane;
+            // neither refuses the scene.
             if attr.location >= limits.max_vertex_input_attributes {
                 return refuse(IneligibleReason::Attribute);
             }
@@ -2174,17 +2157,27 @@ impl GxmSceneRenderer {
             }
             let fill: [f32; 4] =
                 std::array::from_fn(|c| attr_fill(c, attr.surplus_fill[c].value()));
-            vertex_layout.push((
-                attr.location,
-                attr.base_lane,
-                guest.map_or(9, |g| g.gxm_format),
-                guest.map_or(0, |g| g.components.min(4)),
-                fill.map(f32::to_bits),
-            ));
-            guest_attrs.push((guest, fill));
+            let observed: [bool; 4] =
+                std::array::from_fn(|c| attr.surplus_fill[c].observed());
+            vertex_layout.push((attr.location, 0, vk::Format::UNDEFINED));
+            guest_attrs.push((guest, fill, observed));
         }
         if vertex_layout.len() as u32 > limits.max_vertex_input_attributes {
             return refuse(IneligibleReason::ResourceLimit);
+        }
+        // The packed spelling, priced once here: the
+        // pipeline key carries it, the geometry cache key
+        // names it, and the draw state holds it for the
+        // repack. A format this device cannot fetch from
+        // a vertex buffer keeps the repacked lane.
+        let (packed, packed_stride) = pack_vertex_layout(&guest_attrs, |format| {
+            device
+                .buffer_format_features(format)
+                .contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
+        });
+        for (layout, attr) in vertex_layout.iter_mut().zip(&packed) {
+            layout.1 = attr.offset;
+            layout.2 = attr.format;
         }
 
         // Samplers: 2D and cube, each unit bound exactly once.
@@ -2286,15 +2279,20 @@ impl GxmSceneRenderer {
 
         let mut layout_key = std::mem::take(&mut self.state.spares.layout_key);
         layout_key.reserve(guest_attrs.len());
-        layout_key.extend(guest_attrs.iter().map(|(guest, fill)| {
-            (
-                guest.map_or(0, |guest| guest.offset as u32),
-                guest.map_or(9, |guest| guest.gxm_format),
-                guest.map_or(0, |guest| guest.components),
-                fill.map(f32::to_bits),
-            )
-        }));
-        let packed_stride = (guest_attrs.len() as u32 * 16).max(16);
+        layout_key.extend(
+            guest_attrs
+                .iter()
+                .zip(&packed)
+                .map(|((guest, fill, _), attr)| {
+                    (
+                        guest.map_or(0, |guest| guest.offset as u32),
+                        guest.map_or(9, |guest| guest.gxm_format),
+                        guest.map_or(0, |guest| guest.components),
+                        fill.map(f32::to_bits),
+                        attr.format.as_raw() as u32,
+                    )
+                }),
+        );
         let pair_key = self.state.clip.pair_key(gxp, dual_source);
         let viewport = planned_state_viewport(gxp, draw, planned);
         let stencil_refs = (
@@ -2316,6 +2314,7 @@ impl GxmSceneRenderer {
                 pipeline,
                 linked: linked.clone(),
                 guest_attrs: guest_attrs.clone(),
+                packed: packed.clone(),
                 layout_key: layout_key.clone(),
                 packed_stride,
                 pair_key,
@@ -2329,6 +2328,7 @@ impl GxmSceneRenderer {
         Ok(PlannedDrawState {
             linked,
             guest_attrs,
+            packed,
             layout_key,
             pipeline,
             pair_key,

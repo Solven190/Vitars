@@ -708,11 +708,12 @@ impl ColourKind {
 /// cleared on return; capacity alone carries over.
 #[derive(Default)]
 pub(super) struct PlanSpares {
-    pub(super) vertex_layout: Vec<(u32, u32, u8, u8, [u32; 4])>,
+    pub(super) vertex_layout: Vec<(u32, u32, vk::Format)>,
     pub(super) sampler_units: Vec<u8>,
     pub(super) vertex_sampler_units: Vec<u8>,
-    pub(super) guest_attrs: Vec<(Option<GxpAttr>, [f32; 4])>,
-    pub(super) layout_key: Vec<(u32, u8, u8, [u32; 4])>,
+    pub(super) guest_attrs: Vec<(Option<GxpAttr>, [f32; 4], [bool; 4])>,
+    pub(super) packed: Vec<PackedAttr>,
+    pub(super) layout_key: LayoutKey,
     /// Scene-level plan buffers: the arena and staging
     /// byte lists, the draw and texture lists and the
     /// geometry dedup map, returned after submission so
@@ -844,7 +845,7 @@ pub(super) struct PipelineKey {
     pub(super) colour_masked_off: bool,
     /// `(location, base lane, guest format, guest components, surplus
     /// fill bits)` per linked attribute, in location order.
-    pub(super) vertex_layout: Vec<(u32, u32, u8, u8, [u32; 4])>,
+    pub(super) vertex_layout: Vec<(u32, u32, vk::Format)>,
     pub(super) sampler_units: Vec<u8>,
     /// Vertex sampler units, bound in set 2 after the fragment
     /// pairs as the linked module declares them.
@@ -949,10 +950,7 @@ impl PipelineKey {
     /// equal canonical keys build identical pipelines,
     /// layouts and modules from the same linked words.
     /// What creation never reads, or reads only in
-    /// part, canonicalises away: a vertex attribute's
-    /// guest lane, format, components and fill (the
-    /// layout names locations alone; the repack reads
-    /// the guest list beside the key), sampler unit
+    /// part, canonicalises away: sampler unit
     /// numbers (the layout names counts alone), the
     /// stencil reference (dynamic state, bound per
     /// draw), stencil words past the bits each face
@@ -979,12 +977,6 @@ impl PipelineKey {
             self.depth_bias = (0, 0);
         }
         self.depth_func &= 0x7 << 22;
-        for layout in &mut self.vertex_layout {
-            layout.1 = 0;
-            layout.2 = 0;
-            layout.3 = 0;
-            layout.4 = [0; 4];
-        }
         self.sampler_units.fill(0);
         self.vertex_sampler_units.fill(0);
         if self.depth_only || !self.fragment_program_enabled {
@@ -1076,14 +1068,10 @@ impl PipelineKey {
         mix(self.patched.len() as u64);
         mix(u64::from(self.colour_masked_off));
         mix(self.vertex_layout.len() as u64);
-        for (location, lane, format, components, fill) in &self.vertex_layout {
+        for (location, offset, format) in &self.vertex_layout {
             mix(u64::from(*location));
-            mix(u64::from(*lane));
-            mix(u64::from(*format));
-            mix(u64::from(*components));
-            for word in fill {
-                mix(u64::from(*word));
-            }
+            mix(u64::from(*offset));
+            mix(format.as_raw() as u64);
         }
         mix(self.sampler_units.len() as u64);
         for unit in &self.sampler_units {
@@ -1542,8 +1530,9 @@ impl PartialEq for DrawStateKey {
 pub(super) struct PlannedDrawState {
     pub(super) pipeline: usize,
     pub(super) linked: Arc<vitars_shader::LinkedProgram>,
-    pub(super) guest_attrs: Vec<(Option<GxpAttr>, [f32; 4])>,
-    pub(super) layout_key: Vec<(u32, u8, u8, [u32; 4])>,
+    pub(super) guest_attrs: Vec<(Option<GxpAttr>, [f32; 4], [bool; 4])>,
+    pub(super) packed: Vec<PackedAttr>,
+    pub(super) layout_key: LayoutKey,
     pub(super) packed_stride: u32,
     pub(super) pair_key: u64,
     pub(super) viewport: Option<(vk::Viewport, vk::Rect2D)>,
@@ -4938,7 +4927,7 @@ mod tests {
             fprog: Arc::from(&[4u8, 5][..]),
             patched: Arc::from(&[][..]),
             colour_masked_off: false,
-            vertex_layout: vec![(0, 0, 1, 4, [0; 4])],
+            vertex_layout: vec![(0, 0, vk::Format::R32G32B32A32_SFLOAT)],
             sampler_units: vec![0],
             vertex_sampler_units: Vec::new(),
             mem_windows: [None, Some(true)],
@@ -5285,7 +5274,7 @@ mod tests {
         assert!(key != other);
         assert_ne!(key.index_hash(), other.index_hash());
         let mut other = pipeline_key();
-        other.vertex_layout[0].4[2] = 9;
+        other.vertex_layout[0].2 = vk::Format::R8G8B8A8_UNORM;
         assert_ne!(key.index_hash(), other.index_hash());
     }
 }

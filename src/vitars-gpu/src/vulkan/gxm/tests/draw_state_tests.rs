@@ -57,6 +57,7 @@ fn draw_state_key_names_every_field_plan_reads() {
             pipeline: 7,
             linked,
             guest_attrs: Vec::new(),
+            packed: Vec::new(),
             layout_key: Vec::new(),
             packed_stride: 16,
             pair_key: 0,
@@ -386,6 +387,7 @@ fn draw_state_cache_restamps_on_device_or_epoch_move() {
             pipeline: 7,
             linked,
             guest_attrs: Vec::new(),
+            packed: Vec::new(),
             layout_key: Vec::new(),
             packed_stride: 16,
             pair_key: 0,
@@ -456,12 +458,15 @@ fn pipeline_spellings_creation_cannot_tell_apart_share_one_pipeline() {
             draw.gxp.as_mut().expect("gxp").blend_state = [1, 1, 0, 4, 5, 0, 0];
             draw
         }),
-        ("guest attribute format", {
+        // A guest format change packing to the same
+        // spelling (f32x4 and untyped x4 fetch the one
+        // format) shares; one packing differently is a
+        // different fetch and splits, as it must.
+        ("guest attribute format, same packed spelling", {
             let mut draw = base.clone();
             let gxp = draw.gxp.as_mut().expect("gxp");
             let mut attrs = gxp.attributes.to_vec();
-            attrs[1].gxm_format = 8;
-            attrs[1].components = 3;
+            attrs[1].gxm_format = 10;
             gxp.attributes = attrs.into();
             draw
         }),
