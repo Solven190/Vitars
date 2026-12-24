@@ -1611,10 +1611,23 @@ impl TextureSnapshots {
     /// dirty map there is no proof to offer later.
     pub(super) fn gather_memo_file(
         &mut self,
-        _ctx: &GuestCtx,
+        ctx: &GuestCtx,
         key: GatherKey, gather: Option<Arc<[u32]>>, result: Arc<[u8]>,
+        activity: &[StampActivity],
     ) {
         if self.scene_stamp == 0 {
+            return;
+        }
+        debug_assert_eq!(activity.len(), key.spans.len());
+        // Landing window: a stamper overlapping the gather read
+        // stamps below the scene stamp, so filing over it would
+        // prove stale rows clean for ever. Declining re-gathers.
+        let recordable = key
+            .spans
+            .iter()
+            .zip(activity)
+            .all(|(&(a, l, _, _), &before)| Self::stamp_recordable(ctx, a, l, before));
+        if !recordable {
             return;
         }
         let budget = vertex_snapshot_budget();
@@ -1773,6 +1786,11 @@ impl TextureSnapshots {
                 crate::perf::note_bytes(crate::perf::Phase::DrawVertices, hit.len());
                 return hit;
             }
+            let activity: Vec<StampActivity> = key
+                .spans
+                .iter()
+                .map(|&(a, l, _, _)| ctx.stamp_activity_range(a, l))
+                .collect();
             for &(a, l, _, _) in &key.spans {
                 self.arm_range(ctx, a, l);
             }
@@ -1785,7 +1803,7 @@ impl TextureSnapshots {
                 });
             self.interleave_scratch = vertices;
             if seen_before {
-                self.gather_memo_file(ctx, key.clone(), Some(gather.clone()), interned.clone());
+                self.gather_memo_file(ctx, key.clone(), Some(gather.clone()), interned.clone(), &activity);
             }
             self.gather_key_scratch = key;
             return interned;
@@ -1819,6 +1837,11 @@ impl TextureSnapshots {
             crate::perf::note_bytes(crate::perf::Phase::DrawVertices, hit.len());
             return hit;
         }
+        let activity: Vec<StampActivity> = key
+            .spans
+            .iter()
+            .map(|&(a, l, _, _)| ctx.stamp_activity_range(a, l))
+            .collect();
         for &(a, l, _, _) in &key.spans {
             self.arm_range(ctx, a, l);
         }
@@ -1844,7 +1867,7 @@ impl TextureSnapshots {
             });
         self.interleave_scratch = vertices;
         if seen_before {
-            self.gather_memo_file(ctx, key.clone(), None, interned.clone());
+            self.gather_memo_file(ctx, key.clone(), None, interned.clone(), &activity);
         }
         self.gather_key_scratch = key;
         interned
@@ -1955,6 +1978,10 @@ impl TextureSnapshots {
         // as the reads happen so the memo can never claim a range it did not actually read.
         let stamp = self.scene_stamp;
         let mut stamps: Vec<(u32, usize, u8)> = vec![(index_addr, wrap * index_elem, stamp)];
+        // Landing accounting per span, captured before its read:
+        // filing validates it like every other establishment.
+        let mut activity: Vec<StampActivity> =
+            vec![ctx.stamp_activity_range(index_addr, wrap * index_elem)];
         self.arm_range(ctx, index_addr, wrap * index_elem);
         let raw = crate::perf::time(crate::perf::Phase::DrawIndices, || {
             ctx.read_bytes(index_addr, wrap * index_elem)
@@ -2016,6 +2043,7 @@ impl TextureSnapshots {
             };
             if st.stride == 0 {
                 stamps.push((buf, row_len, stamp));
+                activity.push(ctx.stamp_activity_range(buf, row_len));
                 self.arm_range(ctx, buf, row_len);
                 let src = ctx.read_bytes(buf, row_len);
                 for dst in vertices.chunks_exact_mut(stride_us) {
@@ -2024,6 +2052,7 @@ impl TextureSnapshots {
             } else if st.per_instance {
                 let want = (instances - 1) * src_step + row_len;
                 stamps.push((buf, want, stamp));
+                activity.push(ctx.stamp_activity_range(buf, want));
                 self.arm_range(ctx, buf, want);
                 let src = ctx.read_bytes(buf, want);
                 for (r, dst) in vertices.chunks_exact_mut(stride_us).enumerate() {
@@ -2034,6 +2063,7 @@ impl TextureSnapshots {
                 let at = buf.wrapping_add(min.wrapping_mul(st.stride));
                 let want = (per - 1) * src_step + row_len;
                 stamps.push((at, want, stamp));
+                activity.push(ctx.stamp_activity_range(at, want));
                 self.arm_range(ctx, at, want);
                 let src = ctx.read_bytes(at, want);
                 for (r, dst) in vertices.chunks_exact_mut(stride_us).enumerate() {
@@ -2067,7 +2097,16 @@ impl TextureSnapshots {
         // never interns the same bytes twice, so it never files and pays one failed probe a
         // draw rather than a memo that can never hit. Nothing is filed without a scene stamp
         // either - without the dirty map there is no proof to offer later.
-        if memo_on && seen_before && stamp != 0 {
+        // Landing window, as the gather memo: no filing over a
+        // stamper that overlapped the expansion reads.
+        let recordable = memo_on
+            && seen_before
+            && stamp != 0
+            && stamps
+                .iter()
+                .zip(&activity)
+                .all(|(&(a, l, _), &before)| Self::stamp_recordable(ctx, a, l, before));
+        if recordable {
             let cost = interned.len() + indices.len();
             // A QUARTER of the vertex snapshot budget, not the whole of it: this memo is a
             // SECOND hold on buffers the gather memo's budget already sized, and a frame's

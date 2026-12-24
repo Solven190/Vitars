@@ -4507,3 +4507,102 @@ fn an_establishment_overlapping_a_stamp_landing_records_no_stamp() {
         "no stamp may be recorded over an overlapping landing"
     );
 }
+
+/// The gather memo's landing form: a stamper in flight across
+/// the filing gather stamps below the scene stamp when it
+/// lands, so filing over it proves stale rows clean for ever.
+#[test]
+fn a_landing_overlapping_gather_filing_records_no_memo() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let (a0, a1) = (12 * PAGE as u32, 13 * PAGE as u32);
+    for v in 0..64usize {
+        mem.poke(12 * PAGE + v * 4, &[0x10 + v as u8, 0x11, 0x12, 0x13]);
+        mem.poke(13 * PAGE + v * 2, &[0xa0 + v as u8, 0xa1]);
+    }
+    let streams = [
+        VertexStreamInfo { stride: 4, column: 4, per_instance: false },
+        VertexStreamInfo { stride: 2, column: 2, per_instance: false },
+    ];
+    let base = [0u32, 4];
+    let idx = DrawIndices {
+        bytes: Arc::from(&[][..]),
+        first_vertex: 0,
+        vertex_count: 64,
+        gather: None,
+    };
+    let mut read = |snaps: &mut TextureSnapshots, mem: &mut RacingMemory| {
+        snaps.begin_scene();
+        let ctx = ctx_racing(&mut regs, &mut vfp, mem);
+        let v = snaps.read_draw_vertices(
+            &ctx, &idx, false, &streams, &[a0, a1], &base,
+            &RowLayout::columns(&streams, &base), 6,
+        );
+        snaps.end_scene_for_test();
+        v
+    };
+    let _first = read(&mut snaps, &mut mem);
+    mem.shared.activity.lock().unwrap().in_flight = 1;
+    let _second = read(&mut snaps, &mut mem);
+    {
+        let mut activity = mem.shared.activity.lock().unwrap();
+        activity.in_flight = 0;
+        activity.completed += 1;
+    }
+    mem.shared.map[13].store(1, Ordering::SeqCst);
+    mem.shared.bytes.lock().unwrap()[13 * PAGE + 10] = 0xEE;
+    let third = read(&mut snaps, &mut mem);
+    assert_eq!(
+        third[5 * 6 + 4], 0xEE,
+        "no gather memo may be filed over an overlapping landing"
+    );
+}
+
+/// The instanced memo's landing form, same contract.
+#[test]
+fn a_landing_overlapping_instanced_filing_records_no_memo() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let (ia, a0, a1) = (11 * PAGE as u32, 12 * PAGE as u32, 13 * PAGE as u32);
+    for (i, w) in [0u16, 1, 2, 2, 3, 0].iter().enumerate() {
+        mem.poke(11 * PAGE + i * 2, &w.to_le_bytes());
+    }
+    for v in 0..16usize {
+        mem.poke(12 * PAGE + v * 4, &[0x10 + v as u8, 0x11, 0x12, 0x13]);
+        mem.poke(13 * PAGE + v * 2, &[0xa0 + v as u8, 0xa1]);
+    }
+    let streams = [
+        VertexStreamInfo { stride: 4, column: 4, per_instance: false },
+        VertexStreamInfo { stride: 2, column: 2, per_instance: true },
+    ];
+    let base = [0u32, 4];
+    let mut read = |snaps: &mut TextureSnapshots, mem: &mut RacingMemory| {
+        snaps.begin_scene();
+        let ctx = ctx_racing(&mut regs, &mut vfp, mem);
+        let out = snaps
+            .read_instanced_draw(
+                &ctx, ia, 36, 2, 6, &streams, &[a0, a1],
+                &RowLayout::columns(&streams, &base), 6,
+            )
+            .expect("three instances of a four-vertex quad expand");
+        snaps.end_scene_for_test();
+        out
+    };
+    let _first = read(&mut snaps, &mut mem);
+    mem.shared.activity.lock().unwrap().in_flight = 1;
+    let _second = read(&mut snaps, &mut mem);
+    {
+        let mut activity = mem.shared.activity.lock().unwrap();
+        activity.in_flight = 0;
+        activity.completed += 1;
+    }
+    mem.shared.map[13].store(1, Ordering::SeqCst);
+    mem.shared.bytes.lock().unwrap()[13 * PAGE + 2] = 0xEE;
+    let (_, third) = read(&mut snaps, &mut mem);
+    assert_eq!(
+        third[4 * 6 + 4], 0xEE,
+        "no instanced memo may be filed over an overlapping landing"
+    );
+}
