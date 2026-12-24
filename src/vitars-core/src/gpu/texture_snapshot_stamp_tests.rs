@@ -2902,6 +2902,7 @@ fn prove_deferred_textures_chunks_without_touching_the_live_scene() {
     }
     let mut job = ResolveJob {
         frame: 1,
+        failed: false,
         scenes: vec![ResolveScene {
             id: 1,
             continues: false,
@@ -2940,6 +2941,137 @@ fn prove_deferred_textures_chunks_without_touching_the_live_scene() {
         snaps.checked_this_scene.is_empty(),
         "no snapshot marked checked in the live scene"
     );
+}
+
+/// Geometry-only compute beside a live scene: marks untouched,
+/// bytes positional and exact, and a tex-carrying job declines
+/// whole for the guest ladder instead of beginning a scene.
+#[test]
+fn geometry_compute_leaves_live_scene_marks_and_declines_tex() {
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    mem.bytes[42 * PAGE..42 * PAGE + 16].fill(9);
+    let (st, _list) = state_with_kept_set(&mut mem, &binding);
+    let snaps = st.texture_snapshots.clone();
+    {
+        let mut s = snaps.lock().unwrap();
+        s.begin_scene();
+        s.checked_this_scene.insert((123, 456));
+    }
+    let live_scene = snaps.lock().unwrap().scene_seq;
+    let key = fold_set_key(9, std::slice::from_ref(&binding));
+    let entry_scene = snaps
+        .lock()
+        .unwrap()
+        .snapshot_sets
+        .get(&key)
+        .map(|e| e.valid_scene);
+    let make_job = |tex: bool| {
+        let geo = (0..40)
+            .map(|i| {
+                let mut g = deferred_draw(if tex && i == 3 {
+                    Some(Box::new(DeferredTextures {
+                        span: Some(sampler_span(&binding)),
+                        fheader: 9,
+                        want: 0,
+                        albedo: None,
+                        vert: None,
+                    }))
+                } else {
+                    None
+                });
+                g.index_addr = (40 * PAGE) as u32;
+                g.index_len = 6;
+                g.index_elem = 2;
+                g.bound_streams[0] = (41 * PAGE) as u32;
+                g.stride = 4;
+                g.single_stream = true;
+                g
+            })
+            .collect();
+        ResolveJob {
+            frame: 1,
+            failed: false,
+            scenes: vec![ResolveScene {
+                id: 1,
+                continues: false,
+                geo,
+                windows: (0..40)
+                    .map(|_| (vec![((42 * PAGE) as u32, vec![0u8; 16].into())], Vec::new()))
+                    .collect(),
+                out: Vec::new(),
+                tex_out: Vec::new(),
+            }],
+        }
+    };
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+    let mut job = make_job(false);
+    assert!(compute_geometry_job_chunked(&mut job, &snaps, &ctx, 16));
+    assert!(!job.failed);
+    assert_eq!(job.scenes[0].out.len(), 40);
+    for (indices, vertices) in &job.scenes[0].out {
+        assert_eq!(&indices[..], &[0, 0, 1, 0, 2, 0]);
+        assert_eq!(&vertices[..], &[7u8; 12]);
+    }
+    for (mw, _) in &job.scenes[0].windows {
+        assert_eq!(&mw[0].1[..], &[9u8; 16]);
+    }
+    assert!(job.scenes[0].tex_out.is_empty());
+    {
+        let s = snaps.lock().unwrap();
+        assert_eq!(s.scene_seq, live_scene, "no scene begun");
+        assert_eq!(
+            s.snapshot_sets.get(&key).map(|e| e.valid_scene),
+            entry_scene,
+            "entry validity still names the guest scene"
+        );
+        assert_eq!(
+            s.checked_this_scene.iter().copied().collect::<Vec<_>>(),
+            vec![(123, 456)],
+            "live checked marks untouched"
+        );
+    }
+    // Equivalence with the full compute on a tex-free job.
+    let mut full = make_job(false);
+    {
+        let mut s = snaps.lock().unwrap();
+        compute_resolve_job(&mut s, &ctx, &mut full);
+    }
+    for (a, b) in job.scenes[0].out.iter().zip(full.scenes[0].out.iter()) {
+        assert_eq!(a.0, b.0);
+        assert_eq!(a.1, b.1);
+    }
+    // Tex present: decline whole, untouched.
+    let mut declined = make_job(true);
+    assert!(!compute_geometry_job_chunked(
+        &mut declined, &snaps, &ctx, 16
+    ));
+    assert!(declined.failed);
+    assert!(declined.scenes[0].out.is_empty());
+    assert!(declined.scenes[0].geo[3].tex.is_some());
+}
+
+/// A failed posted job is recomputed whole at apply, not
+/// applied over empty geometry.
+#[test]
+fn failed_posted_job_recomputes_at_apply() {
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, _list) = state_with_kept_set(&mut mem, &binding);
+    end_scene_with_deferred_draw(&mut st, &binding);
+    let mut job = st.take_resolve_job(u64::MAX);
+    assert_eq!(job.scenes.len(), 1);
+    job.failed = true;
+    st.async_resolve.slot.lock().unwrap().done.push(job);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+    st.apply_posted_resolve(&ctx);
+    let scene = &st.capture.scenes[0];
+    assert_eq!(&scene.draws[0].indices[..], &[0, 0, 1, 0, 2, 0]);
+    assert_eq!(&scene.draws[0].vertices[..], &[7u8; 12]);
+    assert!(!scene.draws[0].textures.is_empty());
+    assert_eq!(scene.deferred_id, 0);
 }
 
 // ---- The stamp prover worker attach ----

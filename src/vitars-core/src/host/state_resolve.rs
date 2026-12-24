@@ -325,7 +325,15 @@ impl VitaState {
                 .unwrap_or_else(|e| e.into_inner())
                 .done,
         );
-        for job in done {
+        for mut job in done {
+            if job.failed {
+                // Declined or panicked off-thread: recompute
+                // whole here, tex ladder included, on exactly
+                // the terms the guest settle always used.
+                let mut snaps = snaps!(self);
+                compute_resolve_job(&mut snaps, ctx, &mut job);
+                job.failed = false;
+            }
             self.apply_resolve_job(ctx, job, &mut memo);
         }
     }
@@ -754,6 +762,7 @@ impl VitaState {
         ResolveJob {
             frame: self.cur_frame,
             scenes,
+            failed: false,
         }
     }
 
