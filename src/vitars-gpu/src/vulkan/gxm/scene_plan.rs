@@ -2004,7 +2004,15 @@ impl GxmSceneRenderer {
                 raw_units: 0,
                 raw64_output: planned.colour == ColourKind::Raw64,
                 dest_multisampled: planned.samples > 1 && fragment_reads_dest(&gxp.fprog),
-                guest_attrs: Vec::new(),
+                // What the guest bound, as the wgpu chain
+                // hands it to the link: the surplus lanes
+                // bake as constants and a plain-integer
+                // attribute fetches as an integer, which
+                // is what lets the packed row below spell
+                // those attributes natively. The same spec
+                // the patcher-time prelink carries, so the
+                // memo answers instead of a second link.
+                guest_attrs: gxp_guest_attr_spec(gxp),
                 colour_output_masked_off: colour_masked_off,
                 alpha_to_red: alpha_single,
                 patched_against: (!gxp.fprog_patched_vprog.is_empty())
@@ -2133,11 +2141,10 @@ impl GxmSceneRenderer {
         let mut guest_attrs = std::mem::take(&mut self.state.spares.guest_attrs);
         guest_attrs.reserve(linked.vertex_bindings.attributes.len());
         for attr in &linked.vertex_bindings.attributes {
-            // An integer-fetched attribute fetches through
-            // the scaled spelling exactly (plain integer
-            // formats top out at 65535, exact in f32), and
-            // two attributes may read one guest lane;
-            // neither refuses the scene.
+            // An integer-fetched attribute fetches as an
+            // integer the shader converts (see
+            // `vertex_pack`), and two attributes may read
+            // one guest lane; neither refuses the scene.
             if attr.location >= limits.max_vertex_input_attributes {
                 return refuse(IneligibleReason::Attribute);
             }
@@ -2160,7 +2167,7 @@ impl GxmSceneRenderer {
             let observed: [bool; 4] =
                 std::array::from_fn(|c| attr.surplus_fill[c].observed());
             vertex_layout.push((attr.location, 0, vk::Format::UNDEFINED));
-            guest_attrs.push((guest, fill, observed));
+            guest_attrs.push((guest, fill, observed, attr.int_fetch, attr.guest_components));
         }
         if vertex_layout.len() as u32 > limits.max_vertex_input_attributes {
             return refuse(IneligibleReason::ResourceLimit);
@@ -2242,6 +2249,7 @@ impl GxmSceneRenderer {
             fprog: gxp.fprog.clone(),
             patched: gxp.fprog_patched_vprog.clone(),
             colour_masked_off,
+            attr_interface: gxp_attr_interface_fold(&linked.vertex_bindings.attributes),
             vertex_layout,
             // The programs in the key already state each unit's
             // dimension; the layout names units alone.
@@ -2283,7 +2291,7 @@ impl GxmSceneRenderer {
             guest_attrs
                 .iter()
                 .zip(&packed)
-                .map(|((guest, fill, _), attr)| {
+                .map(|((guest, fill, ..), attr)| {
                     (
                         guest.map_or(0, |guest| guest.offset as u32),
                         guest.map_or(9, |guest| guest.gxm_format),

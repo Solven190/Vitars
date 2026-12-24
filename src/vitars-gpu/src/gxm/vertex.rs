@@ -536,7 +536,7 @@ pub(super) fn note_vertex_plan(outcome: &str, why: Option<&str>) {
 ///
 /// Sorted because the list is folded into the module cache key: the same layout declared in
 /// a different order must produce the same key, or one program pair compiles twice.
-pub(super) fn gxp_guest_attr_spec(gxp: &GxpRecompile) -> Vec<(u32, u8, u8)> {
+pub(crate) fn gxp_guest_attr_spec(gxp: &GxpRecompile) -> Vec<(u32, u8, u8)> {
     // THE TWO ARMS THAT MEAN "CONVERT ON THE CPU" TURN THIS OFF TOO, or they would stop
     // being the arms they are named for.
     //
@@ -568,7 +568,7 @@ pub(super) fn gxp_guest_attr_spec(gxp: &GxpRecompile) -> Vec<(u32, u8, u8)> {
 /// from the spec: `precompile_pairs` builds its modules ahead of any draw under the two
 /// blobs alone, and a key that moved for every pair would silently stop hitting them - the
 /// shader compiles would come straight back into the frame they exist to leave.
-pub(super) fn gxp_attr_interface_fold(attrs: &[vitars_shader::module::VertexAttribute]) -> u64 {
+pub(crate) fn gxp_attr_interface_fold(attrs: &[vitars_shader::module::VertexAttribute]) -> u64 {
     let mut h: u64 = 0;
     for a in attrs {
         let bakes = a.guest_components.is_some_and(|b| b < a.components);

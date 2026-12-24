@@ -3696,6 +3696,7 @@ fn pipeline_key_equality_is_exact() {
         fprog: Arc::from([2u8; 8]),
         patched: Arc::from([]),
         colour_masked_off: false,
+        attr_interface: 0,
         vertex_layout: vec![(0, 0, vk::Format::R32G32B32A32_SFLOAT)],
         sampler_units: vec![0],
         vertex_sampler_units: Vec::new(),
@@ -3736,6 +3737,11 @@ fn pipeline_key_equality_is_exact() {
     let mut clamped = key(Arc::from([1u8; 64]), 1);
     clamped.depth_clamp = true;
     assert!(clamped != key(Arc::from([1u8; 64]), 1));
+    // The guest layout's fold is module text: keys
+    // differing only there never share a pipeline.
+    let mut folded = key(Arc::from([1u8; 64]), 1);
+    folded.attr_interface = 7;
+    assert!(folded != key(Arc::from([1u8; 64]), 1));
 }
 
 /// Independent passes queue back to back and a composing
@@ -4159,8 +4165,8 @@ fn geometry_writers_spell_exact_bytes() {
     // two lanes and one unbound: fill above the guest
     // lanes, the fill whole where nothing is bound.
     let attrs = [
-        (Some(guest), [0.0, 0.0, 0.5, 1.0], [true; 4]),
-        (None, [0.25, 0.5, 0.75, 1.0], [true; 4]),
+        (Some(guest), [0.0, 0.0, 0.5, 1.0], [true; 4], None, None),
+        (None, [0.25, 0.5, 0.75, 1.0], [true; 4], None, None),
     ];
     let (packed, stride) = pack_vertex_layout(&attrs, |_| true);
     assert_eq!(stride, 32, "a surplus fill keeps both lanes repacked");
@@ -4266,6 +4272,185 @@ fn native_vertex_fetch_draws_the_repacked_pixels() {
             .expect("native scene"),
     );
     assert_eq!(pixels, reference, "native fetch moved a pixel");
+}
+
+/// The real loader, where the host has one: a colour
+/// attribute the guest binds narrower than the shader
+/// declares, at a surplus fill the hardware fetch cannot
+/// spell, still fetches natively - the link was told the
+/// guest layout, so the surplus lanes are baked constants
+/// in the module and a plain-integer colour is fetched as
+/// an integer. The packed row is the guest row's width,
+/// no repacked lane stands in it, and the pixels are the
+/// repack's exact pixels, fill lanes included. One pair
+/// under three guest layouts in one renderer: a pipeline
+/// or draw state spelled for one layout must never serve
+/// another.
+#[test]
+fn guest_layout_in_the_link_fetches_narrow_and_integer_attrs_natively() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    // The colour squared in the vertex stage: a surplus
+    // colour lane reaches a multiply, so the linker fills
+    // it with the identity 1.0 - a fill the hardware
+    // fetch, which supplies 0.0 there, cannot spell.
+    let square = {
+        let (pa, o) = (Bank::PrimaryAttr, Bank::Output);
+        let mv = asm::mov(false, Dest::new(o, 0), [true; 4], Src::reg(pa, 0)).expect("mov");
+        let mul = asm::alu(
+            vitars_shader::ir::Op::Mul,
+            false,
+            Dest::new(o, 4),
+            [true; 4],
+            Src::reg(pa, 4),
+            Src::reg(pa, 4),
+        )
+        .expect("mul");
+        gxpwrite::write(
+            &ProgramSpec::vertex(vec![mv, mul])
+                .with_parameters(vec![
+                    ParamSpec::attribute("IN.position", 0, 4),
+                    ParamSpec::attribute("IN.color", 4, 4),
+                ])
+                .with_default_uniform_regs(16)
+                .with_containers(vec![
+                    ContainerSpec {
+                        index: 14,
+                        base_sa: 0,
+                        size_regs: 16,
+                    },
+                    ContainerSpec {
+                        index: 16,
+                        base_sa: 16,
+                        size_regs: 4,
+                    },
+                ])
+                .with_registers(8, 20, 8)
+                .with_outputs(VertexOutputs {
+                    color0: false,
+                    texcoords: vec![(0, 4)],
+                }),
+        )
+    };
+    // Position f32x3, then the colour bytes as bound.
+    let spelled = |gxm_format: u8, components: u8, colour: &[u8], squared: bool| {
+        let mut draw = draw([0.0; 4]);
+        let gxp = draw.gxp.as_mut().expect("gxp");
+        if squared {
+            gxp.vprog = square.clone().into();
+        }
+        let mut bytes = Vec::new();
+        for position in [[-1.0f32, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]] {
+            for value in position {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes.extend_from_slice(colour);
+        }
+        gxp.vertex_stride = (12 + colour.len()) as u32;
+        gxp.vertices = bytes.into();
+        gxp.attributes = Arc::from([
+            GxpAttr {
+                reg_index: 0,
+                offset: 0,
+                gxm_format: 9,
+                components: 3,
+            },
+            GxpAttr {
+                reg_index: 4,
+                offset: 12,
+                gxm_format,
+                components,
+            },
+        ]);
+        draw
+    };
+    let packed_of_last = |renderer: &GxmSceneRenderer| {
+        let entry = renderer
+            .state
+            .draw_states
+            .entries
+            .last()
+            .expect("the draw planned a state");
+        (
+            entry
+                .state
+                .packed
+                .iter()
+                .map(|attr| attr.format)
+                .collect::<Vec<_>>(),
+            entry.state.packed_stride,
+        )
+    };
+    // Colour f32x2: the blue and alpha lanes are the
+    // linker's fill, baked, so the row fetches two lanes.
+    let colour: Vec<u8> = [128.0f32 / 255.0, 64.0 / 255.0]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![spelled(9, 2, &colour, true)]), clear)
+            .expect("narrow float scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [64, 16, 255, 255]), "{pixels:?}");
+    assert_eq!(
+        packed_of_last(&renderer),
+        (
+            vec![vk::Format::R32G32B32_SFLOAT, vk::Format::R32G32_SFLOAT],
+            20
+        ),
+        "a baked surplus lane keeps the narrow native row"
+    );
+    // Colour plain U8 x2: fetched as an integer, the
+    // shader converting, the surplus lanes baked.
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![spelled(0, 2, &[1, 0], false)]), clear)
+            .expect("integer scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]), "{pixels:?}");
+    assert_eq!(
+        packed_of_last(&renderer),
+        (
+            vec![vk::Format::R32G32B32_SFLOAT, vk::Format::R8G8_UINT],
+            16
+        ),
+        "a plain-integer attribute fetches as an integer"
+    );
+    // Colour plain S16 x2, signed: -1 packs to zero.
+    let colour: Vec<u8> = [1i16, -1]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![spelled(3, 2, &colour, false)]), clear)
+            .expect("signed integer scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]), "{pixels:?}");
+    assert_eq!(
+        packed_of_last(&renderer),
+        (
+            vec![vk::Format::R32G32B32_SFLOAT, vk::Format::R16G16_SINT],
+            16
+        ),
+        "a signed plain-integer attribute fetches signed"
+    );
+    // The first layout again, served by its held state:
+    // the integer pipelines above must not have displaced
+    // or respelled it.
+    let colour: Vec<u8> = [128.0f32 / 255.0, 64.0 / 255.0]
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![spelled(9, 2, &colour, true)]), clear)
+            .expect("narrow float scene again"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [64, 16, 255, 255]), "{pixels:?}");
 }
 
 /// The real loader, where the host has one: a cube map

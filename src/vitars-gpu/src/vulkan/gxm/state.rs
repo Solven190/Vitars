@@ -711,7 +711,7 @@ pub(super) struct PlanSpares {
     pub(super) vertex_layout: Vec<(u32, u32, vk::Format)>,
     pub(super) sampler_units: Vec<u8>,
     pub(super) vertex_sampler_units: Vec<u8>,
-    pub(super) guest_attrs: Vec<(Option<GxpAttr>, [f32; 4], [bool; 4])>,
+    pub(super) guest_attrs: Vec<GuestAttr>,
     pub(super) packed: Vec<PackedAttr>,
     pub(super) layout_key: LayoutKey,
     /// Scene-level plan buffers: the arena and staging
@@ -843,8 +843,17 @@ pub(super) struct PipelineKey {
     pub(super) fprog: Arc<[u8]>,
     pub(super) patched: Arc<[u8]>,
     pub(super) colour_masked_off: bool,
-    /// `(location, base lane, guest format, guest components, surplus
-    /// fill bits)` per linked attribute, in location order.
+    /// How the guest layout changed the linked module -
+    /// integer-typed inputs and baked surplus lanes,
+    /// folded as the wgpu chain folds it. The programs
+    /// alone do not name the module once the link is
+    /// told the layout, so the key carries the fold:
+    /// two layouts over one pair whose modules differ
+    /// never share a pipeline, and layouts the link
+    /// spelled alike still do.
+    pub(super) attr_interface: u64,
+    /// `(location, offset, format)` per linked
+    /// attribute, in location order.
     pub(super) vertex_layout: Vec<(u32, u32, vk::Format)>,
     pub(super) sampler_units: Vec<u8>,
     /// Vertex sampler units, bound in set 2 after the fragment
@@ -908,6 +917,7 @@ impl PartialEq for PipelineKey {
         // the common proof; content still decides otherwise.
         let blob = |a: &Arc<[u8]>, b: &Arc<[u8]>| Arc::ptr_eq(a, b) || a == b;
         self.colour_masked_off == other.colour_masked_off
+            && self.attr_interface == other.attr_interface
             && self.vertex_layout == other.vertex_layout
             && self.sampler_units == other.sampler_units
             && self.vertex_sampler_units == other.vertex_sampler_units
@@ -1067,6 +1077,7 @@ impl PipelineKey {
         mix(self.fprog.len() as u64);
         mix(self.patched.len() as u64);
         mix(u64::from(self.colour_masked_off));
+        mix(self.attr_interface);
         mix(self.vertex_layout.len() as u64);
         for (location, offset, format) in &self.vertex_layout {
             mix(u64::from(*location));
@@ -1530,7 +1541,7 @@ impl PartialEq for DrawStateKey {
 pub(super) struct PlannedDrawState {
     pub(super) pipeline: usize,
     pub(super) linked: Arc<vitars_shader::LinkedProgram>,
-    pub(super) guest_attrs: Vec<(Option<GxpAttr>, [f32; 4], [bool; 4])>,
+    pub(super) guest_attrs: Vec<GuestAttr>,
     pub(super) packed: Vec<PackedAttr>,
     pub(super) layout_key: LayoutKey,
     pub(super) packed_stride: u32,
@@ -4927,6 +4938,7 @@ mod tests {
             fprog: Arc::from(&[4u8, 5][..]),
             patched: Arc::from(&[][..]),
             colour_masked_off: false,
+            attr_interface: 0,
             vertex_layout: vec![(0, 0, vk::Format::R32G32B32A32_SFLOAT)],
             sampler_units: vec![0],
             vertex_sampler_units: Vec::new(),

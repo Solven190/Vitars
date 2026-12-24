@@ -80,7 +80,8 @@ use crate::gxm::{
     ClipStats, DEPTH_FIT_RECIP_W, NegW, ZFix, attr_fill, average_rgba8, build_mip_chain_into,
     draw_dual_source, float_mips_declared, fragment_has_dual_plan, fragment_reads_dest,
     fragment_window_dependent,
-    guest_chain_selected, guest_levels_rule, guest_mip_bytes, gxm_viewport_depth,
+    guest_chain_selected, guest_levels_rule, guest_mip_bytes, gxp_attr_interface_fold,
+    gxp_guest_attr_spec, gxm_viewport_depth,
     inject_clip_fixup, measure_clip, mip_chain_cap, mips_for_texture, read_attr_component,
 };
 
