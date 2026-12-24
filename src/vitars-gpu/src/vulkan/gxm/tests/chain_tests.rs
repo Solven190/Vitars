@@ -117,6 +117,215 @@ fn colour_store_unread_names_only_the_unretained_unread_pass() {
 }
 
 #[test]
+fn unread_attachments_are_spelled_depthless_and_discard_store() {
+    let depth = vk::Format::D32_SFLOAT;
+    let colour = ColourKind::Unorm8;
+    // Depth no reader touches: no depth attachment at
+    // all, colour alone at one sample.
+    let attachments =
+        pass_attachments(depth, colour, 1, false, false, false, false, false, true, true);
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].format, colour.format());
+    assert_eq!(attachments[0].store_op, vk::AttachmentStoreOp::STORE);
+    // Colour no reader touches: the store discards.
+    let attachments =
+        pass_attachments(depth, colour, 1, false, false, false, false, false, false, false);
+    assert_eq!(attachments.len(), 2);
+    assert_eq!(attachments[0].store_op, vk::AttachmentStoreOp::DONT_CARE);
+    // Multisampled and depthless: colour samples and the
+    // resolve target, both discarding where unread, and
+    // the samples still store under preserve (a split or
+    // expansion reads them) while the resolve discards.
+    let attachments =
+        pass_attachments(depth, colour, 4, false, false, false, false, false, true, false);
+    assert_eq!(attachments.len(), 2);
+    assert_eq!(attachments[0].samples, vk::SampleCountFlags::TYPE_4);
+    assert_eq!(attachments[0].store_op, vk::AttachmentStoreOp::DONT_CARE);
+    assert_eq!(attachments[1].samples, vk::SampleCountFlags::TYPE_1);
+    assert_eq!(attachments[1].store_op, vk::AttachmentStoreOp::DONT_CARE);
+    let attachments =
+        pass_attachments(depth, colour, 4, false, false, false, true, false, true, false);
+    assert_eq!(attachments[0].store_op, vk::AttachmentStoreOp::STORE);
+    assert_eq!(attachments[1].store_op, vk::AttachmentStoreOp::DONT_CARE);
+    // The ordinary spelling stands whole: colour and
+    // depth, colour stored, depth discarded unstored.
+    let attachments =
+        pass_attachments(depth, colour, 1, false, false, false, false, false, false, true);
+    assert_eq!(attachments.len(), 2);
+    assert_eq!(attachments[0].store_op, vk::AttachmentStoreOp::STORE);
+    assert_eq!(attachments[1].format, depth);
+    assert_eq!(attachments[1].store_op, vk::AttachmentStoreOp::DONT_CARE);
+}
+
+#[test]
+fn depthless_unread_pass_draws_beside_a_stored_final() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    // A red pass no draw tests depth in, superseded by
+    // the next pass's depth store over its surface, so
+    // neither its depth nor its colour store has a
+    // reader; the final green pass stores and reads back
+    // whole. Exact pixels, twice: the second round reuses
+    // the pooled depthless set and its pipelines.
+    let mut red = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = red.gxp.as_mut().expect("gxp");
+        gxp.depth_write = false;
+        gxp.depth_func = 7 << 22;
+    }
+    let first = scene(vec![red]);
+    let mut stored = scene(vec![draw([0.0, 0.0, 1.0, 1.0])]);
+    stored.target.as_mut().expect("target").data_addr = 0x3000;
+    stored.depth_addr = 0x1000;
+    stored.zls_control = 0x0244_4000 | 0x4;
+    let mut final_pass = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    final_pass.target.as_mut().expect("target").data_addr = 0x5000;
+    let chain = [first, stored, final_pass];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    // The depthless spelling alone, read back exact.
+    let mut lone = draw([1.0, 0.0, 0.0, 1.0]);
+    {
+        let gxp = lone.gxp.as_mut().expect("gxp");
+        gxp.depth_write = false;
+        gxp.depth_func = 7 << 22;
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![lone.clone()]), [0.0, 0.0, 0.0, 1.0])
+            .expect("depthless scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&pixels, 7, 3), [255, 0, 0, 255]);
+    // Multisampled depthless: colour samples resolve
+    // into attachment 1, no depth beside them.
+    let mut sampled = scene(vec![lone]);
+    {
+        let target = sampled.target.as_mut().expect("target");
+        target.multisample = 2;
+        target.msaa_downscale = true;
+    }
+    match renderer
+        .draw_scene(&device, &sampled, [0.0, 0.0, 0.0, 1.0])
+        .expect("depthless msaa scene")
+    {
+        GxmSceneOutcome::Drawn(pixels) => {
+            assert_eq!(texel(&pixels, 0, 0), [255, 0, 0, 255]);
+            assert_eq!(texel(&pixels, 7, 3), [255, 0, 0, 255]);
+        }
+        GxmSceneOutcome::Ineligible(IneligibleReason::TargetMsaa) => {
+            eprintln!("device cannot carry msaa colour - skipping that arm");
+        }
+        GxmSceneOutcome::Ineligible(reason) => {
+            panic!("depthless msaa scene refused: {}", reason.as_str())
+        }
+    }
+    for round in 0..2 {
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &chain, [0.0, 0.0, 0.0, 1.0], 16)
+                .expect("depthless chain"),
+        );
+        let last = targets.last().expect("final target");
+        assert!(last.final_image.is_some(), "round {round}: no final image");
+        let timing = &renderer.chain_timing;
+        assert!(
+            timing.depth_unused_passes >= 1,
+            "round {round}: no depthless pass counted"
+        );
+        assert!(
+            timing.colour_store_unread_passes >= 1,
+            "round {round}: no unread colour store counted"
+        );
+    }
+}
+
+#[test]
+fn unread_pass_with_two_self_refills_stores_its_resume_colour() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    // An unread single-sample pass cut twice by live
+    // self windows: the second cut ends a resumed
+    // segment and copies the colour attachment into the
+    // next window, so the resumed pass must store its
+    // colour even though no reader touches the pass's
+    // final store. A driver may retain a discarded
+    // attachment, so the variant spelled is the proof,
+    // not the picture.
+    let viewport = |draw: &mut GxmDraw, x: f32, width: f32| {
+        let viewport = [x + width / 2.0, width / 2.0, 2.0, -2.0, 0.5, 0.5];
+        draw.viewport = viewport;
+        draw.gxp.as_mut().expect("gxp").viewport = viewport;
+    };
+    let mut writer = draw([1.0, 0.0, 0.0, 1.0]);
+    viewport(&mut writer, 0.0, 4.0);
+    let reader = || {
+        let mut reader = textured_draw(2, 0.0, 1.0);
+        {
+            let tex = &mut Arc::make_mut(&mut reader.gxp.as_mut().expect("gxp").textures)[0].tex;
+            tex.data_addr = 0x1000;
+            tex.width = 4;
+            tex.height = 2;
+            tex.base_format = 0x0c;
+            tex.row_bytes = 32;
+            tex.guest_bytes_unwritten = true;
+            tex.rgba = Texels::ready(vec![0; 4 * 2 * 4]);
+        }
+        viewport(&mut reader, 4.0, 4.0);
+        reader
+    };
+    let first = scene(vec![writer, reader(), reader()]);
+    // Superseded by the next pass's depth store over its
+    // surface and read by no later pass, as in the
+    // depthless chain above: its colour store is unread.
+    let mut stored = scene(vec![draw([0.0, 0.0, 1.0, 1.0])]);
+    stored.target.as_mut().expect("target").data_addr = 0x3000;
+    stored.depth_addr = 0x1000;
+    stored.zls_control = 0x0244_4000 | 0x4;
+    let mut final_pass = scene(vec![draw([0.0, 1.0, 0.0, 1.0])]);
+    final_pass.target.as_mut().expect("target").data_addr = 0x5000;
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let targets = chain_drawn(
+        renderer
+            .draw_chain(
+                &device,
+                &[first, stored, final_pass],
+                [0.0, 0.0, 0.0, 1.0],
+                0,
+            )
+            .expect("unread self refill chain"),
+    );
+    assert!(targets.last().expect("final target").final_image.is_some());
+    assert!(
+        renderer.chain_timing.colour_store_unread_passes >= 1,
+        "no unread colour store counted"
+    );
+    // The resumed variant loads colour and depth under
+    // preserve; its last index is the colour store. The
+    // storing spelling exists and the discarding one
+    // was never created for this set.
+    let set = renderer
+        .state
+        .render_passes
+        .iter()
+        .find(|passes| passes.samples == 1 && !passes.depth_only && !passes.depthless)
+        .expect("single-sample pass set");
+    for store_depth in 0..2 {
+        assert!(
+            set.passes[1][1][store_depth][1][0][0].is_none(),
+            "resumed pass discards the colour the next cut copies"
+        );
+    }
+    assert!(
+        (0..2).any(|store_depth| set.passes[1][1][store_depth][1][0][1].is_some()),
+        "resumed pass stores its colour"
+    );
+}
+
+#[test]
 fn direct_sample_is_exact_or_cpu() {
     let surface = TargetSurface {
         addr: 0x1000,
@@ -3754,6 +3963,7 @@ fn pipeline_key_equality_is_exact() {
         samples,
         depth_clamp: false,
         depth_only: false,
+        depthless: false,
     };
     let shared: Arc<[u8]> = Arc::from([1u8; 64]);
     // Same shared blob, same state: equal. Equal content in
@@ -3774,6 +3984,21 @@ fn pipeline_key_equality_is_exact() {
     let mut folded = key(Arc::from([1u8; 64]), 1);
     folded.attr_interface = 7;
     assert!(folded != key(Arc::from([1u8; 64]), 1));
+    // A depthless pipeline is built against another pass
+    // spelling: keys differing only there never share.
+    let mut depthless = key(Arc::from([1u8; 64]), 1);
+    depthless.depthless = true;
+    assert!(depthless != key(Arc::from([1u8; 64]), 1));
+    // Canonicalised, depthless keys differing only in the
+    // depth state creation never reads share whole.
+    let mut other = key(Arc::from([1u8; 64]), 1);
+    other.depthless = true;
+    other.depth_format = vk::Format::D16_UNORM;
+    other.depth_bias = (3, 5);
+    depthless.canonicalize();
+    other.canonicalize();
+    assert!(depthless == other);
+    assert_eq!(depthless.index_hash(), other.index_hash());
 }
 
 /// Independent passes queue back to back and a composing

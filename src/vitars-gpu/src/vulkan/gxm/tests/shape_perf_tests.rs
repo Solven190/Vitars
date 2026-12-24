@@ -1168,3 +1168,71 @@ fn bench_measured_chain_descriptor_reuse() {
         sets_total / 24,
     );
 }
+
+/// Depthless and discard-store spelling bench: eight
+/// 960x544 passes no draw tests depth in, each superseded
+/// by the next pass's depth store so its colour store is
+/// unread too, then a stored final. Ignored: a bench,
+/// run explicitly in release, median a chain.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_depthless_unread_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let fullscreen = |colour: [f32; 4], depthless: bool| {
+        let mut draw = draw(colour);
+        draw.viewport = [480.0, 272.0, 480.0, -272.0, 0.5, 0.5];
+        let gxp = draw.gxp.as_mut().expect("gxp");
+        gxp.viewport = draw.viewport;
+        if depthless {
+            gxp.depth_write = false;
+            gxp.depth_func = 7 << 22;
+        }
+        draw
+    };
+    let target = |scene: &mut RenderScene, addr: u32| {
+        let target = scene.target.as_mut().expect("target");
+        target.data_addr = addr;
+        target.width = 960;
+        target.height = 544;
+        target.stride_px = 960;
+    };
+    let mut chain = Vec::new();
+    for at in 0..8u32 {
+        let mut pass = scene(vec![fullscreen([1.0, 0.0, 0.0, 1.0], true)]);
+        target(&mut pass, 0x1000_0000 + at * 0x40_0000);
+        chain.push(pass);
+        let mut stored = scene(vec![fullscreen([0.0, 0.0, 1.0, 1.0], false)]);
+        target(&mut stored, 0x2000_0000 + at * 0x40_0000);
+        stored.depth_addr = 0x1000_0000 + at * 0x40_0000;
+        stored.zls_control = 0x0244_4000 | 0x4;
+        chain.push(stored);
+    }
+    let mut final_pass = scene(vec![fullscreen([0.0, 1.0, 0.0, 1.0], true)]);
+    target(&mut final_pass, 0x3000_0000);
+    chain.push(final_pass);
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let mut times = Vec::new();
+    for round in 0..18 {
+        let started = std::time::Instant::now();
+        let targets = chain_drawn(
+            renderer
+                .draw_chain(&device, &chain, [0.0, 0.0, 0.0, 1.0], 16)
+                .expect("bench chain"),
+        );
+        assert!(targets.last().expect("final").final_image.is_some());
+        if round >= 3 {
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "bench depthless-unread chain: median {:.3}ms min {:.3}ms depth-unused {} colour-unread {}",
+        times[times.len() / 2],
+        times[0],
+        renderer.chain_timing.depth_unused_passes,
+        renderer.chain_timing.colour_store_unread_passes,
+    );
+}

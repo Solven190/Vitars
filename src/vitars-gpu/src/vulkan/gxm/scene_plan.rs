@@ -648,9 +648,9 @@ impl GxmSceneRenderer {
         // plane (which already covers a named stencil
         // surface, a hand-off and a later sample), no
         // load, store or sampled retention, and no draw
-        // whose depth state needs the test. Counted, not
-        // yet spelled depthless: the timing line's
-        // passes and pixels decide that split.
+        // whose depth state needs the test. The pass
+        // spells depthless, and the timing line counts
+        // its passes and pixels.
         let depth_unused = depth_only.is_none()
             && !stencil_needed
             && intent.load.is_none()
@@ -770,6 +770,8 @@ impl GxmSceneRenderer {
             false,
             dest_input,
             depth_only.is_some(),
+            depth_unused,
+            true,
         )?;
         let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
         // An in-place load renders into the retained image
@@ -2279,6 +2281,7 @@ impl GxmSceneRenderer {
             primitive: gxp.primitive,
             depth_clamp: device.depth_clamp(),
             depth_only: planned.depth_only,
+            depthless: planned.depth_unused,
         };
         let pipeline_started = std::time::Instant::now();
         let pipeline = self.pipeline(device, pipeline_key, &linked, render_pass);

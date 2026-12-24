@@ -537,6 +537,14 @@ impl GxmSceneRenderer {
         // attachment per sample after the pass, so its
         // samples must be stored, not discarded.
         let preserve = needs_cut || planned.expand.is_some();
+        // A colour store no reader touches discards, but
+        // only uncut: every segment of a cut stores, since
+        // the resumed pass loads the colour the split left
+        // and a later cut copies the attachment a resumed
+        // segment ended. Preserve alone does not store a
+        // single-sample colour, so the store is spelled.
+        let colour_unread =
+            colour_store_unread(planned.depth_only, planned.retain_colour, planned.readback);
         let render_pass = self.render_pass_preserving(
             device,
             planned.depth_format,
@@ -549,9 +557,11 @@ impl GxmSceneRenderer {
             preserve,
             planned.dest_input,
             planned.depth_only,
+            planned.depth_unused,
+            !colour_unread || needs_cut,
         )?;
-        // The resumed pass after a cut loads both
-        // attachments exactly as the split left them.
+        // The resumed pass after a cut loads the attachments
+        // exactly as the split left them.
         let resume_pass = if needs_cut {
             Some(self.render_pass_preserving(
                 device,
@@ -564,6 +574,8 @@ impl GxmSceneRenderer {
                 true,
                 planned.dest_input,
                 planned.depth_only,
+                planned.depth_unused,
+                true,
             )?)
         } else {
             None
@@ -954,9 +966,14 @@ impl GxmSceneRenderer {
             let colour_view = direct_colour.unwrap_or(res.colour_view);
             let depth_view = direct_depth.unwrap_or(res.depth_view);
             // A depth-only framebuffer names the depth
-            // view alone, as its render pass does.
+            // view alone, a depthless one no depth view,
+            // as their render passes do.
             let views = if planned.depth_only {
                 vec![depth_view]
+            } else if planned.depth_unused && planned.samples > 1 {
+                vec![res.msaa_view, colour_view]
+            } else if planned.depth_unused {
+                vec![colour_view]
             } else if planned.samples > 1 {
                 vec![res.msaa_view, depth_view, colour_view]
             } else {
@@ -1205,6 +1222,7 @@ impl GxmSceneRenderer {
                 device,
                 planned.samples,
                 planned.depth_format,
+                planned.depth_unused,
                 planned.colour,
                 alpha_fix_needed(planned.guest_format, planned.colour)
                     && matches!(planned.start, ColourStart::LoadGpu(_)),
@@ -4301,10 +4319,13 @@ impl GxmSceneRenderer {
                     },
                 },
             ];
-            // A depth-only pass clears its sole attachment:
-            // the depth-stencil value alone.
+            // A depth-only pass clears its sole attachment,
+            // the depth-stencil value alone; a depthless
+            // pass clears colour alone.
             let clears: &[vk::ClearValue] = if planned.depth_only {
                 &clears[1..]
+            } else if planned.depth_unused {
+                &clears[..1]
             } else {
                 &clears
             };

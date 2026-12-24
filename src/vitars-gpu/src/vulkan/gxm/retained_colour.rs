@@ -867,18 +867,15 @@ pub(super) fn chain_retains(scenes: &[RenderScene]) -> Vec<bool> {
         .collect()
 }
 
-/// Whether a pass stores its colour for no reader: the
-/// render pass stores the single-sample attachment (and
-/// the multisampled resolve target) unconditionally, so a
+/// Whether a pass stores its colour for no reader: a
 /// pass neither retained on the GPU nor read back to the
 /// CPU - no later pass composes onto, samples or fills a
 /// window from it, it does not stand for the next frame,
-/// and no writeback or present names it - pays that store
-/// whole for nothing. Counted, not yet spelled
-/// discard-store: the timing line's passes and pixels
-/// decide that split, as the depth-unused pair decides
-/// the depthless one. A depth-only pass stores no colour
-/// at all.
+/// and no writeback or present names it. Its render pass
+/// discards the colour store, resolve target included,
+/// instead of storing every tile for nothing, and the
+/// timing line counts its passes and pixels. A
+/// depth-only pass stores no colour at all.
 pub(super) fn colour_store_unread(depth_only: bool, retain_colour: bool, readback: bool) -> bool {
     !depth_only && !retain_colour && !readback
 }

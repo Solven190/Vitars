@@ -909,6 +909,11 @@ pub(super) struct PipelineKey {
     /// carries no blend attachment and its fragment
     /// colour output is discarded by the render pass.
     pub(super) depth_only: bool,
+    /// The pass has no depth attachment: no draw tests
+    /// or writes depth or stencil, so the pipeline is
+    /// built against the depthless pass spelling and
+    /// never shares with a depth-carrying one.
+    pub(super) depthless: bool,
 }
 
 impl PartialEq for PipelineKey {
@@ -948,6 +953,7 @@ impl PartialEq for PipelineKey {
             && self.samples == other.samples
             && self.depth_clamp == other.depth_clamp
             && self.depth_only == other.depth_only
+            && self.depthless == other.depthless
             && blob(&self.vprog, &other.vprog)
             && blob(&self.fprog, &other.fprog)
             && blob(&self.patched, &other.patched)
@@ -984,6 +990,18 @@ impl PipelineKey {
     /// whole: its entry carries the per-draw stencil
     /// references and geometry lists this key drops.
     pub(super) fn canonicalize(&mut self) {
+        if self.depthless {
+            // Creation reads no depth state against a
+            // pass with no depth attachment: the test and
+            // write are off, the stencil default disables
+            // its test, and no depth format stands.
+            self.depth_write = false;
+            self.depth_func = 7 << 22;
+            self.depth_bias = (0, 0);
+            self.stencil = [7 << 25, 0, 0, 0, 0xff, 0xff, 0, 7 << 25, 0, 0, 0, 0xff, 0xff, 0];
+            self.two_sided = false;
+            self.depth_format = vk::Format::D32_SFLOAT;
+        }
         let has_faces = !matches!(self.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000);
         self.primitive = match self.primitive {
             0x0400_0000 | 0x1400_0000 => 0x0400_0000,
@@ -1168,6 +1186,7 @@ impl PipelineKey {
         mix(u64::from(self.samples));
         mix(u64::from(self.depth_clamp));
         mix(u64::from(self.depth_only));
+        mix(u64::from(self.depthless));
         hash
     }
 }
@@ -1679,6 +1698,9 @@ impl CachedPipeline {
 pub(super) struct CachedSeed {
     pub(super) samples: u32,
     pub(super) depth_format: vk::Format,
+    /// Built against the depthless pass spelling, where
+    /// `depth_format` names nothing.
+    pub(super) depthless: bool,
     pub(super) colour: ColourKind,
     /// The seed forces the alpha lane to one: an
     /// F11F11F10 surface's unstored lane, exact as its
@@ -4273,10 +4295,9 @@ pub(super) struct PlannedScene {
     pub(super) depth_only: bool,
     /// No draw tests or writes depth, no stencil plane
     /// is touched, and no hand-off or later sample reads
-    /// the attachment: it is cleared and discarded for
-    /// no reader. Counted for the timing line, which
-    /// decides whether a depthless pass spelling is
-    /// worth its pipeline and framebuffer split.
+    /// the attachment: the pass spells depthless, with
+    /// no depth attachment cleared, tested or stored
+    /// beside the colour. Counted for the timing line.
     pub(super) depth_unused: bool,
     /// The raster extent: the guest extent times `scale`.
     pub(super) width: u32,
@@ -4638,7 +4659,9 @@ pub(super) struct RenderPasses {
     /// attachment alone; `colour` is then a dummy
     /// spelling no attachment names.
     pub(super) depth_only: bool,
-    pub(super) passes: [[[[[Option<vk::RenderPass>; 2]; 2]; 2]; 2]; 2],
+    /// The set's passes carry no depth attachment.
+    pub(super) depthless: bool,
+    pub(super) passes: [[[[[[Option<vk::RenderPass>; 2]; 2]; 2]; 2]; 2]; 2],
 }
 
 impl RenderPasses {
@@ -4646,7 +4669,16 @@ impl RenderPasses {
         // SAFETY: the owner idled the device first, and every pass
         // was created on it by `render_pass`.
         unsafe {
-            for pass in self.passes.iter().flatten().flatten().flatten().flatten().flatten() {
+            for pass in self
+                .passes
+                .iter()
+                .flatten()
+                .flatten()
+                .flatten()
+                .flatten()
+                .flatten()
+                .flatten()
+            {
                 device.destroy_render_pass(*pass, None);
             }
         }
@@ -4986,6 +5018,7 @@ mod tests {
             samples: 1,
             depth_clamp: false,
             depth_only: false,
+            depthless: false,
         }
     }
 

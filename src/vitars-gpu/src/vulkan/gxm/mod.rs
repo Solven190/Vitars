@@ -487,6 +487,8 @@ mod vertex_cache;
 mod vertex_pack;
 
 pub use chain_pending::{ChainSubmission, PendingChain};
+#[cfg(test)]
+use chain_draw::pass_attachments;
 use chain_pending::*;
 use chain_shape::*;
 use colour_convert::{

@@ -1104,6 +1104,10 @@ pub(super) fn create_scene_resources(
     }
     let views: Vec<vk::ImageView> = if planned.depth_only {
         vec![res.depth_view]
+    } else if planned.depth_unused && planned.samples > 1 {
+        vec![res.msaa_view, res.colour_view]
+    } else if planned.depth_unused {
+        vec![res.colour_view]
     } else if planned.samples > 1 {
         vec![res.msaa_view, res.depth_view, res.colour_view]
     } else {
