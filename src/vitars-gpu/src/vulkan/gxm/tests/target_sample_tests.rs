@@ -2005,6 +2005,7 @@ fn colour_conversion_shaders_translate() {
                 base_format,
                 selector,
                 float_texels: false,
+                byte_texels: false,
             };
             assert!(
                 wgsl_to_spirv(&guest_decode_wgsl(spec)).is_ok(),

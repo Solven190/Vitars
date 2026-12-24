@@ -6662,6 +6662,12 @@ fn bench_composite_f16_seed_chain() {
     bench_composite_seed_chain("f16", 0xF000_0000);
 }
 
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_composite_s16_seed_chain() {
+    bench_composite_seed_chain("s16", 0x2080_0000);
+}
+
 /// The GPU seed judgement: one touching surface
 /// converts, a composite decodes with its packed
 /// writers encoded into the scratch, and every shape
@@ -6780,28 +6786,63 @@ fn gpu_seed_judgement_falls_back_whole() {
     let raw = target(4, 2, 0x0100_0000);
     assert!(judge(&raw, &[slot(8, 4, 8, 0x0100_0000)], support).is_none());
     // A signed-wide descriptor over a byte attachment
-    // keeps the CPU seed whole, single surface and
-    // identity composite alike: the conversion and
-    // decode pipelines a wide descriptor spells write
-    // half texels, and a half-texel pass over a byte
-    // attachment is no seed at all. The CPU seed
-    // decodes the signed lanes to the attachment's
-    // bytes exact.
-    for format in [0xE080_0000, 0x2080_0000] {
+    // seeds through the byte decode, single surface
+    // and identity composite alike: its byte decode
+    // spells the CPU seed's bytes exact, where the
+    // half-texel decode a sampled wide descriptor
+    // spells would not land in a byte attachment. The
+    // conversion arm never spells it, so the decode
+    // composite answers even one touching surface.
+    for format in [0xE080_0000, 0x2080_0000, 0x9080_0000, 0xC080_0000, 0x3080_0000] {
         assert!(
-            judge(&target(4, 2, format), &[slot(8, 4, 8, format)], support).is_none(),
-            "signed-wide single {format:#x} keeps the CPU seed"
+            matches!(
+                judge(&target(4, 2, format), &[slot(8, 4, 8, format)], support),
+                Some(SeedPlan::Decode { spec, .. }) if spec.byte_texels
+            ),
+            "signed-wide single {format:#x} seeds byte texels"
         );
         assert!(
-            judge(
-                &target(8, 4, format),
-                &[slot(8, 4, 8, 0), slot(4, 4, 4, 0)],
-                support
-            )
-            .is_none(),
-            "signed-wide composite {format:#x} keeps the CPU seed"
+            matches!(
+                judge(
+                    &target(8, 4, format),
+                    &[slot(8, 4, 8, 0), slot(4, 4, 4, 0)],
+                    support
+                ),
+                Some(SeedPlan::Decode { spec, .. }) if spec.byte_texels
+            ),
+            "signed-wide composite {format:#x} seeds byte texels"
         );
     }
+    // S5S5U6 keeps the CPU seed whole: its byte decode
+    // rounds through a float lane whose tie spelling
+    // no integer form reproduces, so it is not one of
+    // the signed spellings above. A device without the
+    // byte decode, or an encode pipeline the probe
+    // cannot build for the S16 writer, likewise leaves
+    // the CPU seed whole.
+    assert!(judge(
+        &target(4, 2, 0xA080_0000),
+        &[slot(8, 4, 8, 0xA080_0000)],
+        support
+    )
+    .is_none());
+    let mut no_decode = support;
+    no_decode.byte_decode = false;
+    assert!(judge(
+        &target(4, 2, 0x2080_0000),
+        &[slot(8, 4, 8, 0x2080_0000)],
+        no_decode
+    )
+    .is_none());
+    assert!(gpu_seed(
+        &target(4, 2, 0x2080_0000),
+        &[slot(8, 4, 8, 0x2080_0000)],
+        support,
+        &mut |_| true,
+        &mut |_| true,
+        &mut |_| false,
+    )
+    .is_none());
     // A float descriptor whose guest texels can spell
     // a NaN - F16, F16F16, F32 - keeps the CPU seed
     // whole: the CPU seed carries the NaN's sign and
@@ -6823,13 +6864,13 @@ fn gpu_seed_judgement_falls_back_whole() {
     assert!(judge(&smaller, &[slot(8, 4, 8, 0)], ConvertSupport::default()).is_none());
 }
 
-/// A signed-wide overlap seed - S8S8S8S8 and S16 over
-/// their byte attachments - keeps the CPU seed whole,
-/// single surface and composite alike: exact pixels
-/// through the CPU decode, materialisation counters
-/// naming the CPU seed the GPU spelling refused.
+/// A signed-wide overlap seed over its byte
+/// attachment seeds on the GPU through the byte
+/// decode, single surface and composite alike: exact
+/// pixels as the CPU decode spelled them, with no
+/// materialisation, seed fence or reconstruction.
 #[test]
-fn overlap_seed_signed_wide_keeps_cpu_seed() {
+fn overlap_seed_signed_wide_seeds_on_gpu() {
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let paint_left = |height: u32, format: u32| {
@@ -6872,19 +6913,26 @@ fn overlap_seed_signed_wide_keeps_cpu_seed() {
     };
     let green = [0, 255, 0, 255];
     let red = [255, 0, 0, 255];
-    // S8S8S8S8 seeds its raw signed bytes whole; S16
-    // seeds the red lane's signed value decoded back
-    // to the byte, and the blue writer's zero red lane
-    // as black with the fill alpha.
-    for (label, format, composite_top) in [
-        ("s8s8s8s8", 0xE080_0000, [0, 0, 255, 255]),
-        ("s16", 0x2080_0000, [0, 0, 0, 255]),
+    // S8S8S8S8 seeds its raw signed bytes whole; the
+    // narrower signed formats seed the red lane's
+    // signed value decoded back to the byte, and the
+    // blue writer's zero red lane as black with the
+    // fill alpha.
+    for (label, format, composite_top, mid) in [
+        ("s8s8s8s8", 0xE080_0000, [0, 0, 255, 255], [128, 64, 32, 255]),
+        ("s16", 0x2080_0000, [0, 0, 0, 255], [128, 0, 0, 255]),
+        ("s8", 0x9080_0000, [0, 0, 0, 255], [128, 0, 0, 255]),
+        // S8S8 mid red lands a byte past its writer:
+        // the signed byte 64 decodes to 129, as the CPU
+        // seed's lane spelled it.
+        ("s8s8", 0xC080_0000, [0, 0, 0, 255], [129, 64, 0, 255]),
+        ("s16s16", 0x3080_0000, [0, 0, 0, 255], [128, 64, 0, 255]),
     ] {
         let (targets, counters) = run(&[
             writer([1.0, 0.0, 0.0, 1.0], 8, format),
             paint_left(2, format),
         ]);
-        assert_eq!(counters, (1, 1, 0, 1), "{label} single seed counters");
+        assert_eq!(counters, (0, 0, 0, 1), "{label} single seed counters");
         for y in 0..2 {
             for x in 0..8 {
                 let expected = if x < 4 { green } else { red };
@@ -6895,16 +6943,37 @@ fn overlap_seed_signed_wide_keeps_cpu_seed() {
                 );
             }
         }
+        // A mid-lane writer seeds the exact byte the
+        // CPU decode of its signed guest lanes spells,
+        // not the writer's own byte where they differ.
+        let (targets, counters) = run(&[
+            writer(
+                [128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0, 1.0],
+                8,
+                format,
+            ),
+            paint_left(2, format),
+        ]);
+        assert_eq!(counters, (0, 0, 0, 1), "{label} mid seed counters");
+        for y in 0..2 {
+            for x in 4..8 {
+                assert_eq!(
+                    texel(&targets[1].rgba, x, y),
+                    mid,
+                    "{label} mid {x},{y}"
+                );
+            }
+        }
         let (targets, counters) = run(&[
             writer([1.0, 0.0, 0.0, 1.0], 8, format),
             writer([0.0, 0.0, 1.0, 1.0], 4, format),
             paint_left(4, format),
         ]);
-        // Two CPU seeds, two materialisations: the
-        // second writer's seed materialises the first
-        // surface, whose CPU bytes the composite seed
-        // then holds already beside the second's.
-        assert_eq!(counters, (2, 2, 0, 2), "{label} composite seed counters");
+        // Two GPU seeds and no materialisation: the
+        // second writer seeds from the first surface
+        // and the composite seed decodes both writers'
+        // guest bytes where they rest.
+        assert_eq!(counters, (0, 0, 0, 2), "{label} composite seed counters");
         for y in 0..4 {
             for x in 0..8 {
                 let expected = if x < 4 {
@@ -6975,6 +7044,7 @@ fn scratch_fill_size_is_whole_words() {
                 base_format: 0,
                 selector: 0,
                 float_texels: false,
+                byte_texels: false,
             },
             pipeline: 0,
         }))
@@ -7005,6 +7075,7 @@ fn scratch_fill_size_is_whole_words() {
             base_format: 0,
             selector: 0,
             float_texels: false,
+            byte_texels: false,
         },
     };
     assert_eq!(seed.scratch_bytes(3, 2), 16);

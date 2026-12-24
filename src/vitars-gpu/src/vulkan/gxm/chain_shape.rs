@@ -1149,9 +1149,8 @@ fn byte_copies(
 /// seeds on the GPU that the CPU would refuse.
 /// Multisampled and raw64 targets keep the CPU seed:
 /// their load spells per-sample or raw words no
-/// fullscreen decode writes. A signed-wide descriptor
-/// over a byte attachment and a NaN-capable float
-/// descriptor keep it too, for the reasons named at
+/// fullscreen decode writes. A NaN-capable float
+/// descriptor keeps it too, for the reason named at
 /// the gate below. The pipelines are probed here,
 /// where the CPU seed can still answer.
 pub(super) fn gpu_seed(
@@ -1209,16 +1208,26 @@ pub(super) fn gpu_seed(
     {
         return None;
     }
-    // A wide descriptor's conversion and decode
-    // pipelines write half texels whole - that is the
-    // sampled spelling, signed lanes unclamped - so
-    // over a byte attachment they would draw through
-    // a half-texel pass into a byte framebuffer. The
-    // signed-wide descriptors are exactly the wide
-    // ones the float list above lets past on a byte
-    // target; the CPU seed decodes their lanes to the
-    // attachment's bytes exact, so it answers whole.
-    if descriptor_is_wide(descriptor.base_format) && !float_output {
+    // A wide descriptor's sampled conversion and
+    // decode pipelines write half texels whole, signed
+    // lanes unclamped, so over a byte attachment they
+    // would draw through a half-texel pass into a byte
+    // framebuffer. The signed-wide descriptors are
+    // exactly the wide ones the float list above lets
+    // past on a byte target, and the CPU seed decodes
+    // their lanes to the attachment's bytes. Where the
+    // byte decode spells those bytes exact - S8 and
+    // S8S8S8S8 raw under their swizzle, S16 and S16S16
+    // by the integer signed lane, S8S8 by a lane whose
+    // scaled value never ties - the seed decode writes
+    // byte texels instead and lands the CPU seed's
+    // bytes whole. S5S5U6 rounds through a float lane
+    // whose tie spelling no integer form reproduces,
+    // so it and every other wide spelling keep the CPU
+    // seed whole.
+    let signed_byte_seed = !float_output
+        && matches!(descriptor.base_format, 0x01 | 0x08 | 0x0a | 0x0d | 0x10);
+    if descriptor_is_wide(descriptor.base_format) && !float_output && !signed_byte_seed {
         return None;
     }
     // F16, F16F16 and F32 guest texels can spell a
@@ -1234,8 +1243,13 @@ pub(super) fn gpu_seed(
     // One touching surface converts whole where its
     // texel width spells the descriptor's: no scratch,
     // no copies, the encode and decode replayed per
-    // texel exactly as the overlay paints them.
-    if touching.len() == 1
+    // texel exactly as the overlay paints them. A
+    // signed byte seed never converts: the conversion
+    // pipeline writes the half texels a sampled wide
+    // descriptor spells, so the decode composite below
+    // spells even one touching surface.
+    if !signed_byte_seed
+        && touching.len() == 1
         && support.shader
         && (!float_output || support.float_shader)
         && let Some(mut spec) = convert_spec(&descriptor, &live[touching[0]].surface)
@@ -1259,6 +1273,7 @@ pub(super) fn gpu_seed(
     }
     let mut spec = guest_decode_spec(&descriptor)?;
     spec.float_texels = float_output;
+    spec.byte_texels = signed_byte_seed;
     let parts = guest_decode_parts(&descriptor, &surfaces)?;
     if !decode_range_fits(&descriptor, &parts, support) {
         return None;

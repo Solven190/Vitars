@@ -231,19 +231,28 @@ pub(super) struct GuestDecodeSpec {
     /// it; a sampled decode leaves it clear and writes
     /// the seam its descriptor declares.
     pub(super) float_texels: bool,
+    /// Write byte texels for a byte attachment seeded
+    /// from a signed-wide descriptor, whose sampled
+    /// decode writes half texels whole: the CPU seed
+    /// decodes the signed lanes to the attachment's
+    /// bytes, and this decode spells those bytes exact.
+    /// Only that seed sets it.
+    pub(super) byte_texels: bool,
 }
 
 impl GuestDecodeSpec {
     /// Whether the decode writes half texels: a wide
     /// descriptor's lanes whole, the four-half identity
-    /// spelling, or a float seed's lanes whole. Every
-    /// other spelling writes the byte image the CPU
-    /// reconstruction uploads, gamma sampled through
-    /// its sRGB view.
+    /// spelling, or a float seed's lanes whole. A
+    /// signed-wide byte seed writes byte texels
+    /// instead, as every other spelling writes the byte
+    /// image the CPU reconstruction uploads, gamma
+    /// sampled through its sRGB view.
     pub(super) fn float_output(self) -> bool {
-        self.float_texels
-            || super::target_sample::descriptor_is_wide(self.base_format)
-            || self.base_format == 0x1b
+        !self.byte_texels
+            && (self.float_texels
+                || super::target_sample::descriptor_is_wide(self.base_format)
+                || self.base_format == 0x1b)
     }
 }
 

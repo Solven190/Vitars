@@ -1660,6 +1660,7 @@ pub(super) fn guest_decode_spec(texture: &GxmTexture) -> Option<super::GuestDeco
             base_format: texture.base_format,
             selector: normalised_descriptor_selector(texture.base_format, selector(texture)),
             float_texels: false,
+            byte_texels: false,
         },
     )
 }
