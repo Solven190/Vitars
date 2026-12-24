@@ -2,7 +2,11 @@
 //! unprotected: a guest loop of fast scalar imports (context page
 //! never armed), a host `write_guest` loop over an unarmed page,
 //! and the same host loop over a page a dispatch armed first (the
-//! control that must keep stamping).
+//! control that must keep stamping). A fourth arm proves a
+//! 256 KiB range from the stamp map while a writer thread lands
+//! stamps on an armed page far from it - the proving worker
+//! beside a running guest - and counts how many proofs the
+//! landing accounting declines.
 //!
 //! Run: `cargo run --release -p vitars-dynarmic --features
 //! dynarmic-runtime --example stamp_write_bench -- [iters]`
@@ -20,6 +24,11 @@ const BASE: u32 = 0x1_0000;
 const STUB: u32 = BASE + 0x1000;
 const CTX: u32 = BASE + 0x8000;
 const ARMED: u32 = BASE + 0x1_0000;
+/// The proof arm's range and its far armed page: disjoint
+/// accounting spans, as a texture and the guest's heap are.
+const PROOF_OFF: usize = 0x8_0000;
+const PROOF_LEN: usize = 0x4_0000;
+const FAR_ARMED: u32 = BASE + 0x18_0000;
 /// `sceGxmSetCullMode`, a fast scalar context setter.
 const SET_CULL_MODE: u32 = 0xE1CA_72AE;
 
@@ -37,6 +46,7 @@ impl ImportDispatch for Mock {
         // Arm the control page the way a snapshot establishment
         // does, so host writes over it keep paying the stamp.
         mem.protect_range((ARMED - base) as usize, 4);
+        mem.protect_range((FAR_ARMED - base) as usize, 4);
         SvcOutcome::Continue
     }
 }
@@ -72,7 +82,7 @@ fn make_engine() -> DynarmicEngine<Mock> {
     DynarmicEngine::new(
         &code,
         BASE,
-        0x4_0000,
+        0x20_0000,
         &[(STUB, 0), (STUB + 4, 1)],
         &[],
         &[(0, SET_CULL_MODE), (0, 0)],
@@ -114,7 +124,7 @@ fn main() {
                 arg_ptr: n,
                 r2: 0,
                 r3: 0,
-                stack_top: BASE + 0x3_0000,
+                stack_top: BASE + 0x1F_0000,
                 thid: 0x40,
                 priority: 0xA0,
             })
@@ -143,8 +153,55 @@ fn main() {
         }
         host_armed.push(start.elapsed().as_secs_f64() * 1e9 / f64::from(iters));
     }
+    // Proof arm: a writer landing stamps on the far armed
+    // page throughout, the prover validating activity over
+    // its range either side of the dirty scan, exactly as
+    // the snapshot proof does. Declines are proofs the
+    // accounting refused; each one in the real path is a
+    // retry and then a miss.
+    let proofs = (iters / 10).max(1);
+    let mut proof_ns = Vec::new();
+    let mut proof_declines = Vec::new();
+    for _ in 0..9 {
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let (elapsed, declines) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut i = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    engine.write_guest(FAR_ARMED, &i.to_le_bytes());
+                    i = i.wrapping_add(1);
+                }
+            });
+            let stamps = engine.stamp_handle();
+            let map = stamps.map();
+            let start = Instant::now();
+            let mut declines = 0u32;
+            for _ in 0..proofs {
+                let before = map.stamp_activity_range(PROOF_OFF, PROOF_LEN);
+                if !before.quiescent() {
+                    declines += 1;
+                    continue;
+                }
+                let _clean = map.dirty_since(PROOF_OFF, PROOF_LEN, 1);
+                if map.stamp_activity_range(PROOF_OFF, PROOF_LEN) != before {
+                    declines += 1;
+                }
+            }
+            let elapsed = start.elapsed();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            (elapsed, declines)
+        });
+        proof_ns.push(elapsed.as_secs_f64() * 1e9 / f64::from(proofs));
+        proof_declines.push(f64::from(declines) * 100.0 / f64::from(proofs));
+    }
+
     println!("iters per arm: {iters}");
     println!("fast scalar import loop: {:.1} ns/import", median(fast));
     println!("host write, unarmed page: {:.1} ns/write", median(host_free));
     println!("host write, armed page: {:.1} ns/write", median(host_armed));
+    println!(
+        "proof beside far landings: {:.1} ns/proof, {:.1}% declined",
+        median(proof_ns),
+        median(proof_declines)
+    );
 }

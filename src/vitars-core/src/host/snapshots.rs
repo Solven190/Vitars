@@ -767,16 +767,18 @@ impl TextureSnapshots {
         let Some(off) = snap.0.checked_sub(base) else {
             return StampProof::Declined(StampDecline::Range);
         };
-        // The landing accounting, read either side of the scan:
-        // a stamper overlapping it - still in flight, or
-        // completed during it - declines the proof instead of
-        // letting it record the armed stamp over a stamp that
-        // lands underneath it. See `StampMap`. Arming above is
+        // The landing accounting over this range, read either
+        // side of the scan: a stamper overlapping it - still
+        // in flight, or completed during it - declines the
+        // proof instead of letting it record the armed stamp
+        // over a stamp that lands underneath it; a stamper
+        // landing elsewhere cannot fool this scan and does
+        // not decline it. See `StampMap`. Arming above is
         // outside the window on purpose: a stamper that
         // completed before the first read has landed its stamp
         // where the scan sees it, and the arm's own stack
         // registration is not a writer racing the proof.
-        let activity = map.stamp_activity();
+        let activity = map.stamp_activity_range(off as usize, snap.1);
         if !activity.quiescent() {
             // A landing in flight declines whatever the scan
             // would say; do not spend the scan to learn it.
@@ -786,7 +788,7 @@ impl TextureSnapshots {
             let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
             map.dirty_since(off as usize, snap.1, recorded) == Some(false)
         };
-        if !activity.quiescent() || map.stamp_activity() != activity {
+        if map.stamp_activity_range(off as usize, snap.1) != activity {
             return StampProof::Activity;
         }
         if !clean {

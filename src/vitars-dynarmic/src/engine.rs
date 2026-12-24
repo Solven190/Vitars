@@ -368,11 +368,16 @@ enum InvalWriter {
 /// re-read it costs is one page). Pages never protected need
 /// no stamp: no proof covers them. Host writes stamp directly.
 ///
-/// Stamp landing is accounted (`in_flight`/`completed`, see
-/// `StampMap` in the core): a writer over an armed page
-/// registers with [`DirtyTracker::begin_stamp`] before it
+/// Stamp landing is accounted per span of pages
+/// (`in_flight`/`completed` per bucket, see `StampMap` in
+/// the core): a writer over an armed page
+/// registers the buckets its ranges stamp with
+/// [`DirtyTracker::begin_stamp_ranges`] before it
 /// loads the epoch or touches a byte, stamps before its bytes
 /// land, and completes the guard only after both have landed.
+/// A proof validates only the buckets its own range scans,
+/// so a landing elsewhere in the region - the guest running
+/// beside the proving worker - declines nothing.
 /// A writer over no armed page registers nothing and stamps
 /// nothing, rechecking the flags behind a fence in case an
 /// establishment armed one while its bytes landed (see
@@ -412,22 +417,56 @@ struct DirtyTracker {
     // Registered stack page ranges, sorted and coalesced
     stack_ranges: Mutex<Vec<(usize, usize)>>,
     epoch: AtomicU8,
-    /// Stamp landings registered and not yet completed.
+    /// Stamp-landing accounting, one bucket per
+    /// [`STAMP_BUCKET_PAGES`] pages.
+    buckets: Vec<StampBucket>,
+}
+
+/// Pages per landing-accounting bucket: 64 pages is a
+/// 256 KiB span, so a proof reads a bucket or two per
+/// texture-sized range and a writer registers one bucket
+/// per span it stamps - the same three `SeqCst`
+/// read-modify-writes a small landing always paid, now
+/// charged only against proofs over that span. A landing
+/// merely neighbouring a proof inside its bucket still
+/// declines it, which is safe; a landing in another bucket
+/// cannot stamp a page the proof scans.
+const STAMP_BUCKET_PAGES: usize = 64;
+
+/// One bucket's landing accounting.
+struct StampBucket {
+    /// Landings registered over this span, not yet completed.
     in_flight: AtomicU64,
-    /// Stamp landings completed since construction.
+    /// Landings completed over this span since construction.
     completed: AtomicU64,
 }
 
-/// One registered stamp landing. Dropping it completes the
-/// landing: the completion count moves before the in-flight
-/// count drops, so a proof reading activity either side of its
-/// scan cannot miss a landing that overlapped it.
-struct StampGuard<'a>(&'a DirtyTracker);
+/// One registered stamp landing, over the bucket spans its
+/// ranges stamp. Dropping it completes the landing: every
+/// completion count moves before any in-flight count drops,
+/// so a proof reading activity either side of its scan
+/// cannot miss a landing that overlapped it. Spans are
+/// inline - a landing allocates nothing; a writer naming
+/// more ranges than fit registers the one span covering
+/// them all, which declines more proofs and no fewer.
+struct StampGuard<'a> {
+    tracker: &'a DirtyTracker,
+    spans: [(u32, u32); 16],
+    count: usize,
+}
 
 impl Drop for StampGuard<'_> {
     fn drop(&mut self) {
-        self.0.completed.fetch_add(1, Ordering::SeqCst);
-        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        for &(first, last) in &self.spans[..self.count] {
+            for bucket in &self.tracker.buckets[first as usize..=last as usize] {
+                bucket.completed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        for &(first, last) in &self.spans[..self.count] {
+            for bucket in &self.tracker.buckets[first as usize..=last as usize] {
+                bucket.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
     }
 }
 
@@ -441,8 +480,12 @@ impl DirtyTracker {
             stack_pages: (0..pages).map(|_| AtomicBool::new(false)).collect(),
             stack_ranges: Mutex::new(Vec::new()),
             epoch: AtomicU8::new(1),
-            in_flight: AtomicU64::new(0),
-            completed: AtomicU64::new(0),
+            buckets: (0..pages.div_ceil(STAMP_BUCKET_PAGES))
+                .map(|_| StampBucket {
+                    in_flight: AtomicU64::new(0),
+                    completed: AtomicU64::new(0),
+                })
+                .collect(),
         }
     }
 
@@ -455,22 +498,103 @@ impl DirtyTracker {
         (first <= last).then_some((first, last))
     }
 
-    /// Register a stamp landing. The guard must be taken
-    /// before the epoch is loaded or any covered byte is
-    /// written, and held until the stamp and the bytes have
-    /// both landed.
-    fn begin_stamp(&self) -> StampGuard<'_> {
-        self.in_flight.fetch_add(1, Ordering::SeqCst);
-        StampGuard(self)
+    /// Register a stamp landing over the buckets `ranges`
+    /// stamp. The guard must be taken before the epoch is
+    /// loaded or any covered byte is written, and held until
+    /// the stamp and the bytes have both landed; a range
+    /// naming no page of the region stamps nothing and
+    /// registers nothing.
+    fn begin_stamp_ranges(&self, ranges: &[(usize, usize)]) -> StampGuard<'_> {
+        let mut spans = [(0u32, 0u32); 16];
+        let mut count = 0usize;
+        for &(off, len) in ranges {
+            let Some((first, last)) = self.page_range(off, len) else {
+                continue;
+            };
+            let span = (
+                (first / STAMP_BUCKET_PAGES) as u32,
+                (last / STAMP_BUCKET_PAGES) as u32,
+            );
+            if count == spans.len() {
+                // More ranges than the guard holds inline:
+                // one span covering them all.
+                let (mut first, mut last) = span;
+                for &(off, len) in ranges {
+                    if let Some((f, l)) = self.page_range(off, len) {
+                        first = first.min((f / STAMP_BUCKET_PAGES) as u32);
+                        last = last.max((l / STAMP_BUCKET_PAGES) as u32);
+                    }
+                }
+                return self.register_spans(&[(first, last)]);
+            }
+            spans[count] = span;
+            count += 1;
+        }
+        // Coalesce overlapping and neighbouring spans, so a
+        // bucket a landing covers twice is registered once:
+        // its completion then moves the count by one landing,
+        // as the whole-map accounting always did.
+        spans[..count].sort_unstable();
+        let mut merged = 0usize;
+        for i in 0..count {
+            if merged > 0 && spans[i].0 <= spans[merged - 1].1 + 1 {
+                spans[merged - 1].1 = spans[merged - 1].1.max(spans[i].1);
+            } else {
+                spans[merged] = spans[i];
+                merged += 1;
+            }
+        }
+        self.register_spans(&spans[..merged])
     }
 
-    /// The landing accounting, read in-flight first: a landing
-    /// that completes between the two loads has already moved
-    /// `completed` before it dropped `in_flight`, so the second
-    /// load cannot miss it.
+    fn register_spans(&self, spans: &[(u32, u32)]) -> StampGuard<'_> {
+        let mut guard = StampGuard {
+            tracker: self,
+            spans: [(0, 0); 16],
+            count: spans.len(),
+        };
+        guard.spans[..spans.len()].copy_from_slice(spans);
+        for &(first, last) in spans {
+            for bucket in &self.buckets[first as usize..=last as usize] {
+                bucket.in_flight.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        guard
+    }
+
+    /// The landing accounting over `[off, off + len)`, the
+    /// page below included as the scan folds it in. Read
+    /// in-flight first across every bucket, then completed:
+    /// a landing that completes between the passes has
+    /// already moved `completed` before it dropped
+    /// `in_flight`, so the second pass cannot miss it.
+    fn activity_range(&self, off: usize, len: usize) -> StampActivity {
+        let Some((first, last)) = self.page_range(off, len) else {
+            return StampActivity::default();
+        };
+        let first = first.saturating_sub(1) / STAMP_BUCKET_PAGES;
+        let last = last / STAMP_BUCKET_PAGES;
+        self.activity_buckets(first, last)
+    }
+
+    /// The whole-map landing accounting: every bucket summed,
+    /// in-flight first as [`Self::activity_range`] reads.
     fn activity(&self) -> StampActivity {
-        let in_flight = self.in_flight.load(Ordering::SeqCst);
-        let completed = self.completed.load(Ordering::SeqCst);
+        if self.buckets.is_empty() {
+            return StampActivity::default();
+        }
+        self.activity_buckets(0, self.buckets.len() - 1)
+    }
+
+    fn activity_buckets(&self, first: usize, last: usize) -> StampActivity {
+        let in_flight = self.buckets[first..=last]
+            .iter()
+            .map(|b| b.in_flight.load(Ordering::SeqCst))
+            .sum();
+        let completed = self.buckets[first..=last]
+            .iter()
+            .map(|b| b.completed.load(Ordering::SeqCst))
+            .sum();
         StampActivity {
             in_flight,
             completed,
@@ -517,7 +641,11 @@ impl DirtyTracker {
         if fresh.is_empty() {
             return;
         }
-        let _guard = self.begin_stamp();
+        let fresh_bytes: Vec<(usize, usize)> = fresh
+            .iter()
+            .map(|&(a, b)| (a * CODE_PAGE_BYTES, (b - a + 1) * CODE_PAGE_BYTES))
+            .collect();
+        let _guard = self.begin_stamp_ranges(&fresh_bytes);
         for &(a, b) in &fresh {
             for page in a..=b {
                 self.stack_pages[page].store(true, Ordering::SeqCst);
@@ -584,7 +712,7 @@ impl DirtyTracker {
             .iter()
             .any(|&(off, len)| self.range_protected(off, len))
         {
-            let guard = self.begin_stamp();
+            let guard = self.begin_stamp_ranges(ranges);
             for &(off, len) in ranges {
                 self.stamp_range_held(&guard, off, len);
             }
@@ -598,7 +726,7 @@ impl DirtyTracker {
             .iter()
             .any(|&(off, len)| self.range_protected(off, len))
         {
-            let guard = self.begin_stamp();
+            let guard = self.begin_stamp_ranges(ranges);
             for &(off, len) in ranges {
                 self.stamp_range_held(&guard, off, len);
             }
@@ -625,7 +753,7 @@ impl DirtyTracker {
     /// the bumped epoch the authored write leaves alone.
     fn stamp_authored_range(&self, off: usize, len: usize) {
         if self.range_protected(off, len) {
-            let guard = self.begin_stamp();
+            let guard = self.begin_stamp_ranges(&[(off, len)]);
             self.stamp_range_held(&guard, off, len);
             drop(guard);
         }
@@ -736,6 +864,9 @@ impl StampMap for EngineStampMap {
     }
     fn stamp_activity(&self) -> StampActivity {
         self.0.activity()
+    }
+    fn stamp_activity_range(&self, off: usize, len: usize) -> StampActivity {
+        self.0.activity_range(off, len)
     }
 }
 
@@ -1185,7 +1316,7 @@ impl MemView<'_> {
             .protect_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _guard = self.dirty.begin_stamp();
+        let _guard = self.dirty.begin_stamp_ranges(&[(off, len)]);
         for page in first..=last {
             if !self.dirty.protected[page].load(Ordering::SeqCst) {
                 continue;
@@ -3328,7 +3459,7 @@ mod coherence_tests {
             let loaded = loaded.clone();
             let release = release.clone();
             std::thread::spawn(move || {
-                let guard = tracker.begin_stamp();
+                let guard = tracker.begin_stamp_ranges(&[(0x8000, 0x1000)]);
                 let epoch = tracker.epoch();
                 loaded.wait();
                 release.wait();
@@ -3372,7 +3503,7 @@ mod coherence_tests {
         // The stamper that loaded the pre-arm epoch lands now,
         // bytes and all, and completes.
         {
-            let guard = tracker.begin_stamp();
+            let guard = tracker.begin_stamp_ranges(&[(0x8000, 0x1000)]);
             tracker.stamps[8].store(recorded, Ordering::SeqCst);
             drop(guard);
         }
@@ -3384,10 +3515,66 @@ mod coherence_tests {
         let before = tracker.activity();
         assert!(before.quiescent());
         {
-            let guard = tracker.begin_stamp();
+            let guard = tracker.begin_stamp_ranges(&[(0x8000, 0x1000)]);
             tracker.stamp_range_held(&guard, 0x9000, 0x1000);
         }
         assert_eq!(tracker.dirty_since(0x9000, 0x1000, armed), Some(true));
+    }
+
+    /// A landing over pages disjoint from a proof's range
+    /// does not decline it: the guest running beside the
+    /// proving worker lands stamps somewhere in the region
+    /// constantly, and accounting those against every proof
+    /// made each one decline, retry, and miss. A landing over
+    /// the range itself - or the page below it, whose stamp
+    /// the scan folds in - still declines, in flight and on
+    /// completion alike.
+    #[test]
+    fn a_disjoint_landing_does_not_decline_the_proof() {
+        // 4 MiB: the proof range and the far landing sit in
+        // different accounting spans, with room either side.
+        let tracker = DirtyTracker::new(0x40_0000);
+        let proof = (0x8_0000usize, 0x1_0000usize);
+        let before = tracker.activity_range(proof.0, proof.1);
+        assert!(before.quiescent());
+        // Far landing, paused in flight across the scan.
+        let far = tracker.begin_stamp_ranges(&[(0x30_0000, 4)]);
+        assert_eq!(
+            tracker.activity_range(proof.0, proof.1),
+            before,
+            "a disjoint landing in flight declines nothing"
+        );
+        drop(far);
+        assert_eq!(
+            tracker.activity_range(proof.0, proof.1),
+            before,
+            "a disjoint landing completing declines nothing"
+        );
+        assert!(
+            !tracker.activity().quiescent() || tracker.activity().completed > 0,
+            "the landing still happened, globally"
+        );
+        // Overlapping landing: in flight declines, and its
+        // completion moves the range accounting.
+        let near = tracker.begin_stamp_ranges(&[(proof.0 + 0x8000, 4)]);
+        assert!(!tracker.activity_range(proof.0, proof.1).quiescent());
+        drop(near);
+        let after_near = tracker.activity_range(proof.0, proof.1);
+        assert!(after_near.quiescent());
+        assert_ne!(after_near, before, "completion over the range counts");
+        // The page below the range: its stamp is folded into
+        // the scan, so a landing there declines too.
+        let below = tracker.begin_stamp_ranges(&[(proof.0 - 4, 4)]);
+        assert!(
+            !tracker.activity_range(proof.0, proof.1).quiescent(),
+            "the overhang page is part of the proof"
+        );
+        drop(below);
+        // A multi-range landing is accounted over each range:
+        // one far, one over the proof.
+        let both = tracker.begin_stamp_ranges(&[(0x30_0000, 4), (proof.0, 4)]);
+        assert!(!tracker.activity_range(proof.0, proof.1).quiescent());
+        drop(both);
     }
 
     /// Wrap and rebase under a paused landing: the renumber
@@ -3400,7 +3587,7 @@ mod coherence_tests {
         // Wrap: epoch 254, the arm zeroes the map and restarts.
         let tracker = DirtyTracker::new(0x1_0000);
         tracker.epoch.store(254, Ordering::SeqCst);
-        let guard = tracker.begin_stamp();
+        let guard = tracker.begin_stamp_ranges(&[(0x8000, 0x1000)]);
         let loaded = tracker.epoch();
         let (armed, wrapped) = tracker.bump_epoch().expect("epoch");
         assert!(wrapped);
@@ -3413,7 +3600,7 @@ mod coherence_tests {
         // of 200 renumbered to 76.
         let tracker = DirtyTracker::new(0x1_0000);
         tracker.epoch.store(253, Ordering::SeqCst);
-        let guard = tracker.begin_stamp();
+        let guard = tracker.begin_stamp_ranges(&[(0x8000, 0x1000)]);
         let loaded = tracker.epoch();
         let rebased = tracker.rebase_epoch(125).expect("epoch");
         assert_eq!(rebased, 129);

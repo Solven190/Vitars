@@ -465,8 +465,9 @@ pub trait GuestMemory {
 /// close that (stamping one ahead only covers a single advance,
 /// and breaks the bump baseline a caller records after reading),
 /// so a lendable map accounts its stampers instead:
-/// [`Self::stamp_activity`] reports how many stamp landings are
-/// in flight and how many have completed, and the proof code
+/// [`Self::stamp_activity_range`] reports how many stamp
+/// landings over the proof's own range are in flight and how
+/// many have completed, and the proof code
 /// records a stamp only when the activity was quiescent and
 /// unchanged across its scan. A stamper overlapping the scan
 /// therefore declines the proof, and a stamper starting after
@@ -481,9 +482,20 @@ pub trait GuestMemory {
 ///
 /// That contract binds the WRITERS, not just this trait: every
 /// path that stamps a page or writes guest bytes a stamp covers
-/// must register before it loads the epoch or touches a byte,
+/// must register, over every page it stamps, before it loads
+/// the epoch or touches a byte,
 /// stamp before the bytes land, and complete only after both
-/// the stamp and the bytes have landed. Two writes stamp
+/// the stamp and the bytes have landed. A landing registered
+/// over pages disjoint from a proof's range cannot stamp a
+/// page that proof scans nor change a byte it covers, so it
+/// does not decline that proof: with the guest running beside
+/// the proving worker, landings somewhere in the region are
+/// the common case, and accounting them against every proof
+/// turned each into a decline, a bounded retry, and then a
+/// miss whose ladder re-read the whole set. An implementation
+/// may account a landing against a coarser span than its exact
+/// pages - declining a proof it merely neighbours is safe -
+/// but never a narrower one. Two writes stamp
 /// nothing and register nothing, each because no proof can
 /// advance past it clean. A guest store through a remapped
 /// page: the trap that remapped it landed a stamp first, and
@@ -526,6 +538,19 @@ pub trait StampMap {
     /// this with its real accounting.
     fn stamp_activity(&self) -> StampActivity {
         StampActivity::default()
+    }
+    /// The landing accounting over `[off, off + len)` alone -
+    /// the form the proof code validates against, so a stamper
+    /// landing elsewhere in the region does not decline a
+    /// proof it cannot fool. The range is the one
+    /// [`Self::dirty_since`] scans, page-below overhang
+    /// included: a landing stamping that page is over the
+    /// range for this accounting too. The default is the
+    /// whole-map accounting, exact for a map that cannot
+    /// attribute its landings to pages; a lent map whose
+    /// writers register their pages overrides it.
+    fn stamp_activity_range(&self, _off: usize, _len: usize) -> StampActivity {
+        self.stamp_activity()
     }
 }
 
