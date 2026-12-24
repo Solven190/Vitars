@@ -779,3 +779,107 @@ fn bench_depth_store_chain() {
         median(&mut wall_ms),
     );
 }
+
+/// The measured chain's eight float passes need eight scene
+/// resource sets at once: recycle runs only at finish, so a
+/// set rejected by the pool byte cap is destroyed and its
+/// replacement created again next chain. Priced by the real
+/// images a set holds, all eight fit the cap and a steady
+/// chain creates none.
+#[test]
+fn measured_chain_scene_sets_all_stay_pooled() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let chain = |renderer: &mut GxmSceneRenderer, base: u32| {
+        let scenes: Vec<RenderScene> = (0..8u32)
+            .map(|at| {
+                let mut s = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+                let target = s.target.as_mut().expect("target");
+                target.data_addr = base + at * 0x20_0000;
+                target.width = 720;
+                target.height = 408;
+                target.format = 0x4100_0000;
+                target.stride_px = 720;
+                s
+            })
+            .collect();
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, clear, 1024)
+                .expect("measured chain"),
+        )
+    };
+    // Two chains absorb load-variant render-pass shapes;
+    // the third is the steady state the cap must hold.
+    let _ = chain(&mut renderer, 0x8000_0000);
+    let _ = chain(&mut renderer, 0x8000_0000);
+    let created_before = renderer.state.resources_created;
+    let targets = chain(&mut renderer, 0x8000_0000);
+    assert_eq!(targets.len(), 8);
+    assert_eq!(
+        renderer.state.resources_created - created_before,
+        0,
+        "a steady measured chain creates no scene resource set, pooled {}", renderer.pooled.len()
+    );
+    // A fresh-address chain draws the clear variant: its
+    // sets evict the oldest load-variant sets past the cap
+    // instead of being destroyed whole, so returning to the
+    // load variant reuses the survivors and creates only
+    // the evicted share.
+    let _ = chain(&mut renderer, 0x9000_0000);
+    let created_before = renderer.state.resources_created;
+    let _ = chain(&mut renderer, 0x8000_0000);
+    assert_eq!(
+        renderer.state.resources_created - created_before,
+        4,
+        "eviction displaced half the load sets, pooled {}", renderer.pooled.len()
+    );
+}
+
+/// Bench twin of the pooled-sets test: wall a steady
+/// measured-shape chain, resources created a chain beside
+/// it. Ignored: run explicitly.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_measured_chain_scene_sets() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let chain = |renderer: &mut GxmSceneRenderer| {
+        let scenes: Vec<RenderScene> = (0..8u32)
+            .map(|at| {
+                let mut s = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+                let target = s.target.as_mut().expect("target");
+                target.data_addr = 0x8000_0000 + at * 0x20_0000;
+                target.width = 720;
+                target.height = 408;
+                target.format = 0x4100_0000;
+                target.stride_px = 720;
+                s
+            })
+            .collect();
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, clear, 1024)
+                .expect("measured chain"),
+        )
+    };
+    let _ = chain(&mut renderer);
+    let _ = chain(&mut renderer);
+    let created_before = renderer.state.resources_created;
+    let mut wall_ms = Vec::new();
+    for _ in 0..30 {
+        let started = std::time::Instant::now();
+        let _ = chain(&mut renderer);
+        wall_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    wall_ms.sort_by(f64::total_cmp);
+    eprintln!(
+        "bench measured chain scene sets: wall median {:.3}ms, resources created {}/chain",
+        wall_ms[wall_ms.len() / 2],
+        (renderer.state.resources_created - created_before) / 30,
+    );
+}

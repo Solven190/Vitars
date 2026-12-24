@@ -592,7 +592,10 @@ impl GxmSceneRenderer {
             })
             .map(|(index, _)| index)
         {
-            Some(index) => self.pooled.swap_remove(index),
+            // Remove, not swap-remove: pool order is recycle
+            // order, and eviction at recycle takes the front
+            // as the longest idle set.
+            Some(index) => self.pooled.remove(index),
             None => {
                 self.state.resources_created += 1;
                 create_scene_resources(device, &planned, &needs)?

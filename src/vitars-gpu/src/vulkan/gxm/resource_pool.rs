@@ -109,6 +109,45 @@ fn bucket_buffer(bytes: u64) -> u64 {
     bytes.checked_next_power_of_two().unwrap_or(bytes)
 }
 
+/// Texel bytes one pooled set pins, by shape: buffers whole,
+/// and each image `create_scene_resources` made for the
+/// shape at its format's texel size - colour single-sample,
+/// the multisampled and destination images and depth at the
+/// sample count, the seed image only where the shape carries
+/// one. Priced at a flat estimate instead, the measured
+/// eight-pass float chain's sets each counted near three
+/// times their real bytes and most were destroyed at recycle
+/// and created again next chain.
+fn pinned_bytes(meta: ScenePoolMeta) -> u64 {
+    let shape = meta.shape;
+    let texels = u64::from(shape.width) * u64::from(shape.height);
+    let samples = u64::from(shape.samples.max(1));
+    let colour_bpt = match shape.colour_format {
+        vk::Format::R16G16B16A16_SFLOAT | vk::Format::R32G32_UINT => 8,
+        _ => 4,
+    };
+    let depth_bpt = match shape.depth_format {
+        vk::Format::D32_SFLOAT_S8_UINT => 8,
+        vk::Format::D16_UNORM => 2,
+        _ => 4,
+    };
+    let mut bytes = meta.buffers.iter().sum::<u64>();
+    if !shape.depth_only {
+        bytes += texels * colour_bpt;
+    }
+    if samples > 1 {
+        bytes += texels * samples * colour_bpt;
+    }
+    bytes += texels * samples * depth_bpt;
+    if shape.seed {
+        bytes += u64::from(shape.seed_width) * u64::from(shape.seed_height) * colour_bpt;
+    }
+    if shape.dest {
+        bytes += texels * samples * colour_bpt;
+    }
+    bytes
+}
+
 /// The shape one converted image was created for, whole:
 /// extent and layering, image format and usage, which views
 /// it carries, and the conversion pass its framebuffer was
@@ -1197,27 +1236,17 @@ pub(super) fn recycle_scene_resources(
             device.destroy_image(image, None);
             device.free_memory(memory, None);
         }
-        // Pinned bytes, estimated whole: buffers, colour
-        // and depth attachments, the multisampled image at
-        // its sample count, seed and destination images.
-        // The incoming set counts against the cap too.
-        let pinned = |meta: ScenePoolMeta| {
-            let texels = u64::from(meta.shape.width) * u64::from(meta.shape.height);
-            meta.buffers.iter().sum::<u64>()
-                + texels * (24 + u64::from(meta.shape.samples.max(1)) * 24)
-                + u64::from(meta.shape.seed_width)
-                    * u64::from(meta.shape.seed_height)
-                    * 8
-        };
-        let pooled_bytes: u64 = pooled
-            .iter()
-            .filter_map(|held| held.meta)
-            .map(pinned)
-            .sum::<u64>()
-            + res.meta.map(pinned).unwrap_or(0);
-        if pooled.len() >= SCENE_POOL_CAP
-            || pooled_bytes > SCENE_POOL_BYTE_CAP
-            || device
+        // The incoming set counts against the caps too. A
+        // set that fits neither cap alone drops whole; one
+        // that fits evicts the oldest pooled sets until it
+        // does, so a shape the title stopped drawing cannot
+        // pin the pool against the shape it draws now - the
+        // clear-variant sets of a chain's first frame held
+        // the pool whole while every later load-variant set
+        // was destroyed at recycle and created again.
+        // Resets first: a set a reset refuses drops whole
+        // without evicting pooled sets for it.
+        if device
                 .reset_descriptor_pool(res.descriptor_pool, vk::DescriptorPoolResetFlags::empty())
                 .is_err()
             || device
@@ -1226,6 +1255,22 @@ pub(super) fn recycle_scene_resources(
             || device.reset_fences(&[res.fence]).is_err()
         {
             return;
+        }
+        let incoming = res.meta.map(pinned_bytes).unwrap_or(0);
+        if incoming > SCENE_POOL_BYTE_CAP {
+            return;
+        }
+        let mut pooled_bytes: u64 = pooled
+            .iter()
+            .filter_map(|held| held.meta)
+            .map(pinned_bytes)
+            .sum();
+        while pooled.len() >= SCENE_POOL_CAP
+            || pooled_bytes + incoming > SCENE_POOL_BYTE_CAP
+        {
+            let oldest = pooled.remove(0);
+            pooled_bytes -= oldest.meta.map(pinned_bytes).unwrap_or(0);
+            drop(oldest);
         }
     }
     pooled.push(res);
