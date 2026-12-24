@@ -717,13 +717,14 @@ pub(super) struct GatherMemo {
     pub(super) gather: Option<Arc<[u32]>>,
 }
 
-/// What an INSTANCED expansion read: the wrapped index words, the wrap and stride, and every
-/// bound stream's span. Two draws with equal keys expand to the same rows.
-/// See [`TextureSnapshots::instanced_memo`].
+/// What an INSTANCED expansion read: the wrapped index words, the wrap, instance count
+/// and stride, and every bound stream's span. Two draws with equal keys expand to the
+/// same rows. See [`TextureSnapshots::instanced_memo`].
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub(super) struct InstancedKey {
     pub(super) index: (u32, usize, usize),
     pub(super) wrap: u32,
+    pub(super) instances: usize,
     pub(super) stride: u32,
     /// The row layout, by content fingerprint - see [`GatherKey::layout`].
     pub(super) layout: u64,

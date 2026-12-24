@@ -1935,6 +1935,7 @@ impl TextureSnapshots {
         let mut key = std::mem::take(&mut self.instanced_key_scratch);
         key.index = (index_addr, wrap * index_elem, index_elem);
         key.wrap = index_wrap;
+        key.instances = instances;
         key.stride = stride;
         key.layout = layout.key;
         key.streams.clear();

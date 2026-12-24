@@ -819,6 +819,77 @@ fn the_instanced_memo_answers_from_the_third_sighting_and_a_store_unfiles_it() {
     );
 }
 
+/// The instanced memo key carries the instance count: the
+/// same index address and wrap at a different `indexCount`
+/// expands to a different row count, so a filed expansion
+/// must not answer it.
+#[test]
+fn the_instanced_memo_key_carries_the_instance_count() {
+    let mut mem = StampedMemory::new(64 * PAGE, Counters::default());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let (ia, a0, a1) = (11 * PAGE as u32, 12 * PAGE as u32, 13 * PAGE as u32);
+    for (i, w) in [0u16, 1, 2, 2, 3, 0].iter().enumerate() {
+        mem.bytes[11 * PAGE + i * 2..][..2].copy_from_slice(&w.to_le_bytes());
+    }
+    for v in 0..16usize {
+        mem.bytes[12 * PAGE + v * 4..][..4]
+            .copy_from_slice(&[(0x10 + v) as u8, 0x11, 0x12, 0x13]);
+        mem.bytes[13 * PAGE + v * 2..][..2].copy_from_slice(&[(0xa0 + v) as u8, 0xa1]);
+    }
+    let streams = [
+        VertexStreamInfo {
+            stride: 4,
+            column: 4,
+            per_instance: false,
+        },
+        VertexStreamInfo {
+            stride: 2,
+            column: 2,
+            per_instance: true,
+        },
+    ];
+    let base = [0u32, 4];
+    let mut read = |snaps: &mut TextureSnapshots, mem: &mut StampedMemory, instances: usize| {
+        snaps.begin_scene();
+        let ctx = ctx_over(&mut regs, &mut vfp, mem);
+        let out = snaps
+            .read_instanced_draw(
+                &ctx,
+                ia,
+                instances * 6 * 2,
+                2,
+                6,
+                &streams,
+                &[a0, a1],
+                &RowLayout::columns(&streams, &base),
+                6,
+            )
+            .expect("more indices than one wrap is an instanced draw");
+        snaps.end_scene_for_test();
+        out
+    };
+    // Two sightings at three instances file the memo.
+    let _ = read(&mut snaps, &mut mem, 3);
+    let (i3, v3) = read(&mut snaps, &mut mem, 3);
+    assert_eq!((i3.vertex_count, v3.len()), (12, 12 * 6));
+    assert_eq!(snaps.instanced_memo.len(), 1, "the memo is filed");
+    let (i2, v2) = read(&mut snaps, &mut mem, 2);
+    assert_eq!(
+        (i2.vertex_count, v2.len()),
+        (8, 8 * 6),
+        "two instances expand to eight rows, not the filed twelve"
+    );
+    assert_eq!(v2[4 * 6 + 4], 0xa1, "instance 1 carries its own row");
+    let (i4, v4) = read(&mut snaps, &mut mem, 4);
+    assert_eq!(
+        (i4.vertex_count, v4.len()),
+        (16, 16 * 6),
+        "four instances expand to sixteen rows, not the filed twelve"
+    );
+    assert_eq!(v4[12 * 6 + 4], 0xa3, "instance 3 carries its own row");
+}
+
 /// A PER-ATTRIBUTE row: a stream laid out `U8x3` at 0 then a `u16` pair at 3 - the layout
 /// that makes a pipeline unbindable, because the second attribute sits at 3 modulo 4. Each
 /// attribute gets its own 4-aligned slot, the guest's bytes land in it, and the byte the
