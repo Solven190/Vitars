@@ -296,6 +296,23 @@ pub(crate) fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, VulkanError> {
         } else {
             (1, 0)
         },
+        // No forced loop bounding. Naga's default wraps
+        // every loop in a 64-bit iteration counter - a
+        // vec2 load, compare, decrement and store on
+        // EVERY iteration, plus an extra break block -
+        // as a WebGPU safety measure against shaders
+        // that never terminate. These shaders are the
+        // guest's own and the renderer's conversions:
+        // a guest loop that never terminates hangs the
+        // console's GPU too, and the counter's bound is
+        // 2^64 iterations, which no watchdog lets a draw
+        // reach, so the counter changes no terminating
+        // program's result. It only taxes every
+        // iteration of every guest tap, bone and
+        // conversion loop, and its extra block stands
+        // between the driver and unrolling a fixed-trip
+        // loop.
+        force_loop_bounding: false,
         ..Default::default()
     };
     options
@@ -2298,6 +2315,38 @@ mod tests {
         assert!(
             words.windows(2).any(|w| w[0] >> 16 == 2 && w[0] & 0xffff == 17 && w[1] == 9),
             "no Float16 capability in {words:x?}"
+        );
+    }
+
+    #[test]
+    fn a_guest_loop_carries_no_iteration_counter() {
+        // Naga's default loop bounding wraps the loop in
+        // a 64-bit counter checked every iteration: an
+        // OpIEqual (170) of the counter halves against
+        // zero, an OpAll (155) over them, and the
+        // decrement store. The guest loop below compares
+        // nothing for equality, so either opcode in its
+        // module is the counter. The loop itself must
+        // survive: OpLoopMerge (246) stays.
+        let words = wgsl_to_spirv(
+            "@group(0) @binding(0) var<uniform> n: u32;\n\
+             @vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+             @fragment fn fs_main(@location(0) v: f32) -> @location(0) vec4<f32> { \
+                 var acc = v; var k = 0u; \
+                 loop { if (k >= n) { break; } acc = acc * 1.0001 + v; k += 1u; } \
+                 return vec4<f32>(acc); }",
+        )
+        .expect("loop WGSL translates");
+        let mut ops = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            ops.push(words[at] & 0xffff);
+            at += ((words[at] >> 16).max(1)) as usize;
+        }
+        assert!(ops.contains(&246), "the loop itself is gone: {ops:?}");
+        assert!(
+            !ops.contains(&155) && !ops.contains(&170),
+            "a loop-bound counter rides every iteration: {ops:?}"
         );
     }
 
