@@ -2,11 +2,16 @@ use super::*;
 
 /// Miss builds already finished in one apply batch, by set
 /// key, stage tag and albedo unit, verified against the
-/// exact bindings. One batch is one host call: the guest
-/// cannot run inside it, so a repeat miss of the same set
-/// would re-enter the ladder only to be handed the list the
-/// first build inserted - or, where that entry cannot be
-/// re-proven, to compare and decode the same textures again.
+/// exact bindings. One batch is one host call: on the baton
+/// the guest cannot run inside it, so a repeat miss of the
+/// same set would re-enter the ladder only to be handed the
+/// list the first build inserted - or, where that entry
+/// cannot be re-proven, to compare and decode the same
+/// textures again. Under parallel resumes a peer core stores
+/// beside the batch, so the memo is neither read nor written
+/// while they are live and every repeat miss drops to the
+/// ladder's stamp proof, as the scene-scoped snapshot
+/// shortcuts do.
 pub(super) type FinishMemo = FxHashMap<
     (u64, u64, Option<u32>),
     (
@@ -574,8 +579,8 @@ impl VitaState {
     }
 
     /// A resolved draw's `(fragment, vertex)` texture lists, building any set the resolver
-    /// could not prove - see [`DeferredTextures`]. A repeat miss in the same apply batch
-    /// reuses the first build through `memo` - see [`FinishMemo`].
+    /// could not prove - see [`DeferredTextures`]. On the baton a repeat miss in the same
+    /// apply batch reuses the first build through `memo` - see [`FinishMemo`].
     pub(super) fn finish_textures(
         &mut self,
         ctx: &GuestCtx,
@@ -633,7 +638,12 @@ impl VitaState {
         memo: &mut FinishMemo,
         build: impl FnOnce(&mut Self, &[TextureBinding]) -> Arc<[crate::capture::BoundTexture]>,
     ) -> Arc<[crate::capture::BoundTexture]> {
-        if let Some((held, list)) = memo.get(&(key, tag, albedo))
+        // A peer core may store between the first build and a
+        // repeat miss while parallel resumes are live, so the
+        // memo answers - and is filled - only on the baton.
+        let parallel = snaps!(self).parallel_resumes_live;
+        if !parallel
+            && let Some((held, list)) = memo.get(&(key, tag, albedo))
             && **held == *binds
         {
             SettleStats::note(&self.async_resolve.settle_stats.miss_dedup, 1);
@@ -665,7 +675,9 @@ impl VitaState {
         if rebuilt {
             SettleStats::note(&stats.miss_build_us, total_us.saturating_sub(ladder_us));
         }
-        memo.insert((key, tag, albedo), (binds, list.clone()));
+        if !parallel {
+            memo.insert((key, tag, albedo), (binds, list.clone()));
+        }
         list
     }
 

@@ -3481,6 +3481,61 @@ fn settle_dedups_repeated_miss_builds() {
     assert!(report.contains("dedup 39.0/settle"), "{report}");
 }
 
+/// A peer core storing into a texture between two repeat
+/// misses of ONE apply batch: the finish memo must not serve
+/// the pre-store list while parallel resumes are live. The
+/// repeat drops to the guest ladder, whose stamp proof sees
+/// the store and rebuilds over the new bytes. On the baton
+/// the same repeat dedups - see
+/// `settle_dedups_repeated_miss_builds`.
+#[test]
+fn a_peer_store_between_repeat_misses_is_seen_while_parallel_resumes_are_live() {
+    use super::state_resolve::FinishMemo;
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let mut st = miss_scene_state(&binding, 0, 0);
+    st.texture_snapshots
+        .lock()
+        .unwrap()
+        .set_parallel_resumes_live(true);
+    let key = fold_set_key(9, std::slice::from_ref(&binding));
+    let miss = || ResolvedTextures {
+        frag: TexSet::Miss(key, Arc::from([binding])),
+        vert: None,
+        fheader: 9,
+        albedo: None,
+    };
+    let mut memo = FinishMemo::default();
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let (first, _) = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.finish_textures(&ctx, miss(), &mut memo)
+    };
+    assert_eq!(first.len(), 1);
+    assert!(!first[0].pixels.contains(&0xAB));
+    // The peer's store, inside the same apply batch, after the
+    // first miss built and memoised its list.
+    mem.guest_store(8 * PAGE, 0xAB);
+    let (second, _) = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.finish_textures(&ctx, miss(), &mut memo)
+    };
+    assert!(
+        !Arc::ptr_eq(&first, &second),
+        "a repeat miss under parallel resumes re-enters the ladder"
+    );
+    assert!(
+        second[0].pixels.contains(&0xAB),
+        "the repeat miss serves the peer's stored byte"
+    );
+    let settle = st.async_resolve.settle_stats();
+    assert_eq!((settle.miss_builds, settle.miss_dedup), (2, 0));
+    st.texture_snapshots
+        .lock()
+        .unwrap()
+        .set_parallel_resumes_live(false);
+}
+
 /// A stamp miss the guest ladder proves without rebuilding:
 /// the guest rewrote the texture with the SAME bytes, so the
 /// stamp proof declines dirty and the ladder's compare is
