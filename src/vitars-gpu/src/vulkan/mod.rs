@@ -8,9 +8,8 @@
 //! and its swapchain (see `swapchain`) for Android and for Win32, Xlib,
 //! Xcb and Wayland desktop windows, which presents a cleared frame
 //! or a textured GXM scene drawn into the acquired image against its
-//! depth attachment, and `draw` carries the first GXM draws into an
-//! offscreen target: a solid-colour triangle, then that same textured
-//! scene from a vertex buffer.
+//! depth attachment, and `draw` carries that textured scene from a
+//! vertex buffer.
 //! The Android frame loop wires it in by default
 //! (`VITARS_VULKAN_PRESENT=0` opts out):
 //! the direct path takes the window over before any wgpu surface exists
@@ -31,7 +30,7 @@ mod draw;
 mod gxm;
 mod swapchain;
 
-pub use draw::{draw_solid_colour, draw_textured_scene, SceneVertex};
+pub use draw::SceneVertex;
 pub use gxm::{
     ChainSubmission, GxmChainOutcome, GxmChainTarget, GxmDepthWriteback, GxmFinalImage, GxmSceneOutcome, GxmSceneRenderer, IneligibleReason, PendingChain,
 };
