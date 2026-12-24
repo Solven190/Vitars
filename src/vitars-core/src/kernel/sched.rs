@@ -1281,10 +1281,11 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         {
             let host = self.host.lock().unwrap_or_else(|e| e.into_inner());
             for &i in &self.live {
-                if let Some(priority) = host.thread_priority(self.threads[i].thid) {
+                let (priority, affinity) = host.thread_sched(self.threads[i].thid);
+                if let Some(priority) = priority {
                     self.threads[i].priority = priority;
                 }
-                if let Some(affinity) = host.thread_affinity(self.threads[i].thid) {
+                if let Some(affinity) = affinity {
                     self.threads[i].affinity = affinity;
                 }
             }

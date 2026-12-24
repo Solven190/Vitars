@@ -65,6 +65,7 @@ impl VitaState {
             sa_bank: 0,
             bound_binding_scratch: Vec::new(),
             threads: Vec::new(),
+            thread_index: FxHashMap::default(),
             free_stacks: Vec::new(),
             runaway_threads_reported: false,
             reported_no_video: false,

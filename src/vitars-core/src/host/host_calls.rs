@@ -989,6 +989,11 @@ pub struct VitaState {
     // Threads the program created, and any pending synchronous thread run raised
     // by sceKernelStartThread (drained by the engine host after the call).
     threads: Vec<ThreadRec>,
+    /// Uid -> slot in `threads`, kept exact by the push/remove
+    /// helpers in `state_threads`: lookups by uid are the pick's
+    /// per-live-slot refresh and half the threadmgr surface,
+    /// all under the host lock peers queue on.
+    thread_index: FxHashMap<i32, usize>,
     /// Stacks belonging to deleted threads, as `(base, size)`. NOT a free list - see
     /// [`VitaState::create_thread`] for why they are not recycled. Kept so the leak a
     /// thread-churning title causes is a number someone can look at rather than an

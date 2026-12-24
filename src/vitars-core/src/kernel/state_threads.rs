@@ -25,6 +25,45 @@ impl VitaState {
     pub fn set_current(&mut self, thid: i32) {
         self.current = thid;
     }
+
+    /// The record for thread `uid`, by the index beside the
+    /// table. Every lookup used to walk the table: the pick
+    /// refreshes every live slot's priority and affinity under
+    /// the host lock, so one pick cost live x records compares
+    /// with peers queued on that lock, and the table only
+    /// shrinks when the guest deletes a thread or a fiber
+    /// retires - exited records accumulate for the whole run.
+    fn thread_rec(&self, uid: i32) -> Option<&ThreadRec> {
+        self.thread_index.get(&uid).map(|&i| &self.threads[i])
+    }
+
+    /// [`Self::thread_rec`], mutably.
+    fn thread_rec_mut(&mut self, uid: i32) -> Option<&mut ThreadRec> {
+        let i = *self.thread_index.get(&uid)?;
+        Some(&mut self.threads[i])
+    }
+
+    /// Append a thread record and index it. Uids come from
+    /// `next_uid` and never repeat, so the index entry is new;
+    /// `or_insert` keeps the first record answering a uid if
+    /// one ever did repeat, as the old table walk did.
+    fn push_thread_rec(&mut self, rec: ThreadRec) {
+        self.thread_index.entry(rec.uid).or_insert(self.threads.len());
+        self.threads.push(rec);
+    }
+
+    /// Drop the record at `i`, keeping the index exact: the
+    /// last record swaps into the hole and its entry follows.
+    fn remove_thread_rec_at(&mut self, i: usize) -> ThreadRec {
+        let rec = self.threads.swap_remove(i);
+        if self.thread_index.get(&rec.uid) == Some(&i) {
+            self.thread_index.remove(&rec.uid);
+        }
+        if let Some(moved) = self.threads.get(i) {
+            self.thread_index.insert(moved.uid, i);
+        }
+        rec
+    }
     /// Take the threads a host call asked to start (scheduler hook).
     pub fn take_spawns(&mut self) -> Vec<Reentry> {
         std::mem::take(&mut self.pending_spawns)
@@ -153,9 +192,7 @@ impl VitaState {
             if self.current == MAIN_THID {
                 self.main_affinity
             } else {
-                self.threads
-                    .iter()
-                    .find(|t| t.uid == self.current)
+                self.thread_rec(self.current)
                     .map_or(0, |t| t.cpu_affinity)
             }
         } else {
@@ -169,7 +206,7 @@ impl VitaState {
             main_priority = format_args!("{DEFAULT_THREAD_PRIORITY:#x}"),
             "create"
         );
-        self.threads.push(ThreadRec {
+        self.push_thread_rec(ThreadRec {
             uid,
             name: String::new(),
             entry: entry & !1,
@@ -292,7 +329,7 @@ impl VitaState {
     pub(super) fn new_fiber_thread(&mut self, name: &str, entry: u32, stack_top: u32) -> i32 {
         let uid = self.next_uid;
         self.next_uid += 1;
-        self.threads.push(ThreadRec {
+        self.push_thread_rec(ThreadRec {
             uid,
             name: name.to_string(),
             entry: entry & !1,
@@ -336,7 +373,7 @@ impl VitaState {
     /// resuming. On the hardware the suspended context is simply forgotten; this is the same
     /// thing done to the thread that stands in for it.
     pub(super) fn retire_fiber_thread(&mut self, thid: i32) {
-        let Some(i) = self.threads.iter().position(|t| t.uid == thid) else {
+        let Some(i) = self.thread_index.get(&thid).copied() else {
             return;
         };
         if self.threads[i].started && self.threads[i].exit_code.is_none() {
@@ -375,7 +412,7 @@ impl VitaState {
         // The record, and the per-thread rows only an instantiation reads: a retired fiber's
         // thread is never instantiated again, and each row left behind is one more entry in a
         // list walked linearly per spawn - the same growth as the records themselves.
-        self.threads.swap_remove(i);
+        self.remove_thread_rec_at(i);
         self.spawn_near.retain(|&(t, _)| t != thid);
         self.tls.forget_thread(thid);
     }
@@ -428,22 +465,19 @@ impl VitaState {
         // the frame chain came to 27 ms and the title paced itself at 30 fps (60 on a Vita).
         let logical_runner = self.logical_thread(runner);
         let runner_priority = if fiber_runner_priority() {
-            self.threads
-                .iter()
-                .find(|t| t.uid == logical_runner)
-                .map_or(
-                    if logical_runner == MAIN_THID {
-                        self.main_priority
-                    } else {
-                        DEFAULT_THREAD_PRIORITY
-                    },
-                    |t| t.priority,
-                )
+            self.thread_rec(logical_runner).map_or(
+                if logical_runner == MAIN_THID {
+                    self.main_priority
+                } else {
+                    DEFAULT_THREAD_PRIORITY
+                },
+                |t| t.priority,
+            )
         } else {
             DEFAULT_THREAD_PRIORITY
         };
         let runner_mask = self.thread_cpu_affinity(logical_runner);
-        if let Some(t) = self.threads.iter_mut().find(|t| t.uid == thid) {
+        if let Some(t) = self.thread_rec_mut(thid) {
             t.started = true;
             t.stack_top = stack_top;
             t.priority = runner_priority;
@@ -638,7 +672,7 @@ impl VitaState {
             64..=191 => priority,
             _ => return Err(SCE_KERNEL_ERROR_ILLEGAL_PRIORITY),
         };
-        match self.threads.iter_mut().find(|t| t.uid == thid) {
+        match self.thread_rec_mut(thid) {
             Some(t) => {
                 let previous = t.priority;
                 t.priority = priority;
@@ -658,7 +692,7 @@ impl VitaState {
     /// [`Self::MAIN_STACK_RESERVE_BYTES`]). `None` is an unknown thread id.
     pub fn thread_stack_bounds(&self, thid: i32) -> Option<(u32, u32)> {
         let thid = if thid == 0 { self.current } else { thid };
-        if let Some(t) = self.threads.iter().find(|t| t.uid == thid) {
+        if let Some(t) = self.thread_rec(thid) {
             Some((t.stack.0, t.stack.0.wrapping_add(t.stack.1)))
         } else if thid == MAIN_THID {
             let top = self.base.wrapping_add(self.mem_bytes);
@@ -673,7 +707,7 @@ impl VitaState {
     /// priority, cpu affinity, exit status)`. `thid` 0 means the calling thread.
     pub fn thread_info(&self, thid: i32) -> Option<ThreadInfo<'_>> {
         let thid = if thid == 0 { self.current } else { thid };
-        let t = self.threads.iter().find(|t| t.uid == thid)?;
+        let t = self.thread_rec(thid)?;
         Some(ThreadInfo {
             name: t.name.as_str(),
             attr: t.attr,
@@ -704,7 +738,7 @@ impl VitaState {
         let slot: &mut u32 = if thid == MAIN_THID {
             &mut self.main_signals
         } else {
-            match self.threads.iter_mut().find(|t| t.uid == thid) {
+            match self.thread_rec_mut(thid) {
                 Some(t) => &mut t.signals,
                 None => return Err(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID),
             }
@@ -726,10 +760,7 @@ impl VitaState {
         let slot: Option<&mut u32> = if thid == MAIN_THID {
             Some(&mut self.main_signals)
         } else {
-            self.threads
-                .iter_mut()
-                .find(|t| t.uid == thid)
-                .map(|t| &mut t.signals)
+            self.thread_rec_mut(thid).map(|t| &mut t.signals)
         };
         match slot {
             Some(n) if *n > 0 => {
@@ -747,7 +778,7 @@ impl VitaState {
 
     /// Record the guest's own name for a thread (from `sceKernelCreateThread`).
     pub fn set_thread_name(&mut self, thid: i32, name: &str) {
-        if let Some(t) = self.threads.iter_mut().find(|t| t.uid == thid) {
+        if let Some(t) = self.thread_rec_mut(thid) {
             t.name = name.to_string();
         }
     }
@@ -760,14 +791,14 @@ impl VitaState {
     /// is about to resume. A thread that was created and never started is dormant too, which
     /// is why [`ThreadRec::started`] exists: neither it nor a running thread has an exit code.
     pub fn delete_thread(&mut self, thid: i32) -> Result<(), u32> {
-        let Some(i) = self.threads.iter().position(|t| t.uid == thid) else {
+        let Some(i) = self.thread_index.get(&thid).copied() else {
             return Err(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
         };
         let t = &self.threads[i];
         if t.started && t.exit_code.is_none() {
             return Err(SCE_KERNEL_ERROR_NOT_DORMANT);
         }
-        let rec = self.threads.swap_remove(i);
+        let rec = self.remove_thread_rec_at(i);
         self.free_stacks.push(rec.stack);
         tracing::trace!(target: "vitars::thread", uid = thid, "delete");
         Ok(())
@@ -783,7 +814,7 @@ impl VitaState {
     pub fn set_thread_cpu_affinity(&mut self, thid: i32, mask: i32) -> i32 {
         // 0 addresses the CALLING thread throughout the threadmgr API.
         let target = if thid == 0 { self.current } else { thid };
-        match self.threads.iter_mut().find(|t| t.uid == target) {
+        match self.thread_rec_mut(target) {
             Some(t) => {
                 t.cpu_affinity = mask;
                 0
@@ -804,7 +835,7 @@ impl VitaState {
     /// and a pick ordering by the captured value would run a
     /// thread the title demoted ahead of one it raised.
     pub fn thread_priority(&self, thid: i32) -> Option<i32> {
-        match self.threads.iter().find(|t| t.uid == thid) {
+        match self.thread_rec(thid) {
             Some(t) => Some(t.priority),
             None if thid == MAIN_THID => Some(self.main_priority),
             None => None,
@@ -816,10 +847,20 @@ impl VitaState {
     /// The raw record, not the getter's answer: 0 is "every
     /// core" to placement, where the getter names the set.
     pub fn thread_affinity(&self, thid: i32) -> Option<i32> {
-        match self.threads.iter().find(|t| t.uid == thid) {
+        match self.thread_rec(thid) {
             Some(t) => Some(t.cpu_affinity),
             None if thid == MAIN_THID => Some(self.main_affinity),
             None => None,
+        }
+    }
+
+    /// Priority and affinity together, in the one lookup the
+    /// scheduler's pick refresh pays per live slot.
+    pub fn thread_sched(&self, thid: i32) -> (Option<i32>, Option<i32>) {
+        match self.thread_rec(thid) {
+            Some(t) => (Some(t.priority), Some(t.cpu_affinity)),
+            None if thid == MAIN_THID => (Some(self.main_priority), Some(self.main_affinity)),
+            None => (None, None),
         }
     }
 
@@ -827,7 +868,7 @@ impl VitaState {
     /// `cpu_id`: what `sceKernelGetCpuId` answers for it until
     /// its next pick, and thread info reports meanwhile.
     pub fn note_thread_cpu(&mut self, thid: i32, cpu_id: u32) {
-        match self.threads.iter_mut().find(|t| t.uid == thid) {
+        match self.thread_rec_mut(thid) {
             Some(t) => t.cpu_id = cpu_id,
             None if thid == MAIN_THID => self.main_cpu_id = cpu_id,
             None => {}
@@ -839,7 +880,7 @@ impl VitaState {
     /// lock before dispatch, so this names the caller's core
     /// even while peers run beside it.
     pub fn current_cpu_id(&self) -> u32 {
-        match self.threads.iter().find(|t| t.uid == self.current) {
+        match self.thread_rec(self.current) {
             Some(t) => t.cpu_id,
             None => self.main_cpu_id,
         }
@@ -849,14 +890,14 @@ impl VitaState {
     /// [`Self::set_thread_cpu_affinity`].
     pub fn thread_cpu_affinity(&self, thid: i32) -> i32 {
         let target = if thid == 0 { self.current } else { thid };
-        if target == MAIN_THID && !self.threads.iter().any(|t| t.uid == MAIN_THID) {
+        if target == MAIN_THID && self.thread_rec(MAIN_THID).is_none() {
             return if self.main_affinity == 0 {
                 crate::vita::threadmgr::CPU_MASK_USER_ALL
             } else {
                 self.main_affinity
             };
         }
-        match self.threads.iter().find(|t| t.uid == target) {
+        match self.thread_rec(target) {
             // A thread created with 0 ("inherit") has never named a set, and the kernel
             // answers with the real one it may run on rather than the sentinel.
             Some(t) if t.cpu_affinity == 0 => crate::vita::threadmgr::CPU_MASK_USER_ALL,
@@ -876,10 +917,7 @@ impl VitaState {
         if target == MAIN_THID {
             return self.main_vfp_exception;
         }
-        self.threads
-            .iter()
-            .find(|t| t.uid == target)
-            .map_or(0, |t| t.vfp_exception)
+        self.thread_rec(target).map_or(0, |t| t.vfp_exception)
     }
 
     /// Change the calling thread's VFP exception mask
@@ -901,7 +939,7 @@ impl VitaState {
             self.main_vfp_exception = set | (self.main_vfp_exception & !clear);
             return 0;
         }
-        match self.threads.iter_mut().find(|t| t.uid == target) {
+        match self.thread_rec_mut(target) {
             Some(t) => {
                 t.vfp_exception = set | (t.vfp_exception & !clear);
                 0
@@ -916,7 +954,7 @@ impl VitaState {
 
     /// The priority the current thread is running at (lower = higher priority).
     pub fn current_priority(&self) -> i32 {
-        self.threads.iter().find(|t| t.uid == self.current).map_or(
+        self.thread_rec(self.current).map_or(
             if self.current == MAIN_THID {
                 self.main_priority
             } else {
@@ -949,7 +987,7 @@ impl VitaState {
     /// thread RUNNING until it ends and refuses to start it again with `NOT_DORMANT`
     /// (the same rule [`Self::delete_thread`] applies).
     pub fn start_thread(&mut self, thid: i32, arg_len: u32, arg_ptr: u32) -> Result<bool, u32> {
-        let Some(t) = self.threads.iter_mut().find(|t| t.uid == thid) else {
+        let Some(t) = self.thread_rec_mut(thid) else {
             return Err(SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID);
         };
         if t.started && t.exit_code.is_none() {
@@ -982,25 +1020,20 @@ impl VitaState {
 
     /// The exit code of a finished thread, if it has run.
     pub fn thread_exit_code(&self, thid: i32) -> Option<u32> {
-        self.threads
-            .iter()
-            .find(|t| t.uid == thid)
-            .and_then(|t| t.exit_code)
+        self.thread_rec(thid).and_then(|t| t.exit_code)
     }
 
     /// Whether `thid` is STARTED and has not ended - the state `sceKernelStartThread` and
     /// `sceKernelDeleteThread` refuse with `NOT_DORMANT`.
     pub fn thread_running(&self, thid: i32) -> bool {
-        self.threads
-            .iter()
-            .any(|t| t.uid == thid && t.started && t.exit_code.is_none())
+        self.thread_rec(thid)
+            .is_some_and(|t| t.started && t.exit_code.is_none())
     }
 
     /// Whether the thread with id `thid` has finished.
     pub fn thread_finished(&self, thid: i32) -> bool {
-        self.threads
-            .iter()
-            .any(|t| t.uid == thid && t.exit_code.is_some())
+        self.thread_rec(thid)
+            .is_some_and(|t| t.exit_code.is_some())
     }
 
     /// Take the pending thread-run request, if any (drained by the engine host).
@@ -1111,7 +1144,7 @@ impl VitaState {
     /// or the initial thread ([`MAIN_THID`], which has no create record). The host's own
     /// delivery threads (a kernel callback's, a display-queue callback's) have neither.
     pub fn thread_exists(&self, thid: i32) -> bool {
-        thid == MAIN_THID || self.threads.iter().any(|t| t.uid == thid)
+        thid == MAIN_THID || self.thread_rec(thid).is_some()
     }
 
     /// Thread `thid` is starting one of its entries; `last` when it is its final one. Only
@@ -1170,7 +1203,7 @@ impl VitaState {
     pub fn set_thread_exit(&mut self, thid: i32, code: u32) {
         self.yields.forget(thid);
         let flip = self.flip_pacer.flip_count();
-        if let Some(t) = self.threads.iter_mut().find(|t| t.uid == thid) {
+        if let Some(t) = self.thread_rec_mut(thid) {
             // A thread ENDING is reported (`RUST_LOG=vitars::thread=debug`) for the
             // same reason its creation is: a title whose game logic has quietly gone
             // away looks exactly like one that is running and drawing, because the
@@ -1343,7 +1376,7 @@ impl VitaState {
         // never completed, a sleep loop on another thread then burned the round budget - 28.5
         // MILLION delay jumps in one frame - and the run ended on the live-lock backstop with
         // the loading spinner still on screen.
-        if let Some(t) = self.threads.iter().find(|t| t.uid == target)
+        if let Some(t) = self.thread_rec(target)
             && !t.started
         {
             tracing::debug!(
@@ -1353,7 +1386,7 @@ impl VitaState {
             );
             return true;
         }
-        if !self.threads.iter().any(|t| t.uid == target) && target != MAIN_THID {
+        if self.thread_rec(target).is_none() && target != MAIN_THID {
             tracing::warn!(
                 target: "vitars::sched",
                 thid = format_args!("{target:#x}"),
@@ -1377,5 +1410,103 @@ impl VitaState {
     /// each dispatch alongside spawns and wakes.
     pub fn take_stat_writes(&mut self) -> Vec<(u32, u32)> {
         std::mem::take(&mut self.pending_stat_writes)
+    }
+}
+
+#[cfg(test)]
+mod thread_index_tests {
+    use super::*;
+
+    fn rec(uid: i32) -> ThreadRec {
+        ThreadRec {
+            uid,
+            name: String::new(),
+            entry: 0,
+            stack_top: 0,
+            stack: (0, 0),
+            started: true,
+            exit_code: None,
+            priority: 0x40 + (uid & 0x3f),
+            init_priority: 0x40,
+            attr: 0,
+            cpu_affinity: 0x7,
+            cpu_id: crate::vita::threadmgr::CPU_ID_USER_0,
+            signals: 0,
+            vfp_exception: 0,
+        }
+    }
+
+    fn state_with_records(n: usize) -> VitaState {
+        let mut st = VitaState::new(
+            0,
+            0x4000,
+            Box::new(crate::world::DeterministicWorld::default()),
+        );
+        for i in 0..n {
+            st.push_thread_rec(rec(0x100 + i as i32));
+        }
+        st
+    }
+
+    // The index is exact through every removal shape: the
+    // record a swap-remove moves into the hole, a dormant
+    // delete, and a fiber retire. A stale entry would answer
+    // one thread's priority for another at the pick.
+    #[test]
+    fn thread_index_stays_exact_through_removals() {
+        let mut st = state_with_records(8);
+        let uid = |i: i32| 0x100 + i;
+        // Swap-remove the third: the last record moves into it.
+        st.remove_thread_rec_at(2);
+        assert_eq!(st.thread_priority(uid(2)), None);
+        for i in [0, 1, 3, 4, 5, 6, 7] {
+            assert_eq!(
+                st.thread_sched(uid(i)),
+                (Some(0x40 + (uid(i) & 0x3f)), Some(0x7)),
+                "uid {:#x}",
+                uid(i)
+            );
+        }
+        // Delete an exited record (the moved one), retire an
+        // unstarted one as a fiber finalize does.
+        st.thread_rec_mut(uid(7)).unwrap().exit_code = Some(0);
+        st.delete_thread(uid(7)).unwrap();
+        assert_eq!(st.thread_priority(uid(7)), None);
+        st.thread_rec_mut(uid(5)).unwrap().started = false;
+        st.retire_fiber_thread(uid(5));
+        assert_eq!(st.thread_priority(uid(5)), None);
+        assert_eq!(st.thread_index.len(), st.threads.len());
+        for (i, t) in st.threads.iter().enumerate() {
+            assert_eq!(st.thread_index.get(&t.uid), Some(&i));
+        }
+        // Main answers from beside the table, unknown from nowhere.
+        assert_eq!(st.thread_sched(MAIN_THID).0, Some(DEFAULT_THREAD_PRIORITY));
+        assert_eq!(st.thread_sched(0x9999), (None, None));
+    }
+
+    // Ignored synthetic bench: one pick's priority/affinity refresh
+    // over 16 live threads (the newest records, at the table's end)
+    // against a table grown by exited-but-not-deleted records, plus
+    // the pick's cpu note. Run with `-- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_pick_refresh_over_thread_records() {
+        for n in [64usize, 1024, 8192] {
+            let mut st = state_with_records(n);
+            let live: Vec<i32> = (0..16).map(|i| 0x100 + (n - 16 + i) as i32).collect();
+            let picks = 20_000u32;
+            let t0 = std::time::Instant::now();
+            let mut acc = 0i64;
+            for _ in 0..picks {
+                for &thid in &live {
+                    let (priority, affinity) = st.thread_sched(thid);
+                    acc += priority.unwrap_or(0) as i64;
+                    acc += affinity.unwrap_or(0) as i64;
+                }
+                st.note_thread_cpu(live[15], 1);
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / picks as f64;
+            eprintln!("records={n} pick-refresh {us:.2}us/pick acc={acc}");
+        }
     }
 }

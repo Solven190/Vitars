@@ -496,6 +496,12 @@ pub trait ImportDispatch {
         None
     }
 
+    /// Priority and affinity in one lookup: what the pick's
+    /// refresh of every live slot pays, under the host lock.
+    fn thread_sched(&self, thid: i32) -> (Option<i32>, Option<i32>) {
+        (self.thread_priority(thid), self.thread_affinity(thid))
+    }
+
     /// Thread `thid` was picked to run on the guest CPU whose
     /// id is `cpu_id` (`SCE_KERNEL_CPU_ID_USER_0` shifted by
     /// the core index). What `sceKernelGetCpuId` and thread
@@ -875,6 +881,10 @@ impl ImportDispatch for VitaEnv {
 
     fn thread_affinity(&self, thid: i32) -> Option<i32> {
         self.state.thread_affinity(thid)
+    }
+
+    fn thread_sched(&self, thid: i32) -> (Option<i32>, Option<i32>) {
+        self.state.thread_sched(thid)
     }
 
     fn note_thread_cpu(&mut self, thid: i32, cpu_id: u32) {
@@ -1610,6 +1620,10 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn thread_affinity(&self, thid: i32) -> Option<i32> {
         self.borrow().thread_affinity(thid)
+    }
+
+    fn thread_sched(&self, thid: i32) -> (Option<i32>, Option<i32>) {
+        self.borrow().thread_sched(thid)
     }
 
     fn note_thread_cpu(&mut self, thid: i32, cpu_id: u32) {
