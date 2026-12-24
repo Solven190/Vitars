@@ -3354,6 +3354,30 @@ fn boundary_settle_leaves_later_stamp_jobs_queued() {
     assert_eq!(st.capture.scenes[1].deferred_id, 0);
 }
 
+/// A scene ending after the prover stopped keeps its texture
+/// descriptions for the guest ladder: queueing into the dead
+/// queue would strand the job with nobody to prove or post it.
+#[test]
+fn scene_ending_after_stamp_stop_keeps_its_descriptions() {
+    let _guard = attach_stamp_prover();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    end_scene_with_deferred_draw(&mut st, &binding);
+    st.async_resolve.stop();
+    end_scene_with_deferred_draw(&mut st, &binding);
+    assert_eq!(st.async_resolve.stamp_stats().queued, 1);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    for scene in &st.capture.scenes {
+        assert_eq!(scene.deferred_id, 0);
+        assert!(Arc::ptr_eq(&scene.draws[0].textures, &list));
+    }
+}
+
 /// Settle bench, ignored: sixteen scenes of forty deferred
 /// draws queue to a running prover, then the guest settles.
 /// Run with `--ignored --nocapture` for old-vs-new timings.

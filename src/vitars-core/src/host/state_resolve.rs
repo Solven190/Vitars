@@ -474,6 +474,13 @@ impl VitaState {
             .slot
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // A stop racing this queueing drains the queue and
+        // ends the worker; a job pushed after that would sit
+        // in a dead queue nobody proves or posts. Decline
+        // like backpressure, descriptions staying put.
+        if slot.stop {
+            return;
+        }
         if slot.stamp_in_flight >= stamp_queue_cap() {
             StampStats::note(&self.async_resolve.stamp_stats.backpressure);
             return;
