@@ -162,6 +162,39 @@ pub enum IneligibleReason {
 }
 
 impl IneligibleReason {
+    /// Every reason, in refusal-count order.
+    pub(super) const ALL: [Self; 21] = [
+        Self::NoTarget,
+        Self::TargetMsaa,
+        Self::DepthLoad,
+        Self::DrawWithoutGxp,
+        Self::Primitive,
+        Self::MemoryWindow,
+        Self::StoreWindow,
+        Self::VertexSampler,
+        Self::DestinationBlend,
+        Self::LinkFailed,
+        Self::ClipFixup,
+        Self::Attribute,
+        Self::Index,
+        Self::Texture,
+        Self::SamplerState,
+        Self::BlendState,
+        Self::StencilState,
+        Self::Viewport,
+        Self::DiagnosticKnob,
+        Self::ResourceLimit,
+        Self::ChainShape,
+    ];
+
+    /// This reason's slot in a refusal count.
+    pub(super) fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|reason| *reason == self)
+            .unwrap_or(Self::ALL.len())
+    }
+
     /// Stable short name for bounded once-per-reason logging.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -499,6 +532,22 @@ fn plan_rest(
     plan.saturating_sub(pipeline + geometry + texture)
 }
 
+/// Refused chains by reason as `name:count` pairs,
+/// nonzero only, for the timing line.
+fn refusal_counts(refusals: &[u64; IneligibleReason::ALL.len()]) -> String {
+    let parts: Vec<String> = IneligibleReason::ALL
+        .iter()
+        .zip(refusals)
+        .filter(|(_, count)| **count > 0)
+        .map(|(reason, count)| format!("{}:{count}", reason.as_str()))
+        .collect();
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// Accumulated chain counters for the timing line.
 #[derive(Default)]
 struct ChainTiming {
@@ -583,6 +632,20 @@ struct ChainTiming {
     mid_drain: std::time::Duration,
     mid_drains: u64,
     draws: u64,
+    // Drawn passes a chain, and the passes and raster
+    // pixels whose depth attachment no reader touched:
+    // the pass count prices per-pass submits and tile
+    // flushes, the depth-unused pair prices a depthless
+    // pass spelling.
+    passes: u64,
+    depth_unused_passes: u64,
+    depth_unused_pixels: u64,
+    // Chains refused whole since the last line, by
+    // reason: a refusal family named once in the log
+    // carries no frequency, and frequency is what
+    // ranks implementing it against the drawn chain's
+    // costs.
+    refusals: [u64; IneligibleReason::ALL.len()],
     materialisations: u64,
     conversions: u64,
     shader_conversions: u64,

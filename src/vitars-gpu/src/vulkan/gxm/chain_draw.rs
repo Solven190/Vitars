@@ -452,6 +452,24 @@ impl GxmSceneRenderer {
         clear: [f32; 4],
         depth_writeback_texels: u32,
     ) -> Result<ChainSubmission, VulkanError> {
+        let outcome = self.submit_chain_inner(device, scenes, clear, depth_writeback_texels);
+        // Counted at the one funnel every refusal
+        // returns through, for the timing line.
+        if let Ok(ChainSubmission::Ineligible(reason)) = &outcome
+            && let Some(slot) = self.chain_timing.refusals.get_mut(reason.index())
+        {
+            *slot += 1;
+        }
+        outcome
+    }
+
+    fn submit_chain_inner(
+        &mut self,
+        device: &Device,
+        scenes: &[RenderScene],
+        clear: [f32; 4],
+        depth_writeback_texels: u32,
+    ) -> Result<ChainSubmission, VulkanError> {
         let submit_started = std::time::Instant::now();
         let retained_scans_before = self.state.retained.scans;
         if self.chain_pending {
@@ -1306,6 +1324,8 @@ impl GxmSceneRenderer {
                     stats.window_dedup_bytes += flight.stats.window_dedup_bytes;
                     stats.depth_dedup_hits += flight.stats.depth_dedup_hits;
                     stats.depth_dedup_bytes += flight.stats.depth_dedup_bytes;
+                    stats.depth_unused_pixels += flight.stats.depth_unused_pixels;
+                    stats.depth_unused_passes += flight.stats.depth_unused_passes;
                     stats.binds.add(flight.stats.binds);
                     scene_stats.set(stats);
                     if let Some(target) = scene.target.as_ref() {
@@ -1481,6 +1501,7 @@ impl GxmSceneRenderer {
         }
         let stats = scene_stats.get();
         let vertex_after = self.state.vertices.stats();
+        let passes = flights.len() as u64;
         self.chain_pending = true;
         Ok(ChainSubmission::Drawn(PendingChain {
             flights,
@@ -1541,6 +1562,7 @@ impl GxmSceneRenderer {
                 resources_created: self.state.resources_created - created_before.3,
                 depth_images_created: self.state.depth_images_created - created_before.4,
                 draws: scenes.iter().map(|scene| scene.draws.len() as u64).sum(),
+                passes,
                 materialisations: materialisations.get(),
                 conversions: conversions.get(),
                 shader_conversions: shader_conversions.get(),
@@ -1560,6 +1582,8 @@ impl GxmSceneRenderer {
                 window_dedup_bytes: stats.window_dedup_bytes,
                 depth_dedup_hits: stats.depth_dedup_hits,
                 depth_dedup_bytes: stats.depth_dedup_bytes,
+                depth_unused_pixels: stats.depth_unused_pixels,
+                depth_unused_passes: stats.depth_unused_passes,
                 binds: stats.binds,
                 vertex_hits: vertex_after.0 - vertex_before.0,
                 vertex_misses: vertex_after.1 - vertex_before.1,

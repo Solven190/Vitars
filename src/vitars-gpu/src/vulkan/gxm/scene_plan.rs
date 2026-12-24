@@ -684,6 +684,23 @@ impl GxmSceneRenderer {
                 ),
             );
         }
+        // The attachment no reader touches: no stencil
+        // plane (which already covers a named stencil
+        // surface, a hand-off and a later sample), no
+        // load, store or sampled retention, and no draw
+        // whose depth state needs the test. Counted, not
+        // yet spelled depthless: the timing line's
+        // passes and pixels decide that split.
+        let depth_unused = depth_only.is_none()
+            && !stencil_needed
+            && intent.load.is_none()
+            && intent.store.is_none()
+            && depth_sample_store.is_none()
+            && scene.draws.iter().filter(|draw| !skipped(draw)).all(|draw| {
+                draw.gxp
+                    .as_ref()
+                    .is_some_and(|gxp| !depth_test_needed(gxp.depth_func, gxp.depth_write))
+            });
         let depth_features = device.format_features(depth_format);
         if (intent.store.is_some() || depth_load.is_some() || depth_sample_store.is_some())
             && !depth_features.contains(
@@ -847,6 +864,7 @@ impl GxmSceneRenderer {
         draws.reserve(scene.draws.len());
         let mut planned = PlannedScene {
             depth_only: depth_only.is_some(),
+            depth_unused,
             width: target.width * scale,
             height: target.height * scale,
             scale,

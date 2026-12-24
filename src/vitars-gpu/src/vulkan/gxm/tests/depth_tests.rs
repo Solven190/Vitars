@@ -1634,3 +1634,92 @@ fn depth_store_reuses_the_pooled_image_exactly() {
     );
     assert_eq!(renderer.state.depth_images_created, 3);
 }
+
+/// Depth ALWAYS with no write paints in submission
+/// order and leaves the stored depth for a later LESS
+/// draw to fail against: the exact picture a pipeline
+/// with the depth test disabled must keep.
+#[test]
+fn depth_always_no_write_paints_in_order_and_stores_nothing() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let mut green = draw([0.0, 1.0, 0.0, 1.0]);
+    {
+        let gxp = green.gxp.as_mut().expect("gxp");
+        gxp.depth_func = 7 << 22;
+        gxp.depth_write = false;
+    }
+    let mut blue = draw([0.0, 0.0, 1.0, 1.0]);
+    {
+        let gxp = blue.gxp.as_mut().expect("gxp");
+        gxp.depth_func = 1 << 22;
+        gxp.depth_write = false;
+    }
+    let pixels = drawn(
+        renderer
+            .draw_scene(
+                &device,
+                &scene(vec![draw([1.0, 0.0, 0.0, 1.0]), green, blue]),
+                clear,
+            )
+            .expect("depth always scene"),
+    );
+    assert!(
+        pixels.chunks_exact(4).all(|px| px == [0, 255, 0, 255]),
+        "green paints whole over red, blue fails LESS: {pixels:?}"
+    );
+}
+
+/// Ignored: a bench, run explicitly. Sixty-four
+/// fullscreen draws at display extent, depth ALWAYS
+/// with no write: the post and overlay shape whose
+/// depth test can only pass and store nothing.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_depth_always_no_write_fullscreen() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let make_scene = || {
+        let draws: Vec<GxmDraw> = (0..64)
+            .map(|i| {
+                let mut draw = draw([i as f32 / 64.0, 0.0, 0.0, 1.0]);
+                draw.viewport = [480.0, 480.0, 272.0, -272.0, 0.5, 0.5];
+                let gxp = draw.gxp.as_mut().expect("gxp");
+                gxp.viewport = draw.viewport;
+                gxp.depth_func = 7 << 22;
+                gxp.depth_write = false;
+                draw
+            })
+            .collect();
+        let mut scene = scene(draws);
+        let target = scene.target.as_mut().expect("target");
+        target.width = 960;
+        target.height = 544;
+        target.stride_px = 960;
+        scene
+    };
+    chain_drawn(
+        renderer
+            .draw_chain(&device, &[make_scene()], clear, 16)
+            .expect("warm chain"),
+    );
+    let mut times = Vec::new();
+    for _ in 0..15 {
+        let started = std::time::Instant::now();
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &[make_scene()], clear, 16)
+                .expect("bench chain"),
+        );
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "bench depth-always-no-write 64 fullscreen 960x544: median {:.3}ms",
+        times[times.len() / 2]
+    );
+}

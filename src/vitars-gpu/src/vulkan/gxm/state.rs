@@ -51,6 +51,19 @@ pub(super) fn compare_op(code: u32) -> vk::CompareOp {
     }
 }
 
+/// Whether a draw's depth state needs the depth test
+/// itself: a write lands only through a passing test,
+/// and every function but ALWAYS can reject. ALWAYS
+/// with no write passes every fragment and stores
+/// nothing, so the pipeline disables the test whole:
+/// the stencil test beside it is independent, and a
+/// fragment depth output has no reader left. The
+/// pipeline key already carries both fields, so no
+/// key splits on the spelling.
+pub(super) fn depth_test_needed(depth_func: u32, depth_write: bool) -> bool {
+    depth_write || (depth_func >> 22) & 0x7 != 7
+}
+
 pub(super) fn stencil_op(code: u32) -> vk::StencilOp {
     match code & 0x7 {
         0 => vk::StencilOp::KEEP,
@@ -4236,6 +4249,13 @@ pub(super) struct PlannedScene {
     /// read back. `colour` and `guest_format` are then
     /// dummy spellings planning arithmetic alone reads.
     pub(super) depth_only: bool,
+    /// No draw tests or writes depth, no stencil plane
+    /// is touched, and no hand-off or later sample reads
+    /// the attachment: it is cleared and discarded for
+    /// no reader. Counted for the timing line, which
+    /// decides whether a depthless pass spelling is
+    /// worth its pipeline and framebuffer split.
+    pub(super) depth_unused: bool,
     /// The raster extent: the guest extent times `scale`.
     pub(super) width: u32,
     pub(super) height: u32,
@@ -4885,6 +4905,33 @@ mod tests {
         assert!(!plan.byte_rows_covered(10, 1));
     }
 
+    #[test]
+    fn only_always_without_write_skips_the_depth_test() {
+        for func in 0..8u32 {
+            assert!(depth_test_needed(func << 22, true), "func {func} writes");
+            assert_eq!(
+                depth_test_needed(func << 22, false),
+                func != 7,
+                "func {func} without write"
+            );
+        }
+        // Padding bits outside the function field decide
+        // nothing.
+        assert!(!depth_test_needed((7 << 22) | 0x3f_ffff, false));
+    }
+
+    #[test]
+    fn refusal_counts_name_every_reason_once() {
+        let mut refusals = [0u64; IneligibleReason::ALL.len()];
+        for (slot, reason) in IneligibleReason::ALL.iter().enumerate() {
+            assert_eq!(reason.index(), slot, "{}", reason.as_str());
+        }
+        assert_eq!(refusal_counts(&refusals), "none");
+        refusals[IneligibleReason::StoreWindow.index()] = 3;
+        refusals[IneligibleReason::ChainShape.index()] = 1;
+        assert_eq!(refusal_counts(&refusals), "store window:3 chain shape:1");
+    }
+
     fn pipeline_key() -> PipelineKey {
         PipelineKey {
             vprog: Arc::from(&[1u8, 2, 3][..]),
@@ -5027,6 +5074,7 @@ mod tests {
         // the next scene refills instead of allocating.
         let mut planned = PlannedScene {
             depth_only: false,
+            depth_unused: false,
             width: 1,
             height: 1,
             scale: 1,

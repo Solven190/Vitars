@@ -446,6 +446,11 @@ pub(super) struct SceneStats {
     pub(super) window_dedup_bytes: u64,
     pub(super) depth_dedup_hits: u64,
     pub(super) depth_dedup_bytes: u64,
+    /// Raster pixels of a pass whose depth attachment
+    /// no reader touches, zero where it is touched:
+    /// the depthless spelling's deciding size.
+    pub(super) depth_unused_pixels: u64,
+    pub(super) depth_unused_passes: u64,
     pub(super) binds: BindCounts,
 }
 
@@ -2145,6 +2150,14 @@ impl GxmSceneRenderer {
             window_dedup_bytes: planned.window_dedup_bytes,
             depth_dedup_hits: planned.depth_dedup_hits,
             depth_dedup_bytes: planned.depth_dedup_bytes,
+            depth_unused_pixels: if planned.depth_unused {
+                u64::from(planned.width)
+                    * u64::from(planned.height)
+                    * u64::from(planned.samples)
+            } else {
+                0
+            },
+            depth_unused_passes: u64::from(planned.depth_unused),
             binds,
         };
         // The submit lists are dead once recording ends:

@@ -354,7 +354,11 @@ impl GxmSceneRenderer {
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 // Guest (factor, units) spelled as the wgpu path
                 // spells them: slope factor, constant factor.
-                .depth_bias_enable(has_faces && key.depth_bias != (0, 0))
+                .depth_bias_enable(
+                    has_faces
+                        && key.depth_bias != (0, 0)
+                        && depth_test_needed(key.depth_func, key.depth_write),
+                )
                 .depth_bias_constant_factor(key.depth_bias.1 as f32)
                 .depth_bias_slope_factor(key.depth_bias.0 as f32)
                 .depth_bias_clamp(0.0)
@@ -376,8 +380,11 @@ impl GxmSceneRenderer {
             } else {
                 front
             };
+            // ALWAYS with no write disables the test whole
+            // (see `depth_test_needed`); the stencil test
+            // beside it stands on its own state.
             let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(true)
+                .depth_test_enable(depth_test_needed(key.depth_func, key.depth_write))
                 .depth_write_enable(key.depth_write)
                 .depth_compare_op(compare_op(key.depth_func >> 22))
                 .stencil_test_enable(!stencil_is_default(&key.stencil, key.two_sided))
