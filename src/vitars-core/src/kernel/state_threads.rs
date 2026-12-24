@@ -170,6 +170,7 @@ impl VitaState {
             init_priority: priority,
             attr,
             cpu_affinity,
+            cpu_id: crate::vita::threadmgr::CPU_ID_USER_0,
             signals: 0,
             vfp_exception: 0,
         });
@@ -292,6 +293,7 @@ impl VitaState {
             init_priority: DEFAULT_THREAD_PRIORITY,
             attr: 0,
             cpu_affinity: 0,
+            cpu_id: crate::vita::threadmgr::CPU_ID_USER_0,
             signals: 0,
             vfp_exception: 0,
         });
@@ -671,6 +673,7 @@ impl VitaState {
             init_priority: t.init_priority,
             current_priority: t.priority,
             cpu_affinity: t.cpu_affinity,
+            cpu_id: t.cpu_id,
             exit_status: t.exit_code.unwrap_or(0) as i32,
         })
     }
@@ -788,6 +791,40 @@ impl VitaState {
             Some(t) => Some(t.priority),
             None if thid == MAIN_THID => Some(self.main_priority),
             None => None,
+        }
+    }
+
+    /// The affinity mask the scheduler places thread `thid`
+    /// by, or `None` for a thread the host has no record of.
+    /// The raw record, not the getter's answer: 0 is "every
+    /// core" to placement, where the getter names the set.
+    pub fn thread_affinity(&self, thid: i32) -> Option<i32> {
+        match self.threads.iter().find(|t| t.uid == thid) {
+            Some(t) => Some(t.cpu_affinity),
+            None if thid == MAIN_THID => Some(self.main_affinity),
+            None => None,
+        }
+    }
+
+    /// The scheduler picked thread `thid` to run on guest CPU
+    /// `cpu_id`: what `sceKernelGetCpuId` answers for it until
+    /// its next pick, and thread info reports meanwhile.
+    pub fn note_thread_cpu(&mut self, thid: i32, cpu_id: u32) {
+        match self.threads.iter_mut().find(|t| t.uid == thid) {
+            Some(t) => t.cpu_id = cpu_id,
+            None if thid == MAIN_THID => self.main_cpu_id = cpu_id,
+            None => {}
+        }
+    }
+
+    /// `sceKernelGetCpuId`: the CPU the calling thread was
+    /// picked on. The engine sets `current` under the host
+    /// lock before dispatch, so this names the caller's core
+    /// even while peers run beside it.
+    pub fn current_cpu_id(&self) -> u32 {
+        match self.threads.iter().find(|t| t.uid == self.current) {
+            Some(t) => t.cpu_id,
+            None => self.main_cpu_id,
         }
     }
 

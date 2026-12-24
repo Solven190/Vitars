@@ -178,6 +178,10 @@ struct ParHost {
     /// Live priorities by thid, as the host's records hold
     /// them after a guest priority change.
     priorities: std::collections::HashMap<i32, i32>,
+    affinities: std::collections::HashMap<i32, i32>,
+    /// CPU id each thread was last picked on, shared so a
+    /// scripted resume can read its own assignment.
+    cpus: Arc<StdMutex<std::collections::HashMap<i32, u32>>>,
 }
 
 impl ImportDispatch for ParHost {
@@ -193,6 +197,12 @@ impl ImportDispatch for ParHost {
     }
     fn thread_priority(&self, thid: i32) -> Option<i32> {
         self.priorities.get(&thid).copied()
+    }
+    fn thread_affinity(&self, thid: i32) -> Option<i32> {
+        self.affinities.get(&thid).copied()
+    }
+    fn note_thread_cpu(&mut self, thid: i32, cpu_id: u32) {
+        self.cpus.lock().unwrap().insert(thid, cpu_id);
     }
     fn take_wakes(&mut self) -> Vec<i32> {
         if let Some(signal) = &self.signal {
@@ -617,5 +627,56 @@ fn a_live_priority_change_orders_the_next_pick() {
         sched.core.pick_next(),
         Some(1),
         "the raised thread outranks the spawn-time capture"
+    );
+}
+
+/// Affinity placement: two threads pinned to core 0 must not
+/// run at once on two workers, and each thread is told the
+/// CPU it was picked on. The unpinned third thread takes the
+/// second worker beside the first pinned one.
+#[test]
+fn affinity_pins_threads_to_their_core_and_names_it() {
+    let gate = Arc::new(Rendezvous::default());
+    let cpus: Arc<StdMutex<std::collections::HashMap<i32, u32>>> = Arc::default();
+    let seen: Arc<StdMutex<Vec<(i32, u32)>>> = Arc::default();
+    let probe = |thid: i32| {
+        let (gate, cpus, seen) = (gate.clone(), cpus.clone(), seen.clone());
+        Box::new(move || {
+            let cpu = cpus.lock().unwrap().get(&thid).copied().unwrap_or(0);
+            seen.lock().unwrap().push((thid, cpu));
+            if gate.arrive_and_wait(2) {
+                ThreadStep::Suspended(Stop::Quantum)
+            } else {
+                ThreadStep::Finished(FiberEnd::Error("rendezvous timed out".into()))
+            }
+        }) as Box<dyn FnMut() -> ThreadStep + Send>
+    };
+    let (main, _, _) = par_thread(0x40, 0x40, vec![probe(0x40), finish(7)]);
+    let (pinned, _, _) = par_thread(0x41, 0x40, vec![finish(0)]);
+    let (free, _, _) = par_thread(0x42, 0x40, vec![probe(0x42), finish(0)]);
+    let mut host = ParHost::default();
+    host.affinities.insert(0x40, 0x0001_0000);
+    host.affinities.insert(0x41, 0x0001_0000);
+    host.cpus = cpus.clone();
+    let (mut sched, _host) = scheduler(main, vec![pinned, free], Vec::new(), host);
+    assert_eq!(
+        sched.run_frames_parallel(u64::MAX, MAX_ROUNDS, 2, || false),
+        RunReport::Finished(7)
+    );
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        2,
+        "the rendezvous pair is main and the unpinned thread: {seen:x?}"
+    );
+    assert!(seen.contains(&(0x40, 0x0001_0000)), "main on core 0: {seen:x?}");
+    assert!(
+        seen.contains(&(0x42, 0x0002_0000)),
+        "unpinned thread on core 1: {seen:x?}"
+    );
+    assert_eq!(
+        cpus.lock().unwrap().get(&0x41),
+        Some(&0x0001_0000),
+        "the pinned thread only ever ran on core 0"
     );
 }

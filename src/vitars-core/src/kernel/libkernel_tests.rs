@@ -2019,9 +2019,10 @@ mod getcpuid_tests {
     use crate::{SliceMemory, VFP_ARG_COUNT};
     use crate::REG_COUNT;
 
-    /// `sceKernelGetCpuId`, dispatched by its raw NID: it names the one CPU
-    /// this scheduler runs guest threads on, the same id thread info reports
-    /// as both the current and the last-executed CPU.
+    /// `sceKernelGetCpuId`, dispatched by its raw NID: on the
+    /// baton it names core 0 (`SCE_KERNEL_CPU_ID_USER_0`, the
+    /// bit its affinity mask names it by), the same id thread
+    /// info reports as both current and last-executed.
     #[test]
     fn get_cpu_id_names_the_one_modelled_cpu() {
         const GET_CPU_ID: u32 = 0x2704_CFEE;
@@ -2049,8 +2050,8 @@ mod getcpuid_tests {
             );
             regs[0] as i32
         };
-        assert_eq!(run(&mut st, &mut b, GET_CPU_ID, &[]), 0);
-        assert_eq!(run(&mut st, &mut b, GET_CPU_ID, &[]), 0);
+        assert_eq!(run(&mut st, &mut b, GET_CPU_ID, &[]), 0x0001_0000);
+        assert_eq!(run(&mut st, &mut b, GET_CPU_ID, &[]), 0x0001_0000);
         // A created thread's info agrees, over the poisoned buffer:
         // currentCpuId and lastExecutedCpuId sit past the 32-byte name and
         // the nine words before them.
@@ -2058,8 +2059,8 @@ mod getcpuid_tests {
         assert!(id > 0, "create thread {id:#x}");
         assert_eq!(run(&mut st, &mut b, GET_THREAD_INFO, &[id as u32, 0x300]), 0);
         let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
-        assert_eq!(word(&b, 0x300 + 76), 0);
-        assert_eq!(word(&b, 0x300 + 80), 0);
+        assert_eq!(word(&b, 0x300 + 76), 0x0001_0000);
+        assert_eq!(word(&b, 0x300 + 80), 0x0001_0000);
     }
 }
 

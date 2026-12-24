@@ -343,6 +343,11 @@ struct Slot<T> {
     thread: Option<T>,
     thid: i32,
     priority: i32,
+    /// CPU affinity mask as the host last reported it (0 =
+    /// every core), refreshed at the pick beside the priority.
+    affinity: i32,
+    /// The core this slot was last picked on.
+    cpu: usize,
     state: ThreadState,
     /// Anti-starvation cooldown. Set when this thread was preempted by exhausting a
     /// full quantum WITHOUT ever blocking - i.e. it is CPU-bound (a busy spin), not
@@ -380,11 +385,31 @@ struct Slot<T> {
     stops_window: [u64; 4],
 }
 
+/// Whether affinity `mask` lets a thread run on `core`. The
+/// kernel names user cores in bits 16..18; a mask with none of
+/// those bits is read as its low bits naming the cores (the
+/// reading `main_thread_request` already applies), and a mask
+/// naming no core at all is every core. A core past the user
+/// set (a knob asking for more workers than the console has
+/// user cores) is unpinned rather than unreachable.
+fn affinity_allows(mask: i32, core: usize) -> bool {
+    if core >= 3 {
+        return true;
+    }
+    let mut m = mask as u32;
+    if m & 0x0007_0000 == 0 {
+        m = (m & 0x7) << 16;
+    }
+    m == 0 || m & (1 << (16 + core)) != 0
+}
+
 impl<T: ThreadHandle> Slot<T> {
     fn new(thread: T, state: ThreadState) -> Slot<T> {
         Slot {
             thid: thread.thid(),
             priority: thread.priority(),
+            affinity: 0,
+            cpu: 0,
             thread: Some(thread),
             state,
             cooled: false,
@@ -1003,6 +1028,20 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
     /// rely on (a higher-priority worker started by a lower-priority thread runs to its
     /// first block before the starter continues). `None` if nothing is runnable.
     pub fn pick_next(&mut self) -> Option<usize> {
+        self.pick_next_on(&[0]).map(|(idx, _core)| idx)
+    }
+
+    /// [`Self::pick_next`] for a caller with named free cores:
+    /// also answers the core the pick runs on. In parallel mode
+    /// a thread is only pickable onto a free core its affinity
+    /// mask names, so two threads pinned to one core never run
+    /// at once however many workers are free; a higher-priority
+    /// thread pinned to a busy core does not hold a free core
+    /// idle. When nothing runnable is placeable and nothing is
+    /// running - every runnable thread pinned past the worker
+    /// count - placement falls back to ignoring the mask, so
+    /// progress never waits on a core that does not exist.
+    pub fn pick_next_on(&mut self, free_cores: &[usize]) -> Option<(usize, usize)> {
         // Live priorities first: a slot's priority was captured
         // at spawn, and a guest priority change since then moved
         // only the host's record. Refresh every live slot from
@@ -1015,6 +1054,9 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             for &i in &self.live {
                 if let Some(priority) = host.thread_priority(self.threads[i].thid) {
                     self.threads[i].priority = priority;
+                }
+                if let Some(affinity) = host.thread_affinity(self.threads[i].thid) {
+                    self.threads[i].affinity = affinity;
                 }
             }
         }
@@ -1041,9 +1083,32 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         //
         // Ties are broken by the round-robin cursor, so which of several equal-priority threads
         // is the one left out ROTATES, rather than one being starved for the whole run.
+        // Placement: which runnable slots a free core may take.
+        let parallel = self.parallel;
+        let any_running = self
+            .live
+            .iter()
+            .any(|&i| self.threads[i].state == ThreadState::Running);
+        let any_placeable = self.live.iter().any(|&i| {
+            let slot = &self.threads[i];
+            slot.state == ThreadState::Runnable
+                && free_cores
+                    .iter()
+                    .any(|&core| affinity_allows(slot.affinity, core))
+        });
+        let ignore_affinity = !parallel || (!any_placeable && !any_running);
+        let placeable = |t: &Slot<E::Thread>| {
+            ignore_affinity
+                || free_cores
+                    .iter()
+                    .any(|&core| affinity_allows(t.affinity, core))
+        };
         let admitted: Option<Vec<usize>> = Self::sched_cores().map(|cores| {
             let mut order: Vec<usize> = Self::rotation(&self.live, self.cursor)
-                .filter(|&i| self.threads[i].state == ThreadState::Runnable)
+                .filter(|&i| {
+                    self.threads[i].state == ThreadState::Runnable
+                        && placeable(&self.threads[i])
+                })
                 .collect();
             order.sort_by_key(|&i| self.threads[i].priority);
             order.truncate(cores);
@@ -1074,6 +1139,9 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
                 continue;
             }
             runnable_total += 1;
+            if !placeable(slot) {
+                continue;
+            }
             if admitted.as_ref().is_some_and(|a| !a.contains(&i)) {
                 continue;
             }
@@ -1099,12 +1167,12 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // hardware would keep running - so there the pick is strict
         // priority, and the cooldown only rotates within the best
         // level (an uncooled peer at that level goes first).
-        let parallel = self.parallel;
         let uncooled_at_best = parallel
             && best_admitted.is_some_and(|best| {
                 self.live.iter().any(|&i| {
                     let slot = &self.threads[i];
                     slot.state == ThreadState::Runnable
+                        && placeable(slot)
                         && !slot.cooled
                         && slot.priority == best
                         && admitted.as_ref().is_none_or(|a| a.contains(&i))
@@ -1112,6 +1180,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             });
         let runnable = |i: usize, t: &Slot<E::Thread>| {
             t.state == ThreadState::Runnable
+                && placeable(t)
                 && admitted.as_ref().is_none_or(|a| a.contains(&i))
                 && if parallel {
                     !t.cooled || !uncooled_at_best
@@ -1175,10 +1244,23 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
         // others are the scan's runnable total less it, plus any
         // peers already running on parallel workers.
         let others = runnable_total - 1 + running_total;
+        // The core this pick runs on: the lowest free core the
+        // mask names, or the lowest free core under the
+        // progress fallback (and on the baton, core 0).
+        let core = free_cores
+            .iter()
+            .copied()
+            .filter(|&core| {
+                ignore_affinity || affinity_allows(self.threads[idx].affinity, core)
+            })
+            .min()
+            .unwrap_or(0);
+        self.threads[idx].cpu = core;
         {
-            let mut h = self.host.lock().unwrap();
+            let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
             h.note_runnable_others(others);
             h.set_current_thread(thid);
+            h.note_thread_cpu(thid, crate::vita::threadmgr::cpu_id(core));
         }
         // Guest code is about to run, so the host-mirror block has to be current. This
         // is the one place both schedulers (native and browser) pass through on their
@@ -1188,7 +1270,7 @@ impl<E: GuestEngine, H: ImportDispatch> SchedCore<E, H> {
             let _m = crate::perf::scope(crate::perf::Phase::SchedMirror);
             self.refresh_mirror();
         }
-        Some(idx)
+        Some((idx, core))
     }
 
     /// A resumed thread (thread `idx`) suspended at `stop`. Updates its state and, for
@@ -2162,6 +2244,10 @@ where
     ) -> RunReport {
         let mut rounds = 0u64;
         let mut in_flight = 0usize;
+        // The cores no resume is running on, for affinity
+        // placement: a pick names its core and that core's
+        // worker takes the job.
+        let mut free_cores: Vec<usize> = (0..cores).collect();
         let mut terminal: Option<RunReport> = None;
         let mut stopped = false;
         loop {
@@ -2175,9 +2261,10 @@ where
                     stopped = true;
                     break;
                 }
-                let Some(idx) = self.core.pick_next() else {
+                let Some((idx, core)) = self.core.pick_next_on(&free_cores) else {
                     break;
                 };
+                free_cores.retain(|&c| c != core);
                 rounds += 1;
                 self.rounds_total += 1;
                 self.core.threads[idx].state = ThreadState::Running;
@@ -2188,7 +2275,7 @@ where
                 self.pool
                     .as_ref()
                     .expect("pool stood up above")
-                    .dispatch(idx, thread);
+                    .dispatch(core, idx, thread);
                 in_flight += 1;
             }
             if in_flight == 0 {
@@ -2218,12 +2305,13 @@ where
                     IdleStep::Continue => continue,
                 }
             }
-            let (idx, thread, step) = self
+            let (core, idx, thread, step) = self
                 .pool
                 .as_ref()
                 .expect("pool stood up above")
                 .collect();
             in_flight -= 1;
+            free_cores.push(core);
             debug_assert!(self.core.threads[idx].thread.is_none());
             self.core.threads[idx].thread = Some(thread);
             if terminal.is_some() || stopped {
@@ -2262,32 +2350,32 @@ struct ResumeJob<T> {
     thread: T,
 }
 
-/// Persistent workers for [`Scheduler::run_frames_parallel`]. Each
-/// worker loops on the shared job queue: resume one guest thread to
-/// its switch point, hand it back on the completion queue. The
+/// Persistent workers for [`Scheduler::run_frames_parallel`]. One
+/// worker per guest core, each with its own job queue: affinity
+/// placement names the core a pick runs on, and that core's
+/// worker is the one that resumes it, so the CPU a thread is
+/// told it runs on is the worker actually running it. The
 /// coordinator is the only sender and the only collector, so a
 /// completion always names a slot whose thread is out.
 struct WorkerPool<T> {
     cores: usize,
-    jobs: std::sync::mpsc::Sender<ResumeJob<T>>,
-    done: std::sync::mpsc::Receiver<(usize, T, ThreadStep)>,
+    jobs: Vec<std::sync::mpsc::Sender<ResumeJob<T>>>,
+    done: std::sync::mpsc::Receiver<(usize, usize, T, ThreadStep)>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl<T: GuestThread + Send + 'static> WorkerPool<T> {
     fn new(cores: usize) -> WorkerPool<T> {
-        let (job_tx, job_rx) = std::sync::mpsc::channel::<ResumeJob<T>>();
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<(usize, T, ThreadStep)>();
-        let queue = Arc::new(Mutex::new(job_rx));
+        let (done_tx, done_rx) =
+            std::sync::mpsc::channel::<(usize, usize, T, ThreadStep)>();
+        let mut jobs = Vec::with_capacity(cores);
         let workers = (0..cores)
-            .map(|_| {
-                let queue = queue.clone();
+            .map(|core| {
+                let (job_tx, job_rx) = std::sync::mpsc::channel::<ResumeJob<T>>();
+                jobs.push(job_tx);
                 let done = done_tx.clone();
                 std::thread::spawn(move || loop {
-                    let job = {
-                        let rx = queue.lock().unwrap_or_else(|e| e.into_inner());
-                        rx.recv()
-                    };
+                    let job = job_rx.recv();
                     let Ok(mut job) = job else {
                         return; // queue closed: the pool is dropping
                     };
@@ -2304,7 +2392,7 @@ impl<T: GuestThread + Send + 'static> WorkerPool<T> {
                             "guest thread panicked mid-resume".to_string(),
                         ))
                     });
-                    if done.send((job.idx, job.thread, step)).is_err() {
+                    if done.send((core, job.idx, job.thread, step)).is_err() {
                         return;
                     }
                 })
@@ -2312,19 +2400,19 @@ impl<T: GuestThread + Send + 'static> WorkerPool<T> {
             .collect();
         WorkerPool {
             cores,
-            jobs: job_tx,
+            jobs,
             done: done_rx,
             workers,
         }
     }
 
-    fn dispatch(&self, idx: usize, thread: T) {
-        self.jobs
+    fn dispatch(&self, core: usize, idx: usize, thread: T) {
+        self.jobs[core]
             .send(ResumeJob { idx, thread })
             .expect("worker pool alive while scheduler runs");
     }
 
-    fn collect(&self) -> (usize, T, ThreadStep) {
+    fn collect(&self) -> (usize, usize, T, ThreadStep) {
         self.done
             .recv()
             .expect("a dispatched resume always completes")
@@ -2333,12 +2421,11 @@ impl<T: GuestThread + Send + 'static> WorkerPool<T> {
 
 impl<T> Drop for WorkerPool<T> {
     fn drop(&mut self) {
-        // Close the job queue by replacing the sender with a dead
-        // one, then join: workers exit on the closed queue. The pool
-        // only drops between runs (or with the scheduler), when no
-        // resume is in flight, so no job is stranded.
-        let (dead, _) = std::sync::mpsc::channel::<ResumeJob<T>>();
-        drop(std::mem::replace(&mut self.jobs, dead));
+        // Close every job queue, then join: workers exit on
+        // their closed queue. The pool only drops between runs
+        // (or with the scheduler), when no resume is in flight,
+        // so no job is stranded.
+        self.jobs.clear();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }

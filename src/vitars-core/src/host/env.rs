@@ -482,6 +482,20 @@ pub trait ImportDispatch {
         None
     }
 
+    /// The CURRENT cpu affinity mask of thread `thid`, or
+    /// `None` when the host has no record. Refreshed at the
+    /// pick beside the priority: a guest affinity change moves
+    /// the host's record only, and placement must follow it.
+    fn thread_affinity(&self, _thid: i32) -> Option<i32> {
+        None
+    }
+
+    /// Thread `thid` was picked to run on the guest CPU whose
+    /// id is `cpu_id` (`SCE_KERNEL_CPU_ID_USER_0` shifted by
+    /// the core index). What `sceKernelGetCpuId` and thread
+    /// info report for the thread until its next pick.
+    fn note_thread_cpu(&mut self, _thid: i32, _cpu_id: u32) {}
+
     fn dispatch(
         &mut self,
         index: u32,
@@ -828,6 +842,14 @@ impl ImportDispatch for VitaEnv {
 
     fn thread_priority(&self, thid: i32) -> Option<i32> {
         self.state.thread_priority(thid)
+    }
+
+    fn thread_affinity(&self, thid: i32) -> Option<i32> {
+        self.state.thread_affinity(thid)
+    }
+
+    fn note_thread_cpu(&mut self, thid: i32, cpu_id: u32) {
+        self.state.note_thread_cpu(thid, cpu_id);
     }
 
     fn dispatch(
@@ -1533,6 +1555,14 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn thread_priority(&self, thid: i32) -> Option<i32> {
         self.borrow().thread_priority(thid)
+    }
+
+    fn thread_affinity(&self, thid: i32) -> Option<i32> {
+        self.borrow().thread_affinity(thid)
+    }
+
+    fn note_thread_cpu(&mut self, thid: i32, cpu_id: u32) {
+        self.borrow_mut().note_thread_cpu(thid, cpu_id);
     }
 
     fn set_current_thread(&mut self, thid: i32) {

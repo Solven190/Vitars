@@ -139,6 +139,7 @@ impl VitaState {
             process_param: 0,
             main_priority: DEFAULT_THREAD_PRIORITY,
             main_affinity: 0,
+            main_cpu_id: crate::vita::threadmgr::CPU_ID_USER_0,
             modules: Vec::new(),
             sysmodule_unloaded: Vec::new(),
             unhandled_imports: Vec::new(),

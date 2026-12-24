@@ -52,6 +52,7 @@ pub struct ThreadInfo<'a> {
     pub init_priority: i32,
     pub current_priority: i32,
     pub cpu_affinity: i32,
+    pub cpu_id: u32,
     pub exit_status: i32,
 }
 
@@ -111,6 +112,12 @@ struct ThreadRec {
     /// so they are kept rather than dropped at the seam.
     attr: u32,
     cpu_affinity: i32,
+    /// The guest CPU this thread was last picked on
+    /// (`SCE_KERNEL_CPU_ID_USER_0` shifted by the core), told
+    /// by the scheduler at the pick. What `sceKernelGetCpuId`
+    /// answers while it runs and thread info reports as both
+    /// current and last-executed.
+    cpu_id: u32,
     /// Signals delivered by `sceKernelSendSignal` and not yet consumed by
     /// `sceKernelWaitSignal`. A counter, not a flag: the kernel counts sends, and a
     /// producer that signals twice before the consumer runs must not lose one.
@@ -1221,6 +1228,9 @@ pub struct VitaState {
     /// every user core). The main thread has no create record, so these stand in for one.
     main_priority: i32,
     main_affinity: i32,
+    /// The main thread's last-picked CPU, as `ThreadRec::cpu_id`
+    /// is for a created thread.
+    main_cpu_id: u32,
     /// The modules in the linked image (from [`crate::link::LinkedProgram`]), which
     /// is what the kernel's module queries answer from. Set once before the run.
     modules: Vec<crate::link::LoadedModule>,

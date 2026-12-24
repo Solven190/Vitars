@@ -36,20 +36,23 @@ pub(super) fn get_thread_current_priority(st: &mut VitaState) -> i32 {
 /// the real set.
 pub(crate) const CPU_MASK_USER_ALL: i32 = 0x0007_0000;
 
+/// `SCE_KERNEL_CPU_ID_USER_0`: the id `sceKernelGetCpuId`
+/// answers for core 0, the same bit the affinity mask names
+/// it by. Core `n`'s id is this shifted left by `n`.
+pub(crate) const CPU_ID_USER_0: u32 = 0x0001_0000;
+
+/// The guest CPU id of core `core`.
+pub(crate) fn cpu_id(core: usize) -> u32 {
+    CPU_ID_USER_0 << core.min(2)
+}
+
 /// int sceKernelChangeThreadCpuAffinityMask(SceUID thid, int mask)
 ///
-/// Records the requested mask so [`get_thread_cpu_affinity_mask`] reports it back, and
-/// changes NOTHING about where the thread runs.
-///
-/// # Why recording it is the faithful answer and pinning would not be
-/// This emulator runs guest threads on ONE baton, interleaved cooperatively - that is the
-/// whole scheduler. There is no per-core placement to honour, so a mask cannot be obeyed;
-/// the question is only what a title is TOLD. A title sets affinity to spread work and
-/// then, commonly, reads it back to confirm - so a setter that silently discards the value
-/// makes the getter contradict it, which is a disagreement the guest can see. Accepting and
-/// remembering it is consistent, and the scheduling difference from the console is already
-/// modelled where it belongs: `guest_cores` divides the clock charge by how many threads
-/// would really have been running at once.
+/// Records the requested mask so [`get_thread_cpu_affinity_mask`] reports it back. The
+/// parallel scheduler's pick refreshes placement from the same record, so under
+/// `VITARS_SMP` the mask also decides which worker core a thread may run on; on the
+/// one-baton loop there is no placement to honour and the record is what the title is
+/// told.
 #[hostcall]
 pub(super) fn change_thread_cpu_affinity_mask(st: &mut VitaState, thid: i32, mask: i32) -> i32 {
     st.set_thread_cpu_affinity(thid, mask)

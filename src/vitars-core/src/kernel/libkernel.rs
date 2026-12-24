@@ -311,19 +311,18 @@ const THREAD_INFO_SIZE: u32 = 0x80;
 const THREAD_INFO_NAME: u32 = 8;
 const THREAD_INFO_ATTR: u32 = 40;
 
-/// The one CPU this scheduler runs guest threads on. Reported for both `currentCpuId`
-/// and `lastExecutedCpuId`: there is a single baton, so a thread has only ever run
-/// here, and saying so is more truthful than leaving the fields at a value that names
-/// a core the thread never touched.
-const ONLY_CPU_ID: u32 = 0;
-
 /// int sceKernelGetCpuId(void)
 ///
-/// The CPU the calling thread is running on: [`ONLY_CPU_ID`], the same id
-/// [`get_thread_info`] reports as both current and last-executed.
+/// The CPU the calling thread is running on: the core the
+/// scheduler picked it on (`SCE_KERNEL_CPU_ID_USER_0` shifted
+/// by the core index), the same id [`get_thread_info`]
+/// reports as both current and last-executed. On the baton
+/// that is always core 0; under parallel resumes each worker
+/// is a core and a thread pinned by affinity is only ever
+/// picked on a core its mask names.
 #[hostcall]
-pub(super) fn get_cpu_id(_st: &mut VitaState) -> u32 {
-    ONLY_CPU_ID
+pub(super) fn get_cpu_id(st: &mut VitaState) -> u32 {
+    st.current_cpu_id()
 }
 
 /// int sceKernelGetThreadInfo(SceUID thid, SceKernelThreadInfo *info)
@@ -357,8 +356,8 @@ pub(super) fn get_thread_info(ctx: &mut GuestCtx, st: &mut VitaState, thid: i32,
             ctx.write_u32(f(6), t.current_priority as u32);
             ctx.write_u32(f(7), t.cpu_affinity as u32);
             ctx.write_u32(f(8), t.cpu_affinity as u32);
-            ctx.write_u32(f(9), ONLY_CPU_ID); // currentCpuId
-            ctx.write_u32(f(10), ONLY_CPU_ID); // lastExecutedCpuId
+            ctx.write_u32(f(9), t.cpu_id); // currentCpuId
+            ctx.write_u32(f(10), t.cpu_id); // lastExecutedCpuId
             ctx.write_u32(f(11), 0); // waitType
             ctx.write_u32(f(12), 0); // waitId
             ctx.write_u32(f(13), t.exit_status as u32);
