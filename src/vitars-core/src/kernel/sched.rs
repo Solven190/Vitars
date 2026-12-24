@@ -2120,7 +2120,20 @@ where
             self.pool = Some(WorkerPool::new(cores));
         }
         self.core.parallel = true;
+        // Peers may store beside a draw from here until the loop
+        // has collected every resume: the host's scene-scoped
+        // snapshot shortcuts are off for exactly that span.
+        self.core
+            .host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_parallel_resumes(true);
         let report = self.run_parallel_loop(max_frames, max_rounds, cores, &interrupt);
+        self.core
+            .host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .note_parallel_resumes(false);
         self.core.parallel = false;
         report
     }

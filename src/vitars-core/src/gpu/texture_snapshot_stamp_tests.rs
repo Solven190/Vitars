@@ -4308,3 +4308,40 @@ fn authored_picture_bench() {
         "authored bench {rounds} rounds of {len} bytes: author {author:?}, clean proof {clean:?}, dirty compare {dirty:?}"
     );
 }
+
+/// A peer core storing into a texture between two draws of
+/// ONE scene: the scene-scoped shortcut must not serve the
+/// pre-store bytes while parallel resumes are live.
+#[test]
+fn a_peer_store_mid_scene_is_seen_while_parallel_resumes_are_live() {
+    let mut mem = RacingMemory::new(64 * PAGE);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let addr = 8 * PAGE as u32;
+    snaps.set_parallel_resumes_live(true);
+    let first = {
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        snaps.get_or_read(&ctx, addr, 2048)
+    };
+    assert_eq!(first[7], 0);
+    // A repeat draw in the same scene: this is the one that
+    // records the texture checked for the scene.
+    let repeat = {
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.get_or_read(&ctx, addr, 2048)
+    };
+    assert_eq!(repeat[7], 0);
+    // The peer's store, same scene, after the repeat draw
+    // checked the texture.
+    mem.shared.guest_store(8 * PAGE + 7, 0xAB);
+    let second = {
+        let ctx = ctx_racing(&mut regs, &mut vfp, &mut mem);
+        snaps.get_or_read(&ctx, addr, 2048)
+    };
+    assert_eq!(
+        second[7], 0xAB,
+        "a same-scene repeat under parallel resumes re-proves from stamps"
+    );
+    snaps.set_parallel_resumes_live(false);
+}

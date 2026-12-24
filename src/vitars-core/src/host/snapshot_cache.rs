@@ -195,6 +195,16 @@ pub(super) struct TextureSnapshots {
     /// compared once, not fifty times. The cache's claim is "these bytes are
     /// unchanged since the last frame", and once per scene is what tests it.
     pub(super) checked_this_scene: FxHashSet<(u32, usize)>,
+    /// Guest threads are resumed in parallel right now, so a peer
+    /// may store into a texture between two draws of one scene -
+    /// or during the host call serving one. The scene-scoped
+    /// shortcuts (`checked_this_scene`, a memo's `valid_scene`)
+    /// rest on no guest running between those draws, so while
+    /// this is set they are not taken and every repeat drops to
+    /// the stamp proof. Set by the scheduler through
+    /// `ImportDispatch::note_parallel_resumes`; the baton never
+    /// sets it and keeps the shortcuts exactly.
+    pub(super) parallel_resumes_live: bool,
     /// The guest-store epoch every snapshot taken in the CURRENT scene is stamped with, or 0
     /// before this scene has taken one. See [`Self::restamp`] for why a scene shares one.
     pub(super) scene_stamp: u8,

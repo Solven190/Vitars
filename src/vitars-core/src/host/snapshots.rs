@@ -227,6 +227,12 @@ impl TextureSnapshots {
         }
     }
 
+    /// Record whether guest threads are being resumed in
+    /// parallel - see `parallel_resumes_live`.
+    pub(super) fn set_parallel_resumes_live(&mut self, live: bool) {
+        self.parallel_resumes_live = live;
+    }
+
     /// The current bytes of the texture of `len` bytes at guest address `addr`,
     /// reusing the retained snapshot when guest memory still holds the same bytes.
     pub(super) fn get_or_read(&mut self, ctx: &GuestCtx, addr: u32, len: usize) -> Arc<[u8]> {
@@ -253,9 +259,12 @@ impl TextureSnapshots {
         if let Some(p) = existing {
             let p = &p;
             retained = Some(p.clone());
-            // Already compared this scene: the guest cannot have run since (a host
-            // call is not preemptible), so nothing can have changed.
-            if !self.checked_this_scene.insert((addr, len)) {
+            // Already compared this scene: on the baton the guest
+            // cannot have run since, so nothing can have changed.
+            // Under parallel resumes a peer core may have stored
+            // since - or be storing now - so the shortcut is not
+            // taken and the repeat drops to the stamp proof below.
+            if !self.checked_this_scene.insert((addr, len)) && !self.parallel_resumes_live {
                 return p.clone();
             }
             // OPT-IN ONLY (`VITARS_TEXTURE_CHECK=frame`): compare a texture never
@@ -274,6 +283,7 @@ impl TextureSnapshots {
             // rounding error. The strict cadence is what a claim of hardware accuracy
             // rests on, so the fast path has to be asked for, and says so when taken.
             if texture_check_per_frame()
+                && !self.parallel_resumes_live
                 && !self.mutable.contains(&(addr, len))
                 && !self.checked_this_frame.insert((addr, len))
             {
@@ -3426,7 +3436,9 @@ impl TextureSnapshots {
         // ~1,150 times a frame on a race.
         let (snap, degraded, stamp, mut used_frame, mut palette) = match self.decoded.get(&key) {
             None => return None,
-            Some(e) if e.valid_scene == self.scene_seq => return Some(e.res.clone()),
+            Some(e) if e.valid_scene == self.scene_seq && !self.parallel_resumes_live => {
+                return Some(e.res.clone())
+            }
             Some(e) => (e.snap, e.degraded, e.stamp, e.used_frame, e.palette.clone()),
         };
         // Clean stamps answer alone - see `prove_inputs_clean`. A paletted
@@ -3524,7 +3536,7 @@ impl TextureSnapshots {
             report_set_key_collision();
             return None;
         }
-        if entry.valid_scene == self.scene_seq {
+        if entry.valid_scene == self.scene_seq && !self.parallel_resumes_live {
             return Some(entry.list.clone());
         }
         let _reproof = crate::perf::scope(crate::perf::Phase::DrawTexBindReproof);
@@ -3778,6 +3790,7 @@ impl TextureSnapshots {
         // Nothing ever wanted the bytes.
         if let Some(e) = self.decoded.get(&key)
             && e.valid_scene == self.scene_seq
+            && !self.parallel_resumes_live
         {
             return matches!(e.res.as_ref(), Ok(t) if Arc::ptr_eq(&t.pixels, held));
         }
@@ -3806,8 +3819,10 @@ impl TextureSnapshots {
         // that carried its own scene number instead would have to be cleared at seven separate
         // sites and silently serve a stale list the first time a new one was added.
         let entry = self.snapshot_sets.get(&last.key)?;
-        (entry.valid_scene == self.scene_seq && Arc::ptr_eq(&entry.list, &last.list))
-            .then(|| last.list.clone())
+        (!self.parallel_resumes_live
+            && entry.valid_scene == self.scene_seq
+            && Arc::ptr_eq(&entry.list, &last.list))
+        .then(|| last.list.clone())
     }
 
     /// Remember this draw's finished fragment list against the sampler bytes it came from.
@@ -3849,8 +3864,10 @@ impl TextureSnapshots {
             return None;
         }
         let entry = self.snapshot_sets.get(&last.key)?;
-        (entry.valid_scene == self.scene_seq && Arc::ptr_eq(&entry.list, &last.list))
-            .then(|| last.list.clone())
+        (!self.parallel_resumes_live
+            && entry.valid_scene == self.scene_seq
+            && Arc::ptr_eq(&entry.list, &last.list))
+        .then(|| last.list.clone())
     }
 
     /// Remember this draw's finished VERTEX-stage list against the generation it came from.

@@ -600,6 +600,15 @@ pub trait ImportDispatch {
     /// `VitaState::yield_would_repick_this_thread`.
     fn note_runnable_others(&mut self, _n: usize) {}
 
+    /// Guest threads are about to be resumed in parallel (`true`),
+    /// or the parallel loop has collected every resume and is
+    /// returning (`false`). A host whose caches take
+    /// scene-scoped shortcuts on the claim that no guest runs
+    /// between two draws of a scene must drop those shortcuts
+    /// while this is set: a peer core stores beside the draw.
+    /// The default has no such cache.
+    fn note_parallel_resumes(&mut self, _live: bool) {}
+
     /// Settle any host state that was decided where no guest memory was reachable, and
     /// report how many items were settled.
     ///
@@ -1029,6 +1038,16 @@ impl ImportDispatch for VitaEnv {
 
     fn note_runnable_others(&mut self, n: usize) {
         self.state.note_runnable_others(n);
+    }
+
+    fn note_parallel_resumes(&mut self, live: bool) {
+        // Poison recovery as everywhere the snapshot lock is
+        // taken: a panicked holder must not wedge the cache.
+        self.state
+            .texture_snapshots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_parallel_resumes_live(live);
     }
 
     fn resolve_deferred(&mut self, words: &mut dyn GuestWords) -> usize {
@@ -1504,6 +1523,10 @@ impl ImportDispatch for std::rc::Rc<std::cell::RefCell<VitaEnv>> {
 
     fn note_runnable_others(&mut self, n: usize) {
         self.borrow_mut().note_runnable_others(n);
+    }
+
+    fn note_parallel_resumes(&mut self, live: bool) {
+        self.borrow_mut().note_parallel_resumes(live);
     }
 
     fn resolve_deferred(&mut self, words: &mut dyn GuestWords) -> usize {
