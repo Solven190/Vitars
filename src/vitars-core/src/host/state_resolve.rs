@@ -316,6 +316,18 @@ impl VitaState {
         if job.scenes.is_empty() {
             return 0;
         }
+        // A tex-carrying job runs the guest ladder; beside
+        // an open live scene its marks are fenced off from
+        // that scene's, before and after (see
+        // `invalidate_scene_marks`).
+        let ladder = self.scene.is_some()
+            && job
+                .scenes
+                .iter()
+                .any(|sc| sc.geo.iter().any(|g| g.tex.is_some()));
+        if ladder {
+            snaps!(self).invalidate_scene_marks();
+        }
         match resolve_chunk() {
             chunk if chunk > 0 && self.settle_overlaps() => {
                 let snaps = self.texture_snapshots.clone();
@@ -336,6 +348,9 @@ impl VitaState {
             &self.async_resolve.settle_stats.geo_apply_us,
             started.elapsed().as_micros() as u64,
         );
+        if ladder {
+            snaps!(self).invalidate_scene_marks();
+        }
         draws
     }
 
@@ -416,10 +431,45 @@ impl VitaState {
         ))
     }
 
+    /// Whether posted work will run the guest texture
+    /// ladder at apply: a failed job recomputed or proven
+    /// inline, or a stamp miss finished there. Hit lists
+    /// and tex-free geometry write no scene marks.
+    fn posted_ladder_work(&self) -> bool {
+        fn miss(t: &ResolvedTextures) -> bool {
+            matches!(t.frag, TexSet::Miss(..))
+                || matches!(t.vert, Some(TexSet::Miss(..)))
+        }
+        let slot = self
+            .async_resolve
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.stamp_done.iter().any(|j| {
+            self.capture.scenes.iter().any(|s| s.deferred_id == j.id)
+                && (j.failed || j.out.iter().flatten().any(miss))
+        }) || slot.done.iter().any(|job| {
+            job.scenes.iter().any(|rs| {
+                rs.tex_out.iter().flatten().any(miss)
+                    || (job.failed && rs.geo.iter().any(|g| g.tex.is_some()))
+            })
+        })
+    }
+
     /// Apply every job a presenting worker has finished reading (see
     /// [`Self::take_flip_resolve_job`]) to the scenes it came from. Under the host lock; cheap -
-    /// it moves `Arc`s into draws.
+    /// it moves `Arc`s into draws. A miss finished here runs
+    /// the guest ladder; beside an open live scene that
+    /// ladder's scene marks are fenced off from the live
+    /// scene's before and after (see
+    /// `TextureSnapshots::invalidate_scene_marks`), so
+    /// neither side takes the other's proof over a guest
+    /// rewrite between them.
     pub fn apply_posted_resolve(&mut self, ctx: &GuestCtx) {
+        let ladder = self.scene.is_some() && self.posted_ladder_work();
+        if ladder {
+            snaps!(self).invalidate_scene_marks();
+        }
         let mut memo = FinishMemo::default();
         self.apply_stamp_done(ctx, &mut memo);
         let done = std::mem::take(
@@ -440,6 +490,9 @@ impl VitaState {
                 job.failed = false;
             }
             self.apply_resolve_job(ctx, job, &mut memo);
+        }
+        if ladder {
+            snaps!(self).invalidate_scene_marks();
         }
     }
 

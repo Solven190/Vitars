@@ -3632,6 +3632,22 @@ impl TextureSnapshots {
         self.scene_stamp = 0;
     }
 
+    /// Drop the scene-scoped proof marks without beginning a
+    /// scene: checked ranges clear and every entry's
+    /// `valid_scene` stops naming the current sequence, so
+    /// the next use re-proves from stamps or compare. The
+    /// armed stamp stays: stamps recorded under it still
+    /// read a later guest store as dirty. For a deferred
+    /// scene's ladder running beside an open live scene -
+    /// before it, so it cannot take the live proof over
+    /// bytes written since, and after it, so the live scene
+    /// does not inherit the deferred proof.
+    pub(super) fn invalidate_scene_marks(&mut self) {
+        self.checked_this_scene.clear();
+        self.checked_this_frame.clear();
+        self.scene_seq += 1;
+    }
+
     /// Start a new FRAME: even a texture never seen to change is due for one comparison.
     /// See [`Self::get_or_read`] for why the two cadences exist.
     pub(super) fn begin_frame(&mut self) {

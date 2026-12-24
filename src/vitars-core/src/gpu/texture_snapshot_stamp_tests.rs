@@ -3146,6 +3146,171 @@ fn failed_posted_job_recomputes_at_apply() {
     assert_eq!(scene.deferred_id, 0);
 }
 
+/// A delayed stamp-miss apply beside an open live scene
+/// must neither take the live scene's proven shortcut over
+/// bytes written since that proof, nor leave its own proof
+/// marked as the live scene's: a guest rewrite after the
+/// apply, drawn later in the same live scene, must be seen.
+#[test]
+fn delayed_apply_beside_open_scene_leaves_no_live_marks() {
+    use super::state_resolve::FinishMemo;
+    let _guard = attach_none();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    end_scene_with_deferred_draw(&mut st, &binding);
+    let old_id = st.capture.scenes[0].deferred_id;
+    let key = fold_set_key(9, std::slice::from_ref(&binding));
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    // The next scene opens and proves the set for itself.
+    {
+        let mut ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.begin_scene(&mut ctx, None, None, 0, None);
+    }
+    assert!(st.scene_open());
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        let live = st
+            .texture_snapshots
+            .lock()
+            .unwrap()
+            .set_validated(&ctx, key, 9, std::slice::from_ref(&binding))
+            .expect("the live scene proves the kept set");
+        assert!(Arc::ptr_eq(&live, &list));
+    }
+    // The guest rewrites the texture, then the old scene's
+    // stamp miss applies beside the open live scene.
+    mem.guest_store(8 * PAGE, 0xAB);
+    let mut job = StampJob::for_test(
+        old_id,
+        vec![Some(Box::new(DeferredTextures {
+            span: Some(sampler_span(&binding)),
+            fheader: 9,
+            want: 0,
+            albedo: None,
+            vert: None,
+        }))],
+    );
+    job.out = vec![Some(ResolvedTextures {
+        frag: TexSet::Miss(key, Arc::from([binding])),
+        vert: None,
+        fheader: 9,
+        albedo: None,
+    })];
+    st.async_resolve.slot.lock().unwrap().stamp_done.push(job);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.apply_posted_resolve(&ctx);
+    }
+    let applied = &st.capture.scenes[0].draws[0].textures;
+    assert!(
+        applied[0].pixels.contains(&0xAB),
+        "the delayed apply re-proves over the rewrite, not the live shortcut"
+    );
+    // The guest rewrites again and draws later in the same
+    // live scene: its re-validation must see the new byte,
+    // through the ladder rebuild a live draw would run.
+    mem.guest_store(8 * PAGE, 0xCD);
+    let live = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        let validated = st
+            .texture_snapshots
+            .lock()
+            .unwrap()
+            .set_validated(&ctx, key, 9, std::slice::from_ref(&binding));
+        match validated {
+            Some(list) => list,
+            None => {
+                st.finish_textures(
+                    &ctx,
+                    ResolvedTextures {
+                        frag: TexSet::Miss(key, Arc::from([binding])),
+                        vert: None,
+                        fheader: 9,
+                        albedo: None,
+                    },
+                    &mut FinishMemo::default(),
+                )
+                .0
+            }
+        }
+    };
+    assert!(
+        live[0].pixels.contains(&0xCD),
+        "the live scene re-proves after the delayed apply"
+    );
+}
+
+/// The inline settle's form of the same fence: a
+/// tex-carrying pending scene read beside an open live
+/// scene re-proves over a rewrite since the live proof,
+/// and leaves no marks the live scene can shortcut on.
+#[test]
+fn inline_settle_beside_open_scene_leaves_no_live_marks() {
+    use super::state_resolve::FinishMemo;
+    let _guard = attach_none();
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    end_scene_with_deferred_draw(&mut st, &binding);
+    let key = fold_set_key(9, std::slice::from_ref(&binding));
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let mut ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.begin_scene(&mut ctx, None, None, 0, None);
+    }
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        let live = st
+            .texture_snapshots
+            .lock()
+            .unwrap()
+            .set_validated(&ctx, key, 9, std::slice::from_ref(&binding))
+            .expect("the live scene proves the kept set");
+        assert!(Arc::ptr_eq(&live, &list));
+    }
+    mem.guest_store(8 * PAGE, 0xAB);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_deferred_geometry(&ctx);
+    }
+    assert!(
+        st.capture.scenes[0].draws[0].textures[0]
+            .pixels
+            .contains(&0xAB),
+        "the inline settle re-proves over the rewrite"
+    );
+    mem.guest_store(8 * PAGE, 0xCD);
+    let live = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        let validated = st
+            .texture_snapshots
+            .lock()
+            .unwrap()
+            .set_validated(&ctx, key, 9, std::slice::from_ref(&binding));
+        match validated {
+            Some(list) => list,
+            None => {
+                st.finish_textures(
+                    &ctx,
+                    ResolvedTextures {
+                        frag: TexSet::Miss(key, Arc::from([binding])),
+                        vert: None,
+                        fheader: 9,
+                        albedo: None,
+                    },
+                    &mut FinishMemo::default(),
+                )
+                .0
+            }
+        }
+    };
+    assert!(
+        live[0].pixels.contains(&0xCD),
+        "the live scene re-proves after the inline settle"
+    );
+}
+
 // ---- The stamp prover worker attach ----
 
 /// Serialises the tests that flip the process-wide attach
