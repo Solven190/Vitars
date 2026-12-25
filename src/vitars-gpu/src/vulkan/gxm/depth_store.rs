@@ -381,6 +381,45 @@ pub(super) fn depth_load<'a, T>(
     pending.peek(key).or_else(|| committed.peek(key))
 }
 
+/// Whether a load naming `key` is held at another
+/// spelling: the same guest address and raster extent
+/// retained at another format or sample count, in
+/// either store. That surface has no exact spelling
+/// at the load's count - per-sample depth does not
+/// convert between counts - and clearing over it
+/// would invent the surface, so the planner refuses
+/// whole. A surface at another address or extent is
+/// another surface and says nothing here, and the
+/// exact key is the load itself, never a mismatch. A
+/// wrong fact here either clears over depth a later
+/// pass should test against - a wrong picture - or
+/// refuses a load with nothing retained that starts
+/// cleared exact.
+pub(super) fn retained_depth_mismatch<T>(
+    pending: &DepthStore<T>,
+    committed: &DepthStore<T>,
+    key: &DepthKey,
+) -> bool {
+    [pending, committed].iter().any(|store| {
+        store.entries.keys().any(|held| {
+            held.0 == key.0 && held.1 == key.1 && held.2 == key.2 && *held != *key
+        })
+    })
+}
+
+/// Whether a depth load renders in place: the load
+/// and the store name the same retained surface, so
+/// the attachment is that image and no entry copy is
+/// recorded. A load with no store, a store with no
+/// load, and two absent keys adopt nothing - the
+/// absent pair is no surface at all. A wrong fact
+/// here either copies a surface into itself or,
+/// worse, renders into a retained image a later load
+/// still names under another key.
+pub(super) fn depth_load_adopts(load: Option<DepthKey>, store: Option<DepthKey>) -> bool {
+    load.is_some() && load == store
+}
+
 /// Stage one pass's depth store, retiring every older surface
 /// its guest range overwrites. Overlapping pending surfaces go
 /// with the stage itself; overlapping committed surfaces go

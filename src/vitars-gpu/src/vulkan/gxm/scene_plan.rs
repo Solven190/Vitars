@@ -276,13 +276,7 @@ impl GxmSceneRenderer {
         // extent starts cleared, as before.
         if let Some(key) = intent.load
             && depth_load.is_none()
-            && [&self.state.pending_depth, &self.state.depth]
-                .iter()
-                .any(|store| {
-                    store.entries.keys().any(|held| {
-                        held.0 == key.0 && held.1 == key.1 && held.2 == key.2 && *held != key
-                    })
-                })
+            && retained_depth_mismatch(&self.state.pending_depth, &self.state.depth, &key)
         {
             return refuse_detail(
                 IneligibleReason::TargetMsaa,
@@ -476,7 +470,10 @@ impl GxmSceneRenderer {
         });
         // Depth likewise where the load and the store name
         // the same surface: the attachment is that image.
-        let adopt_depth = depth_load.is_some_and(|(key, _, _)| intent.store == Some(key));
+        // The identity facts and their tests live in
+        // depth_store.
+        let adopt_depth =
+            depth_load_adopts(depth_load.map(|(key, _, _)| key), intent.store);
 
         // Arena reserve from the draws' uniform estimate,
         // capped: both SA banks, the depth block, alignment

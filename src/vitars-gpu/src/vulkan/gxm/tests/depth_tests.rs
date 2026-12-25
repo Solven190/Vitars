@@ -1742,3 +1742,64 @@ fn bench_depth_always_no_write_fullscreen() {
         times[times.len() / 2]
     );
 }
+
+/// A load held at another format or sample count is
+/// a mismatch the planner refuses, in either store;
+/// another address or extent, and the exact key, are
+/// not. The load adopts in place only where load and
+/// store name the one surface.
+#[test]
+fn depth_load_identity_names_each_key_fact() {
+    let format = vk::Format::D32_SFLOAT_S8_UINT;
+    let key = depth_key_samples(0x1000, 8, 4, format, 4);
+    let held = |pending_key: Option<DepthKey>, committed_key: Option<DepthKey>| {
+        let mut pending: DepthStore<u32> = DepthStore::new();
+        let mut committed: DepthStore<u32> = DepthStore::new();
+        if let Some(held_key) = pending_key {
+            pending.record(held_key, 0, 10, 256, &mut |_| {});
+        }
+        if let Some(held_key) = committed_key {
+            committed.record(held_key, 0, 11, 256, &mut |_| {});
+        }
+        retained_depth_mismatch(&pending, &committed, &key)
+    };
+    // Nothing retained starts cleared, and the exact
+    // key in either store is the load itself.
+    assert!(!held(None, None));
+    assert!(!held(Some(key), None));
+    assert!(!held(None, Some(key)));
+    // The same address and extent at another format,
+    // or at another sample count, is the mismatch, in
+    // the pending store and the committed store alike.
+    let other_format = depth_key_samples(0x1000, 8, 4, vk::Format::D16_UNORM, 4);
+    let other_count = depth_key_samples(0x1000, 8, 4, format, 1);
+    assert!(held(Some(other_format), None));
+    assert!(held(None, Some(other_format)));
+    assert!(held(Some(other_count), None));
+    assert!(held(None, Some(other_count)));
+    // Another address, width or height is another
+    // surface, whatever its format and count.
+    assert!(!held(
+        Some(depth_key_samples(0x2000, 8, 4, vk::Format::D16_UNORM, 1)),
+        None
+    ));
+    assert!(!held(
+        None,
+        Some(depth_key_samples(0x1000, 16, 4, vk::Format::D16_UNORM, 1))
+    ));
+    assert!(!held(
+        Some(depth_key_samples(0x1000, 8, 8, vk::Format::D16_UNORM, 1)),
+        None
+    ));
+    // The exact key standing beside a mismatch does
+    // not hide it.
+    assert!(held(Some(key), Some(other_count)));
+    // Adoption is the one named surface both ways:
+    // either side absent, the absent pair included,
+    // adopts nothing.
+    assert!(depth_load_adopts(Some(key), Some(key)));
+    assert!(!depth_load_adopts(Some(key), Some(other_count)));
+    assert!(!depth_load_adopts(Some(key), None));
+    assert!(!depth_load_adopts(None, Some(key)));
+    assert!(!depth_load_adopts(None, None));
+}
