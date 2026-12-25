@@ -482,6 +482,7 @@ mod depth_store;
 mod depth_store_record;
 mod descriptor_sets;
 mod dest_input;
+mod direct_plan;
 mod direct_return_record;
 mod driver_cache;
 mod draw_plan;
