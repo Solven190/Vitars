@@ -523,6 +523,57 @@ pub(super) struct SceneStats {
     pub(super) binds: BindCounts,
 }
 
+impl SceneStats {
+    /// What one submitted scene spent, counted from its
+    /// plan, its set plan and its recording's binds.
+    pub(super) fn of(
+        planned: &PlannedScene,
+        sets_count: u64,
+        sets_reused: u64,
+        writes_count: u64,
+        set_plan: &SceneSetPlan,
+        binds: BindCounts,
+    ) -> Self {
+        Self {
+            sets: sets_count,
+            sets_reused,
+            writes: writes_count,
+            fallback_groups: set_plan.fallback_groups as u64,
+            fallback_draws: set_plan.fallback_draws as u64,
+            arena_bytes: planned.arena_bytes,
+            sa_dedup_hits: planned.sa_dedup_hits,
+            sa_dedup_bytes: planned.sa_dedup_bytes,
+            window_dedup_hits: planned.window_dedup_hits,
+            window_dedup_bytes: planned.window_dedup_bytes,
+            depth_dedup_hits: planned.depth_dedup_hits,
+            depth_dedup_bytes: planned.depth_dedup_bytes,
+            depth_unused_pixels: if planned.depth_unused {
+                u64::from(planned.width)
+                    * u64::from(planned.height)
+                    * u64::from(planned.samples)
+            } else {
+                0
+            },
+            depth_unused_passes: u64::from(planned.depth_unused),
+            colour_store_unread_pixels: if colour_store_unread(
+                planned.depth_only,
+                planned.retain_colour,
+                planned.readback,
+            ) {
+                u64::from(planned.width) * u64::from(planned.height)
+            } else {
+                0
+            },
+            colour_store_unread_passes: u64::from(colour_store_unread(
+                planned.depth_only,
+                planned.retain_colour,
+                planned.readback,
+            )),
+            binds,
+        }
+    }
+}
+
 /// Submit every recorded-but-unsubmitted flight in pass order
 /// in one queue submission, fenced by the last: queue order
 /// proves the earlier passes done when that fence signals.

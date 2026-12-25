@@ -672,43 +672,14 @@ impl GxmSceneRenderer {
             .map(|image| image.reference(planned.guest_format))
             .or(adopted_colour);
         debug_assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
-        let stats = SceneStats {
-            sets: sets.len() as u64,
+        let stats = SceneStats::of(
+            &planned,
+            sets.len() as u64,
             sets_reused,
-            writes: writes_len as u64,
-            fallback_groups: set_plan.fallback_groups as u64,
-            fallback_draws: set_plan.fallback_draws as u64,
-            arena_bytes: planned.arena_bytes,
-            sa_dedup_hits: planned.sa_dedup_hits,
-            sa_dedup_bytes: planned.sa_dedup_bytes,
-            window_dedup_hits: planned.window_dedup_hits,
-            window_dedup_bytes: planned.window_dedup_bytes,
-            depth_dedup_hits: planned.depth_dedup_hits,
-            depth_dedup_bytes: planned.depth_dedup_bytes,
-            depth_unused_pixels: if planned.depth_unused {
-                u64::from(planned.width)
-                    * u64::from(planned.height)
-                    * u64::from(planned.samples)
-            } else {
-                0
-            },
-            depth_unused_passes: u64::from(planned.depth_unused),
-            colour_store_unread_pixels: if colour_store_unread(
-                planned.depth_only,
-                planned.retain_colour,
-                planned.readback,
-            ) {
-                u64::from(planned.width) * u64::from(planned.height)
-            } else {
-                0
-            },
-            colour_store_unread_passes: u64::from(colour_store_unread(
-                planned.depth_only,
-                planned.retain_colour,
-                planned.readback,
-            )),
+            writes_len as u64,
+            &set_plan,
             binds,
-        };
+        );
         // The submit lists are dead once recording ends:
         // they return cleared for the next scene, with
         // the set plan's own buffers.
