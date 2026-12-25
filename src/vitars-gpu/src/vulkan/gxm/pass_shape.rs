@@ -343,6 +343,62 @@ pub(super) fn overlay_summary(scenes: &[RenderScene], live: &[bool]) -> String {
     format!("[{}]", surfaces.join(" "))
 }
 
+/// Whether the chain's final pass presents from its
+/// retained image, dropping its readback where no small
+/// writeback could name the final target. A raw64 final,
+/// or a format the device cannot sample, keeps the
+/// readback picture, as does a final a depth store
+/// superseded, which does not stand at commit.
+pub(super) fn final_presentable(
+    device: &Device,
+    scenes: &[RenderScene],
+    final_index: usize,
+    retains: &[bool],
+    readbacks: &mut [bool],
+    depth_writeback_texels: u32,
+) -> bool {
+    let final_kind = scenes[final_index]
+        .target
+        .as_ref()
+        .map(ColourKind::of);
+    // A final a depth store superseded does not stand
+    // at commit, so its picture must cross by readback.
+    let presentable = retains[final_index]
+        && final_kind.is_some_and(|kind| {
+            kind != ColourKind::Raw64
+                && device
+                    .format_features(kind.format())
+                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                // An image over the retained cap is destroyed
+                // at commit, so its picture must cross by
+                // readback instead of vanishing.
+                && scenes[final_index].target.as_ref().is_some_and(|target| {
+                        // A raw final's retained image is
+                        // its sample grid, not the picture:
+                        // the resolved readback presents.
+                        !raw_msaa(target)
+                            && kind.readback_size(target.width, target.height)
+                                <= RETAINED_CAP as u64
+                    })
+        });
+    if presentable {
+        let small_writeback = scenes[final_index]
+            .target
+            .as_ref()
+            .is_some_and(|target| {
+                !raw_msaa(target)
+                    && depth_writeback_texels != 0
+                    && ((target.width as u64).saturating_mul(target.height as u64)
+                        <= depth_writeback_texels as u64
+                        || painted_region_small(scenes, target, depth_writeback_texels))
+            });
+        if !small_writeback {
+            readbacks[final_index] = false;
+        }
+    }
+    presentable
+}
+
 impl GxmSceneRenderer {
     /// Skip the passes no side effect makes load-bearing
     /// (see `chain_pass`), as on the wgpu chain, where a

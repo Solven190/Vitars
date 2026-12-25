@@ -107,45 +107,14 @@ impl GxmSceneRenderer {
         // small writeback could name the final target.
         let mut readbacks = chain_readbacks(scenes, depth_writeback_texels);
         let retains = chain_retains(scenes);
-        let final_kind = scenes[final_index]
-            .target
-            .as_ref()
-            .map(ColourKind::of);
-        // A final a depth store superseded does not stand
-        // at commit, so its picture must cross by readback.
-        let presentable = retains[final_index]
-            && final_kind.is_some_and(|kind| {
-                kind != ColourKind::Raw64
-                    && device
-                        .format_features(kind.format())
-                        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
-                    // An image over the retained cap is destroyed
-                    // at commit, so its picture must cross by
-                    // readback instead of vanishing.
-                    && scenes[final_index].target.as_ref().is_some_and(|target| {
-                            // A raw final's retained image is
-                            // its sample grid, not the picture:
-                            // the resolved readback presents.
-                            !raw_msaa(target)
-                                && kind.readback_size(target.width, target.height)
-                                    <= RETAINED_CAP as u64
-                        })
-            });
-        if presentable {
-            let small_writeback = scenes[final_index]
-                .target
-                .as_ref()
-                .is_some_and(|target| {
-                    !raw_msaa(target)
-                        && depth_writeback_texels != 0
-                        && ((target.width as u64).saturating_mul(target.height as u64)
-                            <= depth_writeback_texels as u64
-                            || painted_region_small(scenes, target, depth_writeback_texels))
-                });
-            if !small_writeback {
-                readbacks[final_index] = false;
-            }
-        }
+        let presentable = final_presentable(
+            device,
+            scenes,
+            final_index,
+            &retains,
+            &mut readbacks,
+            depth_writeback_texels,
+        );
         // With `VITARS_SURFACE_STATS=1`, every thirtieth chain carries
         // the surface diagnostic: every pass reads back so the finish
         // can name the first zero surface, and the non-final scenes'
