@@ -471,7 +471,7 @@ use retained_colour::*;
 use retained_targets::*;
 use index_clamp::clamp_indices_into;
 use sample_plan::*;
-use scene_gates::{DepthUnusedGate, ScaleGate};
+use scene_gates::{AdoptColourGate, DepthUnusedGate, DestInputGate, ScaleGate};
 use scene_resources::*;
 use scene_set_infos::*;
 use scene_sets::*;

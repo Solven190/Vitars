@@ -359,29 +359,30 @@ impl GxmSceneRenderer {
         {
             return refuse(IneligibleReason::DepthLoad);
         }
-        // A scene whose destination readers the dual-source
-        // lowering does not take reads the colour attachment
-        // as an input attachment where the shape allows it:
-        // single-sample (a multisampled read keeps its
-        // per-sample copy), a colour kind that blends (raw64
-        // words keep theirs), and a device that binds input
-        // attachments at all. Judged before planning, so
-        // every pipeline in the scene is built against the
-        // pass variant the scene will draw in.
-        let dest_input = depth_only.is_none()
-            && dest_input_enabled()
-            && samples == 1
-            && colour != ColourKind::Raw64
-            && dest_input_format(device, colour)
-            && limits.max_per_stage_descriptor_input_attachments >= 1
-            && limits.max_descriptor_set_input_attachments >= 1
-            && scene.draws.iter().any(|draw| {
-                !skipped(draw)
-                    && draw.gxp.as_ref().is_some_and(|gxp| {
-                        fragment_reads_dest(&gxp.fprog)
-                            && !(device.dual_src_blend() && draw_dual_source(gxp))
-                    })
-            });
+        // Destination readers the dual-source lowering
+        // does not take read the colour attachment as an
+        // input attachment where the gate allows it. The
+        // gate's facts and their tests live in scene_gates.
+        let dest_input = DestInputGate {
+            depth_only: depth_only.is_some(),
+            samples,
+            raw_colour: colour == ColourKind::Raw64,
+            per_stage_input_attachments: limits.max_per_stage_descriptor_input_attachments,
+            set_input_attachments: limits.max_descriptor_set_input_attachments,
+        }
+        .allows(
+            dest_input_enabled,
+            || dest_input_format(device, colour),
+            || {
+                scene.draws.iter().any(|draw| {
+                    !skipped(draw)
+                        && draw.gxp.as_ref().is_some_and(|gxp| {
+                            fragment_reads_dest(&gxp.fprog)
+                                && !(device.dual_src_blend() && draw_dual_source(gxp))
+                        })
+                })
+            },
+        );
         if dest_input {
             note_dest_input();
         }
@@ -454,22 +455,22 @@ impl GxmSceneRenderer {
         )?;
         let uniform_align = (limits.min_uniform_buffer_offset_alignment as usize).max(16);
         // An in-place load renders into the retained image
-        // itself: single-sample, retained again by this
-        // pass, and not also bound as a texture here, which
-        // would be a feedback loop the seed copy hid.
-        // A self window converts out of the attachment,
-        // which an adopted image may not sample from: the
-        // seed copy into the pooled attachment serves it.
-        let adopt_colour = depth_only.is_none()
-            && pass_intent.adopt_colour
-            && scale == 1
-            && !self_window_possible
-            && samples == 1
-            && pass_intent.retain_colour
-            && matches!(&start, ColourStart::LoadGpu(colour)
+        // itself where the gate allows it. The gate's
+        // facts and their tests live in scene_gates.
+        let adopt_colour = AdoptColourGate {
+            depth_only: depth_only.is_some(),
+            requested: pass_intent.adopt_colour,
+            scale,
+            self_window: self_window_possible,
+            samples,
+            retain_colour: pass_intent.retain_colour,
+        }
+        .allows(|| {
+            matches!(&start, ColourStart::LoadGpu(colour)
             if !direct.iter().any(|(_, _, _, bound)| {
                 matches!(bound, SampleBind::Direct(bound) if bound.image == colour.image)
-            }));
+            }))
+        });
         // Depth likewise where the load and the store name
         // the same surface: the attachment is that image.
         let adopt_depth = depth_load.is_some_and(|(key, _, _)| intent.store == Some(key));

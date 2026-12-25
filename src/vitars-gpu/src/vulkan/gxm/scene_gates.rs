@@ -1,13 +1,16 @@
-//! The scene plan's scale and depth gates: whether the
-//! final pass may render at twice the guest extent, and
-//! whether its depth attachment has no reader at all.
-//! Both judgements are pure over the facts planning
-//! already holds, so each denying fact is pinned by a
-//! test instead of resting on a long boolean chain in
-//! the planner. The one fact each gate cannot hold
-//! cheaply - the per-draw scan - stays a closure the
-//! gate calls only where the cheap facts still allow,
-//! exactly where the planner's chain reached it.
+//! The scene plan's gates: whether the final pass may
+//! render at twice the guest extent, whether its depth
+//! attachment has no reader at all, whether destination
+//! reads take the input attachment, and whether the pass
+//! renders into the retained colour image itself. Each
+//! judgement is pure over the facts planning already
+//! holds, so each denying fact is pinned by a test
+//! instead of resting on a long boolean chain in the
+//! planner. The facts a gate cannot hold cheaply - the
+//! per-draw scans, the device format query - stay
+//! closures the gate calls only where the cheap facts
+//! still allow, exactly where the planner's chain
+//! reached them.
 
 /// The depth attachment no reader touches: no stencil
 /// plane (which already covers a named stencil surface,
@@ -89,6 +92,82 @@ impl ScaleGate {
         }
         let (dest_read, window_dependent) = fragment_reads();
         !dest_read && !window_dependent && self.extent_fits && self.seed_blits && !self.seed_decodes
+    }
+}
+
+/// Destination reads through the input attachment
+/// instead of splitting the pass to copy the colour
+/// surface a draw: single-sample (a multisampled read
+/// keeps its per-sample copy), a colour kind that blends
+/// (raw64 words keep theirs), and a device that binds
+/// input attachments at all. Judged before planning, so
+/// every pipeline in the scene is built against the pass
+/// variant the scene will draw in; a wrong fact here
+/// either binds a feedback loop the device cannot serve
+/// or splits every destination reader's pass for nothing.
+pub(super) struct DestInputGate {
+    pub(super) depth_only: bool,
+    pub(super) samples: u32,
+    pub(super) raw_colour: bool,
+    pub(super) per_stage_input_attachments: u32,
+    pub(super) set_input_attachments: u32,
+}
+
+impl DestInputGate {
+    /// `enabled` is the opt-out knob, `format_ok` the
+    /// device format query and `reader` whether any
+    /// rasterising draw reads the destination past the
+    /// dual-source lowering; each runs only where the
+    /// facts before it still allow, in the planner's
+    /// original order, so no query or scan runs where
+    /// the chain short-circuited before it.
+    pub(super) fn allows(
+        self,
+        enabled: impl FnOnce() -> bool,
+        format_ok: impl FnOnce() -> bool,
+        reader: impl FnOnce() -> bool,
+    ) -> bool {
+        !self.depth_only
+            && enabled()
+            && self.samples == 1
+            && !self.raw_colour
+            && format_ok()
+            && self.per_stage_input_attachments >= 1
+            && self.set_input_attachments >= 1
+            && reader()
+    }
+}
+
+/// Rendering into the retained colour image itself
+/// instead of seeding a pooled attachment from it:
+/// single-sample, unscaled, retained again by this
+/// pass, and not also bound as a texture here, which
+/// would be a feedback loop the seed copy hid. A self
+/// window converts out of the attachment, which an
+/// adopted image may not sample from, so it keeps the
+/// seed copy too.
+pub(super) struct AdoptColourGate {
+    pub(super) depth_only: bool,
+    pub(super) requested: bool,
+    pub(super) scale: u32,
+    pub(super) self_window: bool,
+    pub(super) samples: u32,
+    pub(super) retain_colour: bool,
+}
+
+impl AdoptColourGate {
+    /// `load_unbound` answers whether the start loads
+    /// the retained GPU image and no direct bind names
+    /// that image as a texture; it runs only where the
+    /// cheap facts still allow.
+    pub(super) fn allows(self, load_unbound: impl FnOnce() -> bool) -> bool {
+        !self.depth_only
+            && self.requested
+            && self.scale == 1
+            && !self.self_window
+            && self.samples == 1
+            && self.retain_colour
+            && load_unbound()
     }
 }
 
@@ -210,6 +289,115 @@ mod tests {
             },
         ] {
             assert!(!deny.allows(|| (false, false)));
+        }
+    }
+
+    fn dest_gate() -> DestInputGate {
+        DestInputGate {
+            depth_only: false,
+            samples: 1,
+            raw_colour: false,
+            per_stage_input_attachments: 1,
+            set_input_attachments: 1,
+        }
+    }
+
+    #[test]
+    fn dest_input_allows_only_the_servable_shape() {
+        assert!(dest_gate().allows(|| true, || true, || true));
+        // The knob, the format and the reader each deny
+        // whole, and a denial never reaches the next seam.
+        assert!(!dest_gate().allows(
+            || false,
+            || panic!("format query reached"),
+            || panic!("reader scan reached")
+        ));
+        assert!(!dest_gate().allows(|| true, || false, || panic!("reader scan reached")));
+        assert!(!dest_gate().allows(|| true, || true, || false));
+        // A depth-only pass never reads the knob.
+        assert!(!DestInputGate {
+            depth_only: true,
+            ..dest_gate()
+        }
+        .allows(
+            || panic!("knob read reached"),
+            || panic!("format query reached"),
+            || panic!("reader scan reached")
+        ));
+        for deny in [
+            DestInputGate {
+                samples: 4,
+                ..dest_gate()
+            },
+            DestInputGate {
+                raw_colour: true,
+                ..dest_gate()
+            },
+        ] {
+            // Neither shape queries the device format.
+            assert!(!deny.allows(|| true, || panic!("format query reached"), || {
+                panic!("reader scan reached")
+            }));
+        }
+        for deny in [
+            DestInputGate {
+                per_stage_input_attachments: 0,
+                ..dest_gate()
+            },
+            DestInputGate {
+                set_input_attachments: 0,
+                ..dest_gate()
+            },
+        ] {
+            // A device binding no input attachment never
+            // scans the draws for a reader.
+            assert!(!deny.allows(|| true, || true, || panic!("reader scan reached")));
+        }
+    }
+
+    fn adopt_gate() -> AdoptColourGate {
+        AdoptColourGate {
+            depth_only: false,
+            requested: true,
+            scale: 1,
+            self_window: false,
+            samples: 1,
+            retain_colour: true,
+        }
+    }
+
+    #[test]
+    fn adopt_colour_allows_only_the_unbound_load() {
+        assert!(adopt_gate().allows(|| true));
+        assert!(!adopt_gate().allows(|| false));
+        for deny in [
+            AdoptColourGate {
+                depth_only: true,
+                ..adopt_gate()
+            },
+            AdoptColourGate {
+                requested: false,
+                ..adopt_gate()
+            },
+            AdoptColourGate {
+                scale: 2,
+                ..adopt_gate()
+            },
+            AdoptColourGate {
+                self_window: true,
+                ..adopt_gate()
+            },
+            AdoptColourGate {
+                samples: 4,
+                ..adopt_gate()
+            },
+            AdoptColourGate {
+                retain_colour: false,
+                ..adopt_gate()
+            },
+        ] {
+            // A cheap denial never scans the direct binds.
+            assert!(!deny.allows(|| panic!("bind scan reached")));
         }
     }
 }
