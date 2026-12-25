@@ -74,63 +74,8 @@ impl GxmSceneRenderer {
         {
             return Ok(index);
         }
-        let target_bytes = target_bytes(target);
-        let Some(mut shape) = texture_shape(texture, cube_sampler, limits) else {
-            note_texture_refusal(format!(
-                "shape {}x{} faces {} cube_sampler {cube_sampler} format {:#x} texel {:?}",
-                texture.width, texture.height, texture.faces, texture.base_format, texture.texel
-            ));
-            return Err(IneligibleReason::Texture.into());
-        };
-        if !keep_earlier
-            && texture.guest_bytes_unwritten
-            && self.state.retained.images.keys().any(|key| {
-                ranges_overlap(
-                    texture.data_addr,
-                    texture_guest_bytes(texture),
-                    key.0,
-                    surface_bytes(key.3, key.1, key.2, key.4),
-                )
-            })
-        {
-            // A retained surface claims these unwritten bytes
-            // and no substitution served it (the single-scene
-            // path); uploading the snapshot would bind stale
-            // guest bytes over pixels only the GPU holds.
-            note_texture_refusal(format!(
-                "unwritten retained claim addr {:#x} {}x{}",
-                texture.data_addr, texture.width, texture.height
-            ));
-            return Err(IneligibleReason::Texture.into());
-        }
-        if !keep_earlier && own_surface_sample_refused(texture, target.data_addr, target_bytes) {
-            note_texture_refusal(format!(
-                "unwritten {} addr {:#x} {}x{} faces {} format {:#x} row {} texel {:?} target {:#x} depth {:#x} stencil {:#x}",
-                texture.guest_bytes_unwritten,
-                texture.data_addr,
-                texture.width,
-                texture.height,
-                texture.faces,
-                texture.base_format,
-                texture.row_bytes,
-                texture.texel,
-                target.data_addr,
-                scene.depth_addr,
-                scene.stencil_addr
-            ));
-            return Err(IneligibleReason::Texture.into());
-        }
-        if address_mode(texture.addr_mode_u).is_none()
-            || address_mode(texture.addr_mode_v).is_none()
-        {
-            return refuse_detail(
-                IneligibleReason::SamplerState,
-                format!(
-                    "addr modes {} {} format {:#x}",
-                    texture.addr_mode_u, texture.addr_mode_v, texture.base_format
-                ),
-            );
-        }
+        let mut shape =
+            self.plan_texture_shape(scene, target, texture, cube_sampler, limits, keep_earlier)?;
         let (guest_chain, generate_mips) = judge_texture_mips(device, texture, &mut shape);
         let linear = texture_filter_linear(texture, shape.levels)
             && linear_filter_supported(device, shape.format);

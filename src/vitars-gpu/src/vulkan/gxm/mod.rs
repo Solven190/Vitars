@@ -375,6 +375,7 @@ mod texture_dedup_hit;
 mod texture_images;
 mod texture_plan;
 mod texture_shape;
+mod texture_shape_gate;
 mod texture_stage;
 mod texture_upload_record;
 mod vertex_cache;
