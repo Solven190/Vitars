@@ -171,3 +171,222 @@ pub(super) fn substitute_claim_shape(
     }
     Ok((plane_shaped, range, claiming, at_live_base, depth_exact))
 }
+
+/// An earlier claim no standing answer spelled, by
+/// kind and claimer index.
+pub(super) enum EarlierClaim {
+    StandingPlaneShaped(usize),
+    SupersededColour(usize),
+    EarlierPlane(usize, u64),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn substitute_unanswered_claim(
+    tex: &GxmTexture,
+    range: u64,
+    plane_shaped: bool,
+    at_live_base: bool,
+    claiming: Option<usize>,
+    answered: bool,
+    depth_exact: bool,
+    live: &[LiveColour],
+    earlier_planes: &[EarlierPlane],
+    overlaps: &dyn Fn(u32, u64, &TargetSurface) -> bool,
+) -> Option<EarlierClaim> {
+    // Claims no standing answer spelled: a
+    // plane-shaped descriptor a standing
+    // surface prices away from its base, a
+    // superseded colour surface, or an earlier
+    // plane at its priced range. Either refuses
+    // below rather than binding the guest bytes
+    // the earlier render replaced, an exact
+    // depth sample alone excepted. The claim
+    // keeps its kind and claimer's shape for
+    // the refusal's dedup key: folded into one
+    // count, the three read as one refusal and
+    // no log could say which surface to answer.
+    // Kind and claimer by index, formatted
+    // only where the refusal below is taken:
+    // a retained answer may still serve this
+    // binding, and the steady scan allocates
+    // nothing for a claim it never names.
+    if !answered && !depth_exact {
+        if plane_shaped
+            && !at_live_base
+            && let Some(index) = claiming
+        {
+            Some(EarlierClaim::StandingPlaneShaped(index))
+        } else if claiming.is_none()
+            && let Some((index, _)) = live.iter().enumerate().rev().find(|(_, slot)| {
+                !slot.standing && overlaps(tex.data_addr, range, &slot.surface)
+            })
+        {
+            Some(EarlierClaim::SupersededColour(index))
+        } else {
+            earlier_planes.iter().enumerate().find_map(|(at, plane)| {
+                plane
+                    .ranges
+                    .iter()
+                    .find(|&&(addr, bytes)| {
+                        ranges_overlap(tex.data_addr, range, addr, bytes)
+                    })
+                    .map(|&(_, bytes)| EarlierClaim::EarlierPlane(at, bytes))
+            })
+        }
+    } else {
+        None
+    }
+}
+
+/// Name an unanswered claim whole for the refusal log:
+/// its kind and claimer in the dedup key, every claimer
+/// in the record, formatted only where the refusal is
+/// taken.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn note_unanswered_claim(
+    tex: &GxmTexture,
+    range: u64,
+    plane_shaped: bool,
+    at_live_base: bool,
+    claiming: Option<usize>,
+    standing: &[usize],
+    live: &[LiveColour],
+    earlier_planes: &[EarlierPlane],
+    overlaps: &dyn Fn(u32, u64, &TargetSurface) -> bool,
+    claim: EarlierClaim,
+) {
+    let (kind, claimer_shape) = match claim
+    {
+        EarlierClaim::StandingPlaneShaped(index) => (
+            "standing-plane-shaped",
+            surface_shape_key(&live[index].surface),
+        ),
+        EarlierClaim::SupersededColour(index) => {
+            ("superseded-colour", surface_shape_key(&live[index].surface))
+        }
+        EarlierClaim::EarlierPlane(at, bytes) => {
+            let plane = &earlier_planes[at];
+            (
+                "earlier-plane",
+                format!(
+                    "{}x{} scale {}x{} range-bytes {}",
+                    plane.width, plane.height, plane.scale_x, plane.scale_y,
+                    bytes
+                ),
+            )
+        }
+    };
+    note_texture_refusal_keyed(
+        format!(
+            "earlier claim inexact kind {} tex [{}] claimer [{}] standing {} live {} planes {}",
+            kind,
+            texture_shape_key(tex),
+            claimer_shape,
+            standing.len(),
+            live.len(),
+            earlier_planes.len()
+        ),
+        || {
+            // Every claimer, not only
+            // the kind the key names:
+            // a descriptor two claims
+            // cross refuses for both,
+            // and answering one alone
+            // would leave the other.
+            let standing_claim = if plane_shaped && !at_live_base {
+                claiming.map_or_else(
+                    || "none".to_string(),
+                    |index| {
+                        let surface = live[index].surface;
+                        format!(
+                            "[{} delta {}]",
+                            surface_detail(&surface),
+                            i64::from(tex.data_addr)
+                                - i64::from(surface.addr)
+                        )
+                    },
+                )
+            } else {
+                "none".to_string()
+            };
+            let superseded: Vec<String> = live
+                .iter()
+                .filter(|slot| {
+                    !slot.standing
+                        && overlaps(
+                            tex.data_addr,
+                            range,
+                            &slot.surface,
+                        )
+                })
+                .take(4)
+                .map(|slot| {
+                    format!(
+                        "[{} delta {}]",
+                        surface_detail(&slot.surface),
+                        i64::from(tex.data_addr)
+                            - i64::from(slot.surface.addr)
+                    )
+                })
+                .collect();
+            let superseded_total = live
+                .iter()
+                .filter(|slot| {
+                    !slot.standing
+                        && overlaps(
+                            tex.data_addr,
+                            range,
+                            &slot.surface,
+                        )
+                })
+                .count();
+            let mut planes: Vec<String> = Vec::new();
+            let mut planes_total = 0usize;
+            for plane in earlier_planes {
+                for &(addr, bytes) in &plane.ranges {
+                    if !ranges_overlap(
+                        tex.data_addr,
+                        range,
+                        addr,
+                        bytes,
+                    ) {
+                        continue;
+                    }
+                    planes_total += 1;
+                    if planes.len() < 4 {
+                        planes.push(format!(
+                            "[range {:#x}+{} delta {} depth {:#x} stencil {:#x} colour {:#x} {}x{} scale {}x{}]",
+                            addr,
+                            bytes,
+                            i64::from(tex.data_addr)
+                                - i64::from(addr),
+                            plane.depth_addr,
+                            plane.stencil_addr,
+                            plane.colour_addr,
+                            plane.width,
+                            plane.height,
+                            plane.scale_x,
+                            plane.scale_y
+                        ));
+                    }
+                }
+            }
+            format!(
+                "earlier claim inexact kind {} tex {:#x} {}x{} format {:#x} swizzle {:#x} row {} unwritten {} standing-plane-shaped {} superseded-colour {} [{}] earlier-plane {} [{}]",
+                kind,
+                tex.data_addr,
+                tex.width,
+                tex.height,
+                tex.base_format,
+                tex.swizzle,
+                tex.row_bytes,
+                tex.guest_bytes_unwritten,
+                standing_claim,
+                superseded_total,
+                superseded.join(" "),
+                planes_total,
+                planes.join(" ")
+            )
+        },
+    );
+}
