@@ -116,6 +116,85 @@ pub(super) struct DrawStateScene {
     pub(super) limits: [u32; 7],
 }
 
+/// The judged facts one scene's draw-state half
+/// assembles from: the planned scene's own shape,
+/// the render pass pipelines plan against, the
+/// guest depth mapping before its bits are taken,
+/// and the device answers planning read once. A
+/// wrong arm here is a wrong cache hit whole - a
+/// state spelled under another scene's extent,
+/// depth mapping or limits answering for this one -
+/// so the derivations live beside the key they
+/// spell, not in the planner's tail.
+pub(super) struct DrawStateSceneFacts {
+    pub(super) colour: ColourKind,
+    pub(super) samples: u32,
+    pub(super) depth_only: bool,
+    pub(super) dest_input: bool,
+    pub(super) depth_format: vk::Format,
+    pub(super) render_pass: vk::RenderPass,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) scale: u32,
+    pub(super) depth_min: f32,
+    pub(super) depth_scale: f32,
+    pub(super) colour_features: vk::FormatFeatureFlags,
+    pub(super) dual_src_blend: bool,
+    pub(super) depth_clamp: bool,
+    pub(super) shader_float16: bool,
+    pub(super) sample_rate_shading: bool,
+    pub(super) limits: vk::PhysicalDeviceLimits,
+}
+
+impl DrawStateScene {
+    /// Assemble the scene half from its judged
+    /// facts. `alpha_single_target` answers whether
+    /// the guest target is a single-channel alpha
+    /// surface; it is asked only for the byte colour
+    /// kind that can spell one, exactly as the
+    /// planner asked it. The limits array keeps the
+    /// order the pre-pipeline gates read it in:
+    /// vertex attributes, per-stage samplers,
+    /// per-stage sampled images, descriptor-set
+    /// samplers, descriptor-set sampled images,
+    /// per-stage uniform buffers, descriptor-set
+    /// uniform buffers.
+    pub(super) fn assemble(
+        facts: DrawStateSceneFacts,
+        alpha_single_target: impl FnOnce() -> bool,
+    ) -> Self {
+        use ash::vk::Handle as _;
+        Self {
+            colour: facts.colour,
+            alpha_single: facts.colour == ColourKind::Unorm8 && alpha_single_target(),
+            samples: facts.samples,
+            depth_only: facts.depth_only,
+            dest_input: facts.dest_input,
+            depth_format: facts.depth_format,
+            render_pass: facts.render_pass.as_raw(),
+            width: facts.width,
+            height: facts.height,
+            scale: facts.scale,
+            depth_min_bits: facts.depth_min.to_bits(),
+            depth_scale_bits: facts.depth_scale.to_bits(),
+            colour_features: facts.colour_features.as_raw(),
+            dual_src_blend: facts.dual_src_blend,
+            depth_clamp: facts.depth_clamp,
+            shader_float16: facts.shader_float16,
+            sample_rate_shading: facts.sample_rate_shading,
+            limits: [
+                facts.limits.max_vertex_input_attributes,
+                facts.limits.max_per_stage_descriptor_samplers,
+                facts.limits.max_per_stage_descriptor_sampled_images,
+                facts.limits.max_descriptor_set_samplers,
+                facts.limits.max_descriptor_set_sampled_images,
+                facts.limits.max_per_stage_descriptor_uniform_buffers,
+                facts.limits.max_descriptor_set_uniform_buffers,
+            ],
+        }
+    }
+}
+
 /// One draw's state as `plan_draw` reads it before and
 /// through pipeline selection, whole: the program and
 /// attribute allocations by identity (the entry pins
@@ -548,5 +627,93 @@ impl DrawStateCache {
         let hash = entry.key.index_hash();
         self.index.entry(hash).or_default().push(self.entries.len());
         self.entries.push(entry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ash::vk::Handle as _;
+
+    fn facts() -> DrawStateSceneFacts {
+        let mut limits = vk::PhysicalDeviceLimits::default();
+        limits.max_vertex_input_attributes = 11;
+        limits.max_per_stage_descriptor_samplers = 22;
+        limits.max_per_stage_descriptor_sampled_images = 33;
+        limits.max_descriptor_set_samplers = 44;
+        limits.max_descriptor_set_sampled_images = 55;
+        limits.max_per_stage_descriptor_uniform_buffers = 66;
+        limits.max_descriptor_set_uniform_buffers = 77;
+        DrawStateSceneFacts {
+            colour: ColourKind::Unorm8,
+            samples: 4,
+            depth_only: true,
+            dest_input: true,
+            depth_format: vk::Format::D24_UNORM_S8_UINT,
+            render_pass: vk::RenderPass::from_raw(0x1234),
+            width: 1920,
+            height: 1088,
+            scale: 2,
+            depth_min: -0.0,
+            depth_scale: f32::from_bits(0x7fc0_0001),
+            colour_features: vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT,
+            dual_src_blend: true,
+            depth_clamp: true,
+            shader_float16: true,
+            sample_rate_shading: true,
+            limits,
+        }
+    }
+
+    #[test]
+    fn assembly_spells_every_fact_and_derivation() {
+        let scene = DrawStateScene::assemble(facts(), || true);
+        assert_eq!(scene.colour, ColourKind::Unorm8);
+        assert!(scene.alpha_single);
+        assert_eq!(scene.samples, 4);
+        assert!(scene.depth_only && scene.dest_input);
+        assert_eq!(scene.depth_format, vk::Format::D24_UNORM_S8_UINT);
+        assert_eq!(scene.render_pass, 0x1234);
+        assert_eq!((scene.width, scene.height, scene.scale), (1920, 1088, 2));
+        // The depth mapping crosses as bits whole:
+        // a signed zero and a NaN payload spell
+        // different viewports and must not compare
+        // equal to their neighbours.
+        assert_eq!(scene.depth_min_bits, (-0.0f32).to_bits());
+        assert_eq!(scene.depth_scale_bits, 0x7fc0_0001);
+        assert_eq!(
+            scene.colour_features,
+            (vk::FormatFeatureFlags::SAMPLED_IMAGE
+                | vk::FormatFeatureFlags::COLOR_ATTACHMENT)
+                .as_raw()
+        );
+        assert!(
+            scene.dual_src_blend
+                && scene.depth_clamp
+                && scene.shader_float16
+                && scene.sample_rate_shading
+        );
+        // Each limit lands in the slot its gate
+        // reads, in order, none shifted.
+        assert_eq!(scene.limits, [11, 22, 33, 44, 55, 66, 77]);
+    }
+
+    #[test]
+    fn assembly_asks_alpha_single_only_for_byte_colour() {
+        // The byte kind follows the target's answer.
+        assert!(!DrawStateScene::assemble(facts(), || false).alpha_single);
+        // Every other kind spells no alpha-single
+        // surface and never asks: a gamma, float or
+        // raw target answering true would blend its
+        // alpha channel as the single stored one.
+        for colour in [ColourKind::Srgb8, ColourKind::Float16, ColourKind::Raw64] {
+            let mut facts = facts();
+            facts.colour = colour;
+            let scene = DrawStateScene::assemble(facts, || {
+                panic!("alpha-single asked for {colour:?}")
+            });
+            assert!(!scene.alpha_single);
+        }
     }
 }

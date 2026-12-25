@@ -544,37 +544,34 @@ impl GxmSceneRenderer {
         // key, judged once: a repeated draw state in
         // this scene then skips the link, layout and
         // pipeline selection its first spelling ran.
-        let state_scene = DrawStateScene {
-            colour: planned.colour,
-            alpha_single: scene
-                .target
-                .as_ref()
-                .is_some_and(|target| planned.colour.alpha_single(target)),
-            samples: planned.samples,
-            depth_only: planned.depth_only,
-            dest_input: planned.dest_input,
-            depth_format,
-            render_pass: render_pass.as_raw(),
-            width: planned.width,
-            height: planned.height,
-            scale: planned.scale,
-            depth_min_bits: scene.depth_min.to_bits(),
-            depth_scale_bits: scene.depth_scale.to_bits(),
-            colour_features: device.format_features(planned.colour.format()).as_raw(),
-            dual_src_blend: device.dual_src_blend(),
-            depth_clamp: device.depth_clamp(),
-            shader_float16: device.shader_float16(),
-            sample_rate_shading: device.sample_rate_shading(),
-            limits: [
-                limits.max_vertex_input_attributes,
-                limits.max_per_stage_descriptor_samplers,
-                limits.max_per_stage_descriptor_sampled_images,
-                limits.max_descriptor_set_samplers,
-                limits.max_descriptor_set_sampled_images,
-                limits.max_per_stage_descriptor_uniform_buffers,
-                limits.max_descriptor_set_uniform_buffers,
-            ],
-        };
+        // The assembly and its derivations live in
+        // draw_state, beside the key they spell.
+        let state_scene = DrawStateScene::assemble(
+            DrawStateSceneFacts {
+                colour: planned.colour,
+                samples: planned.samples,
+                depth_only: planned.depth_only,
+                dest_input: planned.dest_input,
+                depth_format,
+                render_pass,
+                width: planned.width,
+                height: planned.height,
+                scale: planned.scale,
+                depth_min: scene.depth_min,
+                depth_scale: scene.depth_scale,
+                colour_features: device.format_features(planned.colour.format()),
+                dual_src_blend: device.dual_src_blend(),
+                depth_clamp: device.depth_clamp(),
+                shader_float16: device.shader_float16(),
+                sample_rate_shading: device.sample_rate_shading(),
+                limits,
+            },
+            || {
+                scene.target.as_ref().is_some_and(|target| {
+                    crate::gpu_state::alpha_single_color_format(target.format)
+                })
+            },
+        );
         // Held across scenes and frames: the states this
         // scene repeats from the last frame answer whole
         // instead of re-running the link, layout and
