@@ -1138,10 +1138,14 @@ fn guest_state_tables_map_exactly() {
     assert_eq!(compare_op(7), vk::CompareOp::ALWAYS);
     assert_eq!(stencil_op(2), vk::StencilOp::REPLACE);
     assert_eq!(stencil_op(6), vk::StencilOp::INCREMENT_AND_WRAP);
-    assert_eq!(blend_factor(10), Some(vk::BlendFactor::SRC_ALPHA_SATURATE));
-    assert_eq!(blend_factor(11), None);
     assert_eq!(
-        blend_component(0, 11, 11),
+        blend_factor(10, false),
+        Some(vk::BlendFactor::SRC_ALPHA_SATURATE)
+    );
+    assert_eq!(blend_factor(11, false), None);
+    assert_eq!(blend_factor(11, true), Some(vk::BlendFactor::ONE));
+    assert_eq!(
+        blend_component(0, 11, 11, false),
         Some((
             vk::BlendFactor::ONE,
             vk::BlendFactor::ZERO,
@@ -1149,10 +1153,10 @@ fn guest_state_tables_map_exactly() {
         ))
     );
     assert_eq!(
-        blend_component(4, 11, 11),
+        blend_component(4, 11, 11, false),
         Some((vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendOp::MIN))
     );
-    assert_eq!(blend_component(6, 1, 1), None);
+    assert_eq!(blend_component(6, 1, 1, false), None);
     // Alpha is the low colour-mask bit.
     assert_eq!(colour_write_mask(0x1, true), vk::ColorComponentFlags::A);
     assert_eq!(
@@ -1188,9 +1192,10 @@ fn guest_state_tables_map_exactly() {
     // fragment-disabled, it is never evaluated; plain, it
     // still refuses. The colour equation alone is unused
     // on an alpha-single target and under an alpha-only
-    // mask, the alpha equation under an RGB-only mask;
-    // alpha-single still refuses factor 11 in the alpha
-    // equation it blends its channel by.
+    // mask, the alpha equation under an RGB-only mask.
+    // Factor 11 in the alpha equation alone spells one
+    // exact, alpha-single included; only the colour
+    // equation refuses it.
     let factor11 = [15, 1, 1, 11, 11, 11, 11];
     let spellable = |state, fragment, raw64, single, dual, dest| {
         guest_blend_state_spellable(state, fragment, raw64, single, dual, dest)
@@ -1216,7 +1221,15 @@ fn guest_state_tables_map_exactly() {
         false,
         false
     ));
-    assert!(!spellable(factor11, true, false, true, false, false));
+    assert!(spellable(factor11, true, false, true, false, false));
+    assert!(spellable(
+        [15, 1, 1, 1, 0, 11, 11],
+        true,
+        false,
+        false,
+        false,
+        false
+    ));
     assert!(spellable(
         [0xe, 1, 1, 4, 5, 11, 11],
         true,

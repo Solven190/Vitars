@@ -76,9 +76,15 @@ pub(super) fn stencil_op(code: u32) -> vk::StencilOp {
 }
 
 /// One guest blend factor as a Vulkan blend factor, or `None` where
-/// there is no exact spelling: factor 11 (`DST_ALPHA_SATURATE`) is
-/// approximated on the wgpu path and refused here rather than copied.
-pub(super) fn blend_factor(code: u8) -> Option<vk::BlendFactor> {
+/// there is no exact spelling: factor 11 (`DST_ALPHA_SATURATE`) in
+/// the colour equation is approximated on the wgpu path and refused
+/// here rather than copied. In the alpha equation a saturate
+/// factor's alpha component is one, so factor 11 spells `ONE`
+/// exact there, as factor 10 already does on alpha-single targets.
+pub(super) fn blend_factor(code: u8, alpha: bool) -> Option<vk::BlendFactor> {
+    if alpha && code == 11 {
+        return Some(vk::BlendFactor::ONE);
+    }
     Some(match code {
         0 => vk::BlendFactor::ZERO,
         1 => vk::BlendFactor::ONE,
@@ -102,6 +108,7 @@ pub(super) fn blend_component(
     func: u8,
     src: u8,
     dst: u8,
+    alpha: bool,
 ) -> Option<(vk::BlendFactor, vk::BlendFactor, vk::BlendOp)> {
     if func == 0 {
         return Some((
@@ -123,7 +130,7 @@ pub(super) fn blend_component(
     } else {
         (src, dst)
     };
-    Some((blend_factor(src)?, blend_factor(dst)?, op))
+    Some((blend_factor(src, alpha)?, blend_factor(dst, alpha)?, op))
 }
 
 /// The guest colour write mask: bit 0 alpha, 1 red, 2 green, 3 blue.
@@ -217,9 +224,9 @@ pub(super) fn guest_blend_state_spellable(
         dual_source,
         dest_blend,
     );
-    (!colour_used || blend_component(blend_state[1], blend_state[3], blend_state[4]).is_some())
+    (!colour_used || blend_component(blend_state[1], blend_state[3], blend_state[4], false).is_some())
         && (!alpha_used
-            || blend_component(blend_state[2], blend_state[5], blend_state[6]).is_some())
+            || blend_component(blend_state[2], blend_state[5], blend_state[6], true).is_some())
 }
 
 /// The guest cull mode as Vulkan cull flags, against

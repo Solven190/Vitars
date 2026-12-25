@@ -5742,6 +5742,51 @@ fn the_host_draws_unused_factor11_blend_state() {
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
 }
 
+/// Factor 11 (`DST_ALPHA_SATURATE`) in the alpha
+/// equation alone: a saturate factor's alpha component
+/// is one, so the alpha equation spells it `ONE` exact
+/// and the scene stays on direct Vulkan in either
+/// factor position. The colour equation keeps refusing
+/// it by name. Hosts without Vulkan skip.
+#[test]
+fn the_host_blends_alpha_equation_factor11_as_one() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 1.0, 0.0];
+
+    // Source position: alpha takes the drawn alpha whole.
+    let mut src = draw([0.0, 1.0, 0.0, 0.5]);
+    src.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 1, 0, 11, 0];
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![src]), clear)
+            .expect("alpha factor11 source scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 255, 0, 128]));
+
+    // Destination position: alpha takes the clear alpha
+    // whole, which is zero here.
+    let mut dst = draw([0.0, 1.0, 0.0, 0.5]);
+    dst.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 1, 0, 0, 11];
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![dst]), clear)
+            .expect("alpha factor11 destination scene"),
+    );
+    assert!(pixels.chunks_exact(4).all(|t| t == [0, 255, 0, 0]));
+
+    // Colour equation: still no exact spelling.
+    let mut colour = draw([0.0, 1.0, 0.0, 0.5]);
+    colour.gxp.as_mut().expect("gxp").blend_state = [15, 1, 1, 11, 0, 1, 0];
+    assert!(matches!(
+        renderer
+            .draw_scene(&device, &scene(vec![colour]), clear)
+            .expect("colour factor11 scene"),
+        GxmSceneOutcome::Ineligible(IneligibleReason::BlendState)
+    ));
+}
+
 /// `SRC_ALPHA_SATURATE` in the alpha equation of an
 /// alpha-single target: the factor's alpha component is
 /// one, so the stored channel takes the term whole. The

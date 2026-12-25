@@ -280,9 +280,9 @@ impl PipelineKey {
     /// code, blend mask bits past the four channels,
     /// blend equations no written channel blends
     /// with, replace and min/max factors included,
-    /// and the alpha-single alpha factors creation
-    /// respells (destination alpha as the stored
-    /// channel, saturate as one).
+    /// and the alpha factors creation respells
+    /// (saturate as one, and on alpha-single
+    /// destination alpha as the stored channel).
     /// The draw-state key keeps the raw spelling
     /// whole: its entry carries the per-draw stencil
     /// references and geometry lists this key drops.
@@ -356,19 +356,21 @@ impl PipelineKey {
                 self.blend_state[5],
                 self.blend_state[6],
             );
-            // Alpha-single creation respells these alpha
-            // factors (see the pipeline blend): spell
-            // them as creation reads them.
-            let alpha = if self.alpha_single {
+            // Creation respells these alpha factors (see
+            // the pipeline blend): a saturate factor's
+            // alpha component is one on every target, and
+            // alpha-single reads destination alpha as the
+            // stored channel. Spell them as creation
+            // reads them.
+            let alpha = {
                 let respell = |f: u8| match f {
-                    8 => 6,
-                    9 => 7,
-                    10 => 1,
+                    8 if self.alpha_single => 6,
+                    9 if self.alpha_single => 7,
+                    10 | 11 if self.alpha_single => 1,
+                    11 => 1,
                     other => other,
                 };
                 (alpha.0, respell(alpha.1), respell(alpha.2))
-            } else {
-                alpha
             };
             self.blend_state = [
                 self.blend_state[0], colour.0, alpha.0, colour.1, colour.2, alpha.1, alpha.2,

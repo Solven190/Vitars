@@ -325,8 +325,12 @@ pub(super) fn report_two_sided_stencil_masks_differ(s: &[u32; 14]) {
 /// Map a `SceGxmBlendFactor` to its wgpu equivalent. The enum order is the vitasdk
 /// `gxm.h` one; `SRC_ALPHA_SATURATE` has a wgpu counterpart and `DST_ALPHA_SATURATE`
 /// (which wgpu has no factor for) is reported and treated as `One` rather than silently
-/// becoming something else.
-pub(super) fn gxm_blend_factor(f: u8) -> wgpu::BlendFactor {
+/// becoming something else. In the alpha equation a saturate factor's alpha
+/// component is one, so factor 11 is `One` exact there and not reported.
+pub(super) fn gxm_blend_factor(f: u8, alpha: bool) -> wgpu::BlendFactor {
+    if alpha && f == 11 {
+        return wgpu::BlendFactor::One;
+    }
     use wgpu::BlendFactor as F;
     match f {
         0 => F::Zero,
@@ -349,7 +353,7 @@ pub(super) fn gxm_blend_factor(f: u8) -> wgpu::BlendFactor {
 
 /// Map a `SceGxmBlendFunc` pair (func, src, dst) to a wgpu blend component. `NONE`
 /// replaces this component and `MIN`/`MAX` ignore the factors, exactly as the hardware does.
-pub(super) fn gxm_blend_component(func: u8, src: u8, dst: u8) -> wgpu::BlendComponent {
+pub(super) fn gxm_blend_component(func: u8, src: u8, dst: u8, alpha: bool) -> wgpu::BlendComponent {
     use wgpu::BlendOperation as O;
     if func == 0 {
         return wgpu::BlendComponent {
@@ -368,8 +372,8 @@ pub(super) fn gxm_blend_component(func: u8, src: u8, dst: u8) -> wgpu::BlendComp
     // MIN and MAX take the operands unscaled.
     let (src, dst) = if matches!(func, 4 | 5) { (1, 1) } else { (src, dst) };
     wgpu::BlendComponent {
-        src_factor: gxm_blend_factor(src),
-        dst_factor: gxm_blend_factor(dst),
+        src_factor: gxm_blend_factor(src, alpha),
+        dst_factor: gxm_blend_factor(dst, alpha),
         operation,
     }
 }
@@ -382,8 +386,8 @@ pub(super) fn gxm_blend_state(b: [u8; 7]) -> Option<wgpu::BlendState> {
         return Some(wgpu::BlendState::REPLACE);
     }
     Some(wgpu::BlendState {
-        color: gxm_blend_component(color_func, color_src, color_dst),
-        alpha: gxm_blend_component(alpha_func, alpha_src, alpha_dst),
+        color: gxm_blend_component(color_func, color_src, color_dst, false),
+        alpha: gxm_blend_component(alpha_func, alpha_src, alpha_dst, true),
     })
 }
 

@@ -420,13 +420,13 @@ impl GxmSceneRenderer {
             );
             let replace = (vk::BlendFactor::ONE, vk::BlendFactor::ZERO, vk::BlendOp::ADD);
             let (cs, cd, co) = if colour_used {
-                blend_component(color_func, color_src, color_dst)
+                blend_component(color_func, color_src, color_dst, false)
                     .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?
             } else {
                 replace
             };
             let (asrc, adst, ao) = if alpha_used {
-                blend_component(alpha_func, alpha_src, alpha_dst)
+                blend_component(alpha_func, alpha_src, alpha_dst, true)
                     .ok_or_else(|| refuse_err(IneligibleReason::BlendState))?
             } else {
                 replace
