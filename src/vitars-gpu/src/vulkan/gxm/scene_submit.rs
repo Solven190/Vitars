@@ -231,7 +231,7 @@ impl GxmSceneRenderer {
             set_spares,
             set_plan,
             set_plan_time,
-            alloc_update_time: alloc_update_time,
+            alloc_update_time,
             arena_write_time,
             record_started,
             readback_size,
