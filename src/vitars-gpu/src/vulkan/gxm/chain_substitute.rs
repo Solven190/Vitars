@@ -598,30 +598,6 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         continue;
                     }
                 }
-                if let Some((bytes, claimed_flag)) = overlay_memo
-                    .get(&overlay_key(false, tex))
-                    .map(|bytes| (bytes, true))
-                    .or_else(|| {
-                        overlay_memo
-                            .get(&overlay_key(true, tex))
-                            .map(|bytes| (bytes, false))
-                    })
-                {
-                    count_claimed!(claimed_flag, true);
-                    clone_needed = true;
-                    action_memo.insert(
-                        action_key,
-                        MemoAction::Cpu(bytes.clone(), claimed_flag),
-                    );
-                    direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
-                    actions.push((
-                        draw_index,
-                        vertex,
-                        binding_index,
-                        SubstituteAction::Cpu(bytes.clone()),
-                    ));
-                    continue;
-                }
                 // The live surfaces overlay in pass order: a
                 // later pass overwrites its tight rows and
                 // the earlier bytes remain elsewhere, so a
