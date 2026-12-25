@@ -48,140 +48,31 @@ impl GxmSceneRenderer {
         // registers in its store at submission, before any
         // later pass plans against it.
         unsafe {
-            // One depth-stencil layout transition, both aspects
-            // of the named format.
-            let depth_barrier = |src_stage: vk::PipelineStageFlags,
-                                 dst_stage: vk::PipelineStageFlags,
-                                 src_access: vk::AccessFlags,
-                                 dst_access: vk::AccessFlags,
-                                 old_layout: vk::ImageLayout,
-                                 new_layout: vk::ImageLayout,
-                                 image: vk::Image,
-                                 aspect: vk::ImageAspectFlags| {
-                // A retained depth surface was written by the
-                // fragment tests, not by a transfer: name that
-                // write, and both shader stages as readers, so
-                // the dependency chain never narrows to a
-                // transfer scope a tiler may not flush from.
-                let (src_stage, src_access) =
-                    if src_access.contains(vk::AccessFlags::TRANSFER_READ)
-                        || src_access.contains(vk::AccessFlags::TRANSFER_WRITE)
-                    {
-                        (
-                            src_stage
-                                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                            src_access
-                                | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                        )
-                    } else {
-                        (src_stage, src_access)
-                    };
-                let dst_stage = if dst_access.contains(vk::AccessFlags::SHADER_READ) {
-                    dst_stage
-                        | vk::PipelineStageFlags::VERTEX_SHADER
-                        | vk::PipelineStageFlags::FRAGMENT_SHADER
-                } else {
-                    dst_stage
-                };
-                d.cmd_pipeline_barrier(
-                    command,
-                    src_stage,
-                    dst_stage,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &[vk::ImageMemoryBarrier::default()
-                        .src_access_mask(src_access)
-                        .dst_access_mask(dst_access)
-                        .old_layout(old_layout)
-                        .new_layout(new_layout)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(image)
-                        .subresource_range(vk::ImageSubresourceRange {
-                            aspect_mask: aspect,
-                            base_mip_level: 0,
-                            level_count: 1,
-                            base_array_layer: 0,
-                            layer_count: 1,
-                        })],
-                );
+            let depth_barrier = |src_stage,
+                                 dst_stage,
+                                 src_access,
+                                 dst_access,
+                                 old_layout,
+                                 new_layout,
+                                 image,
+                                 aspect| {
+                record_depth_barrier(
+                    d, command, src_stage, dst_stage, src_access, dst_access, old_layout,
+                    new_layout, image, aspect,
+                )
             };
-            // One colour layout transition, for retained
-            // images resting in transfer-source layout.
-            let colour_barrier = |src_stage: vk::PipelineStageFlags,
-                                  dst_stage: vk::PipelineStageFlags,
-                                  src_access: vk::AccessFlags,
-                                  dst_access: vk::AccessFlags,
-                                  old_layout: vk::ImageLayout,
-                                  new_layout: vk::ImageLayout,
-                                  image: vk::Image| {
-                    // A retained colour surface was written as
-                    // an attachment, not by a transfer: name
-                    // that write wherever a later consumer
-                    // leaves the resting transfer layout, and
-                    // name both shader stages wherever the
-                    // consumer samples. A chain narrowed to
-                    // transfer scopes alone left fullscreen
-                    // passes sampling zero on the tiler while
-                    // transfer readback held the picture.
-                    let (src_stage, src_access) =
-                        if src_access.contains(vk::AccessFlags::TRANSFER_READ) {
-                            (
-                                src_stage
-                                    | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                                src_access
-                                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                            )
-                        } else {
-                            (src_stage, src_access)
-                        };
-                    let (dst_stage, dst_access) =
-                        if dst_access.contains(vk::AccessFlags::SHADER_READ) {
-                            (
-                                dst_stage
-                                    | vk::PipelineStageFlags::VERTEX_SHADER
-                                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                                dst_access,
-                            )
-                        } else if src_access
-                            .contains(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                            && dst_access.contains(vk::AccessFlags::TRANSFER_READ)
-                        {
-                            (
-                                dst_stage
-                                    | vk::PipelineStageFlags::VERTEX_SHADER
-                                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                                dst_access | vk::AccessFlags::SHADER_READ,
-                            )
-                        } else {
-                            (dst_stage, dst_access)
-                        };
-                    d.cmd_pipeline_barrier(
-                        command,
-                        src_stage,
-                        dst_stage,
-                        vk::DependencyFlags::empty(),
-                        &[],
-                        &[],
-                        &[vk::ImageMemoryBarrier::default()
-                            .src_access_mask(src_access)
-                            .dst_access_mask(dst_access)
-                            .old_layout(old_layout)
-                            .new_layout(new_layout)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                            .image(image)
-                            .subresource_range(vk::ImageSubresourceRange {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                base_mip_level: 0,
-                                level_count: 1,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })],
-                    );
-                };
+            let colour_barrier = |src_stage,
+                                  dst_stage,
+                                  src_access,
+                                  dst_access,
+                                  old_layout,
+                                  new_layout,
+                                  image| {
+                record_colour_barrier(
+                    d, command, src_stage, dst_stage, src_access, dst_access, old_layout,
+                    new_layout, image,
+                )
+            };
             // Colour conversions first, as depth conversions
             // below: the retained surface is read from its
             // resting transfer-source layout and restored
@@ -190,17 +81,7 @@ impl GxmSceneRenderer {
             // converted image is made shader-readable for
             // the pass, vertex samplers included.
             let memory_barrier = |src_stage, dst_stage, src_access, dst_access| {
-                d.cmd_pipeline_barrier(
-                    command,
-                    src_stage,
-                    dst_stage,
-                    vk::DependencyFlags::empty(),
-                    &[vk::MemoryBarrier::default()
-                        .src_access_mask(src_access)
-                        .dst_access_mask(dst_access)],
-                    &[],
-                    &[],
-                );
+                record_memory_barrier(d, command, src_stage, dst_stage, src_access, dst_access)
             };
             record_window_fills(d, command, planned, res);
             // Surfaces' tight rows landed in the scratch
