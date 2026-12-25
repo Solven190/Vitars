@@ -460,6 +460,7 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
 }
 
 mod alpha_fix_record;
+mod chain_commit;
 mod chain_deferral;
 mod chain_draw;
 mod chain_entry;
