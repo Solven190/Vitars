@@ -277,6 +277,7 @@ mod depth_store;
 mod depth_ranges;
 mod depth_writeback;
 mod depth_store_record;
+mod descriptor_grouping;
 mod descriptor_sets;
 mod dest_input;
 mod direct_plan;
@@ -410,6 +411,7 @@ use depth_ranges::*;
 use depth_writeback::*;
 #[cfg(test)]
 use depth_plan::sampled_counts_carry;
+use descriptor_grouping::*;
 use descriptor_sets::*;
 use dest_input::*;
 use driver_cache::*;
