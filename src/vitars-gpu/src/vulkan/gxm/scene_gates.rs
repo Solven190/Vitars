@@ -7,13 +7,15 @@
 //! attachment, which format features that attachment
 //! must carry, whether a raw multisample pass expands
 //! or seeds its stored grid, whether a sampled
-//! depth surface is retained for the chain, and
-//! whether a depth hand-off can transfer at all. Each
-//! judgement is pure over the facts planning already
-//! holds, so each denying fact is pinned by a test
-//! instead of resting on a long boolean chain in the
-//! planner. The facts a gate cannot hold cheaply - the
-//! per-draw scans, the device format query - stay
+//! depth surface is retained for the chain, whether a
+//! depth hand-off can transfer at all, and whether the
+//! framebuffer sample counts carry a multisample
+//! guest count. Each judgement is pure over the facts
+//! planning already holds, so each denying fact is
+//! pinned by a test instead of resting on a long
+//! boolean chain in the planner. The facts a gate
+//! cannot hold cheaply - the per-draw scans, the
+//! device format query - stay
 //! closures the gate calls only where the cheap facts
 //! still allow, exactly where the planner's chain
 //! reached them.
@@ -374,6 +376,47 @@ impl DepthHandoffGate {
             && !features.contains(
                 vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST,
             )
+    }
+}
+
+/// A multisample pass renders its colour attachment
+/// and its resolve at the guest count, so that count
+/// must be one the colour format attaches at and one
+/// every framebuffer attachment kind carries: colour
+/// and depth always, stencil only where the depth
+/// format has a stencil plane to attach. A wrong fact
+/// here either creates attachments at a count the
+/// device never promised - a validation failure or a
+/// wrong picture - or refuses a scene the device
+/// could serve exact. A single-sample pass asks none
+/// of it: one sample is the count every attachment
+/// already spells.
+pub(super) struct MsaaFramebufferGate {
+    pub(super) samples: u32,
+    pub(super) sample_flag: vk::SampleCountFlags,
+    pub(super) framebuffer_colour: vk::SampleCountFlags,
+    pub(super) framebuffer_depth: vk::SampleCountFlags,
+    pub(super) framebuffer_stencil: vk::SampleCountFlags,
+    pub(super) has_stencil: bool,
+}
+
+impl MsaaFramebufferGate {
+    /// `colour_counts` answers the sample counts the
+    /// device attaches the colour format at, or `None`
+    /// where it cannot attach it at all; it runs only
+    /// at a multisample count, before the framebuffer
+    /// limits are judged, as the planner ordered it.
+    pub(super) fn refuses(
+        self,
+        colour_counts: impl FnOnce() -> Option<vk::SampleCountFlags>,
+    ) -> bool {
+        if self.samples <= 1 {
+            return false;
+        }
+        !colour_counts().is_some_and(|counts| counts.contains(self.sample_flag))
+            || !self.framebuffer_colour.contains(self.sample_flag)
+            || !self.framebuffer_depth.contains(self.sample_flag)
+            || (self.has_stencil && !self.framebuffer_stencil.contains(self.sample_flag))
     }
 }
 
@@ -866,5 +909,91 @@ mod tests {
         assert!(!single.refuses_msaa_transfer(|| panic!("sample count query reached")));
         assert!(single.refuses_transfer_features(F::TRANSFER_SRC));
         assert!(!single.refuses_transfer_features(F::TRANSFER_SRC | F::TRANSFER_DST));
+    }
+
+    fn framebuffer_gate() -> MsaaFramebufferGate {
+        use vk::SampleCountFlags as S;
+        MsaaFramebufferGate {
+            samples: 4,
+            sample_flag: S::TYPE_4,
+            framebuffer_colour: S::TYPE_1 | S::TYPE_2 | S::TYPE_4,
+            framebuffer_depth: S::TYPE_1 | S::TYPE_2 | S::TYPE_4,
+            framebuffer_stencil: S::TYPE_1 | S::TYPE_2 | S::TYPE_4,
+            has_stencil: true,
+        }
+    }
+
+    #[test]
+    fn msaa_framebuffer_refuses_only_a_count_it_cannot_attach() {
+        use vk::SampleCountFlags as S;
+        // The guest count alone, or among others, serves
+        // every attachment kind.
+        assert!(!framebuffer_gate().refuses(|| Some(S::TYPE_4)));
+        assert!(!framebuffer_gate().refuses(|| Some(S::TYPE_1 | S::TYPE_2 | S::TYPE_4)));
+        // A colour format the device cannot attach at
+        // all, or only at another count, refuses whole:
+        // the count is exact, never at-least.
+        assert!(framebuffer_gate().refuses(|| None));
+        assert!(framebuffer_gate().refuses(|| Some(S::empty())));
+        assert!(framebuffer_gate().refuses(|| Some(S::TYPE_1 | S::TYPE_2)));
+        // Each framebuffer limit missing the count
+        // refuses on its own, stencil included where
+        // the depth format carries a stencil plane.
+        for deny in [
+            MsaaFramebufferGate {
+                framebuffer_colour: S::TYPE_1 | S::TYPE_2,
+                ..framebuffer_gate()
+            },
+            MsaaFramebufferGate {
+                framebuffer_depth: S::TYPE_1 | S::TYPE_2,
+                ..framebuffer_gate()
+            },
+            MsaaFramebufferGate {
+                framebuffer_stencil: S::TYPE_1 | S::TYPE_2,
+                ..framebuffer_gate()
+            },
+        ] {
+            // The colour query still runs first, as the
+            // planner ordered it, even where a limit
+            // already denies the count.
+            let queried = std::cell::Cell::new(false);
+            assert!(deny.refuses(|| {
+                queried.set(true);
+                Some(S::TYPE_4)
+            }));
+            assert!(queried.get());
+        }
+        // No stencil plane, no stencil limit to carry:
+        // the same missing stencil count serves.
+        assert!(!MsaaFramebufferGate {
+            framebuffer_stencil: S::TYPE_1 | S::TYPE_2,
+            has_stencil: false,
+            ..framebuffer_gate()
+        }
+        .refuses(|| Some(S::TYPE_4)));
+        // A two-sample guest count is its own flag, not
+        // served by a four-sample promise.
+        let two = || MsaaFramebufferGate {
+            samples: 2,
+            sample_flag: S::TYPE_2,
+            framebuffer_colour: S::TYPE_2,
+            framebuffer_depth: S::TYPE_2,
+            framebuffer_stencil: S::TYPE_2,
+            ..framebuffer_gate()
+        };
+        assert!(!two().refuses(|| Some(S::TYPE_2)));
+        assert!(two().refuses(|| Some(S::TYPE_4)));
+        // A single-sample pass asks none of it and never
+        // queries the colour format, whatever the
+        // limits carry.
+        assert!(!MsaaFramebufferGate {
+            samples: 1,
+            sample_flag: S::TYPE_1,
+            framebuffer_colour: S::empty(),
+            framebuffer_depth: S::empty(),
+            framebuffer_stencil: S::empty(),
+            ..framebuffer_gate()
+        }
+        .refuses(|| panic!("sample count query reached")));
     }
 }

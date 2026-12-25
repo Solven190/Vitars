@@ -138,28 +138,25 @@ impl GxmSceneRenderer {
                 IneligibleReason::ResourceLimit
             })
         })?;
-        if samples > 1 {
-            // The colour attachment and its resolve, at the
-            // guest's count: the format's own sample counts and
-            // the framebuffer limits must both carry it.
-            let colour_counts = device.image_sample_counts(
+        // The colour attachment and its resolve, at the
+        // guest's count: the format's own sample counts and
+        // the framebuffer limits must both carry it. The
+        // gate's facts and their tests live in scene_gates.
+        let framebuffer_gate = MsaaFramebufferGate {
+            samples,
+            sample_flag: sample_flags(samples),
+            framebuffer_colour: limits.framebuffer_color_sample_counts,
+            framebuffer_depth: limits.framebuffer_depth_sample_counts,
+            framebuffer_stencil: limits.framebuffer_stencil_sample_counts,
+            has_stencil: has_stencil(depth_format),
+        };
+        if framebuffer_gate.refuses(|| {
+            device.image_sample_counts(
                 ColourKind::of(target).format(),
                 vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            );
-            if !colour_counts.is_some_and(|counts| counts.contains(sample_flags(samples)))
-                || !limits
-                    .framebuffer_color_sample_counts
-                    .contains(sample_flags(samples))
-                || !limits
-                    .framebuffer_depth_sample_counts
-                    .contains(sample_flags(samples))
-                || (has_stencil(depth_format)
-                    && !limits
-                        .framebuffer_stencil_sample_counts
-                        .contains(sample_flags(samples)))
-            {
-                return refuse(IneligibleReason::TargetMsaa);
-            }
+            )
+        }) {
+            return refuse(IneligibleReason::TargetMsaa);
         }
         // The colour target itself must attach and read back - and
         // take the seeding copy when composing - and the sampled
