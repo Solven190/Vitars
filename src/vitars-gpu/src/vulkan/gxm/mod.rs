@@ -594,7 +594,7 @@ use convert_record::*;
 use colour_convert::colour_convert_wgsl;
 #[cfg(test)]
 use guest_decode::guest_decode_wgsl;
-use depth_plan::depth_sampleable;
+use depth_plan::{depth_sampleable, scene_depth_format};
 use depth_readback::*;
 use depth_store::*;
 #[cfg(test)]
