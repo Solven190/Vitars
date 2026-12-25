@@ -341,8 +341,20 @@ const WIDEN_HALF_WGSL: &str = "fn widen_half(h: u32) -> u32 {\n\
 /// group keep the writer beneath. A part's groups are
 /// disjoint, and the recording barriers order
 /// overlapping parts in pass order, so the latest
-/// writer wins whole.
+/// writer wins whole. The guest texel width and the
+/// grouping it spells are functions of the surface
+/// base the spec already keys on, so both bake into
+/// the spelling: the group count a thread divides by
+/// and the loop bound it counts to are constants,
+/// where the pushed width made that division a
+/// software sequence a thread.
 pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
+    let guest_bpp = guest_bytes_per_pixel(spec.surface_base).unwrap_or(4) as u32;
+    let group = match guest_bpp {
+        1 => 4,
+        2 => 2,
+        _ => 1,
+    };
     let convert = ColourConvertSpec {
         surface_base: spec.surface_base,
         colour_selector: spec.colour_selector,
@@ -409,16 +421,14 @@ pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
     };
     format!(
         "struct Push {{ shift: u32, pitch_bytes: u32, width: u32, rows: u32, \
-             guest_bpp: u32, pad: u32 }}\n\
+             pad_bpp: u32, pad: u32 }}\n\
          var<immediate> push: Push;\n\
          @group(0) @binding(0) var<storage, read_write> scratch: array<atomic<u32>>;\n\
          @group(0) @binding(1) var src_tex: texture_2d<{src_type}>;\n\
          {helpers}\
          @compute @workgroup_size(64) fn cs(\
              @builtin(global_invocation_id) id: vec3<u32>) {{\n\
-             var group = 1u;\n\
-             if (push.guest_bpp == 1u) {{ group = 4u; }}\n\
-             else if (push.guest_bpp == 2u) {{ group = 2u; }}\n\
+             let group = {group}u;\n\
              let groups = (push.width + group - 1u) / group;\n\
              if (id.x >= groups || id.y >= push.rows) {{ return; }}\n\
              let x0 = id.x * group;\n\
@@ -431,9 +441,9 @@ pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
                  {texel}\
                  word |= (g0 | (g1 << 8u) | (g2 << 16u) | (g3 << 24u)) \
                      << (count * 8u);\n\
-                 count += push.guest_bpp;\n\
+                 count += {guest_bpp}u;\n\
              }}\n\
-             let at = push.shift + y * push.pitch_bytes + x0 * push.guest_bpp;\n\
+             let at = push.shift + y * push.pitch_bytes + x0 * {guest_bpp}u;\n\
              var done = 0u;\n\
              while (done < count) {{\n\
                  let byte_at = at + done;\n\

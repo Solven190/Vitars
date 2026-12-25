@@ -2444,3 +2444,39 @@ fn aux_shaders_splice_only_the_helpers_they_call() {
     assert!(!encode.contains("fn se5_word"), "encode carries se5_word:\n{encode}");
     assert!(!encode.contains("fn ten_bit_value"), "encode carries ten_bit_value:\n{encode}");
 }
+
+/// The encode spelling bakes its guest texel width and
+/// grouping from the surface base the spec already
+/// keys on: a runtime division by the pushed group
+/// count is a software sequence a thread, and the
+/// grouping loop bound rides the same pushed value,
+/// where the width is a function of the spelling
+/// alone.
+#[test]
+fn guest_encode_bakes_texel_width_and_grouping() {
+    for (surface_base, group, bpp) in [
+        (0x8080_0000, 4, 1),
+        (0x3000_0000, 2, 2),
+        (0x1000_0000, 1, 3),
+        (0x0000_0000, 1, 4),
+    ] {
+        let encode = guest_encode_wgsl(GuestEncodeSpec {
+            surface_base,
+            colour_selector: 0,
+            float_source: false,
+            raw_halves: false,
+        });
+        assert!(
+            !encode.contains("push.guest_bpp"),
+            "encode reads pushed texel width:\n{encode}"
+        );
+        assert!(
+            encode.contains(&format!("let group = {group}u;")),
+            "encode grouping not baked:\n{encode}"
+        );
+        assert!(
+            encode.contains(&format!("count += {bpp}u;")),
+            "encode texel width not baked:\n{encode}"
+        );
+    }
+}
