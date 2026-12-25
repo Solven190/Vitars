@@ -582,44 +582,26 @@ impl GxmSceneRenderer {
             device.handle().handle().as_raw(),
             vitars_shader::emission_epoch(),
         );
-        let mut drawn = DrawnRects::default();
-        let mut planned_result = Ok(());
-        for (draw_index, draw) in scene.draws.iter().enumerate() {
-            if skipped(draw) {
-                continue;
-            }
-            match self.plan_draw(
+        // The draw loop and its order live in
+        // draw_loop, beside the draw it plans.
+        let planned_result = self.plan_scene_draws(
+            DrawLoopFacts {
                 device,
                 scene,
                 target,
-                draw,
-                draw_index,
-                &direct_index,
+                direct: &direct_index,
                 anisotropy,
                 depth_format,
                 render_pass,
                 uniform_align,
-                &limits,
-                &mut planned,
-                &mut dedup,
-                &drawn,
+                limits: &limits,
                 state_scene,
-                &mut draw_state,
                 window_fills,
-            ) {
-                Ok(Some(planned_draw)) => {
-                    planned.draws.push(planned_draw);
-                    drawn.push_draw(draw, target.width, target.height);
-                }
-                // No whole primitive: the draw paints
-                // nothing and marks no drawn rect.
-                Ok(None) => {}
-                Err(error) => {
-                    planned_result = Err(error);
-                    break;
-                }
-            }
-        }
+            },
+            &mut planned,
+            &mut dedup,
+            &mut draw_state,
+        );
         // The entries spelled before a refusal are whole
         // successes and stand for the next scene either
         // way; only the scene's plan is refused.
