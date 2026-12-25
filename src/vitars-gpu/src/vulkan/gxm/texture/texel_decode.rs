@@ -36,6 +36,7 @@ pub(in super::super) fn decode_texel(base_format: u32, sel: u32, seam: TexelSeam
     }
 }
 
+#[inline]
 pub(in super::super) fn decode_rgba8(base_format: u32, sel: u32, guest: &[u8]) -> [u8; 4] {
     let byte = |i: usize| guest.get(i).copied().unwrap_or(0);
     let word16 = |i: usize| u16::from_le_bytes([byte(i * 2), byte(i * 2 + 1)]);
@@ -58,34 +59,37 @@ pub(in super::super) fn decode_rgba8(base_format: u32, sel: u32, guest: &[u8]) -
                 [b0, b1, b2, 255]
             }
         }
-        // Two 16-bit lanes: U16U16 / S16S16 / F16F16.
+        // Two 16-bit lanes: U16U16 / S16S16 / F16F16,
+        // their lanes reduced to the byte on the bits.
         0x0f..=0x11 => {
             let lane = |i: usize| {
                 let raw = word16(i);
-                let v = match base_format {
-                    0x0f => raw as f32 / 65535.0,
-                    0x10 => ((raw as i16) as f32 / 32767.0).max(0.0),
-                    _ => half_to_f32(raw),
-                };
-                clamp_byte(v)
+                match base_format {
+                    0x0f => unorm16_to_u8(raw),
+                    0x10 => snorm16_to_u8(raw),
+                    _ => vitars_platform::gpu::half_lane_to_byte(raw),
+                }
             };
             swizzle2(lane(0), lane(1), sel)
         }
-        // Single 32-bit lane: F32 / F32M / U32 / S32.
+        // Single 32-bit lane: F32 / F32M / U32 / S32,
+        // its lane reduced to the byte on the bits;
+        // F32M clears its flag sign first.
         0x12 | 0x13 | 0x17 | 0x18 => {
             let raw = word32(0);
-            let v = match base_format {
-                0x12 => f32::from_bits(raw),
-                0x13 => f32::from_bits(raw).abs(),
-                0x17 => raw as f32 / u32::MAX as f32,
-                _ => ((raw as i32) as f32 / i32::MAX as f32).max(0.0),
+            let lane = match base_format {
+                0x12 => vitars_platform::gpu::f32_lane_to_byte(raw),
+                0x13 => vitars_platform::gpu::f32_lane_to_byte(raw & 0x7fff_ffff),
+                0x17 => vitars_platform::gpu::unorm32_to_byte(raw),
+                _ => vitars_platform::gpu::snorm32_to_byte(raw),
             };
-            swizzle1(clamp_byte(v), sel)
+            swizzle1(lane, sel)
         }
-        // X8U24: stencil byte over 24-bit depth.
+        // X8U24: stencil byte over 24-bit depth, the
+        // depth reduced to the byte on the bits.
         0x15 => {
             let raw = word32(0);
-            let d = ((raw & 0x00ff_ffff) as f32 / 16_777_215.0 * 255.0).round() as u8;
+            let d = vitars_platform::gpu::unorm24_to_byte(raw & 0x00ff_ffff);
             let s = (raw >> 24) as u8;
             if sel == 1 {
                 [d, s, 0, 255]
@@ -93,11 +97,12 @@ pub(in super::super) fn decode_rgba8(base_format: u32, sel: u32, guest: &[u8]) -
                 [s, d, 0, 255]
             }
         }
-        // U2U10U10U10.
+        // U2U10U10U10, its lanes tabled to the byte and
+        // the 2-bit alpha by its four bytes.
         0x0e => {
             let w = word32(0);
-            let ten = |sh: u32| ((((w >> sh) & 0x3ff) as f32 / 1023.0) * 255.0).round() as u8;
-            let a = (((w >> 30) & 0x3) as f32 / 3.0 * 255.0).round() as u8;
+            let ten = |sh: u32| vitars_platform::gpu::unorm10_to_byte(w >> sh);
+            let a = [0, 85, 170, 255][((w >> 30) & 0x3) as usize];
             if sel == 1 {
                 [ten(20), ten(10), ten(0), a]
             } else {
@@ -200,12 +205,11 @@ pub(in super::super) fn decode_rgba8(base_format: u32, sel: u32, guest: &[u8]) -
         0x1e | 0x1f => {
             let lane = |i: usize| {
                 let raw = word32(i);
-                let v = if base_format == 0x1e {
-                    f32::from_bits(raw)
+                if base_format == 0x1e {
+                    vitars_platform::gpu::f32_lane_to_byte(raw)
                 } else {
-                    raw as f32 / u32::MAX as f32
-                };
-                clamp_byte(v)
+                    vitars_platform::gpu::unorm32_to_byte(raw)
+                }
             };
             swizzle2(lane(0), lane(1), sel)
         }

@@ -3093,12 +3093,11 @@ pub(super) fn decode_uncompressed_at(t: &BoundTexture, off: usize) -> [u8; 4] {
         0x0f..=0x11 => {
             let lane = |i: usize| -> u8 {
                 let raw = u16::from_le_bytes([byte(i * 2), byte(i * 2 + 1)]);
-                let v = match t.base_format {
-                    0x0f => raw as f32 / 65535.0,
-                    0x10 => ((raw as i16) as f32 / 32767.0).max(0.0),
-                    _ => half_to_f32(raw),
-                };
-                (v.clamp(0.0, 1.0) * 255.0).round() as u8
+                match t.base_format {
+                    0x0f => unorm16_to_u8(raw),
+                    0x10 => snorm16_to_u8(raw),
+                    _ => vitars_platform::gpu::half_lane_to_byte(raw),
+                }
             };
             swizzle2(lane(0), lane(1), swizzle)
         }
@@ -3107,19 +3106,19 @@ pub(super) fn decode_uncompressed_at(t: &BoundTexture, off: usize) -> [u8; 4] {
         // read wants, so it decodes as the absolute value.
         0x12 | 0x13 | 0x17 | 0x18 => {
             let raw = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
-            let v = match t.base_format {
-                0x12 => f32::from_bits(raw),
-                0x13 => f32::from_bits(raw).abs(),
-                0x17 => raw as f32 / u32::MAX as f32,
-                _ => ((raw as i32) as f32 / i32::MAX as f32).max(0.0),
+            let lane = match t.base_format {
+                0x12 => vitars_platform::gpu::f32_lane_to_byte(raw),
+                0x13 => vitars_platform::gpu::f32_lane_to_byte(raw & 0x7fff_ffff),
+                0x17 => vitars_platform::gpu::unorm32_to_byte(raw),
+                _ => vitars_platform::gpu::snorm32_to_byte(raw),
             };
-            swizzle1((v.clamp(0.0, 1.0) * 255.0).round() as u8, swizzle)
+            swizzle1(lane, swizzle)
         }
         // X8U24: an 8-bit stencil byte over a 24-bit unsigned depth. SWIZZLE2 names the two
         // (SD / DS); the depth is the value a colour read means, normalized over 24 bits.
         0x15 => {
             let raw = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
-            let d = ((raw & 0x00ff_ffff) as f32 / 16_777_215.0 * 255.0).round() as u8;
+            let d = vitars_platform::gpu::unorm24_to_byte(raw & 0x00ff_ffff);
             let s = (raw >> 24) as u8;
             match swizzle {
                 1 => [d, s, 0, 255], // DS
@@ -3130,8 +3129,8 @@ pub(super) fn decode_uncompressed_at(t: &BoundTexture, off: usize) -> [u8; 4] {
         // 2-bit lane in the alpha role (as U1U5U5U5 does with its 1-bit lane).
         0x0e => {
             let w = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
-            let ten = |sh: u32| ((((w >> sh) & 0x3ff) as f32 / 1023.0) * 255.0).round() as u8;
-            let a = (((w >> 30) & 0x3) as f32 / 3.0 * 255.0).round() as u8;
+            let ten = |sh: u32| vitars_platform::gpu::unorm10_to_byte(w >> sh);
+            let a = [0, 85, 170, 255][((w >> 30) & 0x3) as usize];
             match swizzle {
                 1 => [ten(20), ten(10), ten(0), a], // ARGB
                 _ => [ten(0), ten(10), ten(20), a], // ABGR
@@ -3245,11 +3244,10 @@ pub(super) fn decode_uncompressed_at(t: &BoundTexture, off: usize) -> [u8; 4] {
                     byte(i * 4 + 2),
                     byte(i * 4 + 3),
                 ]);
-                let v = match t.base_format {
-                    0x1e => f32::from_bits(raw),
-                    _ => raw as f32 / u32::MAX as f32,
-                };
-                (v.clamp(0.0, 1.0) * 255.0).round() as u8
+                match t.base_format {
+                    0x1e => vitars_platform::gpu::f32_lane_to_byte(raw),
+                    _ => vitars_platform::gpu::unorm32_to_byte(raw),
+                }
             };
             swizzle2(lane(0), lane(1), swizzle)
         }
@@ -3391,11 +3389,7 @@ pub(super) fn unorm16_to_u8(raw: u16) -> u8 {
 /// and the positive half divides by 32767. Pinned by the same test, over all 65,536 inputs.
 #[inline]
 pub(super) fn snorm16_to_u8(raw: u16) -> u8 {
-    let v = raw as i16;
-    if v <= 0 {
-        return 0;
-    }
-    ((v as u32 * 255 + 16383) / 32767) as u8
+    (((raw as i16).max(0) as u32 * 255 + 16383) / 32767) as u8
 }
 
 /// Route a single-channel (U8/S8) texel to straight RGBA per its GXM `SWIZZLE1`

@@ -82,11 +82,7 @@ pub(in super::super) fn unorm16_to_u8(raw: u16) -> u8 {
 }
 
 pub(in super::super) fn snorm16_to_u8(raw: u16) -> u8 {
-    let v = raw as i16;
-    if v <= 0 {
-        return 0;
-    }
-    ((v as u32 * 255 + 16383) / 32767) as u8
+    (((raw as i16).max(0) as u32 * 255 + 16383) / 32767) as u8
 }
 
 /// Route one lane to RGBA per SWIZZLE1, naming its
@@ -1413,6 +1409,307 @@ mod tests {
                 "bench snorm8 {name} decode 1440x408: median {:.3}ms",
                 times[rounds / 2].as_secs_f64() * 1000.0
             );
+        }
+    }
+
+    /// The byte-seam arms past the packed-float
+    /// spellings - U16U16, the single 32-bit lanes,
+    /// X8U24, U2U10U10U10 and F32F32/U32U32 - decode
+    /// bit for bit as the float spellings did: every
+    /// 16-bit lane value in both positions, structured
+    /// 32-bit values at every byte midpoint and
+    /// exponent boundary, every 10-bit lane in every
+    /// position, selector shapes and short guests
+    /// included. The lane helpers sweep whole in the
+    /// platform oracle beside them.
+    #[test]
+    fn byte_seam_arms_match_float_decode() {
+        let clamp_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        for base_format in [0x0f, 0x10, 0x11] {
+            for sel in [0, 1, 5] {
+                for raw in 0..=u16::MAX {
+                    let lanes = [raw, raw ^ 0xa5a5];
+                    let guest: Vec<u8> =
+                        lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+                    let byte = |lane: u16| {
+                        clamp_byte(match base_format {
+                            0x0f => lane as f32 / 65535.0,
+                            0x10 => ((lane as i16) as f32 / 32767.0).max(0.0),
+                            _ => vitars_platform::gpu::half_to_f32(lane),
+                        })
+                    };
+                    let (r, g) = (byte(lanes[0]), byte(lanes[1]));
+                    let want = match sel {
+                        1 => [r, g, 0, 0],
+                        5 => [g, r, 0, 0],
+                        _ => [r, g, 0, 255],
+                    };
+                    assert_eq!(
+                        decode_rgba8(base_format, sel, &guest),
+                        want,
+                        "base {base_format:#04x} sel {sel} raw {raw:#06x}"
+                    );
+                }
+            }
+        }
+        let mut values: Vec<u32> = vec![0, 1, u32::MAX, 0x8000_0000, 0x7f80_0000, 0x7fc0_0000];
+        for k in 0..255u64 {
+            let mid = ((2 * k + 1) as f32 / 510.0).to_bits();
+            for d in -2i64..=2 {
+                values.push((mid as i64 + d) as u32);
+            }
+            for scale in [31u32, 32] {
+                let centre = (2 * k + 1) * (1u64 << scale) / 510;
+                for d in -2i64..=2 {
+                    values.push((centre as i64 + d) as u32);
+                }
+            }
+        }
+        for exp in 0..256u32 {
+            for mant in [0, 1, 0x40_0000, 0x7f_ffff] {
+                for sign in [0, 0x8000_0000] {
+                    values.push(sign | (exp << 23) | mant);
+                }
+            }
+        }
+        let mut state = 0x2545_f491u32;
+        for _ in 0..50_000 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            values.push(state);
+        }
+        let lane32 = |base_format: u32, raw: u32| {
+            clamp_byte(match base_format {
+                0x12 | 0x1e => f32::from_bits(raw),
+                0x13 => f32::from_bits(raw).abs(),
+                0x17 | 0x1f => raw as f32 / u32::MAX as f32,
+                _ => ((raw as i32) as f32 / i32::MAX as f32).max(0.0),
+            })
+        };
+        for base_format in [0x12, 0x13, 0x17, 0x18] {
+            for sel in [0, 3, 6] {
+                for &raw in &values {
+                    let r = lane32(base_format, raw);
+                    let want = match sel {
+                        3 => [r, r, r, r],
+                        6 => [0, 0, 0, r],
+                        _ => [r, 0, 0, 255],
+                    };
+                    assert_eq!(
+                        decode_rgba8(base_format, sel, &raw.to_le_bytes()),
+                        want,
+                        "base {base_format:#04x} sel {sel} raw {raw:#010x}"
+                    );
+                }
+            }
+        }
+        for base_format in [0x1e, 0x1f] {
+            for sel in [0, 1, 5] {
+                for &raw in &values {
+                    let lanes = [raw, raw ^ 0xa5a5_a5a5];
+                    let guest: Vec<u8> =
+                        lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+                    let (r, g) = (lane32(base_format, lanes[0]), lane32(base_format, lanes[1]));
+                    let want = match sel {
+                        1 => [r, g, 0, 0],
+                        5 => [g, r, 0, 0],
+                        _ => [r, g, 0, 255],
+                    };
+                    assert_eq!(
+                        decode_rgba8(base_format, sel, &guest),
+                        want,
+                        "base {base_format:#04x} sel {sel} raw {raw:#010x}"
+                    );
+                }
+            }
+        }
+        for sel in [0, 1, 2] {
+            let mut depths: Vec<u32> = (0..1 << 24).step_by(9973).collect();
+            for k in 0..255u32 {
+                let centre = (2 * k + 1) * 65_793 / 2;
+                for d in -2i64..=2 {
+                    depths.push((centre as i64 + d) as u32);
+                }
+            }
+            for depth in depths {
+                for stencil in [0u32, 1, 0xa5, 0xff] {
+                    let word = stencil << 24 | depth;
+                    let d = (depth as f32 / 16_777_215.0 * 255.0).round() as u8;
+                    let want = if sel == 1 {
+                        [d, stencil as u8, 0, 255]
+                    } else {
+                        [stencil as u8, d, 0, 255]
+                    };
+                    assert_eq!(
+                        decode_rgba8(0x15, sel, &word.to_le_bytes()),
+                        want,
+                        "x8u24 sel {sel} word {word:#010x}"
+                    );
+                }
+            }
+            for lane in 0..1024u32 {
+                for alpha in 0..4u32 {
+                    for word in [
+                        alpha << 30 | lane,
+                        alpha << 30 | lane << 10,
+                        alpha << 30 | lane << 20,
+                        alpha << 30 | lane | lane << 10 | lane << 20,
+                    ] {
+                        let ten = |sh: u32| {
+                            (((word >> sh) & 0x3ff) as f32 / 1023.0 * 255.0).round() as u8
+                        };
+                        let a = ((word >> 30) as f32 / 3.0 * 255.0).round() as u8;
+                        let want = if sel == 1 {
+                            [ten(20), ten(10), ten(0), a]
+                        } else {
+                            [ten(0), ten(10), ten(20), a]
+                        };
+                        assert_eq!(
+                            decode_rgba8(0x0e, sel, &word.to_le_bytes()),
+                            want,
+                            "u2u10 sel {sel} word {word:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+        for base_format in [0x0f, 0x10, 0x11, 0x12, 0x13, 0x17, 0x18, 0x15, 0x0e, 0x1e, 0x1f] {
+            let size = descriptor_bytes(base_format).expect("sized");
+            for sel in 0..=7 {
+                for len in 0..size {
+                    let guest = [0xffu8, 0x7f, 0xc0, 0x01, 0x80, 0x3c, 0xa5, 0x5a];
+                    let mut padded = [0u8; 8];
+                    padded[..len].copy_from_slice(&guest[..len]);
+                    assert_eq!(
+                        decode_rgba8(base_format, sel, &guest[..len]),
+                        decode_rgba8(base_format, sel, &padded[..size]),
+                        "base {base_format:#04x} sel {sel} len {len}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Synthetic bench: the byte-seam arms past the
+    /// packed-float spellings decoded at the overlay
+    /// reconstruction shapes, the float lanes a texel
+    /// against the byte decode, median a round.
+    /// Ignored: run explicitly, in the profile named.
+    #[test]
+    #[ignore = "bench: run explicitly with --ignored"]
+    fn bench_byte_seam_decode_shapes() {
+        for (width, height) in [(720usize, 408usize), (960, 544), (360, 204), (64, 64)] {
+            let count = width * height;
+            for base_format in [0x0f, 0x17, 0x15, 0x0e, 0x1e, 0x1f] {
+                let size = descriptor_bytes(base_format).expect("sized");
+                let words: Vec<u32> = (0..count * size / 4)
+                    .map(|i| {
+                        let x = (i as u32).wrapping_mul(2_654_435_761) >> 8;
+                        if base_format == 0x1e {
+                            ((118 + x % 9) << 23) | (x & 0x7f_ffff)
+                        } else {
+                            x
+                        }
+                    })
+                    .collect();
+                let guest: Vec<u8> =
+                    words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                let bench = |name: &str, mut run: Box<dyn FnMut() -> u64>| {
+                    for _ in 0..3 {
+                        std::hint::black_box(run());
+                    }
+                    let mut times = Vec::new();
+                    for _ in 0..31 {
+                        let started = std::time::Instant::now();
+                        std::hint::black_box(run());
+                        times.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    times.sort_by(f64::total_cmp);
+                    eprintln!(
+                        "bench byte seam {width}x{height} base {base_format:#04x} {name}: median {:.3}ms",
+                        times[15]
+                    );
+                };
+                let float_guest = guest.clone();
+                bench(
+                    "decode f32",
+                    Box::new(move || {
+                        let clamp_byte =
+                            |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u64;
+                        float_guest
+                            .chunks_exact(size)
+                            .map(|texel| {
+                                let word32 = |i: usize| {
+                                    u32::from_le_bytes([
+                                        texel[i * 4],
+                                        texel[i * 4 + 1],
+                                        texel[i * 4 + 2],
+                                        texel[i * 4 + 3],
+                                    ])
+                                };
+                                match base_format {
+                                    0x0f => {
+                                        let lane = |i: usize| {
+                                            clamp_byte(
+                                                u16::from_le_bytes([
+                                                    texel[i * 2],
+                                                    texel[i * 2 + 1],
+                                                ]) as f32
+                                                    / 65535.0,
+                                            )
+                                        };
+                                        lane(0) + lane(1) + 255
+                                    }
+                                    0x17 => {
+                                        clamp_byte(word32(0) as f32 / u32::MAX as f32) + 255
+                                    }
+                                    0x15 => {
+                                        let raw = word32(0);
+                                        ((raw & 0x00ff_ffff) as f32 / 16_777_215.0 * 255.0)
+                                            .round() as u64
+                                            + u64::from(raw >> 24)
+                                            + 255
+                                    }
+                                    0x0e => {
+                                        let w = word32(0);
+                                        let ten = |sh: u32| {
+                                            (((w >> sh) & 0x3ff) as f32 / 1023.0 * 255.0)
+                                                .round() as u64
+                                        };
+                                        ten(0) + ten(10) + ten(20)
+                                            + ((w >> 30) as f32 / 3.0 * 255.0).round() as u64
+                                    }
+                                    0x1e => {
+                                        clamp_byte(f32::from_bits(word32(0)))
+                                            + clamp_byte(f32::from_bits(word32(1)))
+                                            + 255
+                                    }
+                                    _ => {
+                                        clamp_byte(word32(0) as f32 / u32::MAX as f32)
+                                            + clamp_byte(word32(1) as f32 / u32::MAX as f32)
+                                            + 255
+                                    }
+                                }
+                            })
+                            .sum()
+                    }),
+                );
+                bench(
+                    "decode bits",
+                    Box::new(move || {
+                        guest
+                            .chunks_exact(size)
+                            .map(|texel| {
+                                decode_rgba8(base_format, 0, texel)
+                                    .iter()
+                                    .map(|byte| u64::from(*byte))
+                                    .sum::<u64>()
+                            })
+                            .sum()
+                    }),
+                );
+            }
         }
     }
 }

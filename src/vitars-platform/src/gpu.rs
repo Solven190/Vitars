@@ -420,6 +420,200 @@ const SMALL_FLOAT6_BYTE: [u8; 2048] = {
     table
 };
 
+/// One half lane as the byte a sample reads: its value
+/// clamped to [0, 1], scaled by 255, rounded half up,
+/// beside [`small_float_lane_to_byte`]. The widened
+/// value and its product are exact in f32 whole, so
+/// the clamp it replaces landed on this scaling: the
+/// significand scaled by 255 at the lane's own shift,
+/// the exponent clamped at one so a lane past it
+/// saturates, and the mask naming the spellings that
+/// read zero - every negative lane and every NaN,
+/// infinity reading 255. A subnormal lane's spelling
+/// here lands on zero, as its value does. Widening
+/// through f32 priced every texel a byte seam or the
+/// software decoder read of an F16F16 surface.
+#[inline]
+pub fn half_lane_to_byte(h: u16) -> u8 {
+    let exp = u32::from((h >> 10) & 0x1f);
+    let mant = u32::from(h & 0x3ff);
+    let shift = 25 - exp.min(15);
+    let byte = (((1024 + mant) * 255 + (1 << (shift - 1))) >> shift).min(255);
+    let valid = u32::from(h <= 0x7c00).wrapping_neg();
+    (byte & valid) as u8
+}
+
+/// `t` scaled by 2^`e`, rounded to the 24-bit
+/// significand an f32 product lands on, then to the
+/// byte, half up: the slow spelling the byte lanes
+/// below take only where that intermediate rounding
+/// can cross a byte midpoint.
+fn scaled_product_to_byte(t: u64, e: i32) -> u8 {
+    let mut t = t;
+    let mut e = e;
+    let bits = 64 - t.leading_zeros();
+    if bits > 24 {
+        let shift = bits - 24;
+        let dropped = t & ((1 << shift) - 1);
+        let half = 1 << (shift - 1);
+        t >>= shift;
+        if dropped > half || (dropped == half && t & 1 == 1) {
+            t += 1;
+        }
+        e += shift as i32;
+    }
+    if e >= 0 {
+        return (t << e) as u8;
+    }
+    let shift = (-e) as u32;
+    if shift >= 40 {
+        return 0;
+    }
+    ((t + (1 << (shift - 1))) >> shift) as u8
+}
+
+/// `raw` rounded to the 24-bit significand its f32
+/// conversion lands on, ties to even.
+fn f32_rounded_integer(raw: u32) -> u64 {
+    let raw = u64::from(raw);
+    let bits = 64 - raw.leading_zeros();
+    if bits <= 24 {
+        return raw;
+    }
+    let shift = bits - 24;
+    let dropped = raw & ((1 << shift) - 1);
+    let half = 1 << (shift - 1);
+    let mut rounded = raw >> shift;
+    if dropped > half || (dropped == half && rounded & 1 == 1) {
+        rounded += 1;
+    }
+    rounded << shift
+}
+
+/// One f32 lane, by its bits, as the byte a sample
+/// reads: clamped to [0, 1], scaled by 255, rounded
+/// half up, beside [`half_lane_to_byte`]. The exact
+/// scaling is the significand times 255 at the lane's
+/// own shift; the f32 product it replaces rounded to
+/// 24 bits first, and that rounding is observable only
+/// where the exact product sits within half an f32
+/// step below a byte midpoint - under 129 of the
+/// scaled units the remainder counts - so those lanes
+/// alone spell the product rounding, in
+/// [`scaled_product_to_byte`]. Negative lanes and NaNs
+/// read zero, a lane at or past one and infinity read
+/// 255, and a lane under 2^-9 rounds to zero whole.
+/// The clamp, product and round priced every texel a
+/// byte seam read of an F32 or F32F32 surface.
+#[inline]
+pub fn f32_lane_to_byte(bits: u32) -> u8 {
+    let exp = (bits >> 23) & 0xff;
+    if bits < 0x3f80_0000 && exp >= 118 {
+        let sig = (bits & 0x7f_ffff) | 0x80_0000;
+        let scaled = ((sig * 255) >> (126 - exp)) + 0x80_0000;
+        if scaled & 0xff_ffff >= 0xff_ff00 {
+            return scaled_product_to_byte(u64::from(sig) * 255, exp as i32 - 150);
+        }
+        return (scaled >> 24) as u8;
+    }
+    if bits >> 31 == 1 || exp <= 117 || (exp == 255 && bits & 0x7f_ffff != 0) {
+        return 0;
+    }
+    255
+}
+
+/// One 32-bit unsigned lane as the byte a sample
+/// reads: over u32::MAX, scaled by 255, rounded half
+/// up, beside [`f32_lane_to_byte`]. The f32 spelling
+/// it replaces divided by 2^32 whole - u32::MAX itself
+/// rounds there - after rounding the lane to a 24-bit
+/// significand, and its product rounded again; both
+/// roundings together move the scaled value by under
+/// 65,408 of the units the remainder counts, so only a
+/// lane within that window of a byte midpoint spells
+/// them, the rest landing on the exact scaling by
+/// 2^32. The conversion, division and round priced
+/// every texel a byte seam or the software decoder
+/// read of a U32 or U32U32 surface.
+#[inline]
+pub fn unorm32_to_byte(raw: u32) -> u8 {
+    let scaled = u64::from(raw) * 255 + (1 << 31);
+    let rem = scaled as u32;
+    if rem.wrapping_add(65_536) < 131_072 {
+        let rounded = f32_rounded_integer(raw);
+        if rounded >= 1 << 32 {
+            return 255;
+        }
+        return scaled_product_to_byte(rounded * 255, -32);
+    }
+    (scaled >> 32) as u8
+}
+
+/// One 32-bit signed lane, by its bits, as the byte a
+/// sample reads: over i32::MAX, negatives reading
+/// zero, scaled by 255, rounded half up, beside
+/// [`unorm32_to_byte`]. The f32 spelling it replaces
+/// divided by 2^31 whole - i32::MAX itself rounds
+/// there - with the same two roundings moving the
+/// scaled value by under 24,544 of the units the
+/// remainder counts, so only a lane within that window
+/// of a byte midpoint spells them.
+#[inline]
+pub fn snorm32_to_byte(raw: u32) -> u8 {
+    let raw = raw & !((raw as i32 >> 31) as u32);
+    let scaled = u64::from(raw) * 255 + (1 << 30);
+    let rem = (scaled & 0x7fff_ffff) as u32;
+    if (rem + 32_768) & 0x7fff_ffff < 65_536 {
+        let rounded = f32_rounded_integer(raw);
+        if rounded >= 1 << 31 {
+            return 255;
+        }
+        return scaled_product_to_byte(rounded * 255, -31);
+    }
+    (scaled >> 31) as u8
+}
+
+/// One 24-bit unsigned depth lane as the byte a
+/// sample reads: over 16,777,215, scaled by 255,
+/// rounded half up, beside [`unorm32_to_byte`]. The
+/// exact scaling divides by 65,793, the depth maximum
+/// being 255 of those; the f32 quotient it replaces
+/// rounded the 127 byte midpoints from byte 129 up
+/// one depth step early, so the offset steps at the
+/// first of those depths, 8,454,400, and the oracle
+/// beside this sweeps every depth whole. The
+/// conversion, division and round priced every texel
+/// a byte seam or the software decoder read of an
+/// X8U24 surface.
+#[inline]
+pub fn unorm24_to_byte(depth: u32) -> u8 {
+    ((depth + 32_896 + u32::from(depth >= 8_454_400)) / 65_793) as u8
+}
+
+/// One 10-bit unsigned lane as the byte a sample
+/// reads: over 1,023, scaled by 255, rounded half up,
+/// beside [`unorm24_to_byte`]. A lane has only 1,024
+/// spellings, so the byte is tabled by the scaling
+/// itself at compile time, as the small-float lanes
+/// are tabled; the division and round priced every
+/// texel a byte seam or the software decoder read of
+/// a U2U10U10U10 surface, three lanes and the alpha
+/// division beside them.
+#[inline]
+pub fn unorm10_to_byte(lane: u32) -> u8 {
+    UNORM10_BYTE[(lane & 0x3ff) as usize]
+}
+
+const UNORM10_BYTE: [u8; 1024] = {
+    let mut table = [0u8; 1024];
+    let mut lane = 0;
+    while lane < 1024 {
+        table[lane] = ((lane * 255 + 511) / 1023) as u8;
+        lane += 1;
+    }
+    table
+};
+
 /// One byte lane over 255 as the significand of a float
 /// format with `mant` mantissa bits, with the value's
 /// own exponent: the byte attachment's float encode
@@ -2652,9 +2846,11 @@ pub const GXM_BASE_FORMAT_YUV422: u32 = 0x92;
 mod tests {
     use super::{
         TexelSeam, TextureIdentityCounts, TextureIdentityEvent, color_format_to_texture_format,
-        decode_wide_texel, f32_to_half, half_to_f32, half_to_unorm2, half_to_unsigned_float,
-        halves_to_se5, se5_lane_to_byte, se5_lane_to_half, small_float_lane_to_byte,
-        unorm8_to_f32, unorm8_to_half, unorm8_to_unsigned_float, wide_base_format,
+        decode_wide_texel, f32_lane_to_byte, f32_to_half, half_lane_to_byte, half_to_f32,
+        half_to_unorm2, half_to_unsigned_float, halves_to_se5, se5_lane_to_byte,
+        se5_lane_to_half, small_float_lane_to_byte, snorm32_to_byte, unorm10_to_byte,
+        unorm24_to_byte, unorm32_to_byte, unorm8_to_f32, unorm8_to_half,
+        unorm8_to_unsigned_float, wide_base_format,
     };
 
     #[test]
@@ -2948,6 +3144,82 @@ mod tests {
                     "byte {c} mant {mant}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn byte_lane_spellings_match_float_decode() {
+        // The float spellings this replaces, as oracle:
+        // every half and every 10-bit lane clamped to
+        // the byte, every 24-bit depth through its
+        // quotient, and the 32-bit lanes at every byte
+        // midpoint, every exponent and mantissa boundary
+        // and a deterministic sweep, where the f32
+        // conversion and product roundings are
+        // observable.
+        let clamp_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        for h in 0..=u16::MAX {
+            assert_eq!(half_lane_to_byte(h), clamp_byte(half_to_f32(h)), "{h:#06x} half");
+        }
+        for lane in 0..1024u32 {
+            assert_eq!(
+                unorm10_to_byte(lane),
+                (lane as f32 / 1023.0 * 255.0).round() as u8,
+                "lane {lane} unorm10"
+            );
+        }
+        for depth in 0..1 << 24u32 {
+            assert_eq!(
+                unorm24_to_byte(depth),
+                (depth as f32 / 16_777_215.0 * 255.0).round() as u8,
+                "depth {depth} unorm24"
+            );
+        }
+        let check32 = |raw: u32| {
+            assert_eq!(
+                f32_lane_to_byte(raw),
+                clamp_byte(f32::from_bits(raw)),
+                "{raw:#010x} f32"
+            );
+            assert_eq!(
+                unorm32_to_byte(raw),
+                clamp_byte(raw as f32 / u32::MAX as f32),
+                "{raw:#010x} unorm32"
+            );
+            assert_eq!(
+                snorm32_to_byte(raw),
+                clamp_byte(((raw as i32) as f32 / i32::MAX as f32).max(0.0)),
+                "{raw:#010x} snorm32"
+            );
+        };
+        // Every byte midpoint, in each lane's own units,
+        // with the values either side of it.
+        for k in 0..255u64 {
+            let mid = ((2 * k + 1) as f32 / 510.0).to_bits();
+            for d in -8192i64..8192 {
+                check32((mid as i64 + d) as u32);
+            }
+            for scale in [31u32, 32] {
+                let centre = (2 * k + 1) * (1u64 << scale) / 510;
+                for d in -8192i64..8192 {
+                    let raw = centre as i64 + d;
+                    if (0..1i64 << 32).contains(&raw) {
+                        check32(raw as u32);
+                    }
+                }
+            }
+        }
+        for exp in 0..256u32 {
+            for mant in [0, 1, 2, 0x40_0000, 0x7f_fffe, 0x7f_ffff, 0x12_3456] {
+                for sign in [0, 1 << 31] {
+                    check32(sign | (exp << 23) | mant);
+                }
+            }
+        }
+        let mut state = 0x1234_5678u32;
+        for _ in 0..1_000_000 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            check32(state);
         }
     }
 }
