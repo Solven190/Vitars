@@ -491,11 +491,8 @@ impl Device {
         let depth_clamp = features.depth_clamp == vk::TRUE;
         let sample_rate_shading = features.sample_rate_shading == vk::TRUE;
         let sampler_anisotropy = features.sampler_anisotropy == vk::TRUE;
-        let max_sampler_anisotropy = if sampler_anisotropy {
-            limits.max_sampler_anisotropy.max(1.0)
-        } else {
-            1.0
-        };
+        let max_sampler_anisotropy =
+            gxm::anisotropy_ceiling(sampler_anisotropy, limits.max_sampler_anisotropy);
         let enabled = vk::PhysicalDeviceFeatures::default()
             .dual_src_blend(dual_src_blend)
             .depth_clamp(depth_clamp)
@@ -611,8 +608,10 @@ impl Device {
     /// The anisotropy a sampler may use: the Settings cap clamped
     /// to this device, 1 (the device behaviour) unless raised.
     pub(crate) fn sampler_anisotropy(&self) -> u32 {
-        let cap = vitars_platform::knobs::texture_anisotropy();
-        (cap as f32).min(self.max_sampler_anisotropy) as u32
+        gxm::anisotropy_cap(
+            vitars_platform::knobs::texture_anisotropy(),
+            self.max_sampler_anisotropy,
+        )
     }
 
     pub fn loader_version(&self) -> u32 {

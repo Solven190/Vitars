@@ -455,6 +455,7 @@ use retained_colour::*;
 use retained_targets::*;
 use index_clamp::clamp_indices_into;
 use sample_plan::*;
+pub(super) use sample_plan::{anisotropy_cap, anisotropy_ceiling};
 use scene_gates::{
     AdoptColourGate, ColourRequired, DepthHandoffGate, DepthSampleStoreGate, DepthUnusedGate,
     DestInputGate, MsaaFramebufferGate, RawExpand, RawExpandGate, RawSeedGate, SampleCount,

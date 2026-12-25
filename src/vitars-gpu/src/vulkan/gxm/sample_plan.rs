@@ -20,6 +20,24 @@ pub(super) struct SamplerKey {
     pub(super) anisotropy: u32,
 }
 
+/// The anisotropy ceiling a device offers: its limit
+/// where the feature stands, floored at the single
+/// sample every sampler may spell, and that floor
+/// alone where the feature is absent whatever the
+/// limit field carries.
+pub(in crate::vulkan) fn anisotropy_ceiling(supported: bool, limit: f32) -> f32 {
+    if supported { limit.max(1.0) } else { 1.0 }
+}
+
+/// The anisotropy cap one scene plans at: the
+/// Settings ask clamped to the device ceiling, whole
+/// samples only, so a ceiling between levels takes
+/// the level below it and never a level the device
+/// did not promise.
+pub(in crate::vulkan) fn anisotropy_cap(settings: u32, ceiling: f32) -> u32 {
+    (settings as f32).min(ceiling) as u32
+}
+
 /// The sampler for one bound texture, as a pure function of the
 /// guest filter ask and what the planned format carries on this
 /// device. Linear where the guest asked and the format filters
@@ -346,6 +364,38 @@ impl CachedDepthConvert {
             device.destroy_shader_module(self.module, None);
             device.destroy_descriptor_set_layout(self.set_layout, None);
             device.destroy_render_pass(self.render_pass, None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anisotropy_takes_the_settings_ask_only_to_the_device_ceiling() {
+        // The ceiling: the limit where supported,
+        // floored at one, and one alone unsupported.
+        assert_eq!(anisotropy_ceiling(true, 16.0), 16.0);
+        assert_eq!(anisotropy_ceiling(true, 0.5), 1.0);
+        assert_eq!(anisotropy_ceiling(false, 16.0), 1.0);
+        // The cap: the ask under the ceiling stands,
+        // past it the ceiling decides, and a ceiling
+        // between levels truncates to the level below.
+        for (settings, ceiling, want) in [
+            (1, 16.0, 1),
+            (2, 16.0, 2),
+            (16, 16.0, 16),
+            (16, 8.0, 8),
+            (16, 1.0, 1),
+            (4, 2.5, 2),
+            (2, 1.5, 1),
+        ] {
+            assert_eq!(
+                anisotropy_cap(settings, ceiling),
+                want,
+                "settings {settings} ceiling {ceiling}"
+            );
         }
     }
 }
