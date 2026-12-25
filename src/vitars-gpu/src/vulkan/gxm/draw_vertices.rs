@@ -13,8 +13,8 @@ impl GxmSceneRenderer {
         &mut self,
         device: &Device,
         gxp: &GxpRecompile,
-        mut guest_attrs: Vec<GuestAttr>,
-        mut packed: Vec<PackedAttr>,
+        guest_attrs: Vec<GuestAttr>,
+        packed: Vec<PackedAttr>,
         layout_key: LayoutKey,
         packed_stride: u32,
         limits: &vk::PhysicalDeviceLimits,
@@ -207,17 +207,9 @@ impl GxmSceneRenderer {
         self.state.plan_split.geometry += geometry_started.elapsed();
         // The layout list comes back cleared where the
         // cache did not keep it; the guest list is spent.
-        if layout_key.capacity() >= self.state.spares.layout_key.capacity() {
-            self.state.spares.layout_key = layout_key;
-        }
-        guest_attrs.clear();
-        if guest_attrs.capacity() >= self.state.spares.guest_attrs.capacity() {
-            self.state.spares.guest_attrs = guest_attrs;
-        }
-        packed.clear();
-        if packed.capacity() >= self.state.spares.packed.capacity() {
-            self.state.spares.packed = packed;
-        }
+        recycle(&mut self.state.spares.layout_key, layout_key);
+        recycle(&mut self.state.spares.guest_attrs, guest_attrs);
+        recycle(&mut self.state.spares.packed, packed);
         Ok((vertex_buffer, vertex_offset, vertex_count))
     }
 }

@@ -46,29 +46,42 @@ pub(super) struct PlanSpares {
     pub(super) dedup: TextureDedup,
 }
 
+/// Clear `list` into `spare`, keeping the larger
+/// allocation: a small scene never shrinks the next
+/// large one's spare, and the spare always stands
+/// empty for the next refill.
+pub(super) fn recycle<T>(spare: &mut Vec<T>, mut list: Vec<T>) {
+    list.clear();
+    if list.capacity() >= spare.capacity() {
+        *spare = list;
+    }
+}
+
+/// Clear `map` into `spare`, keeping the larger
+/// allocation, as [`recycle`] does for lists.
+pub(super) fn recycle_map<K, V, S>(
+    spare: &mut HashMap<K, V, S>,
+    mut map: HashMap<K, V, S>,
+) {
+    map.clear();
+    if map.capacity() >= spare.capacity() {
+        *spare = map;
+    }
+}
+
 impl PlanSpares {
     /// Take back a key the pipeline cache did not keep,
     /// cleared for the next draw.
     pub(super) fn absorb_key(&mut self, key: PipelineKey) {
         let PipelineKey {
-            mut vertex_layout,
-            mut sampler_units,
-            mut vertex_sampler_units,
+            vertex_layout,
+            sampler_units,
+            vertex_sampler_units,
             ..
         } = key;
-        vertex_layout.clear();
-        sampler_units.clear();
-        vertex_sampler_units.clear();
-        // Keep the larger allocation where a spare stands.
-        if vertex_layout.capacity() >= self.vertex_layout.capacity() {
-            self.vertex_layout = vertex_layout;
-        }
-        if sampler_units.capacity() >= self.sampler_units.capacity() {
-            self.sampler_units = sampler_units;
-        }
-        if vertex_sampler_units.capacity() >= self.vertex_sampler_units.capacity() {
-            self.vertex_sampler_units = vertex_sampler_units;
-        }
+        recycle(&mut self.vertex_layout, vertex_layout);
+        recycle(&mut self.sampler_units, sampler_units);
+        recycle(&mut self.vertex_sampler_units, vertex_sampler_units);
     }
 
     /// Take back a submitted scene's plan buffers,
@@ -76,67 +89,43 @@ impl PlanSpares {
     /// stands where a spare already holds one, so a
     /// small scene never shrinks the next large one.
     pub(super) fn absorb_scene(&mut self, planned: &mut PlannedScene) {
-        let mut arena = std::mem::take(&mut planned.arena);
-        arena.clear();
-        if arena.capacity() >= self.arena.capacity() {
-            self.arena = arena;
-        }
-        let mut staging = std::mem::take(&mut planned.staging);
-        staging.clear();
-        if staging.capacity() >= self.staging.capacity() {
-            self.staging = staging;
-        }
+        recycle(&mut self.arena, std::mem::take(&mut planned.arena));
+        recycle(&mut self.staging, std::mem::take(&mut planned.staging));
         planned.staging_len = 0;
-        let mut staging_writes = std::mem::take(&mut planned.staging_writes);
-        staging_writes.clear();
-        if staging_writes.capacity() >= self.staging_writes.capacity() {
-            self.staging_writes = staging_writes;
-        }
-        let mut draws = std::mem::take(&mut planned.draws);
-        draws.clear();
-        if draws.capacity() >= self.draws.capacity() {
-            self.draws = draws;
-        }
-        let mut textures = std::mem::take(&mut planned.textures);
-        textures.clear();
-        if textures.capacity() >= self.textures.capacity() {
-            self.textures = textures;
-        }
-        let mut geometry = std::mem::take(&mut planned.geometry);
-        geometry.clear();
-        if geometry.capacity() >= self.geometry.capacity() {
-            self.geometry = geometry;
-        }
-        let mut dynamic_packed = std::mem::take(&mut planned.dynamic_packed);
-        dynamic_packed.clear();
-        if dynamic_packed.capacity() >= self.dynamic_packed.capacity() {
-            self.dynamic_packed = dynamic_packed;
-        }
-        let mut dynamic_clamped = std::mem::take(&mut planned.dynamic_clamped);
-        dynamic_clamped.clear();
-        if dynamic_clamped.capacity() >= self.dynamic_clamped.capacity() {
-            self.dynamic_clamped = dynamic_clamped;
-        }
-        let mut sa_banks = std::mem::take(&mut planned.sa_banks);
-        sa_banks.clear();
-        if sa_banks.capacity() >= self.sa_banks.capacity() {
-            self.sa_banks = sa_banks;
-        }
+        recycle(
+            &mut self.staging_writes,
+            std::mem::take(&mut planned.staging_writes),
+        );
+        recycle(&mut self.draws, std::mem::take(&mut planned.draws));
+        recycle(&mut self.textures, std::mem::take(&mut planned.textures));
+        recycle_map(
+            &mut self.geometry,
+            std::mem::take(&mut planned.geometry),
+        );
+        recycle_map(
+            &mut self.dynamic_packed,
+            std::mem::take(&mut planned.dynamic_packed),
+        );
+        recycle_map(
+            &mut self.dynamic_clamped,
+            std::mem::take(&mut planned.dynamic_clamped),
+        );
+        recycle_map(
+            &mut self.sa_banks,
+            std::mem::take(&mut planned.sa_banks),
+        );
         let mut window_blocks = std::mem::take(&mut planned.window_blocks);
         for (_, mut bucket) in window_blocks.drain() {
             bucket.clear();
             self.window_buckets.push(bucket);
         }
-        if window_blocks.capacity() >= self.window_blocks.capacity() {
-            self.window_blocks = window_blocks;
-        }
+        recycle_map(&mut self.window_blocks, window_blocks);
         let mut window_buckets = std::mem::take(&mut planned.window_buckets);
         self.window_buckets.append(&mut window_buckets);
-        let mut depth_blocks = std::mem::take(&mut planned.depth_blocks);
-        depth_blocks.clear();
-        if depth_blocks.capacity() >= self.depth_blocks.capacity() {
-            self.depth_blocks = depth_blocks;
-        }
+        recycle_map(
+            &mut self.depth_blocks,
+            std::mem::take(&mut planned.depth_blocks),
+        );
     }
 }
 

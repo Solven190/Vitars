@@ -446,6 +446,43 @@ mod tests {
     }
 
     #[test]
+    fn recycle_keeps_the_larger_allocation_cleared() {
+        // The standing spare wins over a smaller return,
+        // cleared either way, so a small scene never
+        // shrinks the next large one's allocation; a
+        // larger or equal return takes its place.
+        let mut spare: Vec<u8> = Vec::with_capacity(64);
+        let spare_ptr = spare.as_ptr();
+        recycle(&mut spare, vec![1, 2, 3]);
+        assert!(spare.is_empty());
+        assert_eq!(spare.as_ptr(), spare_ptr);
+        let mut larger: Vec<u8> = Vec::with_capacity(128);
+        larger.extend_from_slice(&[4, 5]);
+        let larger_ptr = larger.as_ptr();
+        recycle(&mut spare, larger);
+        assert!(spare.is_empty());
+        assert_eq!(spare.as_ptr(), larger_ptr);
+        let equal: Vec<u8> = Vec::with_capacity(spare.capacity());
+        let equal_ptr = equal.as_ptr();
+        recycle(&mut spare, equal);
+        assert_eq!(spare.as_ptr(), equal_ptr);
+        // Maps spell the same rule.
+        let mut spare: HashMap<u32, u32> = HashMap::with_capacity(64);
+        let spare_cap = spare.capacity();
+        let mut smaller: HashMap<u32, u32> = HashMap::new();
+        smaller.insert(1, 2);
+        recycle_map(&mut spare, smaller);
+        assert!(spare.is_empty());
+        assert_eq!(spare.capacity(), spare_cap);
+        let mut larger: HashMap<u32, u32> = HashMap::with_capacity(256);
+        larger.insert(3, 4);
+        let larger_cap = larger.capacity();
+        recycle_map(&mut spare, larger);
+        assert!(spare.is_empty());
+        assert_eq!(spare.capacity(), larger_cap);
+    }
+
+    #[test]
     fn absorb_scene_recycles_the_scene_buffers_cleared() {
         // A submitted scene must hand its arena, staging,
         // draw, texture and geometry buffers back as

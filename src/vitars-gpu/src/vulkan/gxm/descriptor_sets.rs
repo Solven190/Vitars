@@ -111,10 +111,7 @@ impl SetPlanSpares {
             bindings.clear();
             self.binding_pool.push(bindings);
         }
-        groups.clear();
-        if groups.capacity() >= self.groups.capacity() {
-            self.groups = groups;
-        }
+        recycle(&mut self.groups, groups);
         recycle(&mut self.draw_group, draw_group);
         recycle(&mut self.texture_sets, texture_sets);
         recycle(&mut self.draw_texture_set, draw_texture_set);
@@ -125,15 +122,6 @@ impl SetPlanSpares {
         let mut bindings = self.binding_pool.pop().unwrap_or_default();
         bindings.clear();
         bindings
-    }
-}
-
-/// Clear `list` into `spare`, keeping the larger
-/// allocation.
-pub(super) fn recycle<T>(spare: &mut Vec<T>, mut list: Vec<T>) {
-    list.clear();
-    if list.capacity() >= spare.capacity() {
-        *spare = list;
     }
 }
 
