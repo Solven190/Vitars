@@ -376,7 +376,7 @@ pub(super) unsafe fn record_conversions(
         for ((texture, SceneTexture { image, .. }), convert_set) in
             planned.textures.iter().zip(&res.textures).zip(convert_sets)
         {
-            let Some(ColourSamplePlan::Shader { convert, .. }) =
+            let Some(ColourSamplePlan::Shader { spec, convert, .. }) =
                 &texture.colour_sample
             else {
                 continue;
@@ -418,6 +418,7 @@ pub(super) unsafe fn record_conversions(
                 &[*set],
                 &[],
             );
+            record_convert_push(d, command, convert.layout, *spec);
             d.cmd_set_viewport(
                 command,
                 0,

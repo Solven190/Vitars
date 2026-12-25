@@ -164,6 +164,9 @@ pub(super) unsafe fn record_seed(
                 &[set],
                 &[],
             );
+            if let SeedPlan::Convert { spec, .. } = plan {
+                record_convert_push(d, command, layout, *spec);
+            }
             if let SeedPlan::Decode {
                 row_bytes,
                 offset,

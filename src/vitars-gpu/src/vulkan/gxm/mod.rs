@@ -403,7 +403,7 @@ use pass_shape::*;
 use chain_substitute::*;
 use chain_timing::*;
 use clip_verdict::*;
-use colour_convert::{colour_convert_pipeline, convert_format};
+use colour_convert::{colour_convert_pipeline, convert_format, record_convert_push};
 use guest_decode::{guest_decode_format, guest_decode_pipeline};
 use byte_view_plan::*;
 use convert_chain::*;

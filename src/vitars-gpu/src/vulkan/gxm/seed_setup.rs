@@ -91,7 +91,7 @@ impl GxmSceneRenderer {
                             .state
                             .colour_converts
                             .iter()
-                            .position(|held| held.spec == *spec)
+                            .position(|held| held.spec == spec.pipeline_spec())
                             .expect("seed conversion probed at chain start");
                         (self.state.colour_converts[index].render_pass, index)
                     }

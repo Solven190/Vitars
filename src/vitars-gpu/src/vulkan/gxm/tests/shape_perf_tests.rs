@@ -1272,3 +1272,102 @@ fn bench_pipeline_state_variants() {
         started.elapsed().as_secs_f64() * 1000.0
     );
 }
+
+/// Conversion window geometry is a push constant, not
+/// pipeline identity: every offset and byte-map spelling
+/// of one format conversion shares the one pipeline, so
+/// a new window never pays a naga translation and driver
+/// compile beside the draws it serves. The plain and
+/// byte-mapped spellings stay apart, their loads differ.
+/// Hosts without Vulkan skip.
+#[test]
+fn convert_window_geometry_shares_one_pipeline() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let spec = |src_offset, byte_map| ColourConvertSpec {
+        surface_base: 0x2100_0000,
+        colour_selector: 2,
+        descriptor_base: 0x1a,
+        descriptor_selector: 0,
+        float_source: true,
+        src_offset,
+        byte_map,
+        float_output: false,
+    };
+    let plain = renderer
+        .colour_convert(&device, spec((0, 0), [0; 4]))
+        .expect("plain convert");
+    for offset in [(128, 384), (7, 3), (959, 543)] {
+        assert_eq!(
+            renderer
+                .colour_convert(&device, spec(offset, [0; 4]))
+                .expect("window convert"),
+            plain,
+            "offset {offset:?} shares the plain pipeline"
+        );
+    }
+    let mapped = renderer
+        .colour_convert(&device, spec((360, 0), [360, 384, 360, 204]))
+        .expect("byte-mapped convert");
+    assert_ne!(mapped, plain, "byte-mapped load is its own spelling");
+    for (offset, byte_map) in [
+        ((12, 0), [64, 96, 64, 48]),
+        ((0, 0), [960, 960, 960, 544]),
+    ] {
+        assert_eq!(
+            renderer
+                .colour_convert(&device, spec(offset, byte_map))
+                .expect("byte-mapped variant"),
+            mapped,
+            "byte map {byte_map:?} shares the mapped pipeline"
+        );
+    }
+    assert_eq!(renderer.state.colour_converts.len(), 2);
+}
+
+/// Conversion window variants over fresh renderers: 24
+/// offsets and byte maps of one format conversion a
+/// renderer, so every variant creates a pipeline where
+/// geometry stands in the key and shares two where it
+/// pushes. Ignored bench.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_convert_window_variants() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let spec = |at: u32| ColourConvertSpec {
+        surface_base: 0x2100_0000,
+        colour_selector: 2,
+        descriptor_base: 0x1a,
+        descriptor_selector: 0,
+        float_source: true,
+        src_offset: if at.is_multiple_of(2) {
+            (at * 37, at * 11)
+        } else {
+            (at * 53, 0)
+        },
+        byte_map: if at.is_multiple_of(2) {
+            [0; 4]
+        } else {
+            [64 + at, 96 + at, 64 + at, 48 + at]
+        },
+        float_output: false,
+    };
+    let mut pipelines = 0usize;
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        for at in 0..24 {
+            renderer
+                .colour_convert(&device, spec(at))
+                .expect("convert variant");
+        }
+        pipelines += renderer.state.colour_converts.len();
+    }
+    eprintln!(
+        "bench convert window variants: {} pipelines in {:.1}ms",
+        pipelines,
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+}

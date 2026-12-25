@@ -2268,8 +2268,8 @@ fn logged_subrectangle_samples_and_converts_exactly() {
     }
     assert_eq!(bytes, expected);
     // The conversion shader spells the same window as a
-    // translated load, and only that offset shares its
-    // pipeline.
+    // translated load, its offset pushed per conversion
+    // so every offset shares the one pipeline.
     let spec = convert_spec(&tex, &surfaces[8]).expect("sub-rectangle converts");
     assert_eq!(
         spec,
@@ -2285,7 +2285,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
         }
     );
     assert!(colour_convert_wgsl(spec).contains(
-        "textureLoad(src_tex, vec2<i32>(pos.xy) + vec2<i32>(128, 384), 0)"
+        "textureLoad(src_tex, vec2<i32>(pos.xy) + vec2<i32>(push.offset), 0)"
     ));
     let whole = ColourConvertSpec {
         src_offset: (0, 0),
@@ -2293,8 +2293,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
         float_output: false,
         ..spec
     };
-    assert!(colour_convert_wgsl(whole)
-        .contains("textureLoad(src_tex, vec2<i32>(pos.xy), 0)"));
+    assert_eq!(colour_convert_wgsl(whole), colour_convert_wgsl(spec));
     // The logged byte-mapped shape divides its texel
     // index by the surface stride and zeroes padding.
     let mapped = ColourConvertSpec {
@@ -2304,7 +2303,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
         ..spec
     };
     let wgsl = colour_convert_wgsl(mapped);
-    assert!(wgsl.contains("texel % 384u"), "{wgsl}");
+    assert!(wgsl.contains("texel % push.stride_px"), "{wgsl}");
     assert!(wgsl.contains("if (!inside)"), "{wgsl}");
     assert!(wgsl_to_spirv(&wgsl).is_ok(), "{wgsl}");
     // Chain level: the reader's shape is eligible, the

@@ -187,10 +187,10 @@ impl LiveColour {
 /// descriptor's first texel sits. Selectors are
 /// normalised at construction to the values that change
 /// the generated shader, so spellings the shader spells
-/// identically share one cached pipeline; the source
-/// offset is baked into the shader's load, so windows at
-/// different offsets are different pipelines and only a
-/// window at the same offset shares one.
+/// identically share one cached pipeline; the window
+/// geometry rides push constants, so windows at every
+/// offset and byte-map spelling share the pipeline
+/// their format fields spell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ColourConvertSpec {
     pub(super) surface_base: u32,
@@ -213,6 +213,27 @@ pub(super) struct ColourConvertSpec {
     /// into a float target sets it; a sampled conversion
     /// writes the seam its descriptor declares.
     pub(super) float_output: bool,
+}
+
+impl ColourConvertSpec {
+    /// The spec as pipeline creation reads it: the
+    /// window geometry pushes per conversion, so only
+    /// whether the load is byte-mapped - its spelling
+    /// differs - stands beside the format fields. Every
+    /// offset and byte map of one conversion shares the
+    /// one naga translation and driver compile instead
+    /// of each paying its own toward the cache cap.
+    pub(super) fn pipeline_spec(self) -> Self {
+        Self {
+            src_offset: (0, 0),
+            byte_map: if self.byte_map == [0; 4] {
+                [0; 4]
+            } else {
+                [1; 4]
+            },
+            ..self
+        }
+    }
 }
 
 /// One descriptor spelling no image format spells

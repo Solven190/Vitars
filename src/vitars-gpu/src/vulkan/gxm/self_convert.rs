@@ -20,7 +20,7 @@ pub(super) unsafe fn record_self_convert(
     index: usize,
 ) {
     let texture = &planned.textures[index];
-    let Some(ColourSamplePlan::SelfWindow { convert, .. }) = &texture.colour_sample else {
+    let Some(ColourSamplePlan::SelfWindow { spec, convert, .. }) = &texture.colour_sample else {
         return;
     };
     let Some((set, framebuffer)) = convert_sets[index] else {
@@ -87,6 +87,7 @@ pub(super) unsafe fn record_self_convert(
             &[set],
             &[],
         );
+        record_convert_push(d, command, convert.layout, *spec);
         d.cmd_set_viewport(
             command,
             0,

@@ -187,53 +187,39 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
         byte_lanes_wgsl().to_string()
     };
     let ten_table = ten_bit_table_wgsl(spec.float_source, spec.surface_base);
-    // The window's translation, baked into the load: at
-    // offset zero the shader is the one it always was.
-    // A byte-mapped descriptor reads the surface's byte
-    // space at its own pitch: the texel index divides by
-    // the surface stride, and a texel landing in pitch
-    // padding or past the surface is zero guest bytes,
-    // exactly as the CPU overlay spells it - so the
-    // encode is discarded there, not the load alone.
-    let (load, zero_pad) = if spec.byte_map != [0; 4] {
-        let [_, _, width, height] = spec.byte_map;
+    // The window's translation pushes per conversion:
+    // the shader spelling is the format conversion
+    // alone, plain or byte-mapped, and every window
+    // geometry of it shares the one pipeline. A
+    // byte-mapped descriptor reads the surface's byte
+    // space at its own pitch: the texel index divides
+    // by the surface stride, and a texel landing in
+    // pitch padding or past the surface is zero guest
+    // bytes, exactly as the CPU overlay spells it - so
+    // the encode is discarded there, not the load alone.
+    let (load, zero_pad, byte_index) = if spec.byte_map != [0; 4] {
         (
-            format!(
-                "textureLoad(src_tex, vec2<i32>(i32(min(src_x, {}u)), \
-                 i32(min(src_y, {}u))), 0)",
-                width - 1,
-                height - 1
-            ),
+            "textureLoad(src_tex, vec2<i32>(i32(min(src_x, push.width - 1u)), \
+             i32(min(src_y, push.height - 1u))), 0)"
+                .to_string(),
             "if (!inside) { g0 = 0u; g1 = 0u; g2 = 0u; g3 = 0u; }\n".to_string(),
-        )
-    } else if spec.src_offset == (0, 0) {
-        (
-            "textureLoad(src_tex, vec2<i32>(pos.xy), 0)".to_string(),
-            String::new(),
-        )
-    } else {
-        (
-            format!(
-                "textureLoad(src_tex, vec2<i32>(pos.xy) + vec2<i32>({}, {}), 0)",
-                spec.src_offset.0, spec.src_offset.1
-            ),
-            String::new(),
-        )
-    };
-    let byte_index = if spec.byte_map != [0; 4] {
-        let [row_texels, stride_px, width, height] = spec.byte_map;
-        format!(
-            "let texel = {}u + u32(pos.y) * {row_texels}u + u32(pos.x);\n\
-             let src_x = texel % {stride_px}u;\n\
-             let src_y = texel / {stride_px}u;\n\
-             let inside = src_x < {width}u && src_y < {height}u;\n",
-            spec.src_offset.0
+            "let texel = push.offset.x + u32(pos.y) * push.row_texels + u32(pos.x);\n\
+             let src_x = texel % push.stride_px;\n\
+             let src_y = texel / push.stride_px;\n\
+             let inside = src_x < push.width && src_y < push.height;\n"
+                .to_string(),
         )
     } else {
-        String::new()
+        (
+            "textureLoad(src_tex, vec2<i32>(pos.xy) + vec2<i32>(push.offset), 0)".to_string(),
+            String::new(),
+            String::new(),
+        )
     };
     format!(
         "@group(0) @binding(0) var src_tex: texture_2d<f32>;\n\
+         struct ConvertPush {{ offset: vec2<u32>, row_texels: u32, stride_px: u32, width: u32, height: u32 }}\n\
+         var<immediate> push: ConvertPush;\n\
          {ten_table}\
          {helpers}\
          @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{\n\
@@ -263,6 +249,35 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
             format!("vec4<f32>({}) / 255.0", colour_decode_wgsl(spec))
         },
     )
+}
+
+/// Push one conversion's window geometry: the source
+/// offset and, byte-mapped, the row texels, surface
+/// stride and extent the load divides by, in the
+/// shader's `ConvertPush` order. The caller is
+/// recording inside its safety contract, the pipeline
+/// and its layout already bound.
+pub(super) unsafe fn record_convert_push(
+    d: &ash::Device,
+    command: vk::CommandBuffer,
+    layout: vk::PipelineLayout,
+    spec: ColourConvertSpec,
+) {
+    let mut push = [0u8; 24];
+    for (slot, value) in push.chunks_exact_mut(4).zip([
+        spec.src_offset.0,
+        spec.src_offset.1,
+        spec.byte_map[0],
+        spec.byte_map[1],
+        spec.byte_map[2],
+        spec.byte_map[3],
+    ]) {
+        slot.copy_from_slice(&value.to_le_bytes());
+    }
+    // SAFETY: as the caller's recording contract.
+    unsafe {
+        d.cmd_push_constants(command, layout, vk::ShaderStageFlags::FRAGMENT, 0, &push);
+    }
 }
 
 impl GxmSceneRenderer {
@@ -301,6 +316,9 @@ pub(super) fn colour_convert_pipeline(
     device: &Device,
     spec: ColourConvertSpec,
 ) -> PlanResult<usize> {
+    // Creation reads the pipeline spec alone; the
+    // window geometry pushes at record.
+    let spec = spec.pipeline_spec();
     if let Some(index) = converts.iter().position(|convert| convert.spec == spec) {
         return Ok(index);
     }
@@ -315,7 +333,7 @@ pub(super) fn colour_convert_pipeline(
         &words,
         convert_format(spec),
         vk::DescriptorType::SAMPLED_IMAGE,
-        0,
+        24,
     )?;
     converts.push(CachedColourConvert {
         spec,
