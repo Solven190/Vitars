@@ -48,13 +48,14 @@ use super::*;
 /// lanes are observed, and what the link did with the
 /// guest layout - `int_fetch` and `guest_components`
 /// exactly as the linked module declares them.
-pub(super) type GuestAttr = (
-    Option<GxpAttr>,
-    [f32; 4],
-    [bool; 4],
-    Option<bool>,
-    Option<u32>,
-);
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GuestAttr {
+    pub(super) guest: Option<GxpAttr>,
+    pub(super) fill: [f32; 4],
+    pub(super) observed: [bool; 4],
+    pub(super) int_fetch: Option<bool>,
+    pub(super) guest_components: Option<u32>,
+}
 
 /// One linked attribute as the packed vertex row spells
 /// it: its byte offset in the row, the format the
@@ -79,7 +80,14 @@ pub(super) fn pack_vertex_layout(
 ) -> (Vec<PackedAttr>, u32) {
     let mut packed = Vec::with_capacity(guest_attrs.len());
     let mut offset = 0u32;
-    for (guest, fill, observed, int_fetch, guest_components) in guest_attrs {
+    for GuestAttr {
+        guest,
+        fill,
+        observed,
+        int_fetch,
+        guest_components,
+    } in guest_attrs
+    {
         let native = guest.and_then(|guest| {
             let components = guest.components.min(4);
             if components == 0 {
@@ -165,7 +173,11 @@ pub(super) fn repack_vertices_into(
     dst.fill(0);
     for (vertex, out) in dst.chunks_exact_mut(stride).enumerate() {
         let base = vertex * guest_stride;
-        for ((guest, fill, ..), attr) in guest_attrs.iter().zip(packed) {
+        for (
+            GuestAttr { guest, fill, .. },
+            attr,
+        ) in guest_attrs.iter().zip(packed)
+        {
             let at = attr.offset as usize;
             match (guest, attr.raw) {
                 (Some(guest), Some(bytes)) => {
@@ -424,6 +436,22 @@ mod tests {
         })
     }
 
+    fn attr(
+        guest: Option<GxpAttr>,
+        fill: [f32; 4],
+        observed: [bool; 4],
+        int_fetch: Option<bool>,
+        guest_components: Option<u32>,
+    ) -> GuestAttr {
+        GuestAttr {
+            guest,
+            fill,
+            observed,
+            int_fetch,
+            guest_components,
+        }
+    }
+
     /// The packed spelling: native where exact, the
     /// repacked lane where the fill, the binding or the
     /// device says otherwise, offsets four-aligned.
@@ -433,10 +461,10 @@ mod tests {
         // normal s8n x3: 12 + 4 + 4 + 4 (3 padded to the
         // alignment) = 24 against the repack's 64.
         let attrs = [
-            (guest(9, 3, 0), [0.0, 0.0, 1.0, 1.0], [true, true, true, false], None, None),
-            (guest(8, 2, 12), [0.0, 0.0, 1.0, 1.0], [true, true, false, false], None, None),
-            (guest(4, 4, 16), [0.0; 4], [true; 4], None, None),
-            (guest(5, 3, 20), [0.0, 0.0, 0.0, 1.0], [true; 4], None, None),
+            attr(guest(9, 3, 0), [0.0, 0.0, 1.0, 1.0], [true, true, true, false], None, None),
+            attr(guest(8, 2, 12), [0.0, 0.0, 1.0, 1.0], [true, true, false, false], None, None),
+            attr(guest(4, 4, 16), [0.0; 4], [true; 4], None, None),
+            attr(guest(5, 3, 20), [0.0, 0.0, 0.0, 1.0], [true; 4], None, None),
         ];
         let (packed, stride) = pack_vertex_layout(&attrs, |_| true);
         assert_eq!(stride, 24);
@@ -448,9 +476,9 @@ mod tests {
         // unbound attribute and a format the device cannot
         // fetch each keep the repacked lane.
         let attrs = [
-            (guest(9, 2, 0), [0.0, 0.0, 0.5, 1.0], [true; 4], None, None),
-            (None, [0.25, 0.5, 0.75, 1.0], [true; 4], None, None),
-            (guest(0, 4, 8), [0.0; 4], [true; 4], None, None),
+            attr(guest(9, 2, 0), [0.0, 0.0, 0.5, 1.0], [true; 4], None, None),
+            attr(None, [0.25, 0.5, 0.75, 1.0], [true; 4], None, None),
+            attr(guest(0, 4, 8), [0.0; 4], [true; 4], None, None),
         ];
         let (packed, stride) =
             pack_vertex_layout(&attrs, |f| f != vk::Format::R8G8B8A8_USCALED);
@@ -462,15 +490,15 @@ mod tests {
         // natively at the guest's own width, the integer
         // through its integer format, not the scaled one.
         let attrs = [
-            (guest(9, 2, 0), [0.0, 0.0, 0.5, 1.0], [true; 4], None, Some(2)),
-            (
+            attr(guest(9, 2, 0), [0.0, 0.0, 0.5, 1.0], [true; 4], None, Some(2)),
+            attr(
                 guest(0, 3, 8),
                 [0.0, 0.0, 0.0, 1.0],
                 [true; 4],
                 Some(false),
                 Some(3),
             ),
-            (
+            attr(
                 guest(3, 2, 12),
                 [0.0, 0.0, 1.0, 1.0],
                 [true; 4],
@@ -523,8 +551,8 @@ mod tests {
             50, 60, 70, 80, 0x00, // vertex 1, cut
         ];
         let attrs = [
-            (guest(4, 4, 0), [0.0; 4], [true; 4], None, None),
-            (guest(8, 2, 4), [0.0, 0.0, 1.0, 1.0], [true, true, false, false], None, None),
+            attr(guest(4, 4, 0), [0.0; 4], [true; 4], None, None),
+            attr(guest(8, 2, 4), [0.0, 0.0, 1.0, 1.0], [true, true, false, false], None, None),
         ];
         let (packed, stride) = pack_vertex_layout(&attrs, |_| true);
         assert_eq!(stride, 8);
@@ -544,14 +572,14 @@ mod tests {
         // at 4, the second u8 cut by the stream's end.
         let vertices: Vec<u8> = vec![0x00, 0x80, 0xff, 0x7f, 200];
         let attrs = [
-            (
+            attr(
                 guest(3, 2, 0),
                 [0.0, 0.0, 1.0, 1.0],
                 [true; 4],
                 Some(true),
                 Some(2),
             ),
-            (
+            attr(
                 guest(0, 2, 4),
                 [0.0, 0.0, 0.0, 1.0],
                 [true; 4],
@@ -579,10 +607,10 @@ mod tests {
     #[ignore = "host bench, run explicitly"]
     fn bench_native_against_repacked() {
         let attrs = [
-            (guest(9, 3, 0), [0.0, 0.0, 1.0, 1.0], [true, true, true, false], None, None),
-            (guest(8, 2, 12), [0.0, 0.0, 1.0, 1.0], [true, true, false, false], None, None),
-            (guest(4, 4, 16), [0.0; 4], [true; 4], None, None),
-            (guest(5, 3, 20), [0.0, 0.0, 0.0, 1.0], [true; 4], None, None),
+            attr(guest(9, 3, 0), [0.0, 0.0, 1.0, 1.0], [true, true, true, false], None, None),
+            attr(guest(8, 2, 12), [0.0, 0.0, 1.0, 1.0], [true, true, false, false], None, None),
+            attr(guest(4, 4, 16), [0.0; 4], [true; 4], None, None),
+            attr(guest(5, 3, 20), [0.0, 0.0, 0.0, 1.0], [true; 4], None, None),
         ];
         let vertices: Vec<u8> = (0..100_000u32)
             .flat_map(|v| {
@@ -622,21 +650,21 @@ mod tests {
         // spellings the link now declares.
         let narrow = |told: bool| {
             [
-                (
+                attr(
                     guest(9, 3, 0),
                     [0.0, 0.0, 0.0, 1.0],
                     [true; 4],
                     None,
                     told.then_some(3),
                 ),
-                (
+                attr(
                     guest(9, 2, 12),
                     [0.0, 0.0, 1.0, 1.0],
                     [true; 4],
                     None,
                     told.then_some(2),
                 ),
-                (
+                attr(
                     guest(0, 2, 20),
                     [0.0, 0.0, 0.0, 1.0],
                     [true; 4],

@@ -312,7 +312,13 @@ impl GxmSceneRenderer {
             let observed: [bool; 4] =
                 std::array::from_fn(|c| attr.surplus_fill[c].observed());
             vertex_layout.push((attr.location, 0, vk::Format::UNDEFINED));
-            guest_attrs.push((guest, fill, observed, attr.int_fetch, attr.guest_components));
+            guest_attrs.push(GuestAttr {
+                guest,
+                fill,
+                observed,
+                int_fetch: attr.int_fetch,
+                guest_components: attr.guest_components,
+            });
         }
         if vertex_layout.len() as u32 > limits.max_vertex_input_attributes {
             return refuse(IneligibleReason::ResourceLimit);
@@ -437,7 +443,7 @@ impl GxmSceneRenderer {
             guest_attrs
                 .iter()
                 .zip(&packed)
-                .map(|((guest, fill, ..), attr)| {
+                .map(|(GuestAttr { guest, fill, .. }, attr)| {
                     (
                         guest.map_or(0, |guest| guest.offset as u32),
                         guest.map_or(9, |guest| guest.gxm_format),

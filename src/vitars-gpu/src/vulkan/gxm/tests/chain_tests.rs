@@ -4495,8 +4495,20 @@ fn geometry_writers_spell_exact_bytes() {
     // two lanes and one unbound: fill above the guest
     // lanes, the fill whole where nothing is bound.
     let attrs = [
-        (Some(guest), [0.0, 0.0, 0.5, 1.0], [true; 4], None, None),
-        (None, [0.25, 0.5, 0.75, 1.0], [true; 4], None, None),
+        GuestAttr {
+            guest: Some(guest),
+            fill: [0.0, 0.0, 0.5, 1.0],
+            observed: [true; 4],
+            int_fetch: None,
+            guest_components: None,
+        },
+        GuestAttr {
+            guest: None,
+            fill: [0.25, 0.5, 0.75, 1.0],
+            observed: [true; 4],
+            int_fetch: None,
+            guest_components: None,
+        },
     ];
     let (packed, stride) = pack_vertex_layout(&attrs, |_| true);
     assert_eq!(stride, 32, "a surplus fill keeps both lanes repacked");
