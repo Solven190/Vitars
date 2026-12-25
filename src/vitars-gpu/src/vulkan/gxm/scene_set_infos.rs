@@ -152,7 +152,7 @@ impl GxmSceneRenderer {
                 let attach_view = attach_views[index].unwrap_or(res.textures[index].2);
                 let converted = res.converted_at[index].expect("shader conversion converted");
                 let framebuffer = converted_framebuffer(
-                    &d,
+                    d,
                     &mut res.converted[converted],
                     convert.render_pass,
                     attach_view,
@@ -192,7 +192,7 @@ impl GxmSceneRenderer {
                 let attach_view = attach_views[index].unwrap_or(res.textures[index].2);
                 let converted = res.converted_at[index].expect("guest decode converted");
                 let framebuffer = converted_framebuffer(
-                    &d,
+                    d,
                     &mut res.converted[converted],
                     held.render_pass,
                     attach_view,
@@ -218,7 +218,7 @@ impl GxmSceneRenderer {
                 if !wanted {
                     continue;
                 }
-                let view = plane_aspect_view(&d, sample.source, sample.source_format, aspect)?;
+                let view = plane_aspect_view(d, sample.source, sample.source_format, aspect)?;
                 res.convert_views.push(view);
                 convert_writes.push((set, binding, convert_infos.len()));
                 convert_infos.push(
@@ -230,7 +230,7 @@ impl GxmSceneRenderer {
             let attach_view = res.textures[index].2;
             let converted = res.converted_at[index].expect("depth conversion converted");
             let framebuffer = converted_framebuffer(
-                &d,
+                d,
                 &mut res.converted[converted],
                 convert.render_pass,
                 attach_view,
@@ -286,7 +286,7 @@ impl GxmSceneRenderer {
                             continue;
                         }
                         let view = plane_aspect_view(
-                            &d,
+                            d,
                             group.group.source.image,
                             group.group.source.format,
                             aspect,
@@ -478,11 +478,11 @@ impl GxmSceneRenderer {
             .image_view(res.msaa_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
         let (writes_len, writes_time) = write_scene_sets(
-            &d,
-            &planned,
-            &set_plan,
-            &group_sets,
-            &texture_sets,
+            d,
+            planned,
+            set_plan,
+            group_sets,
+            texture_sets,
             &buffer_infos,
             &image_infos,
             &dest_info,
