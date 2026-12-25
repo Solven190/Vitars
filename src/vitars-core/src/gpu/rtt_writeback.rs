@@ -14,6 +14,7 @@
 //! written, WHEN a target's memory is ours to write, and at what stride.
 
 use crate::capture::{ColorSurface, Scene};
+use vitars_platform::gpu::{half_to_unorm2, half_to_unsigned_float};
 
 /// `VITARS_GXM_RTT_WRITEBACK=<max texels>` - the size cap on a written-back target, in
 /// texels. `0` turns the writeback off. Default 65536 (256x256), which covers every CPU-read
@@ -1214,19 +1215,19 @@ fn encode_row_float(format: u32, row: &[u8], out: &mut Vec<u8>) {
     let swizzle = (format >> 20) & 3;
     out.clear();
     for px in row.chunks_exact(8) {
-        let c =
-            |i: usize| crate::software_rasterizer::half_to_f32(u16::from_le_bytes([px[2 * i], px[2 * i + 1]]));
+        let h = |i: usize| u16::from_le_bytes([px[2 * i], px[2 * i + 1]]);
+        let c = |i: usize| crate::software_rasterizer::half_to_f32(h(i));
         match format & 0xF180_0000 {
             0xF000_0000 => out.extend_from_slice(&px[0..2]),
             0x0080_0000 => out.extend_from_slice(&px[0..4]),
             0x1080_0000 => out.extend_from_slice(&c(0).to_le_bytes()),
             0x2100_0000 => {
-                let (r, g, b) = (c(0), c(1), c(2));
+                let (r, g, b) = (h(0), h(1), h(2));
                 // Swizzle 1 puts red in the 10-bit lane at the top, as the decoder reads it.
                 let (l0, l1, l2) = if swizzle == 1 { (b, g, r) } else { (r, g, b) };
-                let w = unsigned_float(l0, 6)
-                    | (unsigned_float(l1, 6) << 11)
-                    | (unsigned_float(l2, 5) << 22);
+                let w = half_to_unsigned_float(l0, 6)
+                    | (half_to_unsigned_float(l1, 6) << 11)
+                    | (half_to_unsigned_float(l2, 5) << 22);
                 out.extend_from_slice(&w.to_le_bytes());
             }
             0x3100_0000 => {
@@ -1246,43 +1247,17 @@ fn encode_row_float(format: u32, row: &[u8], out: &mut Vec<u8>) {
                 out.extend_from_slice(&w.to_le_bytes());
             }
             0x4100_0000 => {
-                let (r, g, b, a) = (c(0), c(1), c(2), c(3));
+                let (r, g, b, a) = (h(0), h(1), h(2), h(3));
                 let (hi, mid, lo) = if swizzle == 1 { (r, g, b) } else { (b, g, r) };
-                let a2 = ((a.clamp(0.0, 1.0) * 3.0).round() as u32) & 3;
-                let w = (a2 << 30)
-                    | (unsigned_float(hi, 5) << 20)
-                    | (unsigned_float(mid, 5) << 10)
-                    | unsigned_float(lo, 5);
+                let w = (half_to_unorm2(a) << 30)
+                    | (half_to_unsigned_float(hi, 5) << 20)
+                    | (half_to_unsigned_float(mid, 5) << 10)
+                    | half_to_unsigned_float(lo, 5);
                 out.extend_from_slice(&w.to_le_bytes());
             }
             _ => {}
         }
     }
-}
-
-/// `v` as an UNSIGNED small float - 5 exponent bits (bias 15) over `mant` mantissa bits, no sign,
-/// the lanes of F11F11F10 and U2F10F10F10 - rounded to nearest. Negative, zero and NaN write 0;
-/// anything past the largest finite value saturates to it.
-fn unsigned_float(v: f32, mant: u32) -> u32 {
-    if v.is_nan() || v <= 0.0 {
-        return 0;
-    }
-    let max_finite = (30 << mant) | ((1 << mant) - 1);
-    let bits = v.to_bits();
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let frac = bits & 0x7f_ffff;
-    let (full, shift) = if exp >= 1 {
-        ((exp as u32) << 23 | frac, 23 - mant)
-    } else {
-        // Denormal in the small format: shift the implicit one down into the mantissa.
-        let s = (23 - mant) as i32 + 1 - exp;
-        if s >= 32 {
-            return 0;
-        }
-        (frac | 0x80_0000, s as u32)
-    };
-    let r = (full + (1 << (shift - 1))) >> shift;
-    r.min(max_finite)
 }
 
 /// Pack one RGBA8 row into the guest's 16-bit colour format, into `out`.
@@ -2154,44 +2129,4 @@ pub fn report_once(key: u64) -> bool {
     };
     LOCAL.with(|l| l.borrow_mut().insert(key));
     first
-}
-
-#[cfg(test)]
-mod float_writeback_tests {
-    use super::unsigned_float;
-
-    /// The decoder's reading of one unsigned small-float lane (`software_rasterizer.rs`, F11F11F10 / U2F10).
-    fn decode(bits: u32, mant: u32) -> f32 {
-        let exp = bits >> mant;
-        let m = bits & ((1 << mant) - 1);
-        let scale = (1u32 << mant) as f32;
-        if exp == 0 {
-            m as f32 / scale * 2f32.powi(-14)
-        } else {
-            (1.0 + m as f32 / scale) * 2f32.powi(exp as i32 - 15)
-        }
-    }
-
-    #[test]
-    fn an_unsigned_small_float_round_trips_through_the_decoders_layout() {
-        for mant in [5u32, 6] {
-            // Every representable value encodes to exactly its own bits.
-            for bits in 0..(31u32 << mant) {
-                let v = decode(bits, mant);
-                assert_eq!(
-                    unsigned_float(v, mant),
-                    bits,
-                    "mant {mant} bits {bits:#x} value {v}"
-                );
-            }
-            assert_eq!(unsigned_float(-1.0, mant), 0);
-            assert_eq!(unsigned_float(f32::NAN, mant), 0);
-            assert_eq!(
-                unsigned_float(1.0e9, mant),
-                (30 << mant) | ((1 << mant) - 1)
-            );
-        }
-        // Halfway between 1.0 and the next value up rounds away from 1.0.
-        assert_eq!(unsigned_float(1.0 + 1.0 / 128.0, 6), (15 << 6) | 1);
-    }
 }

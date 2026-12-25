@@ -33,9 +33,11 @@ pub(super) fn decode_guest_rows(
                 .zip(out.chunks_exact_mut(8))
             {
                 let lanes = decode_wide_descriptor_texel(texture.base_format, sel, texel);
-                for (lane, dst) in lanes.iter().zip(dst.chunks_exact_mut(2)) {
-                    dst.copy_from_slice(&lane.to_le_bytes());
-                }
+                let packed = u64::from(lanes[0])
+                    | u64::from(lanes[1]) << 16
+                    | u64::from(lanes[2]) << 32
+                    | u64::from(lanes[3]) << 48;
+                dst.copy_from_slice(&packed.to_le_bytes());
             }
         }
         return Some(out);

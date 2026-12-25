@@ -190,6 +190,63 @@ pub fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(sign | bits)
 }
 
+/// A half lane as an unsigned small float: 5 exponent
+/// bits (bias 15) over `mant` mantissa bits, no sign,
+/// rounded half up, negative, zero and NaN writing 0 and
+/// anything past the largest finite value saturating to
+/// it. The half and the lane share their exponent field,
+/// so the encode is one mantissa rounding on the bits
+/// alone: widening to f32 and narrowing back priced
+/// every texel of a float surface's substitute encode
+/// and writeback, where three lanes a texel paid it.
+pub fn half_to_unsigned_float(h: u16, mant: u32) -> u32 {
+    if h >> 15 == 1 {
+        return 0;
+    }
+    let max_finite = (30 << mant) | ((1 << mant) - 1);
+    if h & 0x7c00 == 0x7c00 {
+        return if h & 0x3ff == 0 { max_finite } else { 0 };
+    }
+    let rounded = (u32::from(h) + (1 << (9 - mant))) >> (10 - mant);
+    rounded.min(max_finite)
+}
+
+/// A half alpha as the 2-bit unorm lane of U2F10F10F10:
+/// clamped to [0, 1], scaled by three, rounded half up,
+/// NaN writing 0. The thresholds are the sixths, judged
+/// on the bits: the widening priced the fourth lane of
+/// every texel beside [`half_to_unsigned_float`].
+pub fn half_to_unorm2(h: u16) -> u32 {
+    if h >> 15 == 1 {
+        return 0;
+    }
+    let exp = (h >> 10) & 0x1f;
+    let mant = u32::from(h & 0x3ff);
+    if exp == 0x1f {
+        return if mant == 0 { 3 } else { 0 };
+    }
+    if exp >= 15 {
+        return 3;
+    }
+    // The value is `sig` scaled by 2^-shift; six times it
+    // against 1, 3 and 5 names the lane.
+    let (sig, shift) = if exp == 0 {
+        (mant, 24)
+    } else {
+        (1024 + mant, 25 - u32::from(exp))
+    };
+    let six = 6 * sig;
+    if six >= 5 << shift {
+        3
+    } else if six >= 3 << shift {
+        2
+    } else if six >= 1 << shift {
+        1
+    } else {
+        0
+    }
+}
+
 /// Encode an f32 as an IEEE-754 half-float,
 /// round-to-nearest-even, overflow saturating to
 /// infinity and underflow through the subnormals.
@@ -2322,7 +2379,7 @@ pub const GXM_BASE_FORMAT_YUV422: u32 = 0x92;
 mod tests {
     use super::{
         TexelSeam, TextureIdentityCounts, TextureIdentityEvent, color_format_to_texture_format,
-        decode_wide_texel, half_to_f32, wide_base_format,
+        decode_wide_texel, half_to_f32, half_to_unorm2, half_to_unsigned_float, wide_base_format,
     };
 
     #[test]
@@ -2439,6 +2496,46 @@ mod tests {
             };
             let want = if sign == 1 { -v } else { v };
             assert_eq!(half_to_f32(h).to_bits(), want.to_bits(), "{h:#06x}");
+        }
+    }
+
+    #[test]
+    fn half_lanes_spell_every_half_as_the_widening_did() {
+        // The widening spelling this replaces, as oracle:
+        // every one of the 65,536 halves through f32 and
+        // the small-float narrowing, both mantissa widths
+        // and the 2-bit alpha, NaN, infinity, subnormal
+        // and signed zero included, lands on the same lane.
+        let unsigned_float = |v: f32, mant: u32| {
+            if v.is_nan() || v <= 0.0 {
+                return 0;
+            }
+            let max_finite = (30 << mant) | ((1 << mant) - 1);
+            let bits = v.to_bits();
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let frac = bits & 0x7f_ffff;
+            let (full, shift) = if exp >= 1 {
+                ((exp as u32) << 23 | frac, 23 - mant)
+            } else {
+                let s = (23 - mant) as i32 + 1 - exp;
+                if s >= 32 {
+                    return 0;
+                }
+                (frac | 0x80_0000, s as u32)
+            };
+            ((full + (1 << (shift - 1))) >> shift).min(max_finite)
+        };
+        for h in 0..=u16::MAX {
+            let v = half_to_f32(h);
+            for mant in [5, 6] {
+                assert_eq!(
+                    half_to_unsigned_float(h, mant),
+                    unsigned_float(v, mant),
+                    "{h:#06x} mant {mant}"
+                );
+            }
+            let want = ((v.clamp(0.0, 1.0) * 3.0).round() as u32) & 3;
+            assert_eq!(half_to_unorm2(h), want, "{h:#06x} alpha");
         }
     }
 }

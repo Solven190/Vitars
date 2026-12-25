@@ -166,9 +166,51 @@ pub(super) fn decode_snorm8_rows(
 /// infinity, as the float attachment spelling does.
 /// The S8 bases take the table above instead: every
 /// lane they spell is one of its 256 halves.
+/// One unsigned small-float lane as the half it widens
+/// to: the lane and the half share their 5-bit exponent
+/// field, so the mantissa widens by a shift alone,
+/// subnormals included. An exponent of 31 spells a
+/// value past the half range and rounds to infinity, as
+/// the float decode and narrowing landed it.
+fn small_float_half(bits: u32, mant: u32) -> u16 {
+    if bits >> mant == 0x1f {
+        return 0x7c00;
+    }
+    (bits << (10 - mant)) as u16
+}
+
 pub(super) fn decode_wide_descriptor_texel(base_format: u32, sel: u32, guest: &[u8]) -> [u16; 4] {
     if let Some(lanes) = decode_snorm8_texel(snorm8_half_table(), base_format, sel, guest) {
         return lanes;
+    }
+    // The packed small-float bases widen lane by lane on
+    // the bits: through the shared f32 decoder and back
+    // to half priced every texel of a float surface's
+    // substitute reconstruction, where the encode beside
+    // it had already paid a conversion a lane.
+    if matches!(base_format, 0x1a | 0x9a) {
+        let byte = |i: usize| guest.get(i).copied().unwrap_or(0);
+        let word32 = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
+        let one = 0x3c00;
+        return if base_format == 0x1a {
+            let c0 = small_float_half(word32 & 0x7ff, 6);
+            let c1 = small_float_half((word32 >> 11) & 0x7ff, 6);
+            let c2 = small_float_half((word32 >> 22) & 0x3ff, 5);
+            if sel == 1 {
+                [c2, c1, c0, one]
+            } else {
+                [c0, c1, c2, one]
+            }
+        } else {
+            let ten = |sh: u32| small_float_half((word32 >> sh) & 0x3ff, 5);
+            // The 2-bit alpha over three, as halves.
+            let a = [0, 0x3555, 0x3955, one][((word32 >> 30) & 0x3) as usize];
+            if sel == 1 {
+                [ten(20), ten(10), ten(0), a]
+            } else {
+                [ten(0), ten(10), ten(20), a]
+            }
+        };
     }
     vitars_platform::gpu::decode_wide_texel(base_format, sel, guest)
         .unwrap_or([0.0; 4])

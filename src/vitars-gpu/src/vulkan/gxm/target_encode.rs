@@ -6,6 +6,7 @@
 use super::target_sample_budget::zeroed;
 use super::*;
 use crate::gxm::half_to_f32;
+use vitars_platform::gpu::{half_to_unorm2, half_to_unsigned_float};
 
 /// Whether encoding the readback into guest bytes changes
 /// nothing: the raw64 attachment holds the guest words
@@ -263,7 +264,8 @@ pub(super) fn encode_texel(kind: ColourKind, format: u32, px: &[u8], out: &mut [
 /// A float surface's texel from its halves, mirroring the
 /// core writeback's float row encoder.
 fn encode_texel_float(base: u32, sel: u32, px: &[u8], out: &mut [u8]) {
-    let c = |i: usize| half_to_f32(u16::from_le_bytes([px[2 * i], px[2 * i + 1]]));
+    let h = |i: usize| u16::from_le_bytes([px[2 * i], px[2 * i + 1]]);
+    let c = |i: usize| half_to_f32(h(i));
     match base {
         0xF000_0000 => put(out, &px[0..2]), // F16
         0x0080_0000 => put(out, &px[0..4]), // F16F16
@@ -271,11 +273,11 @@ fn encode_texel_float(base: u32, sel: u32, px: &[u8], out: &mut [u8]) {
         0x2100_0000 => {
             // F11F11F10: selector 1 puts red in the 10-bit
             // lane at the top, as the decoder reads it.
-            let (r, g, b) = (c(0), c(1), c(2));
+            let (r, g, b) = (h(0), h(1), h(2));
             let (l0, l1, l2) = if sel == 1 { (b, g, r) } else { (r, g, b) };
-            let w = unsigned_float(l0, 6)
-                | (unsigned_float(l1, 6) << 11)
-                | (unsigned_float(l2, 5) << 22);
+            let w = half_to_unsigned_float(l0, 6)
+                | (half_to_unsigned_float(l1, 6) << 11)
+                | (half_to_unsigned_float(l2, 5) << 22);
             put(out, &w.to_le_bytes());
         }
         0x3100_0000 => {
@@ -287,13 +289,12 @@ fn encode_texel_float(base: u32, sel: u32, px: &[u8], out: &mut [u8]) {
         }
         0x4100_0000 => {
             // U2F10F10F10 under a 2-bit unorm alpha.
-            let (r, g, b, a) = (c(0), c(1), c(2), c(3));
+            let (r, g, b, a) = (h(0), h(1), h(2), h(3));
             let (hi, mid, lo) = if sel == 1 { (r, g, b) } else { (b, g, r) };
-            let a2 = ((a.clamp(0.0, 1.0) * 3.0).round() as u32) & 3;
-            let w = (a2 << 30)
-                | (unsigned_float(hi, 5) << 20)
-                | (unsigned_float(mid, 5) << 10)
-                | unsigned_float(lo, 5);
+            let w = (half_to_unorm2(a) << 30)
+                | (half_to_unsigned_float(hi, 5) << 20)
+                | (half_to_unsigned_float(mid, 5) << 10)
+                | half_to_unsigned_float(lo, 5);
             put(out, &w.to_le_bytes());
         }
         _ => {}

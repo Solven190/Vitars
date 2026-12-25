@@ -529,6 +529,60 @@ mod tests {
         }
     }
 
+    /// The packed small-float widening is the float
+    /// decode bit for bit: every lane value of F11F11F10
+    /// and U2F10F10F10 in every position, the 2-bit alpha
+    /// and the selector swap included, against the shared
+    /// decoder rounded to half - the path it replaces.
+    #[test]
+    fn small_float_widening_matches_float_decode_for_every_lane() {
+        let want = |base_format: u32, sel: u32, guest: &[u8]| {
+            vitars_platform::gpu::decode_wide_texel(base_format, sel, guest)
+                .expect("wide base")
+                .map(vitars_platform::gpu::f32_to_half)
+        };
+        for sel in [0, 1, 2] {
+            for lane in 0..2048u32 {
+                for word in [
+                    lane,
+                    lane << 11,
+                    (lane & 0x3ff) << 22,
+                    lane | lane << 11 | (lane & 0x3ff) << 22,
+                ] {
+                    let guest = word.to_le_bytes();
+                    assert_eq!(
+                        decode_wide_descriptor_texel(0x1a, sel, &guest),
+                        want(0x1a, sel, &guest),
+                        "f11 sel {sel} word {word:#010x}"
+                    );
+                }
+            }
+            for lane in 0..1024u32 {
+                for alpha in 0..4u32 {
+                    let word = alpha << 30 | lane | lane << 10 | lane << 20;
+                    let guest = word.to_le_bytes();
+                    assert_eq!(
+                        decode_wide_descriptor_texel(0x9a, sel, &guest),
+                        want(0x9a, sel, &guest),
+                        "u2f10 sel {sel} word {word:#010x}"
+                    );
+                }
+            }
+            // A guest shorter than the texel reads zeroes
+            // past its end, as the float decode does.
+            for base_format in [0x1a, 0x9a] {
+                for len in 0..4 {
+                    let guest = [0xffu8, 0x7f, 0xc0, 0x01];
+                    assert_eq!(
+                        decode_wide_descriptor_texel(base_format, sel, &guest[..len]),
+                        want(base_format, sel, &guest[..len]),
+                        "base {base_format:#04x} sel {sel} len {len}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Synthetic bench: the logged 1440x408 S8S8S8S8
     /// shape decoded to half texels, the float decode
     /// a texel against the table rows, median a round.
