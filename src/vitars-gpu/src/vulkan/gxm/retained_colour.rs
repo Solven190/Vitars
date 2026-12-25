@@ -261,7 +261,7 @@ impl GuestDecodeSpec {
         !self.byte_texels
             && !self.raw_texels
             && (self.float_texels
-                || super::target_sample::descriptor_is_wide(self.base_format)
+                || super::descriptor_is_wide(self.base_format)
                 || self.base_format == 0x1b)
     }
 }
