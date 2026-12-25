@@ -464,6 +464,7 @@ mod chain_pending;
 mod chain_shape;
 mod colour_convert;
 mod depth_plan;
+mod depth_store;
 mod descriptor_sets;
 mod dest_input;
 mod driver_cache;
@@ -500,6 +501,7 @@ use colour_convert::{
 #[cfg(test)]
 use colour_convert::{colour_convert_wgsl, guest_decode_wgsl};
 use depth_plan::depth_sampleable;
+use depth_store::*;
 #[cfg(test)]
 use depth_plan::sampled_counts_carry;
 use descriptor_sets::*;
