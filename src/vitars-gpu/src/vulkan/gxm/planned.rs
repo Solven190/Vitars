@@ -386,7 +386,146 @@ pub(super) enum StagingSource {
     Direct(Texels, std::ops::Range<usize>),
 }
 
+
+/// The judged facts one scene's tail assembly spells
+/// into a [`PlannedScene`]: everything `plan_scene`
+/// decided gate by gate, before the derivations the
+/// assembly itself owns - the scaled extent, what a
+/// depth-only or scaled pass may read back and retain,
+/// the colour range a depth-only pass does not write,
+/// and the depth clear clamped into range. A wrong
+/// arm among those is a wrong picture or a lost
+/// surface whole: a scaled pass retained at the scaled
+/// extent, a depth-only pass reading back a colour
+/// attachment it never had, an empty scene retiring
+/// the depth surfaces under its clear.
+pub(super) struct SceneAssembly {
+    pub(super) depth_only: bool,
+    pub(super) depth_unused: bool,
+    /// The guest extent, before `scale`.
+    pub(super) guest_width: u32,
+    pub(super) guest_height: u32,
+    pub(super) scale: u32,
+    pub(super) colour: ColourKind,
+    pub(super) guest_format: u32,
+    pub(super) depth_format: vk::Format,
+    pub(super) samples: u32,
+    pub(super) stored_width: u32,
+    pub(super) stored_height: u32,
+    pub(super) raw_msaa: bool,
+    pub(super) expand: Option<usize>,
+    pub(super) dest_input: bool,
+    pub(super) start: ColourStart,
+    pub(super) adopt_colour: bool,
+    pub(super) adopt_depth: bool,
+    /// The pass intent's readback and retention asks,
+    /// before the depth-only and scale derivations.
+    pub(super) readback: bool,
+    pub(super) retain_colour: bool,
+    pub(super) depth_load: Option<(DepthKey, vk::Image, vk::ImageView)>,
+    pub(super) depth_store: Option<DepthKey>,
+    pub(super) depth_sample_store: Option<DepthKey>,
+    pub(super) stencil_addr: u32,
+    pub(super) depth_store_sampleable: bool,
+    pub(super) colour_addr: u32,
+    /// The colour target's guest bytes, before the
+    /// depth-only derivation zeroes the range.
+    pub(super) colour_bytes: u64,
+    pub(super) has_draws: bool,
+    /// The guest depth clear, before clamping.
+    pub(super) depth_clear: f32,
+    pub(super) stencil_clear: u8,
+    /// Arena bytes to reserve from the draws' uniform
+    /// estimate, and the draw list's reserve.
+    pub(super) arena_reserve: usize,
+    pub(super) draw_count: usize,
+}
+
 impl PlannedScene {
+
+    /// Assemble the planned scene from its judged
+    /// facts, taking the scene buffers out of the
+    /// spares pool and reserving the arena and draw
+    /// list to the planner's estimates. Every counter
+    /// and dedup map starts empty: the spares return
+    /// cleared, and a stale count would name bytes
+    /// this scene never placed.
+    pub(super) fn assemble(facts: SceneAssembly, spares: &mut PlanSpares) -> Self {
+        let mut arena = std::mem::take(&mut spares.arena);
+        arena.reserve(facts.arena_reserve);
+        let mut draws = std::mem::take(&mut spares.draws);
+        draws.reserve(facts.draw_count);
+        Self {
+            depth_only: facts.depth_only,
+            depth_unused: facts.depth_unused,
+            width: facts.guest_width * facts.scale,
+            height: facts.guest_height * facts.scale,
+            scale: facts.scale,
+            colour: facts.colour,
+            guest_format: facts.guest_format,
+            depth_format: facts.depth_format,
+            samples: facts.samples,
+            stored_width: facts.stored_width,
+            stored_height: facts.stored_height,
+            raw_msaa: facts.raw_msaa,
+            expand: facts.expand,
+            self_start: Vec::new(),
+            dest_input: facts.dest_input,
+            start: facts.start,
+            adopt_colour: facts.adopt_colour,
+            adopt_depth: facts.adopt_depth,
+            // A scaled pass reads back whole - its
+            // picture resolves to the guest extent on
+            // the CPU - and retains nothing, so no
+            // retained image names the scaled extent.
+            // A depth-only pass has no colour to do
+            // either with.
+            readback: !facts.depth_only && (facts.readback || facts.scale > 1),
+            retain_colour: !facts.depth_only && facts.retain_colour && facts.scale == 1,
+            depth_load: facts.depth_load,
+            depth_store: facts.depth_store,
+            depth_sample_store: facts.depth_sample_store,
+            stencil_addr: facts.stencil_addr,
+            depth_store_sampleable: facts.depth_store_sampleable,
+            colour_addr: facts.colour_addr,
+            colour_range: if facts.depth_only {
+                0
+            } else {
+                facts.colour_bytes
+            },
+            // A scene with no draws writes no colour
+            // surface - its clear is a readback only -
+            // so it retires nothing under it.
+            writes_colour: !facts.depth_only && facts.has_draws,
+            depth_clear: if facts.depth_clear.is_nan() {
+                1.0
+            } else {
+                facts.depth_clear.clamp(0.0, 1.0)
+            },
+            stencil_clear: facts.stencil_clear,
+            draws,
+            textures: std::mem::take(&mut spares.textures),
+            arena,
+            geometry: std::mem::take(&mut spares.geometry),
+            dynamic_packed: std::mem::take(&mut spares.dynamic_packed),
+            dynamic_clamped: std::mem::take(&mut spares.dynamic_clamped),
+            sa_banks: std::mem::take(&mut spares.sa_banks),
+            sa_dedup_hits: 0,
+            sa_dedup_bytes: 0,
+            window_blocks: std::mem::take(&mut spares.window_blocks),
+            window_buckets: std::mem::take(&mut spares.window_buckets),
+            window_dedup_hits: 0,
+            window_dedup_bytes: 0,
+            window_fills: Vec::new(),
+            depth_blocks: std::mem::take(&mut spares.depth_blocks),
+            depth_dedup_hits: 0,
+            depth_dedup_bytes: 0,
+            arena_bytes: ArenaBytes::default(),
+            staging: std::mem::take(&mut spares.staging),
+            staging_len: 0,
+            staging_writes: std::mem::take(&mut spares.staging_writes),
+        }
+    }
 
     /// The staging offset a piece of `len` bytes takes
     /// at `align`, under the same planning budget the
@@ -571,4 +710,130 @@ pub(super) struct PipeStats {
     pub(super) spirv_new: u64,
     pub(super) naga: std::time::Duration,
     pub(super) driver_create: std::time::Duration,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assembly() -> SceneAssembly {
+        SceneAssembly {
+            depth_only: false,
+            depth_unused: false,
+            guest_width: 960,
+            guest_height: 544,
+            scale: 1,
+            colour: ColourKind::Unorm8,
+            guest_format: 0,
+            depth_format: vk::Format::D24_UNORM_S8_UINT,
+            samples: 1,
+            stored_width: 960,
+            stored_height: 544,
+            raw_msaa: false,
+            expand: None,
+            dest_input: false,
+            start: ColourStart::Clear([0.0; 4]),
+            adopt_colour: false,
+            adopt_depth: false,
+            readback: false,
+            retain_colour: false,
+            depth_load: None,
+            depth_store: None,
+            depth_sample_store: None,
+            stencil_addr: 0,
+            depth_store_sampleable: false,
+            colour_addr: 0x1000,
+            colour_bytes: 960 * 544 * 4,
+            has_draws: true,
+            depth_clear: 0.5,
+            stencil_clear: 0,
+            arena_reserve: 0,
+            draw_count: 0,
+        }
+    }
+
+    #[test]
+    fn assembly_derives_extent_readback_and_retention() {
+        let mut spares = PlanSpares::default();
+        // Native, asked for both: both stand.
+        let mut facts = assembly();
+        facts.readback = true;
+        facts.retain_colour = true;
+        let planned = PlannedScene::assemble(facts, &mut spares);
+        assert_eq!((planned.width, planned.height), (960, 544));
+        assert!(planned.readback && planned.retain_colour);
+        assert_eq!(planned.colour_range, 960 * 544 * 4);
+        assert!(planned.writes_colour);
+        // Scaled: the extent doubles, readback is
+        // forced even unasked, and retention is
+        // refused even asked - no retained image may
+        // name the scaled extent.
+        let mut facts = assembly();
+        facts.scale = 2;
+        facts.retain_colour = true;
+        let planned = PlannedScene::assemble(facts, &mut spares);
+        assert_eq!((planned.width, planned.height), (1920, 1088));
+        assert!(planned.readback, "a scaled pass reads back whole");
+        assert!(!planned.retain_colour);
+        // Depth-only: no colour attachment, so no
+        // readback, no retention, no colour range and
+        // no colour written, whatever was asked.
+        let mut facts = assembly();
+        facts.depth_only = true;
+        facts.readback = true;
+        facts.retain_colour = true;
+        let planned = PlannedScene::assemble(facts, &mut spares);
+        assert!(!planned.readback && !planned.retain_colour);
+        assert_eq!(planned.colour_range, 0);
+        assert!(!planned.writes_colour);
+        // An empty colour scene writes no surface: its
+        // clear retires nothing under it.
+        let mut facts = assembly();
+        facts.has_draws = false;
+        let planned = PlannedScene::assemble(facts, &mut spares);
+        assert!(!planned.writes_colour);
+        assert_eq!(planned.colour_range, 960 * 544 * 4);
+    }
+
+    #[test]
+    fn assembly_clamps_the_depth_clear() {
+        let mut spares = PlanSpares::default();
+        for (guest, planned_clear) in [
+            (f32::NAN, 1.0),
+            (-0.25, 0.0),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (2.0, 1.0),
+        ] {
+            let mut facts = assembly();
+            facts.depth_clear = guest;
+            let planned = PlannedScene::assemble(facts, &mut spares);
+            assert_eq!(planned.depth_clear, planned_clear, "guest clear {guest}");
+        }
+    }
+
+    #[test]
+    fn assembly_drains_spares_and_reserves() {
+        let mut spares = PlanSpares::default();
+        spares.arena.reserve(4096);
+        let arena_ptr = spares.arena.as_ptr();
+        let mut facts = assembly();
+        facts.arena_reserve = 8192;
+        facts.draw_count = 64;
+        let planned = PlannedScene::assemble(facts, &mut spares);
+        // The spare allocation itself moves into the
+        // scene, reserved to the estimate; the pool
+        // keeps the empty spelling for the next scene.
+        assert_eq!(planned.arena.as_ptr(), arena_ptr);
+        assert!(planned.arena.is_empty());
+        assert!(planned.arena.capacity() >= 8192);
+        assert!(planned.draws.capacity() >= 64);
+        assert!(spares.arena.is_empty() && spares.draws.is_empty());
+        assert!(planned.textures.is_empty() && planned.geometry.is_empty());
+        assert_eq!(planned.sa_dedup_hits + planned.sa_dedup_bytes, 0);
+        assert_eq!(planned.window_dedup_hits + planned.window_dedup_bytes, 0);
+        assert_eq!(planned.depth_dedup_hits + planned.depth_dedup_bytes, 0);
+        assert_eq!(planned.arena_bytes.total(), 0);
+        assert_eq!(planned.staging_len, 0);
+    }
 }

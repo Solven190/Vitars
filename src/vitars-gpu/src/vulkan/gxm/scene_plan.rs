@@ -501,71 +501,44 @@ impl GxmSceneRenderer {
                     .saturating_add(windows)
             })
             ;
-        let mut arena = std::mem::take(&mut self.state.spares.arena);
-        arena.reserve(arena_reserve);
-        let mut draws = std::mem::take(&mut self.state.spares.draws);
-        draws.reserve(scene.draws.len());
-        let mut planned = PlannedScene {
-            depth_only: depth_only.is_some(),
-            depth_unused,
-            width: target.width * scale,
-            height: target.height * scale,
-            scale,
-            colour,
-            guest_format: target.format,
-            depth_format,
-            samples,
-            stored_width,
-            stored_height,
-            raw_msaa: raw,
-            expand,
-            self_start: Vec::new(),
-            dest_input,
-            start,
-            adopt_colour,
-            adopt_depth,
-            readback: depth_only.is_none() && (pass_intent.readback || scale > 1),
-            retain_colour: depth_only.is_none() && pass_intent.retain_colour && scale == 1,
-            depth_load,
-            depth_store: intent.store,
-            depth_sample_store,
-            stencil_addr: scene.stencil_addr,
-            depth_store_sampleable: depth_sampleable(device, depth_format, samples),
-            colour_addr: target.data_addr,
-            colour_range: if depth_only.is_some() {
-                0
-            } else {
-                target_bytes(target)
+        // The tail assembly and its derivations live
+        // in planned, beside the scene they spell.
+        let mut planned = PlannedScene::assemble(
+            SceneAssembly {
+                depth_only: depth_only.is_some(),
+                depth_unused,
+                guest_width: target.width,
+                guest_height: target.height,
+                scale,
+                colour,
+                guest_format: target.format,
+                depth_format,
+                samples,
+                stored_width,
+                stored_height,
+                raw_msaa: raw,
+                expand,
+                dest_input,
+                start,
+                adopt_colour,
+                adopt_depth,
+                readback: pass_intent.readback,
+                retain_colour: pass_intent.retain_colour,
+                depth_load,
+                depth_store: intent.store,
+                depth_sample_store,
+                stencil_addr: scene.stencil_addr,
+                depth_store_sampleable: depth_sampleable(device, depth_format, samples),
+                colour_addr: target.data_addr,
+                colour_bytes: target_bytes(target),
+                has_draws: !scene.draws.is_empty(),
+                depth_clear: scene.depth_clear,
+                stencil_clear: scene.stencil_clear,
+                arena_reserve,
+                draw_count: scene.draws.len(),
             },
-            writes_colour: depth_only.is_none() && !scene.draws.is_empty(),
-            depth_clear: if scene.depth_clear.is_nan() {
-                1.0
-            } else {
-                scene.depth_clear.clamp(0.0, 1.0)
-            },
-            stencil_clear: scene.stencil_clear,
-            draws,
-            textures: std::mem::take(&mut self.state.spares.textures),
-            arena,
-            geometry: std::mem::take(&mut self.state.spares.geometry),
-            dynamic_packed: std::mem::take(&mut self.state.spares.dynamic_packed),
-            dynamic_clamped: std::mem::take(&mut self.state.spares.dynamic_clamped),
-            sa_banks: std::mem::take(&mut self.state.spares.sa_banks),
-            sa_dedup_hits: 0,
-            sa_dedup_bytes: 0,
-            window_blocks: std::mem::take(&mut self.state.spares.window_blocks),
-            window_buckets: std::mem::take(&mut self.state.spares.window_buckets),
-            window_dedup_hits: 0,
-            window_dedup_bytes: 0,
-            window_fills: Vec::new(),
-            depth_blocks: std::mem::take(&mut self.state.spares.depth_blocks),
-            depth_dedup_hits: 0,
-            depth_dedup_bytes: 0,
-            arena_bytes: ArenaBytes::default(),
-            staging: std::mem::take(&mut self.state.spares.staging),
-            staging_len: 0,
-            staging_writes: std::mem::take(&mut self.state.spares.staging_writes),
-        };
+            &mut self.state.spares,
+        );
         // Texture images deduplicated by content identity plus every
         // property that changes the image; sampler state is separate.
         let mut dedup = std::mem::take(&mut self.state.spares.dedup);
