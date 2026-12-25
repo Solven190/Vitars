@@ -160,6 +160,9 @@ impl GxmSceneRenderer {
                 guest_attrs: gxp_guest_attr_spec(gxp),
                 colour_output_masked_off: colour_masked_off,
                 alpha_to_red: alpha_single,
+                // A unit bound at exactly zero LOD bias samples without the bias
+                // lane; the mask is in the draw-state key beside the blend state.
+                zero_bias_units: key.zero_bias_units,
                 patched_against: (!gxp.fprog_patched_vprog.is_empty())
                     .then(|| gxp.fprog_patched_vprog.clone()),
             },
@@ -451,6 +454,7 @@ impl GxmSceneRenderer {
             depth_clamp: device.depth_clamp(),
             depth_only: planned.depth_only,
             depthless: planned.depth_unused,
+            zero_bias_units: key.zero_bias_units,
         };
         let pipeline_started = std::time::Instant::now();
         let pipeline = self.pipeline(device, pipeline_key, &linked, render_pass);

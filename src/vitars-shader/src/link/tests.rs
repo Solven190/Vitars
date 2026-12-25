@@ -1144,6 +1144,67 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_bias_unit_samples_and_prefetches_without_the_bias_lane() {
+        // The guest default bias is exactly zero, and the standing spelling still
+        // loads the per-draw lane into every sample. A unit the caller names zero
+        // spells plain `textureSample`; a guest-biased sample keeps its own term
+        // alone, and a unit not named keeps the lane whole.
+        let body = "  let a = textureSampleBias(t0, s0, vec2<f32>(pa[0], pa[1]), gxp_depth.tex_bias[0][0]);\n\
+                    let b = textureSampleBias(t0, s0, vec2<f32>(vec2<f32>(pa[0], pa[1]) / pa[3]), bitcast<f32>(r[2]) + gxp_depth.tex_bias[0][0]);\n\
+                    let c = textureSampleBias(t5, s5, vec2<f32>(pa[0], pa[1]), gxp_depth.tex_bias[1][1]);\n";
+        let elided = crate::wgsl::elide_zero_texture_bias(body, 1);
+        assert!(
+            elided.contains("let a = textureSample(t0, s0, vec2<f32>(pa[0], pa[1]));"),
+            "{elided}"
+        );
+        assert!(
+            elided.contains(
+                "let b = textureSampleBias(t0, s0, vec2<f32>(vec2<f32>(pa[0], pa[1]) / pa[3]), bitcast<f32>(r[2]));"
+            ),
+            "{elided}"
+        );
+        assert!(
+            elided.contains("let c = textureSampleBias(t5, s5, vec2<f32>(pa[0], pa[1]), gxp_depth.tex_bias[1][1]);"),
+            "{elided}"
+        );
+        assert_eq!(crate::wgsl::elide_zero_texture_bias(body, 0), body);
+        // The prefetch of a zero unit spells plain too; unnamed, it keeps the lane.
+        let emit = |zero_bias_units: u64| {
+            let (vprog, mut fprog) = projective_pair(4);
+            fprog.interpolants[0].prefetch.as_mut().unwrap().lookup =
+                crate::container::PrefetchLookup::Plain;
+            let fsh = fragment_reading(&[0, 2]);
+            let vsh = shader(
+                ProgramKind::Vertex,
+                vec![instr(Op::Mov, Some(Operand::plain(Bank::Output, 6, 2)), vec![Operand::plain(Bank::PrimaryAttr, 0, 1)], [true; 4])],
+            );
+            let iface = plan_interface(&vprog, &fprog, &fsh, false).unwrap();
+            let mut fplan = plan_bindings(&fsh, 0, |_| false);
+            for pf in &iface.prefetches {
+                fplan.samplers.push(pf.binding());
+            }
+            fplan.zero_bias_units = zero_bias_units;
+            let vplan = plan_vertex_bindings(&vprog, &vsh);
+            let locations = (iface.components.len() as u32).div_ceil(4);
+            build_linked_module(
+                &emit_body(&vsh).unwrap(), &vplan, &vprog, &[], &emit_body(&fsh).unwrap(), &fplan, &fprog, &[],
+                &iface, locations, false,
+            )
+        };
+        let zero = emit(1 << 4);
+        assert!(
+            zero.contains("textureSample(t4, s4, vec2<f32>(in.v1.x, in.v1.y));"),
+            "{zero}"
+        );
+        assert!(!zero.contains("textureSampleBias(t4"), "{zero}");
+        let biased = emit(0);
+        assert!(
+            biased.contains("textureSampleBias(t4, s4, vec2<f32>(in.v1.x, in.v1.y), gxp_depth.tex_bias[1][0]);"),
+            "{biased}"
+        );
+    }
+
+    #[test]
     fn a_one_register_prefetch_read_as_four_bytes_is_packed_as_four_bytes() {
         // The one-register prefetch holds what the fetch returns in the TEXTURE's format; a
         // program that reads it only as `unpack4x8unorm` is reading four unorm bytes, so the

@@ -105,6 +105,8 @@ pub(super) fn build_gxp_pipeline<P>(
         guest_attrs: guest_attrs.clone(),
         colour_output_masked_off,
         alpha_to_red: alpha_single && !raw64_output,
+        // The wgpu chain keeps the standing bias-lane spelling whole.
+        zero_bias_units: 0,
         patched_against: (!gxp.fprog_patched_vprog.is_empty()).then(|| gxp.fprog_patched_vprog.clone()),
     };
     // A translation paid IN the frame names its pair and why the memo missed (never

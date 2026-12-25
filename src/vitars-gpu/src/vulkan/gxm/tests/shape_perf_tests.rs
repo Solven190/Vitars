@@ -2135,3 +2135,102 @@ fn bench_masked_heavy_fragment() {
     );
     eprintln!("bench masked heavy fragment: last fresh naga {naga:?} driver {driver:?}");
 }
+
+/// A textured draw bound at exactly zero LOD bias,
+/// the guest default, links its samples without the
+/// bias lane; the same draw bound biased keeps the
+/// lane and is its own pipeline, and both paint the
+/// one texel picture whole. On lavapipe.
+#[test]
+fn a_zero_bias_binding_draws_plain_and_a_biased_one_keeps_its_lane() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let zero = scene(vec![textured_draw(2, 0.0, 1.0)]);
+    let mut biased_draw = textured_draw(2, 0.0, 1.0);
+    Arc::make_mut(&mut biased_draw.gxp.as_mut().expect("gxp").textures)[0].lod_bias = 2.0;
+    let biased = scene(vec![biased_draw]);
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let draw_once = |renderer: &mut GxmSceneRenderer, pass: &RenderScene| match renderer
+        .draw_scene(&device, pass, [0.0, 0.0, 0.0, 1.0])
+        .expect("textured scene")
+    {
+        GxmSceneOutcome::Drawn(pixels) => pixels,
+        GxmSceneOutcome::Ineligible(reason) => {
+            panic!("textured scene refused: {}", reason.as_str())
+        }
+    };
+    let zero_pixels = draw_once(&mut renderer, &zero);
+    let pipelines = renderer.state.pipelines.len();
+    assert_eq!(draw_once(&mut renderer, &zero), zero_pixels);
+    assert_eq!(
+        renderer.state.pipelines.len(),
+        pipelines,
+        "the zero spelling is held"
+    );
+    assert_eq!(draw_once(&mut renderer, &biased), zero_pixels);
+    assert_eq!(
+        renderer.state.pipelines.len(),
+        pipelines + 1,
+        "the biased spelling is its own pipeline"
+    );
+    assert_eq!(texel(&zero_pixels, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(texel(&zero_pixels, 7, 0), [0, 255, 0, 255]);
+}
+
+/// A fullscreen 960x544 textured draw repeated a
+/// hundred times a scene: every fragment samples its
+/// one texture implicitly, the shape every textured
+/// guest draw spells. Ignored bench.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_textured_fullscreen_draws() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut one = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut one.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.width = 512;
+        tex.height = 512;
+        tex.row_bytes = 512 * 4;
+        tex.rgba = Texels::ready(vec![128; 512 * 512 * 4]);
+        tex.min_filter_linear = true;
+        tex.mag_filter_linear = true;
+        tex.mip_filter = 1;
+    }
+    one.viewport = [480.0, 272.0, 480.0, -272.0, 0.5, 0.5];
+    one.gxp.as_mut().expect("gxp").viewport = one.viewport;
+    let mut pass = scene(vec![one; 100]);
+    {
+        let target = pass.target.as_mut().expect("target");
+        target.data_addr = 0x1000_0000;
+        target.width = 960;
+        target.height = 544;
+        target.stride_px = 960;
+    }
+    let mut renderer = GxmSceneRenderer::new(&device);
+    for _ in 0..3 {
+        chain_drawn(
+            renderer
+                .draw_chain(&device, std::slice::from_ref(&pass), [0.0, 0.0, 0.0, 1.0], 16)
+                .expect("textured bench chain"),
+        );
+    }
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        for _ in 0..10 {
+            chain_drawn(
+                renderer
+                    .draw_chain(&device, std::slice::from_ref(&pass), [0.0, 0.0, 0.0, 1.0], 16)
+                    .expect("textured bench chain"),
+            );
+        }
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "bench textured fullscreen draws: 10 chains of 100 draws median {:.1}ms min {:.1}ms",
+        times[times.len() / 2],
+        times[0]
+    );
+}

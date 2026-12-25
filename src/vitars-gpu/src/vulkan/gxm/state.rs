@@ -344,6 +344,7 @@ mod tests {
             depth_clamp: false,
             depth_only: false,
             depthless: false,
+            zero_bias_units: 0,
         }
     }
 

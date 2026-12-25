@@ -3969,6 +3969,7 @@ fn pipeline_key_equality_is_exact() {
         depth_only: false,
         depthless: false,
         fragment_elided: false,
+        zero_bias_units: 0,
     };
     let shared: Arc<[u8]> = Arc::from([1u8; 64]);
     // Same shared blob, same state: equal. Equal content in
@@ -5405,6 +5406,7 @@ fn authored_window_and_sampler_pairs_link_to_their_bindings() {
             guest_attrs: Vec::new(),
             colour_output_masked_off: false,
             alpha_to_red: false,
+            zero_bias_units: 0,
             patched_against: None,
         },
     )
@@ -5428,6 +5430,7 @@ fn authored_window_and_sampler_pairs_link_to_their_bindings() {
             guest_attrs: Vec::new(),
             colour_output_masked_off: false,
             alpha_to_red: false,
+            zero_bias_units: 0,
             patched_against: None,
         },
     )
@@ -5464,6 +5467,7 @@ fn authored_destination_pair_links_to_its_binding() {
             guest_attrs: Vec::new(),
             colour_output_masked_off: false,
             alpha_to_red: false,
+            zero_bias_units: 0,
             patched_against: None,
         },
     )
@@ -5530,6 +5534,7 @@ fn authored_destination_pair_links_dual_source() {
             guest_attrs: Vec::new(),
             colour_output_masked_off: false,
             alpha_to_red: false,
+            zero_bias_units: 0,
             patched_against: None,
         },
     )

@@ -391,6 +391,14 @@ pub struct LinkOptions {
     /// both dual-source terms too - and a destination read sees the stored value (the host's
     /// red) as its alpha. Default `false`: nothing changes.
     pub alpha_to_red: bool,
+    /// GXM fragment texture units (bit `u` = unit `u`) whose bound texture's LOD bias is
+    /// exactly zero, the guest default. An implicit sample of such a unit spells plain
+    /// `textureSample` and a guest-biased one keeps only its own term, where the standing
+    /// spelling loads the per-draw bias lane and hands it to `textureSampleBias` a sample -
+    /// a uniform load and a bias operand on every textured fragment for a value that is
+    /// zero. Default `0` (no unit known zero): nothing changes. Like every per-draw
+    /// option here it MUST be folded into the module cache key by any caller that varies it.
+    pub zero_bias_units: u64,
     /// The vertex program the fragment was PATCHED against at
     /// `sceGxmShaderPatcherCreateFragmentProgram`, when that is a different program from the
     /// one being linked. `None` (the default, and every caller outside the live renderer)
@@ -480,6 +488,7 @@ pub(super) fn opts_scalars_eq(a: &LinkOptions, b: &LinkOptions) -> bool {
         && a.dest_multisampled == b.dest_multisampled
         && a.colour_output_masked_off == b.colour_output_masked_off
         && a.alpha_to_red == b.alpha_to_red
+        && a.zero_bias_units == b.zero_bias_units
         && a.guest_attrs == b.guest_attrs
 }
 

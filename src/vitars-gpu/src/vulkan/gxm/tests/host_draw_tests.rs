@@ -2535,6 +2535,7 @@ fn pipeline_variants_share_one_spirv_translation() {
             guest_attrs: Vec::new(),
             colour_output_masked_off: false,
             alpha_to_red: false,
+            zero_bias_units: 0,
             patched_against: None,
         },
     )

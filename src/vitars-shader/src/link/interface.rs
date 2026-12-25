@@ -250,6 +250,7 @@ pub fn link_programs_with(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Re
     }
     fplan.alpha_to_red = opts.alpha_to_red && !opts.raw64_output;
     fplan.dest_multisampled = opts.dest_multisampled;
+    fplan.zero_bias_units = opts.zero_bias_units;
 
     // Interpolated scalar components packed four per `@location` vec4. Both stages declare the
     // same interface, so the counts are equal by construction.
@@ -294,6 +295,10 @@ pub fn link_programs_with(vbytes: &[u8], fbytes: &[u8], opts: LinkOptions) -> Re
     // What stays dynamic, four words at a time where the body reads them so - `quad_mem_reads`.
     let vbody = crate::module::quad_mem_reads(&vbody, "gxp_mem");
     let fbody = crate::module::quad_mem_reads(&fbody, "gxp_fmem");
+    // A unit bound at exactly zero LOD bias samples without the bias lane - see
+    // `LinkOptions::zero_bias_units`. The memoised body keeps the standing spelling;
+    // the draw's knowledge rewrites this link's copy alone.
+    let fbody = crate::wgsl::elide_zero_texture_bias(&fbody, opts.zero_bias_units);
 
     prof.lap(2);
     let wgsl = build_linked_module(

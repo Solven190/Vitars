@@ -873,12 +873,22 @@ pub(super) fn build_linked_module(
             }
             continue;
         }
-        let _ = writeln!(
-            m,
-            "  let pf{i} = textureSampleBias(t{0}, s{0}, vec{n}<f32>({coord}), {1});",
-            pf.unit,
-            crate::wgsl::texture_bias(pf.unit)
-        );
+        // A unit bound at exactly zero LOD bias prefetches plain, as its own samples
+        // spell - see `LinkOptions::zero_bias_units`.
+        if pf.unit < 64 && fplan.zero_bias_units & (1u64 << pf.unit) != 0 {
+            let _ = writeln!(
+                m,
+                "  let pf{i} = textureSample(t{0}, s{0}, vec{n}<f32>({coord}));",
+                pf.unit
+            );
+        } else {
+            let _ = writeln!(
+                m,
+                "  let pf{i} = textureSampleBias(t{0}, s{0}, vec{n}<f32>({coord}), {1});",
+                pf.unit,
+                crate::wgsl::texture_bias(pf.unit)
+            );
+        }
         if pf.regs == 4 {
             // Four registers: the same four components UNPACKED, one full-precision component
             // each. The one program in these corpora that asks for this reads them back with an

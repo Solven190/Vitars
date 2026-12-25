@@ -152,6 +152,10 @@ pub struct BindingPlan {
     /// Splat the colour's alpha into every channel and read the destination's red as its
     /// alpha. Set by the link from [`crate::link::LinkOptions::alpha_to_red`].
     pub alpha_to_red: bool,
+    /// Fragment texture units whose bound LOD bias is exactly zero, so a prefetch of one
+    /// spells plain `textureSample`. Set by the link from
+    /// [`crate::link::LinkOptions::zero_bias_units`].
+    pub zero_bias_units: u64,
     /// The guest-memory windows THIS (fragment) program's 0xE8 loads read through, in the order
     /// the `gxp_fmem` binding lays them out. Empty for the overwhelming majority; a fragment
     /// that loads memory reaches its buffer through `sceGxmSetFragmentUniformBuffer`, which is
@@ -641,6 +645,7 @@ pub fn plan_bindings(shader: &Shader, uniform_regs: u32, is_cube: impl Fn(u8) ->
         raw64_output: false,
         dest_multisampled: false,
         alpha_to_red: false,
+        zero_bias_units: 0,
         // A plan built from the SHADER alone cannot resolve a window - that needs the
         // program's containers and parameter table - so it carries none, and
         // `link_programs` fills them in. Same shape as `VertexAttribute::surplus_fill`.

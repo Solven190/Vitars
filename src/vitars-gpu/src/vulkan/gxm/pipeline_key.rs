@@ -252,6 +252,12 @@ pub(super) struct PipelineKey {
     /// so an elided variant never shares a pipeline
     /// with the same program writing colour.
     pub(super) fragment_elided: bool,
+    /// Fragment texture units bound at exactly zero
+    /// LOD bias: the linked module spells their
+    /// samples without the bias lane, so a zero and a
+    /// biased binding of one pair are two modules and
+    /// never share a pipeline.
+    pub(super) zero_bias_units: u64,
 }
 
 impl PartialEq for PipelineKey {
@@ -293,6 +299,7 @@ impl PartialEq for PipelineKey {
             && self.depth_only == other.depth_only
             && self.depthless == other.depthless
             && self.fragment_elided == other.fragment_elided
+            && self.zero_bias_units == other.zero_bias_units
             && blob(&self.vprog, &other.vprog)
             && blob(&self.fprog, &other.fprog)
             && blob(&self.patched, &other.patched)
@@ -374,6 +381,26 @@ impl PipelineKey {
             // Creation disables the bias with the test,
             // so its factors split nothing.
             self.depth_bias = (0, 0);
+        }
+        // The bias mask names module text only where
+        // the fragment samples the unit and its body
+        // stands: an elided body is cut whole, and a
+        // unit the program never samples spells
+        // nothing either way.
+        if self.fragment_elided {
+            self.zero_bias_units = 0;
+        } else {
+            let sampled = self
+                .sampler_units
+                .iter()
+                .fold(0u64, |mask, unit| {
+                    if *unit < 64 {
+                        mask | (1u64 << unit)
+                    } else {
+                        mask
+                    }
+                });
+            self.zero_bias_units &= sampled;
         }
         self.sampler_units.fill(0);
         self.vertex_sampler_units.fill(0);

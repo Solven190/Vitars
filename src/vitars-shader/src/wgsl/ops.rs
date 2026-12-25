@@ -1707,6 +1707,80 @@ pub(crate) fn texture_bias(unit: u8) -> String {
     format!("gxp_depth.tex_bias[{}][{}]", unit / 4, unit % 4)
 }
 
+/// Drop the texture's own LOD-bias term from every sample of a unit in `zero_bias_units`
+/// (bit `u` = unit `u`), whose bound bias the caller established is exactly zero: an
+/// implicit sample spells plain `textureSample`, and a guest-biased sample keeps only the
+/// guest's term. The body is emitted from the program alone, before any binding is known,
+/// so the term stands in the text as [`texture_bias`]'s lane and this is where the draw's
+/// knowledge lands. Only the two spellings [`tex_call`] makes are rewritten - the lane
+/// whole as the bias argument, or ` + lane` closing it; the guest's own term is a register
+/// read and cannot spell the lane, so no other text can match. A call that matches neither
+/// stands exactly as emitted.
+pub(crate) fn elide_zero_texture_bias(body: &str, zero_bias_units: u64) -> String {
+    const CALL: &str = "textureSampleBias(t";
+    if zero_bias_units == 0 || !body.contains(CALL) {
+        return body.to_string();
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(at) = rest.find(CALL) {
+        let call = &rest[at..];
+        // The unit is the digits between the `t` and the comma that ends the first argument.
+        let unit_end = CALL.len()
+            + call[CALL.len()..]
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(call.len() - CALL.len());
+        let unit: Option<u8> = call[CALL.len()..unit_end].parse().ok();
+        // The call's closing parenthesis, by balance: the coordinate constructor and a
+        // projective divide nest inside it.
+        let mut depth = 0usize;
+        let mut close = None;
+        for (i, c) in call.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let rewritten = match (unit, close) {
+            (Some(unit), Some(close))
+                if unit < 64 && zero_bias_units & (1u64 << unit) != 0 =>
+            {
+                let lane = texture_bias(unit);
+                let inner = &call[..close];
+                if let Some(head) = inner.strip_suffix(&format!(", {lane}")) {
+                    Some(format!("textureSample{}", &head["textureSampleBias".len()..]))
+                } else {
+                    inner
+                        .strip_suffix(&format!(" + {lane}"))
+                        .map(str::to_string)
+                }
+                .map(|text| (text, close))
+            }
+            _ => None,
+        };
+        match rewritten {
+            Some((text, close)) => {
+                out.push_str(&rest[..at]);
+                out.push_str(&text);
+                rest = &call[close..];
+            }
+            None => {
+                out.push_str(&rest[..at + CALL.len()]);
+                rest = &call[CALL.len()..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The sample call [`emit_tex`] makes, as WGSL text - `FUNC(tex, samp, vecK<f32>(...)EXTRA)`.
 pub(super) fn tex_call(instr: &Instr, unit: u8, coords: u8, coord_half: bool, lod: TexLod, kind: ProgramKind) -> Option<String> {
     let (tex, samp) = sampler_names(kind, unit);

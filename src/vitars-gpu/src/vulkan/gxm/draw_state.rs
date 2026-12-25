@@ -203,6 +203,28 @@ impl DrawStateScene {
     }
 }
 
+/// The fragment texture units this draw binds at
+/// exactly zero LOD bias, the guest default: bit `u`
+/// for unit `u`. A unit bound twice at different
+/// biases is biased whole, never zero on one binding
+/// and read through the other. The link spells such a
+/// unit's samples without the bias lane, so the mask
+/// is draw state exactly as the blend equations are.
+pub(super) fn zero_bias_units(gxp: &GxpRecompile) -> u64 {
+    let mut zero = 0u64;
+    let mut biased = 0u64;
+    for bound in gxp.textures.iter() {
+        if bound.unit < 64 {
+            if bound.lod_bias == 0.0 {
+                zero |= 1u64 << bound.unit;
+            } else {
+                biased |= 1u64 << bound.unit;
+            }
+        }
+    }
+    zero & !biased
+}
+
 /// One draw's state as `plan_draw` reads it before and
 /// through pipeline selection, whole: the program and
 /// attribute allocations by identity (the entry pins
@@ -257,6 +279,7 @@ pub(super) struct DrawStateKey {
     pub(super) region_clip_mode: u32,
     pub(super) region_clip_rect: [u32; 4],
     pub(super) mem_window_counts: [usize; 2],
+    pub(super) zero_bias_units: u64,
     pub(super) scene: DrawStateScene,
 }
 
@@ -286,6 +309,7 @@ impl DrawStateKey {
             region_clip_mode: draw.region_clip.mode,
             region_clip_rect: draw.region_clip.rect,
             mem_window_counts: [gxp.mem_windows.len(), gxp.frag_mem_windows.len()],
+            zero_bias_units: zero_bias_units(gxp),
             scene,
         }
     }
@@ -323,6 +347,7 @@ impl DrawStateKey {
             self.region_clip_mode,
             self.region_clip_rect,
             self.mem_window_counts,
+            self.zero_bias_units,
         )
     }
 
@@ -357,6 +382,7 @@ impl DrawStateKey {
             draw.region_clip.mode,
             draw.region_clip.rect,
             [gxp.mem_windows.len(), gxp.frag_mem_windows.len()],
+            zero_bias_units(gxp),
         )
     }
 
@@ -390,6 +416,7 @@ impl DrawStateKey {
             && self.region_clip_mode == draw.region_clip.mode
             && self.region_clip_rect == draw.region_clip.rect
             && self.mem_window_counts == [gxp.mem_windows.len(), gxp.frag_mem_windows.len()]
+            && self.zero_bias_units == zero_bias_units(gxp)
             && self.scene == scene
             && blob(&self.vprog, &gxp.vprog)
             && blob(&self.fprog, &gxp.fprog)
@@ -425,6 +452,7 @@ fn draw_state_hash(
     region_clip_mode: u32,
     region_clip_rect: [u32; 4],
     mem_window_counts: [usize; 2],
+    zero_bias_units: u64,
 ) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     let mut mix = |value: u64| {
@@ -468,6 +496,7 @@ fn draw_state_hash(
         mem_window_counts[0] as u32,
     ));
     mix(mem_window_counts[1] as u64);
+    mix(zero_bias_units);
     mix(scene.render_pass);
     mix(pair(scene.width, scene.height));
     mix(pair(scene.samples, scene.scale));
@@ -537,6 +566,7 @@ impl PartialEq for DrawStateKey {
             && self.region_clip_mode == other.region_clip_mode
             && self.region_clip_rect == other.region_clip_rect
             && self.mem_window_counts == other.mem_window_counts
+            && self.zero_bias_units == other.zero_bias_units
             && self.scene == other.scene
             && blob(&self.vprog, &other.vprog)
             && blob(&self.fprog, &other.fprog)
