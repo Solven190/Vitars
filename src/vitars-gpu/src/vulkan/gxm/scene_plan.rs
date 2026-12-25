@@ -628,22 +628,10 @@ impl GxmSceneRenderer {
         // The clip verdict is measured only once the whole scene has
         // planned, so a refused scene neither measures nor settles a
         // verdict. Each draw's depth block was laid out with the
-        // uncorrected sign and reciprocal fit; patch the verdict in.
-        if !planned.draws.is_empty() {
-            let (scene_negw, depth_fit) = self.state.clip.decide(scene);
-            for draw in &planned.draws {
-                let corrected = scene_negw
-                    && self.state.clip.pair_takes(draw.pair_key)
-                    && draw.viewport_enabled;
-                // The sign table and its tests live in
-                // clip_verdict.
-                let sign = clip_sign(corrected, self.state.clip.mode);
-                let base = draw.depth_block_offset as usize;
-                planned.arena[base + 8..base + 12].copy_from_slice(&sign.to_le_bytes());
-                planned.arena[base + 16..base + 20].copy_from_slice(&depth_fit.0.to_le_bytes());
-                planned.arena[base + 20..base + 24].copy_from_slice(&depth_fit.1.to_le_bytes());
-            }
-        }
+        // uncorrected sign and reciprocal fit; the patch and its
+        // tests live in clip_verdict, beside the verdict it patches
+        // in.
+        self.state.clip.patch_planned(scene, &mut planned);
         dedup.clear();
         self.state.spares.dedup = dedup;
         Ok(planned)
