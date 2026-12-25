@@ -18,26 +18,6 @@ pub(super) fn selector(texture: &GxmTexture) -> u32 {
     (texture.swizzle >> 12) & 0x7
 }
 
-pub(super) fn kind_of(
-    addr: u32,
-    width: u32,
-    height: u32,
-    stride_px: u32,
-    format: u32,
-    gamma: bool,
-) -> ColourKind {
-    ColourKind::of(&RttTarget {
-        data_addr: addr,
-        width,
-        height,
-        format,
-        gamma,
-        msaa_downscale: false,
-        multisample: 0,
-        stride_px,
-    })
-}
-
 /// The attachment kind a surface spells, read through
 /// its target spelling so no consumer rebuilds the
 /// surface by hand only to ask its kind.

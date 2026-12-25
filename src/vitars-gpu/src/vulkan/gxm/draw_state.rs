@@ -25,11 +25,19 @@ pub(super) enum ColourKind {
 
 impl ColourKind {
     pub(super) fn of(target: &RttTarget) -> Self {
-        if vitars_platform::gpu::raw64_color_format(target.format) {
+        Self::of_format(target.format, target.gamma)
+    }
+    /// The kind a colour format and gamma spell alone,
+    /// for a holder of neither a target nor a surface:
+    /// a chain entry stands at the raster extent, so
+    /// spelling it as either identity only to ask its
+    /// kind would name a surface it is not.
+    pub(super) fn of_format(format: u32, gamma: bool) -> Self {
+        if vitars_platform::gpu::raw64_color_format(format) {
             Self::Raw64
-        } else if vitars_platform::gpu::float_color_format(target.format) {
+        } else if vitars_platform::gpu::float_color_format(format) {
             Self::Float16
-        } else if target.gamma {
+        } else if gamma {
             Self::Srgb8
         } else {
             Self::Unorm8

@@ -165,17 +165,11 @@ pub(super) fn log_chain_surface_stats(targets: &mut [GxmChainTarget], diag: &Cha
     for (index, target) in targets.iter_mut().enumerate() {
         if index < MAX_LOGGED_SCENES {
             // The entry's extent is the raster picture,
-            // not a stored surface: only its kind is
-            // spelled here, and the stats below read the
-            // raster extent as they always have.
-            let kind = kind_of(
-                target.data_addr,
-                target.width,
-                target.height,
-                target.stride_px,
-                target.format,
-                target.gamma,
-            );
+            // not a stored surface: its kind is spelled
+            // from format and gamma alone, and the stats
+            // below read the raster extent as they
+            // always have.
+            let kind = ColourKind::of_format(target.format, target.gamma);
             let stats = surface_stats(&target.rgba, kind, target.width, target.height);
             tracing::info!(
                 target: "vitars::gxm",
