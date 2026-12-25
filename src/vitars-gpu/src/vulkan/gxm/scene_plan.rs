@@ -673,11 +673,9 @@ impl GxmSceneRenderer {
                 let corrected = scene_negw
                     && self.state.clip.pair_takes(draw.pair_key)
                     && draw.viewport_enabled;
-                let sign = match (corrected, self.state.clip.mode) {
-                    (false, _) => 1.0f32,
-                    (true, NegW::Negate) => -1.0,
-                    (true, _) => 2.0,
-                };
+                // The sign table and its tests live in
+                // clip_verdict.
+                let sign = clip_sign(corrected, self.state.clip.mode);
                 let base = draw.depth_block_offset as usize;
                 planned.arena[base + 8..base + 12].copy_from_slice(&sign.to_le_bytes());
                 planned.arena[base + 16..base + 20].copy_from_slice(&depth_fit.0.to_le_bytes());

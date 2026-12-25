@@ -206,3 +206,47 @@ impl ClipVerdict {
     }
 }
 
+
+/// The sign word one draw's depth block patches in
+/// once the pass verdict is measured: uncorrected
+/// draws keep the spelling planning laid out,
+/// whatever mode measured them; a corrected draw
+/// under `Negate` negates the whole clip vector,
+/// and a corrected draw under every other mode
+/// flips `w` alone, the measured spelling. A wrong
+/// arm here is a wrong picture whole - a pass
+/// clipped away black, or turned 180 degrees with
+/// every glyph mirrored - so each mode is pinned
+/// corrected and uncorrected alike, including the
+/// corrected `Off` arm the verdict itself never
+/// decides, exactly as the planner spelled it.
+pub(super) fn clip_sign(corrected: bool, mode: NegW) -> f32 {
+    match (corrected, mode) {
+        (false, _) => 1.0,
+        (true, NegW::Negate) => -1.0,
+        (true, _) => 2.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_sign_names_each_mode_corrected_and_not() {
+        // Uncorrected is the laid-out spelling under
+        // every mode: no mode corrects a draw the
+        // verdict, pair and viewport did not take.
+        for mode in [NegW::Off, NegW::Auto, NegW::Negate, NegW::Force] {
+            assert_eq!(clip_sign(false, mode), 1.0);
+        }
+        // Corrected, only `Negate` negates the whole
+        // vector; the measured flip-`w` spelling
+        // serves `Auto` and `Force`, and the table's
+        // `Off` arm as spelled.
+        assert_eq!(clip_sign(true, NegW::Negate), -1.0);
+        assert_eq!(clip_sign(true, NegW::Auto), 2.0);
+        assert_eq!(clip_sign(true, NegW::Force), 2.0);
+        assert_eq!(clip_sign(true, NegW::Off), 2.0);
+    }
+}
