@@ -303,7 +303,10 @@ mod tests {
             textures: Vec::new(),
             viewport: vk::Viewport::default(),
             scissor: vk::Rect2D::default(),
-            stencil_refs: (0, 0),
+            stencil_refs: StencilRefs {
+                front: 0,
+                back: 0,
+            },
             depth_block_offset: offset,
             pair_key,
             viewport_enabled,

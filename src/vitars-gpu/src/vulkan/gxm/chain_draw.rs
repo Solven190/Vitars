@@ -329,10 +329,10 @@ impl GxmSceneRenderer {
             // split accumulates inside `submit_scene_from`.
             {
                 let counted = count_conversions(&direct);
-                conversions.set(conversions.get() + counted.0);
-                shader_conversions.set(shader_conversions.get() + counted.1);
-                byte_conversions.set(byte_conversions.get() + counted.2);
-                encode_parts.set(encode_parts.get() + counted.3);
+                conversions.set(conversions.get() + counted.conversions);
+                shader_conversions.set(shader_conversions.get() + counted.shader);
+                byte_conversions.set(byte_conversions.get() + counted.byte);
+                encode_parts.set(encode_parts.get() + counted.encode_parts);
             }
             let target = scene.target.as_ref();
             // Composition loads the target's latest image; a

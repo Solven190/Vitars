@@ -4,6 +4,16 @@
 
 use super::*;
 
+/// The descriptor state already bound: the pipeline
+/// whose layout the sets bind through, the four set
+/// handles, and the dynamic offsets they bind with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BoundSets {
+    pipeline: usize,
+    sets: [vk::DescriptorSet; 4],
+    offsets: DynamicOffsets,
+}
+
 /// Record every planned draw in order, counting the binds
 /// it actually makes. The caller has begun the pass and
 /// ends it after; recording is on the live command buffer
@@ -18,7 +28,7 @@ pub(super) unsafe fn record_draws(
     framebuffer: vk::Framebuffer,
     colour_attachment: vk::Image,
     draw_sets: &[[vk::DescriptorSet; 4]],
-    draw_offsets: &[([u32; 5], usize)],
+    draw_offsets: &[DynamicOffsets],
     convert_sets: &[Option<(vk::DescriptorSet, vk::Framebuffer)>],
     resume_pass: Option<vk::RenderPass>,
     clears: &[vk::ClearValue],
@@ -38,7 +48,7 @@ pub(super) unsafe fn record_draws(
         // through one pipeline at one viewport rebinds
         // only its descriptor sets and buffers.
         let mut bound_pipeline: Option<usize> = None;
-        let mut bound_sets: Option<(usize, [vk::DescriptorSet; 4], [u32; 5], usize)> = None;
+        let mut bound_sets: Option<BoundSets> = None;
         // Vertex and index binds judge apart: an index
         // placement moves `firstIndex`, not the bind,
         // and a vertex placement moves `vertexOffset`
@@ -51,7 +61,7 @@ pub(super) unsafe fn record_draws(
         let mut bound_index: Option<(vk::Buffer, u64, vk::IndexType)> = None;
         let mut bound_viewport: Option<[u32; 6]> = None;
         let mut bound_scissor: Option<vk::Rect2D> = None;
-        let mut bound_stencil: Option<(u32, u32)> = None;
+        let mut bound_stencil: Option<StencilRefs> = None;
         for ((draw, sets), offsets) in
             planned.draws.iter().zip(draw_sets).zip(draw_offsets)
         {
@@ -260,15 +270,18 @@ pub(super) unsafe fn record_draws(
             // Shared sets rebind only where a handle or
             // a dynamic offset moved; a lone texture-set
             // change binds set 2 alone.
-            let bound = (draw.pipeline, *sets, offsets.0, offsets.1);
+            let bound = BoundSets {
+                pipeline: draw.pipeline,
+                sets: *sets,
+                offsets: *offsets,
+            };
             if bound_sets != Some(bound) {
                 let texture_only = bound_sets.is_some_and(|held| {
-                    held.0 == bound.0
-                        && held.1[0] == bound.1[0]
-                        && held.1[1] == bound.1[1]
-                        && held.1[3] == bound.1[3]
-                        && held.2 == bound.2
-                        && held.3 == bound.3
+                    held.pipeline == bound.pipeline
+                        && held.sets[0] == bound.sets[0]
+                        && held.sets[1] == bound.sets[1]
+                        && held.sets[3] == bound.sets[3]
+                        && held.offsets == bound.offsets
                 });
                 if texture_only {
                     d.cmd_bind_descriptor_sets(
@@ -287,7 +300,7 @@ pub(super) unsafe fn record_draws(
                         cached.layout,
                         0,
                         sets,
-                        &offsets.0[..offsets.1],
+                        &offsets.values[..offsets.count],
                     );
                     binds.descriptor_full += 1;
                 }
@@ -315,12 +328,12 @@ pub(super) unsafe fn record_draws(
                 d.cmd_set_stencil_reference(
                     command,
                     vk::StencilFaceFlags::FRONT,
-                    draw.stencil_refs.0,
+                    draw.stencil_refs.front,
                 );
                 d.cmd_set_stencil_reference(
                     command,
                     vk::StencilFaceFlags::BACK,
-                    draw.stencil_refs.1,
+                    draw.stencil_refs.back,
                 );
                 bound_stencil = Some(draw.stencil_refs);
                 binds.stencil += 1;

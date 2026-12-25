@@ -45,6 +45,15 @@ pub(super) struct SetGroup {
     pub(super) bindings: Vec<Binding>,
 }
 
+/// One draw's dynamic offsets, in binding order, with
+/// how many of the five slots bind: empty where its
+/// layouts are not dynamic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DynamicOffsets {
+    pub(super) values: [u32; 5],
+    pub(super) count: usize,
+}
+
 /// The scene's draw descriptor sets, exact for pool
 /// accounting: groups, deduplicated texture sets, per-draw
 /// dynamic offsets, and the counts allocation and writes
@@ -57,7 +66,7 @@ pub(super) struct SceneSetPlan {
     pub(super) draw_texture_set: Vec<usize>,
     /// Dynamic offsets a draw binds, in binding order;
     /// empty where its layouts are not dynamic.
-    pub(super) offsets: Vec<([u32; 5], usize)>,
+    pub(super) offsets: Vec<DynamicOffsets>,
     /// Descriptor counts by pool slot: uniform, storage,
     /// sampled image, sampler, input attachment, dynamic
     /// uniform, dynamic storage. Destination bindings are
@@ -90,7 +99,7 @@ pub(super) struct SetPlanSpares {
     draw_group: Vec<usize>,
     texture_sets: Vec<usize>,
     draw_texture_set: Vec<usize>,
-    offsets: Vec<([u32; 5], usize)>,
+    offsets: Vec<DynamicOffsets>,
 }
 
 impl SetPlanSpares {
@@ -265,7 +274,10 @@ pub(super) fn plan_scene_sets(
                 bindings: held,
             });
             draw_group[index] = groups.len() - 1;
-            offsets.push(([0; 5], if draw.dynamic { *count } else { 0 }));
+            offsets.push(DynamicOffsets {
+                values: [0; 5],
+                count: if draw.dynamic { *count } else { 0 },
+            });
         } else {
             if candidate_state[candidate].slot == usize::MAX {
                 let held = std::mem::take(&mut candidates[candidate].bindings);
@@ -281,7 +293,10 @@ pub(super) fn plan_scene_sets(
             for (slot, binding) in dynamic.iter_mut().zip(bindings) {
                 *slot = binding.offset as u32;
             }
-            offsets.push((dynamic, *count));
+            offsets.push(DynamicOffsets {
+                values: dynamic,
+                count: *count,
+            });
         }
     }
     // Candidate shells return cleared; a fallen group's
@@ -403,7 +418,13 @@ mod tests {
         // Scene-max window range, descriptor at zero.
         assert_eq!(plan.groups[0].bindings[2].offset, 0);
         assert_eq!(plan.groups[0].bindings[2].range, 300);
-        assert_eq!(plan.offsets[0], ([256, 512, 1024, 2048, 0], 4));
+        assert_eq!(
+            plan.offsets[0],
+            DynamicOffsets {
+                values: [256, 512, 1024, 2048, 0],
+                count: 4
+            }
+        );
         // The last depth block overhangs the arena end.
         assert_eq!(plan.arena_pad, 104);
         // One group of three sets, two texture sets.
@@ -438,12 +459,12 @@ mod tests {
         // huge shared range, overhangs past the pad cap.
         assert_eq!(plan.arena_pad, 0);
         assert_eq!(plan.groups.len(), 2);
-        assert_eq!(plan.offsets[0].1, 2);
+        assert_eq!(plan.offsets[0].count, 2);
         assert_eq!(plan.descriptors[5], 4);
         assert_eq!((plan.fallback_groups, plan.fallback_draws), (1, 2));
 
         let plan = plan_scene_sets(&[draw(1, false, &small, &[])], false, arena, &mut SetPlanSpares::default());
-        assert_eq!(plan.offsets[0].1, 0);
+        assert_eq!(plan.offsets[0].count, 0);
         assert_eq!(plan.descriptors, [2, 0, 0, 0, 0, 0, 0]);
         assert_eq!((plan.fallback_groups, plan.fallback_draws), (1, 1));
     }
@@ -517,7 +538,13 @@ mod tests {
         assert_eq!(plan.groups.len(), 2);
         assert_eq!(plan.draw_group, [0, 1, 0, 1]);
         assert!(!plan.groups[0].needs_dest && plan.groups[1].needs_dest);
-        assert_eq!(plan.offsets[1], ([4096, 0, 0, 0, 0], 1));
+        assert_eq!(
+            plan.offsets[1],
+            DynamicOffsets {
+                values: [4096, 0, 0, 0, 0],
+                count: 1
+            }
+        );
         assert_eq!(plan.sets, 2 * 3 + 1);
         // One dynamic uniform a group, one destination
         // sampled image on the group that reads it.
@@ -572,9 +599,21 @@ mod tests {
         // and bind zero dynamically; the sibling binds its
         // offsets against the shared set at zero.
         assert_eq!(plan.groups[0].bindings[0].offset, 512);
-        assert_eq!(plan.offsets[0], ([0; 5], 2));
+        assert_eq!(
+            plan.offsets[0],
+            DynamicOffsets {
+                values: [0; 5],
+                count: 2
+            }
+        );
         assert_eq!(plan.groups[1].bindings[0].offset, 0);
-        assert_eq!(plan.offsets[3], ([(arena - 64) as u32, 0, 0, 0, 0], 1));
+        assert_eq!(
+            plan.offsets[3],
+            DynamicOffsets {
+                values: [(arena - 64) as u32, 0, 0, 0, 0],
+                count: 1
+            }
+        );
         assert_eq!(plan.sets, 3 * 3 + 1);
         assert_eq!(plan.descriptors[5], 5);
         assert_eq!((plan.fallback_groups, plan.fallback_draws), (1, 2));
@@ -596,8 +635,14 @@ mod tests {
         let plan = plan_scene_sets(&draws, false, 8192, &mut SetPlanSpares::default());
         assert_eq!(plan.groups.len(), 3);
         assert_eq!(plan.draw_group, [0, 1, 2, 1]);
-        assert_eq!(plan.offsets[0].1, 0);
-        assert_eq!(plan.offsets[3], ([4096, 0, 0, 0, 0], 1));
+        assert_eq!(plan.offsets[0].count, 0);
+        assert_eq!(
+            plan.offsets[3],
+            DynamicOffsets {
+                values: [4096, 0, 0, 0, 0],
+                count: 1
+            }
+        );
         // Two plain uniforms, one dynamic.
         assert_eq!(plan.descriptors, [2, 0, 0, 0, 0, 1, 0]);
         assert_eq!((plan.fallback_groups, plan.fallback_draws), (1, 2));

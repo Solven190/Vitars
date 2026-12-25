@@ -449,14 +449,14 @@ impl GxmSceneRenderer {
         );
         let pair_key = self.state.clip.pair_key(gxp, dual_source);
         let viewport = planned_state_viewport(gxp, draw, planned);
-        let stencil_refs = (
-            gxp.stencil[6] & 0xff,
-            if gxp.two_sided {
+        let stencil_refs = StencilRefs {
+            front: gxp.stencil[6] & 0xff,
+            back: if gxp.two_sided {
                 gxp.stencil[13] & 0xff
             } else {
                 gxp.stencil[6] & 0xff
             },
-        );
+        };
         let viewport_enabled = gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED;
         let needs_dest = linked.reads_dest_color;
         let depth_head = depth_block_head(scene, gxp, planned, pair_key);

@@ -5,6 +5,13 @@
 
 use super::*;
 
+/// A draw's stencil references, front face then back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StencilRefs {
+    pub(super) front: u32,
+    pub(super) back: u32,
+}
+
 /// One draw, planned whole before any Vulkan object for the scene
 /// exists: pipeline, arena offsets, descriptor contents, viewport,
 /// scissor and stencil references.
@@ -32,7 +39,7 @@ pub(super) struct PlannedDraw {
     pub(super) textures: Vec<(u32, usize, vk::Sampler)>,
     pub(super) viewport: vk::Viewport,
     pub(super) scissor: vk::Rect2D,
-    pub(super) stencil_refs: (u32, u32),
+    pub(super) stencil_refs: StencilRefs,
     /// Arena offset of this draw's depth block, patched with the clip
     /// verdict once every draw has planned (see `plan_scene`).
     pub(super) depth_block_offset: u64,

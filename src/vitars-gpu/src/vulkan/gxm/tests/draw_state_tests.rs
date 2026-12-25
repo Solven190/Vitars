@@ -62,7 +62,10 @@ fn draw_state_key_names_every_field_plan_reads() {
             packed_stride: 16,
             pair_key: 0,
             viewport: None,
-            stencil_refs: (0, 0),
+            stencil_refs: StencilRefs {
+                front: 0,
+                back: 0,
+            },
             viewport_enabled: true,
             needs_dest: false,
             depth_head: [0; 12],
@@ -392,7 +395,10 @@ fn draw_state_cache_restamps_on_device_or_epoch_move() {
             packed_stride: 16,
             pair_key: 0,
             viewport: None,
-            stencil_refs: (0, 0),
+            stencil_refs: StencilRefs {
+                front: 0,
+                back: 0,
+            },
             viewport_enabled: true,
             needs_dest: false,
             depth_head: [0; 12],

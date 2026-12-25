@@ -15,7 +15,7 @@ impl GxmSceneRenderer {
         depth_attachment: vk::Image,
         command: vk::CommandBuffer,
         draw_sets: &[[vk::DescriptorSet; 4]],
-        draw_offsets: &[([u32; 5], usize)],
+        draw_offsets: &[DynamicOffsets],
         convert_sets: &[Option<(vk::DescriptorSet, vk::Framebuffer)>],
         patch_sets: &[Vec<vk::DescriptorSet>],
         encode_sets: &[Vec<Option<vk::DescriptorSet>>],

@@ -3,32 +3,58 @@
 
 use super::*;
 
+/// Distinct conversions among a scene's binds, split
+/// by spelling, with the guest encode parts the byte
+/// conversions carry.
+#[derive(Default)]
+pub(super) struct ConversionCounts {
+    pub(super) conversions: u64,
+    pub(super) shader: u64,
+    pub(super) byte: u64,
+    pub(super) encode_parts: u64,
+}
+
+/// One shader conversion's dedup identity: its spec
+/// and the source image it converts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShaderConvertKey {
+    spec: ColourConvertSpec,
+    image: vk::Image,
+}
+
+/// One byte conversion's dedup identity: its row
+/// shape, format and decode, and the copies and
+/// plane patches it spells, borrowed from the bind.
+struct ByteConvertKey<'a> {
+    row_bytes: u32,
+    components: u32,
+    offset: u64,
+    texel_bytes: u32,
+    format: vk::Format,
+    decode: Option<GuestDecodeSpec>,
+    copies: &'a [ByteCopy],
+    patch: &'a [PlanePatchGroup],
+}
+
 /// Distinct conversions, shader conversions, byte
 /// conversions and guest encode parts among `direct`,
 /// as planning dedupes them.
-pub(super) fn count_conversions(direct: &DirectBinds) -> (u64, u64, u64, u64) {
-    let mut counted = (0u64, 0u64, 0u64, 0u64);
+pub(super) fn count_conversions(direct: &DirectBinds) -> ConversionCounts {
+    let mut counted = ConversionCounts::default();
     // Distinct conversions this scene executes,
     // as planning dedupes them: one spelling
     // bound by many draws converts once. Keys
     // borrow the binds; counting allocates no
     // string a bind.
-    let mut shader_seen: Vec<(ColourConvertSpec, vk::Image)> =
-        Vec::with_capacity(direct.len());
-    let mut byte_seen: Vec<(
-        u32,
-        u32,
-        u64,
-        u32,
-        vk::Format,
-        Option<GuestDecodeSpec>,
-        &[ByteCopy],
-        &[PlanePatchGroup],
-    )> = Vec::with_capacity(direct.len());
+    let mut shader_seen: Vec<ShaderConvertKey> = Vec::with_capacity(direct.len());
+    let mut byte_seen: Vec<ByteConvertKey<'_>> = Vec::with_capacity(direct.len());
     for (_, _, _, bind) in direct {
         let fresh = match bind {
             SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
-                let key = (*spec, source.image);
+                let key = ShaderConvertKey {
+                    spec: *spec,
+                    image: source.image,
+                };
                 if shader_seen.contains(&key) {
                     false
                 } else {
@@ -46,31 +72,22 @@ pub(super) fn count_conversions(direct: &DirectBinds) -> (u64, u64, u64, u64) {
                 patch,
                 decode,
             }) => {
-                let same = |held: &(
-                    u32,
-                    u32,
-                    u64,
-                    u32,
-                    vk::Format,
-                    Option<GuestDecodeSpec>,
-                    &[ByteCopy],
-                    &[PlanePatchGroup],
-                )| {
-                    held.0 == *row_bytes
-                        && held.1 == *components
-                        && held.2 == *offset
-                        && held.3 == *texel_bytes
-                        && held.4 == *format
-                        && held.5 == *decode
-                        && held.6.len() == copies.len()
-                        && held.6.iter().zip(copies).all(|(held, copy)| {
+                let same = |held: &ByteConvertKey<'_>| {
+                    held.row_bytes == *row_bytes
+                        && held.components == *components
+                        && held.offset == *offset
+                        && held.texel_bytes == *texel_bytes
+                        && held.format == *format
+                        && held.decode == *decode
+                        && held.copies.len() == copies.len()
+                        && held.copies.iter().zip(copies).all(|(held, copy)| {
                             held.source.image == copy.source.image
                                 && held.rows == copy.rows
                                 && held.shift == copy.shift
                                 && held.encode == copy.encode
                         })
-                        && held.7.len() == patch.len()
-                        && held.7.iter().zip(patch).all(|(held, group)| {
+                        && held.patch.len() == patch.len()
+                        && held.patch.iter().zip(patch).all(|(held, group)| {
                             held.writer == group.writer
                                 && held.stencil == group.stencil
                                 && held.source.image == group.source.image
@@ -80,30 +97,30 @@ pub(super) fn count_conversions(direct: &DirectBinds) -> (u64, u64, u64, u64) {
                 if byte_seen.iter().any(same) {
                     false
                 } else {
-                    byte_seen.push((
-                        *row_bytes,
-                        *components,
-                        *offset,
-                        *texel_bytes,
-                        *format,
-                        *decode,
+                    byte_seen.push(ByteConvertKey {
+                        row_bytes: *row_bytes,
+                        components: *components,
+                        offset: *offset,
+                        texel_bytes: *texel_bytes,
+                        format: *format,
+                        decode: *decode,
                         copies,
                         patch,
-                    ));
+                    });
                     true
                 }
             }
             SampleBind::Direct(_) | SampleBind::Earlier => false,
         };
         if fresh {
-            counted.0 += 1;
+            counted.conversions += 1;
             match bind {
                 SampleBind::Convert(ConvertBind::Shader { .. }) => {
-                    counted.1 += 1;
+                    counted.shader += 1;
                 }
                 SampleBind::Convert(ConvertBind::Byte { copies, .. }) => {
-                    counted.2 += 1;
-                    counted.3 += copies
+                    counted.byte += 1;
+                    counted.encode_parts += copies
                         .iter()
                         .filter(|copy| copy.encode.is_some())
                         .count() as u64;

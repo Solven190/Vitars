@@ -566,7 +566,7 @@ pub(super) struct PlannedDrawState {
     pub(super) packed_stride: u32,
     pub(super) pair_key: u64,
     pub(super) viewport: Option<(vk::Viewport, vk::Rect2D)>,
-    pub(super) stencil_refs: (u32, u32),
+    pub(super) stencil_refs: StencilRefs,
     pub(super) viewport_enabled: bool,
     pub(super) needs_dest: bool,
     pub(super) depth_head: [u32; 12],
