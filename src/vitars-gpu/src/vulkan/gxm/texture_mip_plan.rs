@@ -85,7 +85,7 @@ pub(super) fn judge_texture_mips(
                         },
                     flags,
                 )
-                .is_some_and(|properties| texture_format_fits(&properties, texture, &shape));
+                .is_some_and(|properties| texture_format_fits(&properties, texture, shape));
         if !fits {
             shape.levels = 1;
             generate_mips = false;
