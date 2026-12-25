@@ -1,0 +1,152 @@
+//! Probing the conversion pipelines substitution may
+//! bind: a pipeline is built at substitution, where a
+//! full cache or a failed compile still leaves the CPU
+//! reconstruction to answer the binding instead of
+//! refusing the scene the reconstruction would have
+//! drawn. Each probe counts the pipelines it created
+//! for the chain timing line.
+
+use super::*;
+
+/// A conversion pipeline is probed at
+/// substitution, where a full cache or a failed
+/// compile still leaves the CPU overlay to
+/// answer the binding instead of refusing the
+/// scene the overlay would have drawn.
+pub(super) fn convert_probe<'a>(
+    converts: &'a mut Vec<CachedColourConvert>,
+    pipeline_cache: vk::PipelineCache,
+    device: &'a Device,
+    pipelines_created: &'a std::cell::Cell<u64>,
+) -> impl FnMut(ColourConvertSpec) -> bool + 'a {
+    move |spec: ColourConvertSpec| {
+        let held = converts.len();
+        let ready = colour_convert_pipeline(converts, pipeline_cache, device, spec).is_ok();
+        if converts.len() > held {
+            pipelines_created.set(pipelines_created.get() + 1);
+    }
+    if !ready {
+        note_once(format!(
+            "conversion pipeline unavailable spec surface {:#x} colour_selector {}                          descriptor {:#x} descriptor_selector {} float_source {} src_offset {:?};                          CPU reconstruction answers",
+            spec.surface_base,
+            spec.colour_selector,
+            spec.descriptor_base,
+            spec.descriptor_selector,
+            spec.float_source,
+            spec.src_offset
+        ));
+    }
+    ready
+
+    }
+}
+
+/// The guest decode pipeline is probed the
+/// same way, for the spellings no image
+/// format spells whole.
+pub(super) fn decode_probe<'a>(
+    decodes: &'a mut Vec<CachedGuestDecode>,
+    pipeline_cache: vk::PipelineCache,
+    device: &'a Device,
+    pipelines_created: &'a std::cell::Cell<u64>,
+) -> impl FnMut(GuestDecodeSpec) -> bool + 'a {
+    move |spec: GuestDecodeSpec| {
+        let held = decodes.len();
+        let ready =
+            guest_decode_pipeline(decodes, pipeline_cache, device, spec).is_ok();
+        if decodes.len() > held {
+            pipelines_created.set(pipelines_created.get() + 1);
+    }
+    if !ready {
+        note_once(format!(
+            "guest decode pipeline unavailable descriptor {:#x} selector {}; \
+             CPU reconstruction answers",
+            spec.base_format, spec.selector
+        ));
+    }
+    ready
+
+    }
+}
+
+/// The guest encode pipeline is probed the
+/// same way, for a composite's packed writer.
+pub(super) fn encode_probe<'a>(
+    encodes: &'a mut Vec<CachedGuestEncode>,
+    pipeline_cache: vk::PipelineCache,
+    device: &'a Device,
+    pipelines_created: &'a std::cell::Cell<u64>,
+) -> impl FnMut(GuestEncodeSpec) -> bool + 'a {
+    move |spec: GuestEncodeSpec| {
+        let held = encodes.len();
+        let ready =
+            guest_encode_pipeline(encodes, pipeline_cache, device, spec).is_ok();
+        if encodes.len() > held {
+            pipelines_created.set(pipelines_created.get() + 1);
+    }
+    if !ready {
+        note_once(format!(
+            "guest encode pipeline unavailable surface {:#x} colour_selector {} \
+             float_source {}; CPU reconstruction answers",
+            spec.surface_base, spec.colour_selector, spec.float_source
+        ));
+    }
+    ready
+
+    }
+}
+
+/// The retained depth image a mixed patch reads,
+/// resolved where the CPU crossing resolves it,
+/// with its patch pipeline probed here: no image,
+/// a format the device cannot sample, or a
+/// pipeline the cache cannot build leaves the
+/// CPU mixed reconstruction to answer.
+pub(super) fn plane_source_probe<'a>(
+    patches: &'a mut Vec<CachedPlanePatch>,
+    pipeline_cache: vk::PipelineCache,
+    device: &'a Device,
+    sampled_depth: &'a DepthStore<DepthImage>,
+    pending_depth: &'a DepthStore<DepthImage>,
+    committed_depth: &'a DepthStore<DepthImage>,
+    pipelines_created: &'a std::cell::Cell<u64>,
+) -> impl FnMut(&PlaneWriter, bool) -> Option<PlaneSource> + 'a {
+    move |writer: &PlaneWriter, stencil: bool| {
+        let (key, image) = plane_source_image(
+            sampled_depth,
+            pending_depth,
+            committed_depth,
+            writer,
+        )?;
+        let format = vk::Format::from_raw(key.3);
+        if writer.writes_stencil() && !has_stencil(format) {
+            return None;
+    }
+    if !device
+        .format_features(format)
+        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+    {
+        return None;
+    }
+    let spec = PlanePatchSpec {
+        guest_format: writer.guest_format,
+        stencil,
+    };
+    let held = patches.len();
+    let ready =
+        plane_patch_pipeline(patches, pipeline_cache, device, spec).is_ok();
+    if patches.len() > held {
+        pipelines_created.set(pipelines_created.get() + 1);
+    }
+    if !ready {
+        note_once(format!(
+            "plane patch pipeline unavailable guest_format {:#x} stencil {}; \
+             CPU reconstruction answers",
+            writer.guest_format, stencil
+        ));
+        return None;
+    }
+    Some(PlaneSource { image, format })
+
+    }
+}

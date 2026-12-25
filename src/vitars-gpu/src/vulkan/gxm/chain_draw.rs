@@ -204,72 +204,26 @@ impl GxmSceneRenderer {
                 flush_flights(device, &mut flights.borrow_mut())?;
                 materialise_colour(&mut readback.borrow_mut(), device, colours)
             };
-            // A conversion pipeline is probed at
-            // substitution, where a full cache or a failed
-            // compile still leaves the CPU overlay to
-            // answer the binding instead of refusing the
-            // scene the overlay would have drawn.
-            let converts = &mut self.state.colour_converts;
             let pipelines_created = std::cell::Cell::new(0u64);
             let pipeline_cache = self.state.pipeline_cache;
-            let mut convert_ready = |spec: ColourConvertSpec| {
-                let held = converts.len();
-                let ready = colour_convert_pipeline(converts, pipeline_cache, device, spec).is_ok();
-                if converts.len() > held {
-                    pipelines_created.set(pipelines_created.get() + 1);
-                }
-                if !ready {
-                    note_once(format!(
-                        "conversion pipeline unavailable spec surface {:#x} colour_selector {}                          descriptor {:#x} descriptor_selector {} float_source {} src_offset {:?};                          CPU reconstruction answers",
-                        spec.surface_base,
-                        spec.colour_selector,
-                        spec.descriptor_base,
-                        spec.descriptor_selector,
-                        spec.float_source,
-                        spec.src_offset
-                    ));
-                }
-                ready
-            };
-            // The guest decode pipeline is probed the
-            // same way, for the spellings no image
-            // format spells whole.
-            let decodes = &mut self.state.guest_decodes;
-            let mut decode_ready = |spec: GuestDecodeSpec| {
-                let held = decodes.len();
-                let ready =
-                    guest_decode_pipeline(decodes, pipeline_cache, device, spec).is_ok();
-                if decodes.len() > held {
-                    pipelines_created.set(pipelines_created.get() + 1);
-                }
-                if !ready {
-                    note_once(format!(
-                        "guest decode pipeline unavailable descriptor {:#x} selector {}; \
-                         CPU reconstruction answers",
-                        spec.base_format, spec.selector
-                    ));
-                }
-                ready
-            };
-            // The guest encode pipeline is probed the
-            // same way, for a composite's packed writer.
-            let encodes = &mut self.state.guest_encodes;
-            let mut encode_ready = |spec: GuestEncodeSpec| {
-                let held = encodes.len();
-                let ready =
-                    guest_encode_pipeline(encodes, pipeline_cache, device, spec).is_ok();
-                if encodes.len() > held {
-                    pipelines_created.set(pipelines_created.get() + 1);
-                }
-                if !ready {
-                    note_once(format!(
-                        "guest encode pipeline unavailable surface {:#x} colour_selector {} \
-                         float_source {}; CPU reconstruction answers",
-                        spec.surface_base, spec.colour_selector, spec.float_source
-                    ));
-                }
-                ready
-            };
+            let mut convert_ready = convert_probe(
+                &mut self.state.colour_converts,
+                pipeline_cache,
+                device,
+                &pipelines_created,
+            );
+            let mut decode_ready = decode_probe(
+                &mut self.state.guest_decodes,
+                pipeline_cache,
+                device,
+                &pipelines_created,
+            );
+            let mut encode_ready = encode_probe(
+                &mut self.state.guest_encodes,
+                pipeline_cache,
+                device,
+                &pipelines_created,
+            );
             // The mixed byte space the earlier passes
             // left: standing colour surfaces by their
             // live slot,
@@ -319,50 +273,15 @@ impl GxmSceneRenderer {
                 mat_wait.set(mat_wait.get() + started.elapsed());
                 bytes
             };
-            // The retained depth image a mixed patch reads,
-            // resolved where the CPU crossing resolves it,
-            // with its patch pipeline probed here: no image,
-            // a format the device cannot sample, or a
-            // pipeline the cache cannot build leaves the
-            // CPU mixed reconstruction to answer.
-            let patches = &mut self.state.plane_patches;
-            let mut plane_source = |writer: &PlaneWriter, stencil: bool| {
-                let (key, image) = plane_source_image(
-                    sampled_depth,
-                    pending_depth,
-                    committed_depth,
-                    writer,
-                )?;
-                let format = vk::Format::from_raw(key.3);
-                if writer.writes_stencil() && !has_stencil(format) {
-                    return None;
-                }
-                if !device
-                    .format_features(format)
-                    .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
-                {
-                    return None;
-                }
-                let spec = PlanePatchSpec {
-                    guest_format: writer.guest_format,
-                    stencil,
-                };
-                let held = patches.len();
-                let ready =
-                    plane_patch_pipeline(patches, pipeline_cache, device, spec).is_ok();
-                if patches.len() > held {
-                    pipelines_created.set(pipelines_created.get() + 1);
-                }
-                if !ready {
-                    note_once(format!(
-                        "plane patch pipeline unavailable guest_format {:#x} stencil {}; \
-                         CPU reconstruction answers",
-                        writer.guest_format, stencil
-                    ));
-                    return None;
-                }
-                Some(PlaneSource { image, format })
-            };
+            let mut plane_source = plane_source_probe(
+                &mut self.state.plane_patches,
+                pipeline_cache,
+                device,
+                sampled_depth,
+                pending_depth,
+                committed_depth,
+                &pipelines_created,
+            );
             let substituted_result = substitute_rendered_with_specs(
                 scene,
                 &mut live,
@@ -385,6 +304,7 @@ impl GxmSceneRenderer {
                     note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
                     // Earlier passes finish first before the
                     // chain invalidates whole.
+                    drop((convert_ready, decode_ready, encode_ready, plane_source));
                     self.abandon_chain(
                         device,
                         &mut flights.borrow_mut(),
@@ -395,6 +315,7 @@ impl GxmSceneRenderer {
                     return Ok(ChainSubmission::Ineligible(reason));
                 }
                 Err(PlanError::Vulkan(error)) => {
+                    drop((convert_ready, decode_ready, encode_ready, plane_source));
                     let _ = self.abandon_chain(
                         device,
                         &mut flights.borrow_mut(),
@@ -459,6 +380,7 @@ impl GxmSceneRenderer {
                 Ok(start) => start,
                 Err(PlanError::Ineligible(reason)) => {
                     note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
+                    drop((convert_ready, decode_ready, encode_ready, plane_source));
                     self.abandon_chain(
                         device,
                         &mut flights.borrow_mut(),
@@ -469,6 +391,7 @@ impl GxmSceneRenderer {
                     return Ok(ChainSubmission::Ineligible(reason));
                 }
                 Err(PlanError::Vulkan(error)) => {
+                    drop((convert_ready, decode_ready, encode_ready, plane_source));
                     let _ = self.abandon_chain(
                         device,
                         &mut flights.borrow_mut(),
@@ -479,6 +402,10 @@ impl GxmSceneRenderer {
                     return Err(error);
                 }
             };
+            // The probes hold the pipeline caches;
+            // substitution and the chain start are
+            // their last readers.
+            drop((convert_ready, decode_ready, encode_ready, plane_source));
             if seeded {
                 overlay_seeds.set(overlay_seeds.get() + 1);
                 if let ColourStart::LoadSeed(SeedPlan::Decode { copies, .. }) = &start {
