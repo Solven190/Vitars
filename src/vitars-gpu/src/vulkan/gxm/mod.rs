@@ -490,6 +490,7 @@ mod scene_submit;
 mod seed_pipeline;
 mod self_window;
 mod state;
+mod state_plan;
 mod surface_stats;
 mod target_sample;
 mod texel_codec;
