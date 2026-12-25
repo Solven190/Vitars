@@ -482,6 +482,7 @@ mod readback;
 mod resource_pool;
 mod retained_colour;
 mod scene_plan;
+mod scene_record;
 mod scene_resources;
 mod scene_submit;
 mod self_window;
