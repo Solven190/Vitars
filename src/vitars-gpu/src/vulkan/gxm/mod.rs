@@ -455,8 +455,8 @@ use index_clamp::clamp_indices_into;
 use sample_plan::*;
 use scene_gates::{
     AdoptColourGate, ColourRequired, DepthHandoffGate, DepthSampleStoreGate, DepthUnusedGate,
-    DestInputGate, MsaaFramebufferGate, RawExpand, RawExpandGate, RawSeedGate, ScaleGate,
-    SelfWindowGate,
+    DestInputGate, MsaaFramebufferGate, RawExpand, RawExpandGate, RawSeedGate, SampleCount,
+    SampleCountGate, ScaleGate, SelfWindowGate,
 };
 use scene_resources::*;
 use scene_set_infos::*;

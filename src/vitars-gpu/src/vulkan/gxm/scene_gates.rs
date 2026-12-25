@@ -8,9 +8,10 @@
 //! must carry, whether a raw multisample pass expands
 //! or seeds its stored grid, whether a sampled
 //! depth surface is retained for the chain, whether a
-//! depth hand-off can transfer at all, and whether the
+//! depth hand-off can transfer at all, whether the
 //! framebuffer sample counts carry a multisample
-//! guest count. Each judgement is pure over the facts
+//! guest count, and what sample count the scene
+//! rasterises at. Each judgement is pure over the facts
 //! planning already holds, so each denying fact is
 //! pinned by a test instead of resting on a long
 //! boolean chain in the planner. The facts a gate
@@ -417,6 +418,70 @@ impl MsaaFramebufferGate {
             || !self.framebuffer_colour.contains(self.sample_flag)
             || !self.framebuffer_depth.contains(self.sample_flag)
             || (self.has_stencil && !self.framebuffer_stencil.contains(self.sample_flag))
+    }
+}
+
+/// What sample count a scene rasterises at, or the
+/// refusal that decides it instead.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SampleCount {
+    Samples(u32),
+    /// A diagnostic knob is set: the scene refuses
+    /// whole so the knob's spelling is never mixed
+    /// into a planned pass.
+    RefuseDiagnostic,
+    /// The guest multisample state has no exact
+    /// spelling here, so the scene refuses whole
+    /// rather than rasterising at an invented count.
+    RefuseTargetMsaa,
+}
+
+/// The attachments' sample count. A scene that draws
+/// nothing is exactly its clear at any count, so it
+/// stays single-sample and its depth hand-off keeps
+/// the exact single-sample spelling, and no diagnostic
+/// knob refuses a clear. A depth-only pass captures no
+/// count for its absent target, and a forced count
+/// would invent per-sample depth no guest surface
+/// holds. A raw64 surface rasterises single-sample
+/// whatever the guest mode names. Every other scene
+/// takes the guest count the setting decides. A wrong
+/// fact here either rasterises the whole scene at a
+/// count its stored grid never spelled - a wrong
+/// picture - or refuses a clear no knob should touch.
+pub(super) struct SampleCountGate {
+    pub(super) draws_anything: bool,
+    pub(super) depth_only: bool,
+    pub(super) raw_colour: bool,
+}
+
+impl SampleCountGate {
+    /// `diagnostic` answers whether a diagnostic knob
+    /// is set and `guest_count` the count the guest
+    /// mode and setting decide, or `None` where that
+    /// state has no exact spelling; each runs only
+    /// where the facts before it still need it, in
+    /// the planner's original order, so no knob is
+    /// read for a clear and no setting is read where
+    /// the count is already single-sample.
+    pub(super) fn verdict(
+        self,
+        diagnostic: impl FnOnce() -> bool,
+        guest_count: impl FnOnce() -> Option<u32>,
+    ) -> SampleCount {
+        if !self.draws_anything {
+            return SampleCount::Samples(1);
+        }
+        if diagnostic() {
+            return SampleCount::RefuseDiagnostic;
+        }
+        if self.depth_only || self.raw_colour {
+            return SampleCount::Samples(1);
+        }
+        match guest_count() {
+            Some(samples) => SampleCount::Samples(samples),
+            None => SampleCount::RefuseTargetMsaa,
+        }
     }
 }
 
@@ -995,5 +1060,80 @@ mod tests {
             ..framebuffer_gate()
         }
         .refuses(|| panic!("sample count query reached")));
+    }
+
+    fn sample_count_gate() -> SampleCountGate {
+        SampleCountGate {
+            draws_anything: true,
+            depth_only: false,
+            raw_colour: false,
+        }
+    }
+
+    #[test]
+    fn sample_count_takes_the_guest_count_only_where_it_is_spelled() {
+        // The guest count stands as decided, at one
+        // sample or many; an unspellable guest state
+        // refuses by its own name.
+        assert_eq!(
+            sample_count_gate().verdict(|| false, || Some(4)),
+            SampleCount::Samples(4)
+        );
+        assert_eq!(
+            sample_count_gate().verdict(|| false, || Some(1)),
+            SampleCount::Samples(1)
+        );
+        assert_eq!(
+            sample_count_gate().verdict(|| false, || None),
+            SampleCount::RefuseTargetMsaa
+        );
+        // A diagnostic knob refuses a drawing scene
+        // whole, before any guest count is decided.
+        assert_eq!(
+            sample_count_gate().verdict(|| true, || panic!("guest count reached")),
+            SampleCount::RefuseDiagnostic
+        );
+        // A depth-only pass and a raw64 surface each
+        // stay single-sample and never decide a guest
+        // count, knob unset.
+        for single in [
+            SampleCountGate {
+                depth_only: true,
+                ..sample_count_gate()
+            },
+            SampleCountGate {
+                raw_colour: true,
+                ..sample_count_gate()
+            },
+        ] {
+            assert_eq!(
+                single.verdict(|| false, || panic!("guest count reached")),
+                SampleCount::Samples(1)
+            );
+        }
+        // The knob still refuses those drawing scenes:
+        // it is judged before the single-sample facts.
+        assert_eq!(
+            SampleCountGate {
+                depth_only: true,
+                ..sample_count_gate()
+            }
+            .verdict(|| true, || panic!("guest count reached")),
+            SampleCount::RefuseDiagnostic
+        );
+        // A scene that draws nothing is exactly its
+        // clear: single-sample, no knob read, no guest
+        // count decided, whatever its shape.
+        assert_eq!(
+            SampleCountGate {
+                draws_anything: false,
+                ..sample_count_gate()
+            }
+            .verdict(
+                || panic!("diagnostic knob reached"),
+                || panic!("guest count reached")
+            ),
+            SampleCount::Samples(1)
+        );
     }
 }

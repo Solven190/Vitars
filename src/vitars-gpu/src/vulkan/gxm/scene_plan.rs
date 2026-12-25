@@ -72,31 +72,32 @@ impl GxmSceneRenderer {
         let skipped =
             |draw: &GxmDraw| !draw_rasterises_in(draw, target.width, target.height);
         let draws_anything = !scene.draws.iter().all(&skipped);
-        // The attachments' sample count. A scene that draws
-        // nothing is exactly its clear at any count, so it
-        // stays single-sample and its depth hand-off keeps the
-        // exact single-sample spelling.
-        let mut samples = 1;
-        if draws_anything {
-            if diagnostic_knob_set() {
-                return refuse_detail(IneligibleReason::DiagnosticKnob, "diagnostic knob set".to_string());
+        // The attachments' sample count, or the refusal
+        // that decides it. The gate's facts and their
+        // tests live in scene_gates.
+        let sample_count_gate = SampleCountGate {
+            draws_anything,
+            depth_only: depth_only.is_some(),
+            raw_colour: ColourKind::of(target) == ColourKind::Raw64,
+        };
+        let samples = match sample_count_gate.verdict(diagnostic_knob_set, || {
+            target_sample_count(
+                target.multisample,
+                target.msaa_downscale,
+                vitars_platform::knobs::msaa_mode(),
+            )
+        }) {
+            SampleCount::Samples(samples) => samples,
+            SampleCount::RefuseDiagnostic => {
+                return refuse_detail(
+                    IneligibleReason::DiagnosticKnob,
+                    "diagnostic knob set".to_string(),
+                );
             }
-            samples = if depth_only.is_some() {
-                // No count is captured for a target-less
-                // pass, and a forced count would invent
-                // per-sample depth no guest surface holds.
-                1
-            } else if ColourKind::of(target) == ColourKind::Raw64 {
-                1
-            } else {
-                target_sample_count(
-                    target.multisample,
-                    target.msaa_downscale,
-                    vitars_platform::knobs::msaa_mode(),
-                )
-                .ok_or_else(|| refuse_err(IneligibleReason::TargetMsaa))?
-            };
-        }
+            SampleCount::RefuseTargetMsaa => {
+                return refuse(IneligibleReason::TargetMsaa);
+            }
+        };
         check_target_extent(device, target.width, target.height)
             .map_err(|_| refuse_err(IneligibleReason::ResourceLimit))?;
         // A raw multisample surface's stored grid is an
