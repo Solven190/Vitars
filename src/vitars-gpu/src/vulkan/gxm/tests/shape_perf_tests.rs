@@ -195,6 +195,136 @@ fn bench_measured_chain_substitute() {
     );
 }
 
+/// The measured chain's clone shape: 296 draws over 32
+/// binding sets of four bindings, one CPU action a draw
+/// forcing the scene clone. Returns the scene and the
+/// actions the scan would have earned it.
+fn clone_sharing_shape() -> (RenderScene, Vec<(usize, bool, usize, SubstituteAction)>) {
+    let sets: Vec<GxmDraw> = (0..32)
+        .map(|set| {
+            let mut bound = textured_draw(2, 0.0, 1.0);
+            let gxp = bound.gxp.as_mut().expect("gxp");
+            gxp.viewport = [360.0, 360.0, 204.0, -204.0, 0.5, 0.5];
+            bound.viewport = gxp.viewport;
+            let one = gxp.textures[0].clone();
+            gxp.textures = (0..4)
+                .map(|unit| {
+                    let mut held = one.clone();
+                    held.unit = unit;
+                    held.tex.data_addr = 0x8000_0000 + set * 0x1_0000 + u32::from(unit) * 0x1000;
+                    held.tex.guest_bytes_unwritten = true;
+                    held
+                })
+                .collect::<Vec<_>>()
+                .into();
+            bound
+        })
+        .collect();
+    let draws: Vec<GxmDraw> = (0..296).map(|at| sets[at % 32].clone()).collect();
+    let mut scene = scene(draws);
+    scene.target = Some(RttTarget {
+        data_addr: 0x9000_0000,
+        width: 720,
+        height: 408,
+        format: 0x4100_0000,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: 720,
+    });
+    let bytes = Texels::ready(vec![9; 16]);
+    let actions = (0..296)
+        .flat_map(|at| {
+            [
+                (at, false, 0, SubstituteAction::Cpu(bytes.clone())),
+                (at, false, 1, SubstituteAction::Leave),
+            ]
+        })
+        .collect();
+    (scene, actions)
+}
+
+fn apply_clone_shape(
+    scene: &RenderScene,
+    actions: Vec<(usize, bool, usize, SubstituteAction)>,
+) -> (std::borrow::Cow<'_, RenderScene>, ClaimedStats) {
+    let (out, _, _, claimed) = apply_substitute_clone(
+        scene,
+        &mut [],
+        &[],
+        ConvertSupport::default(),
+        &|_| panic!("clone shape must not materialise"),
+        &colour_surface_overlaps,
+        actions,
+        Vec::new(),
+        Vec::new(),
+        ClaimedStats::default(),
+    )
+    .expect("clone shape applies");
+    (out, claimed)
+}
+
+/// Draws sharing one binding set and earning one verdict
+/// share the mutated list the clone builds for it, and a
+/// list no action mutates keeps the captured Arc whole:
+/// cloning either a draw pays the binding list 296 times
+/// for 32 verdicts.
+#[test]
+fn substitute_clone_shares_mutated_binding_lists() {
+    let (scene, actions) = clone_sharing_shape();
+    let original_vertex = scene.draws[0]
+        .gxp
+        .as_ref()
+        .expect("gxp")
+        .vertex_textures
+        .clone();
+    let (out, claimed) = apply_clone_shape(&scene, actions);
+    let first = &out.draws[0].gxp.as_ref().expect("gxp").textures;
+    let repeat = &out.draws[32].gxp.as_ref().expect("gxp").textures;
+    assert!(
+        Arc::ptr_eq(first, repeat),
+        "one set, one verdict, one mutated list"
+    );
+    assert!(Arc::ptr_eq(
+        &out.draws[0].gxp.as_ref().expect("gxp").vertex_textures,
+        &original_vertex
+    ));
+    assert!(!first[0].tex.guest_bytes_unwritten);
+    assert_eq!(first[0].tex.rgba.resident_bytes(), Some(&[9; 16][..]));
+    assert_eq!(claimed.split.clone_draws, 296);
+    assert_eq!(claimed.split.clone_lists, 32);
+}
+
+/// Ignored: a bench, run explicitly. Median clone a
+/// 296-draw scene over 32 binding sets, one CPU action
+/// a draw.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_substitute_clone_sharing() {
+    let (scene, _) = clone_sharing_shape();
+    let mut clone_ms = Vec::new();
+    for _ in 0..101 {
+        let bytes = Texels::ready(vec![9; 16]);
+        let actions = (0..296)
+            .flat_map(|at| {
+                [
+                    (at, false, 0, SubstituteAction::Cpu(bytes.clone())),
+                    (at, false, 1, SubstituteAction::Leave),
+                ]
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let (out, _) = apply_clone_shape(&scene, actions);
+        clone_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        std::hint::black_box(out.draws.len());
+    }
+    clone_ms.sort_by(f64::total_cmp);
+    eprintln!(
+        "bench substitute clone: median {:.3}ms",
+        clone_ms[clone_ms.len() / 2]
+    );
+}
+
 /// A draw whose viewport is the rectangle
 /// `(x, y, width, height)` of a 720x408 target.
 fn viewport_draw(x: f32, y: f32, width: f32, height: f32) -> GxmDraw {

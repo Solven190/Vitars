@@ -559,6 +559,7 @@ struct ChainTiming {
     substitute_clone: std::time::Duration,
     cpu_distinct: u64,
     clone_draws: u64,
+    clone_lists: u64,
     mat_live: u64,
     mat_retained: u64,
     mat_window: u64,

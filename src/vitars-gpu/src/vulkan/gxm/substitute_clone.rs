@@ -14,6 +14,51 @@ pub(super) enum SubstituteAction {
     Leave,
 }
 
+/// One binding's mutation in a cloned list, normalised:
+/// a direct bind whose guest bytes already stand written
+/// mutates nothing and spells as no action, so two draws
+/// whose verdicts differ only there still share.
+enum ListMutation {
+    Direct,
+    Cpu(Texels),
+}
+
+impl ListMutation {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Direct, Self::Direct) => true,
+            (Self::Cpu(held), Self::Cpu(other)) => held.same_decode(other),
+            _ => false,
+        }
+    }
+}
+
+/// A mutated binding list and the verdict that built it,
+/// keyed by the captured list's address and stage.
+struct MutatedList {
+    captured: usize,
+    vertex: bool,
+    verdict: Vec<Option<ListMutation>>,
+    list: Arc<[GxpTex]>,
+}
+
+impl MutatedList {
+    fn answers(&self, captured: usize, vertex: bool, verdict: &[Option<ListMutation>]) -> bool {
+        self.captured == captured
+            && self.vertex == vertex
+            && self.verdict.len() == verdict.len()
+            && self
+                .verdict
+                .iter()
+                .zip(verdict)
+                .all(|(held, asked)| match (held, asked) {
+                    (None, None) => true,
+                    (Some(held), Some(asked)) => held.same(asked),
+                    _ => false,
+                })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_substitute_clone<'a>(
     scene: &'a RenderScene,
@@ -38,12 +83,23 @@ pub(super) fn apply_substitute_clone<'a>(
     // it here too would double it in the split.
     claimed.split.clone_draws += scene.draws.len() as u64;
     let mut clone_started = std::time::Instant::now();
-    let action_index: std::collections::HashMap<(usize, bool, usize), &SubstituteAction> = actions
+    let action_index: vitars_platform::fasthash::FxHashMap<
+        (usize, bool, usize),
+        &SubstituteAction,
+    > = actions
         .iter()
         .map(|(draw_at, vertex_at, binding_at, action)| {
             ((*draw_at, *vertex_at, *binding_at), action)
         })
         .collect();
+    // Mutated binding lists by the captured list they came
+    // from and the verdict they carry: draws sharing one
+    // captured set under one verdict share the mutated
+    // list whole, as they shared the capture, instead of
+    // cloning the list a draw. The captured scene outlives
+    // the clone, so a captured list's address names it
+    // for the whole walk.
+    let mut mutated: Vec<MutatedList> = Vec::new();
     let extent = raster_extent(scene);
     let mut scene = scene.clone();
     for (draw_index, draw) in scene.draws.iter_mut().enumerate() {
@@ -138,41 +194,90 @@ pub(super) fn apply_substitute_clone<'a>(
                 }
             }
         }
-        for (vertex, bound_textures) in [
-            (false, Arc::make_mut(&mut gxp.textures)),
-            (true, Arc::make_mut(&mut gxp.vertex_textures)),
-        ] {
-            for (binding_index, bound) in bound_textures.iter_mut().enumerate() {
-                let Some(action) = action_index.get(&(draw_index, vertex, binding_index)) else {
-                    continue;
-                };
-                match action {
-                    SubstituteAction::Direct => {
-                        bound.tex.guest_bytes_unwritten = false;
-                    }
-                    SubstituteAction::Cpu(bytes) => {
-                        let tex = &mut bound.tex;
-                        tex.rgba = bytes.clone();
-                        tex.guest_bytes_unwritten = false;
-                        // A float descriptor's reconstruction
-                        // is half texels: the seam spells
-                        // them, and gamma, a byte spelling,
-                        // no longer darkens the lanes.
-                        if descriptor_is_wide(tex.base_format) {
-                            tex.texel = TexelSeam::Rgba16Float;
-                            tex.gamma = false;
+        for vertex in [false, true] {
+            let captured = if vertex {
+                &gxp.vertex_textures
+            } else {
+                &gxp.textures
+            };
+            // The verdict this list carries, normalised to
+            // its mutations: a list nothing mutates keeps
+            // the captured Arc whole, where cloning it a
+            // draw paid the binding list for no change.
+            let verdict: Vec<Option<ListMutation>> = captured
+                .iter()
+                .enumerate()
+                .map(|(binding_index, bound)| {
+                    match action_index.get(&(draw_index, vertex, binding_index)) {
+                        Some(SubstituteAction::Direct)
+                            if bound.tex.guest_bytes_unwritten =>
+                        {
+                            Some(ListMutation::Direct)
                         }
-                        tex.row_bytes = tex.width * tex.texel.bytes_per_texel() as u32;
-                        // The payloads name the guest bytes
-                        // this image replaces; left standing,
-                        // an expansion downstream would read
-                        // the stale bytes instead.
-                        tex.compressed = None;
-                        tex.raw = None;
-                        tex.planar_yuv = None;
+                        Some(SubstituteAction::Cpu(bytes)) => {
+                            Some(ListMutation::Cpu((*bytes).clone()))
+                        }
+                        _ => None,
                     }
-                    SubstituteAction::Leave => {}
+                })
+                .collect();
+            if verdict.iter().all(Option::is_none) {
+                continue;
+            }
+            let captured_at = Arc::as_ptr(captured) as *const GxpTex as usize;
+            let list = match mutated
+                .iter()
+                .find(|held| held.answers(captured_at, vertex, &verdict))
+            {
+                Some(held) => held.list.clone(),
+                None => {
+                    claimed.split.clone_lists += 1;
+                    let mut list = captured.clone();
+                    for (bound, mutation) in
+                        Arc::make_mut(&mut list).iter_mut().zip(&verdict)
+                    {
+                        match mutation {
+                            Some(ListMutation::Direct) => {
+                                bound.tex.guest_bytes_unwritten = false;
+                            }
+                            Some(ListMutation::Cpu(bytes)) => {
+                                let tex = &mut bound.tex;
+                                tex.rgba = bytes.clone();
+                                tex.guest_bytes_unwritten = false;
+                                // A float descriptor's reconstruction
+                                // is half texels: the seam spells
+                                // them, and gamma, a byte spelling,
+                                // no longer darkens the lanes.
+                                if descriptor_is_wide(tex.base_format) {
+                                    tex.texel = TexelSeam::Rgba16Float;
+                                    tex.gamma = false;
+                                }
+                                tex.row_bytes =
+                                    tex.width * tex.texel.bytes_per_texel() as u32;
+                                // The payloads name the guest bytes
+                                // this image replaces; left standing,
+                                // an expansion downstream would read
+                                // the stale bytes instead.
+                                tex.compressed = None;
+                                tex.raw = None;
+                                tex.planar_yuv = None;
+                            }
+                            None => {}
+                        }
+                    }
+                    mutated.push(MutatedList {
+                        captured: captured_at,
+                        vertex,
+                        verdict,
+                        list: list.clone(),
+                    });
+                    list
                 }
+            };
+            if vertex {
+                gxp.vertex_textures = list;
+            } else {
+                gxp.textures = list;
             }
         }
     }

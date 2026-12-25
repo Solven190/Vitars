@@ -45,6 +45,12 @@ pub(super) struct SubstituteSplit {
     pub(super) clone: std::time::Duration,
     pub(super) cpu_distinct: u64,
     pub(super) clone_draws: u64,
+    /// Binding lists the clone actually built: draws
+    /// sharing a set and a verdict share the mutated
+    /// list, and a list no action mutates is never
+    /// built, so this against `clone_draws` names the
+    /// clone's sharing whole.
+    pub(super) clone_lists: u64,
     pub(super) mat_live: u64,
     pub(super) mat_retained: u64,
     pub(super) mat_window: u64,
@@ -62,6 +68,7 @@ impl SubstituteSplit {
         self.clone += other.clone;
         self.cpu_distinct += other.cpu_distinct;
         self.clone_draws += other.clone_draws;
+        self.clone_lists += other.clone_lists;
         self.mat_live += other.mat_live;
         self.mat_retained += other.mat_retained;
         self.mat_window += other.mat_window;
