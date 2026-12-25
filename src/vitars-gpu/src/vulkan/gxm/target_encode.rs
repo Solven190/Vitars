@@ -223,7 +223,13 @@ pub(super) fn encode_guest_rows(
 /// Every supported spelling writes its guest bytes
 /// whole (the arms and `encode_supported` name the
 /// same set), so a span of texels encodes exactly as
-/// the whole surface's rows spelled it.
+/// the whole surface's rows spelled it. A float
+/// surface's base and selector are judged once a row
+/// set rather than a texel, as the seed decode beside
+/// it spells its rows: the per-texel match and lane
+/// closures priced every texel of a float surface's
+/// substitute reconstruction, the measured chain's
+/// eight 720x408 U2F10F10F10 passes included.
 pub(super) fn encode_guest_texels(
     kind: ColourKind,
     format: u32,
@@ -231,12 +237,72 @@ pub(super) fn encode_guest_texels(
     readback: &[u8],
     out: &mut [u8],
 ) {
+    if kind == ColourKind::Float16 && encode_float_rows(format, guest_bpp, readback, out) {
+        return;
+    }
     for (px, dst) in readback
         .chunks_exact(kind.bytes_per_texel())
         .zip(out.chunks_exact_mut(guest_bpp))
     {
         encode_texel(kind, format, px, dst);
     }
+}
+
+/// A float surface's texels encoded to guest bytes in
+/// `out`, the base and selector judged once a row set.
+/// False where the base is not a float spelling at its
+/// own guest width, leaving `out` for the texel encode.
+fn encode_float_rows(format: u32, guest_bpp: usize, readback: &[u8], out: &mut [u8]) -> bool {
+    let base = format & 0xF180_0000;
+    let sel = (format >> 20) & 3;
+    let half = |px: &[u8], i: usize| u16::from_le_bytes([px[2 * i], px[2 * i + 1]]);
+    match (base, guest_bpp) {
+        (0xF000_0000, 2) => {
+            for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(2)) {
+                dst.copy_from_slice(&px[0..2]);
+            }
+        }
+        (0x0080_0000, 4) => {
+            for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
+                dst.copy_from_slice(&px[0..4]);
+            }
+        }
+        (0x1080_0000, 4) => {
+            for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
+                dst.copy_from_slice(&half_to_f32(half(px, 0)).to_le_bytes());
+            }
+        }
+        (0x2100_0000, 4) => {
+            for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
+                let (r, g, b) = (half(px, 0), half(px, 1), half(px, 2));
+                let (l0, l1, l2) = if sel == 1 { (b, g, r) } else { (r, g, b) };
+                let w = half_to_unsigned_float(l0, 6)
+                    | (half_to_unsigned_float(l1, 6) << 11)
+                    | (half_to_unsigned_float(l2, 5) << 22);
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        (0x3100_0000, 4) => {
+            for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
+                let (r, g, b) = (half(px, 0), half(px, 1), half(px, 2));
+                let lanes = if sel == 1 { [b, g, r] } else { [r, g, b] };
+                dst.copy_from_slice(&halves_to_se5(lanes).to_le_bytes());
+            }
+        }
+        (0x4100_0000, 4) => {
+            for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
+                let (r, g, b, a) = (half(px, 0), half(px, 1), half(px, 2), half(px, 3));
+                let (hi, mid, lo) = if sel == 1 { (r, g, b) } else { (b, g, r) };
+                let w = (half_to_unorm2(a) << 30)
+                    | (half_to_unsigned_float(hi, 5) << 20)
+                    | (half_to_unsigned_float(mid, 5) << 10)
+                    | half_to_unsigned_float(lo, 5);
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// One attachment texel as guest bytes. The colour swizzle

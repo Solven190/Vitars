@@ -753,6 +753,152 @@ fn bench_overlay_window_reconstruction() {
     }
 }
 
+/// The row-judged float encode and packed-float decode
+/// spell the texel spellings whole: every float base
+/// at both selectors over structured halves - zero,
+/// subnormal, unit, saturation, negative and
+/// non-finite lanes in every position - and every
+/// packed descriptor base at both selectors over
+/// structured guest words.
+#[test]
+fn overlay_float_rows_match_the_texel_spellings() {
+    use super::guest_row_decode::decode_guest_rows;
+    let lanes = [
+        0x0000u16, 0x0001, 0x03ff, 0x0400, 0x3555, 0x3c00, 0x3c01, 0x4000, 0x7bff, 0x7c00,
+        0x7e00, 0x8000, 0xbc00, 0xfc00, 0xfe00,
+    ];
+    let mut readback = Vec::new();
+    for at in 0..lanes.len() {
+        for shift in 0..4 {
+            readback.extend_from_slice(&lanes[(at + shift) % lanes.len()].to_le_bytes());
+        }
+    }
+    for base in [
+        0xF000_0000u32,
+        0x0080_0000,
+        0x1080_0000,
+        0x2100_0000,
+        0x3100_0000,
+        0x4100_0000,
+    ] {
+        for sel in [0u32, 1] {
+            let format = base | (sel << 20);
+            let guest_bpp = guest_bytes_per_pixel(format).expect("float guest width");
+            let mut rows = vec![0u8; lanes.len() * guest_bpp];
+            encode_guest_texels(
+                ColourKind::Float16,
+                format,
+                guest_bpp,
+                &readback,
+                &mut rows,
+            );
+            let mut texels = vec![0u8; lanes.len() * guest_bpp];
+            for (px, dst) in readback
+                .chunks_exact(8)
+                .zip(texels.chunks_exact_mut(guest_bpp))
+            {
+                encode_texel(ColourKind::Float16, format, px, dst);
+            }
+            assert_eq!(rows, texels, "encode base {base:#x} sel {sel}");
+        }
+    }
+    let words = [
+        0x0000_0000u32,
+        0x0000_0001,
+        0x3ff0_03ff,
+        0x7c00_7c00,
+        0xffff_ffff,
+        0x8000_0000,
+        0x1234_5678,
+        0xdead_beef,
+    ];
+    let guest: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    for base_format in [0x19u32, 0x1a, 0x9a] {
+        for sel in [0u32, 1] {
+            let (mut tex, _, _) = overlay_window_shape(0, 0, words.len() as u32, 1);
+            tex.base_format = base_format;
+            tex.swizzle = sel << 12;
+            let rows = decode_guest_rows(&tex, guest.clone(), 4).expect("packed rows decode");
+            let mut texels = Vec::new();
+            for word in &guest.chunks_exact(4).collect::<Vec<_>>() {
+                for lane in decode_wide_descriptor_texel(base_format, sel, word) {
+                    texels.extend_from_slice(&lane.to_le_bytes());
+                }
+            }
+            assert_eq!(rows, texels, "decode base {base_format:#x} sel {sel}");
+        }
+    }
+}
+
+/// The whole-surface reconstruction split at its two
+/// passes: the float surface's encode to guest rows and
+/// the descriptor's decode of those rows, the measured
+/// chain's U2F10F10F10 shape read as its own descriptor.
+/// Ignored: a bench, run explicitly, median of each
+/// pass and the reconstruction whole.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_overlay_reconstruction_split() {
+    use super::guest_row_decode::decode_guest_rows;
+    let (tex, surface, readback) = overlay_window_shape(0, 0, 720, 408);
+    let guest = encode_guest_rows(
+        ColourKind::Float16,
+        surface.format,
+        surface.width,
+        surface.height,
+        &readback,
+    )
+    .expect("bench shape encodes");
+    let bench = |name: &str, mut run: Box<dyn FnMut() -> usize>| {
+        for _ in 0..5 {
+            std::hint::black_box(run());
+        }
+        let mut times = Vec::new();
+        for _ in 0..31 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench overlay split 720x408 {name}: median {:.3}ms",
+            times[times.len() / 2]
+        );
+    };
+    let readback_encode = readback.clone();
+    bench(
+        "encode",
+        Box::new(move || {
+            encode_guest_rows(
+                ColourKind::Float16,
+                0x4100_0000,
+                720,
+                408,
+                &readback_encode,
+            )
+            .expect("bench shape encodes")
+            .len()
+        }),
+    );
+    let tex_decode = tex.clone();
+    bench(
+        "decode",
+        Box::new(move || {
+            decode_guest_rows(&tex_decode, guest.clone(), 4)
+                .expect("bench shape decodes")
+                .len()
+        }),
+    );
+    bench(
+        "whole",
+        Box::new(move || {
+            overlay_sample_bytes(&tex, &[(surface, &readback)])
+                .expect("bench shape exact")
+                .len()
+        }),
+    );
+}
+
 /// A draw whose viewport is the rectangle
 /// `(x, y, width, height)` of a 720x408 target.
 fn viewport_draw(x: f32, y: f32, width: f32, height: f32) -> GxmDraw {

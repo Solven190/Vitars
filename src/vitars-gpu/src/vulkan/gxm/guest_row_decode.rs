@@ -6,7 +6,9 @@ use vitars_platform::gpu::{GxmTexture, TexelSeam};
 use super::target_encode::decode_is_identity;
 use super::target_sample_budget::zeroed;
 use super::target_spelling::{descriptor_is_wide, selector};
-use super::target_texel_decode::{decode_snorm8_rows, decode_wide_descriptor_texel};
+use super::target_texel_decode::{
+    decode_float_rows, decode_snorm8_rows, decode_wide_descriptor_texel,
+};
 use super::texture::texel_decode::decode_texel;
 
 /// Guest rows decoded under the descriptor's own format
@@ -27,7 +29,14 @@ pub(super) fn decode_guest_rows(
         && matches!(texture.texel, TexelSeam::Rgba8 | TexelSeam::Rgba16Float)
     {
         let mut out = zeroed(texture.width as usize * texture.height as usize * 8)?;
-        if !decode_snorm8_rows(texture.base_format, sel, &guest_rows, desc_bpp, &mut out) {
+        // The packed-float bases decode a row set at a
+        // time, as the seed beside this path spells
+        // them: the texel decode re-judged the base and
+        // fetched the S8 table a texel, pricing every
+        // texel of a float surface's reconstruction.
+        if !decode_float_rows(texture.base_format, sel, &guest_rows, desc_bpp, &mut out)
+            && !decode_snorm8_rows(texture.base_format, sel, &guest_rows, desc_bpp, &mut out)
+        {
             for (texel, dst) in guest_rows
                 .chunks_exact(desc_bpp)
                 .zip(out.chunks_exact_mut(8))
