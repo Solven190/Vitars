@@ -329,6 +329,7 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
 
 mod alpha_fix_record;
 mod arena;
+mod byte_view_plan;
 mod chain_commit;
 mod chain_deferral;
 mod chain_draw;
@@ -479,6 +480,7 @@ use chain_timing::*;
 use clip_verdict::*;
 use colour_convert::{colour_convert_pipeline, convert_format};
 use guest_decode::{guest_decode_format, guest_decode_pipeline};
+use byte_view_plan::*;
 use convert_plan::*;
 use convert_record::*;
 #[cfg(test)]
