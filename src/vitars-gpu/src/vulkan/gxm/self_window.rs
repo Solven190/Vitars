@@ -31,6 +31,19 @@
 use super::linear_proof::linear_proof_holds;
 use super::*;
 
+/// One self window's dedup identity: its extent and
+/// sample format, the conversion spec and gamma, and
+/// which attachment contents it converts.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SelfWindowDedupKey {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) format: i32,
+    pub(super) spec: ColourConvertSpec,
+    pub(super) gamma: bool,
+    pub(super) source: SelfWindowSource,
+}
+
 /// Which attachment contents a self window converts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum SelfWindowSource {
@@ -410,14 +423,14 @@ impl GxmSceneRenderer {
             ))
             .into());
         }
-        let dedup_key = (
-            texture.width,
-            texture.height,
-            sample_format.as_raw(),
+        let dedup_key = SelfWindowDedupKey {
+            width: texture.width,
+            height: texture.height,
+            format: sample_format.as_raw(),
             spec,
-            texture.gamma,
+            gamma: texture.gamma,
             source,
-        );
+        };
         if let Some(&index) = dedup.self_window.get(&dedup_key) {
             if !linear_proof_holds(device, &mut planned.textures[index], sample_format, linear) {
                 return Err(refused(format!(

@@ -15,7 +15,6 @@ impl GxmSceneRenderer {
         &mut self,
         texture: &GxmTexture,
         shape: &TextureShape,
-        identity: (u64, u32, u32, i32, u32, u32),
         cache_key: TextureCacheKey,
         linear: bool,
         planned: &mut PlannedScene,
@@ -60,7 +59,7 @@ impl GxmSceneRenderer {
                 upload_bytes: 0,
                 generate_mips: false,
             });
-            dedup.identity.entry(identity).or_insert(index);
+            dedup.identity.entry(cache_key).or_insert(index);
             self.state.texture_hits += 1;
             return Some(Ok(index));
         }

@@ -507,7 +507,17 @@ mod tests {
         // allocations for the next scene.
         let mut spares = PlanSpares::default();
         let mut dedup = spares.take_dedup();
-        dedup.identity.insert((1, 2, 3, 4, 5, 6), 0);
+        dedup.identity.insert(
+            TextureCacheKey {
+                identity: 1,
+                width: 2,
+                height: 3,
+                format: 4,
+                layers: 5,
+                levels: 6,
+            },
+            0,
+        );
         let identity_cap = dedup.identity.capacity();
         spares.return_dedup(dedup);
         assert!(spares.dedup.identity.is_empty());
@@ -675,15 +685,32 @@ mod tests {
     #[test]
     fn dedup_clear_empties_every_index_keeping_allocations() {
         let mut dedup = TextureDedup::default();
-        dedup.identity.insert((1, 2, 3, 4, 5, 6), 0);
-        dedup.direct.insert((1, 2, 3), 1);
+        dedup.identity.insert(
+            TextureCacheKey {
+                identity: 1,
+                width: 2,
+                height: 3,
+                format: 4,
+                layers: 5,
+                levels: 6,
+            },
+            0,
+        );
+        dedup.direct.insert(
+            super::super::direct_plan::DirectDedupKey {
+                format: 1,
+                image: 2,
+                view: 3,
+            },
+            1,
+        );
         dedup.convert.insert(9, vec![2, 3]);
         dedup.self_window.insert(
-            (
-                4,
-                4,
-                0,
-                ColourConvertSpec {
+            SelfWindowDedupKey {
+                width: 4,
+                height: 4,
+                format: 0,
+                spec: ColourConvertSpec {
                     surface_base: 0,
                     colour_selector: 0,
                     descriptor_base: 0,
@@ -693,25 +720,25 @@ mod tests {
                     byte_map: [0; 4],
                     float_output: false,
                 },
-                false,
-                SelfWindowSource::Start,
-            ),
+                gamma: false,
+                source: SelfWindowSource::Start,
+            },
             3,
         );
         dedup.depth.insert(
-            (
-                0,
-                4,
-                4,
-                DepthSampleSpec {
+            super::super::depth_plan::DepthDedupKey {
+                format: 0,
+                width: 4,
+                height: 4,
+                spec: DepthSampleSpec {
                     plane: DepthPlane::Depth,
                     base_format: 0x12,
                     selector: 0,
                 },
-                7,
-                1,
-                false,
-            ),
+                image: 7,
+                source_samples: 1,
+                expand: false,
+            },
             4,
         );
         let identity_cap = dedup.identity.capacity();

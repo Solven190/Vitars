@@ -13,7 +13,6 @@ impl GxmSceneRenderer {
         &mut self,
         texture: &GxmTexture,
         shape: &TextureShape,
-        identity: (u64, u32, u32, i32, u32, u32),
         cache_key: TextureCacheKey,
         linear: bool,
         guest_chain: bool,
@@ -107,7 +106,7 @@ impl GxmSceneRenderer {
         });
         self.state.texture_upload_bytes +=
             (planned.staging_len - staging_start) as u64;
-        dedup.identity.entry(identity).or_insert(index);
+        dedup.identity.entry(cache_key).or_insert(index);
         Ok(index)
     }
 }

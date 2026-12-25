@@ -13,7 +13,7 @@ impl GxmSceneRenderer {
         target: &RttTarget,
         draw: &GxmDraw,
         draw_index: usize,
-        direct: &HashMap<(usize, bool, u32), &SampleBind>,
+        direct: &HashMap<DirectBindKey, &SampleBind>,
         anisotropy: u32,
         depth_format: vk::Format,
         render_pass: vk::RenderPass,
@@ -552,7 +552,11 @@ impl GxmSceneRenderer {
                 let (texture, key) = match bound {
                     Some(bound) => {
                         let direct_colour = direct
-                            .get(&(draw_index, stage == 1, *unit as u32))
+                            .get(&DirectBindKey {
+                                draw: draw_index,
+                                vertex: stage == 1,
+                                unit: *unit as u32,
+                            })
                             .copied();
                         let texture_started = std::time::Instant::now();
                         let texture = self.plan_texture(

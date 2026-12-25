@@ -3,6 +3,8 @@
 //! texture or bind answers the first spelling planned
 //! instead of rescanning every texture planned so far.
 
+use super::super::depth_plan::DepthDedupKey;
+use super::super::direct_plan::DirectDedupKey;
 use super::super::*;
 
 use ash::vk::Handle as _;
@@ -16,11 +18,12 @@ use ash::vk::Handle as _;
 /// spelling planned, and a hit clones nothing.
 #[derive(Default)]
 pub(in super::super) struct TextureDedup {
-    /// Uploaded and retained-cache textures, by content
-    /// identity plus every property that changes the image.
-    pub(in super::super) identity: HashMap<(u64, u32, u32, i32, u32, u32), usize>,
+    /// Uploaded and retained-cache textures, by the
+    /// retained cache's own key: content identity plus
+    /// every property that changes the image.
+    pub(in super::super) identity: HashMap<TextureCacheKey, usize>,
     /// Direct retained binds, by sample format, image, view.
-    pub(in super::super) direct: HashMap<(i32, u64, u64), usize>,
+    pub(in super::super) direct: HashMap<DirectDedupKey, usize>,
     /// Retained conversions, bucketed by a hash of exactly
     /// the fields the dedup compares; the bucket keeps
     /// insertion order and the exact compare still decides,
@@ -28,10 +31,10 @@ pub(in super::super) struct TextureDedup {
     /// texture.
     pub(in super::super) convert: HashMap<u64, Vec<usize>>,
     /// Self windows, by extent, format, spec, gamma, source.
-    pub(in super::super) self_window: HashMap<(u32, u32, i32, ColourConvertSpec, bool, SelfWindowSource), usize>,
+    pub(in super::super) self_window: HashMap<SelfWindowDedupKey, usize>,
     /// Depth plane conversions, by format, extent, spec,
     /// source image, source samples and expansion.
-    pub(in super::super) depth: HashMap<(i32, u32, u32, DepthSampleSpec, u64, u32, bool), usize>,
+    pub(in super::super) depth: HashMap<DepthDedupKey, usize>,
 }
 
 impl TextureDedup {
@@ -62,10 +65,18 @@ impl TextureDedup {
 /// same answer the per-sampler linear find gave, without
 /// rescanning every bind for every sampler of every draw,
 /// and without cloning the bind for a dedup hit.
-pub(in super::super) fn direct_bind_index(direct: &DirectBinds) -> HashMap<(usize, bool, u32), &SampleBind> {
+pub(in super::super) fn direct_bind_index(
+    direct: &DirectBinds,
+) -> HashMap<DirectBindKey, &SampleBind> {
     let mut index = HashMap::with_capacity(direct.len());
     for (draw, vertex, unit, bind) in direct {
-        index.entry((*draw, *vertex, *unit)).or_insert(bind);
+        index
+            .entry(DirectBindKey {
+                draw: *draw,
+                vertex: *vertex,
+                unit: *unit,
+            })
+            .or_insert(bind);
     }
     index
 }
@@ -167,10 +178,11 @@ mod dedup_index_tests {
             Some(SampleBind::Convert(ConvertBind::Byte { row_bytes, .. })) => Some(*row_bytes),
             _ => None,
         };
-        assert_eq!(row((3, false, 1)), Some(16), "first bind wins");
-        assert_eq!(row((3, true, 1)), Some(64), "stage is part of the key");
-        assert_eq!(row((3, false, 2)), None, "unbound unit");
-        assert_eq!(row((4, false, 1)), None, "unbound draw");
+        let key = |draw, vertex, unit| DirectBindKey { draw, vertex, unit };
+        assert_eq!(row(key(3, false, 1)), Some(16), "first bind wins");
+        assert_eq!(row(key(3, true, 1)), Some(64), "stage is part of the key");
+        assert_eq!(row(key(3, false, 2)), None, "unbound unit");
+        assert_eq!(row(key(4, false, 1)), None, "unbound draw");
     }
 
     /// The conversion bucket hash names exactly the dedup

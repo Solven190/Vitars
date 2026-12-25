@@ -4,6 +4,15 @@
 
 use super::*;
 
+/// One direct bind's place: the draw, stage and unit
+/// it answers.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct DirectBindKey {
+    pub(super) draw: usize,
+    pub(super) vertex: bool,
+    pub(super) unit: u32,
+}
+
 /// The scene-constant facts the draw loop plans
 /// under: everything `plan_draw` reads that the
 /// scene judged once, before its first draw. The
@@ -15,7 +24,7 @@ pub(super) struct DrawLoopFacts<'a> {
     pub(super) device: &'a Device,
     pub(super) scene: &'a RenderScene,
     pub(super) target: &'a RttTarget,
-    pub(super) direct: &'a HashMap<(usize, bool, u32), &'a SampleBind>,
+    pub(super) direct: &'a HashMap<DirectBindKey, &'a SampleBind>,
     pub(super) anisotropy: u32,
     pub(super) depth_format: vk::Format,
     pub(super) render_pass: vk::RenderPass,

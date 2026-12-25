@@ -79,14 +79,6 @@ impl GxmSceneRenderer {
         let (guest_chain, generate_mips) = judge_texture_mips(device, texture, &mut shape);
         let linear = texture_filter_linear(texture, shape.levels)
             && linear_filter_supported(device, shape.format);
-        let identity = (
-            texture.key,
-            texture.width,
-            texture.height,
-            shape.format.as_raw(),
-            shape.layers,
-            shape.levels,
-        );
         let cache_key = TextureCacheKey {
             identity: texture.key,
             width: texture.width,
@@ -96,13 +88,13 @@ impl GxmSceneRenderer {
             levels: shape.levels,
         };
         if let Some(hit) = self.plan_texture_dedup_hit(
-            device, texture, &shape, identity, cache_key, linear, planned, dedup,
+            device, texture, &shape, cache_key, linear, planned, dedup,
         ) {
             return hit;
         }
         judge_texture_format(device, texture, &shape, linear, generate_mips)?;
         if let Some(hit) = self
-            .plan_texture_cache_hit(texture, &shape, identity, cache_key, linear, planned, dedup)
+            .plan_texture_cache_hit(texture, &shape, cache_key, linear, planned, dedup)
         {
             return hit;
         }
@@ -123,7 +115,6 @@ impl GxmSceneRenderer {
         self.plan_texture_miss(
             texture,
             &shape,
-            identity,
             cache_key,
             linear,
             guest_chain,

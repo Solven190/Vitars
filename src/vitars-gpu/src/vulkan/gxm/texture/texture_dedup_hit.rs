@@ -18,7 +18,6 @@ impl GxmSceneRenderer {
         device: &Device,
         texture: &GxmTexture,
         shape: &TextureShape,
-        identity: (u64, u32, u32, i32, u32, u32),
         cache_key: TextureCacheKey,
         linear: bool,
         planned: &mut PlannedScene,
@@ -29,7 +28,7 @@ impl GxmSceneRenderer {
         // format, layers and levels they judge. The
         // per-binding checks above still ran, and the decoded
         // length still answers for this spelling's faces.
-        if let Some(&index) = dedup.identity.get(&identity) {
+        if let Some(&index) = dedup.identity.get(&cache_key) {
             // Identity first, without reading the texels:
             // a lazy decode the planned image or the
             // retained cache already answers by identity

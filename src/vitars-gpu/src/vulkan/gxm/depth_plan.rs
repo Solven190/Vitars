@@ -5,6 +5,20 @@ use super::*;
 
 use ash::vk::Handle as _;
 
+/// One depth plane conversion's dedup identity: its
+/// format and extent, the sample spec, and the source
+/// image, its sample count and the expansion.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct DepthDedupKey {
+    pub(super) format: i32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) spec: DepthSampleSpec,
+    pub(super) image: u64,
+    pub(super) source_samples: u32,
+    pub(super) expand: bool,
+}
+
 /// Whether a retained depth surface may carry sampled
 /// usage at `samples`: the format samples, and sampled
 /// usage itself carries the count. A format sampling
@@ -271,15 +285,15 @@ impl GxmSceneRenderer {
         let source_samples = key.samples;
         let expand = source_samples > 1
             && (texture.width != key.width || texture.height != key.height);
-        let dedup_key = (
-            format.as_raw(),
-            texture.width,
-            texture.height,
+        let dedup_key = DepthDedupKey {
+            format: format.as_raw(),
+            width: texture.width,
+            height: texture.height,
             spec,
-            image.as_raw(),
+            image: image.as_raw(),
             source_samples,
             expand,
-        );
+        };
         if let Some(&index) = dedup.depth.get(&dedup_key) {
             return Ok(Some(index));
         }
