@@ -166,46 +166,7 @@ impl GxmSceneRenderer {
                 })
                 .clear_values(clears);
             d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
-            // The multisampled composition seed: every sample
-            // starts from the retained texel, so the guest draws
-            // compose onto it and the resolve returns uncovered
-            // texels exactly as retained.
-            if let Some((index, set)) = seed_set {
-                let seed = &self.state.seed_pipelines[index];
-                d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, seed.pipeline);
-                d.cmd_bind_descriptor_sets(
-                    command,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    seed.layout,
-                    0,
-                    &[set],
-                    &[],
-                );
-                d.cmd_set_viewport(
-                    command,
-                    0,
-                    &[vk::Viewport {
-                        x: 0.0,
-                        y: 0.0,
-                        width: planned.width as f32,
-                        height: planned.height as f32,
-                        min_depth: 0.0,
-                        max_depth: 1.0,
-                    }],
-                );
-                d.cmd_set_scissor(
-                    command,
-                    0,
-                    &[vk::Rect2D {
-                        offset: vk::Offset2D { x: 0, y: 0 },
-                        extent: vk::Extent2D {
-                            width: planned.width,
-                            height: planned.height,
-                        },
-                    }],
-                );
-                d.cmd_draw(command, 3, 1, 0, 0);
-            }
+            record_seed_draw(self, d, command, planned, seed_set);
             binds = record_draws(
                 self,
                 d,
