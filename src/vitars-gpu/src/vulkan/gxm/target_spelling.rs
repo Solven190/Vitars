@@ -133,7 +133,7 @@ pub(super) fn descriptor_is_wide(base_format: u32) -> bool {
 /// One earlier colour surface in the guest byte space: its
 /// address, extent, pitch and format, in pass order with
 /// the surfaces around it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct TargetSurface {
     pub(super) addr: u32,
     pub(super) width: u32,

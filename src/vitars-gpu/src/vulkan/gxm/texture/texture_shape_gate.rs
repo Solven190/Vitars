@@ -33,8 +33,8 @@ impl GxmSceneRenderer {
                 ranges_overlap(
                     texture.data_addr,
                     texture_guest_bytes(texture),
-                    key.0,
-                    surface_bytes(key.3, key.1, key.2, key.4),
+                    key.addr,
+                    surface_bytes(key.stride_px, key.width, key.height, key.format),
                 )
             })
         {

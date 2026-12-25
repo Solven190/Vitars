@@ -37,14 +37,15 @@ pub(super) struct RetainedTargets {
     pub(super) scans: u64,
 }
 
-/// One retained surface's identity: address, stored extent,
-/// pitch, format and gamma. A downscale or single-sample
-/// surface stores its raster extent, so a title whose
-/// multisampled world pass and single-sample overlay pass
-/// share an address composes onto the same surface across
-/// the change; a raw multisample surface stores its sample
-/// grid, a different extent and so a different surface.
-pub(super) type RetainedKey = (u32, u32, u32, u32, u32, bool);
+/// One retained surface's identity is the surface itself:
+/// address, stored extent, pitch, format and gamma. A
+/// downscale or single-sample surface stores its raster
+/// extent, so a title whose multisampled world pass and
+/// single-sample overlay pass share an address composes
+/// onto the same surface across the change; a raw
+/// multisample surface stores its sample grid, a different
+/// extent and so a different surface.
+pub(super) type RetainedKey = TargetSurface;
 
 pub(super) struct RetainedImage {
     pub(super) gpu: Option<ColourImage>,
@@ -61,20 +62,12 @@ pub(super) struct RetainedImage {
 
 impl RetainedImage {
     pub(super) fn reference(&self, key: RetainedKey) -> Option<ColourRef> {
-        self.gpu.as_ref().map(|gpu| gpu.reference(key.4))
+        self.gpu.as_ref().map(|gpu| gpu.reference(key.format))
     }
 }
 
 pub(super) fn retained_key(target: &RttTarget) -> RetainedKey {
-    let (width, height) = stored_extent(target);
-    (
-        target.data_addr,
-        width,
-        height,
-        target.stride_px,
-        target.format,
-        target.gamma,
-    )
+    TargetSurface::from(target)
 }
 
 /// Retained colour cap: three 960x544 frames are about
@@ -124,15 +117,15 @@ impl RetainedTargets {
     /// rather than a reformatted neighbour's.
     fn latest_is(&mut self, key: RetainedKey) -> bool {
         self.scans += 1;
-        let range = surface_bytes(key.3, key.1, key.2, key.4);
+        let range = surface_bytes(key.stride_px, key.width, key.height, key.format);
         self.images
             .iter()
             .filter(|(other, _)| {
                 ranges_overlap(
-                    key.0,
+                    key.addr,
                     range,
-                    other.0,
-                    surface_bytes(other.3, other.1, other.2, other.4),
+                    other.addr,
+                    surface_bytes(other.stride_px, other.width, other.height, other.format),
                 )
             })
             .max_by_key(|(_, image)| image.seq)
@@ -158,7 +151,7 @@ impl RetainedTargets {
             Some(image) => {
                 image.touched = self.frame;
                 if let Some(gpu) = &image.gpu {
-                    ColourStart::LoadGpu(gpu.reference(key.4))
+                    ColourStart::LoadGpu(gpu.reference(key.format))
                 } else if let Some(cpu) = &image.cpu {
                     ColourStart::LoadCpu(cpu.clone())
                 } else {
@@ -184,8 +177,8 @@ impl RetainedTargets {
                 ranges_overlap(
                     addr,
                     range,
-                    key.0,
-                    surface_bytes(key.3, key.1, key.2, key.4),
+                    key.addr,
+                    surface_bytes(key.stride_px, key.width, key.height, key.format),
                 )
             })
             .copied()
@@ -315,12 +308,12 @@ impl RetainedTargets {
             .images
             .keys()
             .filter(|key| {
-                Some(key.0) != keep_addr
+                Some(key.addr) != keep_addr
                     && ranges_overlap(
                     addr,
                     range,
-                    key.0,
-                    surface_bytes(key.3, key.1, key.2, key.4),
+                    key.addr,
+                    surface_bytes(key.stride_px, key.width, key.height, key.format),
                 )
             })
             .copied()

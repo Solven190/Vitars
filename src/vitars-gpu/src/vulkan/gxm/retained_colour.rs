@@ -437,7 +437,14 @@ mod tests {
     #[test]
     fn retained_scans_count_every_store_walk() {
         let mut retained = RetainedTargets::new();
-        let key = (0x1000, 64, 64, 64, 0, false);
+        let key = TargetSurface {
+            addr: 0x1000,
+            width: 64,
+            height: 64,
+            stride_px: 64,
+            format: 0,
+            gamma: false,
+        };
         retained.record(
             key,
             None,

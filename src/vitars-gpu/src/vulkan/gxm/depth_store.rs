@@ -546,7 +546,11 @@ pub(super) fn record_colour<T>(
     destroy_colour: &mut dyn FnMut(ColourImage),
 ) {
     retained.record(key, gpu, cpu, bytes, destroy_colour);
-    committed.invalidate_range(key.0, surface_bytes(key.3, key.1, key.2, key.4), destroy);
+    committed.invalidate_range(
+        key.addr,
+        surface_bytes(key.stride_px, key.width, key.height, key.format),
+        destroy,
+    );
 }
 
 /// Commit a drawn chain's staged depth stores in pass order,

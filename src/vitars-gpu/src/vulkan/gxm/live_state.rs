@@ -486,7 +486,14 @@ mod tests {
         let mut retired_depth = Vec::new();
         let mut retired_colour = Vec::new();
         committed.record(depth, 0, 5, 256, &mut |_| {});
-        let colour_key = (0x4000, 8, 4, 8, 0x0000_0000, false);
+        let colour_key = TargetSurface {
+            addr: 0x4000,
+            width: 8,
+            height: 4,
+            stride_px: 8,
+            format: 0,
+            gamma: false,
+        };
         retained.record(
             colour_key,
             Some(null_colour(8, 4)),
@@ -527,7 +534,14 @@ mod tests {
         let mut retired_colour = Vec::new();
         sampled.stage(key, 0, 3, 256, &mut |_| {});
         retained.record(
-            (0x4000, 8, 4, 8, 0, false),
+            TargetSurface {
+                addr: 0x4000,
+                width: 8,
+                height: 4,
+                stride_px: 8,
+                format: 0,
+                gamma: false,
+            },
             Some(null_colour(8, 4)),
             None,
             128,

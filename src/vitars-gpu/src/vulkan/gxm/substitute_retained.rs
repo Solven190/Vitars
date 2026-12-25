@@ -38,33 +38,19 @@ pub(super) fn substitute_retained(
     let held = retained.sample_overlay_keys(tex.data_addr, range);
     let action =
         if held.is_empty()
-            || (plane_shaped && !held.iter().any(|key| key.0 == tex.data_addr))
+            || (plane_shaped && !held.iter().any(|key| key.addr == tex.data_addr))
         {
             SubstituteAction::Leave
         } else if let Some(gpu) =
             held.iter().enumerate().rev().find_map(|(at, key)| {
-                let surface = TargetSurface {
-                    addr: key.0,
-                    width: key.1,
-                    height: key.2,
-                    stride_px: key.3,
-                    format: key.4,
-                    gamma: key.5,
-                };
+                let surface = *key;
                 let gpu = retained.images.get(key)?.reference(*key)?;
                 (gpu.direct_view_ready()
                     && direct_sample(tex, &surface)
                     && !held[at + 1..].iter().any(|later| {
                         surface_tight_intersects_descriptor(
                             tex,
-                            &TargetSurface {
-                                addr: later.0,
-                                width: later.1,
-                                height: later.2,
-                                stride_px: later.3,
-                                format: later.4,
-                                gamma: later.5,
-                            },
+                            later,
                         )
                     }))
                 .then_some(gpu)
@@ -81,17 +67,7 @@ pub(super) fn substitute_retained(
         } else {
             // As live: geometry first, and only
             // surfaces the tight rows touch.
-            let geometries: Vec<TargetSurface> = held
-                .iter()
-                .map(|key| TargetSurface {
-                    addr: key.0,
-                    width: key.1,
-                    height: key.2,
-                    stride_px: key.3,
-                    format: key.4,
-                    gamma: key.5,
-                })
-                .collect();
+            let geometries: Vec<TargetSurface> = held.clone();
             // As live, a conversion answers
             // before any byte materialises.
             let gpus: Vec<Option<ColourRef>> = held
@@ -135,7 +111,7 @@ pub(super) fn substitute_retained(
                         note_materialisation(
                             "retained",
                             tex,
-                            held.last().map_or(tex.data_addr, |key| key.0),
+                            held.last().map_or(tex.data_addr, |key| key.addr),
                             &touching,
                             support,
                         );
@@ -177,14 +153,7 @@ pub(super) fn substitute_retained(
                     .iter()
                     .map(|key| {
                         (
-                            TargetSurface {
-                                addr: key.0,
-                                width: key.1,
-                                height: key.2,
-                                stride_px: key.3,
-                                format: key.4,
-                                gamma: key.5,
-                            },
+                            *key,
                             retained.images[key].cpu.as_deref().unwrap_or(&[]),
                         )
                     })
@@ -200,7 +169,7 @@ pub(super) fn substitute_retained(
                         SubstituteAction::Cpu(bytes)
                     }
                     None if plane_shaped
-                        && !held.iter().any(|key| key.0 == tex.data_addr) =>
+                        && !held.iter().any(|key| key.addr == tex.data_addr) =>
                     {
                         SubstituteAction::Leave
                     }
@@ -209,24 +178,24 @@ pub(super) fn substitute_retained(
                         note_texture_refusal_keyed(
                             format!(
                                 "retained inexact delta {} tex [{}] surface [{}x{} stride {} format {:#x} gamma {}]",
-                                i64::from(tex.data_addr) - i64::from(key.0),
+                                i64::from(tex.data_addr) - i64::from(key.addr),
                                 texture_shape_key(tex),
-                                key.1,
-                                key.2,
-                                key.3,
-                                key.4,
-                                key.5
+                                key.width,
+                                key.height,
+                                key.stride_px,
+                                key.format,
+                                key.gamma
                             ),
                             || {
                                 exact_target_refusal(
                                     "retained inexact",
                                     tex,
-                                    key.0,
-                                    key.1,
-                                    key.2,
-                                    key.3,
-                                    key.4,
-                                    key.5,
+                                    key.addr,
+                                    key.width,
+                                    key.height,
+                                    key.stride_px,
+                                    key.format,
+                                    key.gamma,
                                 )
                             },
                         );

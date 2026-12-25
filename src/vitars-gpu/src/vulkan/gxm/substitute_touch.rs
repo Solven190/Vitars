@@ -60,8 +60,8 @@ pub(super) fn substitute_touches(
                                 ranges_overlap(
                                     bound.tex.data_addr,
                                     range,
-                                    key.0,
-                                    surface_bytes(key.3, key.1, key.2, key.4),
+                                    key.addr,
+                                    surface_bytes(key.stride_px, key.width, key.height, key.format),
                                 )
                             }))
                 })

@@ -114,8 +114,8 @@ fn raw_msaa_stored_extent_and_sample_order() {
         RawStored::assemble(&target(0, false), true),
         RawStored { raw: false, width: 360, height: 204 }
     );
-    assert_eq!(retained_key(&target(2, false)).1, 720);
-    assert_eq!(retained_key(&target(2, false)).2, 408);
+    assert_eq!(retained_key(&target(2, false)).width, 720);
+    assert_eq!(retained_key(&target(2, false)).height, 408);
     assert_ne!(
         retained_key(&target(2, false)),
         retained_key(&target(2, true))
@@ -134,6 +134,7 @@ fn raw_msaa_stored_extent_and_sample_order() {
         assert_eq!(spelled.multisample, 0);
         assert!(!spelled.msaa_downscale);
         assert_eq!(retained_key(&spelled), retained_key(&original));
+        assert_eq!(retained_key(&spelled), surface);
         assert_eq!(surface_kind(&surface), ColourKind::of(&original));
         assert_eq!(
             surface_kind(&surface).readback_size(surface.width, surface.height),

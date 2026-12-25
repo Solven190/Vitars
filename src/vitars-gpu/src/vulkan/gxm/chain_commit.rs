@@ -55,7 +55,7 @@ impl GxmSceneRenderer {
             record_colour(
                 &mut self.state.retained,
                 &mut self.state.depth,
-                retained_key(&target),
+                surface,
                 slot.owned.take(),
                 cpu,
                 bytes,
@@ -86,14 +86,17 @@ impl GxmSceneRenderer {
             && let Some(last) = pending.targets.last_mut()
             && last.rgba.is_empty()
         {
-            let key = (
-                last.data_addr,
-                last.width,
-                last.height,
-                last.stride_px,
-                last.format,
-                last.gamma,
-            );
+            // The final image is keyed at the raster
+            // extent the chain named, not the stored
+            // extent a raw surface records under.
+            let key = TargetSurface {
+                addr: last.data_addr,
+                width: last.width,
+                height: last.height,
+                stride_px: last.stride_px,
+                format: last.format,
+                gamma: last.gamma,
+            };
             if let Some(gpu) = self
                 .state
                 .retained

@@ -217,7 +217,11 @@ fn chain_verdict_and_substitution_are_exact() {
     // rendered substitutes its retained image when the guest
     // bytes were never written; written guest bytes stand.
     let mut retained = RetainedTargets::new();
-    record_cpu(&mut retained, (0x1000, 8, 4, 8, 0, false), [0, 0, 255, 255].repeat(32).into());
+    record_cpu(
+        &mut retained,
+        retained_surface(0x1000, 8, 4, 8, 0, false),
+        [0, 0, 255, 255].repeat(32).into(),
+    );
     let substituted = substitute_cpu(&chain[1], &[], &[], &mut retained).expect("exact");
     let tex = &substituted.draws[0]
         .gxp

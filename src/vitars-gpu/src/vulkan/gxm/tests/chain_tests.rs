@@ -3873,7 +3873,7 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
 fn retained_gpu_images_recycle_through_every_retirement() {
     let mut destroyed = 0;
     let mut retained = RetainedTargets::new();
-    let key = (0x1000, 2, 1, 2, 0, false);
+    let key = retained_surface(0x1000, 2, 1, 2, 0, false);
     retained.record(key, Some(null_colour(2, 1)), None, 8, &mut |_| {
         destroyed += 1;
     });
@@ -3914,7 +3914,7 @@ fn retained_gpu_images_recycle_through_every_retirement() {
     // The alpha-not-stored kind seeds from the GPU image:
     // the seed forces its alpha lane on the GPU, where a
     // CPU seed once crossed a fence wait for it.
-    let f11 = (0x2000, 2, 1, 2, 0x2100_0000, false);
+    let f11 = retained_surface(0x2000, 2, 1, 2, 0x2100_0000, false);
     retained.record(
         f11,
         Some(null_colour(2, 1)),
@@ -6212,7 +6212,7 @@ fn in_place_load_gates_and_ownership_takes_are_exact() {
     // store by handle, once; the entry's CPU snapshot and
     // byte accounting stay for commit to replace.
     let mut retained = RetainedTargets::new();
-    let key = (0x1000, 2, 1, 2, 0, false);
+    let key = retained_surface(0x1000, 2, 1, 2, 0, false);
     retained.record(
         key,
         Some(ColourImage {

@@ -101,6 +101,26 @@ fn open_device() -> Option<Device> {
     }
 }
 
+/// One retained surface as the bookkeeping tests spell
+/// it: address, stored extent, pitch, format and gamma.
+fn retained_surface(
+    addr: u32,
+    width: u32,
+    height: u32,
+    stride_px: u32,
+    format: u32,
+    gamma: bool,
+) -> RetainedKey {
+    TargetSurface {
+        addr,
+        width,
+        height,
+        stride_px,
+        format,
+        gamma,
+    }
+}
+
 /// Record a retained surface from CPU bytes alone, as the
 /// bookkeeping tests spell it: no GPU image is held.
 fn record_cpu(retained: &mut RetainedTargets, key: RetainedKey, rgba: Arc<[u8]>) {

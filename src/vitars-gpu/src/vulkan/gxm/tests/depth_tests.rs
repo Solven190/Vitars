@@ -485,7 +485,7 @@ fn msaa_stored_depth_stencil_reads_back_at_the_sample_grid() {
 #[test]
 fn retained_targets_load_across_frames() {
     let mut retained = RetainedTargets::new();
-    let key = (0x1000, 2, 1, 2, 0, false);
+    let key = retained_surface(0x1000, 2, 1, 2, 0, false);
     // A new image clears; the drawn pass is then kept whole.
     assert!(matches!(
         retained.start(key, [1.0, 0.0, 0.0, 1.0], false),
@@ -509,11 +509,11 @@ fn retained_targets_load_across_frames() {
         ColourStart::Clear(_)
     ));
     assert!(matches!(
-        retained.start((0x1000, 2, 2, 2, 0, false), [0.0; 4], false),
+        retained.start(retained_surface(0x1000, 2, 2, 2, 0, false), [0.0; 4], false),
         ColourStart::Clear(_)
     ));
     assert!(matches!(
-        retained.start((0x1000, 2, 1, 4, 0, false), [0.0; 4], false),
+        retained.start(retained_surface(0x1000, 2, 1, 4, 0, false), [0.0; 4], false),
         ColourStart::Clear(_)
     ));
     // Recording an overlapping surface keeps the older image
@@ -522,7 +522,7 @@ fn retained_targets_load_across_frames() {
     // clears rather than resurrecting overwritten rows.
     // Invalidating a named target drops what a refused
     // frame's other writer replaced.
-    record_cpu(&mut retained, (0x1000, 2, 2, 2, 0, false), [0; 16].into());
+    record_cpu(&mut retained, retained_surface(0x1000, 2, 2, 2, 0, false), [0; 16].into());
     assert!(matches!(
         retained.start(key, [0.0; 4], false),
         ColourStart::Clear(_)
@@ -530,7 +530,7 @@ fn retained_targets_load_across_frames() {
     let held = retained.sample_overlay_keys(0x1000, 16);
     assert_eq!(held.len(), 2);
     assert_eq!(held[0], key);
-    assert_eq!(held[1], (0x1000, 2, 2, 2, 0, false));
+    assert_eq!(held[1], retained_surface(0x1000, 2, 2, 2, 0, false));
     retained.invalidate(&RttTarget {
         data_addr: 0x1000,
         width: 2,
@@ -549,7 +549,7 @@ fn retained_targets_load_across_frames() {
     record_cpu(&mut retained, key, [0; 8].into());
     assert_eq!(retained.bytes, 8);
     let big = vec![0u8; RETAINED_CAP];
-    record_cpu(&mut retained, (0x2000, 4096, 4096, 4096, 0, false), big.into());
+    record_cpu(&mut retained, retained_surface(0x2000, 4096, 4096, 4096, 0, false), big.into());
     assert_eq!(retained.bytes, RETAINED_CAP);
     assert!(matches!(
         retained.start(key, [0.0; 4], false),
@@ -558,11 +558,11 @@ fn retained_targets_load_across_frames() {
     // An image larger than the cap is never kept.
     record_cpu(
         &mut retained,
-        (0x3000, 8192, 4096, 8192, 0, false),
+        retained_surface(0x3000, 8192, 4096, 8192, 0, false),
         vec![0u8; RETAINED_CAP + 4].into(),
     );
     assert!(matches!(
-        retained.start((0x3000, 8192, 4096, 8192, 0, false), [0.0; 4], false),
+        retained.start(retained_surface(0x3000, 8192, 4096, 8192, 0, false), [0.0; 4], false),
         ColourStart::Clear(_)
     ));
     // An image nothing touches past the reclaim horizon ages
@@ -960,8 +960,8 @@ fn cross_surface_invalidation_is_exact() {
 
     // A depth store retires retained colour it overlaps at
     // stage time and leaves an adjacent image standing.
-    let colour = (0x2000, 8, 4, 8, 0, false);
-    let adjacent_colour = (0x20c0, 8, 4, 8, 0, false);
+    let colour = retained_surface(0x2000, 8, 4, 8, 0, false);
+    let adjacent_colour = retained_surface(0x20c0, 8, 4, 8, 0, false);
     record_cpu(&mut retained, colour, [255, 0, 0, 255].repeat(32).into());
     record_cpu(&mut retained, adjacent_colour, [0, 255, 0, 255].repeat(32).into());
     stage_depth(
@@ -1028,7 +1028,7 @@ fn cross_surface_invalidation_is_exact() {
         &mut pending,
         &mut committed,
         &mut retained,
-        Some(colour.0),
+        Some(colour.addr),
         &mut |p| destroyed.push(p),
         &mut |_| {},
     );
@@ -1040,8 +1040,16 @@ fn cross_surface_invalidation_is_exact() {
     // A colour write retires pending and committed depth
     // and retained colour it overlaps, sparing only the
     // same pass's staged store.
-    record_cpu(&mut retained, (0x3000, 8, 4, 8, 0, false), [255, 0, 0, 255].repeat(32).into());
-    record_cpu(&mut retained, (0x3080, 8, 4, 8, 0, false), [0, 255, 0, 255].repeat(32).into());
+    record_cpu(
+        &mut retained,
+        retained_surface(0x3000, 8, 4, 8, 0, false),
+        [255, 0, 0, 255].repeat(32).into(),
+    );
+    record_cpu(
+        &mut retained,
+        retained_surface(0x3080, 8, 4, 8, 0, false),
+        [0, 255, 0, 255].repeat(32).into(),
+    );
     let key_c = depth_key(0x3000, 2, 4, format);
     let key_d = depth_key(0x3040, 8, 4, format);
     committed.record(key_c, 0, 16, 256, &mut |p| destroyed.push(p));
@@ -1061,11 +1069,11 @@ fn cross_surface_invalidation_is_exact() {
     assert_eq!(depth_load(&pending, &committed, &key_c), None);
     assert_eq!(depth_load(&pending, &committed, &key_d), Some(&17));
     assert!(matches!(
-        retained.start((0x3000, 8, 4, 8, 0, false), [0.0; 4], false),
+        retained.start(retained_surface(0x3000, 8, 4, 8, 0, false), [0.0; 4], false),
         ColourStart::Clear(_)
     ));
     assert!(matches!(
-        retained.start((0x3080, 8, 4, 8, 0, false), [0.0; 4], false),
+        retained.start(retained_surface(0x3080, 8, 4, 8, 0, false), [0.0; 4], false),
         ColourStart::LoadCpu(_)
     ));
     colour_written(
@@ -1104,7 +1112,7 @@ fn cross_surface_invalidation_is_exact() {
     record_colour(
         &mut retained,
         &mut committed,
-        (0x3000, 8, 4, 8, 0, false),
+        retained_surface(0x3000, 8, 4, 8, 0, false),
         None,
         Some([255, 0, 0, 255].repeat(32).into()),
         128,
