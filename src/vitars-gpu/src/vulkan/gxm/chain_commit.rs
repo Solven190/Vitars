@@ -37,16 +37,7 @@ impl GxmSceneRenderer {
                 continue;
             }
             let surface = slot.surface;
-            let target = RttTarget {
-                data_addr: surface.addr,
-                width: surface.width,
-                height: surface.height,
-                format: surface.format,
-                gamma: surface.gamma,
-                msaa_downscale: false,
-                multisample: 0,
-                stride_px: surface.stride_px,
-            };
+            let target = surface_target(&surface);
             let bytes = ColourKind::of(&target).readback_size(target.width, target.height)
                 as usize;
             // The slot's surface is the stored identity:

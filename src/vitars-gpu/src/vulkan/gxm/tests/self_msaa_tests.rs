@@ -121,6 +121,38 @@ fn raw_msaa_stored_extent_and_sample_order() {
         retained_key(&target(2, true))
     );
     assert_eq!(target_bytes(&target(2, false)), 720 * 408 * 4);
+    // A surface spelled back as a target stands whole
+    // at its stored extent under the single-sample
+    // mode, whatever mode stored it: keying or pricing
+    // the spelling reads the surface itself, never the
+    // sample grid scaled a second time.
+    for (multisample, downscale) in [(2, false), (1, false), (2, true), (0, false)] {
+        let original = target(multisample, downscale);
+        let surface = TargetSurface::from(&original);
+        let spelled = surface_target(&surface);
+        assert_eq!((spelled.width, spelled.height), stored_extent(&original));
+        assert_eq!(spelled.multisample, 0);
+        assert!(!spelled.msaa_downscale);
+        assert_eq!(retained_key(&spelled), retained_key(&original));
+        assert_eq!(surface_kind(&surface), ColourKind::of(&original));
+        assert_eq!(
+            surface_kind(&surface).readback_size(surface.width, surface.height),
+            ColourKind::of(&spelled).readback_size(spelled.width, spelled.height)
+        );
+    }
+    assert_eq!(
+        surface_target(&TargetSurface::from(&target(2, false))),
+        RttTarget {
+            data_addr: 0x1000,
+            width: 720,
+            height: 408,
+            format: 0x2100_0000,
+            gamma: false,
+            msaa_downscale: false,
+            multisample: 0,
+            stride_px: 720,
+        }
+    );
     assert_eq!(sample_offset(4, 0), (0, 0));
     assert_eq!(sample_offset(4, 1), (1, 0));
     assert_eq!(sample_offset(4, 2), (0, 1));

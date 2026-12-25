@@ -41,14 +41,7 @@ pub(super) fn kind_of(
 /// The attachment kind a surface's format and gamma
 /// spell, for a log naming the surface whole.
 pub(super) fn surface_kind(surface: &TargetSurface) -> ColourKind {
-    kind_of(
-        surface.addr,
-        surface.width,
-        surface.height,
-        surface.stride_px,
-        surface.format,
-        surface.gamma,
-    )
+    ColourKind::of(&surface_target(surface))
 }
 
 /// Guest bytes a pixel of a colour format, or `None` for a
@@ -163,5 +156,23 @@ impl From<&RttTarget> for TargetSurface {
             format: target.format,
             gamma: target.gamma,
         }
+    }
+}
+
+/// The target spelling a surface stands as whole. Its
+/// extent is already the stored extent, so the
+/// multisample mode is the single-sample spelling: a
+/// reader pricing or keying this target reads the
+/// surface itself, never a sample grid scaled again.
+pub(super) fn surface_target(surface: &TargetSurface) -> RttTarget {
+    RttTarget {
+        data_addr: surface.addr,
+        width: surface.width,
+        height: surface.height,
+        format: surface.format,
+        gamma: surface.gamma,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: surface.stride_px,
     }
 }

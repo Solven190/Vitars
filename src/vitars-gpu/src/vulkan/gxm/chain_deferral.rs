@@ -92,18 +92,7 @@ pub(super) fn judge_chain_deferral(
         .filter(|(_, standing)| **standing)
         .map(|(slot, _)| {
             let surface = slot.surface;
-            let target = RttTarget {
-                data_addr: surface.addr,
-                width: surface.width,
-                height: surface.height,
-                format: surface.format,
-                gamma: surface.gamma,
-                msaa_downscale: false,
-                multisample: 0,
-                stride_px: surface.stride_px,
-            };
-            ColourKind::of(&target).readback_size(surface.width, surface.height)
-                as usize
+            surface_kind(&surface).readback_size(surface.width, surface.height) as usize
         })
         .sum();
     let refusal = defer_refusal(
