@@ -456,7 +456,7 @@ use sample_plan::*;
 use scene_gates::{
     AdoptColourGate, ColourRequired, DepthHandoffGate, DepthSampleStoreGate, DepthUnusedGate,
     DestInputGate, MsaaFramebufferGate, RawExpand, RawExpandGate, RawSeedGate, SampleCount,
-    SampleCountGate, ScaleGate, SelfWindowGate,
+    SampleCountGate, ScaleGate, SceneLimitsGate, SelfWindowGate,
 };
 use scene_resources::*;
 use scene_set_infos::*;

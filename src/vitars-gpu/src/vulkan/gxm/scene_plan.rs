@@ -51,14 +51,17 @@ impl GxmSceneRenderer {
                 None => return refuse(IneligibleReason::NoTarget),
             },
         };
-        if target.width == 0
-            || target.height == 0
-            || target.width > vitars_platform::gpu::MAX_SURFACE_EXTENT
-            || target.height > vitars_platform::gpu::MAX_SURFACE_EXTENT
-        {
+        // The static limits this scene refuses past,
+        // judged at the points below so refusal
+        // precedence never moves. The gate's facts and
+        // their tests live in scene_gates.
+        let scene_limits = SceneLimitsGate {
+            extent_cap: vitars_platform::gpu::MAX_SURFACE_EXTENT,
+        };
+        if scene_limits.extent_refuses(target.width, target.height) {
             return refuse(IneligibleReason::ResourceLimit);
         }
-        if scene.draws.len() > (u32::MAX / 4) as usize {
+        if scene_limits.draw_count_refuses(scene.draws.len()) {
             return refuse(IneligibleReason::ResourceLimit);
         }
         // A draw clipped away whole, or assembling no whole
@@ -109,9 +112,7 @@ impl GxmSceneRenderer {
         } else {
             (target.width, target.height)
         };
-        if stored_width > vitars_platform::gpu::MAX_SURFACE_EXTENT
-            || stored_height > vitars_platform::gpu::MAX_SURFACE_EXTENT
-        {
+        if scene_limits.stored_extent_refuses(stored_width, stored_height) {
             return refuse_detail(
                 IneligibleReason::TargetMsaa,
                 format!(
@@ -122,7 +123,7 @@ impl GxmSceneRenderer {
         check_target_extent(device, stored_width, stored_height)
             .map_err(|_| refuse_err(IneligibleReason::ResourceLimit))?;
         let limits = device.limits();
-        if limits.max_bound_descriptor_sets < 4 {
+        if scene_limits.descriptor_sets_refuse(limits.max_bound_descriptor_sets) {
             return refuse(IneligibleReason::ResourceLimit);
         }
         let (depth_format, stencil_needed) = scene_depth_format(

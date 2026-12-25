@@ -10,8 +10,9 @@
 //! depth surface is retained for the chain, whether a
 //! depth hand-off can transfer at all, whether the
 //! framebuffer sample counts carry a multisample
-//! guest count, and what sample count the scene
-//! rasterises at. Each judgement is pure over the facts
+//! guest count, what sample count the scene
+//! rasterises at, and the static limits a scene
+//! refuses past. Each judgement is pure over the facts
 //! planning already holds, so each denying fact is
 //! pinned by a test instead of resting on a long
 //! boolean chain in the planner. The facts a gate
@@ -482,6 +483,55 @@ impl SampleCountGate {
             Some(samples) => SampleCount::Samples(samples),
             None => SampleCount::RefuseTargetMsaa,
         }
+    }
+}
+
+/// The static limits a scene refuses past, judged at
+/// the points the planner already reached them so
+/// refusal precedence against the device queries
+/// between them never moves: the target extent and
+/// the draw count before anything is planned, the
+/// raw stored grid once its extent is spelled, and
+/// the bound descriptor sets once the device limits
+/// are read. A wrong bound here either refuses a
+/// scene the device could serve exact or plans one
+/// past a cap its attachments or set binding cannot
+/// spell.
+#[derive(Clone, Copy)]
+pub(super) struct SceneLimitsGate {
+    pub(super) extent_cap: u32,
+}
+
+impl SceneLimitsGate {
+    /// The raster extent itself: an empty axis spells
+    /// no surface, and either axis past the cap
+    /// refuses whole.
+    pub(super) fn extent_refuses(self, width: u32, height: u32) -> bool {
+        width == 0 || height == 0 || width > self.extent_cap || height > self.extent_cap
+    }
+
+    /// A raw multisample surface's stored grid is an
+    /// image extent of its own: past the cap it
+    /// refuses by name. No empty-axis arm: the grid
+    /// spells a target the extent gate already
+    /// passed, scaled, so it is never empty here.
+    pub(super) fn stored_extent_refuses(self, width: u32, height: u32) -> bool {
+        width > self.extent_cap || height > self.extent_cap
+    }
+
+    /// The draw count bound the planner already
+    /// names: past a quarter of the u32 range the
+    /// scene refuses whole, at the bound it plans.
+    pub(super) fn draw_count_refuses(self, draws: usize) -> bool {
+        draws > (u32::MAX / 4) as usize
+    }
+
+    /// A draw binds descriptor sets 0 through 3, so a
+    /// device binding fewer refuses whole before any
+    /// pipeline is planned against a set it cannot
+    /// bind.
+    pub(super) fn descriptor_sets_refuse(self, sets: u32) -> bool {
+        sets < 4
     }
 }
 
@@ -1135,5 +1185,41 @@ mod tests {
             ),
             SampleCount::Samples(1)
         );
+    }
+
+    #[test]
+    fn scene_limits_refuse_only_past_each_named_bound() {
+        let gate = || SceneLimitsGate { extent_cap: 4096 };
+        // The extent at the cap serves; an empty axis
+        // or either axis one past it refuses.
+        assert!(!gate().extent_refuses(1, 1));
+        assert!(!gate().extent_refuses(4096, 4096));
+        assert!(gate().extent_refuses(0, 544));
+        assert!(gate().extent_refuses(960, 0));
+        assert!(gate().extent_refuses(4097, 544));
+        assert!(gate().extent_refuses(960, 4097));
+        // The cap is the gate's fact, not a constant
+        // spelled twice.
+        let small = || SceneLimitsGate { extent_cap: 8 };
+        assert!(!small().extent_refuses(8, 8));
+        assert!(small().extent_refuses(9, 8));
+        // The stored grid refuses past the cap on
+        // either axis and serves at it; it carries no
+        // empty-axis arm, as the planner spelled it.
+        assert!(!gate().stored_extent_refuses(4096, 4096));
+        assert!(gate().stored_extent_refuses(4097, 544));
+        assert!(gate().stored_extent_refuses(960, 4097));
+        assert!(!gate().stored_extent_refuses(0, 0));
+        // The draw bound itself plans; one past it
+        // refuses, and an empty scene never does.
+        let bound = (u32::MAX / 4) as usize;
+        assert!(!gate().draw_count_refuses(0));
+        assert!(!gate().draw_count_refuses(bound));
+        assert!(gate().draw_count_refuses(bound + 1));
+        // Four bound sets serve set 3; fewer refuse.
+        assert!(!gate().descriptor_sets_refuse(4));
+        assert!(!gate().descriptor_sets_refuse(8));
+        assert!(gate().descriptor_sets_refuse(3));
+        assert!(gate().descriptor_sets_refuse(0));
     }
 }
