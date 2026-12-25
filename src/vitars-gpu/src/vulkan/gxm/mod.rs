@@ -371,6 +371,7 @@ mod driver_cache;
 mod draw_gate;
 mod draw_plan;
 mod draw_state_lookup;
+mod draw_vertices;
 mod draw_record;
 mod dry_run;
 mod earlier_pass;
