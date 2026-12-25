@@ -465,6 +465,7 @@ mod chain_shape;
 mod chain_start;
 mod chain_substitute;
 mod colour_convert;
+mod convert_bind;
 mod convert_plan;
 mod depth_plan;
 mod depth_readback;
@@ -517,6 +518,7 @@ pub use chain_pending::{ChainSubmission, PendingChain};
 use pass_cache::pass_attachments;
 use chain_pending::*;
 use chain_shape::*;
+use convert_bind::*;
 use pass_shape::*;
 use chain_substitute::*;
 use colour_convert::{
