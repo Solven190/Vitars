@@ -577,8 +577,8 @@ impl GxmSceneRenderer {
         // instead of re-running the link, layout and
         // pipeline selection a scene. A moved device or
         // emission epoch drops the entries first.
-        let mut draw_state = std::mem::take(&mut self.state.draw_states);
-        draw_state.restamp(
+        let mut draw_state = DrawStateCache::take_restamped(
+            &mut self.state.draw_states,
             device.handle().handle().as_raw(),
             vitars_shader::emission_epoch(),
         );

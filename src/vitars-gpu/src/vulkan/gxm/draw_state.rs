@@ -613,6 +613,18 @@ impl DrawStateCache {
         }
     }
 
+    /// Take the held cache out of its slot for one
+    /// scene's planning, restamped to the standing
+    /// device and emission epoch: the slot stands
+    /// empty until the caller returns the cache,
+    /// refused scene or not, so the entries spelled
+    /// before a refusal stand for the next scene.
+    pub(super) fn take_restamped(slot: &mut Self, device: u64, epoch: u64) -> Self {
+        let mut cache = std::mem::take(slot);
+        cache.restamp(device, epoch);
+        cache
+    }
+
     /// The entries whose bucket `key` names; each still
     /// proves equality, and its dual-source verdict,
     /// before it answers.
@@ -715,5 +727,25 @@ mod tests {
             });
             assert!(!scene.alpha_single);
         }
+    }
+
+    #[test]
+    fn take_restamped_empties_the_slot_and_drops_a_moved_stamp() {
+        let mut slot = DrawStateCache::default();
+        slot.restamp(11, 3);
+        slot.index.insert(7, vec![0]);
+        // The standing stamp: the held index stands
+        // and the slot is left empty for the return.
+        let held = DrawStateCache::take_restamped(&mut slot, 11, 3);
+        assert_eq!(held.index.get(&7), Some(&vec![0]));
+        assert_eq!((held.device, held.epoch), (11, 3));
+        assert!(slot.entries.is_empty() && slot.index.is_empty());
+        assert_eq!((slot.device, slot.epoch), (0, 0));
+        // A moved epoch drops the held index whole
+        // and stamps the taken cache anew.
+        slot = held;
+        let held = DrawStateCache::take_restamped(&mut slot, 11, 4);
+        assert!(held.entries.is_empty() && held.index.is_empty());
+        assert_eq!((held.device, held.epoch), (11, 4));
     }
 }
