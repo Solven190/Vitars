@@ -264,6 +264,7 @@ mod convert_bind;
 mod converted_pool;
 mod convert_plan;
 mod convert_record;
+mod convert_support;
 mod depth_convert;
 mod depth_expand;
 mod depth_handoff;
@@ -397,6 +398,7 @@ use guest_decode::{guest_decode_format, guest_decode_pipeline};
 use byte_view_plan::*;
 use convert_plan::*;
 use convert_record::*;
+use convert_support::*;
 #[cfg(test)]
 use colour_convert::colour_convert_wgsl;
 #[cfg(test)]

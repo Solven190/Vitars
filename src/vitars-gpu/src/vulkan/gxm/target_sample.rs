@@ -442,7 +442,7 @@ fn paint_guest_rows(
 pub(super) fn convert_chain_levels(
     texture: &GxmTexture,
     image_format: ash::vk::Format,
-    support: super::retained_colour::ConvertSupport,
+    support: super::convert_support::ConvertSupport,
 ) -> Option<u32> {
     if !mips_for_texture(texture) {
         return Some(1);
