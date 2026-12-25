@@ -118,7 +118,7 @@ not just the frame you care about.
 | `VITARS_GAME_PKG` | src/vitars-package/src/pipeline.rs | Needs VITARS_GAME_PKG + VITARS_GAME_WORK; nothing is written into the repo. |
 | `VITARS_GAME_WORK` | src/vitars-package/src/pipeline.rs | Needs VITARS_GAME_PKG + VITARS_GAME_WORK; nothing is written into the repo. |
 | `VITARS_GAME_ZIP` | src/vitars-package/src/lib.rs | - |
-| `VITARS_GEOMETRY_WORKER` | src/vitars-android/src/lib.rs | Spawn the geometry worker beside the stamp prover, only under `VITARS_GEOMETRY_WORKER=1`: off by default until a phone A/B proves the overlap, because the read then races the guest's next-frame recording on the flip-queues-the-frame contract. |
+| `VITARS_GEOMETRY_WORKER` | src/vitars-android/src/lib.rs | Default on (`VITARS_GEOMETRY_WORKER=0` is the arm back): the flip settle's geometry read was serial guest time inside the heaviest flip cost, and the worker reads it beside the guest's next frame on the flip-queues-the-frame contract - the present head waits and applies before taking the frame, a sync point settles through the guest, a tex-carrying scene or a worker still busy settles inline whole, and a posted job applies at the next flip instead of declining it. |
 | `VITARS_GESTURE_DRAG_SLOP` | src/vitars-core/src/hle/input/gesture.rs | [`DRAG_SLOP`], or `VITARS_GESTURE_DRAG_SLOP=<panel units>` to begin a drag only once the primitive has moved that far - the A/B for a title whose taps stop landing while a drag recognizer shares their area. |
 | `VITARS_GPU` | src/vitars-native/tests/retail_boot_probe.rs | - |
 | `VITARS_GPU_CHAIN_DIR` | src/vitars-native/src/wgpu_render.rs | `VITARS_GPU_CHAIN_DIR=<dir>`: write every offscreen target of the frame just rendered to `<dir>/rtt_<addr>_<w>x<h>.png`. |

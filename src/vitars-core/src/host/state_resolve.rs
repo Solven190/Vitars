@@ -80,6 +80,31 @@ impl VitaState {
             {
                 SettleStats::note(&self.async_resolve.settle_stats.geometry_declines, 1);
             } else {
+                // A posted job no presenter head applied yet
+                // is not backpressure: the worker is idle,
+                // and applying it here is the cheap half the
+                // inline decline already paid before reading
+                // this frame's geometry serially. Apply it,
+                // then queue this frame to the idle worker.
+                // A job still in flight declines below, as
+                // before: the guest helps instead of letting
+                // the queue grow past one frame.
+                let posted = {
+                    let slot = self
+                        .async_resolve
+                        .slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    !slot.stop && slot.in_flight == 0 && !slot.done.is_empty()
+                };
+                if posted {
+                    let started = std::time::Instant::now();
+                    self.apply_posted_resolve(ctx);
+                    SettleStats::note(
+                        &self.async_resolve.settle_stats.posted_apply_us,
+                        started.elapsed().as_micros() as u64,
+                    );
+                }
                 // Queue under ONE slot hold, take included: a
                 // stop racing the flip either drains this job
                 // posted-failed or is seen here and the flip

@@ -3655,6 +3655,165 @@ fn flip_queues_tex_free_geometry_to_the_worker() {
     assert!(!st.capture.scenes[0].draws[0].textures.is_empty());
 }
 
+/// A geometry job the worker already posted, with no
+/// presenter head between flips to apply it, used to count
+/// as backpressure at the next flip: the guest settled
+/// inline whole - applying the posted job and reading the
+/// new frame's geometry serially - although the worker was
+/// idle. Applying the posted job at the flip is the cheap
+/// half the decline already paid; the new geometry then
+/// queues to the idle worker instead of reading serially.
+#[test]
+fn flip_applies_posted_geometry_and_queues_the_next_frame() {
+    let _guard = attach_stamp_prover();
+    set_geometry_worker_attached(true);
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    let stamp_handles = ResolverHandles {
+        post: st.async_resolve.clone(),
+        snaps: st.texture_snapshots.clone(),
+    };
+    let stamp_worker =
+        std::thread::spawn(move || run_stamp_prover(stamp_handles, lent.handle(0), None));
+    let geo_handles = ResolverHandles {
+        post: st.async_resolve.clone(),
+        snaps: st.texture_snapshots.clone(),
+    };
+    let mut worker_bytes = vec![0u8; 64 * PAGE];
+    worker_bytes[40 * PAGE..40 * PAGE + 6].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+    worker_bytes[41 * PAGE..41 * PAGE + 12].fill(7);
+    let geo_worker = std::thread::spawn(move || {
+        let mut worker_mem = SliceMemory(&mut worker_bytes);
+        run_geometry_worker(geo_handles, &mut worker_mem, 0)
+    });
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    end_scene_with_deferred_draw(&mut st, &binding);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_at_flip(&ctx);
+    }
+    // The worker posts; no presenter applies it before the
+    // guest ends and flips the next frame.
+    st.async_resolve.wait_idle();
+    end_scene_with_deferred_draw(&mut st, &binding);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_at_flip(&ctx);
+    }
+    let settle = st.async_resolve.settle_stats();
+    assert_eq!(settle.geometry_queued, 2, "both flips queued their geometry");
+    assert_eq!(settle.geometry_backpressure, 0);
+    assert!(st.pending_geometry.is_empty());
+    assert_eq!(&*st.capture.scenes[0].draws[0].indices, &[0, 0, 1, 0, 2, 0]);
+    assert!(Arc::ptr_eq(&st.capture.scenes[0].draws[0].textures, &list));
+    st.async_resolve.wait_idle();
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.apply_posted_resolve(&ctx);
+    }
+    assert_eq!(&*st.capture.scenes[1].draws[0].indices, &[0, 0, 1, 0, 2, 0]);
+    assert!(Arc::ptr_eq(&st.capture.scenes[1].draws[0].textures, &list));
+    st.async_resolve.stop();
+    stamp_worker.join().expect("stamp worker stops");
+    geo_worker.join().expect("geometry worker stops");
+}
+
+/// Posted-geometry bench, ignored, local synthetic: two
+/// flips of sixteen scenes of ten deferred draws with no
+/// presenter apply between them. The second flip's guest
+/// time is the serial cost; run on either side of the
+/// posted-apply for old-vs-new.
+#[test]
+#[ignore]
+fn flip_posted_geometry_bench() {
+    let _guard = attach_stamp_prover();
+    set_geometry_worker_attached(true);
+    let binding = stamp_binding();
+    let (mut guest_total, mut queued, mut backpressure) =
+        (std::time::Duration::ZERO, 0u64, 0u64);
+    for _ in 0..20 {
+        let mut mem = stamped_mem_with_geometry();
+        let (mut st, _list) = state_with_kept_set(&mut mem, &binding);
+        let lent = mem.lent();
+        let stamp_handles = ResolverHandles {
+            post: st.async_resolve.clone(),
+            snaps: st.texture_snapshots.clone(),
+        };
+        let stamp_worker =
+            std::thread::spawn(move || run_stamp_prover(stamp_handles, lent.handle(0), None));
+        let geo_handles = ResolverHandles {
+            post: st.async_resolve.clone(),
+            snaps: st.texture_snapshots.clone(),
+        };
+        let mut worker_bytes = vec![0u8; 64 * PAGE];
+        worker_bytes[40 * PAGE..40 * PAGE + 6].copy_from_slice(&[0, 0, 1, 0, 2, 0]);
+        worker_bytes[41 * PAGE..41 * PAGE + 12].fill(7);
+        let geo_worker = std::thread::spawn(move || {
+            let mut worker_mem = SliceMemory(&mut worker_bytes);
+            run_geometry_worker(geo_handles, &mut worker_mem, 0)
+        });
+        let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+        let end_frame = |st: &mut VitaState| {
+            for _ in 0..16 {
+                let mut draws = Vec::new();
+                let mut geos = Vec::new();
+                for _ in 0..10 {
+                    draws.push(empty_draw());
+                    let mut geo = deferred_draw(Some(Box::new(DeferredTextures {
+                        span: Some(sampler_span(&binding)),
+                        fheader: 9,
+                        want: 0,
+                        albedo: None,
+                        vert: None,
+                    })));
+                    geo.index_addr = (40 * PAGE) as u32;
+                    geo.index_len = 6;
+                    geo.index_elem = 2;
+                    geo.bound_streams[0] = (41 * PAGE) as u32;
+                    geo.stride = 4;
+                    geo.single_stream = true;
+                    geos.push(geo);
+                }
+                st.scene = Some(crate::capture::Scene {
+                    draws,
+                    ..Default::default()
+                });
+                st.deferred_geometry = geos;
+                st.end_scene();
+            }
+        };
+        end_frame(&mut st);
+        {
+            let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+            st.resolve_at_flip(&ctx);
+        }
+        st.async_resolve.wait_idle();
+        end_frame(&mut st);
+        let started = std::time::Instant::now();
+        {
+            let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+            st.resolve_at_flip(&ctx);
+        }
+        guest_total += started.elapsed();
+        let settle = st.async_resolve.settle_stats();
+        queued += settle.geometry_queued;
+        backpressure += settle.geometry_backpressure;
+        st.async_resolve.wait_idle();
+        {
+            let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+            st.apply_posted_resolve(&ctx);
+        }
+        st.async_resolve.stop();
+        stamp_worker.join().expect("stamp worker stops");
+        geo_worker.join().expect("geometry worker stops");
+    }
+    eprintln!(
+        "flip posted geometry bench: 20 second flips of 16x10 draws, guest flip {guest_total:?}, geometry-queued {queued}, geometry-backpressure {backpressure}"
+    );
+}
+
 /// Stamp backpressure at EndScene leaves a scene's
 /// descriptions in its pending geometry, and the flip then
 /// settled the whole frame inline - geometry read and guest

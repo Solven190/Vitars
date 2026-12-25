@@ -112,7 +112,7 @@ struct BridgeState {
     /// outlives its worker.
     stamp_worker: Option<StampWorker>,
     /// The running title's geometry worker, when spawned
-    /// (`VITARS_GEOMETRY_WORKER=1`, off by default).
+    /// (default on, `VITARS_GEOMETRY_WORKER=0` opts out).
     geometry_worker: Option<GeometryWorker>,
     save: Option<SaveStore>,
     /// The present state, idle or in flight on the present worker.
@@ -435,19 +435,27 @@ struct GeometryWorker {
     join: std::thread::JoinHandle<()>,
 }
 
-/// Spawn the geometry worker beside the stamp prover,
-/// only under `VITARS_GEOMETRY_WORKER=1`: off by default
-/// until a phone A/B proves the overlap, because the
-/// read then races the guest's next-frame recording on
-/// the flip-queues-the-frame contract. Without the
-/// stamp prover textures are proven at the draw, scenes
-/// are tex-free, and flips still queue. Either way the
-/// log names the arm this title ran.
+/// Spawn the geometry worker beside the stamp prover.
+/// Default on (`VITARS_GEOMETRY_WORKER=0` is the arm
+/// back): the flip settle's geometry read was serial
+/// guest time inside the heaviest flip cost, and the
+/// worker reads it beside the guest's next frame on
+/// the flip-queues-the-frame contract - the present
+/// head waits and applies before taking the frame, a
+/// sync point settles through the guest, a tex-carrying
+/// scene or a worker still busy settles inline whole,
+/// and a posted job applies at the next flip instead
+/// of declining it. Without the stamp prover textures
+/// are proven at the draw, scenes are tex-free, and
+/// flips still queue. Either way the log names the
+/// arm this title ran, and the flip line's queued,
+/// backpressure, worker and present-wait counters say
+/// whether the overlap paid on the phone.
 fn spawn_geometry_worker(sched: &ThreadedScheduler<VitaEnv>) -> Option<GeometryWorker> {
-    if !vitars_platform::knobs::flag_or("VITARS_GEOMETRY_WORKER", false) {
+    if !vitars_platform::knobs::flag_or("VITARS_GEOMETRY_WORKER", true) {
         tracing::info!(
             target: "vitars::status",
-            "geometry worker off (VITARS_GEOMETRY_WORKER unset or 0); flip geometry read on the guest thread at settle"
+            "geometry worker off (VITARS_GEOMETRY_WORKER=0); flip geometry read on the guest thread at settle"
         );
         return None;
     }
@@ -463,7 +471,7 @@ fn spawn_geometry_worker(sched: &ThreadedScheduler<VitaEnv>) -> Option<GeometryW
             vitars_core::host_calls::set_geometry_worker_attached(true);
             tracing::info!(
                 target: "vitars::status",
-                "geometry worker on (VITARS_GEOMETRY_WORKER=1); {}",
+                "geometry worker on (VITARS_GEOMETRY_WORKER unset or on); {}",
                 vitars_core::host_calls::deferral_report()
             );
             Some(GeometryWorker { post, join })
@@ -571,10 +579,11 @@ fn apply_run_knobs(settings: &vitars_frontend::settings::Settings) {
         apply_knob("VITARS_STAMP_COMPARE", &reset);
     }
     // Same reset for the geometry worker, whose default
-    // is off: an unnamed title gets the environment's
-    // value, else off - never a previous title's opt-in.
+    // follows the stamp prover's: on unless the
+    // environment says otherwise, never a previous
+    // title's opt-out.
     if !knobs.contains_key("VITARS_GEOMETRY_WORKER") {
-        let reset = std::env::var("VITARS_GEOMETRY_WORKER").unwrap_or_else(|_| "0".to_string());
+        let reset = pipeline_knob_reset(std::env::var("VITARS_GEOMETRY_WORKER").ok());
         apply_knob("VITARS_GEOMETRY_WORKER", &reset);
     }
 }
