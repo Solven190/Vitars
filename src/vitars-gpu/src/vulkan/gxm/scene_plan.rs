@@ -332,23 +332,25 @@ impl GxmSceneRenderer {
                 ),
             );
         }
-        // The attachment no reader touches: no stencil
-        // plane (which already covers a named stencil
-        // surface, a hand-off and a later sample), no
-        // load, store or sampled retention, and no draw
-        // whose depth state needs the test. The pass
-        // spells depthless, and the timing line counts
-        // its passes and pixels.
-        let depth_unused = depth_only.is_none()
-            && !stencil_needed
-            && intent.load.is_none()
-            && intent.store.is_none()
-            && depth_sample_store.is_none()
-            && scene.draws.iter().filter(|draw| !skipped(draw)).all(|draw| {
-                draw.gxp
+        // The attachment no reader touches spells
+        // depthless; the timing line counts its passes
+        // and pixels. The gate's facts and their tests
+        // live in scene_gates.
+        let depth_unused = DepthUnusedGate {
+            depth_only: depth_only.is_some(),
+            stencil_needed,
+            depth_load: intent.load.is_some(),
+            depth_store: intent.store.is_some(),
+            depth_sample_store: depth_sample_store.is_some(),
+        }
+        .allows(|| {
+            scene.draws.iter().filter(|draw| !skipped(draw)).any(|draw| {
+                !draw
+                    .gxp
                     .as_ref()
                     .is_some_and(|gxp| !depth_test_needed(gxp.depth_func, gxp.depth_write))
-            });
+            })
+        });
         let depth_features = device.format_features(depth_format);
         if (intent.store.is_some() || depth_load.is_some() || depth_sample_store.is_some())
             && !depth_features.contains(
@@ -383,60 +385,49 @@ impl GxmSceneRenderer {
         if dest_input {
             note_dest_input();
         }
-        // Internal resolution: the final pass at twice the
-        // guest extent, only where every extent the pass
-        // touches is either scaled with it or provably
-        // extent-free. Single sample (the scale replaces
-        // the guest's multisampling question, it does not
-        // compound it), byte colour (the readback
-        // box-resolves exactly), no destination or
-        // self-window reads (texel-space reads of the
-        // attachment), no window-POSITION or explicit-
-        // derivative reads (pixel coordinates would double,
-        // per-pixel differences halve), and no depth hand-off
-        // (a retained depth surface names the guest extent). A GPU
-        // composition seed blits upscaled in exact nearest
-        // blocks, so the format must blit. Any other shape
-        // keeps the pass native rather than refusing the
-        // chain: the
-        // setting sharpens the frames it can prove and
-        // leaves the rest exactly as the device drew them.
-        let scale = if depth_only.is_none()
-            && pass_intent.scale > 1
-            && draws_anything
-            && samples == 1
-            && !raw
-            && matches!(colour, ColourKind::Unorm8 | ColourKind::Srgb8)
-            && !self_window_possible
-            && intent.load.is_none()
-            && intent.store.is_none()
-            && depth_sample_store.is_none()
-            && !scene.draws.iter().any(|draw| {
+        // Internal resolution: the final pass at twice
+        // the guest extent where the gate proves the
+        // shape extent-free, native otherwise. The
+        // gate's facts and their tests live in
+        // scene_gates.
+        let scale_gate = ScaleGate {
+            depth_only: depth_only.is_some(),
+            requested: pass_intent.scale > 1,
+            draws_anything,
+            samples,
+            raw,
+            byte_colour: matches!(colour, ColourKind::Unorm8 | ColourKind::Srgb8),
+            self_window: self_window_possible,
+            depth_handoff: intent.load.is_some()
+                || intent.store.is_some()
+                || depth_sample_store.is_some(),
+            extent_fits: target.width * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
+                && target.height * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
+                && check_target_extent(device, target.width * 2, target.height * 2).is_ok(),
+            seed_blits: !matches!(start, ColourStart::LoadGpu(_))
+                || colour_features.contains(
+                    vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST,
+                ),
+            seed_decodes: matches!(start, ColourStart::LoadSeed(_)),
+        };
+        let scale = if scale_gate.allows(|| {
+            let dest_read = scene.draws.iter().any(|draw| {
                 !skipped(draw)
                     && draw
                         .gxp
                         .as_ref()
                         .is_some_and(|gxp| fragment_reads_dest(&gxp.fprog))
-            })
-            && !scene.draws.iter().any(|draw| {
-                !skipped(draw)
-                    && draw
-                        .gxp
-                        .as_ref()
-                        .is_some_and(|gxp| fragment_window_dependent(&gxp.fprog))
-            })
-            && target.width * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
-            && target.height * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
-            && check_target_extent(device, target.width * 2, target.height * 2).is_ok()
-            && (!matches!(start, ColourStart::LoadGpu(_))
-                || colour_features.contains(
-                    vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST,
-                ))
-            // A GPU seed decodes at the guest extent
-            // into the attachment whole; a scaled pass
-            // would need it upscaled, so it stays native.
-            && !matches!(start, ColourStart::LoadSeed(_))
-        {
+            });
+            let window_dependent = !dest_read
+                && scene.draws.iter().any(|draw| {
+                    !skipped(draw)
+                        && draw
+                            .gxp
+                            .as_ref()
+                            .is_some_and(|gxp| fragment_window_dependent(&gxp.fprog))
+                });
+            (dest_read, window_dependent)
+        }) {
             2
         } else {
             if pass_intent.scale > 1 {
