@@ -470,6 +470,7 @@ mod convert_bind;
 mod convert_plan;
 mod convert_record;
 mod depth_handoff;
+mod depth_load_record;
 mod depth_plan;
 mod depth_readback;
 mod depth_store;
@@ -534,6 +535,7 @@ use pass_cache::pass_attachments;
 use chain_pending::*;
 use chain_shape::*;
 use convert_bind::*;
+use depth_load_record::*;
 use pass_shape::*;
 use chain_substitute::*;
 use colour_convert::{

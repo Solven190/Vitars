@@ -107,71 +107,7 @@ impl GxmSceneRenderer {
             // to shader-read.
             record_texture_uploads(d, command, planned, res);
 
-            // Depth load: the retained surface copied into the
-            // attachment whole, then handed to the pass in
-            // attachment layout for its LOAD operations. The
-            // retained image itself stays in transfer-source
-            // layout for the next load.
-            if planned.adopt_depth {
-                // In place, as colour: resting layout to
-                // attachment layout, LOAD reads it there.
-                depth_barrier(
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                    depth_attachment,
-                    depth_aspect(planned.depth_format),
-                );
-            } else if let Some((_, source, _)) = planned.depth_load {
-                // The retained image rests in transfer-source
-                // layout; this states the store copy's write
-                // against the load copy's read across submissions.
-                depth_barrier(
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    source,
-                    depth_aspect(planned.depth_format),
-                );
-                depth_barrier(
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::AccessFlags::empty(),
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    depth_attachment,
-                    depth_aspect(planned.depth_format),
-                );
-                d.cmd_copy_image(
-                    command,
-                    source,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    depth_attachment,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &depth_copy_regions(planned.depth_format, planned.width, planned.height),
-                );
-                depth_barrier(
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                    depth_attachment,
-                    depth_aspect(planned.depth_format),
-                );
-            }
+            record_depth_load(d, command, planned, depth_attachment);
 
             // The F11F11F10 seed's alpha lane, forced to
             // one in place before the guest draws compose
