@@ -111,72 +111,15 @@ impl GxmSceneRenderer {
 
             record_alpha_fix(d, command, planned, alpha_fix);
 
-            // Self windows the reader sees as the pass
-            // found them convert before the pass, from
-            // the seeded attachment or the clear
-            // materialised into it; the pass then loads
-            // the attachment either way.
-            if !planned.self_start.is_empty() {
-                if let ColourStart::Clear(clear) = planned.start {
-                    colour_barrier(
-                        vk::PipelineStageFlags::TOP_OF_PIPE,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::AccessFlags::empty(),
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        colour_attachment,
-                    );
-                    let range = vk::ImageSubresourceRange {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    };
-                    d.cmd_clear_color_image(
-                        command,
-                        colour_attachment,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &vk::ClearColorValue {
-                            float32: planned.colour.clear_value(clear),
-                        },
-                        &[range],
-                    );
-                    colour_barrier(
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::AccessFlags::SHADER_READ,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        colour_attachment,
-                    );
-                } else {
-                    colour_barrier(
-                        vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                        vk::AccessFlags::SHADER_READ,
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        colour_attachment,
-                    );
-                }
-                for &index in &planned.self_start {
-                    record_self_convert(self, d, command, planned, res, convert_sets, index);
-                }
-                colour_barrier(
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags::SHADER_READ,
-                    vk::AccessFlags::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    colour_attachment,
-                );
-            }
+            record_self_start(
+                self,
+                d,
+                command,
+                planned,
+                res,
+                colour_attachment,
+                convert_sets,
+            );
 
             let clears = [
                 vk::ClearValue {
