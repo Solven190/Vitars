@@ -148,12 +148,13 @@ pub(super) struct ComparePlan {
     pub(super) generation: u64,
     /// The scene stamp armed when the plan was taken: the
     /// stamp a compare hit records, where it records one.
-    /// Zero records nothing - no epoch was armed for the
-    /// compare, so no stamp names it. Captured here, under
-    /// the lock, because the compare runs with the lock
-    /// released and a guest scene may arm a newer stamp
-    /// meanwhile; the verify records only while this is
-    /// still the armed stamp.
+    /// The plan arms the epoch itself where none was armed,
+    /// so a first compare has a stamp to record; zero then
+    /// means the backing tracks no stores and nothing
+    /// records. Captured here, under the lock, because the
+    /// compare runs with the lock released and a guest scene
+    /// may arm a newer stamp meanwhile; the verify records
+    /// this stamp still, on the terms there.
     pub(super) scene_stamp: u8,
 }
 
@@ -4142,17 +4143,34 @@ impl TextureSnapshots {
     /// either (no entry, a fold collision, a per-scene set, a
     /// decode gone or holding another buffer, a resident
     /// snapshot holding another buffer, a held buffer shorter
-    /// than its range). Read-only: no scene mark, checked
-    /// range or stamp is written here; the plan captures the
-    /// armed scene stamp and generation the verify may
-    /// record under.
+    /// than its range). No scene mark or checked range is
+    /// written here; the epoch is armed where none was, as
+    /// the stamp proof arms it, and the plan captures that
+    /// stamp and generation for the verify to record under.
     pub(super) fn set_compare_plan(
-        &self,
+        &mut self,
+        map: &dyn StampMap,
+        base: u32,
         key: u64,
         tag: u64,
         bindings: &[TextureBinding],
     ) -> Option<ComparePlan> {
-        let (list, null_drops, ranges, dep_keys) = self.compare_shape(key, tag, bindings)?;
+        // Shape first, so a declining plan arms nothing.
+        // Where no epoch is armed - a set no stamp names
+        // declined before any arm - arm as the stamp proof
+        // arms: a plan capturing the zero stamp could never
+        // record its hit, so the same whole compare paid
+        // every scene. Arming may wrap or rebase, so the
+        // shape is then read again, in the generation the
+        // plan names, with its recorded stamps translated
+        // against that generation.
+        let shape = self.compare_shape(key, tag, bindings)?;
+        let (list, null_drops, ranges, dep_keys) = if self.scene_stamp == 0 {
+            self.arm_scene_stamp_map(map, base);
+            self.compare_shape(key, tag, bindings)?
+        } else {
+            shape
+        };
         Some(ComparePlan {
             list,
             null_drops,
@@ -4176,22 +4194,37 @@ impl TextureSnapshots {
     /// range armed before it was compared, and the landing
     /// accounting over each range quiescent and unchanged
     /// across the compare (see `compare_ranges`). Where it
-    /// holds, and the stamp armed at plan time is still the
-    /// armed stamp, the hit records that stamp exactly as a
+    /// holds, the hit records the plan's stamp exactly as a
     /// stamp hit records its refreshed one
     /// ([`Self::prove_stamp_clean_map`]): the resident
     /// snapshot's stamp where the resident entry is the very
-    /// buffer compared, and this set's dep and palette
-    /// stamps. An evicted range gets no orphan stamp, as
-    /// there. Without the recording a dirty-but-identical
-    /// set re-compared its dirty runs every scene for ever:
-    /// the stamp proof declined dirty, the compare proved
-    /// the bytes, and nothing advanced the stamp either
-    /// proof reads. Where recording declines - a landing
-    /// overlapped, no epoch was armed, a newer scene armed
-    /// its own meanwhile - the hit stands and only the
-    /// recording is skipped; the next scene compares again,
-    /// as every scene did before.
+    /// buffer compared, and this set's dep, palette and
+    /// per-binding decode stamps. An evicted range gets no
+    /// orphan snapshot stamp, as there. Without the
+    /// recording a dirty-but-identical set re-compared its
+    /// dirty runs every scene for ever: the stamp proof
+    /// declined dirty, the compare proved the bytes, and
+    /// nothing advanced the stamp either proof reads.
+    ///
+    /// A newer scene arming its own stamp meanwhile does
+    /// not decline the recording. Within one generation the
+    /// epoch only advances - a wrap or rebase bumps the
+    /// generation and declines the hit whole above - so a
+    /// store landing after the compare stamps at or after
+    /// the plan stamp and reads dirty against it, and a
+    /// store overlapping the compare is the landing
+    /// accounting's to decline. Requiring the armed stamp
+    /// to stand still made the recording lose to exactly
+    /// the guest progress the prover exists to trail: the
+    /// guest a scene ahead re-armed during every compare,
+    /// nothing recorded, and the same ranges compared again
+    /// next frame. Where recording does decline - a landing
+    /// overlapped, or no epoch exists to record - the hit
+    /// stands and only the recording is skipped, counted by
+    /// the caller from the returned flag; the next scene
+    /// compares again, as every scene did before. A stamp
+    /// already newer than the plan's is kept, never
+    /// regressed to it.
     ///
     /// No scene-scoped mark is written either way:
     /// `valid_scene` and the checked ranges name the guest
@@ -4208,7 +4241,7 @@ impl TextureSnapshots {
         bindings: &[TextureBinding],
         plan: &ComparePlan,
         recordable: bool,
-    ) -> Option<Arc<[crate::capture::BoundTexture]>> {
+    ) -> Option<(Arc<[crate::capture::BoundTexture]>, bool)> {
         if plan.generation != self.stamp_generation {
             return None;
         }
@@ -4224,16 +4257,79 @@ impl TextureSnapshots {
         {
             return None;
         }
-        if recordable && plan.scene_stamp != 0 && self.scene_stamp == plan.scene_stamp {
+        let recorded_stamp = recordable && plan.scene_stamp != 0;
+        if recorded_stamp {
             let recorded = (plan.scene_stamp, plan.generation);
-            for range in &plan.ranges {
+            // Whether an existing stamp is older than the
+            // recording: an untranslatable stamp names no
+            // proof in this generation, so the recording
+            // replaces it. Decided before any borrow below.
+            let older = |existing: Option<(u8, u64)>| {
+                existing
+                    .and_then(|stamp| self.translate_stamp(stamp))
+                    .is_none_or(|epoch| epoch < plan.scene_stamp)
+            };
+            let deps = self
+                .snapshot_sets
+                .get(&key)
+                .and_then(|e| e.deps.as_ref());
+            let advance_dep: Vec<bool> = plan
+                .ranges
+                .iter()
+                .map(|range| {
+                    deps.and_then(|deps| deps.get(range.dep))
+                        .is_some_and(|dep| {
+                            older(if range.palette {
+                                dep.palette.as_ref().and_then(|p| p.stamp)
+                            } else {
+                                dep.stamp
+                            })
+                        })
+                })
+                .collect();
+            let advance_decoded: Vec<bool> = plan
+                .ranges
+                .iter()
+                .map(|range| {
+                    plan.dep_keys
+                        .get(range.dep)
+                        .and_then(|dep_key| self.decoded.get(dep_key))
+                        .is_some_and(|e| {
+                            older(if range.palette {
+                                e.palette.as_ref().and_then(|p| p.stamp)
+                            } else {
+                                e.stamp
+                            })
+                        })
+                })
+                .collect();
+            for (range, &advance) in plan.ranges.iter().zip(&advance_decoded) {
                 let snap = (range.addr, range.held.len());
                 if self
                     .entries
                     .get(&snap)
                     .is_some_and(|entry| Arc::ptr_eq(entry, &range.held))
+                    && self
+                        .stamps
+                        .get(&snap)
+                        .is_none_or(|&epoch| epoch < plan.scene_stamp)
                 {
                     self.stamps.insert(snap, plan.scene_stamp);
+                }
+                // The per-binding decode carries the same
+                // stamp, or its next proof declines dirty and
+                // pays the ladder the set proof just saved.
+                if advance
+                    && let Some(dep_key) = plan.dep_keys.get(range.dep)
+                    && let Some(e) = self.decoded.get_mut(dep_key)
+                {
+                    if range.palette {
+                        if let Some(palette) = &mut e.palette {
+                            palette.stamp = Some(recorded);
+                        }
+                    } else {
+                        e.stamp = Some(recorded);
+                    }
                 }
             }
             if let Some(deps) = self
@@ -4241,8 +4337,8 @@ impl TextureSnapshots {
                 .get_mut(&key)
                 .and_then(|e| e.deps.as_mut())
             {
-                for range in &plan.ranges {
-                    if let Some(dep) = deps.get_mut(range.dep) {
+                for (range, &advance) in plan.ranges.iter().zip(&advance_dep) {
+                    if advance && let Some(dep) = deps.get_mut(range.dep) {
                         if range.palette {
                             if let Some(palette) = &mut dep.palette {
                                 palette.stamp = Some(recorded);
@@ -4265,7 +4361,7 @@ impl TextureSnapshots {
         for _ in 0..plan.null_drops {
             note_texture_drop(0);
         }
-        Some(list)
+        Some((list, recorded_stamp))
     }
 
     /// The kept list and compare ranges for `key`, verified

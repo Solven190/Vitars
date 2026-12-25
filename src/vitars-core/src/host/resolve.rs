@@ -259,7 +259,7 @@ impl SettleStatsSnapshot {
             }
         };
         format!(
-            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) changed {:.1}/settle dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms geometry-sync-waits {} geometry-sync-wait {:.2}ms/wait compare-hits {:.1}/settle compare-declines {:.1}/settle stamp-forced {} compare {:.2}ms/settle | stamp hits {} misses {} backpressure {} failed {}",
+            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) changed {:.1}/settle dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms geometry-sync-waits {} geometry-sync-wait {:.2}ms/wait compare-hits {:.1}/settle compare-declines {:.1}/settle stamp-forced {} compare {:.2}ms/settle compare-recorded {:.1}/settle compare-record-skipped {:.1}/settle compare-arm-pages {:.1}/settle | stamp hits {} misses {} backpressure {} failed {}",
             self.settles,
             if self.settles == 0 {
                 0.0
@@ -339,6 +339,21 @@ impl SettleStatsSnapshot {
             },
             self.stamp_forced,
             per(stamp.compare_us),
+            if self.settles == 0 {
+                0.0
+            } else {
+                stamp.compare_recorded as f64 / self.settles as f64
+            },
+            if self.settles == 0 {
+                0.0
+            } else {
+                stamp.compare_record_skipped as f64 / self.settles as f64
+            },
+            if self.settles == 0 {
+                0.0
+            } else {
+                stamp.compare_arm_pages as f64 / self.settles as f64
+            },
             stamp.hits,
             stamp.misses,
             stamp.backpressure,
@@ -397,6 +412,18 @@ pub struct StampStats {
     pub(super) compare_no_lent: std::sync::atomic::AtomicU64,
     pub(super) compare_bytes: std::sync::atomic::AtomicU64,
     pub(super) compare_us: std::sync::atomic::AtomicU64,
+    /// Compare hits that recorded their stamp, and hits
+    /// whose recording was skipped (a landing overlapped or
+    /// no epoch was armed): a skipped recording is paid back
+    /// as the same compare next scene, so the split says
+    /// whether the compare total is new work or repeats.
+    /// Arm spans and pages are what the compare re-armed
+    /// for store trapping, against the ranges it compared.
+    pub(super) compare_recorded: std::sync::atomic::AtomicU64,
+    pub(super) compare_record_skipped: std::sync::atomic::AtomicU64,
+    pub(super) compare_ranges: std::sync::atomic::AtomicU64,
+    pub(super) compare_arm_spans: std::sync::atomic::AtomicU64,
+    pub(super) compare_arm_pages: std::sync::atomic::AtomicU64,
 }
 
 /// One read of [`StampStats`].
@@ -426,6 +453,11 @@ pub struct StampStatsSnapshot {
     pub compare_no_lent: u64,
     pub compare_bytes: u64,
     pub compare_us: u64,
+    pub compare_recorded: u64,
+    pub compare_record_skipped: u64,
+    pub compare_ranges: u64,
+    pub compare_arm_spans: u64,
+    pub compare_arm_pages: u64,
 }
 
 impl StampStats {
@@ -456,6 +488,11 @@ impl StampStats {
             compare_no_lent: self.compare_no_lent.load(Relaxed),
             compare_bytes: self.compare_bytes.load(Relaxed),
             compare_us: self.compare_us.load(Relaxed),
+            compare_recorded: self.compare_recorded.load(Relaxed),
+            compare_record_skipped: self.compare_record_skipped.load(Relaxed),
+            compare_ranges: self.compare_ranges.load(Relaxed),
+            compare_arm_spans: self.compare_arm_spans.load(Relaxed),
+            compare_arm_pages: self.compare_arm_pages.load(Relaxed),
         }
     }
 
@@ -494,7 +531,7 @@ impl StampStatsSnapshot {
     pub fn report(&self) -> String {
         let tex = tex_read_stats();
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
+            "stamp prover: queued {} applied {} hits {} misses {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
             self.queued,
             self.applied,
             self.hits,
@@ -519,6 +556,11 @@ impl StampStatsSnapshot {
             self.compare_no_lent,
             self.compare_bytes,
             self.compare_us,
+            self.compare_recorded,
+            self.compare_record_skipped,
+            self.compare_ranges,
+            self.compare_arm_spans,
+            self.compare_arm_pages,
             stack_offer_stats().0,
             stack_offer_stats().1,
             memo_sweep_stats().0,
@@ -1366,14 +1408,17 @@ const COMPARE_CHUNK_BYTES: usize = 256 * 1024;
 /// the live scene's own draw exactly as after a stamp hit,
 /// and the ladder still decides every rebuild (which needs
 /// the host's recorded formats). A hit does record the
-/// armed scene stamp, on the stamp proof's own terms -
-/// every range armed before it was compared, the landing
+/// plan's stamp, on the stamp proof's own terms - every
+/// range armed before it was compared, the landing
 /// accounting over each range quiescent and unchanged
-/// across the compare, the armed stamp and generation
-/// still current at the verify - so a dirty-but-identical
-/// set stamp-proves the next scene instead of re-comparing
-/// its dirty runs every scene for ever; where any term
-/// fails the hit stands unrecorded. It answers the kept
+/// across the compare, the generation still current at
+/// the verify - so a dirty-but-identical set stamp-proves
+/// the next scene instead of re-comparing its dirty runs
+/// every scene for ever; where any term fails the hit
+/// stands unrecorded, counted. The guest arming a newer
+/// scene meanwhile is not a failed term: within the
+/// generation a later store stamps at or after the plan
+/// stamp either way (see `set_compare_verify`). It answers the kept
 /// list only where the ladder would have proven it: entry,
 /// bindings and per-binding decodes verified, every
 /// dependency's live bytes equal to the held buffer - dirty
@@ -1422,6 +1467,7 @@ fn prove_tex_chunks(
     let mut dedup: FxHashMap<(u64, u64), Vec<(Arc<[TextureBinding]>, CompareOutcome)>> =
         FxHashMap::default();
     let mut scratch: Vec<u8> = Vec::new();
+    let mut compare_scratch = CompareScratch::default();
     let mut prev: Option<TexSet> = None;
     for (t, out) in tex.iter().zip(tex_out.iter_mut()) {
         let (Some(t), Some(res)) = (t, out) else {
@@ -1435,11 +1481,12 @@ fn prove_tex_chunks(
             let frag = std::mem::replace(&mut res.frag, TexSet::Hit(crate::capture::no_textures()));
             res.frag = compare_convert(
                 snaps,
-                stamps.base(),
+                stamps,
                 lent_reborrow(&mut lent),
                 stats,
                 &mut dedup,
                 &mut scratch,
+                &mut compare_scratch,
                 t.fheader as u64,
                 frag,
             );
@@ -1448,11 +1495,12 @@ fn prove_tex_chunks(
             let set = std::mem::replace(vert, TexSet::Hit(crate::capture::no_textures()));
             *vert = compare_convert(
                 snaps,
-                stamps.base(),
+                stamps,
                 lent_reborrow(&mut lent),
                 stats,
                 &mut dedup,
                 &mut scratch,
+                &mut compare_scratch,
                 VERTEX_STAGE_TAG,
                 set,
             );
@@ -1469,11 +1517,12 @@ fn prove_tex_chunks(
 #[allow(clippy::too_many_arguments)]
 fn compare_convert(
     snaps: &std::sync::Mutex<TextureSnapshots>,
-    stamp_base: u32,
+    stamps: &StampHandle,
     lent: Option<(&mut (dyn GuestMemory + '_), u32)>,
     stats: &StampStats,
     dedup: &mut FxHashMap<(u64, u64), Vec<(Arc<[TextureBinding]>, CompareOutcome)>>,
     scratch: &mut Vec<u8>,
+    compare_scratch: &mut CompareScratch,
     tag: u64,
     set: TexSet,
 ) -> TexSet {
@@ -1503,19 +1552,26 @@ fn compare_convert(
             .or_default()
             .push((binds.clone(), outcome));
     };
-    let Some((mem, base)) = lent.filter(|(_, base)| *base == stamp_base) else {
+    let Some((mem, base)) = lent.filter(|(_, base)| *base == stamps.base()) else {
         StampStats::note(&stats.compare_no_lent);
         remember(dedup, CompareOutcome::Declined);
         return TexSet::miss(key, binds);
     };
     let started = std::time::Instant::now();
     let plan = {
-        let s = snaps.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
         crate::perf::snaps_taken(crate::site!());
-        s.set_compare_plan(key, tag, &binds)
+        s.set_compare_plan(stamps.map(), stamps.base(), key, tag, &binds)
     };
     let proven = plan.and_then(|plan| {
-        let recordable = match compare_ranges(mem, base, &plan.ranges, stats, scratch) {
+        let recordable = match compare_ranges(
+            mem,
+            base,
+            &plan.ranges,
+            stats,
+            scratch,
+            compare_scratch,
+        ) {
             CompareRanges::Equal(recordable) => recordable,
             CompareRanges::Changed(addr, len) => {
                 return Some(Err(Arc::<[(u32, usize)]>::from([(addr, len)])));
@@ -1525,12 +1581,17 @@ fn compare_convert(
         let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
         crate::perf::snaps_taken(crate::site!());
         s.set_compare_verify(key, tag, &binds, &plan, recordable)
-            .map(|list| Ok((list, plan.null_drops)))
+            .map(|(list, recorded)| Ok((list, plan.null_drops, recorded)))
     });
     StampStats::note_by(&stats.compare_us, started.elapsed().as_micros() as u64);
     match proven {
-        Some(Ok((list, null_drops))) => {
+        Some(Ok((list, null_drops, recorded))) => {
             StampStats::note(&stats.compare_hits);
+            StampStats::note(if recorded {
+                &stats.compare_recorded
+            } else {
+                &stats.compare_record_skipped
+            });
             remember(dedup, CompareOutcome::Hit(list.clone(), null_drops));
             TexSet::Hit(list)
         }
@@ -1561,20 +1622,48 @@ enum CompareRanges {
     Declined,
 }
 
+/// Reused buffers for [`compare_ranges`]: the named runs of
+/// every range, the arm spans they imply, and one range's
+/// runs while the map names them. Kept across a job's sets
+/// so the compare allocates none of them per set.
+#[derive(Default)]
+struct CompareScratch {
+    /// `(range index, start, end)` per run to compare.
+    runs: Vec<(usize, usize, usize)>,
+    /// Absolute `(start, end)` spans to arm, merged.
+    spans: Vec<(usize, usize)>,
+    /// One range's dirty runs as the map names them.
+    named: Vec<(usize, usize)>,
+}
+
 /// Live guest bytes against each held buffer, dirty runs
 /// only where the plan's recorded stamp names them. A run
 /// the map will not answer for compares whole instead.
 ///
-/// Every range is armed with `protect_range` before any of
-/// them is compared, whole range and not only its dirty
-/// runs: the stamp a hit records certifies the whole range,
-/// so a store into a page the compare never read - clean
-/// under the old recorded stamp, and remapped by an access
-/// that stamped under the stamp being recorded - must trap
-/// and stamp at or after it instead of landing direct and
-/// leaving the recording proving stale bytes clean. Arming
-/// one range only before its own compare would leave the
-/// later ranges open while the earlier ones compare.
+/// Only the pages that could have been disarmed are
+/// re-armed, merged into spans across the plan's ranges
+/// before any of them is compared. A page clean under the
+/// recorded stamp was never accessed since the range was
+/// armed at its establishment - an access stamps its page
+/// at or after that stamp and would read dirty - so it is
+/// still armed, the same argument the stamp proof's clean
+/// scan rests on, and re-arming it was a lock and a page
+/// scan per range per compare for nothing. The dirty runs
+/// are the pages an access may have disarmed, and they are
+/// armed before they are read. A range no recorded stamp
+/// names arms whole, as before: nothing there proves any
+/// page armed. Arming one range only before its own
+/// compare would leave the later ranges open while the
+/// earlier ones compare, so every span arms first.
+///
+/// Naming the runs before arming them opens no hole the
+/// recording could fall through. A store into a dirty page
+/// before its arm lands in bytes the compare then reads. A
+/// store into a clean page traps on the arm that was
+/// already there and stamps at or after the plan stamp, so
+/// the next proof reads it dirty whether it lands before,
+/// during or after the compare; during is also the landing
+/// accounting's to decline the recording on.
 ///
 /// The landing accounting over each range is captured
 /// after the arming and before the compare, and recording
@@ -1583,8 +1672,9 @@ enum CompareRanges {
 /// arming and may stamp under the recorded stamp, exactly
 /// the interleaving the stamp proof declines on. A stamper
 /// starting after the final check loads an epoch at or
-/// after the armed stamp - the advance that produced it is
-/// ordered before the check - so its stamp reads dirty
+/// after the plan stamp - the advance that produced it is
+/// ordered before the check, and the epoch only advances
+/// within the generation - so its stamp reads dirty
 /// against the recording. A backing that tracks no epoch
 /// records nothing: its arming and accounting are the
 /// trait defaults' claims, not a map's.
@@ -1594,6 +1684,7 @@ fn compare_ranges(
     ranges: &[super::snapshots::CompareRange],
     stats: &StampStats,
     scratch: &mut Vec<u8>,
+    compare: &mut CompareScratch,
 ) -> CompareRanges {
     let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
     let offset = |range: &super::snapshots::CompareRange| {
@@ -1615,51 +1706,89 @@ fn compare_ranges(
             return CompareRanges::Declined;
         }
     }
-    for range in ranges {
+    compare.runs.clear();
+    compare.spans.clear();
+    for (index, range) in ranges.iter().enumerate() {
         let off = offset(range).expect("validated above");
-        mem.protect_range(off, range.held.len());
+        compare.named.clear();
+        let named = range.recorded.is_some_and(|epoch| {
+            mem.dirty_runs_since(off, range.held.len(), epoch, &mut compare.named)
+                .is_some()
+                && compare
+                    .named
+                    .iter()
+                    .all(|&(start, end)| start < end && end <= range.held.len())
+        });
+        if named {
+            for &(start, end) in &compare.named {
+                compare.runs.push((index, start, end));
+                compare.spans.push((off + start, off + end));
+            }
+        } else {
+            compare.runs.push((index, 0, range.held.len()));
+            if !range.held.is_empty() {
+                compare.spans.push((off, off + range.held.len()));
+            }
+        }
     }
+    // One arm per merged span: overlapping and adjacent
+    // ranges of one set - a palette inside its texture's
+    // pages, two deps sharing a page - arm once between
+    // them, not once each under the transition lock.
+    compare.spans.sort_unstable();
+    let mut arm_spans = 0u64;
+    let mut arm_pages = 0u64;
+    let mut merged: Option<(usize, usize)> = None;
+    for &(start, end) in &compare.spans {
+        match merged {
+            Some((span_start, span_end)) if start <= span_end => {
+                merged = Some((span_start, span_end.max(end)));
+            }
+            Some((span_start, span_end)) => {
+                mem.protect_range(span_start, span_end - span_start);
+                arm_spans += 1;
+                arm_pages +=
+                    (((span_end - 1) >> DIRTY_SHIFT) - (span_start >> DIRTY_SHIFT) + 1) as u64;
+                merged = Some((start, end));
+            }
+            None => merged = Some((start, end)),
+        }
+    }
+    if let Some((span_start, span_end)) = merged {
+        mem.protect_range(span_start, span_end - span_start);
+        arm_spans += 1;
+        arm_pages += (((span_end - 1) >> DIRTY_SHIFT) - (span_start >> DIRTY_SHIFT) + 1) as u64;
+    }
+    StampStats::note_by(&stats.compare_ranges, ranges.len() as u64);
+    StampStats::note_by(&stats.compare_arm_spans, arm_spans);
+    StampStats::note_by(&stats.compare_arm_pages, arm_pages);
     let activity: Vec<_> = ranges
         .iter()
         .map(|range| {
             mem.stamp_activity_range(offset(range).expect("validated above"), range.held.len())
         })
         .collect();
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for range in ranges {
+    for &(index, start, end) in &compare.runs {
+        let range = &ranges[index];
         let off = offset(range).expect("validated above");
-        runs.clear();
-        let named = range.recorded.is_some_and(|epoch| {
-            mem.dirty_runs_since(off, range.held.len(), epoch, &mut runs)
-                .is_some()
-                && runs
-                    .iter()
-                    .all(|&(start, end)| start < end && end <= range.held.len())
-        });
-        if !named {
-            runs.clear();
-            runs.push((0, range.held.len()));
-        }
-        for &(start, end) in &runs {
-            let mut at = start;
-            while at < end {
-                let n = (end - at).min(COMPARE_CHUNK_BYTES);
-                StampStats::note_by(&stats.compare_bytes, n as u64);
-                crate::perf::note_bytes(crate::perf::Phase::DrawTextureCompare, n);
-                let held = &range.held[at..at + n];
-                let equal = match mem.borrow(off + at, n) {
-                    Some(live) => live == held,
-                    None => {
-                        scratch.resize(n, 0);
-                        mem.read(off + at, scratch);
-                        scratch.as_slice() == held
-                    }
-                };
-                if !equal {
-                    return CompareRanges::Changed(range.addr, range.held.len());
+        let mut at = start;
+        while at < end {
+            let n = (end - at).min(COMPARE_CHUNK_BYTES);
+            StampStats::note_by(&stats.compare_bytes, n as u64);
+            crate::perf::note_bytes(crate::perf::Phase::DrawTextureCompare, n);
+            let held = &range.held[at..at + n];
+            let equal = match mem.borrow(off + at, n) {
+                Some(live) => live == held,
+                None => {
+                    scratch.resize(n, 0);
+                    mem.read(off + at, scratch);
+                    scratch.as_slice() == held
                 }
-                at += n;
+            };
+            if !equal {
+                return CompareRanges::Changed(range.addr, range.held.len());
             }
+            at += n;
         }
     }
     CompareRanges::Equal(
