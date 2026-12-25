@@ -20,9 +20,6 @@
 
 use super::*;
 
-/// Largest arena tail pad a shared range may ask for.
-const PAD_CAP: u64 = 1 << 20;
-
 /// One draw's binding shape, borrowed from its plan and
 /// pipeline.
 pub(super) struct DrawBinding<'a> {
@@ -265,39 +262,13 @@ pub(super) fn plan_scene_sets(
     }
     group_index.clear();
     spares.group_index = group_index;
-    // The pad judged a group: the shared range at a draw's
-    // offset must stay in the buffer, so the group's tail
-    // pad is its draws' worst overhang. Shape order aligns
-    // a draw's bindings with the group's one for one.
-    for ((bindings, count), &slot) in ordered_draws.iter().zip(&draw_group) {
-        if candidate_state[slot].fallback {
-            continue;
-        }
-        let pad = bindings[..*count]
-            .iter()
-            .zip(&candidates[slot].bindings)
-            .map(|(&(_, _, offset, _, _), held)| {
-                offset.saturating_add(held.3).saturating_sub(arena_len)
-            })
-            .max()
-            .unwrap_or(0);
-        let state = &mut candidate_state[slot];
-        state.pad = state.pad.max(pad);
-    }
-    let mut arena_pad = 0u64;
-    let mut fallback_groups = 0u32;
-    let mut fallback_draws = 0u32;
-    for state in &mut candidate_state {
-        if state.pad > PAD_CAP {
-            state.fallback = true;
-        }
-        if state.fallback {
-            fallback_groups += 1;
-            fallback_draws += state.draws;
-        } else {
-            arena_pad = arena_pad.max(state.pad);
-        }
-    }
+    let (arena_pad, fallback_groups, fallback_draws) = judge_group_pads(
+        &ordered_draws,
+        &draw_group,
+        &candidates,
+        &mut candidate_state,
+        arena_len,
+    );
     // Final groups in draw order: a sharing group emitted
     // at its first draw with its candidate bindings whole,
     // a fallen group a set a draw naming exact offsets
