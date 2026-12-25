@@ -167,14 +167,6 @@ pub(super) fn substitute_rendered_with_specs<'a>(
             }
         };
     }
-    // One binding's verdict from the scan: bind the GPU
-    // image, substitute reconstructed bytes, or leave the
-    // captured binding standing.
-    enum Action {
-        Direct,
-        Cpu(Texels),
-        Leave,
-    }
     // The same verdict with the bind it pushes, held a
     // binding set a scene: the standing and retained
     // surfaces do not change during the scan (only CPU
@@ -255,7 +247,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     let standing_gpus: Vec<Option<ColourRef>> =
         standing.iter().map(|&index| live[index].gpu).collect();
     let mut direct: DirectBinds = Vec::new();
-    let mut actions: Vec<(usize, bool, usize, Action)> = Vec::new();
+    let mut actions: Vec<(usize, bool, usize, SubstituteAction)> = Vec::new();
     let mut clone_needed = false;
     let mut drawn = DrawnRects::default();
     let own = scene
@@ -295,7 +287,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     )
                 {
                     direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
-                    actions.push((draw_index, vertex, binding_index, Action::Leave));
+                    actions.push((draw_index, vertex, binding_index, SubstituteAction::Leave));
                     continue;
                 }
                 let action_key = (
@@ -307,7 +299,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     Some(MemoAction::Direct(bind, claimed_flag)) => {
                         count_claimed!(*claimed_flag, false);
                         direct.push((draw_index, vertex, bound.unit as u32, bind.clone()));
-                        actions.push((draw_index, vertex, binding_index, Action::Direct));
+                        actions.push((draw_index, vertex, binding_index, SubstituteAction::Direct));
                         continue;
                     }
                     Some(MemoAction::Cpu(bytes, claimed_flag)) => {
@@ -323,13 +315,13 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                             draw_index,
                             vertex,
                             binding_index,
-                            Action::Cpu(bytes.clone()),
+                            SubstituteAction::Cpu(bytes.clone()),
                         ));
                         continue;
                     }
                     Some(MemoAction::Leave(claimed_flag)) => {
                         count_claimed!(*claimed_flag, false);
-                        actions.push((draw_index, vertex, binding_index, Action::Leave));
+                        actions.push((draw_index, vertex, binding_index, SubstituteAction::Leave));
                         continue;
                     }
                     None => action_pins.push(bound_textures.clone()),
@@ -448,7 +440,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         draw_index,
                         vertex,
                         binding_index,
-                        Action::Cpu(bytes.clone()),
+                        SubstituteAction::Cpu(bytes.clone()),
                     ));
                     continue;
                 }
@@ -521,7 +513,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         bound.unit as u32,
                         SampleBind::Direct(gpu),
                     ));
-                    actions.push((draw_index, vertex, binding_index, Action::Direct));
+                    actions.push((draw_index, vertex, binding_index, SubstituteAction::Direct));
                     continue;
                 }
                 // A memoised conversion answers only where a
@@ -549,7 +541,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         MemoAction::Direct(bind.clone(), claimed_flag),
                     );
                     direct.push((draw_index, vertex, bound.unit as u32, bind.clone()));
-                    actions.push((draw_index, vertex, binding_index, Action::Direct));
+                    actions.push((draw_index, vertex, binding_index, SubstituteAction::Direct));
                     continue;
                 }
                 // A spelling no view binds directly may still
@@ -602,7 +594,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                             MemoAction::Direct(bind.clone(), true),
                         );
                         direct.push((draw_index, vertex, bound.unit as u32, bind));
-                        actions.push((draw_index, vertex, binding_index, Action::Direct));
+                        actions.push((draw_index, vertex, binding_index, SubstituteAction::Direct));
                         continue;
                     }
                 }
@@ -626,7 +618,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         draw_index,
                         vertex,
                         binding_index,
-                        Action::Cpu(bytes.clone()),
+                        SubstituteAction::Cpu(bytes.clone()),
                     ));
                     continue;
                 }
@@ -865,7 +857,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         claimed.split.cpu_distinct += 1;
                         let bytes = Texels::ready(bytes);
                         overlay_memo.insert(overlay_key(false, tex), bytes.clone());
-                        Action::Cpu(bytes)
+                        SubstituteAction::Cpu(bytes)
                     }
                     // A descriptor crossing an earlier plane
                     // that no mixed plan spells - unknown
@@ -1084,7 +1076,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         if held.is_empty()
                             || (plane_shaped && !held.iter().any(|key| key.0 == tex.data_addr))
                         {
-                            Action::Leave
+                            SubstituteAction::Leave
                         } else if let Some(gpu) =
                             held.iter().enumerate().rev().find_map(|(at, key)| {
                                 let surface = TargetSurface {
@@ -1121,7 +1113,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                 bound.unit as u32,
                                 SampleBind::Direct(gpu),
                             ));
-                            Action::Direct
+                            SubstituteAction::Direct
                         } else {
                             // As live: geometry first, and only
                             // surfaces the tight rows touch.
@@ -1161,7 +1153,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                 convert_memo.insert(overlay_key(true, tex), bind.clone());
                                 final_bind = Some(bind.clone());
                                 direct.push((draw_index, vertex, bound.unit as u32, bind));
-                                Action::Direct
+                                SubstituteAction::Direct
                             } else {
                                 if exact_overlay_sample(tex, &geometries) {
                                     let touching: Vec<TargetSurface> = geometries
@@ -1241,12 +1233,12 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                                         claimed.split.cpu_distinct += 1;
                                         let bytes = Texels::ready(bytes);
                                         overlay_memo.insert(overlay_key(true, tex), bytes.clone());
-                                        Action::Cpu(bytes)
+                                        SubstituteAction::Cpu(bytes)
                                     }
                                     None if plane_shaped
                                         && !held.iter().any(|key| key.0 == tex.data_addr) =>
                                     {
-                                        Action::Leave
+                                        SubstituteAction::Leave
                                     }
                                     None => {
                                         let key = held.last().expect("held checked");
@@ -1280,23 +1272,23 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                             }
                         }
                     }
-                    None => Action::Leave,
+                    None => SubstituteAction::Leave,
                 };
                 count_claimed!(final_claimed, true);
                 action_memo.insert(
                     action_key,
                     match &action {
-                        Action::Direct => MemoAction::Direct(
+                        SubstituteAction::Direct => MemoAction::Direct(
                             final_bind.expect("a direct verdict pushed its bind"),
                             final_claimed,
                         ),
-                        Action::Cpu(bytes) => {
+                        SubstituteAction::Cpu(bytes) => {
                             MemoAction::Cpu(bytes.clone(), final_claimed)
                         }
-                        Action::Leave => MemoAction::Leave(final_claimed),
+                        SubstituteAction::Leave => MemoAction::Leave(final_claimed),
                     },
                 );
-                if matches!(action, Action::Cpu(_)) {
+                if matches!(action, SubstituteAction::Cpu(_)) {
                     clone_needed = true;
                     direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
                 }
@@ -1507,150 +1499,16 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     if !clone_needed {
         return Ok((std::borrow::Cow::Borrowed(scene), direct, window_fills, claimed));
     }
-    // The clone the CPU actions force, timed in segments
-    // around the window materialisations inside it: their
-    // fence wait is the caller's mat-wait, and counting
-    // it here too would double it in the split.
-    claimed.split.clone_draws += scene.draws.len() as u64;
-    let mut clone_started = std::time::Instant::now();
-    let action_index: std::collections::HashMap<(usize, bool, usize), &Action> = actions
-        .iter()
-        .map(|(draw_at, vertex_at, binding_at, action)| {
-            ((*draw_at, *vertex_at, *binding_at), action)
-        })
-        .collect();
-    let extent = raster_extent(scene);
-    let mut scene = scene.clone();
-    for (draw_index, draw) in scene.draws.iter_mut().enumerate() {
-        let rasterises = match extent {
-            Some((width, height)) => draw_rasterises_in(draw, width, height),
-            None => {
-                draw_is_effective(draw)
-                    && draw.region_clip.mode & 0xC000_0000
-                        != vitars_platform::gpu::RegionClip::ALL
-            }
-        };
-        if !rasterises {
-            continue;
-        }
-        let Some(gxp) = draw.gxp.as_mut() else {
-            continue;
-        };
-        // Memory windows over an earlier raw64 target take
-        // that target's bytes, in pass order so the latest
-        // live pass wins; a window over any other earlier
-        // surface refused above.
-        for window in gxp
-            .mem_windows
-            .iter_mut()
-            .chain(gxp.frag_mem_windows.iter_mut())
-        {
-            // A GPU-filled window's bytes land in its
-            // packed block at recording; filling the
-            // captured copy too would pay the fence the
-            // fill exists to remove.
-            if window_fills.iter().any(|fill| {
-                Arc::ptr_eq(&fill.captured, &window.1) && fill.addr == window.0
-            }) {
-                continue;
-            }
-            for &index in &standing {
-                let surface = live[index].surface;
-                if !vitars_platform::gpu::raw64_color_format(surface.format)
-                    || !overlaps(window.0, window.1.len() as u64, &surface)
-                {
-                    continue;
-                }
-                if live[index].cpu.is_none()
-                    && let Some(gpu) = live[index].gpu
-                {
-                    let offset = i64::from(window.0) - i64::from(surface.addr);
-                    note_once_keyed(
-                        format!(
-                            "materialisation window len {} offset {} support shader {} byte {} raw-seed {} surface [{} kind {:?}]",
-                            window.1.len(),
-                            offset,
-                            support.shader,
-                            support.byte,
-                            support.raw_seed,
-                            surface_shape_key(&surface),
-                            surface_kind(&surface)
-                        ),
-                        || {
-                            format!(
-                                "materialisation window {:#x}+{} offset {} support shader {} byte {} raw-seed {} surface [{:#x} {}x{} stride {} format {:#x} gamma {} kind {:?}]",
-                                window.0,
-                                window.1.len(),
-                                offset,
-                                support.shader,
-                                support.byte,
-                                support.raw_seed,
-                                surface.addr,
-                                surface.width,
-                                surface.height,
-                                surface.stride_px,
-                                surface.format,
-                                surface.gamma,
-                                surface_kind(&surface)
-                            )
-                        },
-                    );
-                    claimed.split.mat_window += 1;
-                    claimed.split.clone += clone_started.elapsed();
-                    let materialised = materialize(&[gpu]).map(|mut bytes| bytes.remove(0));
-                    clone_started = std::time::Instant::now();
-                    live[index].cpu = Some(materialised?);
-                }
-                if let Some(cpu) = &live[index].cpu {
-                    fill_window_from_raw(
-                        window,
-                        surface.addr,
-                        surface.width,
-                        surface.height,
-                        surface.stride_px,
-                        cpu,
-                    );
-                }
-            }
-        }
-        for (vertex, bound_textures) in [
-            (false, Arc::make_mut(&mut gxp.textures)),
-            (true, Arc::make_mut(&mut gxp.vertex_textures)),
-        ] {
-            for (binding_index, bound) in bound_textures.iter_mut().enumerate() {
-                let Some(action) = action_index.get(&(draw_index, vertex, binding_index)) else {
-                    continue;
-                };
-                match action {
-                    Action::Direct => {
-                        bound.tex.guest_bytes_unwritten = false;
-                    }
-                    Action::Cpu(bytes) => {
-                        let tex = &mut bound.tex;
-                        tex.rgba = bytes.clone();
-                        tex.guest_bytes_unwritten = false;
-                        // A float descriptor's reconstruction
-                        // is half texels: the seam spells
-                        // them, and gamma, a byte spelling,
-                        // no longer darkens the lanes.
-                        if descriptor_is_wide(tex.base_format) {
-                            tex.texel = TexelSeam::Rgba16Float;
-                            tex.gamma = false;
-                        }
-                        tex.row_bytes = tex.width * tex.texel.bytes_per_texel() as u32;
-                        // The payloads name the guest bytes
-                        // this image replaces; left standing,
-                        // an expansion downstream would read
-                        // the stale bytes instead.
-                        tex.compressed = None;
-                        tex.raw = None;
-                        tex.planar_yuv = None;
-                    }
-                    Action::Leave => {}
-                }
-            }
-        }
-    }
-    claimed.split.clone += clone_started.elapsed();
-    Ok((std::borrow::Cow::Owned(scene), direct, window_fills, claimed))
+    apply_substitute_clone(
+        scene,
+        live,
+        &standing,
+        support,
+        materialize,
+        &overlaps,
+        actions,
+        direct,
+        window_fills,
+        claimed,
+    )
 }
