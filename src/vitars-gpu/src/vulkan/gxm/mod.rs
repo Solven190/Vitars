@@ -470,6 +470,7 @@ mod depth_store;
 mod descriptor_sets;
 mod dest_input;
 mod driver_cache;
+mod draw_plan;
 mod draw_state;
 mod guest_encode;
 mod gxm_state;
