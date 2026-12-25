@@ -4,8 +4,6 @@
 
 use super::super::*;
 
-use crate::gxm::half_to_f32;
-
 // Descriptor decode: guest bytes to seam texel, mirroring
 // the core texture decoder's uncompressed arms.
 
@@ -48,7 +46,6 @@ pub(in super::super) fn decode_rgba8(base_format: u32, sel: u32, guest: &[u8]) -
             byte(i * 4 + 3),
         ])
     };
-    let clamp_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     match base_format {
         // U8U8U8 / S8S8S8: opaque, BGR at selector 0.
         0x98 | 0x99 => {
@@ -158,19 +155,12 @@ pub(in super::super) fn decode_rgba8(base_format: u32, sel: u32, guest: &[u8]) -
             let b0 = (((w & 0x3) as u32 * 255) / 3) as u8;
             swizzle4(b0, b1, b2, b3, sel)
         }
-        // S5S5U6.
+        // S5S5U6, its signed lanes tabled to the byte
+        // on the bits.
         0x06 => {
             let w = word16(0);
-            let s5 = |v: u32| {
-                let s = if v & 0x10 != 0 {
-                    v as i32 - 32
-                } else {
-                    v as i32
-                };
-                (((s as f32 / 15.0).clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round() as u8
-            };
-            let hi = s5((w >> 11) as u32 & 0x1f);
-            let mid = s5((w >> 6) as u32 & 0x1f);
+            let hi = vitars_platform::gpu::snorm5_to_byte((w >> 11) as u32);
+            let mid = vitars_platform::gpu::snorm5_to_byte((w >> 6) as u32);
             let lo = (((w & 0x3f) as u32 * 255) / 63) as u8;
             if sel == 1 {
                 [hi, mid, lo, 255]
@@ -178,24 +168,26 @@ pub(in super::super) fn decode_rgba8(base_format: u32, sel: u32, guest: &[u8]) -
                 [lo, mid, hi, 255]
             }
         }
-        // Two byte lanes: U8U8 / S8S8.
+        // Two byte lanes: U8U8 / S8S8, the signed lanes
+        // tabled to the byte on the bits.
         0x07 | 0x08 => {
             let lane = |b: u8| {
                 if base_format == 0x08 {
-                    (((b as i8) as f32 / 127.0).max(0.0) * 255.0).round() as u8
+                    vitars_platform::gpu::snorm8_to_byte(b)
                 } else {
                     b
                 }
             };
             swizzle2(lane(byte(0)), lane(byte(1)), sel)
         }
-        // Single 16-bit lane: U16 / S16 / F16.
+        // Single 16-bit lane: U16 / S16 / F16, its lane
+        // reduced to the byte on the bits.
         0x09..=0x0b => {
             let raw = word16(0);
             let lane = match base_format {
                 0x09 => unorm16_to_u8(raw),
                 0x0a => snorm16_to_u8(raw),
-                _ => clamp_byte(half_to_f32(raw)),
+                _ => vitars_platform::gpu::half_lane_to_byte(raw),
             };
             swizzle1(lane, sel)
         }
@@ -246,12 +238,13 @@ pub(in super::super) fn decode_rgba8(base_format: u32, sel: u32, guest: &[u8]) -
         }
         // Four 16-bit lanes on the byte seam: U16U16U16U16
         // and S16S16S16S16; F16F16F16F16 rides the half
-        // seam and never reaches here.
+        // seam and never reaches here, its lanes reduced
+        // to the byte on the bits beside the others.
         0x1b..=0x1d => {
             let lane = |i: usize| {
                 let raw = word16(i);
                 match base_format {
-                    0x1b => clamp_byte(half_to_f32(raw)),
+                    0x1b => vitars_platform::gpu::half_lane_to_byte(raw),
                     0x1c => unorm16_to_u8(raw),
                     _ => snorm16_to_u8(raw),
                 }

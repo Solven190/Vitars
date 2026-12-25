@@ -3194,17 +3194,10 @@ pub(super) fn decode_uncompressed_at(t: &BoundTexture, off: usize) -> [u8; 4] {
         // lanes SIGNED. SWIZZLE3 names them BGR(0)/RGB(1) as U5U6U5 does.
         0x06 => {
             let w = u16::from_le_bytes([byte(0), byte(1)]);
-            let s5 = |v: u32| -> u8 {
-                // Sign-extend a 5-bit two's-complement lane, then map [-1,1] -> [0,255].
-                let s = if v & 0x10 != 0 {
-                    v as i32 - 32
-                } else {
-                    v as i32
-                };
-                (((s as f32 / 15.0).clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round() as u8
-            };
-            let hi = s5((w >> 11) as u32 & 0x1f);
-            let mid = s5((w >> 6) as u32 & 0x1f);
+            // The signed lanes map [-1,1] -> [0,255] tabled on the bits, beside the
+            // GPU texel decode, so the two decoders cannot drift.
+            let hi = vitars_platform::gpu::snorm5_to_byte((w >> 11) as u32);
+            let mid = vitars_platform::gpu::snorm5_to_byte((w >> 6) as u32);
             let lo = (((w & 0x3f) as u32 * 255) / 63) as u8;
             match swizzle {
                 1 => [hi, mid, lo, 255], // RGB
@@ -3215,7 +3208,7 @@ pub(super) fn decode_uncompressed_at(t: &BoundTexture, off: usize) -> [u8; 4] {
         0x07 | 0x08 => {
             let lane = |b: u8| -> u8 {
                 if t.base_format == 0x08 {
-                    (((b as i8) as f32 / 127.0).max(0.0) * 255.0).round() as u8
+                    vitars_platform::gpu::snorm8_to_byte(b)
                 } else {
                     b
                 }
@@ -3229,9 +3222,7 @@ pub(super) fn decode_uncompressed_at(t: &BoundTexture, off: usize) -> [u8; 4] {
             let lane = match t.base_format {
                 0x09 => unorm16_to_u8(raw),
                 0x0a => snorm16_to_u8(raw),
-                // F16 is not a fixed-point range, so it keeps the float reduction. It is also
-                // not the family this costs anything on - see `unorm16_to_u8`.
-                _ => (half_to_f32(raw).clamp(0.0, 1.0) * 255.0).round() as u8,
+                _ => vitars_platform::gpu::half_lane_to_byte(raw),
             };
             swizzle1(lane, swizzle)
         }
@@ -3291,7 +3282,7 @@ pub(super) fn decode_uncompressed_at(t: &BoundTexture, off: usize) -> [u8; 4] {
             let lane = |i: usize| -> u8 {
                 let raw = u16::from_le_bytes([byte(i * 2), byte(i * 2 + 1)]);
                 match t.base_format {
-                    0x1b => (half_to_f32(raw).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    0x1b => vitars_platform::gpu::half_lane_to_byte(raw),
                     0x1c => unorm16_to_u8(raw),
                     _ => snorm16_to_u8(raw),
                 }

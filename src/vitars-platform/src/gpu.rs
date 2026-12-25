@@ -614,6 +614,72 @@ const UNORM10_BYTE: [u8; 1024] = {
     table
 };
 
+/// One 5-bit signed lane as the byte a sample reads:
+/// over 15, clamped to [-1, 1], mapped to [0, 255],
+/// rounded half up, beside [`unorm10_to_byte`]. The
+/// exact scaling is the lane plus 15, times 17 over
+/// two; the f32 quotient it replaces landed just
+/// below the byte midpoint on the four lanes -14,
+/// -12, -10 and -8, so those four alone read one
+/// under the half-up scaling, and the oracle beside
+/// this sweeps every lane whole. A lane has only 32
+/// spellings, so the byte is tabled by the scaling
+/// itself at compile time, as the 10-bit lanes are
+/// tabled; the sign extension, division, clamp and
+/// round priced every texel a byte seam or the
+/// software decoder read of an S5S5U6 surface, twice
+/// a texel.
+#[inline]
+pub fn snorm5_to_byte(lane: u32) -> u8 {
+    SNORM5_BYTE[(lane & 0x1f) as usize]
+}
+
+const SNORM5_BYTE: [u8; 32] = {
+    let mut table = [0u8; 32];
+    let mut lane = 0;
+    while lane < 32 {
+        let signed = if lane & 0x10 != 0 {
+            lane as i32 - 32
+        } else {
+            lane as i32
+        };
+        let t = if signed + 15 > 0 { signed + 15 } else { 0 };
+        let early = if t % 2 == 1 && t < 9 { 1 } else { 0 };
+        table[lane] = ((t * 17 + 1) / 2 - early) as u8;
+        lane += 1;
+    }
+    table
+};
+
+/// One 8-bit signed lane as the byte a sample reads:
+/// over 127, negatives reading zero, scaled by 255,
+/// rounded half up, beside [`snorm5_to_byte`]. No
+/// lane lands on a byte midpoint - that would need
+/// 510 times the lane to equal 127 times an odd
+/// number - so the f32 quotient it replaces landed
+/// on this scaling whole, and the oracle beside this
+/// sweeps every byte. A lane has only 256 spellings,
+/// so the byte is tabled by the scaling itself at
+/// compile time, as the 5-bit lanes are tabled; the
+/// conversion, division and round priced every texel
+/// a byte seam or the software decoder read of an
+/// S8S8 surface, twice a texel.
+#[inline]
+pub fn snorm8_to_byte(byte: u8) -> u8 {
+    SNORM8_BYTE[byte as usize]
+}
+
+const SNORM8_BYTE: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let signed = if byte < 128 { byte as u32 } else { 0 };
+        table[byte] = ((signed * 255 + 63) / 127) as u8;
+        byte += 1;
+    }
+    table
+};
+
 /// One byte lane over 255 as the significand of a float
 /// format with `mant` mantissa bits, with the value's
 /// own exponent: the byte attachment's float encode
@@ -2848,8 +2914,9 @@ mod tests {
         TexelSeam, TextureIdentityCounts, TextureIdentityEvent, color_format_to_texture_format,
         decode_wide_texel, f32_lane_to_byte, f32_to_half, half_lane_to_byte, half_to_f32,
         half_to_unorm2, half_to_unsigned_float, halves_to_se5, se5_lane_to_byte,
-        se5_lane_to_half, small_float_lane_to_byte, snorm32_to_byte, unorm10_to_byte,
-        unorm24_to_byte, unorm32_to_byte, unorm8_to_f32, unorm8_to_half,
+        se5_lane_to_half, small_float_lane_to_byte, snorm32_to_byte, snorm5_to_byte,
+        snorm8_to_byte, unorm10_to_byte, unorm24_to_byte, unorm32_to_byte, unorm8_to_f32,
+        unorm8_to_half,
         unorm8_to_unsigned_float, wide_base_format,
     };
 
@@ -3150,8 +3217,9 @@ mod tests {
     #[test]
     fn byte_lane_spellings_match_float_decode() {
         // The float spellings this replaces, as oracle:
-        // every half and every 10-bit lane clamped to
-        // the byte, every 24-bit depth through its
+        // every half, 10-bit, 5-bit signed and 8-bit
+        // signed lane clamped to the byte, every
+        // 24-bit depth through its
         // quotient, and the 32-bit lanes at every byte
         // midpoint, every exponent and mantissa boundary
         // and a deterministic sweep, where the f32
@@ -3166,6 +3234,25 @@ mod tests {
                 unorm10_to_byte(lane),
                 (lane as f32 / 1023.0 * 255.0).round() as u8,
                 "lane {lane} unorm10"
+            );
+        }
+        for lane in 0..32u32 {
+            let signed = if lane & 0x10 != 0 {
+                lane as i32 - 32
+            } else {
+                lane as i32
+            };
+            assert_eq!(
+                snorm5_to_byte(lane),
+                (((signed as f32 / 15.0).clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round() as u8,
+                "lane {lane} snorm5"
+            );
+        }
+        for byte in 0..=u8::MAX {
+            assert_eq!(
+                snorm8_to_byte(byte),
+                (((byte as i8) as f32 / 127.0).max(0.0) * 255.0).round() as u8,
+                "byte {byte} snorm8"
             );
         }
         for depth in 0..1 << 24u32 {

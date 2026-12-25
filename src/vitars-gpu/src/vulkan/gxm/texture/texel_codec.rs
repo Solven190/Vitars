@@ -1591,6 +1591,112 @@ mod tests {
         }
     }
 
+    /// The byte seam's last float arms - S5S5U6,
+    /// S8S8 and the single and four-lane F16 -
+    /// decode bit for bit as the float spellings
+    /// did: every S5S5U6 word, every S8S8 byte pair,
+    /// every half in the single lane and in each of
+    /// the four positions, selector shapes and short
+    /// guests included. The lane helpers sweep whole
+    /// in the platform oracle beside them.
+    #[test]
+    fn residual_byte_arms_match_float_decode() {
+        let clamp_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let s5 = |v: u32| {
+            let s = if v & 0x10 != 0 {
+                v as i32 - 32
+            } else {
+                v as i32
+            };
+            (((s as f32 / 15.0).clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round() as u8
+        };
+        for sel in [0, 1, 2] {
+            for word in 0..=u16::MAX {
+                let hi = s5((word >> 11) as u32 & 0x1f);
+                let mid = s5((word >> 6) as u32 & 0x1f);
+                let lo = (((word & 0x3f) as u32 * 255) / 63) as u8;
+                let want = if sel == 1 {
+                    [hi, mid, lo, 255]
+                } else {
+                    [lo, mid, hi, 255]
+                };
+                assert_eq!(
+                    decode_rgba8(0x06, sel, &word.to_le_bytes()),
+                    want,
+                    "s5s5u6 sel {sel} word {word:#06x}"
+                );
+            }
+        }
+        for sel in [0, 1, 5] {
+            for word in 0..=u16::MAX {
+                let lane = |b: u8| (((b as i8) as f32 / 127.0).max(0.0) * 255.0).round() as u8;
+                let (r, g) = (lane(word as u8), lane((word >> 8) as u8));
+                let want = match sel {
+                    1 => [r, g, 0, 0],
+                    5 => [g, r, 0, 0],
+                    _ => [r, g, 0, 255],
+                };
+                assert_eq!(
+                    decode_rgba8(0x08, sel, &word.to_le_bytes()),
+                    want,
+                    "s8s8 sel {sel} word {word:#06x}"
+                );
+            }
+        }
+        for sel in [0, 3, 6] {
+            for raw in 0..=u16::MAX {
+                let r = clamp_byte(vitars_platform::gpu::half_to_f32(raw));
+                let want = match sel {
+                    3 => [r, r, r, r],
+                    6 => [0, 0, 0, r],
+                    _ => [r, 0, 0, 255],
+                };
+                assert_eq!(
+                    decode_rgba8(0x0b, sel, &raw.to_le_bytes()),
+                    want,
+                    "f16 sel {sel} raw {raw:#06x}"
+                );
+            }
+        }
+        for sel in [0, 1, 2, 3] {
+            for raw in 0..=u16::MAX {
+                let lanes = [raw, raw ^ 0xa5a5, raw.rotate_left(5), !raw];
+                let guest: Vec<u8> =
+                    lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+                let b: Vec<u8> = lanes
+                    .iter()
+                    .map(|lane| clamp_byte(vitars_platform::gpu::half_to_f32(*lane)))
+                    .collect();
+                let want = match sel {
+                    1 => [b[2], b[1], b[0], b[3]],
+                    2 => [b[3], b[2], b[1], b[0]],
+                    3 => [b[1], b[2], b[3], b[0]],
+                    _ => [b[0], b[1], b[2], b[3]],
+                };
+                assert_eq!(
+                    decode_rgba8(0x1b, sel, &guest),
+                    want,
+                    "f16x4 sel {sel} raw {raw:#06x}"
+                );
+            }
+        }
+        for base_format in [0x06, 0x08, 0x0b, 0x1b] {
+            let size = descriptor_bytes(base_format).expect("sized");
+            for sel in 0..=7 {
+                for len in 0..size {
+                    let guest = [0xffu8, 0x7f, 0xc0, 0x01, 0x80, 0x3c, 0xa5, 0x5a];
+                    let mut padded = [0u8; 8];
+                    padded[..len].copy_from_slice(&guest[..len]);
+                    assert_eq!(
+                        decode_rgba8(base_format, sel, &guest[..len]),
+                        decode_rgba8(base_format, sel, &padded[..size]),
+                        "base {base_format:#04x} sel {sel} len {len}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Synthetic bench: the byte-seam arms past the
     /// packed-float spellings decoded at the overlay
     /// reconstruction shapes, the float lanes a texel
@@ -1601,7 +1707,7 @@ mod tests {
     fn bench_byte_seam_decode_shapes() {
         for (width, height) in [(720usize, 408usize), (960, 544), (360, 204), (64, 64)] {
             let count = width * height;
-            for base_format in [0x0f, 0x17, 0x15, 0x0e, 0x1e, 0x1f] {
+            for base_format in [0x0f, 0x17, 0x15, 0x0e, 0x1e, 0x1f, 0x06, 0x08, 0x0b, 0x1b] {
                 let size = descriptor_bytes(base_format).expect("sized");
                 let words: Vec<u32> = (0..count * size / 4)
                     .map(|i| {
@@ -1685,11 +1791,52 @@ mod tests {
                                             + clamp_byte(f32::from_bits(word32(1)))
                                             + 255
                                     }
-                                    _ => {
+                                    0x1f => {
                                         clamp_byte(word32(0) as f32 / u32::MAX as f32)
                                             + clamp_byte(word32(1) as f32 / u32::MAX as f32)
                                             + 255
                                     }
+                                    0x06 => {
+                                        let w =
+                                            u16::from_le_bytes([texel[0], texel[1]]) as u32;
+                                        let s5 = |v: u32| {
+                                            let s = if v & 0x10 != 0 {
+                                                v as i32 - 32
+                                            } else {
+                                                v as i32
+                                            };
+                                            (((s as f32 / 15.0).clamp(-1.0, 1.0) * 0.5
+                                                + 0.5)
+                                                * 255.0)
+                                                .round() as u64
+                                        };
+                                        s5((w >> 11) & 0x1f)
+                                            + s5((w >> 6) & 0x1f)
+                                            + u64::from(((w & 0x3f) * 255) / 63)
+                                            + 255
+                                    }
+                                    0x08 => {
+                                        let lane = |b: u8| {
+                                            (((b as i8) as f32 / 127.0).max(0.0) * 255.0)
+                                                .round() as u64
+                                        };
+                                        lane(texel[0]) + lane(texel[1]) + 255
+                                    }
+                                    0x0b => {
+                                        clamp_byte(vitars_platform::gpu::half_to_f32(
+                                            u16::from_le_bytes([texel[0], texel[1]]),
+                                        )) + 255
+                                    }
+                                    _ => (0..4)
+                                        .map(|i| {
+                                            clamp_byte(vitars_platform::gpu::half_to_f32(
+                                                u16::from_le_bytes([
+                                                    texel[i * 2],
+                                                    texel[i * 2 + 1],
+                                                ]),
+                                            ))
+                                        })
+                                        .sum(),
                                 }
                             })
                             .sum()
