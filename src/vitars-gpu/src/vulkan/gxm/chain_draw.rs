@@ -437,26 +437,23 @@ impl GxmSceneRenderer {
                     note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
                     // Earlier passes finish first before the
                     // chain invalidates whole.
-                    if let Err(error) =
-                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
-                    {
-                        self.recycle_live(&mut live);
-                        self.invalidate_chain(scenes);
-                        return Err(error);
-                    }
-                    self.recycle_live(&mut live);
-                    self.invalidate_chain(scenes);
-                    return Ok(ChainSubmission::Ineligible(reason));
-                }
-                Err(PlanError::Vulkan(error)) => {
-                    let _ = self.drain_flights(
+                    self.abandon_chain(
                         device,
                         &mut flights.borrow_mut(),
                         &mut targets,
                         &mut live,
+                        scenes,
+                    )?;
+                    return Ok(ChainSubmission::Ineligible(reason));
+                }
+                Err(PlanError::Vulkan(error)) => {
+                    let _ = self.abandon_chain(
+                        device,
+                        &mut flights.borrow_mut(),
+                        &mut targets,
+                        &mut live,
+                        scenes,
                     );
-                    self.recycle_live(&mut live);
-                    self.invalidate_chain(scenes);
                     return Err(error);
                 }
             };
@@ -552,22 +549,23 @@ impl GxmSceneRenderer {
                 Ok(start) => start,
                 Err(PlanError::Ineligible(reason)) => {
                     note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
-                    if let Err(error) =
-                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
-                    {
-                        self.recycle_live(&mut live);
-                        self.invalidate_chain(scenes);
-                        return Err(error);
-                    }
-                    self.recycle_live(&mut live);
-                    self.invalidate_chain(scenes);
+                    self.abandon_chain(
+                        device,
+                        &mut flights.borrow_mut(),
+                        &mut targets,
+                        &mut live,
+                        scenes,
+                    )?;
                     return Ok(ChainSubmission::Ineligible(reason));
                 }
                 Err(PlanError::Vulkan(error)) => {
-                    let _ =
-                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live);
-                    self.recycle_live(&mut live);
-                    self.invalidate_chain(scenes);
+                    let _ = self.abandon_chain(
+                        device,
+                        &mut flights.borrow_mut(),
+                        &mut targets,
+                        &mut live,
+                        scenes,
+                    );
                     return Err(error);
                 }
             };
@@ -703,22 +701,23 @@ impl GxmSceneRenderer {
                 }
                 Ok(Err(reason)) => {
                     note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
-                    if let Err(error) =
-                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live)
-                    {
-                        self.recycle_live(&mut live);
-                        self.invalidate_chain(scenes);
-                        return Err(error);
-                    }
-                    self.recycle_live(&mut live);
-                    self.invalidate_chain(scenes);
+                    self.abandon_chain(
+                        device,
+                        &mut flights.borrow_mut(),
+                        &mut targets,
+                        &mut live,
+                        scenes,
+                    )?;
                     return Ok(ChainSubmission::Ineligible(reason));
                 }
                 Err(error) => {
-                    let _ =
-                        self.drain_flights(device, &mut flights.borrow_mut(), &mut targets, &mut live);
-                    self.recycle_live(&mut live);
-                    self.invalidate_chain(scenes);
+                    let _ = self.abandon_chain(
+                        device,
+                        &mut flights.borrow_mut(),
+                        &mut targets,
+                        &mut live,
+                        scenes,
+                    );
                     return Err(error);
                 }
             }

@@ -154,6 +154,28 @@ impl GxmSceneRenderer {
         Ok(split)
     }
 
+    /// Abandon a chain a refusal or an error cut short:
+    /// earlier passes finish first, then the live colour
+    /// recycles and the chain invalidates whole, in that
+    /// order whether the drain itself failed or not, so
+    /// no site can recycle or invalidate under a flight
+    /// still naming those images. The drain's error
+    /// returns for the caller to propagate or set aside
+    /// behind the error that cut the chain short.
+    pub(super) fn abandon_chain(
+        &mut self,
+        device: &Device,
+        flights: &mut Vec<(Option<usize>, InFlight)>,
+        targets: &mut [GxmChainTarget],
+        live: &mut [LiveColour],
+        scenes: &[RenderScene],
+    ) -> Result<(), VulkanError> {
+        let drained = self.drain_flights(device, flights, targets, live);
+        self.recycle_live(live);
+        self.invalidate_chain(scenes);
+        drained.map(|_| ())
+    }
+
     /// The drain split for the timing line: fence wait
     /// against finish CPU, so a held chain proves whether
     /// its GPU work overlapped the guest frame.
