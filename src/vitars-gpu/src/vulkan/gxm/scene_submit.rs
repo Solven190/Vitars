@@ -220,165 +220,24 @@ impl GxmSceneRenderer {
             &mut res,
             &staged_colour,
         )?;
-        // Every descriptor set the scene binds, allocated in
-        // one call and written in one update. Layout order:
-        // sets 0, 1 and 3 a group, one a deduplicated
-        // texture set, one a conversion, one the seed.
-        let mut alloc_update_time = std::time::Duration::ZERO;
-        let alloc_started = std::time::Instant::now();
-        let convert_count = planned
-            .textures
-            .iter()
-            .filter(|texture| {
-                texture.depth_sample.is_some()
-                    || matches!(
-                        texture.colour_sample,
-                        Some(
-                            ColourSamplePlan::Shader { .. }
-                                | ColourSamplePlan::SelfWindow { .. }
-                                | ColourSamplePlan::Byte {
-                                    decode: Some(_),
-                                    ..
-                                }
-                        )
-                    )
-            })
-            .count();
-        let mut layouts = std::mem::take(&mut spares.layouts);
-        layouts.clear();
-        layouts.reserve(set_plan.sets as usize + convert_count + 1);
-        for group in &set_plan.groups {
-            let held = &self.state.pipelines[group.pipeline].layouts;
-            layouts.extend_from_slice(&[held[0], held[1], held[3]]);
-        }
-        for &rep in &set_plan.texture_sets {
-            layouts.push(self.state.pipelines[planned.draws[rep].pipeline].layouts[2]);
-        }
-        for texture in &planned.textures {
-            if let Some(sample) = &texture.depth_sample {
-                layouts.push(self.state.depth_converts[sample.convert].set_layout);
-            } else if let Some(
-                ColourSamplePlan::Shader { convert, .. }
-                | ColourSamplePlan::SelfWindow { convert, .. },
-            ) = &texture.colour_sample
-            {
-                layouts.push(self.state.colour_converts[*convert].set_layout);
-            } else if let Some(ColourSamplePlan::Byte {
-                decode: Some(decode),
-                ..
-            }) = &texture.colour_sample
-            {
-                layouts.push(self.state.guest_decodes[decode.pipeline].set_layout);
-            }
-        }
-        for texture in &planned.textures {
-            if let Some(ColourSamplePlan::Byte { patch, .. }) = &texture.colour_sample {
-                for group in patch {
-                    layouts.push(self.state.plane_patches[group.pipeline].set_layout);
-                }
-            }
-        }
-        // Guest encode sets, one a part a byte
-        // conversion or the seed decode encodes: the
-        // scratch as storage, the writer sampled.
-        for texture in &planned.textures {
-            if let Some(ColourSamplePlan::Byte { encodes, .. }) = &texture.colour_sample {
-                for pipeline in encodes.iter().flatten() {
-                    layouts.push(self.state.guest_encodes[*pipeline].set_layout);
-                }
-            }
-        }
-        if let ColourStart::LoadSeed(SeedPlan::Decode { copies, .. }) = &planned.start {
-            for spec in copies.iter().filter_map(|copy| copy.encode) {
-                let index = self
-                    .state
-                    .guest_encodes
-                    .iter()
-                    .position(|held| held.spec == spec)
-                    .expect("seed encode probed at chain start");
-                layouts.push(self.state.guest_encodes[index].set_layout);
-            }
-        }
-        if let Some((index, _)) = gpu_seed {
-            layouts.push(match &planned.start {
-                ColourStart::LoadSeed(SeedPlan::Decode { .. }) => {
-                    self.state.guest_decodes[index].set_layout
-                }
-                _ => self.state.colour_converts[index].set_layout,
-            });
-        }
-        if let Some(index) = seed_pipeline {
-            layouts.push(self.state.seed_pipelines[index].set_layout);
-        }
-        if let Some(index) = planned.expand {
-            layouts.push(self.state.expands[index].set_layout);
-        }
-        // The pooled set's held descriptor sets serve
-        // again where this scene spells their layouts in
-        // their order: allocation was the submit split's
-        // heavy family, a driver call a scene for sets a
-        // steady chain respells whole. A different
-        // spelling resets the pool - freeing the held
-        // sets - and allocates its own, which then hold
-        // for the next scene of that spelling. An empty
-        // spelling leaves the held sets standing.
-        let mut sets_reused = 0u64;
-        let sets = if layouts.is_empty() {
-            Vec::new()
-        } else if res.held_epoch == self.state.layout_epoch
-            && res.held_layouts == layouts
-            && res.held_sets.len() == layouts.len()
-        {
-            sets_reused = layouts.len() as u64;
-            std::mem::take(&mut res.held_sets)
-        } else {
-            if !res.held_sets.is_empty() {
-                // SAFETY: the fence of the scene that last
-                // bound the held sets was waited before
-                // this set recycled, so nothing submitted
-                // still names them or the pool.
-                unsafe {
-                    d.reset_descriptor_pool(
-                        res.descriptor_pool,
-                        vk::DescriptorPoolResetFlags::empty(),
-                    )
-                }?;
-                res.held_sets.clear();
-                res.held_layouts.clear();
-            }
-            let set_info = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(res.descriptor_pool)
-                .set_layouts(&layouts);
-            // SAFETY: set_info outlives the call; the pool holds
-            // at least these sets and descriptors.
-            let allocated = unsafe { d.allocate_descriptor_sets(&set_info) }?;
-            res.held_layouts.clone_from(&layouts);
-            res.held_epoch = self.state.layout_epoch;
-            allocated
-        };
-        let mut group_sets = std::mem::take(&mut spares.group_sets);
-        group_sets.clear();
-        group_sets.extend(
-            sets.chunks_exact(3)
-                .take(set_plan.groups.len())
-                .map(|sets| [sets[0], sets[1], sets[2]]),
-        );
-        let mut texture_sets = std::mem::take(&mut spares.texture_sets);
-        texture_sets.clear();
-        texture_sets
-            .extend_from_slice(&sets[set_plan.groups.len() * 3..set_plan.sets as usize]);
-        let mut draw_sets = std::mem::take(&mut spares.draw_sets);
-        draw_sets.clear();
-        draw_sets.extend(planned.draws.iter().enumerate().map(|(index, _)| {
-            let group = group_sets[set_plan.draw_group[index]];
-            [
-                group[0],
-                group[1],
-                texture_sets[set_plan.draw_texture_set[index]],
-                group[2],
-            ]
-        }));
-        alloc_update_time += alloc_started.elapsed();
+        let SceneSets {
+            layouts,
+            sets,
+            sets_reused,
+            group_sets,
+            texture_sets,
+            draw_sets,
+            convert_count,
+            alloc_time: mut alloc_update_time,
+        } = self.allocate_scene_sets(
+            &d,
+            &planned,
+            &set_plan,
+            gpu_seed,
+            seed_pipeline,
+            &mut res,
+            &mut spares,
+        )?;
         let mut convert_sets = std::mem::take(&mut spares.convert_sets);
         convert_sets.clear();
         convert_sets.reserve(planned.textures.len());
