@@ -688,118 +688,25 @@ impl GxmSceneRenderer {
         let expand_info = vk::DescriptorImageInfo::default()
             .image_view(res.msaa_view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-        let writes_started = std::time::Instant::now();
-        let mut writes: Vec<vk::WriteDescriptorSet> = Vec::with_capacity(
-            set_plan.writes as usize
-                + convert_writes.len()
-                + patch_writes.len()
-                + decode_writes.len()
-                + usize::from(seed_set.is_some())
-                + usize::from(expand_set.is_some()),
+        let (writes_len, writes_time) = write_scene_sets(
+            &d,
+            &planned,
+            &set_plan,
+            &group_sets,
+            &texture_sets,
+            &buffer_infos,
+            &image_infos,
+            &dest_info,
+            &convert_writes,
+            &convert_infos,
+            &patch_writes,
+            &decode_writes,
+            seed_set,
+            &seed_info,
+            expand_set,
+            &expand_info,
         );
-        let mut buffer_at = 0usize;
-        for (group, sets) in set_plan.groups.iter().zip(&group_sets) {
-            for (set, binding, _, _, ty) in &group.bindings {
-                // Group sets are 0, 1 and 3 in that order.
-                let slot = if *set == 3 { 2 } else { *set as usize };
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(sets[slot])
-                        .dst_binding(*binding)
-                        .descriptor_type(*ty)
-                        .buffer_info(std::slice::from_ref(&buffer_infos[buffer_at])),
-                );
-                buffer_at += 1;
-            }
-            if group.needs_dest {
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(sets[2])
-                        .dst_binding(1)
-                        .descriptor_type(if planned.dest_input {
-                            vk::DescriptorType::INPUT_ATTACHMENT
-                        } else {
-                            vk::DescriptorType::SAMPLED_IMAGE
-                        })
-                        .image_info(std::slice::from_ref(&dest_info)),
-                );
-            }
-        }
-        let mut image_at = 0usize;
-        for (&rep, set) in set_plan.texture_sets.iter().zip(&texture_sets) {
-            for (binding, _, _) in &planned.draws[rep].textures {
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(*set)
-                        .dst_binding(*binding)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(std::slice::from_ref(&image_infos[image_at])),
-                );
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(*set)
-                        .dst_binding(binding + 1)
-                        .descriptor_type(vk::DescriptorType::SAMPLER)
-                        .image_info(std::slice::from_ref(&image_infos[image_at])),
-                );
-                image_at += 1;
-            }
-        }
-        debug_assert_eq!(writes.len(), set_plan.writes as usize);
-        for (set, binding, info) in &convert_writes {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(*set)
-                    .dst_binding(*binding)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(std::slice::from_ref(&convert_infos[*info])),
-            );
-        }
-        for (set, binding, ty, info) in &patch_writes {
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(*set)
-                .dst_binding(*binding)
-                .descriptor_type(*ty);
-            writes.push(if *ty == vk::DescriptorType::STORAGE_BUFFER {
-                write.buffer_info(std::slice::from_ref(&buffer_infos[*info]))
-            } else {
-                write.image_info(std::slice::from_ref(&convert_infos[*info]))
-            });
-        }
-        for (set, info) in &decode_writes {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(*set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(std::slice::from_ref(&buffer_infos[*info])),
-            );
-        }
-        if let Some((_, set)) = seed_set {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(std::slice::from_ref(&seed_info)),
-            );
-        }
-        if let Some((_, set, _)) = expand_set {
-            writes.push(
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(std::slice::from_ref(&expand_info)),
-            );
-        }
-        if !writes.is_empty() {
-            // SAFETY: writes and the infos they borrow outlive
-            // the call, and the sets are not in use yet.
-            unsafe { d.update_descriptor_sets(&writes, &[]) };
-        }
-
-        alloc_update_time += writes_started.elapsed();
+        alloc_update_time += writes_time;
         let record_started = std::time::Instant::now();
         let command_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(res.command_pool)
@@ -900,7 +807,7 @@ impl GxmSceneRenderer {
         let stats = SceneStats {
             sets: sets.len() as u64,
             sets_reused,
-            writes: writes.len() as u64,
+            writes: writes_len as u64,
             fallback_groups: set_plan.fallback_groups as u64,
             fallback_draws: set_plan.fallback_draws as u64,
             arena_bytes: planned.arena_bytes,
