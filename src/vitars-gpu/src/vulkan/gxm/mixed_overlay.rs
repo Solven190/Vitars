@@ -51,66 +51,6 @@ pub(super) struct MixedPlan {
     pub(super) injections: Vec<PlaneInjection>,
 }
 
-/// One writer's bytes clipped to the descriptor's tight
-/// rows: guest interval, offset in the descriptor's
-/// guest rows, offset in the writer's tight rows.
-struct WriterSegment {
-    start: u128,
-    end: u128,
-    dst: usize,
-    src: usize,
-}
-
-/// Clip sorted writer row intervals `(start, end, row)`
-/// of tight width `tight` to the descriptor's rows.
-fn clip_to_rows(
-    intervals: &[(u128, u128, u32)],
-    tight: u128,
-    rows: &[(u128, u128, u32)],
-    desc_tight: usize,
-) -> Option<Vec<WriterSegment>> {
-    let mut segments = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < intervals.len() && j < rows.len() {
-        let (start, end) = (
-            intervals[i].0.max(rows[j].0),
-            intervals[i].1.min(rows[j].1),
-        );
-        if start < end {
-            segments.push(WriterSegment {
-                start,
-                end,
-                dst: rows[j].2 as usize * desc_tight + usize::try_from(start - rows[j].0).ok()?,
-                src: intervals[i].2 as usize * usize::try_from(tight).ok()?
-                    + usize::try_from(start - intervals[i].0).ok()?,
-            });
-        }
-        if intervals[i].1 <= rows[j].1 {
-            i += 1;
-        } else {
-            j += 1;
-        }
-    }
-    Some(segments)
-}
-
-/// Judge `texture` against the mixed byte space
-/// `writers` left in pass order over the overlay's
-/// `surfaces`: exact where every tight byte is covered
-/// by a colour tight row, the anchored zero grace, or a
-/// plane byte the plan injects, and the latest writer
-/// of every byte is one the reconstruction can spell -
-/// colour, or an injectable plane within the byte cap.
-/// A byte a non-injectable plane wrote last, a byte
-/// nothing covers, a descriptor no colour byte touches
-/// (a plane reinterpretation, not a mixed tail), and an
-/// intersection past the cap all refuse. A linear
-/// plane's stride padding is no writer's byte: the
-/// store lands tight rows there, so a descriptor byte
-/// in the padding keeps the earlier writer or grace it
-/// already had. A tiled plane injects its origin
-/// segment alone and blocks the rest of its span,
-/// padding included: which texel a byte past the
 /// A descriptor judged against the mixed byte space:
 /// whether an earlier plane's bytes intersect its tight
 /// rows, the mixed plan spelling them where one does,
@@ -164,6 +104,23 @@ pub(super) fn judge_mixed_plane(
     Ok((plane_intersects, mixed, mixed_injects))
 }
 
+/// Judge `texture` against the mixed byte space
+/// `writers` left in pass order over the overlay's
+/// `surfaces`: exact where every tight byte is covered
+/// by a colour tight row, the anchored zero grace, or a
+/// plane byte the plan injects, and the latest writer
+/// of every byte is one the reconstruction can spell -
+/// colour, or an injectable plane within the byte cap.
+/// A byte a non-injectable plane wrote last, a byte
+/// nothing covers, a descriptor no colour byte touches
+/// (a plane reinterpretation, not a mixed tail), and an
+/// intersection past the cap all refuse. A linear
+/// plane's stride padding is no writer's byte: the
+/// store lands tight rows there, so a descriptor byte
+/// in the padding keeps the earlier writer or grace it
+/// already had. A tiled plane injects its origin
+/// segment alone and blocks the rest of its span,
+/// padding included: which texel a byte past the
 /// segment holds is not established.
 pub(super) fn mixed_overlay_plan(
     texture: &GxmTexture,
