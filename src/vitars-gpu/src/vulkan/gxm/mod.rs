@@ -483,6 +483,7 @@ mod draw_plan;
 mod draw_record;
 mod dry_run;
 mod draw_state;
+mod expand_record;
 mod guest_encode;
 mod gxm_state;
 mod gxm_to_vulkan;
@@ -542,6 +543,7 @@ use chain_shape::*;
 use convert_bind::*;
 use depth_load_record::*;
 use direct_return_record::*;
+use expand_record::*;
 use pass_shape::*;
 use chain_substitute::*;
 use colour_convert::{
