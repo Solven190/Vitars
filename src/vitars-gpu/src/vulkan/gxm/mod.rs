@@ -473,6 +473,7 @@ mod converted_pool;
 mod convert_plan;
 mod convert_record;
 mod depth_convert;
+mod depth_expand;
 mod depth_handoff;
 mod depth_image;
 mod depth_load_record;
