@@ -633,113 +633,11 @@ impl GxmSceneRenderer {
             // submitting the scene; the plan and submit
             // split accumulates inside `submit_scene_from`.
             {
-                // Distinct conversions this scene executes,
-                // as planning dedupes them: one spelling
-                // bound by many draws converts once. Keys
-                // borrow the binds; counting allocates no
-                // string a bind.
-                let mut shader_seen: Vec<(ColourConvertSpec, vk::Image)> =
-                    Vec::with_capacity(direct.len());
-                let mut byte_seen: Vec<(
-                    u32,
-                    u32,
-                    u64,
-                    u32,
-                    vk::Format,
-                    Option<GuestDecodeSpec>,
-                    &[ByteCopy],
-                    &[PlanePatchGroup],
-                )> = Vec::with_capacity(direct.len());
-                for (_, _, _, bind) in &direct {
-                    let fresh = match bind {
-                        SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
-                            let key = (*spec, source.image);
-                            if shader_seen.contains(&key) {
-                                false
-                            } else {
-                                shader_seen.push(key);
-                                true
-                            }
-                        }
-                        SampleBind::Convert(ConvertBind::Byte {
-                            copies,
-                            row_bytes,
-                            components,
-                            offset,
-                            texel_bytes,
-                            format,
-                            patch,
-                            decode,
-                        }) => {
-                            let same = |held: &(
-                                u32,
-                                u32,
-                                u64,
-                                u32,
-                                vk::Format,
-                                Option<GuestDecodeSpec>,
-                                &[ByteCopy],
-                                &[PlanePatchGroup],
-                            )| {
-                                held.0 == *row_bytes
-                                    && held.1 == *components
-                                    && held.2 == *offset
-                                    && held.3 == *texel_bytes
-                                    && held.4 == *format
-                                    && held.5 == *decode
-                                    && held.6.len() == copies.len()
-                                    && held.6.iter().zip(copies).all(|(held, copy)| {
-                                        held.source.image == copy.source.image
-                                            && held.rows == copy.rows
-                                            && held.shift == copy.shift
-                                            && held.encode == copy.encode
-                                    })
-                                    && held.7.len() == patch.len()
-                                    && held.7.iter().zip(patch).all(|(held, group)| {
-                                        held.writer == group.writer
-                                            && held.stencil == group.stencil
-                                            && held.source.image == group.source.image
-                                            && held.bytes == group.bytes
-                                    })
-                            };
-                            if byte_seen.iter().any(same) {
-                                false
-                            } else {
-                                byte_seen.push((
-                                    *row_bytes,
-                                    *components,
-                                    *offset,
-                                    *texel_bytes,
-                                    *format,
-                                    *decode,
-                                    copies,
-                                    patch,
-                                ));
-                                true
-                            }
-                        }
-                        SampleBind::Direct(_) | SampleBind::Earlier => false,
-                    };
-                    if fresh {
-                        conversions.set(conversions.get() + 1);
-                        match bind {
-                            SampleBind::Convert(ConvertBind::Shader { .. }) => {
-                                shader_conversions.set(shader_conversions.get() + 1);
-                            }
-                            SampleBind::Convert(ConvertBind::Byte { copies, .. }) => {
-                                byte_conversions.set(byte_conversions.get() + 1);
-                                encode_parts.set(
-                                    encode_parts.get()
-                                        + copies
-                                            .iter()
-                                            .filter(|copy| copy.encode.is_some())
-                                            .count() as u64,
-                                );
-                            }
-                            SampleBind::Direct(_) | SampleBind::Earlier => {}
-                        }
-                    }
-                }
+                let counted = count_conversions(&direct);
+                conversions.set(conversions.get() + counted.0);
+                shader_conversions.set(shader_conversions.get() + counted.1);
+                byte_conversions.set(byte_conversions.get() + counted.2);
+                encode_parts.set(encode_parts.get() + counted.3);
             }
             let target = scene.target.as_ref();
             // Composition loads the target's latest image; a
