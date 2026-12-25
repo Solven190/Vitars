@@ -435,46 +435,8 @@ impl GxmSceneRenderer {
             if let Some(diag) = surface_diag.as_mut()
                 && index < 16
             {
-                let mut verdicts: Vec<String> = Vec::new();
-                for (draw_index, draw) in scene.draws.iter().take(6).enumerate() {
-                    let Some(gxp) = draw.gxp.as_ref() else {
-                        continue;
-                    };
-                    for (vertex, bound_textures) in
-                        [(false, &gxp.textures), (true, &gxp.vertex_textures)]
-                    {
-                        for bound in bound_textures.iter().take(8) {
-                            let action = direct
-                                .iter()
-                                .find(|(at, stage, unit, _)| {
-                                    *at == draw_index
-                                        && *stage == vertex
-                                        && *unit == bound.unit as u32
-                                })
-                                .map_or("leave", |(_, _, _, bind)| match bind {
-                                    SampleBind::Direct(_) => "direct",
-                                    SampleBind::Convert(ConvertBind::Shader { .. }) => {
-                                        "convert-shader"
-                                    }
-                                    SampleBind::Convert(ConvertBind::Byte {
-                                        decode: Some(_),
-                                        ..
-                                    }) => "convert-decode",
-                                    SampleBind::Convert(ConvertBind::Byte { .. }) => "convert-byte",
-                                    SampleBind::Earlier => "cpu-or-self",
-                                });
-                            verdicts.push(format!(
-                                "d{draw_index}{}u{}:{action}",
-                                if vertex { "v" } else { "f" },
-                                bound.unit
-                            ));
-                        }
-                    }
-                }
-                diag.verdict_lines.push(format!(
-                    "scene {index} substitution [{}]",
-                    verdicts.join(" ")
-                ));
+                diag.verdict_lines
+                    .push(substitution_verdict_line(scene, index, &direct));
             }
             // Everything left in the iteration: conversion
             // counting, chain start, planning, recording and

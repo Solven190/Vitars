@@ -327,6 +327,57 @@ pub(super) fn chain_draw_lines(scenes: &[RenderScene]) -> Vec<String> {
 /// draw lines, then hand the targets back exactly as an unsampled
 /// chain would have left them: readback bytes the diagnostic alone
 /// forced are cleared, so writeback selection and the final-image
+/// One scene's substitution verdict line for the
+/// surface diagnostic: each binding direct, converted,
+/// CPU-reconstructed, or left to the guest bytes /
+/// depth conversion at plan time.
+pub(super) fn substitution_verdict_line(
+    scene: &RenderScene,
+    index: usize,
+    direct: &DirectBinds,
+) -> String {
+    let mut verdicts: Vec<String> = Vec::new();
+    for (draw_index, draw) in scene.draws.iter().take(6).enumerate() {
+        let Some(gxp) = draw.gxp.as_ref() else {
+            continue;
+        };
+        for (vertex, bound_textures) in
+            [(false, &gxp.textures), (true, &gxp.vertex_textures)]
+        {
+            for bound in bound_textures.iter().take(8) {
+                let action = direct
+                    .iter()
+                    .find(|(at, stage, unit, _)| {
+                        *at == draw_index
+                            && *stage == vertex
+                            && *unit == bound.unit as u32
+                    })
+                    .map_or("leave", |(_, _, _, bind)| match bind {
+                        SampleBind::Direct(_) => "direct",
+                        SampleBind::Convert(ConvertBind::Shader { .. }) => {
+                            "convert-shader"
+                        }
+                        SampleBind::Convert(ConvertBind::Byte {
+                            decode: Some(_),
+                            ..
+                        }) => "convert-decode",
+                        SampleBind::Convert(ConvertBind::Byte { .. }) => "convert-byte",
+                        SampleBind::Earlier => "cpu-or-self",
+                    });
+                verdicts.push(format!(
+                    "d{draw_index}{}u{}:{action}",
+                    if vertex { "v" } else { "f" },
+                    bound.unit
+                ));
+            }
+        }
+    }
+    format!(
+        "scene {index} substitution [{}]",
+        verdicts.join(" ")
+    )
+}
+
 /// present see no difference.
 pub(super) fn log_chain_surface_stats(targets: &mut [GxmChainTarget], diag: &ChainSurfaceDiag) {
     for line in &diag.draw_lines {
