@@ -22,14 +22,7 @@ pub(super) struct SurfaceGeometry {
 
 impl SurfaceGeometry {
     pub(super) fn new(surface: TargetSurface) -> Option<Self> {
-        let kind = kind_of(
-            surface.addr,
-            surface.width,
-            surface.height,
-            surface.stride_px,
-            surface.format,
-            surface.gamma,
-        );
+        let kind = surface_kind(&surface);
         let guest_bpp = guest_bytes_per_pixel(surface.format)?;
         if surface.width == 0 || surface.height == 0 || !encode_supported(kind, surface.format) {
             return None;

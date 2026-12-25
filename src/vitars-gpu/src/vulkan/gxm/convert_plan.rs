@@ -94,14 +94,7 @@ fn convert_spec_inner(
     surface: &TargetSurface,
     window: bool,
 ) -> Option<super::retained_colour::ColourConvertSpec> {
-    let kind = kind_of(
-        surface.addr,
-        surface.width,
-        surface.height,
-        surface.stride_px,
-        surface.format,
-        surface.gamma,
-    );
+    let kind = surface_kind(surface);
     let base = surface.format & 0xF180_0000;
     if kind == ColourKind::Raw64
         || !encode_supported(kind, surface.format)

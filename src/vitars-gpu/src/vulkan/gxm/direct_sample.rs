@@ -9,7 +9,7 @@ use super::target_encode::{
     decode_is_identity, encode_is_identity, raw_payload_is_identity,
 };
 use super::target_spelling::{
-    TargetSurface, descriptor_supported, guest_bytes_per_pixel, kind_of, selector,
+    TargetSurface, descriptor_supported, guest_bytes_per_pixel, selector, surface_kind,
 };
 use crate::gxm::{float_guest_chain_present, mips_for_texture};
 
@@ -33,14 +33,7 @@ use crate::gxm::{float_guest_chain_present, mips_for_texture};
 /// fallback, named in the surface diagnostic, rather
 /// than binding a texel the guest would not read.
 pub(super) fn direct_sample(texture: &GxmTexture, surface: &TargetSurface) -> bool {
-    let kind = kind_of(
-        surface.addr,
-        surface.width,
-        surface.height,
-        surface.stride_px,
-        surface.format,
-        surface.gamma,
-    );
+    let kind = surface_kind(surface);
     let (own_format, own_exact) =
         vitars_platform::gpu::color_format_to_texture_format(surface.format);
     let own_spelling = own_exact

@@ -38,8 +38,9 @@ pub(super) fn kind_of(
     })
 }
 
-/// The attachment kind a surface's format and gamma
-/// spell, for a log naming the surface whole.
+/// The attachment kind a surface spells, read through
+/// its target spelling so no consumer rebuilds the
+/// surface by hand only to ask its kind.
 pub(super) fn surface_kind(surface: &TargetSurface) -> ColourKind {
     ColourKind::of(&surface_target(surface))
 }
