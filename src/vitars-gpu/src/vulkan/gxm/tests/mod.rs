@@ -332,6 +332,7 @@ mod readback_tests;
 mod self_msaa_tests;
 mod shape_perf_tests;
 mod target_sample_tests;
+mod texture_cache_tests;
 
 fn vertex_program() -> Vec<u8> {
     let (pa, o) = (Bank::PrimaryAttr, Bank::Output);
