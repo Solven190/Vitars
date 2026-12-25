@@ -816,15 +816,15 @@ mod tests {
     fn assembly_drains_spares_and_reserves() {
         let mut spares = PlanSpares::default();
         spares.arena.reserve(4096);
-        let arena_ptr = spares.arena.as_ptr();
         let mut facts = assembly();
         facts.arena_reserve = 8192;
         facts.draw_count = 64;
         let planned = PlannedScene::assemble(facts, &mut spares);
-        // The spare allocation itself moves into the
-        // scene, reserved to the estimate; the pool
+        // The spare moves into the scene, reserved to
+        // the estimate; growing past the spare may
+        // reallocate, so capacity and emptiness are
+        // the contract, never the pointer. The pool
         // keeps the empty spelling for the next scene.
-        assert_eq!(planned.arena.as_ptr(), arena_ptr);
         assert!(planned.arena.is_empty());
         assert!(planned.arena.capacity() >= 8192);
         assert!(planned.draws.capacity() >= 64);
