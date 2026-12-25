@@ -468,6 +468,7 @@ mod chain_substitute;
 mod colour_convert;
 mod convert_bind;
 mod convert_plan;
+mod convert_record;
 mod depth_handoff;
 mod depth_plan;
 mod depth_readback;
@@ -537,6 +538,7 @@ use colour_convert::{
     colour_convert_pipeline, convert_format, guest_decode_format, guest_decode_pipeline,
 };
 use convert_plan::*;
+use convert_record::*;
 #[cfg(test)]
 use colour_convert::{colour_convert_wgsl, guest_decode_wgsl};
 use depth_plan::depth_sampleable;
