@@ -83,7 +83,7 @@ pub(super) fn substitute_overlay(
     // and a full readback for nothing.
     let overlay = if candidate
         && (!plane_shaped || at_live_base)
-        && (mixed_injects || exact_overlay_sample(tex, &standing_surfaces))
+        && (mixed_injects || exact_overlay_sample(tex, standing_surfaces))
     {
         let touching: Vec<TargetSurface> = standing
             .iter()
@@ -188,7 +188,7 @@ pub(super) fn substitute_overlay(
             }
             let recon_started = std::time::Instant::now();
             let bytes =
-                mixed_overlay_sample_bytes(tex, &surfaces, plan, &plane_cache);
+                mixed_overlay_sample_bytes(tex, &surfaces, plan, plane_cache);
             claimed.split.recon += recon_started.elapsed();
             bytes
         } else {
