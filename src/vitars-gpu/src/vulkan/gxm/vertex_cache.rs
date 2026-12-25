@@ -44,17 +44,6 @@ pub(super) const VERTEX_CACHE_CAP: usize = 64 << 20;
 /// weak notes must not grow with its history.
 const SEEN_CAP: usize = 16384;
 
-/// What one repack is a function of besides the source
-/// allocation and stride, per linked attribute.
-/// One attribute's geometry-cache spelling: guest offset,
-/// guest format, guest components, surplus fill bits and
-/// the packed format the row fetches it with. The packed
-/// format stands in the key because the packed bytes are
-/// its function: a device that cannot fetch a format
-/// repacks the lane, and its bytes must never answer a
-/// draw planned native, or the reverse.
-pub(super) type LayoutKey = Vec<(u32, u8, u8, [u32; 4], u32)>;
-
 /// Cap on resident geometry bytes, and on resident buffers:
 /// past either, geometry keeps the arena path it always had.
 const GPU_GEOMETRY_CAP: usize = 64 << 20;
@@ -136,56 +125,11 @@ fn upload_blob(
     })
 }
 
-/// What one repack is a function of besides the source
-/// allocation itself: guest stride and, per linked
-/// attribute, guest offset, format, component count and
-/// surplus fill bits.
-#[derive(PartialEq, Eq, Hash, Clone)]
-pub(super) struct RepackKey {
-    source: usize,
-    len: usize,
-    stride: u32,
-    layout: LayoutKey,
-}
-
-impl RepackKey {
-    pub(super) fn new(source: &Arc<[u8]>, stride: u32, layout: LayoutKey) -> Self {
-        Self {
-            source: source.as_ptr() as usize,
-            len: source.len(),
-            stride,
-            layout,
-        }
-    }
-}
-
 struct RepackEntry {
     source: Arc<[u8]>,
     packed: Arc<[u8]>,
     gpu: Option<GpuBlob>,
     gpu_failed: bool,
-}
-
-/// What one index clamp is a function of besides the source
-/// allocation: element width and the vertex count indices
-/// clamp against.
-#[derive(PartialEq, Eq, Hash, Clone, Copy)]
-pub(super) struct ClampKey {
-    source: usize,
-    len: usize,
-    index_u32: bool,
-    vertex_count: usize,
-}
-
-impl ClampKey {
-    pub(super) fn new(source: &Arc<[u8]>, index_u32: bool, vertex_count: usize) -> Self {
-        Self {
-            source: source.as_ptr() as usize,
-            len: source.len(),
-            index_u32,
-            vertex_count,
-        }
-    }
 }
 
 /// A probe of the repack cache: a hit carries the held
