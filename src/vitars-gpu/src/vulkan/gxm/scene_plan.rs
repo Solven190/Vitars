@@ -372,28 +372,27 @@ impl GxmSceneRenderer {
         // Internal resolution: the final pass at twice
         // the guest extent where the gate proves the
         // shape extent-free, native otherwise. The
-        // gate's facts and their tests live in
-        // scene_gates.
-        let scale_gate = ScaleGate {
-            depth_only: depth_only.is_some(),
-            requested: pass_intent.scale > 1,
-            draws_anything,
-            samples,
-            raw,
-            byte_colour: matches!(colour, ColourKind::Unorm8 | ColourKind::Srgb8),
-            self_window: self_window_possible,
-            depth_handoff: intent.load.is_some()
-                || intent.store.is_some()
-                || depth_sample_store.is_some(),
-            extent_fits: target.width * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
-                && target.height * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
-                && check_target_extent(device, target.width * 2, target.height * 2).is_ok(),
-            seed_blits: !matches!(start, ColourStart::LoadGpu(_))
-                || colour_features.contains(
-                    vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST,
-                ),
-            seed_decodes: matches!(start, ColourStart::LoadSeed(_)),
-        };
+        // gate's assembly, derivations and tests live
+        // in scene_gates.
+        let scale_gate = ScaleGate::assemble(
+            ScaleGateFacts {
+                depth_only: depth_only.is_some(),
+                requested_scale: pass_intent.scale,
+                draws_anything,
+                samples,
+                raw,
+                colour,
+                self_window: self_window_possible,
+                depth_intent: intent,
+                depth_sample_store: depth_sample_store.is_some(),
+                width: target.width,
+                height: target.height,
+                colour_features,
+                gpu_seed: matches!(start, ColourStart::LoadGpu(_)),
+                decode_seed: matches!(start, ColourStart::LoadSeed(_)),
+            },
+            |width, height| check_target_extent(device, width, height).is_ok(),
+        );
         let scale = if scale_gate.allows(|| {
             let dest_read = scene.draws.iter().any(|draw| {
                 !skipped(draw)

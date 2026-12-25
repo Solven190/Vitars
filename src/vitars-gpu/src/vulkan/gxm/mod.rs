@@ -459,7 +459,7 @@ pub(super) use sample_plan::{anisotropy_cap, anisotropy_ceiling};
 use scene_gates::{
     AdoptColourGate, ColourRequired, DepthHandoffGate, DepthSampleStoreGate, DepthUnusedGate,
     DestInputGate, MsaaFramebufferGate, RawExpand, RawExpandGate, RawSeedGate, SampleCount,
-    SampleCountGate, ScaleGate, SceneLimitsGate, SelfWindowGate,
+    SampleCountGate, ScaleGate, ScaleGateFacts, SceneLimitsGate, SelfWindowGate,
 };
 use scene_resources::*;
 use scene_set_infos::*;

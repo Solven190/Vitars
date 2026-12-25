@@ -24,7 +24,7 @@
 
 use ash::vk;
 
-use super::{ColourKind, has_stencil, sample_flags};
+use super::{ColourKind, DepthIntent, has_stencil, sample_flags};
 
 /// The depth attachment no reader touches: no stencil
 /// plane (which already covers a named stencil surface,
@@ -86,7 +86,67 @@ pub(super) struct ScaleGate {
     pub(super) seed_decodes: bool,
 }
 
+/// The facts one scene's scale gate derives from,
+/// as planning already holds them: the asked scale,
+/// the colour kind, the depth intent and sampled
+/// retention, the guest extent, the colour format's
+/// features, and whether the seed loads the retained
+/// GPU image or decodes at the guest extent.
+#[derive(Clone, Copy)]
+pub(super) struct ScaleGateFacts {
+    pub(super) depth_only: bool,
+    pub(super) requested_scale: u32,
+    pub(super) draws_anything: bool,
+    pub(super) samples: u32,
+    pub(super) raw: bool,
+    pub(super) colour: ColourKind,
+    pub(super) self_window: bool,
+    pub(super) depth_intent: DepthIntent,
+    pub(super) depth_sample_store: bool,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) colour_features: vk::FormatFeatureFlags,
+    pub(super) gpu_seed: bool,
+    pub(super) decode_seed: bool,
+}
+
 impl ScaleGate {
+    /// The gate for one scene: a scale past native is
+    /// the request, only the byte colour kinds
+    /// box-resolve exact, any depth load, store or
+    /// sampled retention is the hand-off, the doubled
+    /// extent must stand under the surface cap and
+    /// the device's own extent, and a GPU seed blits
+    /// only where the format blits both ways.
+    /// `extent_ok` answers the device extent for the
+    /// doubled shape; it runs only where the cap
+    /// already carries it, as the planner ordered it.
+    pub(super) fn assemble(
+        facts: ScaleGateFacts,
+        extent_ok: impl FnOnce(u32, u32) -> bool,
+    ) -> Self {
+        Self {
+            depth_only: facts.depth_only,
+            requested: facts.requested_scale > 1,
+            draws_anything: facts.draws_anything,
+            samples: facts.samples,
+            raw: facts.raw,
+            byte_colour: matches!(facts.colour, ColourKind::Unorm8 | ColourKind::Srgb8),
+            self_window: facts.self_window,
+            depth_handoff: facts.depth_intent.load.is_some()
+                || facts.depth_intent.store.is_some()
+                || facts.depth_sample_store,
+            extent_fits: facts.width * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
+                && facts.height * 2 <= vitars_platform::gpu::MAX_SURFACE_EXTENT
+                && extent_ok(facts.width * 2, facts.height * 2),
+            seed_blits: !facts.gpu_seed
+                || facts.colour_features.contains(
+                    vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST,
+                ),
+            seed_decodes: facts.decode_seed,
+        }
+    }
+
     /// `fragment_reads` answers `(destination, window)`
     /// for the scene's rasterising draws; it runs only
     /// where the cheap facts still allow, before the
@@ -696,6 +756,156 @@ mod tests {
         ] {
             assert!(!deny.allows(|| (false, false)));
         }
+    }
+
+    fn scale_facts() -> ScaleGateFacts {
+        ScaleGateFacts {
+            depth_only: false,
+            requested_scale: 2,
+            draws_anything: true,
+            samples: 1,
+            raw: false,
+            colour: ColourKind::Unorm8,
+            self_window: false,
+            depth_intent: DepthIntent {
+                load: None,
+                store: None,
+            },
+            depth_sample_store: false,
+            width: 960,
+            height: 544,
+            colour_features: vk::FormatFeatureFlags::empty(),
+            gpu_seed: false,
+            decode_seed: false,
+        }
+    }
+
+    #[test]
+    fn scale_gate_assembly_spells_every_derivation() {
+        // The provable shape assembled whole: the
+        // device extent is asked at the doubled shape,
+        // and no GPU seed needs no blit feature.
+        let gate = ScaleGate::assemble(scale_facts(), |width, height| {
+            assert_eq!((width, height), (1920, 1088));
+            true
+        });
+        assert!(gate.requested && gate.byte_colour && !gate.depth_handoff);
+        assert!(gate.extent_fits && gate.seed_blits && !gate.seed_decodes);
+        assert!(gate.allows(|| (false, false)));
+        // Only a scale past native is the request.
+        for (scale, requested) in [(0, false), (1, false), (2, true), (3, true)] {
+            let gate = ScaleGate::assemble(
+                ScaleGateFacts {
+                    requested_scale: scale,
+                    ..scale_facts()
+                },
+                |_, _| true,
+            );
+            assert_eq!(gate.requested, requested, "scale {scale}");
+        }
+        // Only the byte colour kinds box-resolve exact.
+        for (colour, byte) in [
+            (ColourKind::Unorm8, true),
+            (ColourKind::Srgb8, true),
+            (ColourKind::Float16, false),
+            (ColourKind::Raw64, false),
+        ] {
+            let gate = ScaleGate::assemble(
+                ScaleGateFacts {
+                    colour,
+                    ..scale_facts()
+                },
+                |_, _| true,
+            );
+            assert_eq!(gate.byte_colour, byte, "{colour:?}");
+        }
+        // A depth load, a store and a sampled
+        // retention are each the hand-off alone.
+        let key = (0x1000, 960, 544, 0, 1);
+        for facts in [
+            ScaleGateFacts {
+                depth_intent: DepthIntent {
+                    load: Some(key),
+                    store: None,
+                },
+                ..scale_facts()
+            },
+            ScaleGateFacts {
+                depth_intent: DepthIntent {
+                    load: None,
+                    store: Some(key),
+                },
+                ..scale_facts()
+            },
+            ScaleGateFacts {
+                depth_sample_store: true,
+                ..scale_facts()
+            },
+        ] {
+            assert!(ScaleGate::assemble(facts, |_, _| true).depth_handoff);
+        }
+        // The doubled extent at the surface cap fits
+        // where the device carries it, and past the
+        // cap on either axis the device is never asked.
+        let cap = vitars_platform::gpu::MAX_SURFACE_EXTENT;
+        let gate = ScaleGate::assemble(
+            ScaleGateFacts {
+                width: cap / 2,
+                height: cap / 2,
+                ..scale_facts()
+            },
+            |width, height| {
+                assert_eq!((width, height), (cap, cap));
+                true
+            },
+        );
+        assert!(gate.extent_fits);
+        for facts in [
+            ScaleGateFacts {
+                width: cap / 2 + 1,
+                ..scale_facts()
+            },
+            ScaleGateFacts {
+                height: cap / 2 + 1,
+                ..scale_facts()
+            },
+        ] {
+            let gate = ScaleGate::assemble(facts, |_, _| panic!("device extent reached"));
+            assert!(!gate.extent_fits);
+        }
+        let gate = ScaleGate::assemble(scale_facts(), |_, _| false);
+        assert!(!gate.extent_fits);
+        // A GPU seed blits only where the format
+        // blits both ways; a decode seed decodes
+        // whatever the blit facts say.
+        for (features, blits) in [
+            (vk::FormatFeatureFlags::empty(), false),
+            (vk::FormatFeatureFlags::BLIT_SRC, false),
+            (vk::FormatFeatureFlags::BLIT_DST, false),
+            (
+                vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST,
+                true,
+            ),
+        ] {
+            let gate = ScaleGate::assemble(
+                ScaleGateFacts {
+                    colour_features: features,
+                    gpu_seed: true,
+                    ..scale_facts()
+                },
+                |_, _| true,
+            );
+            assert_eq!(gate.seed_blits, blits, "{features:?}");
+            assert!(!gate.seed_decodes);
+        }
+        let gate = ScaleGate::assemble(
+            ScaleGateFacts {
+                decode_seed: true,
+                ..scale_facts()
+            },
+            |_, _| true,
+        );
+        assert!(gate.seed_decodes && gate.seed_blits);
     }
 
     fn dest_gate() -> DestInputGate {
