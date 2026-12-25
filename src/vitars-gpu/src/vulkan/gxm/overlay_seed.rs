@@ -1,0 +1,76 @@
+//! Seeding a target's starting attachment bytes from the
+//! overlay of the standing surfaces' readbacks.
+
+use vitars_platform::gpu::RttTarget;
+
+use super::draw_state::ColourKind;
+use super::msaa_raw::stored_extent;
+use super::overlay_rows::overlay_guest_rows;
+use super::target_descriptor::target_descriptor;
+use super::target_sample::{overlay_sample_bytes, zeroed};
+use super::target_spelling::{TargetSurface, descriptor_is_wide, selector};
+use super::target_texel_decode::decode_float_texel;
+use super::texel_decode::decode_rgba8;
+
+/// `target`'s starting attachment bytes reconstructed
+/// from the overlay of the standing surfaces' readbacks:
+/// what the tiler's load of the surface contents holds,
+/// in the attachment layout a CPU seed uploads. Byte and
+/// raw64 targets take the overlay decode whole - a raw64
+/// seed is the guest words themselves, unpermuted, as
+/// its encode spells them. A float target decodes its
+/// guest texels to halves instead of through the byte
+/// seam, so HDR lanes survive the seed and an unstored
+/// alpha lane carries one, as a CPU readback does; the
+/// GPU alpha fix only fires on a GPU seed.
+pub(super) fn overlay_seed_bytes(
+    target: &RttTarget,
+    surfaces: &[(TargetSurface, &[u8])],
+) -> Option<Vec<u8>> {
+    let mut descriptor = target_descriptor(target)?;
+    let kind = ColourKind::of(target);
+    if kind == ColourKind::Raw64 {
+        descriptor.swizzle = 0;
+    }
+    let (stored_width, stored_height) = stored_extent(target);
+    if kind != ColourKind::Float16 {
+        // A wide descriptor over a byte attachment seeds
+        // the attachment's bytes, not the half texels a
+        // sample of it reads: decode the guest rows to
+        // the byte seam the attachment holds.
+        if descriptor_is_wide(descriptor.base_format) {
+            let (guest_rows, desc_bpp) = overlay_guest_rows(&descriptor, surfaces)?;
+            let texels = (stored_width as usize).checked_mul(stored_height as usize)?;
+            let mut out = zeroed(texels.checked_mul(4)?)?;
+            for (guest, at) in guest_rows
+                .chunks_exact(desc_bpp)
+                .zip(out.chunks_exact_mut(4))
+            {
+                at.copy_from_slice(&decode_rgba8(
+                    descriptor.base_format,
+                    selector(&descriptor),
+                    guest,
+                ));
+            }
+            return (out.len() as u64 == kind.readback_size(stored_width, stored_height))
+                .then_some(out);
+        }
+        let bytes = overlay_sample_bytes(&descriptor, surfaces)?;
+        return (bytes.len() as u64 == kind.readback_size(stored_width, stored_height))
+            .then_some(bytes);
+    }
+    let (guest_rows, desc_bpp) = overlay_guest_rows(&descriptor, surfaces)?;
+    let texels = (stored_width as usize).checked_mul(stored_height as usize)?;
+    let mut out = zeroed(texels.checked_mul(kind.bytes_per_texel())?)?;
+    for (guest, at) in guest_rows
+        .chunks_exact(desc_bpp)
+        .zip(out.chunks_exact_mut(kind.bytes_per_texel()))
+    {
+        let lanes = decode_float_texel(descriptor.base_format, selector(&descriptor), guest)?;
+        for (lane, dst) in lanes.iter().zip(at.chunks_exact_mut(2)) {
+            dst.copy_from_slice(&lane.to_le_bytes());
+        }
+    }
+    super::retained_colour::fix_alpha_not_stored(target.format, &mut out);
+    Some(out)
+}

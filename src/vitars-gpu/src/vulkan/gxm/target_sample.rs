@@ -41,18 +41,13 @@
 //! texture form of its own colour format reads back the
 //! colour that was rendered, quantised to that format.
 
-use vitars_platform::gpu::{GxmTexture, RttTarget, TexelSeam};
+use vitars_platform::gpu::{GxmTexture, TexelSeam};
 
-use super::target_encode::decode_is_identity;
-use super::msaa_raw::stored_extent;
 use super::overlay_rows::overlay_guest_rows;
-use super::target_descriptor::target_descriptor;
+use super::target_encode::decode_is_identity;
 use super::target_spelling::*;
-use super::target_texel_decode::{
-    decode_float_texel, decode_snorm8_rows, decode_wide_descriptor_texel,
-};
+use super::target_texel_decode::{decode_snorm8_rows, decode_wide_descriptor_texel};
 use super::texel_decode::*;
-use super::draw_state::ColourKind;
 
 /// How far past a target's base a sampled texture may start
 /// and still take the zero grace, matching the wgpu chain's
@@ -75,7 +70,6 @@ pub(super) fn zeroed(bytes: usize) -> Option<Vec<u8>> {
     buffer.resize(bytes, 0);
     Some(buffer)
 }
-
 
 /// The descriptor's image reconstructed from the overlay of
 /// the surfaces' readbacks, in pass order: the guest rows
@@ -125,78 +119,13 @@ pub(super) fn decode_guest_rows(
         return Some(out);
     }
     let seam_bpp = texture.texel.bytes_per_texel();
-    let mut out = zeroed(
-        texture.width as usize * texture.height as usize * seam_bpp,
-    )?;
+    let mut out = zeroed(texture.width as usize * texture.height as usize * seam_bpp)?;
     for (texel, dst) in guest_rows
         .chunks_exact(desc_bpp)
         .zip(out.chunks_exact_mut(seam_bpp))
     {
         decode_texel(texture.base_format, sel, texture.texel, texel, dst);
     }
-    Some(out)
-}
-
-/// `target`'s starting attachment bytes reconstructed
-/// from the overlay of the standing surfaces' readbacks:
-/// what the tiler's load of the surface contents holds,
-/// in the attachment layout a CPU seed uploads. Byte and
-/// raw64 targets take the overlay decode whole - a raw64
-/// seed is the guest words themselves, unpermuted, as
-/// its encode spells them. A float target decodes its
-/// guest texels to halves instead of through the byte
-/// seam, so HDR lanes survive the seed and an unstored
-/// alpha lane carries one, as a CPU readback does; the
-/// GPU alpha fix only fires on a GPU seed.
-pub(super) fn overlay_seed_bytes(
-    target: &RttTarget,
-    surfaces: &[(TargetSurface, &[u8])],
-) -> Option<Vec<u8>> {
-    let mut descriptor = target_descriptor(target)?;
-    let kind = ColourKind::of(target);
-    if kind == ColourKind::Raw64 {
-        descriptor.swizzle = 0;
-    }
-    let (stored_width, stored_height) = stored_extent(target);
-    if kind != ColourKind::Float16 {
-        // A wide descriptor over a byte attachment seeds
-        // the attachment's bytes, not the half texels a
-        // sample of it reads: decode the guest rows to
-        // the byte seam the attachment holds.
-        if descriptor_is_wide(descriptor.base_format) {
-            let (guest_rows, desc_bpp) = overlay_guest_rows(&descriptor, surfaces)?;
-            let texels = (stored_width as usize).checked_mul(stored_height as usize)?;
-            let mut out = zeroed(texels.checked_mul(4)?)?;
-            for (guest, at) in guest_rows
-                .chunks_exact(desc_bpp)
-                .zip(out.chunks_exact_mut(4))
-            {
-                at.copy_from_slice(&decode_rgba8(
-                    descriptor.base_format,
-                    selector(&descriptor),
-                    guest,
-                ));
-            }
-            return (out.len() as u64 == kind.readback_size(stored_width, stored_height))
-                .then_some(out);
-        }
-        let bytes = overlay_sample_bytes(&descriptor, surfaces)?;
-        return (bytes.len() as u64 == kind.readback_size(stored_width, stored_height))
-            .then_some(bytes);
-    }
-    let (guest_rows, desc_bpp) = overlay_guest_rows(&descriptor, surfaces)?;
-    let texels = (stored_width as usize).checked_mul(stored_height as usize)?;
-    let mut out = zeroed(texels.checked_mul(kind.bytes_per_texel())?)?;
-    for (guest, at) in guest_rows
-        .chunks_exact(desc_bpp)
-        .zip(out.chunks_exact_mut(kind.bytes_per_texel()))
-    {
-        let lanes = decode_float_texel(descriptor.base_format, selector(&descriptor), guest)?;
-        for (lane, dst) in lanes.iter().zip(at.chunks_exact_mut(2)) {
-            dst.copy_from_slice(&lane.to_le_bytes());
-        }
-    }
-    super::retained_colour::fix_alpha_not_stored(target.format, &mut out);
     Some(out)
 }
 
