@@ -489,6 +489,7 @@ mod draw_record;
 mod dry_run;
 mod draw_state;
 mod expand_record;
+mod guest_decode;
 mod guest_encode;
 mod gxm_state;
 mod gxm_to_vulkan;
@@ -556,13 +557,14 @@ use direct_return_record::*;
 use expand_record::*;
 use pass_shape::*;
 use chain_substitute::*;
-use colour_convert::{
-    colour_convert_pipeline, convert_format, guest_decode_format, guest_decode_pipeline,
-};
+use colour_convert::{colour_convert_pipeline, convert_format};
+use guest_decode::{guest_decode_format, guest_decode_pipeline};
 use convert_plan::*;
 use convert_record::*;
 #[cfg(test)]
-use colour_convert::{colour_convert_wgsl, guest_decode_wgsl};
+use colour_convert::colour_convert_wgsl;
+#[cfg(test)]
+use guest_decode::guest_decode_wgsl;
 use depth_plan::depth_sampleable;
 use depth_readback::*;
 use depth_store::*;
