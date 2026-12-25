@@ -496,6 +496,7 @@ mod planned;
 mod readback;
 mod resource_pool;
 mod retained_colour;
+mod retained_images;
 mod scene_finish;
 mod scene_plan;
 mod scene_record;
