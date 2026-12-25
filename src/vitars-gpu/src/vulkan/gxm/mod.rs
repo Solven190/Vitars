@@ -480,6 +480,7 @@ mod mem_window;
 mod mixed_patch;
 mod msaa_raw;
 mod pass_cache;
+mod pass_shape;
 mod pipeline_cache;
 mod pipeline_key;
 mod plane_geometry;
@@ -509,6 +510,7 @@ pub use chain_pending::{ChainSubmission, PendingChain};
 use pass_cache::pass_attachments;
 use chain_pending::*;
 use chain_shape::*;
+use pass_shape::*;
 use chain_substitute::*;
 use colour_convert::{
     colour_convert_pipeline, convert_format, guest_decode_format, guest_decode_pipeline,
