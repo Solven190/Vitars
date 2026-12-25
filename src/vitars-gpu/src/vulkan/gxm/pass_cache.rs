@@ -378,4 +378,82 @@ impl GxmSceneRenderer {
             Some(pass);
         Ok(pass)
     }
+
+    /// The scene's render passes, judged whole: whether a
+    /// destination read or a live self window cuts the
+    /// pass, the pass itself, and the resumed pass a cut
+    /// resumes in. Returns the destination judgement with
+    /// them, for the resource needs.
+    pub(super) fn scene_render_passes(
+        &mut self,
+        device: &Device,
+        planned: &PlannedScene,
+    ) -> Result<(bool, vk::RenderPass, Option<vk::RenderPass>), VulkanError> {
+        // A multisampled composition load clears its samples
+        // and seeds them inside the pass, so it takes the clear
+        // variant; only a single-sample load loads its image.
+        // Only a destination read the input attachment does
+        // not serve splits the pass and pays the preserve
+        // stores; an input-attachment scene draws in one
+        // pass and discards what nothing later reads, as an
+        // ordinary scene does.
+        let needs_dest =
+            !planned.dest_input && planned.draws.iter().any(|draw| draw.needs_dest);
+        // A live self window cuts the pass before its
+        // reader, as a destination copy does, and resumes
+        // loading both attachments.
+        let needs_cut = needs_dest
+            || planned
+                .draws
+                .iter()
+                .any(|draw| !draw.self_refills.is_empty());
+        // A raw expansion samples the multisampled
+        // attachment per sample after the pass, so its
+        // samples must be stored, not discarded.
+        let preserve = needs_cut || planned.expand.is_some();
+        // A colour store no reader touches discards, but
+        // only uncut: every segment of a cut stores, since
+        // the resumed pass loads the colour the split left
+        // and a later cut copies the attachment a resumed
+        // segment ended. Preserve alone does not store a
+        // single-sample colour, so the store is spelled.
+        let colour_unread =
+            colour_store_unread(planned.depth_only, planned.retain_colour, planned.readback);
+        let render_pass = self.render_pass_preserving(
+            device,
+            planned.depth_format,
+            planned.colour,
+            planned.samples,
+            (planned.start.loads() || !planned.self_start.is_empty())
+                && planned.samples == 1,
+            planned.depth_load.is_some(),
+            planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
+            preserve,
+            planned.dest_input,
+            planned.depth_only,
+            planned.depth_unused,
+            !colour_unread || needs_cut,
+        )?;
+        // The resumed pass after a cut loads the attachments
+        // exactly as the split left them.
+        let resume_pass = if needs_cut {
+            Some(self.render_pass_preserving(
+                device,
+                planned.depth_format,
+                planned.colour,
+                planned.samples,
+                true,
+                true,
+                planned.depth_store.is_some() || planned.depth_sample_store.is_some(),
+                true,
+                planned.dest_input,
+                planned.depth_only,
+                planned.depth_unused,
+                true,
+            )?)
+        } else {
+            None
+        };
+        Ok((needs_dest, render_pass, resume_pass))
+    }
 }
