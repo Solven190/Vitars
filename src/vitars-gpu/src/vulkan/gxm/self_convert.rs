@@ -26,7 +26,7 @@ pub(super) unsafe fn record_self_convert(
     let Some((set, framebuffer)) = convert_sets[index] else {
         return;
     };
-    let image = res.textures[index].0;
+    let image = res.textures[index].image;
     let range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,

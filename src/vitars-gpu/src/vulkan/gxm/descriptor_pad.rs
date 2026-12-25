@@ -15,7 +15,7 @@ pub(super) const PAD_CAP: u64 = 1 << 20;
 /// scene's arena pad with the fallback group and draw
 /// counts the timing line names.
 pub(super) fn judge_group_pads(
-    ordered_draws: &[([Binding; 5], usize)],
+    ordered_draws: &[OrderedBindings],
     draw_group: &[usize],
     candidates: &[SetGroup],
     candidate_state: &mut [Candidate],
@@ -25,11 +25,12 @@ pub(super) fn judge_group_pads(
     // offset must stay in the buffer, so the group's tail
     // pad is its draws' worst overhang. Shape order aligns
     // a draw's bindings with the group's one for one.
-    for ((bindings, count), &slot) in ordered_draws.iter().zip(draw_group) {
+    for (ordered, &slot) in ordered_draws.iter().zip(draw_group) {
         if candidate_state[slot].fallback {
             continue;
         }
-        let pad = bindings[..*count]
+        let pad = ordered
+            .as_slice()
             .iter()
             .zip(&candidates[slot].bindings)
             .map(|(binding, held)| {

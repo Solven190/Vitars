@@ -84,8 +84,22 @@ pub(super) fn group_key(draw: &DrawBinding, bindings: &[Binding]) -> GroupKey {
 }
 
 /// A draw's buffer bindings in dynamic-offset order, in a
-/// fixed array: planning a scene allocates none a draw.
-pub(super) fn ordered(draw: &DrawBinding) -> ([Binding; 5], usize) {
+/// fixed array with their count: planning a scene
+/// allocates none a draw.
+#[derive(Clone, Copy)]
+pub(super) struct OrderedBindings {
+    pub(super) bindings: [Binding; 5],
+    pub(super) count: usize,
+}
+
+impl OrderedBindings {
+    /// The bindings the count names, in order.
+    pub(super) fn as_slice(&self) -> &[Binding] {
+        &self.bindings[..self.count]
+    }
+}
+
+pub(super) fn ordered(draw: &DrawBinding) -> OrderedBindings {
     let mut bindings = [Binding {
         set: 0,
         binding: 0,
@@ -101,7 +115,7 @@ pub(super) fn ordered(draw: &DrawBinding) -> ([Binding; 5], usize) {
         };
     }
     bindings[..count].sort_by_key(|binding| (binding.set, binding.binding));
-    (bindings, count)
+    OrderedBindings { bindings, count }
 }
 
 /// A hash of exactly what texture-set deduplication

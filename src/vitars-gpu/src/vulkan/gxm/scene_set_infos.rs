@@ -84,7 +84,7 @@ impl GxmSceneRenderer {
                 image_infos.push(
                     vk::DescriptorImageInfo::default()
                         .sampler(held.sampler)
-                        .image_view(res.textures[held.texture].2)
+                        .image_view(res.textures[held.texture].view)
                         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
                 );
             }
@@ -143,7 +143,7 @@ impl GxmSceneRenderer {
                         })
                         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
                 );
-                let attach_view = attach_views[index].unwrap_or(res.textures[index].2);
+                let attach_view = attach_views[index].unwrap_or(res.textures[index].view);
                 let converted = res.converted_at[index].expect("shader conversion converted");
                 let framebuffer = converted_framebuffer(
                     d,
@@ -183,7 +183,7 @@ impl GxmSceneRenderer {
                                 + 3,
                         ),
                 );
-                let attach_view = attach_views[index].unwrap_or(res.textures[index].2);
+                let attach_view = attach_views[index].unwrap_or(res.textures[index].view);
                 let converted = res.converted_at[index].expect("guest decode converted");
                 let framebuffer = converted_framebuffer(
                     d,
@@ -221,7 +221,7 @@ impl GxmSceneRenderer {
                         .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
                 );
             }
-            let attach_view = res.textures[index].2;
+            let attach_view = res.textures[index].view;
             let converted = res.converted_at[index].expect("depth conversion converted");
             let framebuffer = converted_framebuffer(
                 d,

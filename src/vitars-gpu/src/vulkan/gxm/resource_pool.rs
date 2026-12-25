@@ -608,15 +608,15 @@ pub(super) fn recycle_scene_resources(
         for view in res.convert_views.drain(..) {
             device.destroy_image_view(view, None);
         }
-        for ((image, memory, view), cached) in
+        for (texture, cached) in
             res.textures.drain(..).zip(res.cached_textures.drain(..))
         {
             if cached {
                 continue;
             }
-            device.destroy_image_view(view, None);
-            device.destroy_image(image, None);
-            device.free_memory(memory, None);
+            device.destroy_image_view(texture.view, None);
+            device.destroy_image(texture.image, None);
+            device.free_memory(texture.memory, None);
         }
         // The incoming set counts against the caps too. A
         // set that fits neither cap alone drops whole; one

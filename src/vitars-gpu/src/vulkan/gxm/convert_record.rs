@@ -39,7 +39,7 @@ pub(super) unsafe fn record_conversions(
         // distinct converted images and only read the
         // retained sources, so their order against each
         // other spells nothing.
-        for ((((texture, (image, _, _)), convert_set), patch_sets), encode_sets) in planned
+        for ((((texture, SceneTexture { image, .. }), convert_set), patch_sets), encode_sets) in planned
             .textures
             .iter()
             .zip(&res.textures)
@@ -373,7 +373,7 @@ pub(super) unsafe fn record_conversions(
                 );
             }
         }
-        for ((texture, (image, _, _)), convert_set) in
+        for ((texture, SceneTexture { image, .. }), convert_set) in
             planned.textures.iter().zip(&res.textures).zip(convert_sets)
         {
             let Some(ColourSamplePlan::Shader { convert, .. }) =
@@ -474,7 +474,7 @@ pub(super) unsafe fn record_conversions(
         // later in this command buffer and every later
         // scene find it where they expect. The converted
         // image is made shader-readable for the pass.
-        for ((texture, (image, _, _)), convert_set) in
+        for ((texture, SceneTexture { image, .. }), convert_set) in
             planned.textures.iter().zip(&res.textures).zip(convert_sets)
         {
             let (Some(sample), Some((set, framebuffer))) = (&texture.depth_sample, convert_set)

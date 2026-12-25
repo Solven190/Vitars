@@ -4,6 +4,23 @@
 
 use super::*;
 
+/// The vertex bind already issued: its buffer and the
+/// bound offset under it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BoundVertex {
+    buffer: vk::Buffer,
+    offset: u64,
+}
+
+/// The index bind already issued: its buffer, the bound
+/// offset under it and the element width it binds in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BoundIndex {
+    buffer: vk::Buffer,
+    offset: u64,
+    ty: vk::IndexType,
+}
+
 /// The descriptor state already bound: the pipeline
 /// whose layout the sets bind through, the four set
 /// handles, and the dynamic offsets they bind with.
@@ -57,8 +74,8 @@ pub(super) unsafe fn record_draws(
         // a self refill, whose conversion binds only
         // the pipeline, sets, viewport and scissor
         // reset below; stencil stands with them.
-        let mut bound_vertex: Option<(vk::Buffer, u64)> = None;
-        let mut bound_index: Option<(vk::Buffer, u64, vk::IndexType)> = None;
+        let mut bound_vertex: Option<BoundVertex> = None;
+        let mut bound_index: Option<BoundIndex> = None;
         let mut bound_viewport: Option<[u32; 6]> = None;
         let mut bound_scissor: Option<vk::Rect2D> = None;
         let mut bound_stencil: Option<StencilRefs> = None;
@@ -341,22 +358,31 @@ pub(super) unsafe fn record_draws(
             let vertex_buffer = draw.vertex_buffer.unwrap_or(res.arena_buffer);
             let (vertex_bound, vertex_offset) =
                 vertex_bind(draw.vertex_offset, draw.packed_stride);
-            if bound_vertex != Some((vertex_buffer, vertex_bound)) {
+            let vertex = BoundVertex {
+                buffer: vertex_buffer,
+                offset: vertex_bound,
+            };
+            if bound_vertex != Some(vertex) {
                 d.cmd_bind_vertex_buffers(command, 0, &[vertex_buffer], &[vertex_bound]);
-                bound_vertex = Some((vertex_buffer, vertex_bound));
+                bound_vertex = Some(vertex);
                 binds.vertex += 1;
             }
             let index_buffer = draw.index_buffer.unwrap_or(res.arena_buffer);
             let (index_bound, first_index) =
                 index_bind(draw.index_offset, draw.index_type);
-            if bound_index != Some((index_buffer, index_bound, draw.index_type)) {
+            let index = BoundIndex {
+                buffer: index_buffer,
+                offset: index_bound,
+                ty: draw.index_type,
+            };
+            if bound_index != Some(index) {
                 d.cmd_bind_index_buffer(
                     command,
                     index_buffer,
                     index_bound,
                     draw.index_type,
                 );
-                bound_index = Some((index_buffer, index_bound, draw.index_type));
+                bound_index = Some(index);
                 binds.index += 1;
             }
             d.cmd_draw_indexed(

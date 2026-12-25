@@ -22,7 +22,7 @@ pub(super) unsafe fn record_direct_returns(
         // next composition, sample or materialisation
         // finds it where it expects.
         let mut returned: Vec<vk::Image> = Vec::new();
-        for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
+        for (texture, SceneTexture { image, .. }) in planned.textures.iter().zip(&res.textures) {
             if texture.direct && !returned.contains(image) {
                 returned.push(*image);
                 record_colour_barrier(d, command,
@@ -47,7 +47,7 @@ pub(super) unsafe fn record_direct_returns(
                 .textures
                 .iter()
                 .zip(&res.textures)
-                .any(|(texture, (image, _, _))| {
+                .any(|(texture, SceneTexture { image, .. })| {
                     texture.direct && *image == colour.image
                 })
         {

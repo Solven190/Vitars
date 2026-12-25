@@ -91,7 +91,7 @@ pub(super) struct SetPlanSpares {
     texture_buckets: HashMap<u64, Vec<usize>>,
     bucket_pool: Vec<Vec<usize>>,
     group_index: HashMap<GroupKey, usize>,
-    ordered: Vec<([Binding; 5], usize)>,
+    ordered: Vec<OrderedBindings>,
     candidates: Vec<SetGroup>,
     candidate_state: Vec<Candidate>,
     groups: Vec<SetGroup>,
@@ -207,8 +207,8 @@ pub(super) fn plan_scene_sets(
     let mut draw_group = take_cleared(&mut spares.draw_group);
     draw_group.reserve(draws.len());
     let mut group_index = take_cleared_map(&mut spares.group_index);
-    for (draw, (bindings, count)) in draws.iter().zip(&ordered_draws) {
-        let bindings = &bindings[..*count];
+    for (draw, ordered) in draws.iter().zip(&ordered_draws) {
+        let bindings = ordered.as_slice();
         let key = group_key(draw, bindings);
         let slot = match group_index.get(&key) {
             Some(&slot) => slot,
@@ -262,8 +262,8 @@ pub(super) fn plan_scene_sets(
     // and an all-fallback scene plan exactly as before.
     let mut offsets = take_cleared(&mut spares.offsets);
     offsets.reserve(draws.len());
-    for (index, (draw, (bindings, count))) in draws.iter().zip(&ordered_draws).enumerate() {
-        let bindings = &bindings[..*count];
+    for (index, (draw, ordered)) in draws.iter().zip(&ordered_draws).enumerate() {
+        let bindings = ordered.as_slice();
         let candidate = draw_group[index];
         if candidate_state[candidate].fallback {
             let mut held = spares.bindings();
@@ -276,7 +276,7 @@ pub(super) fn plan_scene_sets(
             draw_group[index] = groups.len() - 1;
             offsets.push(DynamicOffsets {
                 values: [0; 5],
-                count: if draw.dynamic { *count } else { 0 },
+                count: if draw.dynamic { ordered.count } else { 0 },
             });
         } else {
             if candidate_state[candidate].slot == usize::MAX {
@@ -295,7 +295,7 @@ pub(super) fn plan_scene_sets(
             }
             offsets.push(DynamicOffsets {
                 values: dynamic,
-                count: *count,
+                count: ordered.count,
             });
         }
     }

@@ -24,7 +24,11 @@ impl GxmSceneRenderer {
         res.converted_at.reserve(planned.textures.len());
         for texture in &planned.textures {
             if let Some((image, view)) = texture.cached {
-                res.textures.push((image, vk::DeviceMemory::null(), view));
+                res.textures.push(SceneTexture {
+                    image,
+                    memory: vk::DeviceMemory::null(),
+                    view,
+                });
                 res.cached_textures.push(true);
                 res.converted_at.push(None);
                 attach_views.push(None);
@@ -154,7 +158,11 @@ impl GxmSceneRenderer {
                 attach_views.push(
                     (image.extra_view != vk::ImageView::null()).then_some(image.extra_view),
                 );
-                res.textures.push((image.image, image.memory, image.sample_view));
+                res.textures.push(SceneTexture {
+                    image: image.image,
+                    memory: image.memory,
+                    view: image.sample_view,
+                });
                 res.cached_textures.push(true);
                 res.converted_at.push(Some(res.converted.len()));
                 res.converted.push(image);
@@ -163,7 +171,7 @@ impl GxmSceneRenderer {
             res.cached_textures.push(false);
             res.converted_at.push(None);
             attach_views.push(None);
-            res.textures.push(create_image_layers(
+            let (image, memory, view) = create_image_layers(
                 device,
                 texture.width,
                 texture.height,
@@ -179,7 +187,12 @@ impl GxmSceneRenderer {
                         vk::ImageUsageFlags::empty()
                     },
                 vk::ImageAspectFlags::COLOR,
-            )?);
+            )?;
+            res.textures.push(SceneTexture {
+                image,
+                memory,
+                view,
+            });
         }
         Ok(attach_views)
     }

@@ -39,6 +39,17 @@ impl Drop for StagedColourImage {
     }
 }
 
+/// One texture image a scene binds, aligned with the
+/// plan's textures: the image, the memory behind it
+/// (null where another owner holds it) and the view
+/// sampled through.
+#[derive(Clone, Copy)]
+pub(super) struct SceneTexture {
+    pub(super) image: vk::Image,
+    pub(super) memory: vk::DeviceMemory,
+    pub(super) view: vk::ImageView,
+}
+
 /// Everything one scene execution holds, destroyed in reverse order
 /// on drop after an idle if a submission may still be running.
 /// A set that drew whole returns to the renderer's pool instead.
@@ -88,7 +99,7 @@ pub(super) struct SceneResources {
     /// work a pooled set never needed to repeat. Unmapped in
     /// drop before the memories are freed.
     pub(super) mapped: [usize; 3],
-    pub(super) textures: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    pub(super) textures: Vec<SceneTexture>,
     /// Which texture entries this struct must not destroy
     /// through `textures`: a retained-cache hit it already
     /// held, a miss handed to the cache after the fence,
@@ -203,15 +214,15 @@ impl Drop for SceneResources {
             for image in &self.converted {
                 image.destroy(d);
             }
-            for ((image, memory, view), cached) in
+            for (texture, cached) in
                 self.textures.iter().zip(&self.cached_textures)
             {
                 if *cached {
                     continue;
                 }
-                d.destroy_image_view(*view, None);
-                d.destroy_image(*image, None);
-                d.free_memory(*memory, None);
+                d.destroy_image_view(texture.view, None);
+                d.destroy_image(texture.image, None);
+                d.free_memory(texture.memory, None);
             }
             if self.direct_framebuffer != vk::Framebuffer::null() {
                 d.destroy_framebuffer(self.direct_framebuffer, None);

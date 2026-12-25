@@ -15,7 +15,7 @@ pub(in super::super) unsafe fn record_texture_uploads(
     res: &SceneResources,
 ) {
     let mut transitioned: Vec<vk::Image> = Vec::new();
-    for (texture, (image, _, _)) in planned.textures.iter().zip(&res.textures) {
+    for (texture, SceneTexture { image, .. }) in planned.textures.iter().zip(&res.textures) {
         if texture.depth_sample.is_some() || texture.colour_sample.is_some() {
             continue;
         }

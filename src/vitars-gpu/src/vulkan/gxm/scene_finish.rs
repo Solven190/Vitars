@@ -59,7 +59,11 @@ impl GxmSceneRenderer {
             if texture.cached.is_some() {
                 continue;
             }
-            let (image, memory, view) = res.textures[index];
+            let SceneTexture {
+                image,
+                memory,
+                view,
+            } = res.textures[index];
             res.cached_textures[index] = true;
             let evicted = self.state.textures.insert(
                 key,
