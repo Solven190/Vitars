@@ -1,6 +1,6 @@
 //! A scene planned whole before any Vulkan object for it exists:
 //! the planned draws and their colour start, the pass intent,
-//! arena accounting, the planned scene itself and the split
+//! the planned scene itself and the split
 //! timings planning and submission report.
 
 use super::*;
@@ -159,52 +159,6 @@ pub(super) struct PassIntent {
     pub(super) scale: u32,
 }
 
-/// Which family one arena placement belongs to, for the
-/// chain line's arena split.
-#[derive(Clone, Copy)]
-pub(super) enum ArenaFamily {
-    Geometry,
-    Sa,
-    Window,
-    Depth,
-}
-
-/// Arena bytes by family, alignment padding apart: the
-/// five sum to the arena's length exact, so the chain
-/// line names what the arena upload carries.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-pub(super) struct ArenaBytes {
-    pub(super) geometry: u64,
-    pub(super) sa: u64,
-    pub(super) window: u64,
-    pub(super) depth: u64,
-    pub(super) pad: u64,
-}
-
-impl ArenaBytes {
-    pub(super) fn total(self) -> u64 {
-        self.geometry + self.sa + self.window + self.depth + self.pad
-    }
-
-    fn add(&mut self, family: ArenaFamily, bytes: u64) {
-        match family {
-            ArenaFamily::Geometry => self.geometry += bytes,
-            ArenaFamily::Sa => self.sa += bytes,
-            ArenaFamily::Window => self.window += bytes,
-            ArenaFamily::Depth => self.depth += bytes,
-        }
-    }
-}
-
-impl std::ops::AddAssign for ArenaBytes {
-    fn add_assign(&mut self, other: Self) {
-        self.geometry += other.geometry;
-        self.sa += other.sa;
-        self.window += other.window;
-        self.depth += other.depth;
-        self.pad += other.pad;
-    }
-}
 
 /// What one depth block's final bytes are a function
 /// of: its 28 words, and the pair and viewport verdict
@@ -433,61 +387,6 @@ pub(super) enum StagingSource {
 }
 
 impl PlannedScene {
-    /// Reserve `len` zeroed arena bytes for `family` at
-    /// `align`, counting the bytes and the alignment
-    /// padding before them.
-    pub(super) fn arena_reserve(
-        &mut self,
-        family: ArenaFamily,
-        len: usize,
-        align: usize,
-    ) -> PlanResult<u64> {
-        let before = self.arena.len() as u64;
-        let offset = arena_reserve(&mut self.arena, len, align)?;
-        self.arena_bytes.pad += offset - before;
-        self.arena_bytes.add(family, len as u64);
-        Ok(offset)
-    }
-
-    /// Reserve `len` arena bytes for `family` at
-    /// `align`, filled by `fill` in place, counting the
-    /// bytes and the alignment padding before them as
-    /// [`Self::arena_reserve`] counts its zeroed
-    /// reservation: a writer that overwrites every
-    /// reserved byte - packed geometry, clamped indices,
-    /// a depth block - pays no zero-fill pass over bytes
-    /// it is about to replace. The logged chain's arena
-    /// geometry alone runs to megabytes a chain, every
-    /// byte of it copied or repacked over the zeros.
-    ///
-    /// # Safety
-    ///
-    /// `fill` must write every byte of the slice it is
-    /// given and read none of it, as
-    /// [`arena_reserve_filled`] requires.
-    pub(super) unsafe fn arena_reserve_filled(
-        &mut self,
-        family: ArenaFamily,
-        len: usize,
-        align: usize,
-        fill: impl FnOnce(&mut [u8]),
-    ) -> PlanResult<u64> {
-        let before = self.arena.len() as u64;
-        // SAFETY: the caller's contract, forwarded.
-        let offset = unsafe { arena_reserve_filled(&mut self.arena, len, align, fill)? };
-        self.arena_bytes.pad += offset - before;
-        self.arena_bytes.add(family, len as u64);
-        Ok(offset)
-    }
-
-    /// Append `len` zeroed arena bytes for `family` with
-    /// no alignment gap: the zero vertex after packed
-    /// vertices, which must follow them exact.
-    pub(super) fn arena_append_zero(&mut self, family: ArenaFamily, len: usize) {
-        let tail = self.arena.len() + len;
-        self.arena.resize(tail, 0);
-        self.arena_bytes.add(family, len as u64);
-    }
 
     /// The staging offset a piece of `len` bytes takes
     /// at `align`, under the same planning budget the
