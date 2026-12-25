@@ -59,9 +59,9 @@ fn present_luma(c: vec3<f32>) -> f32 {
   return dot(c, vec3<f32>(0.299, 0.587, 0.114));
 }
 
-fn present_tap(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
+fn present_tap(p: vec2<f32>, src: vec2<f32>, inv_src: vec2<f32>) -> vec4<f32> {
   let q = clamp(p, vec2<f32>(0.5), src - vec2<f32>(0.5));
-  return textureSampleLevel(tex, samp, q / src, 0.0);
+  return textureSampleLevel(tex, samp, q * inv_src, 0.0);
 }
 "#
     };
@@ -73,16 +73,16 @@ macro_rules! present_fxaa_wgsl {
 // FXAA over the source picture: luma edge search along the
 // edge direction, blended only where the edge contrast clears
 // the threshold, so flat areas and text interiors stay exact.
-fn present_fxaa(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
-  let c = present_tap(p, src);
-  let n = present_tap(p + vec2<f32>(0.0, -1.0), src);
-  let s = present_tap(p + vec2<f32>(0.0, 1.0), src);
-  let e = present_tap(p + vec2<f32>(1.0, 0.0), src);
-  let w = present_tap(p + vec2<f32>(-1.0, 0.0), src);
-  let ne = present_tap(p + vec2<f32>(1.0, -1.0), src);
-  let nw = present_tap(p + vec2<f32>(-1.0, -1.0), src);
-  let se = present_tap(p + vec2<f32>(1.0, 1.0), src);
-  let sw = present_tap(p + vec2<f32>(-1.0, 1.0), src);
+fn present_fxaa(p: vec2<f32>, src: vec2<f32>, inv_src: vec2<f32>) -> vec4<f32> {
+  let c = present_tap(p, src, inv_src);
+  let n = present_tap(p + vec2<f32>(0.0, -1.0), src, inv_src);
+  let s = present_tap(p + vec2<f32>(0.0, 1.0), src, inv_src);
+  let e = present_tap(p + vec2<f32>(1.0, 0.0), src, inv_src);
+  let w = present_tap(p + vec2<f32>(-1.0, 0.0), src, inv_src);
+  let ne = present_tap(p + vec2<f32>(1.0, -1.0), src, inv_src);
+  let nw = present_tap(p + vec2<f32>(-1.0, -1.0), src, inv_src);
+  let se = present_tap(p + vec2<f32>(1.0, 1.0), src, inv_src);
+  let sw = present_tap(p + vec2<f32>(-1.0, 1.0), src, inv_src);
   let luma_c = present_luma(c.rgb);
   let luma_n = present_luma(n.rgb);
   let luma_s = present_luma(s.rgb);
@@ -103,8 +103,8 @@ fn present_fxaa(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
   let dir_reduce = max((luma_nw + luma_ne + luma_sw + luma_se) * 0.03125, 0.0078125);
   let rcp = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
   dir = clamp(dir * rcp, vec2<f32>(-8.0), vec2<f32>(8.0));
-  let a = 0.5 * (present_tap(p - dir / 6.0, src) + present_tap(p + dir / 6.0, src));
-  let b = a * 0.5 + 0.25 * (present_tap(p - dir * 0.5, src) + present_tap(p + dir * 0.5, src));
+  let a = 0.5 * (present_tap(p - dir / 6.0, src, inv_src) + present_tap(p + dir / 6.0, src, inv_src));
+  let b = a * 0.5 + 0.25 * (present_tap(p - dir * 0.5, src, inv_src) + present_tap(p + dir * 0.5, src, inv_src));
   let luma_b = present_luma(b.rgb);
   if (luma_b < luma_min || luma_b > luma_max) {
     return vec4<f32>(a.rgb, c.a);
@@ -137,7 +137,7 @@ fn present_kernel(x: f32) -> f32 {
 // local contrast rises. The result is clamped to the tap
 // range, so sharpening cannot ring past the source colours
 // and a flat area comes back exact.
-fn present_fsr(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
+fn present_fsr(p: vec2<f32>, src: vec2<f32>, inv_src: vec2<f32>) -> vec4<f32> {
   let base = floor(p - vec2<f32>(0.5));
   let offs = array<vec2<f32>, 12>(
     vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0),
@@ -149,7 +149,7 @@ fn present_fsr(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
   var taps: array<vec4<f32>, 12>;
   var lumas: array<f32, 12>;
   for (var i = 0u; i < 12u; i++) {
-    taps[i] = present_tap(base + offs[i] + vec2<f32>(0.5), src);
+    taps[i] = present_tap(base + offs[i] + vec2<f32>(0.5), src, inv_src);
     lumas[i] = present_luma(taps[i].rgb);
   }
   let grad = vec2<f32>(
@@ -178,11 +178,11 @@ fn present_fsr(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
     hi = max(hi, taps[i].rgb);
   }
   var col = clamp(sum / max(wsum, 0.00001), lo, hi);
-  let c = present_tap(p, src);
-  let cross = 0.25 * (present_tap(p + vec2<f32>(0.0, -1.0), src)
-    + present_tap(p + vec2<f32>(0.0, 1.0), src)
-    + present_tap(p + vec2<f32>(1.0, 0.0), src)
-    + present_tap(p + vec2<f32>(-1.0, 0.0), src));
+  let c = present_tap(p, src, inv_src);
+  let cross = 0.25 * (present_tap(p + vec2<f32>(0.0, -1.0), src, inv_src)
+    + present_tap(p + vec2<f32>(0.0, 1.0), src, inv_src)
+    + present_tap(p + vec2<f32>(1.0, 0.0), src, inv_src)
+    + present_tap(p + vec2<f32>(-1.0, 0.0), src, inv_src));
   let contrast = present_luma(hi) - present_luma(lo);
   let amp = 0.3 * clamp(1.0 - contrast * 1.5, 0.0, 1.0);
   col = clamp(col + (c.rgb - cross.rgb) * amp, lo, hi);
@@ -209,7 +209,7 @@ pub(crate) fn present_variant(filter: vitars_platform::knobs::PresentFilter) -> 
 macro_rules! present_head_wgsl {
     () => {
         r#"
-struct U { src: vec2<f32>, dst: vec2<f32>, org: vec2<f32>, mode: vec2<f32> };
+struct U { src: vec2<f32>, d: vec2<f32>, org: vec2<f32>, mode: vec2<f32>, inv: vec4<f32> };
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var<uniform> u: U;
@@ -233,19 +233,19 @@ const SHADER_SIMPLE: &str = concat!(
     r#"
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  // Source texels per output pixel, per axis.
-  let d = u.src / u.dst;
-  // This output pixel's centre, in source texel units (relative to the viewport's corner).
-  let t = (pos.xy - u.org) * d;
+  // This output pixel's centre, in source texel units (relative to the viewport's corner):
+  // u.d is source texels per output pixel, per axis, and u.inv the seam scale's and the
+  // source extent's inverses, all spelled by the uniform so no division runs a pixel.
+  let t = (pos.xy - u.org) * u.d;
   // The nearest source-pixel seam; within half an output pixel of it the sample slides across
   // the seam linearly (one output pixel of blend), elsewhere it sits on a texel centre.
-  let seam = floor(t + 0.5);
-  let off = clamp((t - seam) / max(d, vec2<f32>(1e-6)), vec2<f32>(-0.5), vec2<f32>(0.5));
-  var uv = (seam + off) / u.src;
+  var uv = t * u.inv.zw;
   if (u.mode.x > 1.5) {
-    uv = (floor(t) + vec2<f32>(0.5)) / u.src;
-  } else if (u.mode.x > 0.5) {
-    uv = t / u.src;
+    uv = (floor(t) + vec2<f32>(0.5)) * u.inv.zw;
+  } else if (u.mode.x <= 0.5) {
+    let seam = floor(t + 0.5);
+    let off = clamp((t - seam) * u.inv.xy, vec2<f32>(-0.5), vec2<f32>(0.5));
+    uv = (seam + off) * u.inv.zw;
   }
   return textureSampleLevel(tex, samp, uv, 0.0);
 }
@@ -261,9 +261,8 @@ const SHADER_FXAA: &str = concat!(
     r#"
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  let d = u.src / u.dst;
-  let t = (pos.xy - u.org) * d;
-  return present_fxaa(t, u.src);
+  let t = (pos.xy - u.org) * u.d;
+  return present_fxaa(t, u.src, u.inv.zw);
 }
 "#
 );
@@ -277,9 +276,8 @@ const SHADER_FSR: &str = concat!(
     r#"
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-  let d = u.src / u.dst;
-  let t = (pos.xy - u.org) * d;
-  return present_fsr(t, u.src);
+  let t = (pos.xy - u.org) * u.d;
+  return present_fsr(t, u.src, u.inv.zw);
 }
 "#
 );
@@ -337,7 +335,7 @@ impl Scaler {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("present-scale"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -532,25 +530,33 @@ impl Scaler {
     }
 }
 
-/// The scaler uniform: source extent, destination extent, viewport
-/// origin, and the present filter's mode in the last pair's first
-/// slot, matching the shader's `U`.
+/// The scaler uniform: source extent, source texels a
+/// destination pixel, viewport origin, the present
+/// filter's mode in its pair's first slot, and the seam
+/// scale's and source extent's inverses, matching the
+/// shader's `U`. The reciprocals spell here so the
+/// fragment stage divides by none of them a pixel.
 fn uniform_bytes(
     src: (f32, f32),
     dst: (u32, u32),
     org: (u32, u32),
     filter: vitars_platform::knobs::PresentFilter,
-) -> [u8; 32] {
-    let mut u = [0u8; 32];
+) -> [u8; 48] {
+    let mut u = [0u8; 48];
+    let d = (src.0 / dst.0.max(1) as f32, src.1 / dst.1.max(1) as f32);
     let values = [
         src.0,
         src.1,
-        dst.0 as f32,
-        dst.1 as f32,
+        d.0,
+        d.1,
         org.0 as f32,
         org.1 as f32,
         filter.mode(),
         0.0,
+        1.0 / d.0.max(1e-6),
+        1.0 / d.1.max(1e-6),
+        1.0 / src.0.max(1.0),
+        1.0 / src.1.max(1.0),
     ];
     for (i, v) in values.into_iter().enumerate() {
         u[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
@@ -615,6 +621,13 @@ mod tests {
         let fsr = present_shader(PresentFilter::Fsr);
         assert!(fsr.contains("present_fsr"), "fsr body present");
         assert!(!fsr.contains("present_fxaa"), "fsr carries FXAA");
+        // The seam scale and source extent arrive inverted
+        // in the uniform: no division a panel pixel, and
+        // no division a filter tap.
+        let simple = present_shader(PresentFilter::SharpBilinear);
+        assert!(simple.contains("(t - seam) * u.inv.xy"), "pushed seam scale: {simple}");
+        assert!(!fxaa.contains("q / src"), "fxaa tap division: {fxaa}");
+        assert!(!fsr.contains("q / src"), "fsr tap division: {fsr}");
     }
 
     #[test]
@@ -629,8 +642,15 @@ mod tests {
             let u = uniform_bytes((960.0, 544.0), (1920, 1088), (0, 0), filter);
             let slot = |i: usize| f32::from_le_bytes(u[i * 4..i * 4 + 4].try_into().unwrap());
             assert_eq!([slot(0), slot(1)], [960.0, 544.0], "{filter:?} source");
+            assert_eq!([slot(2), slot(3)], [0.5, 0.5], "{filter:?} texels a pixel");
             assert_eq!(slot(6), mode, "{filter:?} mode slot");
             assert_eq!(slot(7), 0.0, "{filter:?} spare slot stays clear");
+            assert_eq!([slot(8), slot(9)], [2.0, 2.0], "{filter:?} inverse seam scale");
+            assert_eq!(
+                [slot(10), slot(11)],
+                [1.0 / 960.0, 1.0 / 544.0],
+                "{filter:?} inverse source extent"
+            );
         }
     }
 

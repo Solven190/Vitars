@@ -43,13 +43,19 @@ use crate::present_scale::{
 /// its texel coordinate's screen gradient, so a quarter turn or
 /// mirror of the present quad - which exchanges or negates the
 /// derivative components - leaves the footprint, and the picture,
-/// unchanged.
+/// unchanged. That footprint is constant over the quad,
+/// so the record pushes its inverse beside the source
+/// extent's: the default present then spells the seam
+/// with multiplies, and derivatives, lengths and
+/// divisions a panel pixel remain only the fallback for
+/// a scene whose triangles share no one footprint.
 macro_rules! textured_head_wgsl {
     () => {
         "
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
-var<immediate> params: vec4<f32>;
+struct PresentPush { params: vec4<f32>, scale: vec4<f32> }
+var<immediate> push: PresentPush;
 
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
@@ -75,7 +81,7 @@ macro_rules! textured_fragment_wgsl {
         "
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
-    let src = max(params.xy, vec2<f32>(1.0));
+    let src = max(push.params.xy, vec2<f32>(1.0));
     let texel = uv * src;
 "
     };
@@ -89,28 +95,38 @@ const TEXTURED_SIMPLE_WGSL: &str = concat!(
     textured_head_wgsl!(),
     textured_fragment_wgsl!(),
     "
-    let dx = dpdx(texel);
-    let dy = dpdy(texel);
-    let footprint = vec2<f32>(
-        length(vec2<f32>(dx.x, dy.x)),
-        length(vec2<f32>(dx.y, dy.y)),
-    );
-    // Capped at one texel per output pixel: past it (a downscale)
-    // the seam pull would only drag samples onto texel boundaries,
-    // and the cap makes the arithmetic below plain bilinear. The
-    // floor keeps a constant uv (zero footprint) off a division by
-    // zero; it then snaps to the nearest texel centre.
-    let scale = clamp(footprint, vec2<f32>(1e-6), vec2<f32>(1.0));
     // The nearest source-texel seam; within half an output pixel of
     // it the sample slides across the seam linearly (one output
-    // pixel of blend), elsewhere it sits on a texel centre.
-    let seam = floor(texel + vec2<f32>(0.5));
-    let offset = clamp((texel - seam) / scale, vec2<f32>(-0.5), vec2<f32>(0.5));
-    var sample_uv = (seam + offset) / src;
-    if (params.z > 1.5) {
-        sample_uv = (floor(texel) + vec2<f32>(0.5)) / src;
-    } else if (params.z > 0.5) {
+    // pixel of blend), elsewhere it sits on a texel centre. The
+    // pushed scale is the inverse of the footprint capped at one
+    // texel per output pixel: past the cap (a downscale) the seam
+    // pull would only drag samples onto texel boundaries, and the
+    // cap makes the arithmetic plain bilinear.
+    var sample_uv = uv;
+    if (push.params.z > 1.5) {
+        sample_uv = (floor(texel) + vec2<f32>(0.5)) * push.scale.zw;
+    } else if (push.params.z > 0.5) {
         sample_uv = uv;
+    } else if (push.scale.x > 0.0) {
+        let seam = floor(texel + vec2<f32>(0.5));
+        let offset = clamp((texel - seam) * push.scale.xy, vec2<f32>(-0.5), vec2<f32>(0.5));
+        sample_uv = (seam + offset) * push.scale.zw;
+    } else {
+        let seam = floor(texel + vec2<f32>(0.5));
+        // No one footprint spells this scene: the uv
+        // derivatives name it a pixel, as before. The
+        // floor keeps a constant uv (zero footprint) off
+        // a division by zero; it then snaps to the
+        // nearest texel centre.
+        let dx = dpdx(texel);
+        let dy = dpdy(texel);
+        let footprint = vec2<f32>(
+            length(vec2<f32>(dx.x, dy.x)),
+            length(vec2<f32>(dx.y, dy.y)),
+        );
+        let scale = clamp(footprint, vec2<f32>(1e-6), vec2<f32>(1.0));
+        let offset = clamp((texel - seam) / scale, vec2<f32>(-0.5), vec2<f32>(0.5));
+        sample_uv = (seam + offset) * push.scale.zw;
     }
     let c = textureSampleLevel(tex, samp, sample_uv, 0.0);
     return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
@@ -126,7 +142,7 @@ const TEXTURED_FXAA_WGSL: &str = concat!(
     present_fxaa_wgsl!(),
     textured_fragment_wgsl!(),
     "
-    let c = present_fxaa(texel, src);
+    let c = present_fxaa(texel, src, push.scale.zw);
     return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "
@@ -141,7 +157,7 @@ const TEXTURED_FSR_WGSL: &str = concat!(
     present_fsr_wgsl!(),
     textured_fragment_wgsl!(),
     "
-    let c = present_fsr(texel, src);
+    let c = present_fsr(texel, src, push.scale.zw);
     return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "
@@ -1008,6 +1024,9 @@ pub(crate) struct SceneDraw {
     pipeline_layout: vk::PipelineLayout,
     descriptor_set: vk::DescriptorSet,
     vertex_count: u32,
+    /// The vertices as last written, for the seam
+    /// footprint the record pushes.
+    vertices: Vec<SceneVertex>,
     /// Vertex bytes the buffer holds: a retained scene
     /// rewrites up to this many without recreating it.
     vertex_capacity: usize,
@@ -1201,13 +1220,13 @@ fn create_textured_pipeline(
     // SAFETY: module_info and the words it borrows outlive the call.
     res.shader_module = unsafe { d.create_shader_module(&module_info, None) }?;
     let set_layouts = [descriptor_layout];
-    // The fragment stage's source extent and present filter mode,
-    // sixteen bytes every device carries (the push-constant floor
-    // is 128).
+    // The fragment stage's source extent, present filter
+    // mode and seam scale, thirty-two bytes every device
+    // carries (the push-constant floor is 128).
     let push_ranges = [vk::PushConstantRange::default()
         .stage_flags(vk::ShaderStageFlags::FRAGMENT)
         .offset(0)
-        .size(16)];
+        .size(32)];
     let pipeline_layout_info = vk::PipelineLayoutCreateInfo::default()
         .set_layouts(&set_layouts)
         .push_constant_ranges(&push_ranges);
@@ -1449,6 +1468,7 @@ pub(crate) fn create_scene(
         pipeline_layout,
         descriptor_set,
         vertex_count: vertices.len() as u32,
+        vertices: vertices.to_vec(),
         vertex_capacity: packed.len(),
         texture_width,
         texture_height,
@@ -1531,6 +1551,8 @@ impl SceneDraw {
     pub(crate) fn rewrite(&mut self, vertices: &[SceneVertex], texture_rgba: Option<&[u8]>) {
         write_mapped(self.res.vertex_mapped, &pack_vertices(vertices));
         self.vertex_count = vertices.len() as u32;
+        self.vertices.clear();
+        self.vertices.extend_from_slice(vertices);
         if let Some(rgba) = texture_rgba {
             write_mapped(self.res.staging_mapped, rgba);
         }
@@ -1678,7 +1700,11 @@ impl SceneDraw {
                 self.pipeline_layout,
                 vk::ShaderStageFlags::FRAGMENT,
                 0,
-                &present_push(source, filter),
+                &present_push(
+                    source,
+                    filter,
+                    present_inv_scale(&self.vertices, extent, source),
+                ),
             );
             d.cmd_draw(command, self.vertex_count, 1, 0, 0);
             d.cmd_end_render_pass(command);
@@ -1773,21 +1799,95 @@ impl SceneDraw {
     }
 }
 
-/// The present quad's push constant: source extent, the present
-/// filter's mode, and a cleared spare slot, matching the fragment
-/// stage's `params`.
+/// The present quad's push constant: source extent, the
+/// present filter's mode and a cleared spare slot, then
+/// the seam scale's inverse and the source extent's,
+/// matching the fragment stage's `PresentPush`. A zero
+/// inverse scale names the derivative fallback.
 fn present_push(
     source: (u32, u32),
     filter: vitars_platform::knobs::PresentFilter,
-) -> [u8; 16] {
-    let mut push = [0u8; 16];
-    for (i, v) in [source.0 as f32, source.1 as f32, filter.mode(), 0.0]
-        .into_iter()
-        .enumerate()
-    {
+    inv_scale: [f32; 2],
+) -> [u8; 32] {
+    let mut push = [0u8; 32];
+    let values = [
+        source.0 as f32,
+        source.1 as f32,
+        filter.mode(),
+        0.0,
+        inv_scale[0],
+        inv_scale[1],
+        1.0 / source.0.max(1) as f32,
+        1.0 / source.1.max(1) as f32,
+    ];
+    for (i, v) in values.into_iter().enumerate() {
         push[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
     }
     push
+}
+
+/// The inverse seam scale one scene spells whole: the
+/// texel footprint a pixel, per source axis, capped as
+/// the shader's derivative spelling caps it, inverted.
+/// The footprint is constant over an affine triangle, so
+/// a quad's two triangles agree; a scene whose triangles
+/// disagree, or name no area, answers zero and the
+/// shader takes its derivatives instead. Position is
+/// clip space at w=1, as the vertex stage spells it, so
+/// a pixel is the extent's share of the clip span.
+fn present_inv_scale(
+    vertices: &[SceneVertex],
+    extent: vk::Extent2D,
+    source: (u32, u32),
+) -> [f32; 2] {
+    let (width, height) = (f64::from(extent.width), f64::from(extent.height));
+    let (src_w, src_h) = (f64::from(source.0.max(1)), f64::from(source.1.max(1)));
+    let mut footprint: Option<[f64; 2]> = None;
+    for triangle in vertices.chunks_exact(3) {
+        let pixel = |v: &SceneVertex| {
+            [
+                (f64::from(v.position[0]) + 1.0) * 0.5 * width,
+                (f64::from(v.position[1]) + 1.0) * 0.5 * height,
+            ]
+        };
+        let texel = |v: &SceneVertex| [f64::from(v.uv[0]) * src_w, f64::from(v.uv[1]) * src_h];
+        let (p0, p1, p2) = (pixel(&triangle[0]), pixel(&triangle[1]), pixel(&triangle[2]));
+        let (t0, t1, t2) = (texel(&triangle[0]), texel(&triangle[1]), texel(&triangle[2]));
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1]];
+        let det = e1[0] * e2[1] - e1[1] * e2[0];
+        if det == 0.0 || !det.is_finite() {
+            continue;
+        }
+        let f1 = [t1[0] - t0[0], t1[1] - t0[1]];
+        let f2 = [t2[0] - t0[0], t2[1] - t0[1]];
+        // Texel gradient a pixel, per source axis: the
+        // length the shader's derivatives spell.
+        let grad = |axis: usize| {
+            let dx = (f1[axis] * e2[1] - f2[axis] * e1[1]) / det;
+            let dy = (f2[axis] * e1[0] - f1[axis] * e2[0]) / det;
+            dx.hypot(dy)
+        };
+        let here = [grad(0), grad(1)];
+        if !here.iter().all(|v| v.is_finite()) {
+            return [0.0, 0.0];
+        }
+        match footprint {
+            None => footprint = Some(here),
+            Some(held) => {
+                let agrees = held.iter().zip(&here).all(|(held, here)| {
+                    (held - here).abs() <= 1e-6 * held.max(*here).max(1.0)
+                });
+                if !agrees {
+                    return [0.0, 0.0];
+                }
+            }
+        }
+    }
+    match footprint {
+        Some(footprint) => footprint.map(|v| (1.0 / v.clamp(1e-6, 1.0)) as f32),
+        None => [0.0, 0.0],
+    }
 }
 
 /// The offscreen textured scene at a named present filter, so the
@@ -2489,17 +2589,80 @@ mod tests {
             (PresentFilter::Fxaa, 3.0),
             (PresentFilter::Fsr, 4.0),
         ] {
-            let push = present_push((960, 544), filter);
+            let push = present_push((960, 544), filter, [2.0, 4.0]);
             let slot = |i: usize| f32::from_ne_bytes(push[i * 4..i * 4 + 4].try_into().unwrap());
             assert_eq!([slot(0), slot(1)], [960.0, 544.0], "{filter:?} source");
             assert_eq!(slot(2), mode, "{filter:?} mode slot");
             assert_eq!(slot(3), 0.0, "{filter:?} spare slot stays clear");
+            assert_eq!([slot(4), slot(5)], [2.0, 4.0], "{filter:?} inverse seam scale");
+            assert_eq!(
+                [slot(6), slot(7)],
+                [1.0 / 960.0, 1.0 / 544.0],
+                "{filter:?} inverse source extent"
+            );
         }
         // The simple shader the pipeline builds branches on
         // that slot; the heavy variants ignore it.
         let simple = textured_wgsl(PresentFilter::SharpBilinear);
-        assert!(simple.contains("params.z > 1.5"), "nearest branch");
-        assert!(simple.contains("params.z > 0.5"), "bilinear branch");
+        assert!(simple.contains("push.params.z > 1.5"), "nearest branch");
+        assert!(simple.contains("push.params.z > 0.5"), "bilinear branch");
+    }
+
+    /// The pushed inverse scale is the derivative
+    /// footprint inverted: a 2x1 source over 7 pixels
+    /// footprints 2/7 texels a pixel across and 1 down,
+    /// the quarter turn exchanges the axes, and triangles
+    /// spelling two footprints answer the fallback zero.
+    #[test]
+    fn the_present_inv_scale_spells_the_quad_footprint() {
+        let quad = |turned: bool| {
+            [
+                (-1.0, -1.0, 0.0, 0.0),
+                (1.0, -1.0, 1.0, 0.0),
+                (-1.0, 1.0, 0.0, 1.0),
+                (1.0, -1.0, 1.0, 0.0),
+                (1.0, 1.0, 1.0, 1.0),
+                (-1.0, 1.0, 0.0, 1.0),
+            ]
+            .map(|(x, y, u, v)| SceneVertex {
+                position: [x, y, 0.5],
+                uv: if turned { [v, u] } else { [u, v] },
+            })
+        };
+        let extent = vk::Extent2D { width: 7, height: 1 };
+        let inv = present_inv_scale(&quad(false), extent, (2, 1));
+        assert!((inv[0] - 3.5).abs() < 1e-6, "across: {inv:?}");
+        assert!((inv[1] - 1.0).abs() < 1e-6, "down capped: {inv:?}");
+        let turned_extent = vk::Extent2D { width: 1, height: 7 };
+        let inv = present_inv_scale(&quad(true), turned_extent, (2, 1));
+        assert!((inv[0] - 3.5).abs() < 1e-6, "turned across: {inv:?}");
+        assert!((inv[1] - 1.0).abs() < 1e-6, "turned down: {inv:?}");
+        let mut mixed = quad(false).to_vec();
+        mixed[5].uv = [0.0, 0.5];
+        assert_eq!(
+            present_inv_scale(&mixed, extent, (2, 1)),
+            [0.0, 0.0],
+            "two footprints fall back to derivatives"
+        );
+    }
+
+    /// The sharp seam's footprint is constant over the
+    /// present quad, so the pushed inverse scale spells
+    /// it: derivatives, two lengths and two divisions a
+    /// panel pixel are the fallback for a scene whose
+    /// triangles share no one footprint, not the default
+    /// present's per-pixel work.
+    #[test]
+    fn the_simple_present_spells_the_pushed_seam_scale() {
+        let simple = textured_wgsl(vitars_platform::knobs::PresentFilter::SharpBilinear);
+        assert!(
+            simple.contains("(texel - seam) * push.scale.xy"),
+            "pushed inverse scale: {simple}"
+        );
+        assert!(
+            simple.contains("* push.scale.zw"),
+            "pushed inverse source extent: {simple}"
+        );
     }
 
     /// Each present filter on the host device (lavapipe on the work
