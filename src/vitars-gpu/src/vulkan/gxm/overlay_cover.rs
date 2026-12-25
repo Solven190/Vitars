@@ -31,7 +31,7 @@ impl SurfaceGeometry {
             surface,
             kind,
             guest_bpp,
-            pitch: surface.stride_px.max(surface.width) as u128 * guest_bpp as u128,
+            pitch: surface_pitch_px(&surface) as u128 * guest_bpp as u128,
             tight: surface.width as u128 * guest_bpp as u128,
         })
     }
@@ -169,7 +169,7 @@ pub(super) fn tight_intervals(
         None => {
             let bpp = guest_bytes_per_pixel(surface.format).unwrap_or(4) as u128;
             (
-                surface.stride_px.max(surface.width) as u128 * bpp,
+                surface_pitch_px(surface) as u128 * bpp,
                 surface.width as u128 * bpp,
             )
         }
@@ -327,7 +327,7 @@ pub(super) fn surface_tight_intersects_descriptor(
         None => {
             let bpp = guest_bytes_per_pixel(surface.format).unwrap_or(4) as u128;
             (
-                surface.stride_px.max(surface.width) as u128 * bpp,
+                surface_pitch_px(surface) as u128 * bpp,
                 surface.width as u128 * bpp,
             )
         }

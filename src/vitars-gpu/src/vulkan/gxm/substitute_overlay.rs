@@ -62,7 +62,7 @@ pub(super) fn substitute_overlay(
             let bpp = crate::gpu_state::gxm_color_bytes_per_pixel(surface.format)
                 .unwrap_or(4) as u64;
             let pitch =
-                u64::from(surface.stride_px.max(surface.width)).saturating_mul(bpp);
+                u64::from(surface_pitch_px(&surface)).saturating_mul(bpp);
             ranges_overlap(
                 tex.data_addr,
                 tight_span,

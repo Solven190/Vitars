@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use super::{ColourRef, TargetSurface, encode_is_identity, surface_kind};
+use super::{ColourRef, TargetSurface, encode_is_identity, surface_kind, surface_pitch_px};
 
 use vitars_shader::module::{
     MemWindow, mem_window_bind_bytes, mem_window_per_draw, mem_window_placements,
@@ -367,7 +367,7 @@ pub(super) fn window_fill_copies(
     if bpp != kind.bytes_per_texel() as u64 || u64::from(window.0) % bpp != 0 {
         return None;
     }
-    let pitch_px = surface.stride_px.max(surface.width);
+    let pitch_px = surface_pitch_px(surface);
     let pitch = u64::from(pitch_px) * bpp;
     let tight = u64::from(surface.width) * bpp;
     let (lo, hi) = (

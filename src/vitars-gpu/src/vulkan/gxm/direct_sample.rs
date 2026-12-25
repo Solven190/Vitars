@@ -9,7 +9,7 @@ use super::target_encode::{
     decode_is_identity, encode_is_identity, raw_payload_is_identity,
 };
 use super::target_spelling::{
-    TargetSurface, descriptor_supported, guest_bytes_per_pixel, selector, surface_kind,
+    TargetSurface, descriptor_supported, guest_bytes_per_pixel, selector, surface_kind, surface_pitch_px,
 };
 use crate::gxm::{float_guest_chain_present, mips_for_texture};
 
@@ -89,7 +89,7 @@ pub(super) fn direct_sample(texture: &GxmTexture, surface: &TargetSurface) -> bo
         && !float_guest_chain_present(texture)
         && guest_bytes_per_pixel(surface.format).is_some_and(|bpp| {
             texture.row_bytes as u64
-                == surface.stride_px.max(surface.width) as u64 * bpp as u64
+                == surface_pitch_px(surface) as u64 * bpp as u64
         })
 }
 

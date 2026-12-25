@@ -228,7 +228,7 @@ fn byte_space_parts(
             index,
             width: surface.width,
             guest_bpp: geometry.guest_bpp as u32,
-            pitch_px: surface.stride_px.max(surface.width),
+            pitch_px: surface_pitch_px(surface),
             rows: u32::try_from(rows).ok()?,
             shift,
             encode,

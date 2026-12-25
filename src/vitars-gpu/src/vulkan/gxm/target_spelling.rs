@@ -45,6 +45,12 @@ pub(super) fn surface_kind(surface: &TargetSurface) -> ColourKind {
     ColourKind::of(&surface_target(surface))
 }
 
+/// A surface's guest row pitch in pixels: its stride,
+/// or its width where the stride names less than a row.
+pub(super) fn surface_pitch_px(surface: &TargetSurface) -> u32 {
+    surface.stride_px.max(surface.width)
+}
+
 /// Guest bytes a pixel of a colour format, or `None` for a
 /// base with no established layout. The same table
 /// `gxm_color_bytes_per_pixel` prices surfaces by; a test

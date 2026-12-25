@@ -138,7 +138,7 @@ fn convert_spec_inner(
     // and every row lands inside the surface's tight row
     // it names, so this surface alone tight-covers the
     // descriptor whole.
-    let pitch = surface.stride_px.max(surface.width) as u128 * bpp;
+    let pitch = surface_pitch_px(surface) as u128 * bpp;
     let offset = texture.data_addr.checked_sub(surface.addr)? as u128;
     if pitch == 0 || !offset.is_multiple_of(bpp) {
         return None;
@@ -157,7 +157,7 @@ fn convert_spec_inner(
     // inside the surface span plus one pitch row. A
     // self-window is a rectangle judgement, so the
     // window spelling never takes this arm.
-    let stride_px = surface.stride_px.max(surface.width) as u128;
+    let stride_px = surface_pitch_px(surface) as u128;
     let row_texels = texture.row_bytes as u128 / bpp;
     let last_texel =
         offset / bpp + (texture.height as u128 - 1) * row_texels + texture.width as u128;
