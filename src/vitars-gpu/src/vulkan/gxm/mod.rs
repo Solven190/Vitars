@@ -478,6 +478,7 @@ mod live_state;
 mod mem_window;
 mod mixed_patch;
 mod msaa_raw;
+mod pass_cache;
 mod pipeline_cache;
 mod pipeline_key;
 mod plane_geometry;
@@ -504,7 +505,7 @@ mod vertex_pack;
 
 pub use chain_pending::{ChainSubmission, PendingChain};
 #[cfg(test)]
-use chain_draw::pass_attachments;
+use pass_cache::pass_attachments;
 use chain_pending::*;
 use chain_shape::*;
 use chain_substitute::*;
