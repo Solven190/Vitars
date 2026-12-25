@@ -119,77 +119,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
             }
         };
     }
-    // The same verdict with the bind it pushes, held a
-    // binding set a scene: the standing and retained
-    // surfaces do not change during the scan (only CPU
-    // bytes fill in, which the first judgement already
-    // materialised), so identity (Arc, stage, slot)
-    // names the verdict exactly, failures included -
-    // the convert and overlay memos below hold successes
-    // alone, so a spelling neither answers was re-judged
-    // a draw. The self-window verdict varies by draw and
-    // stands outside this memo, judged before it a
-    // binding; a refusal returns whole and is never held.
-    #[derive(Clone)]
-    enum MemoAction {
-        Direct(SampleBind, bool),
-        Cpu(Texels, bool),
-        Leave(bool),
-    }
-    let mut action_memo: vitars_platform::fasthash::FxHashMap<(usize, bool, usize), MemoAction> =
-        vitars_platform::fasthash::FxHashMap::default();
-    let mut action_pins: Vec<Arc<[GxpTex]>> = Vec::new();
-    // One reconstruction per descriptor spelling a scene:
-    // a lighting pass binding the same G-buffer surface in
-    // many draws shares the one Texels handle, so neither
-    // the per-texel reconstruction nor the texture cache's
-    // byte compare repeats per binding. The standing and
-    // retained surfaces do not change during this scan, so
-    // the descriptor fields alone key the result; the tag
-    // separates a live overlay from a retained one.
-    type OverlayKey = [u64; 12];
-    let mut overlay_memo: vitars_platform::fasthash::FxHashMap<OverlayKey, Texels> =
-        vitars_platform::fasthash::FxHashMap::default();
-    // Plane guest bytes crossed for this scene's mixed
-    // reconstructions, by writer: only the ranges each
-    // plan injects cross, and a later binding injecting
-    // the same writer crosses only what the cache does
-    // not already hold.
-    let mut plane_cache: Vec<(PlaneWriter, PlaneBytes)> = Vec::new();
-    // Conversions memoise the same way: one spelling a
-    // scene converts once however many draws bind it, and
-    // planning dedupes the converted image by its sources.
-    let mut convert_memo: vitars_platform::fasthash::FxHashMap<OverlayKey, SampleBind> =
-        vitars_platform::fasthash::FxHashMap::default();
-    let overlay_key = |retained: bool, tex: &GxmTexture| -> OverlayKey {
-        [
-            retained as u64,
-            tex.data_addr as u64,
-            tex.width as u64,
-            tex.height as u64,
-            tex.row_bytes as u64,
-            tex.base_format as u64,
-            tex.swizzle as u64,
-            tex.faces as u64,
-            tex.levels as u64,
-            tex.gamma as u64
-                | (tex.guest_bytes_unwritten as u64) << 1
-                | (tex.compressed.is_some() as u64) << 2
-                | (tex.planar_yuv.is_some() as u64) << 3
-                | (tex.raw.is_some() as u64) << 4
-                | (raw_payload_is_identity(tex) as u64) << 5
-                | (tex.mip_filter as u64) << 6,
-            tex.texel as u64,
-            // The guest chain below level 0, by shape:
-            // a spelling carrying one keeps the CPU
-            // reconstruction where the same spelling
-            // without it converts and generates, so the
-            // memo must not serve either verdict for both.
-            tex.guest_mips
-                .as_ref()
-                .map_or(0, |mips| ((mips.levels as u64) << 32) | mips.bytes as u64),
-        ]
-    };
+    let mut memo = SubstituteMemo::default();
     // Standing surfaces and their GPU images, collected
     // once: neither changes during the scan (only a slot's
     // materialised CPU bytes fill in), so rebuilding these
@@ -247,7 +177,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     vertex,
                     binding_index,
                 );
-                match action_memo.get(&action_key) {
+                match memo.action.get(&action_key) {
                     Some(MemoAction::Direct(bind, claimed_flag)) => {
                         count_claimed!(*claimed_flag, false);
                         direct.push((draw_index, vertex, bound.unit as u32, bind.clone()));
@@ -276,7 +206,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         actions.push((draw_index, vertex, binding_index, SubstituteAction::Leave));
                         continue;
                     }
-                    None => action_pins.push(bound_textures.clone()),
+                    None => memo.pins.push(bound_textures.clone()),
                 }
                 let (plane_shaped, range, claiming, at_live_base, depth_exact) =
                     substitute_claim_shape(
@@ -294,18 +224,10 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 // verdict, and a lighting pass binding one
                 // descriptor in many draws pays the mixed
                 // judgement once.
-                if let Some((bytes, claimed_flag)) = overlay_memo
-                    .get(&overlay_key(false, tex))
-                    .map(|bytes| (bytes, true))
-                    .or_else(|| {
-                        overlay_memo
-                            .get(&overlay_key(true, tex))
-                            .map(|bytes| (bytes, false))
-                    })
-                {
+                if let Some((bytes, claimed_flag)) = memo.overlay(tex) {
                     count_claimed!(claimed_flag, true);
                     clone_needed = true;
-                    action_memo.insert(
+                    memo.action.insert(
                         action_key,
                         MemoAction::Cpu(bytes.clone(), claimed_flag),
                     );
@@ -314,7 +236,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         draw_index,
                         vertex,
                         binding_index,
-                        SubstituteAction::Cpu(bytes.clone()),
+                        SubstituteAction::Cpu(bytes),
                     ));
                     continue;
                 }
@@ -331,7 +253,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     && let Some(gpu) = direct_at
                 {
                     count_claimed!(true, true);
-                    action_memo.insert(
+                    memo.action.insert(
                         action_key,
                         MemoAction::Direct(SampleBind::Direct(gpu), true),
                     );
@@ -354,21 +276,14 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                 // change during the scan, so an identical
                 // descriptor crosses the same plane bytes.
                 if (!plane_shaped || at_live_base)
-                    && let Some((bind, claimed_flag)) = convert_memo
-                        .get(&overlay_key(false, tex))
-                        .map(|bind| (bind, true))
-                        .or_else(|| {
-                            convert_memo
-                                .get(&overlay_key(true, tex))
-                                .map(|bind| (bind, false))
-                        })
+                    && let Some((bind, claimed_flag)) = memo.convert(tex)
                 {
                     count_claimed!(claimed_flag, true);
-                    action_memo.insert(
+                    memo.action.insert(
                         action_key,
                         MemoAction::Direct(bind.clone(), claimed_flag),
                     );
-                    direct.push((draw_index, vertex, bound.unit as u32, bind.clone()));
+                    direct.push((draw_index, vertex, bound.unit as u32, bind));
                     actions.push((draw_index, vertex, binding_index, SubstituteAction::Direct));
                     continue;
                 }
@@ -415,9 +330,9 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     };
                     if let Some(convert) = convert {
                         let bind = SampleBind::Convert(convert);
-                        convert_memo.insert(overlay_key(false, tex), bind.clone());
+                        memo.insert_convert(false, tex, bind.clone());
                         count_claimed!(true, true);
-                        action_memo.insert(
+                        memo.action.insert(
                             action_key,
                             MemoAction::Direct(bind.clone(), true),
                         );
@@ -439,7 +354,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     support,
                     materialize,
                     plane_bytes,
-                    &mut plane_cache,
+                    &mut memo.plane_cache,
                     &mut claimed,
                 )?;
                 let unanswered_claim = substitute_unanswered_claim(
@@ -463,7 +378,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                         final_claimed = true;
                         claimed.split.cpu_distinct += 1;
                         let bytes = Texels::ready(bytes);
-                        overlay_memo.insert(overlay_key(false, tex), bytes.clone());
+                        memo.insert_overlay(false, tex, bytes.clone());
                         SubstituteAction::Cpu(bytes)
                     }
                     // A descriptor crossing an earlier plane
@@ -563,9 +478,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                             encode_ready,
                             materialize,
                             &mut claimed,
-                            &mut convert_memo,
-                            &mut overlay_memo,
-                            &overlay_key,
+                            &mut memo,
                             &mut direct,
                             draw_index,
                             vertex,
@@ -577,7 +490,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     None => SubstituteAction::Leave,
                 };
                 count_claimed!(final_claimed, true);
-                action_memo.insert(
+                memo.action.insert(
                     action_key,
                     match &action {
                         SubstituteAction::Direct => MemoAction::Direct(

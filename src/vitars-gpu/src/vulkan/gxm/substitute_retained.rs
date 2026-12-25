@@ -23,9 +23,7 @@ pub(super) fn substitute_retained(
     encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
     materialize: &dyn Fn(&[ColourRef]) -> Result<Vec<Arc<[u8]>>, VulkanError>,
     claimed: &mut ClaimedStats,
-    convert_memo: &mut vitars_platform::fasthash::FxHashMap<[u64; 12], SampleBind>,
-    overlay_memo: &mut vitars_platform::fasthash::FxHashMap<[u64; 12], Texels>,
-    overlay_key: &dyn Fn(bool, &GxmTexture) -> [u64; 12],
+    memo: &mut SubstituteMemo,
     direct: &mut DirectBinds,
     draw_index: usize,
     vertex: bool,
@@ -116,7 +114,7 @@ pub(super) fn substitute_retained(
                 encode_ready,
             ) {
                 let bind = SampleBind::Convert(convert);
-                convert_memo.insert(overlay_key(true, tex), bind.clone());
+                memo.insert_convert(true, tex, bind.clone());
                 final_bind = Some(bind.clone());
                 direct.push((draw_index, vertex, unit, bind));
                 SubstituteAction::Direct
@@ -198,7 +196,7 @@ pub(super) fn substitute_retained(
                     Some(bytes) => {
                         claimed.split.cpu_distinct += 1;
                         let bytes = Texels::ready(bytes);
-                        overlay_memo.insert(overlay_key(true, tex), bytes.clone());
+                        memo.insert_overlay(true, tex, bytes.clone());
                         SubstituteAction::Cpu(bytes)
                     }
                     None if plane_shaped
