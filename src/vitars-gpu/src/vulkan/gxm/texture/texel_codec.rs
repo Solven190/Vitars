@@ -1190,6 +1190,186 @@ mod tests {
         }
     }
 
+    /// The wide bases past the S8 and packed-float
+    /// spellings - F16, S16, F32, S32 and S5S5U6 in
+    /// their lane counts - widen to half bit for bit as
+    /// the shared float decoder rounded to half does:
+    /// every 16-bit lane value, every S5S5U6 word,
+    /// structured F32 exponents and mantissa boundaries,
+    /// S32 values at every half midpoint and a
+    /// deterministic sweep, at every selector shape and
+    /// short guest included.
+    #[test]
+    fn wide_half_widening_matches_float_decode() {
+        let want = |base_format: u32, sel: u32, guest: &[u8]| {
+            vitars_platform::gpu::decode_wide_texel(base_format, sel, guest)
+                .expect("wide base")
+                .map(vitars_platform::gpu::f32_to_half)
+        };
+        for base_format in [0x0b, 0x0a, 0x11, 0x10, 0x1d] {
+            let size = descriptor_bytes(base_format).expect("sized");
+            for sel in [0, 1, 2, 3] {
+                for raw in 0..=u16::MAX {
+                    let lanes = [raw, raw ^ 0xa5a5, !raw, raw.rotate_left(7)];
+                    let guest: Vec<u8> =
+                        lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect();
+                    assert_eq!(
+                        decode_wide_descriptor_texel(base_format, sel, &guest[..size]),
+                        want(base_format, sel, &guest[..size]),
+                        "base {base_format:#04x} sel {sel} raw {raw:#06x}"
+                    );
+                }
+            }
+        }
+        for sel in [0, 1, 2] {
+            for word in 0..=u16::MAX {
+                let guest = word.to_le_bytes();
+                assert_eq!(
+                    decode_wide_descriptor_texel(0x06, sel, &guest),
+                    want(0x06, sel, &guest),
+                    "s5 sel {sel} word {word:#06x}"
+                );
+            }
+        }
+        for base_format in [0x12, 0x13] {
+            for sel in 0..=7 {
+                for sign in [0, 0x8000_0000] {
+                    for exp in 0..=255u32 {
+                        for mant in [0, 1, 0xfff, 0x1000, 0x1fff, 0x400000, 0x7fffff] {
+                            let guest = (sign | (exp << 23) | mant).to_le_bytes();
+                            assert_eq!(
+                                decode_wide_descriptor_texel(base_format, sel, &guest),
+                                want(base_format, sel, &guest),
+                                "base {base_format:#04x} sel {sel} guest {guest:02x?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mut s32_values: Vec<i64> = vec![0, 1, -1, 63, 64, 65, -64, i64::from(i32::MAX)];
+        for k in 0..31 {
+            for d in [-2, -1, 0, 1, 2] {
+                s32_values.push((1i64 << k) + d);
+            }
+        }
+        for half in 0..0x3c00u16 {
+            let mid = (f64::from(vitars_platform::gpu::half_to_f32(half))
+                + f64::from(vitars_platform::gpu::half_to_f32(half + 1)))
+                / 2.0;
+            let at = (mid * f64::from(i32::MAX)) as i64;
+            for d in -2..=2 {
+                s32_values.push(at + d);
+            }
+        }
+        let mut state = 0x2545_f491u32;
+        for _ in 0..50_000 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            s32_values.push(i64::from(state as i32));
+        }
+        for sel in [0, 3, 6] {
+            for value in &s32_values {
+                for signed in [*value, -*value] {
+                    let guest = (signed as i32).to_le_bytes();
+                    assert_eq!(
+                        decode_wide_descriptor_texel(0x18, sel, &guest),
+                        want(0x18, sel, &guest),
+                        "s32 sel {sel} value {signed}"
+                    );
+                }
+            }
+        }
+        for base_format in [0x0b, 0x0a, 0x11, 0x10, 0x12, 0x13, 0x18, 0x06, 0x1d] {
+            let size = descriptor_bytes(base_format).expect("sized");
+            for sel in 0..=7 {
+                for len in 0..size {
+                    let guest = [0xffu8, 0x7f, 0xc0, 0x01, 0x80, 0x3c, 0xa5, 0x5a];
+                    assert_eq!(
+                        decode_wide_descriptor_texel(base_format, sel, &guest[..len]),
+                        want(base_format, sel, &guest[..len]),
+                        "base {base_format:#04x} sel {sel} len {len}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Synthetic bench: the wide bases past the S8 and
+    /// packed-float spellings decoded to half texels at
+    /// the overlay reconstruction shapes, the float
+    /// decode a texel against the descriptor decode,
+    /// median a round. Ignored: run explicitly, in the
+    /// profile named.
+    #[test]
+    #[ignore = "bench: run explicitly with --ignored"]
+    fn bench_wide_half_decode_shapes() {
+        for (width, height) in [(720usize, 408usize), (960, 544), (360, 204), (64, 64)] {
+            let count = width * height;
+            for base_format in [0x1d, 0x11, 0x06, 0x18] {
+                let size = descriptor_bytes(base_format).expect("sized");
+                let guest: Vec<u8> = (0..count * size)
+                    .map(|i| {
+                        let x = (i as u32).wrapping_mul(2_654_435_761) >> 8;
+                        (x >> ((i % 4) * 8)) as u8
+                    })
+                    .collect();
+                let bench = |name: &str, mut run: Box<dyn FnMut() -> u64>| {
+                    for _ in 0..3 {
+                        std::hint::black_box(run());
+                    }
+                    let mut times = Vec::new();
+                    for _ in 0..31 {
+                        let started = std::time::Instant::now();
+                        std::hint::black_box(run());
+                        times.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    times.sort_by(f64::total_cmp);
+                    eprintln!(
+                        "bench wide half {width}x{height} base {base_format:#04x} {name}: median {:.3}ms",
+                        times[15]
+                    );
+                };
+                let float_guest = guest.clone();
+                bench(
+                    "decode f32",
+                    Box::new(move || {
+                        float_guest
+                            .chunks_exact(size)
+                            .map(|texel| {
+                                vitars_platform::gpu::decode_wide_texel(
+                                    base_format,
+                                    0,
+                                    texel,
+                                )
+                                .unwrap_or([0.0; 4])
+                                .map(vitars_platform::gpu::f32_to_half)
+                                .iter()
+                                .map(|lane| u64::from(*lane))
+                                .sum::<u64>()
+                            })
+                            .sum()
+                    }),
+                );
+                bench(
+                    "decode half",
+                    Box::new(move || {
+                        guest
+                            .chunks_exact(size)
+                            .map(|texel| {
+                                decode_wide_descriptor_texel(base_format, 0, texel)
+                                    .iter()
+                                    .map(|lane| u64::from(*lane))
+                                    .sum::<u64>()
+                            })
+                            .sum()
+                    }),
+                );
+            }
+        }
+    }
+
     /// Synthetic bench: the logged 1440x408 S8S8S8S8
     /// shape decoded to half texels, the float decode
     /// a texel against the table rows, median a round.
