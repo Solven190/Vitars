@@ -465,6 +465,7 @@ mod chain_shape;
 mod chain_start;
 mod chain_substitute;
 mod colour_convert;
+mod convert_plan;
 mod depth_plan;
 mod depth_readback;
 mod depth_store;
@@ -521,6 +522,7 @@ use chain_substitute::*;
 use colour_convert::{
     colour_convert_pipeline, convert_format, guest_decode_format, guest_decode_pipeline,
 };
+use convert_plan::*;
 #[cfg(test)]
 use colour_convert::{colour_convert_wgsl, guest_decode_wgsl};
 use depth_plan::depth_sampleable;
