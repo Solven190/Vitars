@@ -84,6 +84,39 @@ fn plane_reader(addr: u32, base: u32, selector: u32, row: u32) -> RenderScene {
     reader
 }
 
+/// The synth target a depth-only pass plans through:
+/// the dummy spelling whole, and no synth where a
+/// colour target stands, no depth surface is named, or
+/// no extent inside the cap is stated. An empty scene
+/// draws nothing, as an all-skipped one does.
+#[test]
+fn depth_only_synth_target_spelling() {
+    assert_eq!(
+        depth_only_target(&depth_only(vec![], 0)),
+        Some(RttTarget {
+            data_addr: 0,
+            width: 8,
+            height: 4,
+            format: 0,
+            gamma: false,
+            msaa_downscale: false,
+            multisample: 0,
+            stride_px: 8,
+        })
+    );
+    assert_eq!(depth_only_target(&scene(vec![])), None);
+    let mut extentless = depth_only(vec![], 0);
+    extentless.depth_extent = None;
+    assert_eq!(depth_only_target(&extentless), None);
+    let mut unnamed = depth_only(vec![], 0);
+    unnamed.depth_addr = 0;
+    assert_eq!(depth_only_target(&unnamed), None);
+    let mut past_cap = depth_only(vec![], 0);
+    past_cap.depth_extent = Some((vitars_platform::gpu::MAX_SURFACE_EXTENT + 1, 4));
+    assert_eq!(depth_only_target(&past_cap), None);
+    assert!(!scene_draws_anything(&scene(vec![]), 8, 4));
+}
+
 /// A depth-only effective pass draws on direct Vulkan:
 /// its near strip occludes a later pass that loads the
 /// stored depth, and a later pass sampling the plane

@@ -171,6 +171,27 @@ pub(super) fn depth_only_extent(scene: &RenderScene) -> Option<(u32, u32)> {
         .then_some((width, height))
 }
 
+/// The extent-only target a depth-only pass plans
+/// through, where [`depth_only_extent`] spells one: no
+/// colour surface stands behind it, so the address,
+/// format and multisample mode are the dummy spelling
+/// planning arithmetic alone reads, the stride is the
+/// extent's own width, and the render pass created for
+/// it carries no colour attachment.
+pub(super) fn depth_only_target(scene: &RenderScene) -> Option<RttTarget> {
+    let (width, height) = depth_only_extent(scene)?;
+    Some(RttTarget {
+        data_addr: 0,
+        width,
+        height,
+        format: 0,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: width,
+    })
+}
+
 /// [`ChainPass`] for one scene, given whether a later pass
 /// samples its depth or stencil plane exactly and whether
 /// a later pass reads its colour surface.

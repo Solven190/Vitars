@@ -30,24 +30,14 @@ impl GxmSceneRenderer {
         // kind spells planning arithmetic alone, and the
         // render pass created below carries no colour
         // attachment for it.
-        let depth_only = depth_only_extent(scene);
-        let synth;
+        // The synth target and its spelling live in
+        // pass_shape, beside the extent it stands for.
+        let synth = depth_only_target(scene);
+        let depth_only = synth.is_some();
         let target = match scene.target.as_ref() {
             Some(target) => target,
-            None => match depth_only {
-                Some((width, height)) => {
-                    synth = RttTarget {
-                        data_addr: 0,
-                        width,
-                        height,
-                        format: 0,
-                        gamma: false,
-                        msaa_downscale: false,
-                        multisample: 0,
-                        stride_px: width,
-                    };
-                    &synth
-                }
+            None => match &synth {
+                Some(synth) => synth,
                 None => return refuse(IneligibleReason::NoTarget),
             },
         };
@@ -72,7 +62,7 @@ impl GxmSceneRenderer {
         // a shader pair is present.
         let skipped =
             |draw: &GxmDraw| !draw_rasterises_in(draw, target.width, target.height);
-        let draws_anything = !scene.draws.iter().all(&skipped);
+        let draws_anything = scene_draws_anything(scene, target.width, target.height);
         // The colour kind, derived once for every gate
         // and attachment below that names it.
         let colour = ColourKind::of(target);
@@ -80,7 +70,7 @@ impl GxmSceneRenderer {
         // that decides it. The gate's assembly and its
         // tests live in scene_gates.
         let sample_count_gate =
-            SampleCountGate::assemble(draws_anything, depth_only.is_some(), colour);
+            SampleCountGate::assemble(draws_anything, depth_only, colour);
         let samples = match sample_count_gate.verdict(diagnostic_knob_set, || {
             target_sample_count(
                 target.multisample,
@@ -104,12 +94,11 @@ impl GxmSceneRenderer {
         // A raw multisample surface's stored grid is an
         // image extent of its own: past the surface cap or
         // the device's, the scene refuses by name.
-        let raw = draws_anything && raw_msaa(target);
-        let (stored_width, stored_height) = if raw {
-            stored_extent(target)
-        } else {
-            (target.width, target.height)
-        };
+        // The raw stored facts and their tests live in
+        // msaa_raw, beside the stored extent they spell.
+        let stored = RawStored::assemble(target, draws_anything);
+        let raw = stored.raw;
+        let (stored_width, stored_height) = (stored.width, stored.height);
         if scene_limits.stored_extent_refuses(stored_width, stored_height) {
             return refuse_detail(
                 IneligibleReason::TargetMsaa,
@@ -157,7 +146,7 @@ impl GxmSceneRenderer {
         // the attachment format must sample; the gate's
         // facts and their tests live in scene_gates.
         let self_window_possible = SelfWindowGate {
-            depth_only: depth_only.is_some(),
+            depth_only,
             samples,
         }
         .allows(|| {
@@ -228,7 +217,7 @@ impl GxmSceneRenderer {
                 ),
             );
         }
-        if depth_only.is_none() && !colour_features.contains(colour_required) {
+        if !depth_only && !colour_features.contains(colour_required) {
             return refuse(IneligibleReason::ResourceLimit);
         }
         // The depth hand-off this scene asks for,
@@ -320,7 +309,7 @@ impl GxmSceneRenderer {
         // and pixels. The gate's facts and their tests
         // live in scene_gates.
         let depth_unused = DepthUnusedGate {
-            depth_only: depth_only.is_some(),
+            depth_only,
             stencil_needed,
             depth_load: intent.load.is_some(),
             depth_store: intent.store.is_some(),
@@ -347,7 +336,7 @@ impl GxmSceneRenderer {
         // input attachment where the gate allows it. The
         // gate's facts and their tests live in scene_gates.
         let dest_input = DestInputGate {
-            depth_only: depth_only.is_some(),
+            depth_only,
             samples,
             raw_colour: colour == ColourKind::Raw64,
             per_stage_input_attachments: limits.max_per_stage_descriptor_input_attachments,
@@ -376,7 +365,7 @@ impl GxmSceneRenderer {
         // in scene_gates.
         let scale_gate = ScaleGate::assemble(
             ScaleGateFacts {
-                depth_only: depth_only.is_some(),
+                depth_only,
                 requested_scale: pass_intent.scale,
                 draws_anything,
                 samples,
@@ -431,7 +420,7 @@ impl GxmSceneRenderer {
             false,
             false,
             dest_input,
-            depth_only.is_some(),
+            depth_only,
             depth_unused,
             true,
         )?;
@@ -440,7 +429,7 @@ impl GxmSceneRenderer {
         // itself where the gate allows it. The gate's
         // facts and their tests live in scene_gates.
         let adopt_colour = AdoptColourGate {
-            depth_only: depth_only.is_some(),
+            depth_only,
             requested: pass_intent.adopt_colour,
             scale,
             self_window: self_window_possible,
@@ -481,7 +470,7 @@ impl GxmSceneRenderer {
         // in planned, beside the scene they spell.
         let mut planned = PlannedScene::assemble(
             SceneAssembly {
-                depth_only: depth_only.is_some(),
+                depth_only,
                 depth_unused,
                 guest_width: target.width,
                 guest_height: target.height,

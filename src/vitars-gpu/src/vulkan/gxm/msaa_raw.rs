@@ -77,6 +77,32 @@ pub(super) fn stored_extent(target: &RttTarget) -> (u32, u32) {
     }
 }
 
+/// A scene's raw stored facts as planning holds them:
+/// whether the pass is raw at all - a scene whose draws
+/// all skip is exactly its clear, so its stored grid is
+/// never written and the pass is not raw whatever the
+/// target stores - and the stored extent the pass
+/// plans at, the sample grid where raw, the raster
+/// extent otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RawStored {
+    pub(super) raw: bool,
+    pub(super) width: u32,
+    pub(super) height: u32,
+}
+
+impl RawStored {
+    pub(super) fn assemble(target: &RttTarget, draws_anything: bool) -> Self {
+        let raw = draws_anything && raw_msaa(target);
+        let (width, height) = if raw {
+            stored_extent(target)
+        } else {
+            (target.width, target.height)
+        };
+        Self { raw, width, height }
+    }
+}
+
 /// The sample count a scene rasterises at: one for a
 /// raw64 surface, the anti-aliasing setting's decision
 /// otherwise, one where the guest mode is unknown and

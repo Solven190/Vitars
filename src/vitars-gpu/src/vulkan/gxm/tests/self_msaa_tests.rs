@@ -90,6 +90,30 @@ fn raw_msaa_stored_extent_and_sample_order() {
     assert!(!raw_msaa(&target(2, true)));
     assert_eq!(stored_extent(&target(2, true)), (360, 204));
     assert_eq!(stored_extent(&target(0, false)), (360, 204));
+    // The planned raw stored facts: the grid only where
+    // the scene draws into a raw target; an all-skipped
+    // scene is its clear at the raster extent, as a
+    // downscale or single-sample target always is.
+    assert_eq!(
+        RawStored::assemble(&target(2, false), true),
+        RawStored { raw: true, width: 720, height: 408 }
+    );
+    assert_eq!(
+        RawStored::assemble(&target(1, false), true),
+        RawStored { raw: true, width: 720, height: 204 }
+    );
+    assert_eq!(
+        RawStored::assemble(&target(2, false), false),
+        RawStored { raw: false, width: 360, height: 204 }
+    );
+    assert_eq!(
+        RawStored::assemble(&target(2, true), true),
+        RawStored { raw: false, width: 360, height: 204 }
+    );
+    assert_eq!(
+        RawStored::assemble(&target(0, false), true),
+        RawStored { raw: false, width: 360, height: 204 }
+    );
     assert_eq!(retained_key(&target(2, false)).1, 720);
     assert_eq!(retained_key(&target(2, false)).2, 408);
     assert_ne!(
