@@ -509,17 +509,22 @@ impl Presentation {
                 "presentation frame could not recover; reopen it",
             ));
         }
+        // The filter Settings names, read once: it keys the
+        // pipeline variant and rides the push constant, so
+        // the two cannot disagree mid-present.
+        let filter = vitars_platform::knobs::present_filter();
         let cache_hit = self
             .scene_pipeline
             .as_ref()
-            .is_some_and(|cache| cache.matches(extent, render_pass));
+            .is_some_and(|cache| cache.matches(extent, render_pass, filter));
         if !cache_hit {
             // A cache miss replaces the pipeline and sampler
             // the retained scene's descriptor names, so it
             // waits and retires the scene first.
             self.wait_frame_fence()?;
             self.retire_scene_after_idle();
-            self.scene_pipeline = Some(create_scene_pipeline(&self.device, extent, render_pass)?);
+            self.scene_pipeline =
+                Some(create_scene_pipeline(&self.device, extent, render_pass, filter)?);
         }
         // The retained scene's buffers may only be rewritten
         // once the submit that read them finished.
@@ -545,6 +550,7 @@ impl Presentation {
                         texture_height,
                         texture_rgba,
                         Some(cache),
+                        filter,
                     )?,
                     None,
                 )
@@ -559,6 +565,7 @@ impl Presentation {
                     texture_height,
                     texture_rgba,
                     Some(cache),
+                    filter,
                 )?,
                 None,
             ),
@@ -584,7 +591,7 @@ impl Presentation {
                 upload,
                 false,
                 (texture_width, texture_height),
-                vitars_platform::knobs::present_filter(),
+                filter,
             );
             Ok(())
         });
@@ -636,14 +643,19 @@ impl Presentation {
                 "presentation frame could not recover; reopen it",
             ));
         }
+        // The filter Settings names, read once: it keys the
+        // pipeline variant and rides the push constant, so
+        // the two cannot disagree mid-present.
+        let filter = vitars_platform::knobs::present_filter();
         let cache_hit = self
             .scene_pipeline
             .as_ref()
-            .is_some_and(|cache| cache.matches(extent, render_pass));
+            .is_some_and(|cache| cache.matches(extent, render_pass, filter));
         if !cache_hit {
             self.wait_frame_fence()?;
             self.retire_scene_after_idle();
-            self.scene_pipeline = Some(create_scene_pipeline(&self.device, extent, render_pass)?);
+            self.scene_pipeline =
+                Some(create_scene_pipeline(&self.device, extent, render_pass, filter)?);
         }
         self.wait_frame_fence()?;
         let cache = self.scene_pipeline.as_ref().expect("pipeline cached above");
@@ -665,6 +677,7 @@ impl Presentation {
                         1,
                         &[0, 0, 0, 255],
                         Some(cache),
+                        filter,
                     )?,
                     None,
                 )
@@ -679,6 +692,7 @@ impl Presentation {
                     1,
                     &[0, 0, 0, 255],
                     Some(cache),
+                    filter,
                 )?,
                 None,
             ),
@@ -696,7 +710,7 @@ impl Presentation {
                 clear_colour,
                 image.image,
                 (image.width, image.height),
-                vitars_platform::knobs::present_filter(),
+                filter,
             );
             Ok(())
         });

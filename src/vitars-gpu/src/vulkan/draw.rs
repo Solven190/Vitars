@@ -19,8 +19,9 @@ use ash::vk;
 
 use super::{Device, VulkanError};
 
-use crate::present_scale::present_filter_wgsl;
-
+use crate::present_scale::{
+    present_fsr_wgsl, present_fxaa_wgsl, present_tap_wgsl, present_variant,
+};
 
 /// The textured scene's shaders, in the same WGSL form: clip position and
 /// texture coordinate arrive per vertex, and the fragment stage samples
@@ -32,15 +33,20 @@ use crate::present_scale::present_filter_wgsl;
 /// output pixel, so the panel picture scaled to the screen stays
 /// crisp without nearest dropping or doubling columns; bilinear is
 /// the plain linear resample, and nearest takes the nearest texel
-/// whole. The source extent and the filter mode arrive as a push
-/// constant (WGSL `immediate`), and the texels-per-output-pixel
-/// footprint comes from the uv
-/// derivatives: each source axis takes the length of its texel
-/// coordinate's screen gradient, so a quarter turn or mirror of the
-/// present quad - which exchanges or negates the derivative
-/// components - leaves the footprint, and the picture, unchanged.
-const TEXTURED_WGSL: &str = concat!(
-    "
+/// whole. Each filter draws through its own shader variant - the
+/// simple filters share one with no FXAA or FSR body in it, so the
+/// default present compiles and runs none of that code instead of
+/// carrying both bodies behind a runtime branch. The source extent
+/// and the filter mode arrive as a push constant (WGSL
+/// `immediate`), and the texels-per-output-pixel footprint comes
+/// from the uv derivatives: each source axis takes the length of
+/// its texel coordinate's screen gradient, so a quarter turn or
+/// mirror of the present quad - which exchanges or negates the
+/// derivative components - leaves the footprint, and the picture,
+/// unchanged.
+macro_rules! textured_head_wgsl {
+    () => {
+        "
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 var<immediate> params: vec4<f32>;
@@ -57,16 +63,32 @@ fn vs_main(@location(0) position: vec3<f32>, @location(1) uv: vec2<f32>) -> Vert
     out.uv = uv;
     return out;
 }
+"
+    };
+}
 
-",
-    present_filter_wgsl!(),
-    "
+/// The fragment opening every variant shares: the source
+/// extent the push constant carries and this output pixel's
+/// centre in source texel units.
+macro_rules! textured_fragment_wgsl {
+    () => {
+        "
 @fragment
 fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     let src = max(params.xy, vec2<f32>(1.0));
-    // This output pixel's centre in source texel units, and how many
-    // texels one output pixel spans along each source axis.
     let texel = uv * src;
+"
+    };
+}
+
+/// The simple filters: mode 1 is plain bilinear at the quad's
+/// own uv, mode 2 snaps to the centre of the texel this pixel
+/// falls in (the linear sampler then returns that texel
+/// whole), and mode 0 is the sharp-bilinear seam sample.
+const TEXTURED_SIMPLE_WGSL: &str = concat!(
+    textured_head_wgsl!(),
+    textured_fragment_wgsl!(),
+    "
     let dx = dpdx(texel);
     let dy = dpdy(texel);
     let footprint = vec2<f32>(
@@ -84,31 +106,55 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     // pixel of blend), elsewhere it sits on a texel centre.
     let seam = floor(texel + vec2<f32>(0.5));
     let offset = clamp((texel - seam) / scale, vec2<f32>(-0.5), vec2<f32>(0.5));
-    // Mode 4 is FSR reconstruction and mode 3 FXAA, both over
-    // the source texels at this pixel's centre, so a turned or
-    // mirrored quad filters the same picture. Mode 1 is plain
-    // bilinear at the quad's own uv, mode 2 snaps to the centre
-    // of the texel this pixel falls in (the linear sampler then
-    // returns that texel whole), and mode 0 is the
-    // sharp-bilinear seam sample above.
-    var c = vec4<f32>(0.0);
-    if (params.z > 3.5) {
-        c = present_fsr(texel, src);
-    } else if (params.z > 2.5) {
-        c = present_fxaa(texel, src);
-    } else {
-        var sample_uv = (seam + offset) / src;
-        if (params.z > 1.5) {
-            sample_uv = (floor(texel) + vec2<f32>(0.5)) / src;
-        } else if (params.z > 0.5) {
-            sample_uv = uv;
-        }
-        c = textureSampleLevel(tex, samp, sample_uv, 0.0);
+    var sample_uv = (seam + offset) / src;
+    if (params.z > 1.5) {
+        sample_uv = (floor(texel) + vec2<f32>(0.5)) / src;
+    } else if (params.z > 0.5) {
+        sample_uv = uv;
     }
+    let c = textureSampleLevel(tex, samp, sample_uv, 0.0);
     return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
 "
 );
+
+/// FXAA over the source texels at this pixel's centre, so a
+/// turned or mirrored quad filters the same picture.
+const TEXTURED_FXAA_WGSL: &str = concat!(
+    textured_head_wgsl!(),
+    present_tap_wgsl!(),
+    present_fxaa_wgsl!(),
+    textured_fragment_wgsl!(),
+    "
+    let c = present_fxaa(texel, src);
+    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"
+);
+
+/// FSR reconstruction over the source texels at this pixel's
+/// centre, so a turned or mirrored quad filters the same
+/// picture.
+const TEXTURED_FSR_WGSL: &str = concat!(
+    textured_head_wgsl!(),
+    present_tap_wgsl!(),
+    present_fsr_wgsl!(),
+    textured_fragment_wgsl!(),
+    "
+    let c = present_fsr(texel, src);
+    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+"
+);
+
+/// The textured shader for `filter`'s variant.
+fn textured_wgsl(filter: vitars_platform::knobs::PresentFilter) -> &'static str {
+    [
+        TEXTURED_SIMPLE_WGSL,
+        TEXTURED_FXAA_WGSL,
+        TEXTURED_FSR_WGSL,
+    ][present_variant(filter)]
+}
 
 /// One vertex of a textured scene: clip-space position (z is the depth
 /// the depth test compares, 0 near to 1 far) and the texture coordinate
@@ -349,12 +395,18 @@ fn choose_memory_type(
     best.map(|(index, _)| index)
 }
 
-/// The textured scene's SPIR-V, translated once: the WGSL is a
-/// constant, so re-running naga on every presented CPU frame was pure
-/// waste. A translation failure is cached too and reported each time.
-fn textured_spirv() -> Result<&'static [u32], VulkanError> {
-    static WORDS: OnceLock<Result<Vec<u32>, String>> = OnceLock::new();
-    match WORDS.get_or_init(|| wgsl_to_spirv(TEXTURED_WGSL).map_err(|e| e.to_string())) {
+/// The textured scene's SPIR-V per filter variant, translated
+/// once: the WGSL is a constant, so re-running naga on every
+/// presented CPU frame was pure waste. A translation failure
+/// is cached too and reported each time.
+fn textured_spirv(
+    filter: vitars_platform::knobs::PresentFilter,
+) -> Result<&'static [u32], VulkanError> {
+    static WORDS: [OnceLock<Result<Vec<u32>, String>>; 3] =
+        [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    match WORDS[present_variant(filter)]
+        .get_or_init(|| wgsl_to_spirv(textured_wgsl(filter)).map_err(|e| e.to_string()))
+    {
         Ok(words) => Ok(words),
         Err(message) => Err(VulkanError::Shader(message.clone())),
     }
@@ -966,6 +1018,10 @@ pub(crate) struct SceneDraw {
     /// without a CPU roundtrip.
     bound_view: vk::ImageView,
     sampler: vk::Sampler,
+    /// The present-filter variant the pipeline was built
+    /// for: a record naming another variant would draw the
+    /// wrong filter, so it is refused by assertion there.
+    variant: usize,
     pub(crate) submitted: bool,
 }
 
@@ -980,8 +1036,9 @@ impl Drop for SceneDraw {
 
 /// The textured scene's static pipeline resources, cached across
 /// presents: descriptor layout, sampler, shader module, pipeline
-/// layout and pipeline depend only on the target extent and render
-/// pass, so a CPU frame presented every vsync must not recreate (and
+/// layout and pipeline depend only on the target extent, render
+/// pass and present-filter variant, so a CPU frame presented
+/// every vsync must not recreate (and
 /// recompile) them. The owner destroys the cache only once no
 /// submission through it can still run: after the frame fence, a
 /// device idle, or a resize that idled first.
@@ -989,6 +1046,7 @@ pub(crate) struct ScenePipeline {
     device: ash::Device,
     extent: vk::Extent2D,
     render_pass: vk::RenderPass,
+    variant: usize,
     descriptor_layout: vk::DescriptorSetLayout,
     sampler: vk::Sampler,
     shader_module: vk::ShaderModule,
@@ -997,11 +1055,20 @@ pub(crate) struct ScenePipeline {
 }
 
 impl ScenePipeline {
-    /// Whether this cache was built for exactly this target: a new
-    /// extent bakes a new viewport, and a recreated swapchain's render
-    /// pass is a different object even at the same size.
-    pub(crate) fn matches(&self, extent: vk::Extent2D, render_pass: vk::RenderPass) -> bool {
+    /// Whether this cache was built for exactly this target and
+    /// filter: a new extent bakes a new viewport, a recreated
+    /// swapchain's render pass is a different object even at the
+    /// same size, and a filter from another variant draws
+    /// through another shader. Filters inside the simple
+    /// variant share the pipeline; only the pushed mode changes.
+    pub(crate) fn matches(
+        &self,
+        extent: vk::Extent2D,
+        render_pass: vk::RenderPass,
+        filter: vitars_platform::knobs::PresentFilter,
+    ) -> bool {
         pipeline_matches(self.extent, self.render_pass, extent, render_pass)
+            && self.variant == present_variant(filter)
     }
 }
 
@@ -1081,6 +1148,7 @@ pub(crate) fn create_scene_pipeline(
     device: &Device,
     extent: vk::Extent2D,
     render_pass: vk::RenderPass,
+    filter: vitars_platform::knobs::PresentFilter,
 ) -> Result<ScenePipeline, VulkanError> {
     check_target_extent(device, extent.width, extent.height)?;
     let d = device.handle();
@@ -1093,6 +1161,7 @@ pub(crate) fn create_scene_pipeline(
         render_pass,
         res.descriptor_layout,
         false,
+        filter,
         &mut res,
     )?;
     // The cache takes the handles; the scratch owner must not destroy
@@ -1101,6 +1170,7 @@ pub(crate) fn create_scene_pipeline(
         device: d.clone(),
         extent,
         render_pass,
+        variant: present_variant(filter),
         descriptor_layout: std::mem::replace(
             &mut res.descriptor_layout,
             vk::DescriptorSetLayout::null(),
@@ -1123,9 +1193,10 @@ fn create_textured_pipeline(
     render_pass: vk::RenderPass,
     descriptor_layout: vk::DescriptorSetLayout,
     depth: bool,
+    filter: vitars_platform::knobs::PresentFilter,
     res: &mut DrawResources,
 ) -> Result<(), VulkanError> {
-    let words = textured_spirv()?;
+    let words = textured_spirv(filter)?;
     let module_info = vk::ShaderModuleCreateInfo::default().code(words);
     // SAFETY: module_info and the words it borrows outlive the call.
     res.shader_module = unsafe { d.create_shader_module(&module_info, None) }?;
@@ -1238,6 +1309,7 @@ pub(crate) fn create_scene(
     texture_height: u32,
     texture_rgba: &[u8],
     cached: Option<&ScenePipeline>,
+    filter: vitars_platform::knobs::PresentFilter,
 ) -> Result<SceneDraw, VulkanError> {
     check_scene(
         device,
@@ -1363,6 +1435,7 @@ pub(crate) fn create_scene(
                 render_pass,
                 descriptor_layout,
                 true,
+                filter,
                 &mut res,
             )?;
             (res.pipeline, res.pipeline_layout)
@@ -1381,6 +1454,7 @@ pub(crate) fn create_scene(
         texture_height,
         bound_view: texture_view,
         sampler,
+        variant: present_variant(filter),
         submitted: false,
     })
 }
@@ -1488,6 +1562,11 @@ impl SceneDraw {
         source: (u32, u32),
         filter: vitars_platform::knobs::PresentFilter,
     ) {
+        assert_eq!(
+            self.variant,
+            present_variant(filter),
+            "the pipeline was built for another present-filter variant"
+        );
         let d = device.handle();
         let texture_range = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1884,6 +1963,7 @@ fn draw_textured_scene_format(
         texture_height,
         texture_rgba,
         None,
+        filter,
     )?;
 
     // Record the scene, then copy the target out.
@@ -2106,7 +2186,7 @@ mod tests {
 
     #[test]
     fn the_textured_wgsl_translates_to_spirv() {
-        let words = wgsl_to_spirv(TEXTURED_WGSL).expect("textured WGSL translates");
+        let words = wgsl_to_spirv(TEXTURED_SIMPLE_WGSL).expect("textured WGSL translates");
         assert_eq!(words.first(), Some(&0x0723_0203));
         assert!(words.len() > 20, "a real module: {} words", words.len());
         // The direct shaders are authored in Vulkan clip space,
@@ -2144,10 +2224,18 @@ mod tests {
 
     #[test]
     fn the_textured_spirv_is_translated_once_and_shared() {
-        let first = textured_spirv().expect("textured WGSL translates");
-        let second = textured_spirv().expect("cached translation");
+        use vitars_platform::knobs::PresentFilter;
+        let first =
+            textured_spirv(PresentFilter::SharpBilinear).expect("textured WGSL translates");
+        let second =
+            textured_spirv(PresentFilter::Bilinear).expect("cached translation");
+        let fxaa = textured_spirv(PresentFilter::Fxaa).expect("fxaa WGSL translates");
         assert_eq!(first.first(), Some(&0x0723_0203));
-        assert!(std::ptr::eq(first, second), "the same cached words");
+        assert!(
+            std::ptr::eq(first, second),
+            "the simple filters share the cached words"
+        );
+        assert!(!std::ptr::eq(first, fxaa), "fxaa is its own module");
     }
 
     #[test]
@@ -2361,6 +2449,36 @@ mod tests {
         }
     }
 
+    /// Each present filter's pipeline carries only its own
+    /// filter: the default sharp-bilinear module must not
+    /// contain the FXAA or FSR bodies a runtime branch kept
+    /// reachable, and neither heavy filter carries the other.
+    #[test]
+    fn each_present_filter_shader_carries_only_its_own_filter() {
+        use vitars_platform::knobs::PresentFilter;
+        for filter in [
+            PresentFilter::SharpBilinear,
+            PresentFilter::Bilinear,
+            PresentFilter::Nearest,
+        ] {
+            let wgsl = textured_wgsl(filter);
+            assert!(!wgsl.contains("present_fxaa"), "{filter:?} carries FXAA");
+            assert!(!wgsl.contains("present_fsr"), "{filter:?} carries FSR");
+            let words = wgsl_to_spirv(wgsl).expect("simple present WGSL translates");
+            assert!(
+                words.len() < 1000,
+                "{filter:?} module is {} words, not the monolith",
+                words.len()
+            );
+        }
+        let fxaa = textured_wgsl(PresentFilter::Fxaa);
+        assert!(fxaa.contains("present_fxaa"), "fxaa body present");
+        assert!(!fxaa.contains("present_fsr"), "fxaa carries FSR");
+        let fsr = textured_wgsl(PresentFilter::Fsr);
+        assert!(fsr.contains("present_fsr"), "fsr body present");
+        assert!(!fsr.contains("present_fxaa"), "fsr carries FXAA");
+    }
+
     #[test]
     fn the_present_push_carries_the_filter_mode() {
         use vitars_platform::knobs::PresentFilter;
@@ -2377,11 +2495,11 @@ mod tests {
             assert_eq!(slot(2), mode, "{filter:?} mode slot");
             assert_eq!(slot(3), 0.0, "{filter:?} spare slot stays clear");
         }
-        // The shader the pipeline builds branches on that slot.
-        assert!(TEXTURED_WGSL.contains("params.z > 3.5"), "fsr branch");
-        assert!(TEXTURED_WGSL.contains("params.z > 2.5"), "fxaa branch");
-        assert!(TEXTURED_WGSL.contains("params.z > 1.5"), "nearest branch");
-        assert!(TEXTURED_WGSL.contains("params.z > 0.5"), "bilinear branch");
+        // The simple shader the pipeline builds branches on
+        // that slot; the heavy variants ignore it.
+        let simple = textured_wgsl(PresentFilter::SharpBilinear);
+        assert!(simple.contains("params.z > 1.5"), "nearest branch");
+        assert!(simple.contains("params.z > 0.5"), "bilinear branch");
     }
 
     /// Each present filter on the host device (lavapipe on the work
@@ -2625,8 +2743,23 @@ mod tests {
                     height: 4,
                 };
                 let cache =
-                    create_scene_pipeline(&device, extent, render_pass).expect("cached pipeline");
-                assert!(cache.matches(extent, render_pass));
+                    create_scene_pipeline(
+                        &device,
+                        extent,
+                        render_pass,
+                        vitars_platform::knobs::PresentFilter::SharpBilinear,
+                    )
+                    .expect("cached pipeline");
+                assert!(cache.matches(
+                    extent,
+                    render_pass,
+                    vitars_platform::knobs::PresentFilter::Bilinear
+                ));
+                assert!(!cache.matches(
+                    extent,
+                    render_pass,
+                    vitars_platform::knobs::PresentFilter::Fxaa
+                ));
                 let vertices = [
                     vertex(-1.0, -1.0, 0.5, 0.25),
                     vertex(3.0, -1.0, 0.5, 0.25),
@@ -2643,6 +2776,7 @@ mod tests {
                         1,
                         &texture,
                         Some(&cache),
+                        vitars_platform::knobs::PresentFilter::SharpBilinear,
                     )
                     .expect("scene through the cache");
                     assert_eq!(scene.pipeline, cache.pipeline);
@@ -2734,8 +2868,13 @@ mod tests {
                 res.framebuffer =
                     unsafe { d.create_framebuffer(&framebuffer_info, None) }
                         .expect("framebuffer");
-                let cache = create_scene_pipeline(&device, extent, res.render_pass)
-                    .expect("present pipeline");
+                let cache = create_scene_pipeline(
+                    &device,
+                    extent,
+                    res.render_pass,
+                    vitars_platform::knobs::PresentFilter::Nearest,
+                )
+                .expect("present pipeline");
                 // Left half red, right half green, one quad.
                 let corners = [
                     (-1.0, -1.0, 0.0, 0.0),
@@ -2762,6 +2901,7 @@ mod tests {
                     1,
                     &texture,
                     Some(&cache),
+                    vitars_platform::knobs::PresentFilter::Nearest,
                 )
                 .expect("present scene");
                 let family = device
@@ -2950,8 +3090,13 @@ mod tests {
             // arm's cached present pipeline does not. An
             // uncached scene spells the old arm whole.
             let cache = (!depth).then(|| {
-                create_scene_pipeline(&device, extent, res.render_pass)
-                    .expect("present pipeline")
+                create_scene_pipeline(
+                    &device,
+                    extent,
+                    res.render_pass,
+                    vitars_platform::knobs::PresentFilter::SharpBilinear,
+                )
+                .expect("present pipeline")
             });
             let mut scene = create_scene(
                 &device,
@@ -2962,6 +3107,7 @@ mod tests {
                 1,
                 &texture,
                 cache.as_ref(),
+                vitars_platform::knobs::PresentFilter::SharpBilinear,
             )
             .expect("present scene");
             let family = device

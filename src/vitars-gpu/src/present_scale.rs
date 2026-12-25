@@ -19,11 +19,19 @@
 //! area-correct answer for a pixel boundary that falls part-way through a screen pixel, as
 //! sharp as the screen can show the console's pixels with no column dropped or doubled.
 //! Bilinear is the plain linear resample, and nearest takes the nearest source texel whole.
-//! The mode rides the uniform beside the extents, the same selection the direct Vulkan
-//! present quad pushes, so both present paths answer the setting alike.
+//! Each filter draws through its own shader variant - the simple filters share one with
+//! no FXAA or FSR body in it - built on first use, the same split the direct Vulkan
+//! present quad makes, so both present paths answer the setting alike and neither
+//! compiles a filter the setting never names.
 
 pub struct Scaler {
-    pipeline: wgpu::RenderPipeline,
+    device: wgpu::Device,
+    format: wgpu::TextureFormat,
+    /// One pipeline per present-filter variant, built on
+    /// first use: a filter Settings never names never
+    /// compiles its shader.
+    pipelines: std::cell::RefCell<[Option<wgpu::RenderPipeline>; 3]>,
+    pipeline_layout: wgpu::PipelineLayout,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform: wgpu::Buffer,
@@ -36,10 +44,15 @@ pub struct Stage {
     bind: wgpu::BindGroup,
 }
 
-/// The present-filter helpers (FXAA and FSR over `tex`/`samp`) both present
-/// paths sample with, spelled once: a macro because `concat!` takes only
-/// literals, so each path splices this exact text into its own shader.
-macro_rules! present_filter_wgsl {
+/// The present-filter helpers both present paths sample with,
+/// spelled once and split by filter: a macro each because
+/// `concat!` takes only literals, so each path splices exactly
+/// the pieces its variant needs into its own shader. The simple
+/// filters (sharp bilinear, bilinear, nearest) splice none of
+/// them, so their module carries no FXAA or FSR body for a
+/// runtime branch to keep reachable; FXAA and FSR each splice
+/// the shared tap plus only their own body.
+macro_rules! present_tap_wgsl {
     () => {
         r#"
 fn present_luma(c: vec3<f32>) -> f32 {
@@ -50,7 +63,13 @@ fn present_tap(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
   let q = clamp(p, vec2<f32>(0.5), src - vec2<f32>(0.5));
   return textureSampleLevel(tex, samp, q / src, 0.0);
 }
+"#
+    };
+}
 
+macro_rules! present_fxaa_wgsl {
+    () => {
+        r#"
 // FXAA over the source picture: luma edge search along the
 // edge direction, blended only where the edge contrast clears
 // the threshold, so flat areas and text interiors stay exact.
@@ -92,7 +111,13 @@ fn present_fxaa(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
   }
   return vec4<f32>(b.rgb, c.a);
 }
+"#
+    };
+}
 
+macro_rules! present_fsr_wgsl {
+    () => {
+        r#"
 fn present_kernel(x: f32) -> f32 {
   let a = abs(x);
   if (a < 1.0) {
@@ -166,10 +191,24 @@ fn present_fsr(p: vec2<f32>, src: vec2<f32>) -> vec4<f32> {
 "#
     };
 }
-pub(crate) use present_filter_wgsl;
+pub(crate) use {present_fsr_wgsl, present_fxaa_wgsl, present_tap_wgsl};
 
-const SHADER: &str = concat!(
-    r#"
+/// Which present shader a filter draws through: the simple
+/// filters share one module with no heavy body in it, FXAA
+/// and FSR each get their own. The index names the variant's
+/// slot in each path's pipeline cache.
+pub(crate) fn present_variant(filter: vitars_platform::knobs::PresentFilter) -> usize {
+    use vitars_platform::knobs::PresentFilter;
+    match filter {
+        PresentFilter::SharpBilinear | PresentFilter::Bilinear | PresentFilter::Nearest => 0,
+        PresentFilter::Fxaa => 1,
+        PresentFilter::Fsr => 2,
+    }
+}
+
+macro_rules! present_head_wgsl {
+    () => {
+        r#"
 struct U { src: vec2<f32>, dst: vec2<f32>, org: vec2<f32>, mode: vec2<f32> };
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -180,9 +219,17 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
   let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
   return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
 }
+"#
+    };
+}
 
-"#,
-    present_filter_wgsl!(),
+/// The simple filters' shader: mode 1 is plain bilinear at
+/// this pixel's own centre, mode 2 snaps to the centre of
+/// the texel the centre falls in (the linear sampler then
+/// returns that texel whole), and mode 0 is the
+/// sharp-bilinear seam sample.
+const SHADER_SIMPLE: &str = concat!(
+    present_head_wgsl!(),
     r#"
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
@@ -194,18 +241,6 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
   // the seam linearly (one output pixel of blend), elsewhere it sits on a texel centre.
   let seam = floor(t + 0.5);
   let off = clamp((t - seam) / max(d, vec2<f32>(1e-6)), vec2<f32>(-0.5), vec2<f32>(0.5));
-  // Mode 4 is FSR reconstruction and mode 3 FXAA, both over
-  // the source texels at this pixel's centre. Mode 1 is plain
-  // bilinear at this pixel's own centre, mode 2 snaps to the
-  // centre of the texel the centre falls in (the linear sampler
-  // then returns that texel whole), and mode 0 is the
-  // sharp-bilinear seam sample above.
-  if (u.mode.x > 3.5) {
-    return present_fsr(t, u.src);
-  }
-  if (u.mode.x > 2.5) {
-    return present_fxaa(t, u.src);
-  }
   var uv = (seam + off) / u.src;
   if (u.mode.x > 1.5) {
     uv = (floor(t) + vec2<f32>(0.5)) / u.src;
@@ -217,12 +252,45 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 "#
 );
 
+/// The FXAA shader: the filter over the source texels at
+/// this pixel's centre, and nothing else.
+const SHADER_FXAA: &str = concat!(
+    present_head_wgsl!(),
+    present_tap_wgsl!(),
+    present_fxaa_wgsl!(),
+    r#"
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let d = u.src / u.dst;
+  let t = (pos.xy - u.org) * d;
+  return present_fxaa(t, u.src);
+}
+"#
+);
+
+/// The FSR shader: reconstruction over the source texels at
+/// this pixel's centre, and nothing else.
+const SHADER_FSR: &str = concat!(
+    present_head_wgsl!(),
+    present_tap_wgsl!(),
+    present_fsr_wgsl!(),
+    r#"
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+  let d = u.src / u.dst;
+  let t = (pos.xy - u.org) * d;
+  return present_fsr(t, u.src);
+}
+"#
+);
+
+/// The wgpu present shader for `filter`'s variant.
+fn present_shader(filter: vitars_platform::knobs::PresentFilter) -> &'static str {
+    [SHADER_SIMPLE, SHADER_FXAA, SHADER_FSR][present_variant(filter)]
+}
+
 impl Scaler {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Scaler {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("present-scale"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
-        });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("present-scale"),
             entries: &[
@@ -254,35 +322,10 @@ impl Scaler {
                 },
             ],
         });
-        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("present-scale"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
-        });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("present-scale"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("present-scale"),
@@ -298,7 +341,56 @@ impl Scaler {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Scaler { pipeline, layout, sampler, uniform, stage: None }
+        Scaler {
+            device: device.clone(),
+            format,
+            pipelines: std::cell::RefCell::new([None, None, None]),
+            pipeline_layout,
+            layout,
+            sampler,
+            uniform,
+            stage: None,
+        }
+    }
+
+    /// The pipeline for `filter`'s variant, built on first
+    /// use and kept for the scaler's life.
+    fn pipeline(&self, filter: vitars_platform::knobs::PresentFilter) -> wgpu::RenderPipeline {
+        let slot = present_variant(filter);
+        if let Some(pipeline) = &self.pipelines.borrow()[slot] {
+            return pipeline.clone();
+        }
+        let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("present-scale"),
+            source: wgpu::ShaderSource::Wgsl(present_shader(filter).into()),
+        });
+        let pipeline = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("present-scale"),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: self.format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipelines.borrow_mut()[slot] = Some(pipeline.clone());
+        pipeline
     }
 
     /// The 960x544 stage the frame renders into, created on first use.
@@ -434,7 +526,7 @@ impl Scaler {
             multiview_mask: None,
         });
         pass.set_viewport(x as f32, y as f32, dw.max(1) as f32, dh.max(1) as f32, 0.0, 1.0);
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(&self.pipeline(filter));
         pass.set_bind_group(0, &stage.bind, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -498,9 +590,32 @@ fn stage_bytes(format: wgpu::TextureFormat, rgba: &[u8]) -> Option<std::borrow::
 
 #[cfg(test)]
 mod tests {
-    use super::{stage_bytes, uniform_bytes, Scaler};
+    use super::{present_shader, stage_bytes, uniform_bytes, Scaler};
     use vitars_platform::knobs::PresentFilter;
     use wgpu::TextureFormat as F;
+
+    /// Each variant's shader carries only its own filter:
+    /// the simple filters' module has no FXAA or FSR body
+    /// for a runtime branch to keep reachable, and neither
+    /// heavy filter carries the other.
+    #[test]
+    fn each_present_shader_carries_only_its_own_filter() {
+        for filter in [
+            PresentFilter::SharpBilinear,
+            PresentFilter::Bilinear,
+            PresentFilter::Nearest,
+        ] {
+            let wgsl = present_shader(filter);
+            assert!(!wgsl.contains("present_fxaa"), "{filter:?} carries FXAA");
+            assert!(!wgsl.contains("present_fsr"), "{filter:?} carries FSR");
+        }
+        let fxaa = present_shader(PresentFilter::Fxaa);
+        assert!(fxaa.contains("present_fxaa"), "fxaa body present");
+        assert!(!fxaa.contains("present_fsr"), "fxaa carries FSR");
+        let fsr = present_shader(PresentFilter::Fsr);
+        assert!(fsr.contains("present_fsr"), "fsr body present");
+        assert!(!fsr.contains("present_fxaa"), "fsr carries FXAA");
+    }
 
     #[test]
     fn the_uniform_carries_the_present_filter_mode() {
