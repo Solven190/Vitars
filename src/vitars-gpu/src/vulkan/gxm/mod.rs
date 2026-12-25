@@ -459,6 +459,7 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
     reason
 }
 
+mod alpha_fix_record;
 mod chain_draw;
 mod chain_entry;
 mod chain_pending;
@@ -532,6 +533,7 @@ mod window_fill_record;
 pub use chain_pending::{ChainSubmission, PendingChain};
 #[cfg(test)]
 use pass_cache::pass_attachments;
+use alpha_fix_record::*;
 use chain_pending::*;
 use chain_shape::*;
 use convert_bind::*;
