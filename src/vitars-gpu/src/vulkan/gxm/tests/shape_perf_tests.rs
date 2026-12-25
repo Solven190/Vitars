@@ -830,6 +830,71 @@ fn overlay_float_rows_match_the_texel_spellings() {
     }
 }
 
+/// The filled guest rows spell the texel encode whole
+/// at every supported shape: each kind at each base it
+/// serves and both selectors over structured readback
+/// bytes, against the texel encode landed on two
+/// different sentinels - the sentinels agreeing proves
+/// every guest chunk is written whole, which is the
+/// filled buffer's contract, and the rows agreeing
+/// with them proves no uninitialised byte survives.
+#[test]
+fn filled_guest_rows_write_every_guest_byte() {
+    let shapes: &[(ColourKind, &[u32])] = &[
+        (ColourKind::Raw64, &[0x0100_0000, 0x1100_0000]),
+        (
+            ColourKind::Float16,
+            &[
+                0xF000_0000, 0x0080_0000, 0x1080_0000, 0x2100_0000, 0x3100_0000, 0x4100_0000,
+            ],
+        ),
+        (
+            ColourKind::Unorm8,
+            &[
+                0x0000_0000, 0xD080_0000, 0xE080_0000, 0x1000_0000, 0x3000_0000, 0x4000_0000,
+                0x5000_0000, 0x6000_0000, 0xF000_0000, 0x0080_0000, 0x1080_0000, 0x2080_0000,
+                0x3080_0000, 0x4080_0000, 0x5080_0000, 0x6080_0000, 0x8080_0000, 0x9080_0000,
+                0xA080_0000, 0xB080_0000, 0xC080_0000, 0x2100_0000, 0x3100_0000, 0x4100_0000,
+            ],
+        ),
+    ];
+    let (width, height) = (37u32, 3u32);
+    for &(kind, bases) in shapes {
+        let seam = kind.bytes_per_texel();
+        let readback: Vec<u8> = (0..width as usize * height as usize * seam)
+            .map(|at| (at as u8).wrapping_mul(37).wrapping_add(11))
+            .collect();
+        for &base in bases {
+            for sel in [0u32, 1, 2, 3] {
+                let format = base | (sel << 20);
+                let guest_bpp = guest_bytes_per_pixel(format).expect("supported guest width");
+                let rows = encode_guest_rows(kind, format, width, height, &readback)
+                    .expect("supported shape encodes");
+                let texels = |sentinel: u8| {
+                    let mut out = vec![sentinel; width as usize * height as usize * guest_bpp];
+                    for (px, dst) in readback
+                        .chunks_exact(seam)
+                        .zip(out.chunks_exact_mut(guest_bpp))
+                    {
+                        encode_texel(kind, format, px, dst);
+                    }
+                    out
+                };
+                assert_eq!(
+                    texels(0xA5),
+                    texels(0x5A),
+                    "whole chunk {kind:?} base {base:#x} sel {sel}"
+                );
+                assert_eq!(
+                    rows,
+                    texels(0xA5),
+                    "filled rows {kind:?} base {base:#x} sel {sel}"
+                );
+            }
+        }
+    }
+}
+
 /// The whole-surface reconstruction split at its two
 /// passes: the float surface's encode to guest rows and
 /// the descriptor's decode of those rows, the measured

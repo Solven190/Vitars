@@ -24,3 +24,36 @@ pub(super) fn zeroed(bytes: usize) -> Option<Vec<u8>> {
     buffer.resize(bytes, 0);
     Some(buffer)
 }
+
+/// A buffer of `bytes` filled by `fill` in place, or
+/// `None` when the allocation cannot be made: a writer
+/// that overwrites every byte - the guest encode over
+/// a whole surface - pays no zero-fill pass over bytes
+/// it is about to replace, as the arena's filled
+/// reservation spells it. The length extends only once
+/// `fill` returns, so a panicking fill drops the
+/// reservation whole.
+///
+/// # Safety
+///
+/// `fill` must write every byte of the slice it is
+/// given and read none of it: the slice is spare
+/// capacity whose bytes are uninitialised until `fill`
+/// writes them, and the buffer's length then covers
+/// them whole.
+pub(super) unsafe fn filled(bytes: usize, fill: impl FnOnce(&mut [u8])) -> Option<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(bytes).ok()?;
+    let spare = &mut buffer.spare_capacity_mut()[..bytes];
+    // SAFETY: `fill` writes every byte and reads none,
+    // by the contract above; `MaybeUninit<u8>` and `u8`
+    // share a layout, so the spare capacity is the
+    // slice it fills. The length extends after, over
+    // written bytes.
+    fill(unsafe { &mut *(spare as *mut [std::mem::MaybeUninit<u8>] as *mut [u8]) });
+    // SAFETY: `fill` returned, so the `bytes` spare
+    // bytes are initialised, and the reservation above
+    // sized the capacity for them whole.
+    unsafe { buffer.set_len(bytes) };
+    Some(buffer)
+}

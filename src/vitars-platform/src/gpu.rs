@@ -199,52 +199,44 @@ pub fn half_to_f32(h: u16) -> f32 {
 /// alone: widening to f32 and narrowing back priced
 /// every texel of a float surface's substitute encode
 /// and writeback, where three lanes a texel paid it.
+/// One compare judges the lanes that write zero whole:
+/// a positive finite half or infinity is at most
+/// `0x7c00` in its bits, and every NaN and negative
+/// half past it, so the sign and non-finite branches a
+/// lane paid are the one mask below. Infinity rounds
+/// past the largest finite lane and saturates onto it,
+/// as the branch it replaces spelled it.
+#[inline]
 pub fn half_to_unsigned_float(h: u16, mant: u32) -> u32 {
-    if h >> 15 == 1 {
-        return 0;
-    }
     let max_finite = (30 << mant) | ((1 << mant) - 1);
-    if h & 0x7c00 == 0x7c00 {
-        return if h & 0x3ff == 0 { max_finite } else { 0 };
-    }
     let rounded = (u32::from(h) + (1 << (9 - mant))) >> (10 - mant);
-    rounded.min(max_finite)
+    rounded.min(max_finite) & lane_keep(h)
+}
+
+/// All ones where a half lane keeps its encoded value,
+/// zero where it writes zero: at most `0x7c00` is a
+/// positive finite half or infinity, past it a NaN or
+/// a negative half, in bit order whole.
+#[inline]
+fn lane_keep(h: u16) -> u32 {
+    ((u32::from(h).wrapping_sub(0x7c01) as i32) >> 31) as u32
 }
 
 /// A half alpha as the 2-bit unorm lane of U2F10F10F10:
 /// clamped to [0, 1], scaled by three, rounded half up,
 /// NaN writing 0. The thresholds are the sixths, judged
 /// on the bits: the widening priced the fourth lane of
-/// every texel beside [`half_to_unsigned_float`].
+/// every texel beside [`half_to_unsigned_float`]. A
+/// positive half orders by its bits whole, so the first
+/// half at or past each sixth - `0x3156`, `0x3800` and
+/// `0x3aab` for one, three and five sixths - names the
+/// lane by three compares counted, infinity past every
+/// threshold, and the one mask beside it writes the
+/// NaN and negative lanes zero, where the exponent
+/// branches a lane paid are gone.
+#[inline]
 pub fn half_to_unorm2(h: u16) -> u32 {
-    if h >> 15 == 1 {
-        return 0;
-    }
-    let exp = (h >> 10) & 0x1f;
-    let mant = u32::from(h & 0x3ff);
-    if exp == 0x1f {
-        return if mant == 0 { 3 } else { 0 };
-    }
-    if exp >= 15 {
-        return 3;
-    }
-    // The value is `sig` scaled by 2^-shift; six times it
-    // against 1, 3 and 5 names the lane.
-    let (sig, shift) = if exp == 0 {
-        (mant, 24)
-    } else {
-        (1024 + mant, 25 - u32::from(exp))
-    };
-    let six = 6 * sig;
-    if six >= 5 << shift {
-        3
-    } else if six >= 3 << shift {
-        2
-    } else if six >= 1 << shift {
-        1
-    } else {
-        0
-    }
+    (u32::from(h >= 0x3156) + u32::from(h >= 0x3800) + u32::from(h >= 0x3aab)) & lane_keep(h)
 }
 
 /// Three half lanes in memory order as an SE5M9M9M9

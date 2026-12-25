@@ -3,7 +3,7 @@
 //! skips work by, the exact-refusal spelling, and the
 //! per-texel guest encode the overlay paints from.
 
-use super::target_sample_budget::zeroed;
+use super::target_sample_budget::filled;
 use super::*;
 use crate::gxm::half_to_f32;
 use vitars_platform::gpu::{half_to_unorm2, half_to_unsigned_float, halves_to_se5};
@@ -210,11 +210,19 @@ pub(super) fn encode_guest_rows(
     }
     // Every supported spelling writes its guest bytes
     // whole (the arms and `encode_supported` name the
-    // same set), so the rows land in a pre-sized buffer
-    // a texel chunk at a time.
-    let mut out = zeroed(width as usize * height as usize * guest_bpp)?;
-    encode_guest_texels(kind, format, guest_bpp, readback, &mut out);
-    Some(out)
+    // same set), and the readback judgement above sizes
+    // the texel chunks to the buffer whole - the guest
+    // width never past the seam's, so the byte count
+    // sits inside the readback's own - so the rows land
+    // in a filled buffer with no zero pass under bytes
+    // the encode replaces a texel chunk at a time.
+    // SAFETY: the encode writes every guest chunk
+    // whole and reads none of the buffer, as above.
+    unsafe {
+        filled(width as usize * height as usize * guest_bpp, |out| {
+            encode_guest_texels(kind, format, guest_bpp, readback, out);
+        })
+    }
 }
 
 /// Readback texels encoded into guest bytes a texel
@@ -249,54 +257,88 @@ pub(super) fn encode_guest_texels(
 }
 
 /// A float surface's texels encoded to guest bytes in
-/// `out`, the base and selector judged once a row set.
+/// `out`, the base and selector judged once a row set:
+/// each permuted spelling's loop carries its lane order
+/// whole, so no texel pays the selector branch or the
+/// lane selects beside the lane encodes themselves.
 /// False where the base is not a float spelling at its
 /// own guest width, leaving `out` for the texel encode.
 fn encode_float_rows(format: u32, guest_bpp: usize, readback: &[u8], out: &mut [u8]) -> bool {
     let base = format & 0xF180_0000;
     let sel = (format >> 20) & 3;
-    let half = |px: &[u8], i: usize| u16::from_le_bytes([px[2 * i], px[2 * i + 1]]);
-    match (base, guest_bpp) {
-        (0xF000_0000, 2) => {
+    // One texel's four halves off its word whole.
+    let lanes = |px: &[u8]| {
+        let word = u64::from_le_bytes(px.try_into().expect("float texel chunk"));
+        (
+            word as u16,
+            (word >> 16) as u16,
+            (word >> 32) as u16,
+            (word >> 48) as u16,
+        )
+    };
+    match (base, guest_bpp, sel) {
+        (0xF000_0000, 2, _) => {
             for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(2)) {
                 dst.copy_from_slice(&px[0..2]);
             }
         }
-        (0x0080_0000, 4) => {
+        (0x0080_0000, 4, _) => {
             for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
                 dst.copy_from_slice(&px[0..4]);
             }
         }
-        (0x1080_0000, 4) => {
+        (0x1080_0000, 4, _) => {
             for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
-                dst.copy_from_slice(&half_to_f32(half(px, 0)).to_le_bytes());
+                dst.copy_from_slice(&half_to_f32(lanes(px).0).to_le_bytes());
             }
         }
-        (0x2100_0000, 4) => {
+        (0x2100_0000, 4, 1) => {
             for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
-                let (r, g, b) = (half(px, 0), half(px, 1), half(px, 2));
-                let (l0, l1, l2) = if sel == 1 { (b, g, r) } else { (r, g, b) };
-                let w = half_to_unsigned_float(l0, 6)
-                    | (half_to_unsigned_float(l1, 6) << 11)
-                    | (half_to_unsigned_float(l2, 5) << 22);
+                let (r, g, b, _) = lanes(px);
+                let w = half_to_unsigned_float(b, 6)
+                    | (half_to_unsigned_float(g, 6) << 11)
+                    | (half_to_unsigned_float(r, 5) << 22);
                 dst.copy_from_slice(&w.to_le_bytes());
             }
         }
-        (0x3100_0000, 4) => {
+        (0x2100_0000, 4, _) => {
             for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
-                let (r, g, b) = (half(px, 0), half(px, 1), half(px, 2));
-                let lanes = if sel == 1 { [b, g, r] } else { [r, g, b] };
-                dst.copy_from_slice(&halves_to_se5(lanes).to_le_bytes());
+                let (r, g, b, _) = lanes(px);
+                let w = half_to_unsigned_float(r, 6)
+                    | (half_to_unsigned_float(g, 6) << 11)
+                    | (half_to_unsigned_float(b, 5) << 22);
+                dst.copy_from_slice(&w.to_le_bytes());
             }
         }
-        (0x4100_0000, 4) => {
+        (0x3100_0000, 4, 1) => {
             for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
-                let (r, g, b, a) = (half(px, 0), half(px, 1), half(px, 2), half(px, 3));
-                let (hi, mid, lo) = if sel == 1 { (r, g, b) } else { (b, g, r) };
+                let (r, g, b, _) = lanes(px);
+                dst.copy_from_slice(&halves_to_se5([b, g, r]).to_le_bytes());
+            }
+        }
+        (0x3100_0000, 4, _) => {
+            for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
+                let (r, g, b, _) = lanes(px);
+                dst.copy_from_slice(&halves_to_se5([r, g, b]).to_le_bytes());
+            }
+        }
+        (0x4100_0000, 4, 1) => {
+            for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
+                let (r, g, b, a) = lanes(px);
                 let w = (half_to_unorm2(a) << 30)
-                    | (half_to_unsigned_float(hi, 5) << 20)
-                    | (half_to_unsigned_float(mid, 5) << 10)
-                    | half_to_unsigned_float(lo, 5);
+                    | (half_to_unsigned_float(r, 5) << 20)
+                    | (half_to_unsigned_float(g, 5) << 10)
+                    | half_to_unsigned_float(b, 5);
+                dst.copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        (0x4100_0000, 4, _) => {
+            for (px, dst) in readback.chunks_exact(8).zip(out.chunks_exact_mut(4)) {
+                let (r, g, b, a) = lanes(px);
+                let w = (half_to_unorm2(a) << 30)
+                    | (half_to_unsigned_float(b, 5) << 20)
+                    | (half_to_unsigned_float(g, 5) << 10)
+                    | half_to_unsigned_float(r, 5);
                 dst.copy_from_slice(&w.to_le_bytes());
             }
         }
