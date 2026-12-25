@@ -6975,12 +6975,12 @@ fn composite_packed_overlay_encodes_on_gpu() {
     // One thread a scratch word for one- and two-byte
     // texels, a thread a texel wider, partial groups
     // at a row's end included.
-    assert_eq!(guest_encode_threads(720, 408, 2), 360 * 408);
-    assert_eq!(guest_encode_threads(8, 4, 1), 8);
-    assert_eq!(guest_encode_threads(3, 4, 2), 8);
-    assert_eq!(guest_encode_threads(6, 4, 1), 8);
-    assert_eq!(guest_encode_threads(8, 4, 3), 32);
-    assert_eq!(guest_encode_threads(8, 4, 4), 32);
+    assert_eq!(guest_encode_dispatch(720, 408, 2), (6, 408));
+    assert_eq!(guest_encode_dispatch(8, 4, 1), (1, 4));
+    assert_eq!(guest_encode_dispatch(3, 4, 2), (1, 4));
+    assert_eq!(guest_encode_dispatch(6, 4, 1), (1, 4));
+    assert_eq!(guest_encode_dispatch(8, 4, 3), (1, 4));
+    assert_eq!(guest_encode_dispatch(8, 4, 4), (1, 4));
     let _knob = knob_read_lock();
     let Some(device) = open_device() else { return };
     let writer = |colour: [f32; 4], width: u32, stride_px: u32, format: u32| {

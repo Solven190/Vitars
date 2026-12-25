@@ -2295,7 +2295,9 @@ fn logged_subrectangle_samples_and_converts_exactly() {
     };
     assert_eq!(colour_convert_wgsl(whole), colour_convert_wgsl(spec));
     // The logged byte-mapped shape divides its texel
-    // index by the surface stride and zeroes padding.
+    // index by the surface stride - the reciprocal
+    // pushed beside it, corrected whole - and zeroes
+    // padding.
     let mapped = ColourConvertSpec {
         src_offset: (0, 0),
         byte_map: [360, 384, 360, 204],
@@ -2303,7 +2305,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
         ..spec
     };
     let wgsl = colour_convert_wgsl(mapped);
-    assert!(wgsl.contains("texel % push.stride_px"), "{wgsl}");
+    assert!(wgsl.contains("push.inv_stride"), "{wgsl}");
     assert!(wgsl.contains("if (!inside)"), "{wgsl}");
     assert!(wgsl_to_spirv(&wgsl).is_ok(), "{wgsl}");
     // Chain level: the reader's shape is eligible, the

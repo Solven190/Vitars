@@ -306,21 +306,25 @@ pub(super) fn colour_encode_wgsl(spec: ColourConvertSpec) -> String {
 }
 
 
-/// Threads one encode dispatch launches for a part:
+/// Workgroups one encode dispatch launches for a part:
 /// a one- or two-byte guest texel groups the texels
 /// sharing a scratch word under one thread, so the
 /// word lands in one store instead of two atomics a
 /// texel contending for it; wider texels keep a
-/// thread each. The shader derives the same grouping
-/// from the push constants, so the two spellings of
-/// the count must agree.
-pub(super) fn guest_encode_threads(width: u32, rows: u32, guest_bpp: u32) -> u32 {
+/// thread each. The dispatch is two-dimensional -
+/// group columns across, rows down - so an invocation
+/// names its row and column itself where a flat
+/// dispatch divided and took the remainder by the
+/// runtime group count a thread. The shader derives
+/// the same grouping from the push constants, so the
+/// two spellings of the count must agree.
+pub(super) fn guest_encode_dispatch(width: u32, rows: u32, guest_bpp: u32) -> (u32, u32) {
     let group = match guest_bpp {
         1 => 4,
         2 => 2,
         _ => 1,
     };
-    width.div_ceil(group) * rows
+    (width.div_ceil(group).div_ceil(64), rows)
 }
 
 /// Widening one raw half to the f32 bits the CPU
@@ -347,7 +351,7 @@ const WIDEN_HALF_WGSL: &str = "fn widen_half(h: u32) -> u32 {\n\
 
 /// The encode compute shader for one spelling: one
 /// thread a scratch word's worth of surface texels
-/// (see [`guest_encode_threads`]), loading each from
+/// (see [`guest_encode_dispatch`]), loading each from
 /// the retained image - a byte surface through its
 /// UNORM view, so an sRGB surface's raw bytes recover
 /// as the readback held them, a NaN-capable float
@@ -438,9 +442,9 @@ pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
              if (push.guest_bpp == 1u) {{ group = 4u; }}\n\
              else if (push.guest_bpp == 2u) {{ group = 2u; }}\n\
              let groups = (push.width + group - 1u) / group;\n\
-             if (id.x >= groups * push.rows) {{ return; }}\n\
-             let x0 = (id.x % groups) * group;\n\
-             let y = id.x / groups;\n\
+             if (id.x >= groups || id.y >= push.rows) {{ return; }}\n\
+             let x0 = id.x * group;\n\
+             let y = id.y;\n\
              var word = 0u;\n\
              var count = 0u;\n\
              for (var k = 0u; k < group; k++) {{\n\

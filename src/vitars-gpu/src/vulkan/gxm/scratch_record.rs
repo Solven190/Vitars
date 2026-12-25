@@ -137,13 +137,9 @@ pub(super) unsafe fn record_scratch_copies(
                     0,
                     &push,
                 );
-                d.cmd_dispatch(
-                    command,
-                    guest_encode_threads(copy.source.width, copy.rows, copy.guest_bpp)
-                        .div_ceil(64),
-                    1,
-                    1,
-                );
+                let (dispatch_x, dispatch_y) =
+                    guest_encode_dispatch(copy.source.width, copy.rows, copy.guest_bpp);
+                d.cmd_dispatch(command, dispatch_x, dispatch_y, 1);
                 record_colour_barrier(d, command,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::PipelineStageFlags::TRANSFER,

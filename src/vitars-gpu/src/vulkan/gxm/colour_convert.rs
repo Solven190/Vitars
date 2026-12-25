@@ -197,6 +197,15 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
     // pitch padding or past the surface is zero guest
     // bytes, exactly as the CPU overlay spells it - so
     // the encode is discarded there, not the load alone.
+    // The division spells the stride's reciprocal,
+    // pushed beside it, corrected by the one step the
+    // bound allows: a texel index a surface spells
+    // stays under stride * (height + 1) at the surface
+    // extent cap, so the true row stays under 4097 and
+    // the float product lands within a thousandth of
+    // it, never a whole row out. An integer division
+    // by the runtime stride is a software sequence a
+    // texel on the phone's GPU, paid every conversion.
     let (load, zero_pad, byte_index) = if spec.byte_map != [0; 4] {
         (
             "textureLoad(src_tex, vec2<i32>(i32(min(src_x, push.width - 1u)), \
@@ -204,8 +213,10 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
                 .to_string(),
             "if (!inside) { g0 = 0u; g1 = 0u; g2 = 0u; g3 = 0u; }\n".to_string(),
             "let texel = push.offset.x + u32(pos.y) * push.row_texels + u32(pos.x);\n\
-             let src_x = texel % push.stride_px;\n\
-             let src_y = texel / push.stride_px;\n\
+             var src_y = u32(f32(texel) * push.inv_stride);\n\
+             if ((src_y + 1u) * push.stride_px <= texel) { src_y += 1u; }\n\
+             if (src_y * push.stride_px > texel) { src_y -= 1u; }\n\
+             let src_x = texel - src_y * push.stride_px;\n\
              let inside = src_x < push.width && src_y < push.height;\n"
                 .to_string(),
         )
@@ -218,7 +229,7 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
     };
     format!(
         "@group(0) @binding(0) var src_tex: texture_2d<f32>;\n\
-         struct ConvertPush {{ offset: vec2<u32>, row_texels: u32, stride_px: u32, width: u32, height: u32 }}\n\
+         struct ConvertPush {{ offset: vec2<u32>, row_texels: u32, stride_px: u32, width: u32, height: u32, inv_stride: f32 }}\n\
          var<immediate> push: ConvertPush;\n\
          {ten_table}\
          {helpers}\
@@ -253,7 +264,8 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
 
 /// Push one conversion's window geometry: the source
 /// offset and, byte-mapped, the row texels, surface
-/// stride and extent the load divides by, in the
+/// stride and extent the load divides by and the
+/// stride's reciprocal it divides with, in the
 /// shader's `ConvertPush` order. The caller is
 /// recording inside its safety contract, the pipeline
 /// and its layout already bound.
@@ -263,7 +275,7 @@ pub(super) unsafe fn record_convert_push(
     layout: vk::PipelineLayout,
     spec: ColourConvertSpec,
 ) {
-    let mut push = [0u8; 24];
+    let mut push = [0u8; 28];
     for (slot, value) in push.chunks_exact_mut(4).zip([
         spec.src_offset.0,
         spec.src_offset.1,
@@ -271,6 +283,11 @@ pub(super) unsafe fn record_convert_push(
         spec.byte_map[1],
         spec.byte_map[2],
         spec.byte_map[3],
+        if spec.byte_map[1] == 0 {
+            0
+        } else {
+            (1.0f32 / spec.byte_map[1] as f32).to_bits()
+        },
     ]) {
         slot.copy_from_slice(&value.to_le_bytes());
     }
@@ -334,7 +351,7 @@ pub(super) fn colour_convert_pipeline(
         &colour_convert_wgsl(spec),
         convert_format(spec),
         vk::DescriptorType::SAMPLED_IMAGE,
-        24,
+        28,
     )?;
     converts.push(CachedColourConvert {
         spec,

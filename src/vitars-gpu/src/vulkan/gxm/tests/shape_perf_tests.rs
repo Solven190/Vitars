@@ -1727,3 +1727,121 @@ fn bench_aux_pipeline_variants() {
         started.elapsed().as_secs_f64() * 1000.0
     );
 }
+
+/// The auxiliary shaders that walk a surface texel by
+/// texel carry no integer division by a runtime value:
+/// the byte-mapped conversion divides its texel index
+/// by the surface stride, and the guest encode divides
+/// its invocation by the row's group count, and a
+/// mobile GPU spells each as a software sequence per
+/// texel. The conversion takes the stride's reciprocal
+/// pushed beside it and corrects the quotient whole,
+/// and the encode dispatches in two dimensions so the
+/// invocation names its row and column itself. The
+/// reciprocal quotient is exact over every stride and
+/// texel a surface spells, which the mirror below
+/// proves against the division it replaces.
+#[test]
+fn aux_surface_shaders_carry_no_runtime_division() {
+    let mapped = ColourConvertSpec {
+        surface_base: 0x4100_0000,
+        colour_selector: 0,
+        descriptor_base: 0x9a,
+        descriptor_selector: 0,
+        float_source: true,
+        src_offset: (0, 0),
+        byte_map: [360, 384, 360, 204],
+        float_output: false,
+    };
+    let convert = colour_convert_wgsl(mapped);
+    assert!(
+        !convert.contains("% push.stride_px") && !convert.contains("/ push.stride_px"),
+        "byte-mapped convert divides by the stride:\n{convert}"
+    );
+    assert!(convert.contains("push.inv_stride"), "{convert}");
+    let encode = guest_encode_wgsl(GuestEncodeSpec {
+        surface_base: 0x4100_0000,
+        colour_selector: 0,
+        float_source: true,
+        raw_halves: false,
+    });
+    assert!(
+        !encode.contains("% groups") && !encode.contains("/ groups"),
+        "guest encode divides by the group count:\n{encode}"
+    );
+    // The quotient the shader spells: the reciprocal
+    // product truncated, then corrected by the one
+    // step the bound allows. A texel index a surface
+    // spells stays under stride * (height + 1) with
+    // height at the surface extent cap, so the true
+    // quotient stays under 4097 and the float product
+    // lands within a thousandth of it.
+    for stride in [1u32, 2, 3, 7, 96, 360, 384, 720, 960, 1024, 4095, 4096] {
+        let inv = 1.0f32 / stride as f32;
+        for texel in 0..stride * 4097 {
+            let mut row = (texel as f32 * inv) as u32;
+            if (row + 1) * stride <= texel {
+                row += 1;
+            }
+            if row * stride > texel {
+                row -= 1;
+            }
+            assert_eq!(row, texel / stride, "stride {stride} texel {texel}");
+        }
+    }
+}
+
+/// The logged byte-mapped conversion chain whole: a
+/// 360x204 writer at stride 384 and the tight-row
+/// descriptor reading it back, drawn repeatedly so
+/// the conversion's per-texel work stands in the
+/// timing. Ignored bench.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_byte_mapped_convert_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut writer = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    {
+        let target = writer.target.as_mut().expect("target");
+        target.data_addr = 0x8b1b_c8c0;
+        target.width = 360;
+        target.height = 204;
+        target.stride_px = 384;
+        target.format = 0x4100_0000;
+    }
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x8b1b_c8c0;
+        tex.width = 360;
+        tex.height = 204;
+        tex.base_format = 0x9a;
+        tex.row_bytes = 1440;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0; 360 * 204 * 4]);
+    }
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x8d00_0000;
+    let scenes = [writer, reader];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    for _ in 0..5 {
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, [0.0, 0.0, 0.0, 1.0], 0)
+                .expect("convert chain"),
+        );
+    }
+    let started = std::time::Instant::now();
+    for _ in 0..100 {
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, [0.0, 0.0, 0.0, 1.0], 0)
+                .expect("convert chain"),
+        );
+    }
+    eprintln!(
+        "bench byte-mapped convert chain: 100 chains in {:.1}ms",
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+}
