@@ -7,18 +7,6 @@
 
 use super::*;
 
-/// Whether a guest range overlaps a surface's bytes:
-/// the one overlap judgement substitution's touch,
-/// claim, window and clone stages share.
-pub(super) fn substitute_overlaps(addr: u32, range: u64, surface: &TargetSurface) -> bool {
-    ranges_overlap(
-        addr,
-        range,
-        surface.addr,
-        surface_bytes(surface),
-    )
-}
-
 /// One scene's substitution scan whole: the surfaces it
 /// judges against, the probes and crossings a verdict
 /// may spend, and the verdicts it has earned so far.
@@ -215,7 +203,7 @@ impl<'a> SubstituteScan<'a> {
                             self.live,
                             self.earlier_planes,
                             &self.standing_surfaces,
-                            &substitute_overlaps,
+                            &colour_surface_overlaps,
                         )?;
                     // A reconstruction this scene already
                     // spelled answers whole, mixed tail
@@ -367,7 +355,7 @@ impl<'a> SubstituteScan<'a> {
                         depth_exact,
                         self.live,
                         self.earlier_planes,
-                        &substitute_overlaps,
+                        &colour_surface_overlaps,
                     );
                     // The bind a retained direct or conversion
                     // pushes inside the match, for the memo.
@@ -456,7 +444,7 @@ impl<'a> SubstituteScan<'a> {
                                 &self.standing,
                                 self.live,
                                 self.earlier_planes,
-                                &substitute_overlaps,
+                                &colour_surface_overlaps,
                                 unanswered_claim.expect("guard checked"),
                             );
                             return refuse(IneligibleReason::Texture);

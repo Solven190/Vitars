@@ -57,12 +57,7 @@ pub(super) fn substitute_touches(
                         })
                         || (bound.tex.guest_bytes_unwritten
                             && retained.images.keys().any(|key| {
-                                ranges_overlap(
-                                    bound.tex.data_addr,
-                                    range,
-                                    key.addr,
-                                    surface_bytes(key),
-                                )
+                                colour_surface_overlaps(bound.tex.data_addr, range, key)
                             }))
                 })
         })

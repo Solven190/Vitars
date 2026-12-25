@@ -30,11 +30,10 @@ impl GxmSceneRenderer {
         if !keep_earlier
             && texture.guest_bytes_unwritten
             && self.state.retained.images.keys().any(|key| {
-                ranges_overlap(
+                colour_surface_overlaps(
                     texture.data_addr,
                     texture_guest_bytes(texture),
-                    key.addr,
-                    surface_bytes(key),
+                    key,
                 )
             })
         {

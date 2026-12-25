@@ -121,12 +121,7 @@ impl RetainedTargets {
         self.images
             .iter()
             .filter(|(other, _)| {
-                ranges_overlap(
-                    key.addr,
-                    range,
-                    other.addr,
-                    surface_bytes(other),
-                )
+                colour_surface_overlaps(key.addr, range, other)
             })
             .max_by_key(|(_, image)| image.seq)
             .is_some_and(|(other, _)| *other == key)
@@ -174,12 +169,7 @@ impl RetainedTargets {
             .images
             .keys()
             .filter(|key| {
-                ranges_overlap(
-                    addr,
-                    range,
-                    key.addr,
-                    surface_bytes(key),
-                )
+                colour_surface_overlaps(addr, range, key)
             })
             .copied()
             .collect();
@@ -309,12 +299,7 @@ impl RetainedTargets {
             .keys()
             .filter(|key| {
                 Some(key.addr) != keep_addr
-                    && ranges_overlap(
-                    addr,
-                    range,
-                    key.addr,
-                    surface_bytes(key),
-                )
+                    && colour_surface_overlaps(addr, range, key)
             })
             .copied()
             .collect();

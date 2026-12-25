@@ -73,7 +73,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
     encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
     self_specs: &mut SelfWindowSpecCache,
 ) -> PlanResult<(std::borrow::Cow<'a, RenderScene>, DirectBinds, WindowFills, ClaimedStats)> {
-    let overlaps = substitute_overlaps;
+    let overlaps = colour_surface_overlaps;
     let touches = substitute_touches(
         scene,
         live,

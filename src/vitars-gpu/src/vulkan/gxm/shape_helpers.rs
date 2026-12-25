@@ -13,6 +13,14 @@ pub(super) fn surface_bytes(surface: &TargetSurface) -> u64 {
         .saturating_mul(bpp)
 }
 
+/// Whether a guest range overlaps a colour surface's bytes:
+/// the one overlap judgement the retained store, the
+/// seed and substitution's touch, claim, window and
+/// clone stages share.
+pub(super) fn colour_surface_overlaps(addr: u32, range: u64, surface: &TargetSurface) -> bool {
+    ranges_overlap(addr, range, surface.addr, surface_bytes(surface))
+}
+
 pub(super) fn ranges_overlap(a_addr: u32, a_bytes: u64, b_addr: u32, b_bytes: u64) -> bool {
     if a_addr == 0 || b_addr == 0 {
         return false;

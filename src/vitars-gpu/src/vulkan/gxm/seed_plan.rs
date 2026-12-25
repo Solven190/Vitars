@@ -133,12 +133,7 @@ fn seed_writer(
     // Tight rows sit inside priced ranges, so a
     // priced miss is a tight miss without walking
     // rows: the steady pass pays the cheap test.
-    if !ranges_overlap(
-        target.data_addr,
-        target_bytes(target),
-        surface.addr,
-        surface_bytes(surface),
-    ) {
+    if !colour_surface_overlaps(target.data_addr, target_bytes(target), surface) {
         return None;
     }
     if !surface_tight_intersects_descriptor(tight, surface) {
