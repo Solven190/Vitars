@@ -42,7 +42,17 @@ pub(super) fn convert_format(spec: ColourConvertSpec) -> vk::Format {
 /// the CPU round does, where adding a half first
 /// would round the largest value below a half up
 /// whole; the S5 lane is its 32 CPU bytes tabled,
-/// its float spelling's ties included.
+/// its float spelling's ties included. A packed
+/// float lane's scale is a power of two, spelled
+/// as its biased exponent field in bits where an
+/// `exp2` a lane is a special-function sequence a
+/// texel, and the SE5M9 word's finest shared
+/// exponent follows from the largest lane's own
+/// exponent - the candidate sixteen past it,
+/// corrected by the one step the 511.5 mantissa
+/// bound allows, saturating where the CPU search
+/// fell off its end - where the search paid that
+/// sequence up to thirty-two times a texel.
 pub(super) const CONVERT_HELPERS: &str = r#"
     fn clamped(v: f32) -> f32 {
     return min(select(0.0, v, v > 0.0), 1.0);
@@ -86,30 +96,59 @@ pub(super) const CONVERT_HELPERS: &str = r#"
     }
     return min((full + (1u << (shift - 1u))) >> shift, max_finite);
     }
+    fn pow2_scale(biased: u32) -> f32 {
+    return bitcast<f32>(biased << 23u);
+    }
     fn ten_bit_value(bits: u32) -> f32 {
     let exp = bits >> 5u;
     let mant = bits & 0x1fu;
     if (exp == 0u) {
-    return f32(mant) * exp2(-19.0);
+    return f32(mant) * pow2_scale(108u);
     }
-    return (1.0 + f32(mant) / 32.0) * exp2(f32(exp) - 15.0);
+    return (1.0 + f32(mant) * 0.03125) * pow2_scale(exp + 112u);
     }
     fn ten_bit_byte(bits: u32) -> u32 {
     return clamp_byte(ten_bit_value(bits));
     }
     fn f11_value(bits: u32, mant: u32) -> f32 {
     let exp = bits >> mant;
-    let frac = f32(bits & ((1u << mant) - 1u)) / f32(1u << mant);
+    let frac = f32(bits & ((1u << mant) - 1u)) * pow2_scale(127u - mant);
     if (exp == 0u) {
-    return frac * exp2(-14.0);
+    return frac * pow2_scale(113u);
     }
-    return (1.0 + frac) * exp2(f32(exp) - 15.0);
+    return (1.0 + frac) * pow2_scale(exp + 112u);
     }
     fn f11_byte(bits: u32, mant: u32) -> u32 {
     return clamp_byte(f11_value(bits, mant));
     }
     fn se5_value(m: u32, exp: u32) -> f32 {
-    return f32(m) * exp2(f32(exp) - 24.0);
+    return f32(m) * pow2_scale(exp + 103u);
+    }
+    fn se5_word(a0: f32, a1: f32, a2: f32) -> u32 {
+    let x0 = max(a0, 0.0);
+    let x1 = max(a1, 0.0);
+    let x2 = max(a2, 0.0);
+    let c0 = select(x0, 0.0, x0 != x0);
+    let c1 = select(x1, 0.0, x1 != x1);
+    let c2 = select(x2, 0.0, x2 != x2);
+    let top = max(c0, max(c1, c2));
+    let e = i32((bitcast<u32>(top) >> 23u) & 0xffu) - 127;
+    var exp = u32(clamp(e + 16, 0, 31));
+    var scale = pow2_scale(151u - exp);
+    var m0 = u32(floor(c0 * scale + 0.5));
+    var m1 = u32(floor(c1 * scale + 0.5));
+    var m2 = u32(floor(c2 * scale + 0.5));
+    if (m0 > 0x1ffu || m1 > 0x1ffu || m2 > 0x1ffu) {
+    if (exp == 31u) {
+    return (31u << 27u) | (0x1ffu << 18u) | (0x1ffu << 9u) | 0x1ffu;
+    }
+    exp += 1u;
+    scale = pow2_scale(151u - exp);
+    m0 = u32(floor(c0 * scale + 0.5));
+    m1 = u32(floor(c1 * scale + 0.5));
+    m2 = u32(floor(c2 * scale + 0.5));
+    }
+    return (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;
     }
     fn se5_byte(m: u32, exp: u32) -> u32 {
     return clamp_byte(se5_value(m, exp));

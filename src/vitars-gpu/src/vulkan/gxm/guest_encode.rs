@@ -91,23 +91,9 @@ pub(super) fn colour_encode_wgsl(spec: ColourConvertSpec) -> String {
                 } else {
                     ["c.r", "c.g", "c.b"]
                 };
-                format!(
-                    "var se5 = (31u << 27u) | (0x1ffu << 18u) | (0x1ffu << 9u) | 0x1ffu;\n\
-                     for (var exp = 0u; exp <= 31u; exp++) {{\n\
-                         let scale = exp2(24.0 - f32(exp));\n\
-                         let m0 = u32(floor(max({}, 0.0) * scale + 0.5));\n\
-                         let m1 = u32(floor(max({}, 0.0) * scale + 0.5));\n\
-                         let m2 = u32(floor(max({}, 0.0) * scale + 0.5));\n\
-                         if (m0 <= 0x1ffu && m1 <= 0x1ffu && m2 <= 0x1ffu) {{\n\
-                             se5 = (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;\n\
-                             break;\n\
-                         }}\n\
-                     }}\n\
-                     {}",
-                    lanes[0],
-                    lanes[1],
-                    lanes[2],
-                    guest_bytes("se5", 4)
+                guest_bytes(
+                    &format!("se5_word({}, {}, {})", lanes[0], lanes[1], lanes[2]),
+                    4,
                 )
             }
             // U2F10F10F10 under a 2-bit unorm alpha, red
@@ -258,31 +244,20 @@ pub(super) fn colour_encode_wgsl(spec: ColourConvertSpec) -> String {
             )
         }
         // SE5M9M9M9: the finest shared exponent the
-        // largest channel fits, as the CPU encode walks
-        // it, so the decode lands nearest the bytes.
+        // largest channel fits, so the decode lands
+        // nearest the bytes.
         0x3100_0000 => {
             let lanes = if cs == 1 {
                 ["b", "g", "r"]
             } else {
                 ["r", "g", "b"]
             };
-            format!(
-                "var se5 = 0u;\n\
-                 for (var exp = 0u; exp <= 31u; exp++) {{\n\
-                     let scale = exp2(24.0 - f32(exp));\n\
-                     let m0 = u32(floor(f32({}) / 255.0 * scale + 0.5));\n\
-                     let m1 = u32(floor(f32({}) / 255.0 * scale + 0.5));\n\
-                     let m2 = u32(floor(f32({}) / 255.0 * scale + 0.5));\n\
-                     if (m0 <= 0x1ffu && m1 <= 0x1ffu && m2 <= 0x1ffu) {{\n\
-                         se5 = (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;\n\
-                         break;\n\
-                     }}\n\
-                 }}\n\
-                 {}",
-                lanes[0],
-                lanes[1],
-                lanes[2],
-                guest_bytes("se5", 4)
+            guest_bytes(
+                &format!(
+                    "se5_word(f32({}) / 255.0, f32({}) / 255.0, f32({}) / 255.0)",
+                    lanes[0], lanes[1], lanes[2]
+                ),
+                4,
             )
         }
         // U2F10F10F10 from bytes: the lane word whose

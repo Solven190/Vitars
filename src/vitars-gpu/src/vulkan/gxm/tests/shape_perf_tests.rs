@@ -1845,3 +1845,216 @@ fn bench_byte_mapped_convert_chain() {
         started.elapsed().as_secs_f64() * 1000.0
     );
 }
+
+/// The auxiliary shaders carry no `exp2` and no
+/// shared-exponent search: a packed-float lane's
+/// scale is a power of two, so its biased exponent
+/// field spells it whole as bits, and the SE5M9
+/// encode's finest exponent follows from the
+/// largest lane's own exponent - the candidate
+/// `e + 16`, corrected by the one step the
+/// mantissa bound allows, saturating where the
+/// search fell off its end. An `exp2` a lane is a
+/// special-function sequence a texel on the phone
+/// GPU, and the search paid it up to thirty-two
+/// times a texel beside three floors. The mirror
+/// below proves the candidate spelling against
+/// the CPU search it replaces, thresholds and
+/// saturation included.
+#[test]
+fn aux_surface_shaders_carry_no_exp2_or_se5_search() {
+    let convert = colour_convert_wgsl(ColourConvertSpec {
+        surface_base: 0x3100_0000,
+        colour_selector: 0,
+        descriptor_base: 0x1a,
+        descriptor_selector: 0,
+        float_source: true,
+        src_offset: (0, 0),
+        byte_map: [0; 4],
+        float_output: false,
+    });
+    assert!(!convert.contains("exp2"), "convert exp2:\n{convert}");
+    assert!(
+        !convert.contains("for (var exp"),
+        "convert se5 search:\n{convert}"
+    );
+    for float_source in [true, false] {
+        let encode = guest_encode_wgsl(GuestEncodeSpec {
+            surface_base: 0x3100_0000,
+            colour_selector: 0,
+            float_source,
+            raw_halves: false,
+        });
+        assert!(!encode.contains("exp2"), "encode exp2:\n{encode}");
+        assert!(
+            !encode.contains("for (var exp"),
+            "encode se5 search:\n{encode}"
+        );
+    }
+    for base_format in [0x19, 0x1a, 0x9a] {
+        let decode = guest_decode_wgsl(GuestDecodeSpec {
+            base_format,
+            selector: 0,
+            float_texels: false,
+            byte_texels: false,
+            raw_texels: false,
+        });
+        assert!(!decode.contains("exp2"), "decode {base_format:#x} exp2:\n{decode}");
+    }
+    // The scale bits are the power of two whole.
+    for exp in 1..=31u32 {
+        assert_eq!(
+            f32::from_bits((exp + 112) << 23),
+            ((exp as f32) - 15.0).exp2(),
+            "f11/ten-bit scale exp {exp}"
+        );
+        assert_eq!(
+            f32::from_bits((exp + 103) << 23),
+            ((exp as f32) - 24.0).exp2(),
+            "se5 scale exp {exp}"
+        );
+        assert_eq!(
+            f32::from_bits((151 - exp) << 23),
+            (24.0 - exp as f32).exp2(),
+            "se5 encode scale exp {exp}"
+        );
+    }
+    // The candidate spelling the shader takes,
+    // against the CPU search over lanes at every
+    // exponent, both sides of the 511.5 mantissa
+    // threshold, and the saturation end.
+    let direct = |lanes: [f32; 3]| -> u32 {
+        let clean = lanes.map(|v| {
+            let v = v.max(0.0);
+            if v >= 0.0 { v } else { 0.0 }
+        });
+        let top = clean[0].max(clean[1]).max(clean[2]);
+        let e = ((top.to_bits() >> 23) & 0xff) as i32 - 127;
+        let mut exp = (e + 16).clamp(0, 31) as u32;
+        loop {
+            let scale = f32::from_bits((151 - exp) << 23);
+            let m = clean.map(|v| (v * scale + 0.5).floor() as u32);
+            if m.iter().all(|m| *m <= 0x1ff) {
+                return (exp << 27) | (m[2] << 18) | (m[1] << 9) | m[0];
+            }
+            if exp == 31 {
+                return (31 << 27) | (0x1ff << 18) | (0x1ff << 9) | 0x1ff;
+            }
+            exp += 1;
+            assert!(exp <= (e + 16).clamp(0, 31) as u32 + 1, "one correction step");
+        }
+    };
+    let mut values = vec![
+        0.0,
+        -0.0,
+        -1.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::MIN_POSITIVE,
+        1e-30,
+        65504.0,
+        65471.0,
+        65472.0,
+        65535.0,
+        65536.0,
+        1e30,
+    ];
+    for e in -24..=17i32 {
+        for frac in [1.0f32, 1.25, 1.5, 1.9, 1.99, 1.996, 1.9999] {
+            values.push(frac * f32::from_bits(((e + 127) as u32) << 23));
+        }
+    }
+    for &a in &values {
+        for lanes in [[a, a * 0.5, a * 0.25], [0.0, a, 0.0], [a, f32::NAN, -3.0]] {
+            assert_eq!(
+                direct(lanes),
+                encode_se5_float(lanes),
+                "lanes {lanes:?}"
+            );
+        }
+    }
+    // The byte spelling whole: every byte triple's
+    // largest lane decides, so sweep the largest
+    // against the CPU byte search at each selector.
+    for sel in [0u32, 1] {
+        for hi in 0..=255u8 {
+            for lanes in [[hi, hi / 2, hi / 3], [0, hi, 0]] {
+                let floats = lanes.map(|c| c as f32 / 255.0);
+                let ordered = if sel == 1 {
+                    [floats[2], floats[1], floats[0]]
+                } else {
+                    floats
+                };
+                assert_eq!(
+                    direct(ordered),
+                    encode_se5(lanes, sel),
+                    "sel {sel} lanes {lanes:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A fullscreen SE5M9 writer read back under the
+/// crossed F11F11F10 descriptor, so every texel
+/// pays the shared-exponent encode and the three
+/// packed-float decode lanes in the conversion.
+/// Ignored bench.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_se5_convert_chain() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut writer = scene(vec![draw([1.0, 0.5, 0.25, 1.0])]);
+    {
+        let target = writer.target.as_mut().expect("target");
+        target.data_addr = 0x8b1b_c8c0;
+        target.width = 960;
+        target.height = 544;
+        target.stride_px = 960;
+        target.format = 0x3100_0000;
+    }
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = 0x8b1b_c8c0;
+        tex.width = 960;
+        tex.height = 544;
+        tex.base_format = 0x1a;
+        tex.row_bytes = 960 * 4;
+        tex.guest_bytes_unwritten = true;
+        tex.rgba = Texels::ready(vec![0; 960 * 544 * 4]);
+    }
+    let mut reader = scene(vec![bound]);
+    reader.target.as_mut().expect("target").data_addr = 0x8d00_0000;
+    let scenes = [writer, reader];
+    let mut renderer = GxmSceneRenderer::new(&device);
+    for _ in 0..5 {
+        chain_drawn(
+            renderer
+                .draw_chain(&device, &scenes, [0.0, 0.0, 0.0, 1.0], 0)
+                .expect("se5 convert chain"),
+        );
+    }
+    assert!(
+        !renderer.state.colour_converts.is_empty(),
+        "crossed spelling converts on the GPU"
+    );
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            chain_drawn(
+                renderer
+                    .draw_chain(&device, &scenes, [0.0, 0.0, 0.0, 1.0], 0)
+                    .expect("se5 convert chain"),
+            );
+        }
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "bench se5 convert chain: 100 chains median {:.1}ms",
+        times[times.len() / 2]
+    );
+}
