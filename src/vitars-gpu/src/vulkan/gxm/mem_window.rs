@@ -273,7 +273,11 @@ pub(super) fn window_overlaps(window: &(u32, Arc<[u8]>), addr: u32, bytes: u64) 
 /// captured bytes, as the wgpu fill copies texel rows. The
 /// capture may have skipped reading the covered bytes at all,
 /// so binding them unfilled would read zeroes the guest never
-/// wrote. Returns whether the window touched the surface.
+/// wrote. Each row's meeting with the window is one span
+/// copied whole, a short readback filling only its prefix of
+/// that span, where the per-byte spelling divided and took
+/// the remainder a byte to find the same rows. Returns
+/// whether the window touched the surface.
 pub(super) fn fill_window_from_raw(
     window: &mut (u32, Arc<[u8]>),
     base: u32,
@@ -288,20 +292,34 @@ pub(super) fn fill_window_from_raw(
         return false;
     }
     let mut bytes = window.1.to_vec();
-    let start = u64::from(window.0);
-    for (i, byte) in bytes.iter_mut().enumerate() {
-        let guest = start + i as u64;
-        if guest < u64::from(base) {
-            continue;
-        }
-        let offset = guest - u64::from(base);
-        let (row, col) = (offset / pitch.max(1), offset % pitch.max(1));
-        if row >= u64::from(height) || col >= u64::from(width) * 8 {
-            continue;
-        }
-        let at = (row * u64::from(width) * 8 + col) as usize;
-        if let Some(value) = readback.get(at) {
-            *byte = *value;
+    let tight = u64::from(width) * 8;
+    if tight > 0 && !readback.is_empty() {
+        let (lo, hi) = (
+            u64::from(window.0),
+            u64::from(window.0) + window.1.len() as u64,
+        );
+        let base = u64::from(base);
+        // The rows the window can meet: bounded by the
+        // window itself, so a tall surface under a short
+        // window enumerates only the rows it touches. The
+        // overlap above leaves `base < hi`, so the last
+        // row's subtraction cannot underflow.
+        let first = lo.saturating_sub(base) / pitch;
+        let last = ((hi - 1 - base) / pitch + 1).min(u64::from(height));
+        for row in first..last {
+            let row_start = base + row * pitch;
+            let (start, end) = (lo.max(row_start), hi.min(row_start + tight));
+            if start >= end {
+                continue;
+            }
+            let src = row * tight + (start - row_start);
+            if src >= readback.len() as u64 {
+                continue;
+            }
+            let take = (end - start).min(readback.len() as u64 - src) as usize;
+            let dst = (start - lo) as usize;
+            bytes[dst..dst + take]
+                .copy_from_slice(&readback[src as usize..src as usize + take]);
         }
     }
     window.1 = bytes.into();

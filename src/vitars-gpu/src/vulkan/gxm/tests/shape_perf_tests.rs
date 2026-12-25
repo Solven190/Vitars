@@ -458,6 +458,185 @@ fn bench_substitute_clone_raw64_windows() {
     );
 }
 
+/// The raw64 refill against its byte oracle: every
+/// geometry, window placement and readback length here
+/// lands exactly the bytes the per-byte spelling lands,
+/// pitch padding and bytes past the surface keeping the
+/// captured bytes, a short readback filling only its
+/// prefix, and the touched verdict matching whole,
+/// padding-only and zero-address windows included.
+#[test]
+fn raw64_window_refill_matches_byte_oracle() {
+    const BASE: u32 = 0x8000_0000;
+    // The oracle: guest byte for guest byte, as the fill
+    // spelled it before row spans copied it.
+    let oracle = |addr: u32,
+                  captured: &[u8],
+                  base: u32,
+                  width: u32,
+                  height: u32,
+                  stride_px: u32,
+                  readback: &[u8]|
+     -> (bool, Vec<u8>) {
+        let pitch = u64::from(stride_px.max(width)) * 8;
+        let surface = pitch.saturating_mul(u64::from(height));
+        let overlaps = addr != 0
+            && base != 0
+            && u64::from(addr) < u64::from(base).saturating_add(surface)
+            && u64::from(base) < u64::from(addr).saturating_add(captured.len() as u64);
+        if !overlaps {
+            return (false, captured.to_vec());
+        }
+        let mut bytes = captured.to_vec();
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            let guest = u64::from(addr) + i as u64;
+            if guest < u64::from(base) {
+                continue;
+            }
+            let offset = guest - u64::from(base);
+            let (row, col) = (offset / pitch.max(1), offset % pitch.max(1));
+            if row >= u64::from(height) || col >= u64::from(width) * 8 {
+                continue;
+            }
+            if let Some(value) = readback.get((row * u64::from(width) * 8 + col) as usize) {
+                *byte = *value;
+            }
+        }
+        (true, bytes)
+    };
+    let check = |addr: u32, len: usize, base: u32, width: u32, height: u32, stride: u32, read: usize| {
+        let captured: Vec<u8> = (0..len).map(|at| ((at * 37 + 11) % 251) as u8).collect();
+        let readback: Vec<u8> = (0..read).map(|at| ((at * 91 + 7) % 241) as u8).collect();
+        let (touched, want) = oracle(addr, &captured, base, width, height, stride, &readback);
+        let mut window = (addr, Arc::<[u8]>::from(captured.as_slice()));
+        let held = window.1.clone();
+        assert_eq!(
+            fill_window_from_raw(&mut window, base, width, height, stride, &readback),
+            touched,
+            "verdict addr {addr:#x} len {len} base {base:#x} {width}x{height} stride {stride} read {read}"
+        );
+        assert_eq!(
+            &window.1[..],
+            &want[..],
+            "bytes addr {addr:#x} len {len} base {base:#x} {width}x{height} stride {stride} read {read}"
+        );
+        assert_eq!(
+            Arc::ptr_eq(&window.1, &held),
+            !touched,
+            "allocation addr {addr:#x} len {len} base {base:#x} {width}x{height} stride {stride} read {read}"
+        );
+    };
+    for (width, height, stride) in [
+        (16, 9, 20),
+        (16, 9, 16),
+        (3, 5, 2),
+        (1, 1, 1),
+        (0, 4, 4),
+        (4, 0, 4),
+        (5, 3, 5),
+    ] {
+        let pitch = u64::from(stride.max(width)) * 8;
+        let tight = u64::from(width) * 8;
+        let surface = pitch * u64::from(height);
+        for offset in [
+            -37i64,
+            -1,
+            0,
+            7,
+            tight as i64 - 3,
+            pitch as i64 - 2,
+            pitch as i64 + 5,
+            surface as i64 - 3,
+            surface as i64,
+            surface as i64 + 10,
+        ] {
+            for len in [0usize, 1, 17, (pitch * 2 + 13) as usize, (surface + 64) as usize] {
+                for read in [
+                    0usize,
+                    1,
+                    (tight / 2) as usize,
+                    (tight * u64::from(height)).saturating_sub(1) as usize,
+                    (tight * u64::from(height)) as usize,
+                    (tight * u64::from(height) + 31) as usize,
+                ] {
+                    check(
+                        (i64::from(BASE) + offset) as u32,
+                        len,
+                        BASE,
+                        width,
+                        height,
+                        stride,
+                        read,
+                    );
+                }
+            }
+        }
+    }
+    // A zero guest address on either side touches nothing.
+    check(0, 64, BASE, 4, 4, 4, 128);
+    check(BASE, 64, 0, 4, 4, 4, 128);
+}
+
+/// Ignored: a bench, run explicitly. Median raw64
+/// refill, the captured clone included as production
+/// pays it: a whole tight 720x408 surface, the same
+/// surface at a padded pitch under a window shifted off
+/// its rows, and the 32 shared 64x64 refills the clone
+/// bench above still builds.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_raw64_window_refill() {
+    const BASE: u32 = 0x8000_0000;
+    // Prime the allocator at the shapes' size first: the
+    // first large refill otherwise pays heap growth its
+    // successors do not, whatever shape runs first.
+    for _ in 0..8 {
+        let warm = vec![9u8; 736 * 408 * 8 + 58];
+        std::hint::black_box(&warm);
+    }
+    let shapes: [(&str, u32, usize, u32, u32, u32, usize); 3] = [
+        ("tight-720x408", BASE, 720 * 408 * 8, 720, 408, 720, 1),
+        (
+            "padded-720x408",
+            BASE - 29,
+            736 * 408 * 8 + 58,
+            720,
+            408,
+            736,
+            1,
+        ),
+        ("shared-32x64x64", BASE, 64 * 64 * 8, 64, 64, 64, 32),
+    ];
+    for (name, addr, len, width, height, stride, refills) in shapes {
+        let captured: Arc<[u8]> = vec![9u8; len].into();
+        let readback: Vec<u8> = (0..width as usize * height as usize * 8)
+            .map(|at| (at % 251) as u8)
+            .collect();
+        let mut refill_ms = Vec::new();
+        for rep in 0..34 {
+            let started = std::time::Instant::now();
+            let mut landed = 0usize;
+            for _ in 0..refills {
+                let mut window = (addr, captured.clone());
+                assert!(fill_window_from_raw(
+                    &mut window, BASE, width, height, stride, &readback
+                ));
+                landed += window.1.len();
+                std::hint::black_box(&window.1);
+            }
+            if rep >= 3 {
+                refill_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+            }
+            std::hint::black_box(landed);
+        }
+        refill_ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench raw64 window refill {name}: median {:.3}ms",
+            refill_ms[refill_ms.len() / 2]
+        );
+    }
+}
+
 /// A draw whose viewport is the rectangle
 /// `(x, y, width, height)` of a 720x408 target.
 fn viewport_draw(x: f32, y: f32, width: f32, height: f32) -> GxmDraw {
