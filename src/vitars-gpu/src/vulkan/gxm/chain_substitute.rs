@@ -318,43 +318,14 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     ));
                     continue;
                 }
-                // A descriptor crossing into an earlier
-                // plane is judged against the mixed byte
-                // space whole: where a plane byte wrote last
-                // and the plan injects it, no direct bind
-                // or GPU conversion of the colour surfaces
-                // spells those bytes, so the mixed
-                // reconstruction - patched byte view where
-                // one spells it, CPU below otherwise - is
-                // the one answer.
-                // Where no plan spells it, the refusal
-                // below names it rather than leaving stale
-                // guest bytes standing.
-                let plane_intersects = writers.iter().any(|writer| match writer {
-                    ByteWriter::Plane { ranges, .. } => ranges.iter().any(|&(addr, bytes)| {
-                        ranges_overlap(tex.data_addr, range, addr, bytes)
-                            && descriptor_tight_intersects_range(tex, addr, bytes)
-                    }),
-                    ByteWriter::Colour(_) => false,
-                });
-                let mixed = if plane_intersects && (!plane_shaped || at_live_base) {
-                    mixed_overlay_plan(tex, &standing_surfaces, writers)
-                } else {
-                    None
-                };
-                let mixed_injects = mixed
-                    .as_ref()
-                    .is_some_and(|plan| !plan.injections.is_empty());
-                // A plane byte in the descriptor's tight
-                // rows that no mixed plan spells refuses
-                // before any colour answer: a direct bind,
-                // conversion or overlay of the colour
-                // surfaces alone would ignore the byte the
-                // plane wrote last.
-                if plane_intersects && mixed.is_none() && (!plane_shaped || at_live_base) {
-                    note_mixed_depth_overlap(tex, range, writers);
-                    return refuse(IneligibleReason::Texture);
-                }
+                let (plane_intersects, mixed, mixed_injects) = judge_mixed_plane(
+                    tex,
+                    range,
+                    plane_shaped,
+                    at_live_base,
+                    &standing_surfaces,
+                    writers,
+                )?;
                 let direct_at = direct_standing_bind(tex, &standing, live);
                 if !mixed_injects
                     && let Some(gpu) = direct_at
