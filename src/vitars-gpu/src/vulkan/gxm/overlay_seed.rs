@@ -11,7 +11,7 @@ use super::target_sample::overlay_sample_bytes;
 use super::target_sample_budget::zeroed;
 use super::target_spelling::{TargetSurface, descriptor_is_wide, selector};
 use super::target_texel_decode::decode_float_texel;
-use super::texel_decode::decode_rgba8;
+use super::texture::texel_decode::decode_rgba8;
 
 /// `target`'s starting attachment bytes reconstructed
 /// from the overlay of the standing surfaces' readbacks:
