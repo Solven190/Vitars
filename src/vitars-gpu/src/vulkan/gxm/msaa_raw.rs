@@ -123,8 +123,7 @@ pub(super) fn scene_samples(target: &RttTarget) -> u32 {
 /// The guest byte range `target`'s colour surface
 /// occupies, priced at its stored extent.
 pub(super) fn target_bytes(target: &RttTarget) -> u64 {
-    let (width, height) = stored_extent(target);
-    surface_bytes(target.stride_px, width, height, target.format)
+    surface_bytes(&TargetSurface::from(target))
 }
 
 /// Where sample `sample` of a `samples`-count target

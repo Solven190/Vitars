@@ -137,12 +137,7 @@ fn seed_writer(
         target.data_addr,
         target_bytes(target),
         surface.addr,
-        surface_bytes(
-            surface.stride_px,
-            surface.width,
-            surface.height,
-            surface.format,
-        ),
+        surface_bytes(surface),
     ) {
         return None;
     }

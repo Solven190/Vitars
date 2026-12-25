@@ -67,12 +67,7 @@ pub(super) fn substitute_overlay(
                 tex.data_addr,
                 tight_span,
                 surface.addr,
-                surface_bytes(
-                    surface.stride_px,
-                    surface.width,
-                    surface.height,
-                    surface.format,
-                )
+                surface_bytes(&surface)
                 .saturating_add(pitch),
             )
             }));

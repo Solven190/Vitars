@@ -15,7 +15,7 @@ pub(super) fn substitute_overlaps(addr: u32, range: u64, surface: &TargetSurface
         addr,
         range,
         surface.addr,
-        surface_bytes(surface.stride_px, surface.width, surface.height, surface.format),
+        surface_bytes(surface),
     )
 }
 

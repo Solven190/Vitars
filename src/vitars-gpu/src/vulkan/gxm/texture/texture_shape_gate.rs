@@ -34,7 +34,7 @@ impl GxmSceneRenderer {
                     texture.data_addr,
                     texture_guest_bytes(texture),
                     key.addr,
-                    surface_bytes(key.stride_px, key.width, key.height, key.format),
+                    surface_bytes(key),
                 )
             })
         {

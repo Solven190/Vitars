@@ -6,10 +6,10 @@ use super::*;
 
 /// A surface's guest byte extent, saturating: guest
 /// dimensions are not yet extent-checked here.
-pub(super) fn surface_bytes(stride_px: u32, width: u32, height: u32, format: u32) -> u64 {
-    let bpp = crate::gpu_state::gxm_color_bytes_per_pixel(format).unwrap_or(4) as u64;
-    (stride_px.max(width) as u64)
-        .saturating_mul(height as u64)
+pub(super) fn surface_bytes(surface: &TargetSurface) -> u64 {
+    let bpp = crate::gpu_state::gxm_color_bytes_per_pixel(surface.format).unwrap_or(4) as u64;
+    (surface.stride_px.max(surface.width) as u64)
+        .saturating_mul(surface.height as u64)
         .saturating_mul(bpp)
 }
 

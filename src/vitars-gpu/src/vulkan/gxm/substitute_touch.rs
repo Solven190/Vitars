@@ -61,7 +61,7 @@ pub(super) fn substitute_touches(
                                     bound.tex.data_addr,
                                     range,
                                     key.addr,
-                                    surface_bytes(key.stride_px, key.width, key.height, key.format),
+                                    surface_bytes(key),
                                 )
                             }))
                 })

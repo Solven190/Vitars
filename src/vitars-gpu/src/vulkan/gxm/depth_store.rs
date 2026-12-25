@@ -548,7 +548,7 @@ pub(super) fn record_colour<T>(
     retained.record(key, gpu, cpu, bytes, destroy_colour);
     committed.invalidate_range(
         key.addr,
-        surface_bytes(key.stride_px, key.width, key.height, key.format),
+        surface_bytes(&key),
         destroy,
     );
 }

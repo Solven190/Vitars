@@ -117,7 +117,7 @@ impl RetainedTargets {
     /// rather than a reformatted neighbour's.
     fn latest_is(&mut self, key: RetainedKey) -> bool {
         self.scans += 1;
-        let range = surface_bytes(key.stride_px, key.width, key.height, key.format);
+        let range = surface_bytes(&key);
         self.images
             .iter()
             .filter(|(other, _)| {
@@ -125,7 +125,7 @@ impl RetainedTargets {
                     key.addr,
                     range,
                     other.addr,
-                    surface_bytes(other.stride_px, other.width, other.height, other.format),
+                    surface_bytes(other),
                 )
             })
             .max_by_key(|(_, image)| image.seq)
@@ -178,7 +178,7 @@ impl RetainedTargets {
                     addr,
                     range,
                     key.addr,
-                    surface_bytes(key.stride_px, key.width, key.height, key.format),
+                    surface_bytes(key),
                 )
             })
             .copied()
@@ -313,7 +313,7 @@ impl RetainedTargets {
                     addr,
                     range,
                     key.addr,
-                    surface_bytes(key.stride_px, key.width, key.height, key.format),
+                    surface_bytes(key),
                 )
             })
             .copied()
