@@ -360,19 +360,3 @@ pub(crate) fn f32_to_half(v: f32) -> u16 {
     let round = u16::from(rem > 0x1000 || (rem == 0x1000 && (mant >> 13) & 1 == 1));
     sign | (half + round)
 }
-
-
-/// Convert an IEEE-754 half (binary16) to f32.
-pub(crate) fn half_to_f32(h: u16) -> f32 {
-    let sign = (h >> 15) & 1;
-    let exp = (h >> 10) & 0x1f;
-    let mant = h & 0x3ff;
-    let v = if exp == 0 {
-        (mant as f32) * (1.0 / 16_777_216.0) // subnormal: mant * 2^-24
-    } else if exp == 0x1f {
-        if mant == 0 { f32::INFINITY } else { f32::NAN }
-    } else {
-        (1.0 + mant as f32 / 1024.0) * 2f32.powi(exp as i32 - 15)
-    };
-    if sign == 1 { -v } else { v }
-}

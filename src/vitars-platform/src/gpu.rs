@@ -169,23 +169,25 @@ pub fn wide_base_format(base_format: u32) -> bool {
     )
 }
 
-/// Decode an IEEE-754 half-float to f32.
+/// Decode an IEEE-754 half-float to f32. The exponent
+/// field rebases by bits alone: this runs a lane at a
+/// time over whole surfaces in the substitute encode and
+/// the guest texture decode, where a `powi` a lane priced
+/// the conversion, not the texel. A NaN half keeps the
+/// canonical NaN (sign included) the arithmetic spelling
+/// landed on, never its payload.
 pub fn half_to_f32(h: u16) -> f32 {
-    let sign = (h >> 15) & 1;
-    let exp = ((h >> 10) & 0x1f) as i32;
-    let mant = (h & 0x3ff) as f32;
-    let v = if exp == 0 {
-        mant * 2f32.powi(-24)
-    } else if exp == 0x1f {
-        if h & 0x3ff == 0 {
-            f32::INFINITY
-        } else {
-            f32::NAN
-        }
-    } else {
-        (mant / 1024.0 + 1.0) * 2f32.powi(exp - 15)
+    let sign = ((h >> 15) as u32) << 31;
+    let exp = (h >> 10) & 0x1f;
+    let mant = (h & 0x3ff) as u32;
+    let bits = match exp {
+        // Subnormal: mant * 2^-24, exact in one multiply.
+        0 => return f32::from_bits(sign | (mant as f32 * f32::from_bits(103 << 23)).to_bits()),
+        0x1f if mant == 0 => 0x7f80_0000,
+        0x1f => f32::NAN.to_bits(),
+        _ => ((exp as u32 + 112) << 23) | (mant << 13),
     };
-    if sign == 1 { -v } else { v }
+    f32::from_bits(sign | bits)
 }
 
 /// Encode an f32 as an IEEE-754 half-float,
@@ -2320,7 +2322,7 @@ pub const GXM_BASE_FORMAT_YUV422: u32 = 0x92;
 mod tests {
     use super::{
         TexelSeam, TextureIdentityCounts, TextureIdentityEvent, color_format_to_texture_format,
-        decode_wide_texel, wide_base_format,
+        decode_wide_texel, half_to_f32, wide_base_format,
     };
 
     #[test]
@@ -2417,5 +2419,26 @@ mod tests {
             color_format_to_texture_format(0x2000_0000),
             (0x0C00_0000, false)
         );
+    }
+
+    #[test]
+    fn half_to_f32_spells_every_half_bit_exact() {
+        // The arithmetic spelling this replaces, as oracle:
+        // every one of the 65,536 halves, NaN payload and
+        // signed zero included, lands on the same f32 bits.
+        for h in 0..=u16::MAX {
+            let sign = (h >> 15) & 1;
+            let exp = ((h >> 10) & 0x1f) as i32;
+            let mant = (h & 0x3ff) as f32;
+            let v = if exp == 0 {
+                mant * 2f32.powi(-24)
+            } else if exp == 0x1f {
+                if h & 0x3ff == 0 { f32::INFINITY } else { f32::NAN }
+            } else {
+                (mant / 1024.0 + 1.0) * 2f32.powi(exp - 15)
+            };
+            let want = if sign == 1 { -v } else { v };
+            assert_eq!(half_to_f32(h).to_bits(), want.to_bits(), "{h:#06x}");
+        }
     }
 }
