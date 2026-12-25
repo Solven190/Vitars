@@ -103,20 +103,18 @@ pub(super) struct CachedSeed {
     /// the resolved texel.
     pub(super) raw: bool,
     pub(super) set_layout: vk::DescriptorSetLayout,
-    pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
 }
 
 impl CachedSeed {
     pub(super) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and every handle
-        // here was created on it by `seed_pipeline`.
+        // SAFETY: the owner idled the device first, and
+        // the pipeline was created on it by
+        // `seed_pipeline`. The layouts and module are
+        // shared auxiliary entries and outlive it.
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_shader_module(self.module, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
         }
     }
 }

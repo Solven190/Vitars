@@ -64,8 +64,9 @@ impl GxmSceneRenderer {
     }
     /// The cached composition-seed pipeline for one sample
     /// count and depth format, creating it against
-    /// `render_pass` on a miss. Creation failure frees exactly
-    /// what was made.
+    /// `render_pass` on a miss through the shared auxiliary
+    /// objects. An alpha fix on a raw64 seed spells nothing
+    /// in its shader, so it is the raw pipeline.
     pub(super) fn seed_pipeline(
         &mut self,
         device: &Device,
@@ -77,7 +78,9 @@ impl GxmSceneRenderer {
         raw: bool,
         render_pass: vk::RenderPass,
     ) -> Result<usize, VulkanError> {
-        // A depthless seed names no depth format.
+        // A depthless seed names no depth format, and a
+        // raw64 seed's shader never reads the alpha fix.
+        let alpha_fix = alpha_fix && colour != ColourKind::Raw64;
         let depth_format = if depthless {
             vk::Format::D32_SFLOAT
         } else {
@@ -133,7 +136,7 @@ impl GxmSceneRenderer {
                 format!("textureLoad(seed_tex, {at}, 0)"),
             )
         };
-        let words = wgsl_to_spirv(&format!(
+        let wgsl = format!(
             "@group(0) @binding(0) var seed_tex: {tex_ty};
              @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
                  let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -142,13 +145,11 @@ impl GxmSceneRenderer {
              @fragment fn fs(@builtin(position) pos: vec4<f32>{sample_param}) -> @location(0) {out_ty} {{
                  return {load};
              }}"
-        ))?;
+        );
         let d = device.handle().clone();
-        let mut set_layout = vk::DescriptorSetLayout::null();
-        let mut module = vk::ShaderModule::null();
-        let mut layout = vk::PipelineLayout::null();
-        let built = (|| -> Result<vk::Pipeline, VulkanError> {
-            set_layout = descriptor_layout(
+        let (set_layout, module, layout) = {
+            let mut aux = self.state.aux.borrow_mut();
+            let set_layout = aux.set_layout(
                 &d,
                 &[(
                     0,
@@ -156,13 +157,25 @@ impl GxmSceneRenderer {
                     vk::ShaderStageFlags::FRAGMENT,
                 )],
             )?;
-            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
-            // SAFETY: module_info and the words it borrows outlive the call.
-            module = unsafe { d.create_shader_module(&module_info, None) }?;
-            let set_layouts = [set_layout];
-            let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
-            // SAFETY: layout_info and the layouts it borrows outlive the call.
-            layout = unsafe { d.create_pipeline_layout(&layout_info, None) }?;
+            // The seed has no CPU fallback spelling: a
+            // refused translation is the shader error it
+            // always was, not a plan refusal.
+            let module = aux.module(&d, &wgsl).map_err(|error| match error {
+                PlanError::Vulkan(error) => error,
+                PlanError::Ineligible(_) => {
+                    VulkanError::Shader("seed shader link failed".to_string())
+                }
+            })?;
+            let layout =
+                aux.pipeline_layout(
+                    &d,
+                    set_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                )?;
+            (set_layout, module, layout)
+        };
+        let built = (|| -> Result<vk::Pipeline, VulkanError> {
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
@@ -227,40 +240,20 @@ impl GxmSceneRenderer {
             .map_err(|(_, e)| VulkanError::from(e))?;
             Ok(pipelines[0])
         })();
-        match built {
-            Ok(pipeline) => {
-                self.state.pipelines_created += 1;
-                self.state.seed_pipelines.push(CachedSeed {
-                    samples,
-                    depth_format,
-                    depthless,
-                    colour,
-                    alpha_fix,
-                    raw,
-                    set_layout,
-                    module,
-                    layout,
-                    pipeline,
-                });
-                Ok(self.state.seed_pipelines.len() - 1)
-            }
-            Err(error) => {
-                // SAFETY: creation failed partway; nothing was
-                // submitted naming these handles.
-                unsafe {
-                    if layout != vk::PipelineLayout::null() {
-                        d.destroy_pipeline_layout(layout, None);
-                    }
-                    if module != vk::ShaderModule::null() {
-                        d.destroy_shader_module(module, None);
-                    }
-                    if set_layout != vk::DescriptorSetLayout::null() {
-                        d.destroy_descriptor_set_layout(set_layout, None);
-                    }
-                }
-                Err(error)
-            }
-        }
+        let pipeline = built?;
+        self.state.pipelines_created += 1;
+        self.state.seed_pipelines.push(CachedSeed {
+            samples,
+            depth_format,
+            depthless,
+            colour,
+            alpha_fix,
+            raw,
+            set_layout,
+            layout,
+            pipeline,
+        });
+        Ok(self.state.seed_pipelines.len() - 1)
     }
 
     /// The cached alpha-fix pipeline and its render pass,

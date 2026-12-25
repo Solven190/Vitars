@@ -200,18 +200,21 @@ impl GxmSceneRenderer {
             let pipeline_cache = self.state.pipeline_cache;
             let mut convert_ready = convert_probe(
                 &mut self.state.colour_converts,
+                &self.state.aux,
                 pipeline_cache,
                 device,
                 &pipelines_created,
             );
             let mut decode_ready = decode_probe(
                 &mut self.state.guest_decodes,
+                &self.state.aux,
                 pipeline_cache,
                 device,
                 &pipelines_created,
             );
             let mut encode_ready = encode_probe(
                 &mut self.state.guest_encodes,
+                &self.state.aux,
                 pipeline_cache,
                 device,
                 &pipelines_created,
@@ -260,6 +263,7 @@ impl GxmSceneRenderer {
             );
             let mut plane_source = plane_source_probe(
                 &mut self.state.plane_patches,
+                &self.state.aux,
                 pipeline_cache,
                 device,
                 sampled_depth,

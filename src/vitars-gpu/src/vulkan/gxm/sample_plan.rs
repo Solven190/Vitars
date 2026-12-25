@@ -290,7 +290,6 @@ impl ColourSamplePlan {
 pub(super) struct CachedColourConvert {
     pub(super) spec: ColourConvertSpec,
     pub(super) set_layout: vk::DescriptorSetLayout,
-    pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
     pub(super) render_pass: vk::RenderPass,
@@ -298,14 +297,12 @@ pub(super) struct CachedColourConvert {
 
 impl CachedColourConvert {
     pub(super) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and every
-        // handle here was created on it by `colour_convert`.
+        // SAFETY: the owner idled the device first, and
+        // the pipeline was created on it by `colour_convert`. The
+        // layouts, module and pass are shared auxiliary
+        // entries and outlive it.
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_shader_module(self.module, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
-            device.destroy_render_pass(self.render_pass, None);
         }
     }
 }
@@ -316,7 +313,6 @@ impl CachedColourConvert {
 pub(super) struct CachedGuestDecode {
     pub(super) spec: GuestDecodeSpec,
     pub(super) set_layout: vk::DescriptorSetLayout,
-    pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
     pub(super) render_pass: vk::RenderPass,
@@ -324,14 +320,12 @@ pub(super) struct CachedGuestDecode {
 
 impl CachedGuestDecode {
     pub(super) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and every
-        // handle here was created on it by `guest_decode`.
+        // SAFETY: the owner idled the device first, and
+        // the pipeline was created on it by `guest_decode`. The
+        // layouts, module and pass are shared auxiliary
+        // entries and outlive it.
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_shader_module(self.module, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
-            device.destroy_render_pass(self.render_pass, None);
         }
     }
 }
@@ -348,7 +342,6 @@ pub(super) struct CachedDepthConvert {
     pub(super) samples: u32,
     pub(super) expand: bool,
     pub(super) set_layout: vk::DescriptorSetLayout,
-    pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
     pub(super) render_pass: vk::RenderPass,
@@ -356,14 +349,12 @@ pub(super) struct CachedDepthConvert {
 
 impl CachedDepthConvert {
     pub(super) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and every
-        // handle here was created on it by `depth_convert`.
+        // SAFETY: the owner idled the device first, and
+        // the pipeline was created on it by `depth_convert`. The
+        // layouts, module and pass are shared auxiliary
+        // entries and outlive it.
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_shader_module(self.module, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
-            device.destroy_render_pass(self.render_pass, None);
         }
     }
 }

@@ -293,6 +293,7 @@ impl GxmSceneRenderer {
         let held = self.state.colour_converts.len();
         let index = colour_convert_pipeline(
             &mut self.state.colour_converts,
+            &self.state.aux,
             self.state.pipeline_cache,
             device,
             spec,
@@ -305,13 +306,14 @@ impl GxmSceneRenderer {
 }
 
 /// The cached conversion pipeline for `spec` in
-/// `converts`, creating it on a miss. Creation failure
-/// frees exactly what was made; the caller at
+/// `converts`, creating it on a miss through the shared
+/// auxiliary objects; the caller at
 /// substitution reads any failure as "keep the CPU
 /// reconstruction", never a refusal the reconstruction
 /// would not have made.
 pub(super) fn colour_convert_pipeline(
     converts: &mut Vec<CachedColourConvert>,
+    aux: &std::cell::RefCell<AuxShared>,
     pipeline_cache: vk::PipelineCache,
     device: &Device,
     spec: ColourConvertSpec,
@@ -325,12 +327,11 @@ pub(super) fn colour_convert_pipeline(
     if converts.len() >= 128 {
         return refuse(IneligibleReason::ResourceLimit);
     }
-    let words = wgsl_to_spirv(&colour_convert_wgsl(spec))
-        .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
-    let (set_layout, module, layout, pipeline, render_pass) = build_convert_pipeline(
+    let (set_layout, layout, pipeline, render_pass) = build_convert_pipeline(
+        aux,
         device,
         pipeline_cache,
-        &words,
+        &colour_convert_wgsl(spec),
         convert_format(spec),
         vk::DescriptorType::SAMPLED_IMAGE,
         24,
@@ -338,7 +339,6 @@ pub(super) fn colour_convert_pipeline(
     converts.push(CachedColourConvert {
         spec,
         set_layout,
-        module,
         layout,
         pipeline,
         render_pass,
@@ -346,117 +346,46 @@ pub(super) fn colour_convert_pipeline(
     Ok(converts.len() - 1)
 }
 
-/// One conversion pipeline whole - set layout, module,
-/// layout, pipeline and its single-attachment pass -
-/// from its words, the attachment format it writes,
-/// the one fragment binding it reads and its push
-/// constant bytes. Creation failure frees exactly
-/// what was made.
+/// One conversion pipeline from its shader spelling, the
+/// attachment format it writes, the one fragment binding
+/// it reads and its push constant bytes, through the
+/// shared auxiliary objects: the set and pipeline layouts,
+/// the module and the single-attachment pass are the
+/// shared cache's, so a variant creates its pipeline
+/// alone and a refused creation destroys none of them.
 pub(super) fn build_convert_pipeline(
+    aux: &std::cell::RefCell<AuxShared>,
     device: &Device,
     pipeline_cache: vk::PipelineCache,
-    words: &[u32],
+    wgsl: &str,
     format: vk::Format,
     binding: vk::DescriptorType,
     push_bytes: u32,
 ) -> PlanResult<(
     vk::DescriptorSetLayout,
-    vk::ShaderModule,
     vk::PipelineLayout,
     vk::Pipeline,
     vk::RenderPass,
 )> {
     let d = device.handle().clone();
-    let mut set_layout = vk::DescriptorSetLayout::null();
-    let mut module = vk::ShaderModule::null();
-    let mut layout = vk::PipelineLayout::null();
-    let mut render_pass = vk::RenderPass::null();
-    let built = (|| -> PlanResult<vk::Pipeline> {
-        set_layout = descriptor_layout(
+    let (set_layout, module, layout, render_pass) = {
+        let mut aux = aux.borrow_mut();
+        let set_layout =
+            aux.set_layout(
+                &d,
+                &[(0, binding, vk::ShaderStageFlags::FRAGMENT)],
+            )?;
+        let module = aux.module(&d, wgsl)?;
+        let layout = aux.pipeline_layout(
             &d,
-            &[(0, binding, vk::ShaderStageFlags::FRAGMENT)],
+            set_layout,
+            vk::ShaderStageFlags::FRAGMENT,
+            push_bytes,
         )?;
-        let module_info = vk::ShaderModuleCreateInfo::default().code(words);
-        // SAFETY: module_info and the words it borrows outlive the call.
-        module =
-            unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
-        let set_layouts = [set_layout];
-        let push_ranges = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            .offset(0)
-            .size(push_bytes)];
-        let layout_info = vk::PipelineLayoutCreateInfo::default()
-            .set_layouts(&set_layouts)
-            .push_constant_ranges(if push_bytes == 0 {
-                &[][..]
-            } else {
-                &push_ranges[..]
-            });
-        // SAFETY: layout_info and the layouts it borrows outlive the call.
-        layout =
-            unsafe { d.create_pipeline_layout(&layout_info, None) }.map_err(VulkanError::from)?;
-        // One attachment - RGBA8 for a byte descriptor,
-        // half texels for a float one - stored, left in
-        // attachment layout for the caller's barrier
-        // to make it shader-readable, as the depth
-        // conversion leaves its own. The fullscreen
-        // triangle writes every texel, so the load
-        // discards instead of clearing first.
-        let attachments = [vk::AttachmentDescription::default()
-            .format(format)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::DONT_CARE)
-            .store_op(vk::AttachmentStoreOp::STORE)
-            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-            .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-        let colour_refs = [vk::AttachmentReference::default()
-            .attachment(0)
-            .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-        let subpasses = [vk::SubpassDescription::default()
-            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-            .color_attachments(&colour_refs)];
-        let dependencies = [
-            vk::SubpassDependency::default()
-                .src_subpass(vk::SUBPASS_EXTERNAL)
-                .dst_subpass(0)
-                .src_stage_mask(
-                    vk::PipelineStageFlags::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags::TRANSFER
-                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                )
-                .dst_stage_mask(
-                    vk::PipelineStageFlags::FRAGMENT_SHADER
-                        | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                )
-                .src_access_mask(
-                    vk::AccessFlags::SHADER_READ
-                        | vk::AccessFlags::TRANSFER_WRITE
-                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                )
-                .dst_access_mask(
-                    vk::AccessFlags::SHADER_READ
-                        | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                ),
-            vk::SubpassDependency::default()
-                .src_subpass(0)
-                .dst_subpass(vk::SUBPASS_EXTERNAL)
-                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                .dst_stage_mask(
-                    vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                )
-                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ),
-        ];
-        let pass_info = vk::RenderPassCreateInfo::default()
-            .attachments(&attachments)
-            .subpasses(&subpasses)
-            .dependencies(&dependencies);
-        // SAFETY: pass_info and everything it borrows outlive the call.
-        render_pass =
-            unsafe { d.create_render_pass(&pass_info, None) }.map_err(VulkanError::from)?;
+        let render_pass = aux.render_pass(&d, format, AuxPass::Convert)?;
+        (set_layout, module, layout, render_pass)
+    };
+    let built = (|| -> PlanResult<vk::Pipeline> {
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
@@ -511,26 +440,6 @@ pub(super) fn build_convert_pipeline(
                 .map_err(|(_, e)| VulkanError::from(e))?;
         Ok(pipelines[0])
     })();
-    match built {
-        Ok(pipeline) => Ok((set_layout, module, layout, pipeline, render_pass)),
-        Err(error) => {
-            // SAFETY: creation failed partway; nothing was
-            // submitted naming these handles.
-            unsafe {
-                if render_pass != vk::RenderPass::null() {
-                    d.destroy_render_pass(render_pass, None);
-                }
-                if layout != vk::PipelineLayout::null() {
-                    d.destroy_pipeline_layout(layout, None);
-                }
-                if module != vk::ShaderModule::null() {
-                    d.destroy_shader_module(module, None);
-                }
-                if set_layout != vk::DescriptorSetLayout::null() {
-                    d.destroy_descriptor_set_layout(set_layout, None);
-                }
-            }
-            Err(error)
-        }
-    }
+    let pipeline = built?;
+    Ok((set_layout, layout, pipeline, render_pass))
 }

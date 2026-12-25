@@ -243,7 +243,6 @@ pub(super) fn plane_patch_wgsl(spec: PlanePatchSpec) -> String {
 pub(super) struct CachedPlanePatch {
     pub(super) spec: PlanePatchSpec,
     pub(super) set_layout: vk::DescriptorSetLayout,
-    pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
 }
@@ -251,13 +250,11 @@ pub(super) struct CachedPlanePatch {
 impl CachedPlanePatch {
     pub(super) fn destroy(&self, device: &ash::Device) {
         // SAFETY: the owner idled the device first, and
-        // every handle here was created on it by
-        // `plane_patch_pipeline`.
+        // the pipeline was created on it by
+        // `plane_patch_pipeline`. The layouts and module
+        // are shared auxiliary entries and outlive it.
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_shader_module(self.module, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
         }
     }
 }
@@ -275,6 +272,7 @@ impl GxmSceneRenderer {
         let held = self.state.plane_patches.len();
         let index = plane_patch_pipeline(
             &mut self.state.plane_patches,
+            &self.state.aux,
             self.state.pipeline_cache,
             device,
             spec,
@@ -287,12 +285,13 @@ impl GxmSceneRenderer {
 }
 
 /// The cached patch pipeline for `spec` in `patches`,
-/// creating it on a miss. Creation failure frees exactly
-/// what was made; the caller at substitution reads any
+/// creating it on a miss through the shared auxiliary
+/// objects; the caller at substitution reads any
 /// failure as "keep the CPU reconstruction", never a
 /// refusal the reconstruction would not have made.
 pub(super) fn plane_patch_pipeline(
     patches: &mut Vec<CachedPlanePatch>,
+    aux: &std::cell::RefCell<AuxShared>,
     pipeline_cache: vk::PipelineCache,
     device: &Device,
     spec: PlanePatchSpec,
@@ -303,13 +302,8 @@ pub(super) fn plane_patch_pipeline(
     if patches.len() >= 32 {
         return refuse(IneligibleReason::ResourceLimit);
     }
-    let words = wgsl_to_spirv(&plane_patch_wgsl(spec))
-        .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
     let d = device.handle().clone();
-    let mut set_layout = vk::DescriptorSetLayout::null();
-    let mut module = vk::ShaderModule::null();
-    let mut layout = vk::PipelineLayout::null();
-    let built = (|| -> PlanResult<vk::Pipeline> {
+    let (set_layout, module, layout) = {
         let mut bindings = vec![
             (
                 0,
@@ -336,16 +330,19 @@ pub(super) fn plane_patch_pipeline(
                 vk::ShaderStageFlags::COMPUTE,
             ));
         }
-        set_layout = descriptor_layout(&d, &bindings)?;
-        let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
-        // SAFETY: module_info and the words it borrows outlive the call.
-        module =
-            unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
-        let set_layouts = [set_layout];
-        let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
-        // SAFETY: layout_info and the layouts it borrows outlive the call.
-        layout =
-            unsafe { d.create_pipeline_layout(&layout_info, None) }.map_err(VulkanError::from)?;
+        let mut aux = aux.borrow_mut();
+        let set_layout = aux.set_layout(&d, &bindings)?;
+        let module = aux.module(&d, &plane_patch_wgsl(spec))?;
+        let layout =
+            aux.pipeline_layout(
+                &d,
+                set_layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+            )?;
+        (set_layout, module, layout)
+    };
+    let built = (|| -> PlanResult<vk::Pipeline> {
         let stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
@@ -360,32 +357,12 @@ pub(super) fn plane_patch_pipeline(
                 .map_err(|(_, e)| VulkanError::from(e))?;
         Ok(pipelines[0])
     })();
-    match built {
-        Ok(pipeline) => {
-            patches.push(CachedPlanePatch {
-                spec,
-                set_layout,
-                module,
-                layout,
-                pipeline,
-            });
-            Ok(patches.len() - 1)
-        }
-        Err(error) => {
-            // SAFETY: creation failed partway; nothing was
-            // submitted naming these handles.
-            unsafe {
-                if layout != vk::PipelineLayout::null() {
-                    d.destroy_pipeline_layout(layout, None);
-                }
-                if module != vk::ShaderModule::null() {
-                    d.destroy_shader_module(module, None);
-                }
-                if set_layout != vk::DescriptorSetLayout::null() {
-                    d.destroy_descriptor_set_layout(set_layout, None);
-                }
-            }
-            Err(error)
-        }
-    }
+    let pipeline = built?;
+    patches.push(CachedPlanePatch {
+        spec,
+        set_layout,
+        layout,
+        pipeline,
+    });
+    Ok(patches.len() - 1)
 }

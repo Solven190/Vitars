@@ -15,13 +15,22 @@ use super::*;
 /// scene the overlay would have drawn.
 pub(super) fn convert_probe<'a>(
     converts: &'a mut Vec<CachedColourConvert>,
+    aux: &'a std::cell::RefCell<AuxShared>,
     pipeline_cache: vk::PipelineCache,
     device: &'a Device,
     pipelines_created: &'a std::cell::Cell<u64>,
 ) -> impl FnMut(ColourConvertSpec) -> bool + 'a {
     move |spec: ColourConvertSpec| {
         let held = converts.len();
-        let ready = colour_convert_pipeline(converts, pipeline_cache, device, spec).is_ok();
+        let ready =
+            colour_convert_pipeline(
+                converts,
+                aux,
+                pipeline_cache,
+                device,
+                spec,
+            )
+            .is_ok();
         if converts.len() > held {
             pipelines_created.set(pipelines_created.get() + 1);
     }
@@ -46,6 +55,7 @@ pub(super) fn convert_probe<'a>(
 /// format spells whole.
 pub(super) fn decode_probe<'a>(
     decodes: &'a mut Vec<CachedGuestDecode>,
+    aux: &'a std::cell::RefCell<AuxShared>,
     pipeline_cache: vk::PipelineCache,
     device: &'a Device,
     pipelines_created: &'a std::cell::Cell<u64>,
@@ -53,7 +63,8 @@ pub(super) fn decode_probe<'a>(
     move |spec: GuestDecodeSpec| {
         let held = decodes.len();
         let ready =
-            guest_decode_pipeline(decodes, pipeline_cache, device, spec).is_ok();
+            guest_decode_pipeline(decodes, aux, pipeline_cache, device, spec)
+                .is_ok();
         if decodes.len() > held {
             pipelines_created.set(pipelines_created.get() + 1);
     }
@@ -73,6 +84,7 @@ pub(super) fn decode_probe<'a>(
 /// same way, for a composite's packed writer.
 pub(super) fn encode_probe<'a>(
     encodes: &'a mut Vec<CachedGuestEncode>,
+    aux: &'a std::cell::RefCell<AuxShared>,
     pipeline_cache: vk::PipelineCache,
     device: &'a Device,
     pipelines_created: &'a std::cell::Cell<u64>,
@@ -80,7 +92,8 @@ pub(super) fn encode_probe<'a>(
     move |spec: GuestEncodeSpec| {
         let held = encodes.len();
         let ready =
-            guest_encode_pipeline(encodes, pipeline_cache, device, spec).is_ok();
+            guest_encode_pipeline(encodes, aux, pipeline_cache, device, spec)
+                .is_ok();
         if encodes.len() > held {
             pipelines_created.set(pipelines_created.get() + 1);
     }
@@ -104,6 +117,7 @@ pub(super) fn encode_probe<'a>(
 /// CPU mixed reconstruction to answer.
 pub(super) fn plane_source_probe<'a>(
     patches: &'a mut Vec<CachedPlanePatch>,
+    aux: &'a std::cell::RefCell<AuxShared>,
     pipeline_cache: vk::PipelineCache,
     device: &'a Device,
     sampled_depth: &'a DepthStore<DepthImage>,
@@ -134,7 +148,8 @@ pub(super) fn plane_source_probe<'a>(
     };
     let held = patches.len();
     let ready =
-        plane_patch_pipeline(patches, pipeline_cache, device, spec).is_ok();
+        plane_patch_pipeline(patches, aux, pipeline_cache, device, spec)
+            .is_ok();
     if patches.len() > held {
         pipelines_created.set(pipelines_created.get() + 1);
     }

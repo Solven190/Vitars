@@ -1371,3 +1371,359 @@ fn bench_convert_window_variants() {
         started.elapsed().as_secs_f64() * 1000.0
     );
 }
+
+/// Auxiliary pipeline variants share what their spelling
+/// does not decide: set and pipeline layouts by binding
+/// shape, render passes by format and dependency spelling,
+/// and the module (and its naga translation) by shader
+/// text, so a variant creates its pipeline alone and a
+/// scene's held descriptor sets stay reusable across a
+/// conversion spelling change. Spellings creation cannot
+/// tell apart - a depth expand at one sample, an alpha fix
+/// on a raw64 seed - are one pipeline, not two. Hosts
+/// without Vulkan skip.
+#[test]
+fn aux_variants_share_layouts_passes_and_modules() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let convert = |descriptor_selector| ColourConvertSpec {
+        surface_base: 0x2100_0000,
+        colour_selector: 2,
+        descriptor_base: 0x1a,
+        descriptor_selector,
+        float_source: true,
+        src_offset: (0, 0),
+        byte_map: [0; 4],
+        float_output: false,
+    };
+    let first = renderer
+        .colour_convert(&device, convert(0))
+        .expect("convert");
+    let second = renderer
+        .colour_convert(&device, convert(1))
+        .expect("convert");
+    let (a, b) = (
+        &renderer.state.colour_converts[first],
+        &renderer.state.colour_converts[second],
+    );
+    assert_eq!(a.set_layout, b.set_layout, "convert set layout shared");
+    assert_eq!(a.layout, b.layout, "convert pipeline layout shared");
+    assert_eq!(
+        a.render_pass, b.render_pass,
+        "convert pass shared by format"
+    );
+    assert_eq!(
+        renderer.state.aux.borrow().module_count(),
+        2,
+        "different shaders keep their modules"
+    );
+    assert_ne!(a.pipeline, b.pipeline);
+
+    let decode = |selector| GuestDecodeSpec {
+        base_format: 0,
+        selector,
+        float_texels: false,
+        byte_texels: false,
+        raw_texels: false,
+    };
+    let first = renderer.guest_decode(&device, decode(0)).expect("decode");
+    let second = renderer.guest_decode(&device, decode(1)).expect("decode");
+    let (a, b) = (
+        &renderer.state.guest_decodes[first],
+        &renderer.state.guest_decodes[second],
+    );
+    assert_eq!(a.set_layout, b.set_layout, "decode set layout shared");
+    assert_eq!(a.layout, b.layout, "decode pipeline layout shared");
+    assert_eq!(a.render_pass, b.render_pass, "decode pass shared by format");
+
+    let encode = |colour_selector| GuestEncodeSpec {
+        surface_base: 0x2100_0000,
+        colour_selector,
+        float_source: true,
+        raw_halves: false,
+    };
+    let first = renderer.guest_encode(&device, encode(0)).expect("encode");
+    let second = renderer.guest_encode(&device, encode(1)).expect("encode");
+    let (a, b) = (
+        &renderer.state.guest_encodes[first],
+        &renderer.state.guest_encodes[second],
+    );
+    assert_eq!(a.set_layout, b.set_layout, "encode set layout shared");
+    assert_eq!(a.layout, b.layout, "encode pipeline layout shared");
+
+    let patch = |guest_format| PlanePatchSpec {
+        guest_format,
+        stencil: false,
+    };
+    let first = renderer
+        .plane_patch(&device, patch(0x0244_4000))
+        .expect("patch");
+    let second = renderer
+        .plane_patch(&device, patch(0x0000_0000))
+        .expect("patch");
+    let (a, b) = (
+        &renderer.state.plane_patches[first],
+        &renderer.state.plane_patches[second],
+    );
+    assert_eq!(a.set_layout, b.set_layout, "patch set layout shared");
+    assert_eq!(a.layout, b.layout, "patch pipeline layout shared");
+
+    // One depth spelling at two attachment formats: the
+    // shader, layouts and module are one, the pass follows
+    // the format. An expand at one sample spells the plain
+    // load, so it is the plain pipeline.
+    let depth = DepthSampleSpec {
+        plane: DepthPlane::Depth,
+        base_format: 0x15,
+        selector: 0,
+    };
+    let plain = renderer
+        .depth_convert(&device, depth, vk::Format::R8G8B8A8_UNORM, 1, false)
+        .expect("depth convert");
+    assert_eq!(
+        renderer
+            .depth_convert(&device, depth, vk::Format::R8G8B8A8_UNORM, 1, true)
+            .expect("depth expand at one sample"),
+        plain,
+        "expand at one sample is the plain pipeline"
+    );
+    let modules = renderer.state.aux.borrow().module_count();
+    let wide = renderer
+        .depth_convert(
+            &device,
+            depth,
+            vk::Format::R16G16B16A16_SFLOAT,
+            1,
+            false,
+        )
+        .expect("depth convert wide");
+    assert_eq!(
+        renderer.state.aux.borrow().module_count(),
+        modules,
+        "depth module shared across formats"
+    );
+    let (a, b) = (
+        &renderer.state.depth_converts[plain],
+        &renderer.state.depth_converts[wide],
+    );
+    assert_eq!(a.set_layout, b.set_layout, "depth set layout shared");
+    assert_eq!(a.layout, b.layout, "depth pipeline layout shared");
+    assert_ne!(a.render_pass, b.render_pass, "depth pass follows format");
+
+    // Expands of one sample count into two kinds share the
+    // shader and layouts; the pass follows the kind.
+    let first = renderer
+        .expand_pipeline(&device, 4, ColourKind::Unorm8)
+        .expect("expand");
+    let modules = renderer.state.aux.borrow().module_count();
+    let second = renderer
+        .expand_pipeline(&device, 4, ColourKind::Float16)
+        .expect("expand");
+    assert_eq!(
+        renderer.state.aux.borrow().module_count(),
+        modules,
+        "expand module shared across kinds"
+    );
+    let (a, b) = (
+        &renderer.state.expands[first],
+        &renderer.state.expands[second],
+    );
+    assert_eq!(a.set_layout, b.set_layout, "expand set layout shared");
+    assert_eq!(a.layout, b.layout, "expand pipeline layout shared");
+    assert_ne!(a.render_pass, b.render_pass, "expand pass follows kind");
+    // The expand's sampled-image shape is the convert's.
+    assert_eq!(
+        a.set_layout, renderer.state.colour_converts[0].set_layout,
+        "one binding shape, one set layout across families"
+    );
+
+    // Seed variants of one shader across depth formats and
+    // colour kinds share module and layouts; an alpha fix
+    // on a raw64 seed spells nothing and is its pipeline.
+    let pass = renderer.state.colour_converts[0].render_pass;
+    let seed = |renderer: &mut GxmSceneRenderer, depth, colour, alpha_fix| {
+        renderer
+            .seed_pipeline(
+                &device, 1, depth, false, colour, alpha_fix, false, pass,
+            )
+            .expect("seed")
+    };
+    let first = seed(
+        &mut renderer,
+        vk::Format::D32_SFLOAT,
+        ColourKind::Unorm8,
+        false,
+    );
+    let modules = renderer.state.aux.borrow().module_count();
+    let second = seed(
+        &mut renderer,
+        vk::Format::D24_UNORM_S8_UINT,
+        ColourKind::Srgb8,
+        false,
+    );
+    assert_eq!(
+        renderer.state.aux.borrow().module_count(),
+        modules,
+        "seed module shared across variants"
+    );
+    let (a, b) = (
+        &renderer.state.seed_pipelines[first],
+        &renderer.state.seed_pipelines[second],
+    );
+    assert_eq!(a.set_layout, b.set_layout, "seed set layout shared");
+    assert_eq!(a.layout, b.layout, "seed pipeline layout shared");
+    let raw = seed(
+        &mut renderer,
+        vk::Format::D32_SFLOAT,
+        ColourKind::Raw64,
+        false,
+    );
+    assert_eq!(
+        seed(
+            &mut renderer,
+            vk::Format::D32_SFLOAT,
+            ColourKind::Raw64,
+            true
+        ),
+        raw,
+        "alpha fix on raw64 is the raw pipeline"
+    );
+}
+
+/// Auxiliary variants over fresh renderers: converts,
+/// decodes, encodes, patches, depth converts, expands and
+/// seeds in the spellings a title accumulates, so every
+/// variant creates a pipeline and whatever beside it
+/// creation makes. Ignored bench.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_aux_pipeline_variants() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut pipelines = 0usize;
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        for at in 0..12u32 {
+            renderer
+                .colour_convert(
+                    &device,
+                    ColourConvertSpec {
+                        surface_base: [0x2100_0000, 0x3100_0000, 0x4100_0000]
+                            [at as usize % 3],
+                        colour_selector: at % 4,
+                        descriptor_base: 0x1a,
+                        descriptor_selector: at % 2,
+                        float_source: true,
+                        src_offset: (0, 0),
+                        byte_map: [0; 4],
+                        float_output: false,
+                    },
+                )
+                .expect("convert variant");
+        }
+        for selector in 0..8u32 {
+            renderer
+                .guest_decode(
+                    &device,
+                    GuestDecodeSpec {
+                        base_format: selector % 4,
+                        selector,
+                        float_texels: false,
+                        byte_texels: false,
+                        raw_texels: false,
+                    },
+                )
+                .expect("decode variant");
+        }
+        for at in 0..8u32 {
+            renderer
+                .guest_encode(
+                    &device,
+                    GuestEncodeSpec {
+                        surface_base: [0x2100_0000, 0x3100_0000, 0x4100_0000]
+                            [at as usize % 3],
+                        colour_selector: at % 4,
+                        float_source: true,
+                        raw_halves: false,
+                    },
+                )
+                .expect("encode variant");
+        }
+        for guest_format in [0x0244_4000, 0x0126_6000, 0, 0x0244_4000] {
+            renderer
+                .plane_patch(
+                    &device,
+                    PlanePatchSpec {
+                        guest_format,
+                        stencil: guest_format == 0,
+                    },
+                )
+                .expect("patch variant");
+        }
+        for at in 0..8u32 {
+            renderer
+                .depth_convert(
+                    &device,
+                    DepthSampleSpec {
+                        plane: if at % 2 == 0 {
+                            DepthPlane::Depth
+                        } else {
+                            DepthPlane::Stencil
+                        },
+                        base_format: [0x15, 0x09, 0x12, 0][at as usize % 4],
+                        selector: at % 8,
+                    },
+                    if at % 2 == 0 {
+                        vk::Format::R8G8B8A8_UNORM
+                    } else {
+                        vk::Format::R16G16B16A16_SFLOAT
+                    },
+                    [1, 2, 4][at as usize % 3],
+                    at % 2 == 0,
+                )
+                .expect("depth variant");
+        }
+        for samples in [2, 4] {
+            for kind in [
+                ColourKind::Unorm8,
+                ColourKind::Srgb8,
+                ColourKind::Float16,
+            ] {
+                renderer
+                    .expand_pipeline(&device, samples, kind)
+                    .expect("expand variant");
+            }
+        }
+        let pass = renderer.state.colour_converts[0].render_pass;
+        for depth in [vk::Format::D32_SFLOAT, vk::Format::D24_UNORM_S8_UINT] {
+            for colour in [
+                ColourKind::Unorm8,
+                ColourKind::Srgb8,
+                ColourKind::Float16,
+                ColourKind::Raw64,
+            ] {
+                for alpha_fix in [false, true] {
+                    renderer
+                        .seed_pipeline(
+                &device, 1, depth, false, colour, alpha_fix, false, pass,
+            )
+                        .expect("seed variant");
+                }
+            }
+        }
+        pipelines += renderer.state.colour_converts.len()
+            + renderer.state.guest_decodes.len()
+            + renderer.state.guest_encodes.len()
+            + renderer.state.plane_patches.len()
+            + renderer.state.depth_converts.len()
+            + renderer.state.expands.len()
+            + renderer.state.seed_pipelines.len();
+    }
+    eprintln!(
+        "bench aux variants: {} pipelines in {:.1}ms",
+        pipelines,
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+}

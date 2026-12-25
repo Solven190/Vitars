@@ -161,7 +161,6 @@ pub(super) struct CachedExpand {
     pub(super) samples: u32,
     pub(super) kind: ColourKind,
     pub(super) set_layout: vk::DescriptorSetLayout,
-    pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
     pub(super) render_pass: vk::RenderPass,
@@ -169,14 +168,12 @@ pub(super) struct CachedExpand {
 
 impl CachedExpand {
     pub(super) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and every
-        // handle here was created on it by `expand_pipeline`.
+        // SAFETY: the owner idled the device first, and
+        // the pipeline was created on it by
+        // `expand_pipeline`. The layouts, module and pass
+        // are shared auxiliary entries and outlive it.
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_shader_module(self.module, None);
-            device.destroy_descriptor_set_layout(self.set_layout, None);
-            device.destroy_render_pass(self.render_pass, None);
         }
     }
 }
@@ -198,15 +195,10 @@ impl GxmSceneRenderer {
         {
             return Ok(index);
         }
-        let words = wgsl_to_spirv(&expand_wgsl(samples))
-            .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
         let d = device.handle().clone();
-        let mut set_layout = vk::DescriptorSetLayout::null();
-        let mut module = vk::ShaderModule::null();
-        let mut layout = vk::PipelineLayout::null();
-        let mut render_pass = vk::RenderPass::null();
-        let built = (|| -> PlanResult<vk::Pipeline> {
-            set_layout = descriptor_layout(
+        let (set_layout, module, layout, render_pass) = {
+            let mut aux = self.state.aux.borrow_mut();
+            let set_layout = aux.set_layout(
                 &d,
                 &[(
                     0,
@@ -214,78 +206,24 @@ impl GxmSceneRenderer {
                     vk::ShaderStageFlags::FRAGMENT,
                 )],
             )?;
-            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
-            // SAFETY: module_info and the words it borrows outlive the call.
-            module =
-                unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
-            let set_layouts = [set_layout];
-            let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
-            // SAFETY: layout_info and the layouts it borrows outlive the call.
-            layout =
-                unsafe { d.create_pipeline_layout(&layout_info, None) }.map_err(VulkanError::from)?;
+            let module = aux.module(&d, &expand_wgsl(samples))?;
+            let layout =
+                aux.pipeline_layout(
+                    &d,
+                    set_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                )?;
             // One single-sample attachment of the surface's
-            // kind, stored, left in attachment layout for
-            // the caller's barrier. The fullscreen triangle
-            // writes every stored texel, so the load
-            // discards. An sRGB kind decodes on the sampled
-            // load and encodes on the store, the roundtrip
-            // the composition seed already relies on.
-            let attachments = [vk::AttachmentDescription::default()
-                .format(kind.format())
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-            let colour_refs = [vk::AttachmentReference::default()
-                .attachment(0)
-                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-            let subpasses = [vk::SubpassDescription::default()
-                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                .color_attachments(&colour_refs)];
-            let dependencies = [
-                vk::SubpassDependency::default()
-                    .src_subpass(vk::SUBPASS_EXTERNAL)
-                    .dst_subpass(0)
-                    .src_stage_mask(
-                        vk::PipelineStageFlags::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags::TRANSFER
-                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    )
-                    .dst_stage_mask(
-                        vk::PipelineStageFlags::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    )
-                    .src_access_mask(
-                        vk::AccessFlags::SHADER_READ
-                            | vk::AccessFlags::TRANSFER_WRITE
-                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    )
-                    .dst_access_mask(
-                        vk::AccessFlags::SHADER_READ
-                            | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    ),
-                vk::SubpassDependency::default()
-                    .src_subpass(0)
-                    .dst_subpass(vk::SUBPASS_EXTERNAL)
-                    .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                    .dst_stage_mask(
-                        vk::PipelineStageFlags::VERTEX_SHADER
-                            | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    )
-                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
-            ];
-            let pass_info = vk::RenderPassCreateInfo::default()
-                .attachments(&attachments)
-                .subpasses(&subpasses)
-                .dependencies(&dependencies);
-            // SAFETY: pass_info and everything it borrows outlive the call.
-            render_pass =
-                unsafe { d.create_render_pass(&pass_info, None) }.map_err(VulkanError::from)?;
+            // kind, as the conversion pass spells it: an
+            // sRGB kind decodes on the sampled load and
+            // encodes on the store, the roundtrip the
+            // composition seed already relies on.
+            let render_pass =
+                aux.render_pass(&d, kind.format(), AuxPass::Convert)?;
+            (set_layout, module, layout, render_pass)
+        };
+        let built = (|| -> PlanResult<vk::Pipeline> {
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
@@ -341,39 +279,16 @@ impl GxmSceneRenderer {
                     .map_err(|(_, e)| VulkanError::from(e))?;
             Ok(pipelines[0])
         })();
-        match built {
-            Ok(pipeline) => {
-                self.state.pipelines_created += 1;
-                self.state.expands.push(CachedExpand {
-                    samples,
-                    kind,
-                    set_layout,
-                    module,
-                    layout,
-                    pipeline,
-                    render_pass,
-                });
-                Ok(self.state.expands.len() - 1)
-            }
-            Err(error) => {
-                // SAFETY: creation failed partway; nothing was
-                // submitted naming these handles.
-                unsafe {
-                    if render_pass != vk::RenderPass::null() {
-                        d.destroy_render_pass(render_pass, None);
-                    }
-                    if layout != vk::PipelineLayout::null() {
-                        d.destroy_pipeline_layout(layout, None);
-                    }
-                    if module != vk::ShaderModule::null() {
-                        d.destroy_shader_module(module, None);
-                    }
-                    if set_layout != vk::DescriptorSetLayout::null() {
-                        d.destroy_descriptor_set_layout(set_layout, None);
-                    }
-                }
-                Err(error)
-            }
-        }
+        let pipeline = built?;
+        self.state.pipelines_created += 1;
+        self.state.expands.push(CachedExpand {
+            samples,
+            kind,
+            set_layout,
+            layout,
+            pipeline,
+            render_pass,
+        });
+        Ok(self.state.expands.len() - 1)
     }
 }

@@ -93,6 +93,9 @@ pub(super) struct GxmState {
     pub(super) depth: DepthStore<DepthImage>,
     pub(super) pending_depth: DepthStore<DepthImage>,
     pub(super) sampled_depth: DepthStore<DepthImage>,
+    /// Objects auxiliary pipelines share across variants
+    /// and families, see [`AuxShared`].
+    pub(super) aux: std::cell::RefCell<AuxShared>,
     pub(super) depth_converts: Vec<CachedDepthConvert>,
     pub(super) colour_converts: Vec<CachedColourConvert>,
     pub(super) guest_decodes: Vec<CachedGuestDecode>,
@@ -180,6 +183,10 @@ impl Drop for GxmState {
         for expand in &self.expands {
             expand.destroy(device);
         }
+        // The shared auxiliary layouts, passes and modules
+        // outlive every pipeline naming them, destroyed
+        // above.
+        self.aux.borrow().destroy(device);
         for texture in self.textures.drain() {
             texture.destroy(device);
         }

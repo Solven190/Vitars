@@ -538,6 +538,7 @@ impl GxmSceneRenderer {
         let held = self.state.guest_decodes.len();
         let index = guest_decode_pipeline(
             &mut self.state.guest_decodes,
+            &self.state.aux,
             self.state.pipeline_cache,
             device,
             spec,
@@ -550,11 +551,12 @@ impl GxmSceneRenderer {
 }
 
 /// The cached guest decode pipeline for `spec` in
-/// `decodes`, creating it on a miss; creation failure
-/// frees exactly what was made, and the caller at
+/// `decodes`, creating it on a miss through the shared
+/// auxiliary objects; the caller at
 /// substitution keeps the CPU reconstruction.
 pub(super) fn guest_decode_pipeline(
     decodes: &mut Vec<CachedGuestDecode>,
+    aux: &std::cell::RefCell<AuxShared>,
     pipeline_cache: vk::PipelineCache,
     device: &Device,
     spec: GuestDecodeSpec,
@@ -565,12 +567,11 @@ pub(super) fn guest_decode_pipeline(
     if decodes.len() >= 128 {
         return refuse(IneligibleReason::ResourceLimit);
     }
-    let words = wgsl_to_spirv(&guest_decode_wgsl(spec))
-        .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
-    let (set_layout, module, layout, pipeline, render_pass) = build_convert_pipeline(
+    let (set_layout, layout, pipeline, render_pass) = build_convert_pipeline(
+        aux,
         device,
         pipeline_cache,
-        &words,
+        &guest_decode_wgsl(spec),
         guest_decode_format(spec),
         vk::DescriptorType::STORAGE_BUFFER,
         16,
@@ -578,7 +579,6 @@ pub(super) fn guest_decode_pipeline(
     decodes.push(CachedGuestDecode {
         spec,
         set_layout,
-        module,
         layout,
         pipeline,
         render_pass,

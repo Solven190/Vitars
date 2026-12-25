@@ -333,8 +333,9 @@ impl GxmSceneRenderer {
     }
 
     /// The cached conversion pipeline for `spec` writing
-    /// `format`, creating it on a miss. Creation failure frees
-    /// exactly what was made.
+    /// `format`, creating it on a miss through the shared
+    /// auxiliary objects. An expand at one sample spells
+    /// the plain load, so it is the plain pipeline.
     pub(super) fn depth_convert(
         &mut self,
         device: &Device,
@@ -343,6 +344,7 @@ impl GxmSceneRenderer {
         samples: u32,
         expand: bool,
     ) -> PlanResult<usize> {
+        let expand = expand && samples > 1;
         if let Some(index) = self.state.depth_converts.iter().position(|convert| {
             convert.spec == spec
                 && convert.format == format
@@ -354,14 +356,8 @@ impl GxmSceneRenderer {
         if self.state.depth_converts.len() >= 128 {
             return refuse(IneligibleReason::ResourceLimit);
         }
-        let words = wgsl_to_spirv(&depth_convert_wgsl(spec, samples, expand))
-            .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
         let d = device.handle().clone();
-        let mut set_layout = vk::DescriptorSetLayout::null();
-        let mut module = vk::ShaderModule::null();
-        let mut layout = vk::PipelineLayout::null();
-        let mut render_pass = vk::RenderPass::null();
-        let built = (|| -> PlanResult<vk::Pipeline> {
+        let (set_layout, module, layout, render_pass) = {
             let mut bindings = Vec::with_capacity(2);
             if spec.needs_depth() {
                 bindings.push((
@@ -377,78 +373,21 @@ impl GxmSceneRenderer {
                     vk::ShaderStageFlags::FRAGMENT,
                 ));
             }
-            set_layout = descriptor_layout(&d, &bindings)?;
-            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
-            // SAFETY: module_info and the words it borrows outlive the call.
-            module =
-                unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
-            let set_layouts = [set_layout];
-            let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts);
-            // SAFETY: layout_info and the layouts it borrows outlive the call.
-            layout = unsafe { d.create_pipeline_layout(&layout_info, None) }
-                .map_err(VulkanError::from)?;
-            // One colour attachment, stored, left in
-            // attachment layout for the caller's barrier to make
-            // it shader-readable. Entry and exit dependencies
-            // state the edges the explicit barriers also state:
-            // the retained surface's last write against the
-            // fragment read, and the conversion write against
-            // the sampling pass.
-            // The fullscreen triangle writes every texel,
-            // so the load discards instead of clearing.
-            let attachments = [vk::AttachmentDescription::default()
-                .format(format)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-            let colour_refs = [vk::AttachmentReference::default()
-                .attachment(0)
-                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
-            let subpasses = [vk::SubpassDescription::default()
-                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                .color_attachments(&colour_refs)];
-            let dependencies = [
-                vk::SubpassDependency::default()
-                    .src_subpass(vk::SUBPASS_EXTERNAL)
-                    .dst_subpass(0)
-                    .src_stage_mask(
-                        vk::PipelineStageFlags::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags::TRANSFER
-                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    )
-                    .dst_stage_mask(
-                        vk::PipelineStageFlags::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    )
-                    .src_access_mask(
-                        vk::AccessFlags::SHADER_READ
-                            | vk::AccessFlags::TRANSFER_WRITE
-                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    )
-                    .dst_access_mask(
-                        vk::AccessFlags::SHADER_READ
-                            | vk::AccessFlags::COLOR_ATTACHMENT_READ
-                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    ),
-                vk::SubpassDependency::default()
-                    .src_subpass(0)
-                    .dst_subpass(vk::SUBPASS_EXTERNAL)
-                    .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                    .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
-                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ),
-            ];
-            let pass_info = vk::RenderPassCreateInfo::default()
-                .attachments(&attachments)
-                .subpasses(&subpasses)
-                .dependencies(&dependencies);
-            // SAFETY: pass_info and everything it borrows outlive the call.
-            render_pass =
-                unsafe { d.create_render_pass(&pass_info, None) }.map_err(VulkanError::from)?;
+            let mut aux = self.state.aux.borrow_mut();
+            let set_layout = aux.set_layout(&d, &bindings)?;
+            let module =
+                aux.module(&d, &depth_convert_wgsl(spec, samples, expand))?;
+            let layout =
+                aux.pipeline_layout(
+                    &d,
+                    set_layout,
+                    vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                )?;
+            let render_pass = aux.render_pass(&d, format, AuxPass::Depth)?;
+            (set_layout, module, layout, render_pass)
+        };
+        let built = (|| -> PlanResult<vk::Pipeline> {
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
@@ -505,42 +444,19 @@ impl GxmSceneRenderer {
             .map_err(|(_, e)| VulkanError::from(e))?;
             Ok(pipelines[0])
         })();
-        match built {
-            Ok(pipeline) => {
-                self.state.pipelines_created += 1;
-                self.state.depth_converts.push(CachedDepthConvert {
-                    spec,
-                    format,
-                    samples,
-                    expand,
-                    set_layout,
-                    module,
-                    layout,
-                    pipeline,
-                    render_pass,
-                });
-                Ok(self.state.depth_converts.len() - 1)
-            }
-            Err(error) => {
-                // SAFETY: creation failed partway; nothing was
-                // submitted naming these handles.
-                unsafe {
-                    if render_pass != vk::RenderPass::null() {
-                        d.destroy_render_pass(render_pass, None);
-                    }
-                    if layout != vk::PipelineLayout::null() {
-                        d.destroy_pipeline_layout(layout, None);
-                    }
-                    if module != vk::ShaderModule::null() {
-                        d.destroy_shader_module(module, None);
-                    }
-                    if set_layout != vk::DescriptorSetLayout::null() {
-                        d.destroy_descriptor_set_layout(set_layout, None);
-                    }
-                }
-                Err(error)
-            }
-        }
+        let pipeline = built?;
+        self.state.pipelines_created += 1;
+        self.state.depth_converts.push(CachedDepthConvert {
+            spec,
+            format,
+            samples,
+            expand,
+            set_layout,
+            layout,
+            pipeline,
+            render_pass,
+        });
+        Ok(self.state.depth_converts.len() - 1)
     }
 }
 

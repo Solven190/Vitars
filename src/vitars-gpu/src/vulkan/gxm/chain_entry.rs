@@ -54,6 +54,7 @@ impl GxmSceneRenderer {
                 depth: DepthStore::new(),
                 pending_depth: DepthStore::new(),
                 sampled_depth: DepthStore::new(),
+                aux: std::cell::RefCell::new(AuxShared::default()),
                 depth_converts: Vec::new(),
                 colour_converts: Vec::new(),
                 guest_decodes: Vec::new(),
