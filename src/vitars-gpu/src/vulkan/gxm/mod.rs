@@ -490,6 +490,7 @@ mod depth_plan;
 mod depth_readback;
 mod depth_sample;
 mod depth_store;
+mod depth_writeback;
 mod depth_store_record;
 mod descriptor_sets;
 mod dest_input;
@@ -605,6 +606,7 @@ use guest_decode::guest_decode_wgsl;
 use depth_plan::{depth_sampleable, scene_depth_format};
 use depth_readback::*;
 use depth_store::*;
+use depth_writeback::*;
 #[cfg(test)]
 use depth_plan::sampled_counts_carry;
 use descriptor_sets::*;
