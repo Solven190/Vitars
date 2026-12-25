@@ -181,29 +181,21 @@ impl GxmSceneRenderer {
         let mut substitute_time = std::time::Duration::ZERO;
         for (index, scene) in scenes.iter().enumerate() {
             let substitute_started = std::time::Instant::now();
-            // A CPU materialisation queues its copy on the same
-            // queue, so the passes it reads must be submitted
-            // first: flush the batch on demand, only then.
             let readback = &self.state.readback;
-            let materialize = |colours: &[ColourRef]| {
-                materialisations.set(materialisations.get() + colours.len() as u64);
-                let started = std::time::Instant::now();
-                let bytes = (|| {
-                    flush_flights(device, &mut flights.borrow_mut())?;
-                    materialise_colour(&mut readback.borrow_mut(), device, colours)
-                })();
-                mat_wait.set(mat_wait.get() + started.elapsed());
-                bytes
-            };
-            // The seed's materialisations, counted by
-            // site beside substitution's: same flush and
-            // readback, outside the substitute split.
-            let seed_materialize = |colours: &[ColourRef]| {
-                materialisations.set(materialisations.get() + colours.len() as u64);
-                mat_seed.set(mat_seed.get() + colours.len() as u64);
-                flush_flights(device, &mut flights.borrow_mut())?;
-                materialise_colour(&mut readback.borrow_mut(), device, colours)
-            };
+            let materialize = colour_materialiser(
+                device,
+                &flights,
+                readback,
+                &materialisations,
+                &mat_wait,
+            );
+            let seed_materialize = seed_materialiser(
+                device,
+                &flights,
+                readback,
+                &materialisations,
+                &mat_seed,
+            );
             let pipelines_created = std::cell::Cell::new(0u64);
             let pipeline_cache = self.state.pipeline_cache;
             let mut convert_ready = convert_probe(
@@ -256,23 +248,16 @@ impl GxmSceneRenderer {
             let sampled_depth = &self.state.sampled_depth;
             let pending_depth = &self.state.pending_depth;
             let committed_depth = &self.state.depth;
-            let plane_bytes = |request: &PlaneRequest<'_>| {
-                materialisations.set(materialisations.get() + 1);
-                let started = std::time::Instant::now();
-                let bytes = (|| {
-                    flush_flights(device, &mut flights.borrow_mut())?;
-                    read_plane_guest_bytes(
-                        &mut readback.borrow_mut(),
-                        device,
-                        sampled_depth,
-                        pending_depth,
-                        committed_depth,
-                        request,
-                    )
-                })();
-                mat_wait.set(mat_wait.get() + started.elapsed());
-                bytes
-            };
+            let plane_bytes = plane_materialiser(
+                device,
+                &flights,
+                readback,
+                sampled_depth,
+                pending_depth,
+                committed_depth,
+                &materialisations,
+                &mat_wait,
+            );
             let mut plane_source = plane_source_probe(
                 &mut self.state.plane_patches,
                 pipeline_cache,
@@ -304,7 +289,7 @@ impl GxmSceneRenderer {
                     note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
                     // Earlier passes finish first before the
                     // chain invalidates whole.
-                    drop((convert_ready, decode_ready, encode_ready, plane_source));
+                    drop((convert_ready, decode_ready, encode_ready, plane_source, materialize, seed_materialize, plane_bytes));
                     self.abandon_chain(
                         device,
                         &mut flights.borrow_mut(),
@@ -315,7 +300,7 @@ impl GxmSceneRenderer {
                     return Ok(ChainSubmission::Ineligible(reason));
                 }
                 Err(PlanError::Vulkan(error)) => {
-                    drop((convert_ready, decode_ready, encode_ready, plane_source));
+                    drop((convert_ready, decode_ready, encode_ready, plane_source, materialize, seed_materialize, plane_bytes));
                     let _ = self.abandon_chain(
                         device,
                         &mut flights.borrow_mut(),
@@ -380,7 +365,7 @@ impl GxmSceneRenderer {
                 Ok(start) => start,
                 Err(PlanError::Ineligible(reason)) => {
                     note_dry_run_refusals(&scenes[index..], &retain_depth[index..], index);
-                    drop((convert_ready, decode_ready, encode_ready, plane_source));
+                    drop((convert_ready, decode_ready, encode_ready, plane_source, materialize, seed_materialize, plane_bytes));
                     self.abandon_chain(
                         device,
                         &mut flights.borrow_mut(),
@@ -391,7 +376,7 @@ impl GxmSceneRenderer {
                     return Ok(ChainSubmission::Ineligible(reason));
                 }
                 Err(PlanError::Vulkan(error)) => {
-                    drop((convert_ready, decode_ready, encode_ready, plane_source));
+                    drop((convert_ready, decode_ready, encode_ready, plane_source, materialize, seed_materialize, plane_bytes));
                     let _ = self.abandon_chain(
                         device,
                         &mut flights.borrow_mut(),
@@ -402,10 +387,11 @@ impl GxmSceneRenderer {
                     return Err(error);
                 }
             };
-            // The probes hold the pipeline caches;
-            // substitution and the chain start are
-            // their last readers.
-            drop((convert_ready, decode_ready, encode_ready, plane_source));
+            // The probes hold the pipeline caches and
+            // the materialisers the readback pool and
+            // depth stores; substitution and the chain
+            // start are their last readers.
+            drop((convert_ready, decode_ready, encode_ready, plane_source, materialize, seed_materialize, plane_bytes));
             if seeded {
                 overlay_seeds.set(overlay_seeds.get() + 1);
                 if let ColourStart::LoadSeed(SeedPlan::Decode { copies, .. }) = &start {
