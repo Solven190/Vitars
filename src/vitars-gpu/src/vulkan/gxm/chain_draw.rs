@@ -173,28 +173,7 @@ impl GxmSceneRenderer {
         let overlay_seeds = std::cell::Cell::new(0u64);
         let encode_parts = std::cell::Cell::new(0u64);
         let scene_stats = std::cell::Cell::new(SceneStats::default());
-        let vertex_before = self.state.vertices.stats();
-        let texture_before = (
-            vitars_platform::gpu::forced_decodes_total(),
-            self.state.texture_hits,
-            self.state.texture_misses,
-            self.state.texture_upload_bytes,
-            self.state.textures.promotions(),
-            self.state.textures.evictions(),
-            self.state.textures.miss_reasons(),
-        );
-        let created_before = (
-            self.state.pipelines_created,
-            self.state.samplers_created,
-            self.state.passes_created,
-            self.state.resources_created,
-            self.state.depth_images_created,
-        );
-        let plan_before = self.plan_time;
-        let plan_split_before = self.state.plan_split;
-        let pipe_before = self.state.pipe_stats;
-        let submit_before = self.submit_time;
-        let submit_split_before = self.state.submit_split;
+        let timing_baseline = ChainTimingBaseline::capture(self, retained_scans_before);
         let record_started = std::time::Instant::now();
         // The record split for the timing line: the two
         // buckets cover the loop whole, so their sum is the
@@ -665,7 +644,6 @@ impl GxmSceneRenderer {
             self.state.retained.bytes,
         );
         let stats = scene_stats.get();
-        let vertex_after = self.state.vertices.stats();
         let passes = flights.len() as u64;
         self.chain_pending = true;
         Ok(ChainSubmission::Drawn(PendingChain {
@@ -679,94 +657,28 @@ impl GxmSceneRenderer {
             predicted,
             refusal,
             surface_diag,
-            timing: PendingTiming {
-                pre: record_started.duration_since(submit_started),
-                claimed_bindings: claimed_stats.claimed_bindings,
-                distinct_claimed: claimed_stats.distinct_claimed,
-                post: submit_started.elapsed().saturating_sub(
-                    record_started.duration_since(submit_started) + recorded,
-                ),
-                record: recorded,
-                substitute: substitute_time,
-                substitute_mat_wait: mat_wait.get(),
-                substitute_recon: claimed_stats.split.recon,
-                substitute_clone: claimed_stats.split.clone,
-                cpu_distinct: claimed_stats.split.cpu_distinct,
-                clone_draws: claimed_stats.split.clone_draws,
-                mat_live: claimed_stats.split.mat_live,
-                mat_retained: claimed_stats.split.mat_retained,
-                mat_window: claimed_stats.split.mat_window,
-                window_fills: claimed_stats.split.window_fills,
-                mat_plane: claimed_stats.split.mat_plane,
-                mat_seed: mat_seed.get(),
-                plan: self.plan_time - plan_before,
-                plan_pipeline: self.state.plan_split.pipeline - plan_split_before.pipeline,
-                plan_geometry: self.state.plan_split.geometry - plan_split_before.geometry,
-                plan_texture: self.state.plan_split.texture - plan_split_before.texture,
-                retained_scans: self.state.retained.scans - retained_scans_before,
-                retained_held: self.state.retained.images.len() as u64,
-                submit: self.submit_time - submit_before,
-                submit_set_plan: self.state.submit_split.set_plan
-                    - submit_split_before.set_plan,
-                submit_alloc_update: self.state.submit_split.alloc_update
-                    - submit_split_before.alloc_update,
-                submit_arena_write: self.state.submit_split.arena_write
-                    - submit_split_before.arena_write,
-                submit_record: self.state.submit_split.record
-                    - submit_split_before.record,
-                pipelines_created: self.state.pipelines_created - created_before.0,
-                pipe_hits: self.state.pipe_stats.hits - pipe_before.hits,
-                pipe_misses: self.state.pipe_stats.misses - pipe_before.misses,
-                spirv_hits: self.state.pipe_stats.spirv_hits - pipe_before.spirv_hits,
-                spirv_new: self.state.pipe_stats.spirv_new - pipe_before.spirv_new,
-                pipe_naga: self.state.pipe_stats.naga - pipe_before.naga,
-                pipe_driver_create: self.state.pipe_stats.driver_create
-                    - pipe_before.driver_create,
-                samplers_created: self.state.samplers_created - created_before.1,
-                passes_created: self.state.passes_created - created_before.2,
-                resources_created: self.state.resources_created - created_before.3,
-                depth_images_created: self.state.depth_images_created - created_before.4,
-                draws: scenes.iter().map(|scene| scene.draws.len() as u64).sum(),
-                passes,
-                materialisations: materialisations.get(),
-                conversions: conversions.get(),
-                shader_conversions: shader_conversions.get(),
-                byte_conversions: byte_conversions.get(),
-                f11_seeds: f11_seeds.get(),
-                overlay_seeds: overlay_seeds.get(),
-                encode_parts: encode_parts.get(),
-                sets: stats.sets,
-                sets_reused: stats.sets_reused,
-                writes: stats.writes,
-                fallback_groups: stats.fallback_groups,
-                fallback_draws: stats.fallback_draws,
-                arena_bytes: stats.arena_bytes,
-                sa_dedup_hits: stats.sa_dedup_hits,
-                sa_dedup_bytes: stats.sa_dedup_bytes,
-                window_dedup_hits: stats.window_dedup_hits,
-                window_dedup_bytes: stats.window_dedup_bytes,
-                depth_dedup_hits: stats.depth_dedup_hits,
-                depth_dedup_bytes: stats.depth_dedup_bytes,
-                depth_unused_pixels: stats.depth_unused_pixels,
-                depth_unused_passes: stats.depth_unused_passes,
-                colour_store_unread_pixels: stats.colour_store_unread_pixels,
-                colour_store_unread_passes: stats.colour_store_unread_passes,
-                binds: stats.binds,
-                vertex_hits: vertex_after.0 - vertex_before.0,
-                vertex_misses: vertex_after.1 - vertex_before.1,
-                forced_decodes: vitars_platform::gpu::forced_decodes_total()
-                    .saturating_sub(texture_before.0),
-                texture_hits: self.state.texture_hits - texture_before.1,
-                texture_misses: self.state.texture_misses - texture_before.2,
-                texture_upload_bytes: self.state.texture_upload_bytes - texture_before.3,
-                promotions_before: texture_before.4,
-                evictions_before: texture_before.5,
-                texture_miss_reasons: self
-                    .state
-                    .textures
-                    .miss_reasons()
-                    .since(texture_before.6),
-            },
+            timing: timing_baseline.finish(
+                self,
+                submit_started,
+                record_started,
+                ChainTimingCounts {
+                    recorded,
+                    substitute: substitute_time,
+                    mat_wait: mat_wait.get(),
+                    claimed: claimed_stats,
+                    mat_seed: mat_seed.get(),
+                    draws: scenes.iter().map(|scene| scene.draws.len() as u64).sum(),
+                    passes,
+                    materialisations: materialisations.get(),
+                    conversions: conversions.get(),
+                    shader_conversions: shader_conversions.get(),
+                    byte_conversions: byte_conversions.get(),
+                    f11_seeds: f11_seeds.get(),
+                    overlay_seeds: overlay_seeds.get(),
+                    encode_parts: encode_parts.get(),
+                    stats,
+                },
+            ),
         }))
     }
 
