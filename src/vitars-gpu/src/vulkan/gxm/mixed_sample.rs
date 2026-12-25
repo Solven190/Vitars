@@ -5,11 +5,11 @@
 
 use vitars_platform::gpu::GxmTexture;
 
+use super::guest_row_decode::decode_guest_rows;
 use super::mixed_overlay::MixedPlan;
 use super::overlay_cover::overlay_shape;
 use super::overlay_rows::paint_guest_rows;
 use super::plane_geometry::{PlaneBytes, PlaneSegment, PlaneWriter};
-use super::target_sample::decode_guest_rows;
 use super::target_spelling::TargetSurface;
 
 /// The descriptor's image reconstructed from the mixed

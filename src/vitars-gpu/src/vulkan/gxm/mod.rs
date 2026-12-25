@@ -297,6 +297,7 @@ mod expand_record;
 mod guest_decode;
 mod ineligible_reason;
 mod guest_encode;
+mod guest_row_decode;
 mod gxm_state;
 mod gxm_to_vulkan;
 mod linear_proof;
