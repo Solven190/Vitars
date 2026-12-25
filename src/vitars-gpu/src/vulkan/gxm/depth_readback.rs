@@ -124,10 +124,10 @@ pub(super) fn plane_source_image(
         .iter()
         .flat_map(|store| store.entries.iter())
         .find(|(key, entry)| {
-            key.0 == writer.depth_addr
-                && key.1 == writer.width
-                && key.2 == writer.height
-                && key.4 == 1
+            key.addr == writer.depth_addr
+                && key.width == writer.width
+                && key.height == writer.height
+                && key.samples == 1
                 && (!writer.has_stencil_plane() || entry.stencil_addr == writer.stencil_addr)
         })
         .map(|(key, entry)| (*key, entry.payload.image))
@@ -159,7 +159,7 @@ pub(super) fn read_plane_guest_bytes(
     let Some((key, image)) = plane_source_image(sampled, pending, committed, writer) else {
         return Ok(None);
     };
-    let format = vk::Format::from_raw(key.3);
+    let format = vk::Format::from_raw(key.format);
     if writer.writes_stencil() && !has_stencil(format) {
         return Ok(None);
     }

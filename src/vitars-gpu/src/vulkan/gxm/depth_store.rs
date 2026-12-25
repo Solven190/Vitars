@@ -10,7 +10,14 @@ use super::*;
 /// format or count is another surface, not a reinterpretation
 /// of this one: per-sample depth has no exact spelling at a
 /// different count.
-pub(super) type DepthKey = (u32, u32, u32, i32, u32);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct DepthKey {
+    pub(super) addr: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) format: i32,
+    pub(super) samples: u32,
+}
 
 #[cfg(test)]
 pub(super) fn depth_key(addr: u32, width: u32, height: u32, format: vk::Format) -> DepthKey {
@@ -24,7 +31,13 @@ pub(super) fn depth_key_samples(
     format: vk::Format,
     samples: u32,
 ) -> DepthKey {
-    (addr, width, height, format.as_raw(), samples)
+    DepthKey {
+        addr,
+        width,
+        height,
+        format: format.as_raw(),
+        samples,
+    }
 }
 
 /// Estimated retained size of one depth-stencil surface, at the
@@ -136,23 +149,23 @@ pub(super) struct DepthEntry<T> {
 /// surface early, never refuses or binds stale bytes. A claim
 /// judgement prices [`depth_plane_ranges_or_sample`] instead.
 pub(super) fn depth_guest_bytes(key: DepthKey) -> u64 {
-    (key.1 as u64)
-        .saturating_mul(key.2 as u64)
-        .saturating_mul(u64::from(key.4.max(1)))
+    (key.width as u64)
+        .saturating_mul(key.height as u64)
+        .saturating_mul(u64::from(key.samples.max(1)))
         .saturating_mul(4)
 }
 
 /// A retained surface's stencil plane extent: one byte a texel.
 pub(super) fn stencil_guest_bytes(key: DepthKey) -> u64 {
-    (key.1 as u64)
-        .saturating_mul(key.2 as u64)
-        .saturating_mul(u64::from(key.4.max(1)))
+    (key.width as u64)
+        .saturating_mul(key.height as u64)
+        .saturating_mul(u64::from(key.samples.max(1)))
 }
 
 /// Whether either plane of the surface `key` and `stencil_addr`
 /// name overlaps a guest range.
 pub(super) fn surface_overlaps(key: DepthKey, stencil_addr: u32, addr: u32, range: u64) -> bool {
-    ranges_overlap(addr, range, key.0, depth_guest_bytes(key))
+    ranges_overlap(addr, range, key.addr, depth_guest_bytes(key))
         || ranges_overlap(addr, range, stencil_addr, stencil_guest_bytes(key))
 }
 
@@ -331,7 +344,7 @@ impl<T> DepthStore<T> {
                     && (surface_overlaps(
                         **other,
                         entry.stencil_addr,
-                        key.0,
+                        key.addr,
                         depth_guest_bytes(key),
                     ) || surface_overlaps(
                         **other,
@@ -402,7 +415,7 @@ pub(super) fn retained_depth_mismatch<T>(
 ) -> bool {
     [pending, committed].iter().any(|store| {
         store.entries.keys().any(|held| {
-            held.0 == key.0 && held.1 == key.1 && held.2 == key.2 && *held != *key
+            held.addr == key.addr && held.width == key.width && held.height == key.height && *held != *key
         })
     })
 }
@@ -492,9 +505,9 @@ pub(super) fn stage_depth<T>(
     committed.invalidate_overlapping(key, stencil_addr, destroy);
     // The stored surface is the newest at its planes: an older
     // surface kept only for a sample there no longer answers.
-    sampled.invalidate_range(key.0, depth_guest_bytes(key), destroy);
+    sampled.invalidate_range(key.addr, depth_guest_bytes(key), destroy);
     sampled.invalidate_range(stencil_addr, stencil_guest_bytes(key), destroy);
-    retained.invalidate_range(key.0, depth_guest_bytes(key), destroy_colour);
+    retained.invalidate_range(key.addr, depth_guest_bytes(key), destroy_colour);
     retained.invalidate_range(stencil_addr, stencil_guest_bytes(key), destroy_colour);
 }
 
@@ -569,7 +582,7 @@ pub(super) fn commit_depth<T>(
 ) {
     for (key, entry) in pending.drain() {
         retained.invalidate_range_except_addr(
-            key.0,
+            key.addr,
             depth_guest_bytes(key),
             keep_colour_addr,
             destroy_colour,

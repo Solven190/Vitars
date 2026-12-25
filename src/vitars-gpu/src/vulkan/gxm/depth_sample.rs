@@ -245,13 +245,13 @@ pub(super) fn depth_sample_lookup<'a, T>(
     let find = |store: &'a DepthStore<T>| {
         store.entries.iter().find_map(|(key, entry)| {
             let plane_addr = match plane {
-                DepthPlane::Depth => key.0,
+                DepthPlane::Depth => key.addr,
                 DepthPlane::Stencil => entry.stencil_addr,
             };
-            let (scale_x, scale_y) = sample_scale_for_count(key.4);
-            let raster = key.1 == width && key.2 == height;
-            let stored = key.1.saturating_mul(scale_x) == width
-                && key.2.saturating_mul(scale_y) == height;
+            let (scale_x, scale_y) = sample_scale_for_count(key.samples);
+            let raster = key.width == width && key.height == height;
+            let stored = key.width.saturating_mul(scale_x) == width
+                && key.height.saturating_mul(scale_y) == height;
             (plane_addr == addr && plane_addr != 0 && (raster || stored))
                 .then_some((*key, &entry.payload))
         })

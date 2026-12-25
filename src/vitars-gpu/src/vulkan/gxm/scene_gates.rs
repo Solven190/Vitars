@@ -25,6 +25,8 @@
 use ash::vk;
 
 use super::{ColourKind, DepthIntent, has_stencil, sample_flags};
+#[cfg(test)]
+use super::DepthKey;
 
 /// The depth attachment no reader touches: no stencil
 /// plane (which already covers a named stencil surface,
@@ -821,7 +823,13 @@ mod tests {
         }
         // A depth load, a store and a sampled
         // retention are each the hand-off alone.
-        let key = (0x1000, 960, 544, 0, 1);
+        let key = DepthKey {
+            addr: 0x1000,
+            width: 960,
+            height: 544,
+            format: 0,
+            samples: 1,
+        };
         for facts in [
             ScaleGateFacts {
                 depth_intent: DepthIntent {

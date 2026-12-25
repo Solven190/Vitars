@@ -257,7 +257,7 @@ impl GxmSceneRenderer {
                 IneligibleReason::TargetMsaa,
                 format!(
                     "depth load {:#x} {}x{} samples {samples} retained at another count or format",
-                    key.0, key.1, key.2
+                    key.addr, key.width, key.height
                 ),
             );
         }

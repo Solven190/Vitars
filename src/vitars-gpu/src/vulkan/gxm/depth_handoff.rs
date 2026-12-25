@@ -71,10 +71,10 @@ impl GxmSceneRenderer {
             .iter()
             .chain(self.state.depth.entries.iter())
             .find(|(key, entry)| {
-                key.0 == plan.depth_addr
-                    && key.1 == plan.width / scale_x
-                    && key.2 == plan.height / scale_y
-                    && key.4 == plan.samples
+                key.addr == plan.depth_addr
+                    && key.width == plan.width / scale_x
+                    && key.height == plan.height / scale_y
+                    && key.samples == plan.samples
                     && (!plan.write_stencil
                         || plan.guest_format == 0x0126_6000
                         || entry.stencil_addr == plan.stencil_addr)
@@ -83,7 +83,7 @@ impl GxmSceneRenderer {
         else {
             return Ok(None);
         };
-        let format = vk::Format::from_raw(key.3);
+        let format = vk::Format::from_raw(key.format);
         if plan.write_stencil && !has_stencil(format) {
             return Ok(None);
         }

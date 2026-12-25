@@ -230,16 +230,16 @@ impl GxmSceneRenderer {
             ));
             return Err(IneligibleReason::Texture.into());
         }
-        let source_format = vk::Format::from_raw(key.3);
+        let source_format = vk::Format::from_raw(key.format);
         // The writer only created sampled usage where it
         // carries the surface's count; where it does not,
         // the conversion has no exact spelling.
-        if !depth_sampleable(device, source_format, key.4) {
+        if !depth_sampleable(device, source_format, key.samples) {
             return refuse_detail(
                 IneligibleReason::DepthLoad,
                 format!(
                     "depth sample format {source_format:?} samples {} cannot sample per-sample",
-                    key.4
+                    key.samples
                 ),
             );
         }
@@ -268,9 +268,9 @@ impl GxmSceneRenderer {
             ));
             IneligibleReason::Texture
         })?;
-        let source_samples = key.4;
+        let source_samples = key.samples;
         let expand = source_samples > 1
-            && (texture.width != key.1 || texture.height != key.2);
+            && (texture.width != key.width || texture.height != key.height);
         let dedup_key = (
             format.as_raw(),
             texture.width,

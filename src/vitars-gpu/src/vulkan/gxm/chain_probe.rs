@@ -118,7 +118,7 @@ pub(super) fn plane_source_probe<'a>(
             committed_depth,
             writer,
         )?;
-        let format = vk::Format::from_raw(key.3);
+        let format = vk::Format::from_raw(key.format);
         if writer.writes_stencil() && !has_stencil(format) {
             return None;
     }
