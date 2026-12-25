@@ -342,3 +342,139 @@ pub(super) fn overlay_summary(scenes: &[RenderScene], live: &[bool]) -> String {
         .collect();
     format!("[{}]", surfaces.join(" "))
 }
+
+impl GxmSceneRenderer {
+    /// Skip the passes no side effect makes load-bearing
+    /// (see `chain_pass`), as on the wgpu chain, where a
+    /// measured title's every frame opens with such a
+    /// pass. A pass no exact skip serves refuses whole
+    /// by class with its values, wherever it sits, as
+    /// does a chain whose presented pass cannot present
+    /// the drawn picture: either notes its refusal,
+    /// invalidates the chain and answers `None`.
+    pub(super) fn drawn_passes(
+        &mut self,
+        named: &[RenderScene],
+    ) -> Option<Vec<ChainPass>> {
+        // The depth-sample and colour-read judgements scan
+        // every binding, so they run only where a pass
+        // could flip under them: a skip or a refusal class
+        // either judgement can move, which needs draws to
+        // read a clear or a plane a sample can name. The
+        // steady all-drawn chain pays the disposition scan
+        // alone.
+        let mut passes: Vec<ChainPass> = named
+            .iter()
+            .map(|scene| chain_pass(scene, false, false))
+            .collect();
+        let mut retain_named: Option<Vec<bool>> = None;
+        if passes.iter().zip(named).any(|(pass, scene)| {
+            *pass != ChainPass::Draw
+                && (!scene.draws.is_empty()
+                    || scene.depth_addr != 0
+                    || scene.stencil_addr != 0)
+        }) {
+            let retain = retain_depth_flags(named);
+            let colour_read = colour_read_flags(named);
+            for (((scene, pass), retain), colour_read) in
+                named.iter().zip(&mut passes).zip(&retain).zip(&colour_read)
+            {
+                if *pass != ChainPass::Draw {
+                    *pass = chain_pass(scene, *retain, *colour_read);
+                }
+            }
+            retain_named = Some(retain);
+        }
+        let standing: Vec<bool> = passes
+            .iter()
+            .map(|pass| *pass == ChainPass::Draw)
+            .collect();
+        if let Some((index, ChainPass::Refuse(class))) = passes
+            .iter()
+            .enumerate()
+            .find(|(_, pass)| matches!(pass, ChainPass::Refuse(_)))
+            .map(|(index, pass)| (index, *pass))
+        {
+            note_pass_refusal(named, index, &standing, class);
+            // Name what else the chain would refuse, so
+            // one log carries every family it masks.
+            note_dry_run_refusals(
+                named,
+                retain_named.get_or_insert_with(|| retain_depth_flags(named)),
+                0,
+            );
+            self.invalidate_chain(named);
+            return None;
+        }
+        // The presented pass must draw colour. Trailing
+        // passes present the last drawn colour pass only
+        // where they paint no colour and name that same
+        // surface whole, no surface at all, or a depth
+        // surface alone, which draws depth-only behind
+        // the picture: a trailing pass naming another
+        // colour surface leaves that surface's old
+        // contents on screen, and one drawing into no
+        // named surface is the guest's presented pass with
+        // its surface unresolved - neither is the drawn
+        // picture.
+        let Some(last_drawn) = passes.iter().zip(named).rposition(|(pass, scene)| {
+            *pass == ChainPass::Draw
+                && scene
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.data_addr != 0)
+        }) else {
+            if let Some(index) = named.len().checked_sub(1) {
+                note_pass_refusal(named, index, &standing, "no-drawn-pass");
+            }
+            note_dry_run_refusals(
+                named,
+                retain_named.get_or_insert_with(|| retain_depth_flags(named)),
+                0,
+            );
+            self.invalidate_chain(named);
+            return None;
+        };
+        let presented = named[last_drawn]
+            .target
+            .as_ref()
+            .expect("a drawn pass names its target");
+        if let Some((index, class)) = (last_drawn + 1..named.len()).find_map(|index| {
+            let scene = &named[index];
+            let unnamed = scene
+                .target
+                .as_ref()
+                .is_none_or(|target| target.data_addr == 0);
+            if unnamed
+                && passes[index] != ChainPass::Draw
+                && scene_has_effective_draw(scene)
+            {
+                Some((index, "trailing-unnamed-effective-draw"))
+            } else if scene.target.as_ref().is_some_and(|target| {
+                target.data_addr != 0
+                    && !(target.data_addr == presented.data_addr
+                        && target.width == presented.width
+                        && target.height == presented.height
+                        && target.stride_px == presented.stride_px
+                        && target.format == presented.format
+                        && target.gamma == presented.gamma
+                        && target.multisample == presented.multisample
+                        && target.msaa_downscale == presented.msaa_downscale)
+            }) {
+                Some((index, "trailing-skip-different-target"))
+            } else {
+                None
+            }
+        }) {
+            note_pass_refusal(named, index, &standing, class);
+            note_dry_run_refusals(
+                named,
+                retain_named.get_or_insert_with(|| retain_depth_flags(named)),
+                0,
+            );
+            self.invalidate_chain(named);
+            return None;
+        }
+        Some(passes)
+    }
+}
