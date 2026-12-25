@@ -47,57 +47,6 @@ use super::*;
 /// whole, per entry.
 pub(super) const TEXTURE_CACHE_CAP_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Why a planned texture missed, cumulative. The miss
-/// count alone cannot split a working set thrashing past
-/// the cap from genuinely new contents, a shape change
-/// re-keying the same texture, or contents changing
-/// under a held key, and each wants a different fix.
-#[derive(Clone, Copy, Default)]
-pub(super) struct TextureMissReasons {
-    /// This key and decode were retained and the cap
-    /// evicted them: the thrash count.
-    pub(super) evicted: u64,
-    /// The key is retained with other contents.
-    pub(super) content_changed: u64,
-    /// The identity is retained under another shape.
-    pub(super) key_changed: u64,
-    /// Nothing like it was retained or evicted lately.
-    pub(super) never_seen: u64,
-}
-
-impl TextureMissReasons {
-    pub(super) fn since(self, earlier: Self) -> Self {
-        Self {
-            evicted: self.evicted - earlier.evicted,
-            content_changed: self.content_changed - earlier.content_changed,
-            key_changed: self.key_changed - earlier.key_changed,
-            never_seen: self.never_seen - earlier.never_seen,
-        }
-    }
-}
-
-/// Evicted identities remembered for
-/// [`TextureMissReasons::evicted`]. Bounded by dropping
-/// the oldest: forgetting one under-counts thrash and
-/// nothing else.
-const EVICTED_RING_CAP: usize = 4096;
-
-/// Drop one from a counted map, removing the key at
-/// zero so presence alone stays the fact. A missing key
-/// settles nothing: the counts are bookkeeping, and a
-/// drifted one must not take the cache down with it.
-fn settle_count<K: std::hash::Hash + Eq>(
-    counts: &mut std::collections::HashMap<K, usize>,
-    key: &K,
-) {
-    if let Some(count) = counts.get_mut(key) {
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(key);
-        }
-    }
-}
-
 /// Least-recently-used retention under a byte cap, generic
 /// over the payload so the bookkeeping tests without a
 /// Vulkan device.
