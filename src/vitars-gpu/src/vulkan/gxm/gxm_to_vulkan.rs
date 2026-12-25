@@ -229,6 +229,79 @@ pub(super) fn guest_blend_state_spellable(
             || blend_component(blend_state[2], blend_state[5], blend_state[6], true).is_some())
 }
 
+/// Whether the pipeline's blend unit does any work:
+/// a dual-source lowering blends `G + dst * F`, a
+/// recovered dest blend blends unless both its terms
+/// are replace, and a guest equation blends unless it
+/// is NONE or, on a target whose destination is
+/// finite, ADD or SUBTRACT one/zero spelling replace.
+/// Raw64 words never blend. Where nothing blends the
+/// pipeline disables the unit whole instead of
+/// reading the destination tile back through it for
+/// an identity equation, as most opaque draws ask.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn guest_blend_needed(
+    blend_state: [u8; 7],
+    fragment_enabled: bool,
+    colour: ColourKind,
+    alpha_single: bool,
+    dual_source: bool,
+    dest_blend: Option<vitars_shader::module::DestBlend>,
+) -> bool {
+    if colour == ColourKind::Raw64 {
+        return false;
+    }
+    let written = if alpha_single {
+        alpha_single_write_mask(blend_state[0], fragment_enabled)
+    } else {
+        colour_write_mask(blend_state[0], fragment_enabled)
+    };
+    if written.is_empty() {
+        return false;
+    }
+    if dual_source {
+        return true;
+    }
+    if let Some(blend) = dest_blend {
+        let replace = |term: vitars_shader::module::BlendTerm| {
+            term.src == vitars_shader::module::BlendFactor::One
+                && term.dst == vitars_shader::module::BlendFactor::Zero
+        };
+        return !(replace(blend.color) && replace(blend.alpha));
+    }
+    let (colour_used, alpha_used) = guest_blend_equations_used(
+        blend_state[0],
+        fragment_enabled,
+        false,
+        alpha_single,
+        false,
+        false,
+    );
+    let equation_needed = |used: bool, func: u8, src: u8, dst: u8, alpha: bool| {
+        if !used || func == 0 {
+            return false;
+        }
+        // A saturate factor's alpha component is one,
+        // so the alpha equation's replace spelling
+        // names it as source one.
+        let src = if alpha && matches!(src, 10 | 11) { 1 } else { src };
+        !(colour != ColourKind::Float16 && matches!(func, 1 | 2) && src == 1 && dst == 0)
+    };
+    equation_needed(
+        colour_used,
+        blend_state[1],
+        blend_state[3],
+        blend_state[4],
+        false,
+    ) || equation_needed(
+        alpha_used,
+        blend_state[2],
+        blend_state[5],
+        blend_state[6],
+        true,
+    )
+}
+
 /// The guest cull mode as Vulkan cull flags, against
 /// `FrontFace::COUNTER_CLOCKWISE` (see the pipeline creation for why that
 /// front-face choice keeps this mapping, the stencil faces and the

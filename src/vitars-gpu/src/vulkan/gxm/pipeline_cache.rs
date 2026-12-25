@@ -499,7 +499,14 @@ impl GxmSceneRenderer {
             // and the fragment colour output is discarded
             // by the pass.
             let blend_attachments = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(key.colour != ColourKind::Raw64)
+                .blend_enable(guest_blend_needed(
+                    key.blend_state,
+                    key.fragment_program_enabled,
+                    key.colour,
+                    key.alpha_single,
+                    key.dual_source,
+                    key.dest_blend,
+                ))
                 .src_color_blend_factor(cs)
                 .dst_color_blend_factor(cd)
                 .color_blend_op(co)

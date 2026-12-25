@@ -5883,6 +5883,47 @@ fn the_host_blends_alpha_single_saturate_as_one() {
     assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
 }
 
+/// Replace spelled NONE, ADD one/zero and SUBTRACT
+/// one/zero draws the source whole over any destination
+/// and shares the one pipeline: the spellings are one
+/// host equation, and a second pipeline for the second
+/// spelling is a driver compile for nothing. A real
+/// blend beside them still blends and still splits.
+/// Hosts without Vulkan skip.
+#[test]
+fn the_host_shares_one_pipeline_across_replace_spellings() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 1.0, 0.5];
+    let spelled = |renderer: &mut GxmSceneRenderer, blend_state: [u8; 7]| {
+        let mut one = draw([1.0, 0.0, 0.0, 0.25]);
+        one.gxp.as_mut().expect("gxp").blend_state = blend_state;
+        drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![one]), clear)
+                .expect("replace spelling scene"),
+        )
+    };
+    let pixels = spelled(&mut renderer, [15, 0, 0, 0, 0, 0, 0]);
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 64]));
+    let pipelines = renderer.state.pipelines.len();
+    for blend_state in [[15, 1, 1, 1, 0, 1, 0], [15, 2, 2, 1, 0, 1, 0]] {
+        let pixels = spelled(&mut renderer, blend_state);
+        assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 64]));
+        assert_eq!(
+            renderer.state.pipelines.len(),
+            pipelines,
+            "replace spelling {blend_state:?} built a second pipeline"
+        );
+    }
+    // Source-alpha blending over the blue clear is a
+    // different equation and a different picture.
+    let pixels = spelled(&mut renderer, [15, 1, 1, 4, 5, 1, 0]);
+    assert!(pixels.chunks_exact(4).all(|t| t == [64, 0, 191, 64]));
+    assert_eq!(renderer.state.pipelines.len(), pipelines + 1);
+}
+
 /// Guest-memory windows and vertex samplers draw on the real
 /// loader: a vertex window, a fragment window, a vertex
 /// sampler, and an unbound fragment unit's zero texel. Each

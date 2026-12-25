@@ -315,9 +315,15 @@ impl PipelineKey {
     /// code, blend mask bits past the four channels,
     /// blend equations no written channel blends
     /// with, replace and min/max factors included,
-    /// and the alpha factors creation respells
+    /// the alpha factors creation respells
     /// (saturate as one, and on alpha-single
-    /// destination alpha as the stored channel).
+    /// destination alpha as the stored channel),
+    /// replace spelled ADD or SUBTRACT one/zero on a
+    /// target whose destination is finite, depth bias
+    /// under a disabled depth test, the fragment
+    /// enable and a recovered dest blend where no
+    /// channel is written, and the colour kind of a
+    /// depth-only pass with no colour attachment.
     /// The draw-state key keeps the raw spelling
     /// whole: its entry carries the per-draw stencil
     /// references and geometry lists this key drops.
@@ -334,6 +340,18 @@ impl PipelineKey {
             self.two_sided = false;
             self.depth_format = vk::Format::D32_SFLOAT;
         }
+        if self.depth_only {
+            // No colour attachment stands in the pass,
+            // so neither the colour kind nor the
+            // alpha-single spelling reaches creation.
+            self.colour = ColourKind::Unorm8;
+            self.alpha_single = false;
+        }
+        if self.colour == ColourKind::Raw64 {
+            // Blending is disabled on raw words, so a
+            // recovered dest blend overrides nothing.
+            self.dest_blend = None;
+        }
         let has_faces = !matches!(self.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000);
         self.primitive = match self.primitive {
             0x0400_0000 | 0x1400_0000 => 0x0400_0000,
@@ -345,6 +363,11 @@ impl PipelineKey {
             self.depth_bias = (0, 0);
         }
         self.depth_func &= 0x7 << 22;
+        if !depth_test_needed(self.depth_func, self.depth_write) {
+            // Creation disables the bias with the test,
+            // so its factors split nothing.
+            self.depth_bias = (0, 0);
+        }
         self.sampler_units.fill(0);
         self.vertex_sampler_units.fill(0);
         if self.depth_only || !self.fragment_program_enabled {
@@ -406,9 +429,41 @@ impl PipelineKey {
                 };
                 (alpha.0, respell(alpha.1), respell(alpha.2))
             };
+            // Replace spelled ADD or SUBTRACT one/zero
+            // is the replace equation creation already
+            // builds for NONE. A float destination can
+            // hold infinity, where one/zero blending
+            // and replace need not agree, so its
+            // spellings stay apart.
+            let replace = |equation: (u8, u8, u8)| {
+                if self.colour != ColourKind::Float16
+                    && matches!(equation.0, 1 | 2)
+                    && equation.1 == 1
+                    && equation.2 == 0
+                {
+                    (0, 0, 0)
+                } else {
+                    equation
+                }
+            };
+            let colour = replace(colour);
+            let alpha = replace(alpha);
             self.blend_state = [
                 self.blend_state[0], colour.0, alpha.0, colour.1, colour.2, alpha.1, alpha.2,
             ];
+        }
+        if self.blend_state[0] == 0 {
+            // No channel is written, so the fragment
+            // enable and a recovered dest blend reach
+            // no attachment. A dual-source spelling
+            // still decides per-sample shading where a
+            // multisampled destination read stands, so
+            // it folds only where that cannot read it.
+            self.fragment_program_enabled = true;
+            self.dest_blend = None;
+            if !(self.samples > 1 && self.needs_dest) {
+                self.dual_source = false;
+            }
         }
         if stencil_is_default(&self.stencil, self.two_sided) {
             self.stencil = [7 << 25, 0, 0, 0, 0xff, 0xff, 0, 7 << 25, 0, 0, 0, 0xff, 0xff, 0];

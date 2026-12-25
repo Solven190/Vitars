@@ -803,4 +803,75 @@ mod tests {
         plain.canonicalize();
         assert_eq!(plain.blend_state, [15, 1, 1, 10, 0, 1, 1]);
     }
+
+    #[test]
+    fn replace_spellings_and_unread_state_canonicalise_together() {
+        // Replace spelled NONE, ADD one/zero and SUBTRACT
+        // one/zero is one host equation, so one pipeline.
+        let canonical = |blend_state: [u8; 7]| {
+            let mut key = pipeline_key();
+            key.blend_state = blend_state;
+            key.canonicalize();
+            key
+        };
+        let none = canonical([15, 0, 0, 0, 0, 0, 0]);
+        assert!(none == canonical([15, 1, 1, 1, 0, 1, 0]));
+        assert!(none == canonical([15, 2, 2, 1, 0, 1, 0]));
+        assert_eq!(
+            none.index_hash(),
+            canonical([15, 1, 1, 1, 0, 1, 0]).index_hash()
+        );
+        // A float target keeps the spellings apart: its
+        // destination can hold infinity, where one/zero
+        // blending and replace need not agree.
+        let mut float_add = pipeline_key();
+        float_add.colour = ColourKind::Float16;
+        float_add.blend_state = [15, 1, 1, 1, 0, 1, 0];
+        float_add.canonicalize();
+        assert_eq!(float_add.blend_state, [15, 1, 1, 1, 0, 1, 0]);
+        // Depth bias under a disabled depth test is never
+        // read, whatever values it carries.
+        let mut biased = pipeline_key();
+        biased.depth_write = false;
+        biased.depth_func = 7 << 22;
+        biased.depth_bias = (3, 5);
+        biased.canonicalize();
+        let mut unbiased = pipeline_key();
+        unbiased.depth_write = false;
+        unbiased.depth_func = 7 << 22;
+        unbiased.canonicalize();
+        assert!(biased == unbiased);
+        // No channel written: the fragment enable and a
+        // recovered dest blend reach no attachment.
+        let mut masked = pipeline_key();
+        masked.blend_state = [0, 1, 1, 4, 5, 4, 5];
+        masked.fragment_program_enabled = false;
+        masked.dest_blend = Some(vitars_shader::module::DestBlend {
+            color: vitars_shader::module::BlendTerm {
+                src: vitars_shader::module::BlendFactor::One,
+                dst: vitars_shader::module::BlendFactor::SrcAlpha,
+            },
+            alpha: vitars_shader::module::BlendTerm {
+                src: vitars_shader::module::BlendFactor::One,
+                dst: vitars_shader::module::BlendFactor::Zero,
+            },
+        });
+        masked.canonicalize();
+        let mut plain_masked = pipeline_key();
+        plain_masked.blend_state = [0; 7];
+        plain_masked.canonicalize();
+        assert!(masked == plain_masked);
+        // A depth-only pass has no colour attachment, so
+        // the colour kind and alpha-single spelling of a
+        // target it never blends into split nothing.
+        let mut depth_only = pipeline_key();
+        depth_only.depth_only = true;
+        depth_only.colour = ColourKind::Float16;
+        depth_only.alpha_single = true;
+        depth_only.canonicalize();
+        let mut depth_plain = pipeline_key();
+        depth_plain.depth_only = true;
+        depth_plain.canonicalize();
+        assert!(depth_only == depth_plain);
+    }
 }

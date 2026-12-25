@@ -1265,6 +1265,50 @@ fn guest_state_tables_map_exactly() {
         false,
         false
     ));
+    // The blend unit runs only where an equation does
+    // work: replace in any spelling, an unwritten mask
+    // and raw64 disable it; a real equation, min/max, a
+    // dual-source lowering and a blending dest term keep
+    // it. A float destination keeps ADD one/zero
+    // blending, where infinity need not agree with
+    // replace, but NONE still replaces there.
+    let needed = |state, colour, single, dual, dest| {
+        guest_blend_needed(state, true, colour, single, dual, dest)
+    };
+    assert!(!needed([15, 0, 0, 0, 0, 0, 0], ColourKind::Unorm8, false, false, None));
+    assert!(!needed([15, 1, 1, 1, 0, 1, 0], ColourKind::Unorm8, false, false, None));
+    assert!(!needed([15, 2, 2, 1, 0, 10, 0], ColourKind::Unorm8, false, false, None));
+    assert!(needed([15, 1, 1, 1, 0, 1, 0], ColourKind::Float16, false, false, None));
+    assert!(!needed([15, 0, 0, 0, 0, 0, 0], ColourKind::Float16, false, false, None));
+    assert!(needed([15, 1, 0, 4, 5, 0, 0], ColourKind::Unorm8, false, false, None));
+    assert!(needed([15, 4, 0, 0, 0, 0, 0], ColourKind::Unorm8, false, false, None));
+    assert!(!needed([0, 1, 1, 4, 5, 4, 5], ColourKind::Unorm8, false, true, None));
+    assert!(needed([15, 0, 0, 0, 0, 0, 0], ColourKind::Unorm8, false, true, None));
+    assert!(!needed([15, 1, 1, 4, 5, 4, 5], ColourKind::Raw64, false, false, None));
+    assert!(!needed(
+        [15, 1, 1, 4, 5, 1, 0],
+        ColourKind::Unorm8,
+        true,
+        false,
+        None
+    ));
+    let dest_replace = vitars_shader::module::DestBlend {
+        color: vitars_shader::module::BlendTerm {
+            src: vitars_shader::module::BlendFactor::One,
+            dst: vitars_shader::module::BlendFactor::Zero,
+        },
+        alpha: vitars_shader::module::BlendTerm {
+            src: vitars_shader::module::BlendFactor::One,
+            dst: vitars_shader::module::BlendFactor::Zero,
+        },
+    };
+    assert!(!needed(
+        [15, 1, 1, 4, 5, 4, 5],
+        ColourKind::Unorm8,
+        false,
+        false,
+        Some(dest_replace)
+    ));
     assert_eq!(cull_flags(1), Some(vk::CullModeFlags::BACK));
     assert_eq!(cull_flags(2), Some(vk::CullModeFlags::FRONT));
     assert_eq!(cull_flags(3), None);
