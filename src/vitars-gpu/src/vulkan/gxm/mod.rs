@@ -462,6 +462,7 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
 mod chain_draw;
 mod chain_pending;
 mod chain_shape;
+mod chain_start;
 mod chain_substitute;
 mod colour_convert;
 mod depth_plan;
