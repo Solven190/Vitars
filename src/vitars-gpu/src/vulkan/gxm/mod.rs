@@ -462,6 +462,7 @@ fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
 mod chain_draw;
 mod chain_pending;
 mod chain_shape;
+mod chain_substitute;
 mod colour_convert;
 mod depth_plan;
 mod depth_store;
@@ -499,6 +500,7 @@ pub use chain_pending::{ChainSubmission, PendingChain};
 use chain_draw::pass_attachments;
 use chain_pending::*;
 use chain_shape::*;
+use chain_substitute::*;
 use colour_convert::{
     colour_convert_pipeline, convert_format, guest_decode_format, guest_decode_pipeline,
 };
