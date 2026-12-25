@@ -361,6 +361,7 @@ mod texture_cache;
 mod texture_cache_hit;
 mod texture_miss;
 mod texture_miss_charge;
+mod texture_miss_plan;
 mod texture_entry;
 mod texture_dedup;
 mod texture_dedup_hit;
