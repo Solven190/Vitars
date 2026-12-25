@@ -842,6 +842,141 @@ mod tests {
         }
     }
 
+    /// The float seed decode is the float spelling bit
+    /// for bit: every packed lane value of F11F11F10 and
+    /// U2F10F10F10 in every position, the selector swap,
+    /// the 2-bit alpha, exponent 31 and a short guest
+    /// included, against the shared decoder rounded to
+    /// half with the unstored alpha at one.
+    #[test]
+    fn float_seed_decode_matches_float_spelling_for_every_lane() {
+        for sel in [0, 1, 2] {
+            for lane in 0..2048u32 {
+                for word in [
+                    lane,
+                    lane << 11,
+                    (lane & 0x3ff) << 22,
+                    lane | lane << 11 | (lane & 0x3ff) << 22,
+                ] {
+                    let guest = word.to_le_bytes();
+                    let mut want = vitars_platform::gpu::decode_wide_texel(0x1a, sel, &guest)
+                        .expect("wide base")
+                        .map(vitars_platform::gpu::f32_to_half);
+                    want[3] = 0x3c00;
+                    assert_eq!(
+                        decode_float_texel(0x1a, sel, &guest),
+                        Some(want),
+                        "f11 sel {sel} word {word:#010x}"
+                    );
+                }
+            }
+            for lane in 0..1024u32 {
+                for alpha in 0..4u32 {
+                    let word = alpha << 30 | lane | lane << 10 | lane << 20;
+                    let guest = word.to_le_bytes();
+                    let want = vitars_platform::gpu::decode_wide_texel(0x9a, sel, &guest)
+                        .expect("wide base")
+                        .map(vitars_platform::gpu::f32_to_half);
+                    assert_eq!(
+                        decode_float_texel(0x9a, sel, &guest),
+                        Some(want),
+                        "u2f10 sel {sel} word {word:#010x}"
+                    );
+                }
+            }
+            for base_format in [0x1a, 0x9a] {
+                for len in 0..4 {
+                    let guest = [0xffu8, 0x7f, 0xc0, 0x01];
+                    assert!(decode_float_texel(base_format, sel, &guest[..len]).is_some());
+                }
+            }
+        }
+        // The row spelling lands the texel spelling's
+        // lanes, packed, for every packed base.
+        for base_format in [0x19, 0x1a, 0x9a] {
+            for sel in [0, 1] {
+                let guest: Vec<u8> = (0..1024u32)
+                    .flat_map(|lane| {
+                        (lane | lane << 10 | lane << 20 | (lane & 3) << 30).to_le_bytes()
+                    })
+                    .collect();
+                let mut out = vec![0u8; 1024 * 8];
+                assert!(decode_float_rows(base_format, sel, &guest, 4, &mut out));
+                for (texel, at) in guest.chunks_exact(4).zip(out.chunks_exact(8)) {
+                    let lanes = decode_float_texel(base_format, sel, texel).expect("float base");
+                    for (lane, dst) in lanes.iter().zip(at.chunks_exact(2)) {
+                        assert_eq!(dst, lane.to_le_bytes());
+                    }
+                }
+            }
+        }
+        assert!(!decode_float_rows(0x12, 0, &[0; 4], 4, &mut [0; 8]));
+    }
+
+    /// Synthetic bench: a float target's seed decode at
+    /// the measured 720x408 U2F10F10F10 shape and its
+    /// window shapes, the f32 widening a texel against
+    /// the seed decode, median a round. Ignored: run
+    /// explicitly, in the profile named.
+    #[test]
+    #[ignore = "bench: run explicitly with --ignored"]
+    fn bench_float_seed_decode_shapes() {
+        for (width, height) in [(720usize, 408usize), (960, 544), (360, 204), (64, 64)] {
+            let count = width * height;
+            let words: Vec<u32> = (0..count)
+                .map(|i| {
+                    let x = (i as u32).wrapping_mul(2_654_435_761) >> 8;
+                    (x & 0x3ff) | ((x >> 3) & 0x3ff) << 10 | ((x >> 6) & 0x3ff) << 20
+                        | (x & 3) << 30
+                })
+                .collect();
+            let bench = |name: &str, mut run: Box<dyn FnMut() -> u64>| {
+                for _ in 0..3 {
+                    std::hint::black_box(run());
+                }
+                let mut times = Vec::new();
+                for _ in 0..31 {
+                    let started = std::time::Instant::now();
+                    std::hint::black_box(run());
+                    times.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                times.sort_by(f64::total_cmp);
+                eprintln!(
+                    "bench float seed {width}x{height} {name}: median {:.3}ms",
+                    times[15]
+                );
+            };
+            bench(
+                "decode f32",
+                Box::new(|| {
+                    words
+                        .iter()
+                        .map(|word| {
+                            let ten = |sh: u32| {
+                                u64::from(vitars_platform::gpu::f32_to_half(ten_bit_float(
+                                    ((word >> sh) & 0x3ff) as u16,
+                                )))
+                            };
+                            ten(0) + ten(10) + ten(20)
+                                + u64::from(vitars_platform::gpu::f32_to_half(
+                                    ((word >> 30) & 0x3) as f32 / 3.0,
+                                ))
+                        })
+                        .sum()
+                }),
+            );
+            let guest: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let mut out = vec![0u8; count * 8];
+            bench(
+                "decode seed",
+                Box::new(move || {
+                    assert!(decode_float_rows(0x9a, 0, &guest, 4, &mut out));
+                    out.iter().map(|byte| u64::from(*byte)).sum()
+                }),
+            );
+        }
+    }
+
     /// Synthetic bench: the logged 1440x408 S8S8S8S8
     /// shape decoded to half texels, the float decode
     /// a texel against the table rows, median a round.

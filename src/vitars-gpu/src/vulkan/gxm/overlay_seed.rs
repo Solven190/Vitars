@@ -10,7 +10,7 @@ use super::target_descriptor::target_descriptor;
 use super::target_sample::overlay_sample_bytes;
 use super::target_sample_budget::zeroed;
 use super::target_spelling::{TargetSurface, descriptor_is_wide, selector};
-use super::target_texel_decode::decode_float_texel;
+use super::target_texel_decode::{decode_float_rows, decode_float_texel};
 use super::texture::texel_decode::decode_rgba8;
 
 /// `target`'s starting attachment bytes reconstructed
@@ -63,13 +63,24 @@ pub(super) fn overlay_seed_bytes(
     let (guest_rows, desc_bpp) = overlay_guest_rows(&descriptor, surfaces)?;
     let texels = (stored_width as usize).checked_mul(stored_height as usize)?;
     let mut out = zeroed(texels.checked_mul(kind.bytes_per_texel())?)?;
-    for (guest, at) in guest_rows
-        .chunks_exact(desc_bpp)
-        .zip(out.chunks_exact_mut(kind.bytes_per_texel()))
-    {
-        let lanes = decode_float_texel(descriptor.base_format, selector(&descriptor), guest)?;
-        for (lane, dst) in lanes.iter().zip(at.chunks_exact_mut(2)) {
-            dst.copy_from_slice(&lane.to_le_bytes());
+    if !decode_float_rows(
+        descriptor.base_format,
+        selector(&descriptor),
+        &guest_rows,
+        desc_bpp,
+        &mut out,
+    ) {
+        for (guest, at) in guest_rows
+            .chunks_exact(desc_bpp)
+            .zip(out.chunks_exact_mut(kind.bytes_per_texel()))
+        {
+            let lanes =
+                decode_float_texel(descriptor.base_format, selector(&descriptor), guest)?;
+            let packed = u64::from(lanes[0])
+                | u64::from(lanes[1]) << 16
+                | u64::from(lanes[2]) << 32
+                | u64::from(lanes[3]) << 48;
+            at.copy_from_slice(&packed.to_le_bytes());
         }
     }
     super::retained_colour::fix_alpha_not_stored(target.format, &mut out);

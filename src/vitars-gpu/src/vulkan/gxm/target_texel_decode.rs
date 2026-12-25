@@ -7,16 +7,33 @@ use super::*;
 
 use crate::gxm::f32_to_half;
 
+/// One unsigned small-float lane as the half it widens
+/// to: the lane and the half share their 5-bit exponent
+/// field, so the mantissa widens by a shift alone,
+/// subnormals included. An exponent of 31 spells a
+/// value past the half range and rounds to infinity, as
+/// the float decode and narrowing landed it.
+fn small_float_half(bits: u32, mant: u32) -> u16 {
+    if bits >> mant == 0x1f {
+        return 0x7c00;
+    }
+    (bits << (10 - mant)) as u16
+}
+
 /// One guest texel of a float colour format as the half
 /// lanes its attachment holds: packed-float lanes unpack
 /// to their values, lanes the format does not store read
 /// as the texture decode routes them - zero, and alpha
-/// one. `None` for a base no float target spells.
+/// one. `None` for a base no float target spells. The
+/// packed lanes widen on the bits, as the wide
+/// descriptor decode spells them: through f32 and back
+/// priced every texel of a float target's seed, the
+/// measured 720x408 U2F10F10F10 chain's own shape.
 pub(super) fn decode_float_texel(base_format: u32, sel: u32, guest: &[u8]) -> Option<[u16; 4]> {
     let byte = |i: usize| guest.get(i).copied().unwrap_or(0);
     let word16 = |i: usize| u16::from_le_bytes([byte(i * 2), byte(i * 2 + 1)]);
     let word32 = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
-    let one = f32_to_half(1.0);
+    let one = 0x3c00;
     Some(match base_format {
         // F16 and F16F16 carry their halves' bits whole.
         0x0b => [word16(0), 0, 0, one],
@@ -38,9 +55,9 @@ pub(super) fn decode_float_texel(base_format: u32, sel: u32, guest: &[u8]) -> Op
         // F11F11F10: selector 1 puts red in the 10-bit
         // lane at the top, as the decoder reads it.
         0x1a => {
-            let c0 = f32_to_half(small_float(word32 & 0x7ff, 6));
-            let c1 = f32_to_half(small_float((word32 >> 11) & 0x7ff, 6));
-            let c2 = f32_to_half(small_float((word32 >> 22) & 0x3ff, 5));
+            let c0 = small_float_half(word32 & 0x7ff, 6);
+            let c1 = small_float_half((word32 >> 11) & 0x7ff, 6);
+            let c2 = small_float_half((word32 >> 22) & 0x3ff, 5);
             if sel == 1 {
                 [c2, c1, c0, one]
             } else {
@@ -49,8 +66,9 @@ pub(super) fn decode_float_texel(base_format: u32, sel: u32, guest: &[u8]) -> Op
         }
         // U2F10F10F10 under a 2-bit unorm alpha.
         0x9a => {
-            let ten = |sh: u32| f32_to_half(ten_bit_float(((word32 >> sh) & 0x3ff) as u16));
-            let a = f32_to_half(((word32 >> 30) & 0x3) as f32 / 3.0);
+            let ten = |sh: u32| small_float_half((word32 >> sh) & 0x3ff, 5);
+            // The 2-bit alpha over three, as halves.
+            let a = [0, 0x3555, 0x3955, one][((word32 >> 30) & 0x3) as usize];
             if sel == 1 {
                 [ten(20), ten(10), ten(0), a]
             } else {
@@ -59,6 +77,66 @@ pub(super) fn decode_float_texel(base_format: u32, sel: u32, guest: &[u8]) -> Op
         }
         _ => return None,
     })
+}
+
+/// Guest rows of a packed float format decoded to half
+/// texels in `out`, the base and selector judged once a
+/// row set rather than a texel. False where the base is
+/// not packed float, leaving `out` for the texel decode.
+pub(super) fn decode_float_rows(
+    base_format: u32,
+    sel: u32,
+    guest_rows: &[u8],
+    desc_bpp: usize,
+    out: &mut [u8],
+) -> bool {
+    if !matches!(base_format, 0x19 | 0x1a | 0x9a) || desc_bpp < 4 {
+        return false;
+    }
+    let one = 0x3c00u16;
+    for (guest, at) in guest_rows
+        .chunks_exact(desc_bpp)
+        .zip(out.chunks_exact_mut(8))
+    {
+        let word = u32::from_le_bytes([guest[0], guest[1], guest[2], guest[3]]);
+        let lanes: [u16; 4] = match base_format {
+            0x19 => {
+                let m = |sh: u32| {
+                    vitars_platform::gpu::se5_lane_to_half((word >> sh) & 0x1ff, word >> 27)
+                };
+                if sel == 1 {
+                    [m(18), m(9), m(0), one]
+                } else {
+                    [m(0), m(9), m(18), one]
+                }
+            }
+            0x1a => {
+                let c0 = small_float_half(word & 0x7ff, 6);
+                let c1 = small_float_half((word >> 11) & 0x7ff, 6);
+                let c2 = small_float_half((word >> 22) & 0x3ff, 5);
+                if sel == 1 {
+                    [c2, c1, c0, one]
+                } else {
+                    [c0, c1, c2, one]
+                }
+            }
+            _ => {
+                let ten = |sh: u32| small_float_half((word >> sh) & 0x3ff, 5);
+                let a = [0, 0x3555, 0x3955, one][((word >> 30) & 0x3) as usize];
+                if sel == 1 {
+                    [ten(20), ten(10), ten(0), a]
+                } else {
+                    [ten(0), ten(10), ten(20), a]
+                }
+            }
+        };
+        let packed = u64::from(lanes[0])
+            | u64::from(lanes[1]) << 16
+            | u64::from(lanes[2]) << 32
+            | u64::from(lanes[3]) << 48;
+        at.copy_from_slice(&packed.to_le_bytes());
+    }
+    true
 }
 
 /// Every S8 byte as the half lane a sample reads: the
@@ -168,19 +246,6 @@ pub(super) fn decode_snorm8_rows(
 /// infinity, as the float attachment spelling does.
 /// The S8 bases take the table above instead: every
 /// lane they spell is one of its 256 halves.
-/// One unsigned small-float lane as the half it widens
-/// to: the lane and the half share their 5-bit exponent
-/// field, so the mantissa widens by a shift alone,
-/// subnormals included. An exponent of 31 spells a
-/// value past the half range and rounds to infinity, as
-/// the float decode and narrowing landed it.
-fn small_float_half(bits: u32, mant: u32) -> u16 {
-    if bits >> mant == 0x1f {
-        return 0x7c00;
-    }
-    (bits << (10 - mant)) as u16
-}
-
 pub(super) fn decode_wide_descriptor_texel(base_format: u32, sel: u32, guest: &[u8]) -> [u16; 4] {
     if let Some(lanes) = decode_snorm8_texel(snorm8_half_table(), base_format, sel, guest) {
         return lanes;
