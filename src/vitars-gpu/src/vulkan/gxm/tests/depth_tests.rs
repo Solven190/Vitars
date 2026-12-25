@@ -1803,3 +1803,134 @@ fn depth_load_identity_names_each_key_fact() {
     assert!(!depth_load_adopts(None, Some(key)));
     assert!(!depth_load_adopts(None, None));
 }
+
+/// The resolved hand-off spells intent, load and
+/// mismatch together: the pending surface is newest,
+/// the committed answers otherwise, nothing retained
+/// starts cleared under a naming intent, another
+/// spelling alone is the mismatch, and an exact
+/// surface beside it, a store-only scene and the
+/// knob off each mismatch nothing.
+#[test]
+fn depth_resolution_spells_intent_load_and_mismatch() {
+    let format = vk::Format::D32_SFLOAT_S8_UINT;
+    let key = depth_key_samples(0x1000, 8, 4, format, 4);
+    let other_count = depth_key_samples(0x1000, 8, 4, format, 1);
+    let mut scene = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    scene.depth_addr = 0x1000;
+    scene.zls_control = 0x2 | 0x4;
+    let store = |entries: &[(DepthKey, u32)]| {
+        let mut store: DepthStore<u32> = DepthStore::new();
+        for &(held_key, payload) in entries {
+            store.record(held_key, 0, payload, 256, &mut |_| {});
+        }
+        store
+    };
+    let naming = DepthIntent {
+        load: Some(key),
+        store: Some(key),
+    };
+    // Pending exact is newest over committed exact.
+    let pending = store(&[(key, 10)]);
+    let committed = store(&[(key, 11)]);
+    assert_eq!(
+        resolve_depth(&scene, 8, 4, format, 4, true, &pending, &committed),
+        DepthResolution {
+            intent: naming,
+            load: Some((key, &10)),
+            mismatch: None,
+        }
+    );
+    // Committed exact answers where pending holds
+    // nothing at the key.
+    let pending = store(&[]);
+    assert_eq!(
+        resolve_depth(&scene, 8, 4, format, 4, true, &pending, &committed).load,
+        Some((key, &11))
+    );
+    // Nothing retained: the intent still names load
+    // and store, the load starts cleared and no
+    // mismatch refuses it.
+    let committed = store(&[]);
+    assert_eq!(
+        resolve_depth(&scene, 8, 4, format, 4, true, &pending, &committed),
+        DepthResolution {
+            intent: naming,
+            load: None,
+            mismatch: None,
+        }
+    );
+    // Another count alone, in either store, is the
+    // mismatch the planner refuses by the load key.
+    let pending = store(&[(other_count, 12)]);
+    let committed = store(&[]);
+    assert_eq!(
+        resolve_depth(&scene, 8, 4, format, 4, true, &pending, &committed).mismatch,
+        Some(key)
+    );
+    let pending = store(&[]);
+    let committed = store(&[(other_count, 12)]);
+    assert_eq!(
+        resolve_depth(&scene, 8, 4, format, 4, true, &pending, &committed).mismatch,
+        Some(key)
+    );
+    // An exact surface beside another spelling is
+    // the load itself, never a mismatch.
+    let pending = store(&[(key, 10)]);
+    assert_eq!(
+        resolve_depth(&scene, 8, 4, format, 4, true, &pending, &committed),
+        DepthResolution {
+            intent: naming,
+            load: Some((key, &10)),
+            mismatch: None,
+        }
+    );
+    // A store-only scene mismatches nothing whatever
+    // stands retained, and still names its store.
+    let mut store_only = scene.clone();
+    store_only.zls_control = 0x4;
+    let pending = store(&[]);
+    assert_eq!(
+        resolve_depth(&store_only, 8, 4, format, 4, true, &pending, &committed),
+        DepthResolution {
+            intent: DepthIntent {
+                load: None,
+                store: Some(key),
+            },
+            load: None,
+            mismatch: None,
+        }
+    );
+    // The knob off resolves no intent at all, exact
+    // surface held or not.
+    let pending = store(&[(key, 10)]);
+    let committed = store(&[]);
+    assert_eq!(
+        resolve_depth(&scene, 8, 4, format, 4, false, &pending, &committed),
+        DepthResolution {
+            intent: DepthIntent {
+                load: None,
+                store: None,
+            },
+            load: None,
+            mismatch: None,
+        }
+    );
+    // A split load surface resolves under its own
+    // address and still stores to the scene's.
+    let mut split = scene.clone();
+    split.depth_load_addr = 0x2000;
+    let split_key = depth_key_samples(0x2000, 8, 4, format, 4);
+    let pending = store(&[(split_key, 13)]);
+    assert_eq!(
+        resolve_depth(&split, 8, 4, format, 4, true, &pending, &committed),
+        DepthResolution {
+            intent: DepthIntent {
+                load: Some(split_key),
+                store: Some(key),
+            },
+            load: Some((split_key, &13)),
+            mismatch: None,
+        }
+    );
+}

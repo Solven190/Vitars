@@ -231,41 +231,39 @@ impl GxmSceneRenderer {
         if depth_only.is_none() && !colour_features.contains(colour_required) {
             return refuse(IneligibleReason::ResourceLimit);
         }
-        // The depth hand-off this scene asks for. `depth_intent`
-        // carries the wgpu gates: an empty scene neither
-        // loads nor stores, while a scene whose
-        // draws all skip still loads and stores as named even
-        // though its colour is exactly its clear - a chain
-        // draws the empty sampled depth-only shape and the
-        // all-skip depth-only shape where its store or a
-        // later sample stands, each exactly its clear. A store, or a
-        // load a retained surface
-        // can serve, copies through the depth format, so a
-        // device that cannot transfer that format refuses whole
-        // rather than dropping the surface; a load with nothing
-        // retained needs no copy and starts cleared.
-        let intent = depth_intent(
+        // The depth hand-off this scene asks for,
+        // resolved whole in depth_store: the intent
+        // carries the wgpu gates - an empty scene
+        // neither loads nor stores, while a scene whose
+        // draws all skip still loads and stores as named
+        // even though its colour is exactly its clear,
+        // a chain drawing the empty sampled depth-only
+        // shape and the all-skip depth-only shape where
+        // its store or a later sample stands, each
+        // exactly its clear - the load names the surface
+        // retained exact, and a load held at another
+        // count or format alone is the mismatch refused
+        // below. A store, or a load a retained surface
+        // can serve, copies through the depth format, so
+        // a device that cannot transfer that format
+        // refuses whole rather than dropping the
+        // surface; a load with nothing retained needs
+        // no copy and starts cleared.
+        let resolved = resolve_depth(
             scene,
             target.width,
             target.height,
             depth_format,
             samples,
             crate::gpu_state::zls_on(),
+            &self.state.pending_depth,
+            &self.state.depth,
         );
-        let depth_load = intent.load.and_then(|key| {
-            depth_load(&self.state.pending_depth, &self.state.depth, &key)
-                .map(|image| (key, image.image, image.view))
-        });
-        // A load naming a surface retained at another
-        // sample count or format has no exact spelling:
-        // per-sample depth does not convert between counts,
-        // and clearing over it would invent the surface.
-        // A load with nothing retained at its address and
-        // extent starts cleared, as before.
-        if let Some(key) = intent.load
-            && depth_load.is_none()
-            && retained_depth_mismatch(&self.state.pending_depth, &self.state.depth, &key)
-        {
+        let intent = resolved.intent;
+        let depth_load = resolved
+            .load
+            .map(|(key, image)| (key, image.image, image.view));
+        if let Some(key) = resolved.mismatch {
             return refuse_detail(
                 IneligibleReason::TargetMsaa,
                 format!(

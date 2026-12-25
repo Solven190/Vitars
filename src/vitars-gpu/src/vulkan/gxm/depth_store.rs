@@ -407,6 +407,51 @@ pub(super) fn retained_depth_mismatch<T>(
     })
 }
 
+/// One scene's depth hand-off resolved whole: the
+/// intent it asks for, the retained surface its load
+/// starts from where one is held exact, and the load
+/// key the planner refuses where the surface stands
+/// retained at another spelling alone. A load with
+/// nothing retained and no other spelling held names
+/// neither: it starts cleared. An exact surface held
+/// beside another spelling is the load itself, never
+/// a mismatch, and a scene asking no load mismatches
+/// nothing whatever stands retained. A wrong fact
+/// here either clears over depth a later pass should
+/// test against, refuses a load that starts cleared
+/// exact, or drops the store the scene leaves behind.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DepthResolution<'a, T> {
+    pub(super) intent: DepthIntent,
+    pub(super) load: Option<(DepthKey, &'a T)>,
+    pub(super) mismatch: Option<DepthKey>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_depth<'a, T>(
+    scene: &RenderScene,
+    width: u32,
+    height: u32,
+    format: vk::Format,
+    samples: u32,
+    zls_on: bool,
+    pending: &'a DepthStore<T>,
+    committed: &'a DepthStore<T>,
+) -> DepthResolution<'a, T> {
+    let intent = depth_intent(scene, width, height, format, samples, zls_on);
+    let load = intent
+        .load
+        .and_then(|key| depth_load(pending, committed, &key).map(|held| (key, held)));
+    let mismatch = intent
+        .load
+        .filter(|key| load.is_none() && retained_depth_mismatch(pending, committed, key));
+    DepthResolution {
+        intent,
+        load,
+        mismatch,
+    }
+}
+
 /// Whether a depth load renders in place: the load
 /// and the store name the same retained surface, so
 /// the attachment is that image and no entry copy is
