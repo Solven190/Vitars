@@ -111,16 +111,7 @@ impl GxmSceneRenderer {
             &mut res,
             &staged_colour,
         )?;
-        let SceneSets {
-            layouts,
-            sets,
-            sets_reused,
-            group_sets,
-            texture_sets,
-            draw_sets,
-            convert_count,
-            alloc_time: mut alloc_update_time,
-        } = self.allocate_scene_sets(
+        let scene_sets = self.allocate_scene_sets(
             &d,
             &planned,
             &set_plan,
@@ -129,30 +120,14 @@ impl GxmSceneRenderer {
             &mut res,
             &mut spares,
         )?;
-        let SceneSetInfos {
-            convert_sets,
-            patch_sets,
-            encode_sets,
-            seed_encode_sets,
-            gpu_seed_set,
-            seed_set,
-            expand_set,
-            buffer_infos,
-            image_infos,
-            convert_infos,
-            convert_writes,
-            patch_writes,
-            decode_writes,
-            writes_len,
-            infos_time,
-        } = self.build_scene_set_infos(
+        let infos = self.build_scene_set_infos(
             &d,
             &planned,
             &set_plan,
-            &sets,
-            &group_sets,
-            &texture_sets,
-            convert_count,
+            &scene_sets.sets,
+            &scene_sets.group_sets,
+            &scene_sets.texture_sets,
+            scene_sets.convert_count,
             gpu_seed,
             seed_pipeline,
             direct_colour,
@@ -161,7 +136,6 @@ impl GxmSceneRenderer {
             &mut res,
             &mut spares,
         )?;
-        alloc_update_time += infos_time;
         let record_started = std::time::Instant::now();
         let command_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(res.command_pool)
@@ -225,145 +199,41 @@ impl GxmSceneRenderer {
             colour_attachment,
             depth_attachment,
             command,
-            &draw_sets,
+            &scene_sets.draw_sets,
             &set_plan.offsets,
-            &convert_sets,
-            &patch_sets,
-            &encode_sets,
-            &seed_encode_sets,
+            &infos.convert_sets,
+            &infos.patch_sets,
+            &infos.encode_sets,
+            &infos.seed_encode_sets,
             seed_offset,
             store_image,
             store_colour,
-            seed_set,
-            gpu_seed_set,
+            infos.seed_set,
+            infos.gpu_seed_set,
             resume_pass,
             alpha_fix,
-            expand_set,
+            infos.expand_set,
         );
-        // SAFETY: recording continues on the live command buffer.
-        unsafe { d.end_command_buffer(command) }?;
-        let record_time = record_started.elapsed();
-        self.state.submit_split.set_plan += set_plan_time;
-        self.state.submit_split.alloc_update += alloc_update_time;
-        self.state.submit_split.arena_write += arena_write_time;
-        self.state.submit_split.record += record_time;
-
-        // Recording only: the caller submits through
-        // `flush_flights` in pass order, so queue order - and
-        // every barrier's cross-submission edge - is unchanged
-        // whether a pass submits at once or with its batch.
-        res.command = command;
-        let colour_ref = staged_colour
-            .image
-            .as_ref()
-            .map(|image| image.reference(planned.guest_format))
-            .or(adopted_colour);
-        debug_assert_eq!(planned.arena_bytes.total(), planned.arena.len() as u64);
-        let stats = SceneStats::of(
-            &planned,
-            sets.len() as u64,
-            sets_reused,
-            writes_len as u64,
-            &set_plan,
-            binds,
-        );
-        // The submit lists are dead once recording ends:
-        // they return cleared for the next scene, with
-        // the set plan's own buffers.
-        set_spares.absorb(set_plan);
-        self.state.set_plan_spares = set_spares;
-        recycle(&mut spares.attach_views, attach_views);
-        recycle(&mut spares.layouts, layouts);
-        recycle(&mut spares.group_sets, group_sets);
-        recycle(&mut spares.texture_sets, texture_sets);
-        recycle(&mut spares.draw_sets, draw_sets);
-        recycle(&mut spares.convert_sets, convert_sets);
-        recycle(&mut spares.patch_sets, patch_sets);
-        recycle(&mut spares.encode_sets, encode_sets);
-        recycle(&mut spares.seed_encode_sets, seed_encode_sets);
-        recycle(&mut spares.patch_writes, patch_writes);
-        recycle(&mut spares.buffer_infos, buffer_infos);
-        recycle(&mut spares.image_infos, image_infos);
-        recycle(&mut spares.convert_infos, convert_infos);
-        recycle(&mut spares.convert_writes, convert_writes);
-        recycle(&mut spares.decode_writes, decode_writes);
-        self.state.submit_spares = spares;
-        // The scene's sets hold with its resources for
-        // the next scene of the same spelling; an empty
-        // spelling left the held sets standing above.
-        if !sets.is_empty() {
-            res.held_sets = sets;
-        }
-        // Register the pass in the surface stores now, at
-        // submission, in the order its finish used to: the
-        // depth store stages where the next pass's load or
-        // sample already finds it, and the retirements drop
-        // overlapped surfaces from lookup before the next
-        // pass can name them. Retired images wait in the
-        // graveyard for the drain, as this submission may
-        // still name them. An in-place depth load takes its
-        // surface out of whichever store holds the exact
-        // image and registers it back under the store key;
-        // an in-place colour load likewise leaves the
-        // retained store, its ownership held by the flight.
-        let adopted_depth = if planned.adopt_depth {
-            let (key, image, _) = planned.depth_load.expect("adopted depth loads");
-            if self
-                .state
-                .pending_depth
-                .peek(&key)
-                .is_some_and(|held| held.image == image)
-            {
-                self.state.pending_depth.take(&key)
-            } else if self
-                .state
-                .depth
-                .peek(&key)
-                .is_some_and(|held| held.image == image)
-            {
-                self.state.depth.take(&key)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        debug_assert!(!planned.adopt_depth || adopted_depth.is_some());
-        let adopted_colour = register_pass(
-            &mut self.state.pending_depth,
-            &mut self.state.depth,
-            &mut self.state.sampled_depth,
-            &mut self.state.retained,
-            &mut self.graveyard.depth,
-            &mut self.graveyard.colour,
-            PassRegistration {
-                depth_store: planned.depth_store,
-                depth_sample_store: planned.depth_sample_store,
-                depth_payload: staged.image.take().or(adopted_depth),
-                stencil_addr: planned.stencil_addr,
-                depth_bytes: depth_bytes(planned.width, planned.height, planned.samples),
-                depth_load: planned.depth_load.map(|(key, _, _)| key),
-                colour_write: planned
-                    .writes_colour
-                    .then_some((planned.colour_addr, planned.colour_range)),
-                adopt_colour: match &planned.start {
-                    ColourStart::LoadGpu(colour) if planned.adopt_colour => {
-                        Some(colour.image)
-                    }
-                    _ => None,
-                },
-            },
-        );
-        Ok(InFlight {
-            stats,
+        let alloc_update_time = scene_sets.alloc_time;
+        self.finish_recorded_scene(RecordedScene {
+            device: d,
             planned,
             res,
+            staged,
             staged_colour,
-            adopted_colour: StagedColourImage {
-                device: d.clone(),
-                image: adopted_colour,
-            },
-            colour_ref,
+            adopted_colour,
+            command,
+            binds,
+            sets: scene_sets,
+            infos,
+            attach_views,
+            spares,
+            set_spares,
+            set_plan,
+            set_plan_time,
+            alloc_update_time: alloc_update_time,
+            arena_write_time,
+            record_started,
             readback_size,
         })
     }
