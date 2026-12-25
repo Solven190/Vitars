@@ -503,6 +503,7 @@ mod scene_record;
 mod scene_resources;
 mod scene_submit;
 mod seed_pipeline;
+mod seed_setup;
 mod shape_detail;
 mod self_convert;
 mod self_window;
