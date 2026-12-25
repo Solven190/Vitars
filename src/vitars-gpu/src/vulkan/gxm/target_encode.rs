@@ -3,7 +3,7 @@
 //! skips work by, the exact-refusal spelling, and the
 //! per-texel guest encode the overlay paints from.
 
-use super::target_sample::zeroed;
+use super::target_sample_budget::zeroed;
 use super::*;
 use crate::gxm::half_to_f32;
 

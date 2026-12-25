@@ -4,7 +4,7 @@
 use vitars_platform::gpu::{GxmTexture, TexelSeam};
 
 use super::target_encode::decode_is_identity;
-use super::target_sample::zeroed;
+use super::target_sample_budget::zeroed;
 use super::target_spelling::{descriptor_is_wide, selector};
 use super::target_texel_decode::{decode_snorm8_rows, decode_wide_descriptor_texel};
 use super::texel_decode::decode_texel;

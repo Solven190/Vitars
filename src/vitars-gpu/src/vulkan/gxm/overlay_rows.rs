@@ -8,7 +8,7 @@ use vitars_platform::gpu::GxmTexture;
 
 use super::overlay_cover::*;
 use super::target_encode::{encode_guest_rows, encode_is_identity};
-use super::target_sample::zeroed;
+use super::target_sample_budget::zeroed;
 use super::target_spelling::TargetSurface;
 
 /// The descriptor's tight guest rows reconstructed from
