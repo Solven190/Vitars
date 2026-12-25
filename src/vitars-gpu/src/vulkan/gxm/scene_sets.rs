@@ -265,18 +265,18 @@ pub(super) fn write_scene_sets(
     }
     let mut image_at = 0usize;
     for (&rep, set) in set_plan.texture_sets.iter().zip(texture_sets) {
-        for (binding, _, _) in &planned.draws[rep].textures {
+        for held in &planned.draws[rep].textures {
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_set(*set)
-                    .dst_binding(*binding)
+                    .dst_binding(held.binding)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(std::slice::from_ref(&image_infos[image_at])),
             );
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_set(*set)
-                    .dst_binding(binding + 1)
+                    .dst_binding(held.binding + 1)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(std::slice::from_ref(&image_infos[image_at])),
             );

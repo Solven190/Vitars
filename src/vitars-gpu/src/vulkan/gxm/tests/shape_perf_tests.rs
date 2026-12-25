@@ -158,8 +158,8 @@ fn bench_measured_chain_substitute() {
             .expect("bench substitute");
             stats.add(claimed);
             assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
-            for (_, _, _, bind) in &direct {
-                kinds[match bind {
+            for held in &direct {
+                kinds[match &held.bind {
                     SampleBind::Direct(_) => 0,
                     SampleBind::Convert(_) => 1,
                     SampleBind::Earlier => 2,
@@ -432,7 +432,7 @@ fn substitute_action_memo_excludes_self_window_verdict() {
     .expect("window substitution");
     let kinds: Vec<&str> = direct
         .iter()
-        .map(|(_, _, _, bind)| match bind {
+        .map(|held| match &held.bind {
             SampleBind::Direct(_) => "direct",
             SampleBind::Convert(_) => "convert",
             SampleBind::Earlier => "earlier",

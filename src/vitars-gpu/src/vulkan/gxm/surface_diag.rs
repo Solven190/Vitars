@@ -207,12 +207,12 @@ pub(super) fn substitution_verdict_line(
             for bound in bound_textures.iter().take(8) {
                 let action = direct
                     .iter()
-                    .find(|(at, stage, unit, _)| {
-                        *at == draw_index
-                            && *stage == vertex
-                            && *unit == bound.unit as u32
+                    .find(|held| {
+                        held.draw == draw_index
+                            && held.vertex == vertex
+                            && held.unit == bound.unit as u32
                     })
-                    .map_or("leave", |(_, _, _, bind)| match bind {
+                    .map_or("leave", |held| match &held.bind {
                         SampleBind::Direct(_) => "direct",
                         SampleBind::Convert(ConvertBind::Shader { .. }) => {
                             "convert-shader"

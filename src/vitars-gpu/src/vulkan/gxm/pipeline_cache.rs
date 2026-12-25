@@ -308,7 +308,7 @@ impl GxmSceneRenderer {
             let stride = packed_stride_of(
                 key.vertex_layout
                     .iter()
-                    .map(|&(_, offset, format)| (offset, format)),
+                    .map(|attr| (attr.offset, attr.format)),
             );
             let vertex_bindings = [vk::VertexInputBindingDescription::default()
                 .binding(0)
@@ -317,12 +317,12 @@ impl GxmSceneRenderer {
             let vertex_attributes: Vec<vk::VertexInputAttributeDescription> = key
                 .vertex_layout
                 .iter()
-                .map(|&(location, offset, format)| {
+                .map(|attr| {
                     vk::VertexInputAttributeDescription::default()
-                        .location(location)
+                        .location(attr.location)
                         .binding(0)
-                        .format(format)
-                        .offset(offset)
+                        .format(attr.format)
+                        .offset(attr.offset)
                 })
                 .collect();
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()

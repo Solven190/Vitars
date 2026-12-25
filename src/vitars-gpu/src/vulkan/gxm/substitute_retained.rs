@@ -57,12 +57,12 @@ pub(super) fn substitute_retained(
             })
         {
             final_bind = Some(SampleBind::Direct(gpu));
-            direct.push((
-                draw_index,
+            direct.push(DirectBind {
+                draw: draw_index,
                 vertex,
                 unit,
-                SampleBind::Direct(gpu),
-            ));
+                bind: SampleBind::Direct(gpu),
+            });
             SubstituteAction::Direct
         } else {
             // As live: geometry first, and only
@@ -92,7 +92,12 @@ pub(super) fn substitute_retained(
                 let bind = SampleBind::Convert(convert);
                 memo.insert_convert(true, tex, bind.clone());
                 final_bind = Some(bind.clone());
-                direct.push((draw_index, vertex, unit, bind));
+                direct.push(DirectBind {
+                    draw: draw_index,
+                    vertex,
+                    unit,
+                    bind,
+                });
                 SubstituteAction::Direct
             } else {
                 if exact_overlay_sample(tex, &geometries) {

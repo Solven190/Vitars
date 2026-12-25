@@ -113,8 +113,8 @@ pub(super) fn texture_set_hash(draw: &DrawBinding) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     draw.samplers.hash(&mut hasher);
     draw.textures.len().hash(&mut hasher);
-    for &(binding, texture, sampler) in draw.textures {
-        (binding, texture, sampler.as_raw()).hash(&mut hasher);
+    for held in draw.textures {
+        (held.binding, held.texture, held.sampler.as_raw()).hash(&mut hasher);
     }
     hasher.finish()
 }

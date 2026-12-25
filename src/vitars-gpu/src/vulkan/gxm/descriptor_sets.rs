@@ -30,7 +30,7 @@ pub(super) struct DrawBinding<'a> {
     /// stage split, which deduplication must respect.
     pub(super) samplers: (usize, usize),
     pub(super) uniforms: &'a [Binding],
-    pub(super) textures: &'a [(u32, usize, vk::Sampler)],
+    pub(super) textures: &'a [PlannedTextureBind],
     pub(super) needs_dest: bool,
 }
 
@@ -360,7 +360,7 @@ mod tests {
         pipeline: usize,
         dynamic: bool,
         uniforms: &'a [Binding],
-        textures: &'a [(u32, usize, vk::Sampler)],
+        textures: &'a [PlannedTextureBind],
     ) -> DrawBinding<'a> {
         DrawBinding {
             pipeline,
@@ -407,7 +407,11 @@ mod tests {
             binding(3, 0, 8192, 112, uniform),
         ];
         let sampler = vk::Sampler::null();
-        let textures = [(0, 7, sampler)];
+        let textures = [PlannedTextureBind {
+            binding: 0,
+            texture: 7,
+            sampler,
+        }];
         let draws = [
             draw(3, true, &first, &textures),
             draw(3, true, &second, &textures),
@@ -474,7 +478,18 @@ mod tests {
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
         let uniforms = [binding(3, 0, 0, 112, uniform)];
         let sampler = vk::Sampler::null();
-        let textures = [(0, 1, sampler), (2, 2, sampler)];
+        let textures = [
+            PlannedTextureBind {
+                binding: 0,
+                texture: 1,
+                sampler,
+            },
+            PlannedTextureBind {
+                binding: 2,
+                texture: 2,
+                sampler,
+            },
+        ];
         let mut a = draw(1, true, &uniforms, &textures);
         a.samplers = (2, 0);
         a.needs_dest = true;
@@ -498,9 +513,21 @@ mod tests {
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
         let uniforms = [binding(3, 0, 0, 112, uniform)];
         let sampler = vk::Sampler::null();
-        let a = [(0, 1, sampler)];
-        let b = [(0, 2, sampler)];
-        let c = [(0, 3, sampler)];
+        let a = [PlannedTextureBind {
+            binding: 0,
+            texture: 1,
+            sampler,
+        }];
+        let b = [PlannedTextureBind {
+            binding: 0,
+            texture: 2,
+            sampler,
+        }];
+        let c = [PlannedTextureBind {
+            binding: 0,
+            texture: 3,
+            sampler,
+        }];
         let draws = [
             draw(10, true, &uniforms, &a),
             draw(20, true, &uniforms, &b),
@@ -716,7 +743,11 @@ mod tests {
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
         let uniforms = [binding(3, 0, 0, 112, uniform)];
         let sampler = vk::Sampler::null();
-        let textures = [(0, 1, sampler)];
+        let textures = [PlannedTextureBind {
+            binding: 0,
+            texture: 1,
+            sampler,
+        }];
         let draws = [
             draw(10, true, &uniforms, &textures),
             draw(20, true, &uniforms, &[]),

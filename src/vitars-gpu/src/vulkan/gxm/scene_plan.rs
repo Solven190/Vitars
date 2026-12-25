@@ -438,8 +438,8 @@ impl GxmSceneRenderer {
         }
         .allows(|| {
             matches!(&start, ColourStart::LoadGpu(colour)
-            if !direct.iter().any(|(_, _, _, bound)| {
-                matches!(bound, SampleBind::Direct(bound) if bound.image == colour.image)
+            if !direct.iter().any(|held| {
+                matches!(&held.bind, SampleBind::Direct(bound) if bound.image == colour.image)
             }))
         });
         // Depth likewise where the load and the store name

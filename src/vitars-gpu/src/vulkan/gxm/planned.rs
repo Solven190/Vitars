@@ -12,6 +12,17 @@ pub(super) struct StencilRefs {
     pub(super) back: u32,
 }
 
+/// One sampled image a planned draw binds in set 2:
+/// its binding, the planned texture index and the
+/// sampler. The sampler binding follows the image
+/// binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PlannedTextureBind {
+    pub(super) binding: u32,
+    pub(super) texture: usize,
+    pub(super) sampler: vk::Sampler,
+}
+
 /// One draw, planned whole before any Vulkan object for the scene
 /// exists: pipeline, arena offsets, descriptor contents, viewport,
 /// scissor and stencil references.
@@ -34,9 +45,8 @@ pub(super) struct PlannedDraw {
     /// windows uniform or storage as the linked module
     /// declared them.
     pub(super) uniforms: Vec<Binding>,
-    /// `(binding in set 2, texture index, sampler)` sampled images;
-    /// the sampler binding follows each image binding.
-    pub(super) textures: Vec<(u32, usize, vk::Sampler)>,
+    /// Sampled images in set 2.
+    pub(super) textures: Vec<PlannedTextureBind>,
     pub(super) viewport: vk::Viewport,
     pub(super) scissor: vk::Rect2D,
     pub(super) stencil_refs: StencilRefs,

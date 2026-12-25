@@ -646,7 +646,11 @@ impl GxmSceneRenderer {
                     }
                 };
                 let sampler = self.sampler(device, key)?;
-                textures.push((base + i as u32 * 2, texture, sampler));
+                textures.push(PlannedTextureBind {
+                    binding: base + i as u32 * 2,
+                    texture,
+                    sampler,
+                });
         }
         }
 

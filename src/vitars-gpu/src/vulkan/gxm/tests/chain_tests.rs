@@ -475,7 +475,7 @@ fn direct_bind_wins_over_a_neighbouring_priced_claim() {
     .expect("direct sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
     assert_eq!(direct.len(), 1);
-    assert!(matches!(direct[0].3, SampleBind::Direct(_)));
+    assert!(matches!(direct[0].bind, SampleBind::Direct(_)));
 }
 
 #[test]
@@ -1218,7 +1218,7 @@ fn mixed_tail_substitutes_plane_bytes_exactly() {
         &plane,
     )
     .expect("mixed sample");
-    assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
+    assert!(direct.iter().all(|held| matches!(held.bind, SampleBind::Earlier)));
     let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
     let lanes = |at: usize| -> [u16; 4] {
         tex.rgba[at * 8..at * 8 + 8]
@@ -3429,7 +3429,7 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
     .expect("exact sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
     assert_eq!(direct.len(), 1);
-    assert_eq!((direct[0].0, direct[0].1, direct[0].2), (0, false, 0));
+    assert_eq!((direct[0].draw, direct[0].vertex, direct[0].unit), (0, false, 0));
     // Inexact window: bytes materialise once and cache on
     // the live surface, so a second reader reuses them.
     let window = reader(4, 16);
@@ -3473,7 +3473,7 @@ fn exact_sample_binds_the_gpu_image_and_inexact_materialises_once() {
             (u64::from(pass == 0), 1, 1),
             "substitute split counts"
         );
-        assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
+        assert!(direct.iter().all(|held| matches!(held.bind, SampleBind::Earlier)));
         let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
         assert!(tex.rgba.chunks_exact(4).all(|t| t == [255, 0, 0, 255]));
     }
@@ -3562,8 +3562,8 @@ fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
     .expect("direct sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
     assert_eq!(direct.len(), 1);
-    assert_eq!((direct[0].0, direct[0].1, direct[0].2), (0, false, 0));
-    match &direct[0].3 {
+    assert_eq!((direct[0].draw, direct[0].vertex, direct[0].unit), (0, false, 0));
+    match &direct[0].bind {
         SampleBind::Direct(source) => {
             assert_eq!((source.width, source.height), (8, 4));
             assert_eq!(source.kind, ColourKind::Float16);
@@ -3598,7 +3598,7 @@ fn float_sample_binds_directly_and_a_crossed_spelling_falls_back_to_the_cpu() {
     )
     .expect("cpu sample");
     assert!(matches!(scene_out, std::borrow::Cow::Owned(_)));
-    assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
+    assert!(direct.iter().all(|held| matches!(held.bind, SampleBind::Earlier)));
     let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
     assert_eq!(tex.texel, TexelSeam::Rgba16Float);
     assert!(!tex.gamma);
@@ -3705,7 +3705,7 @@ fn logged_byte_view_overlay_converts_on_the_gpu() {
     .expect("byte view sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
     assert_eq!(direct.len(), 1);
-    match &direct[0].3 {
+    match &direct[0].bind {
         SampleBind::Convert(ConvertBind::Byte {
                 copies,
                 row_bytes,
@@ -3816,7 +3816,7 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
     )
     .expect("offset view sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
-    match &direct[0].3 {
+    match &direct[0].bind {
         SampleBind::Convert(ConvertBind::Byte {
             offset,
             texel_bytes,
@@ -3847,7 +3847,7 @@ fn logged_offset_and_padded_pitch_views_convert_on_the_gpu() {
     )
     .expect("half view sample");
     assert!(matches!(scene_out, std::borrow::Cow::Borrowed(_)));
-    match &direct[0].3 {
+    match &direct[0].bind {
         SampleBind::Convert(ConvertBind::Byte {
             copies,
             offset,
@@ -3938,7 +3938,11 @@ fn pipeline_key_equality_is_exact() {
         patched: Arc::from([]),
         colour_masked_off: false,
         attr_interface: 0,
-        vertex_layout: vec![(0, 0, vk::Format::R32G32B32A32_SFLOAT)],
+        vertex_layout: vec![VertexLayoutAttr {
+            location: 0,
+            offset: 0,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+        }],
         sampler_units: vec![0],
         vertex_sampler_units: Vec::new(),
         mem_windows: [None, None],
@@ -8118,7 +8122,7 @@ fn far_composite_sample_binds_the_cpu_overlay() {
     assert!(
         direct
             .iter()
-            .all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)),
+            .all(|held| matches!(held.bind, SampleBind::Earlier)),
         "the CPU overlay binds"
     );
     let tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;

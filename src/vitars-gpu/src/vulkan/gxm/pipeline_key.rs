@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// One linked attribute as the pipeline key spells
+/// it: its shader location, byte offset in the
+/// packed row and fetch format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VertexLayoutAttr {
+    pub(super) location: u32,
+    pub(super) offset: u32,
+    pub(super) format: vk::Format,
+}
+
 /// Per-draw plan buffers kept for reuse: a pipeline-cache
 /// hit frees the key's three lists and the draw's guest and
 /// layout lists, so the next draw refills the same
@@ -10,7 +20,7 @@ use super::*;
 /// cleared on return; capacity alone carries over.
 #[derive(Default)]
 pub(super) struct PlanSpares {
-    pub(super) vertex_layout: Vec<(u32, u32, vk::Format)>,
+    pub(super) vertex_layout: Vec<VertexLayoutAttr>,
     pub(super) sampler_units: Vec<u8>,
     pub(super) vertex_sampler_units: Vec<u8>,
     pub(super) guest_attrs: Vec<GuestAttr>,
@@ -180,9 +190,8 @@ pub(super) struct PipelineKey {
     /// never share a pipeline, and layouts the link
     /// spelled alike still do.
     pub(super) attr_interface: u64,
-    /// `(location, offset, format)` per linked
-    /// attribute, in location order.
-    pub(super) vertex_layout: Vec<(u32, u32, vk::Format)>,
+    /// Per linked attribute, in location order.
+    pub(super) vertex_layout: Vec<VertexLayoutAttr>,
     pub(super) sampler_units: Vec<u8>,
     /// Vertex sampler units, bound in set 2 after the fragment
     /// pairs as the linked module declares them.
@@ -443,10 +452,10 @@ impl PipelineKey {
         mix(u64::from(self.colour_masked_off));
         mix(self.attr_interface);
         mix(self.vertex_layout.len() as u64);
-        for (location, offset, format) in &self.vertex_layout {
-            mix(u64::from(*location));
-            mix(u64::from(*offset));
-            mix(format.as_raw() as u64);
+        for attr in &self.vertex_layout {
+            mix(u64::from(attr.location));
+            mix(u64::from(attr.offset));
+            mix(attr.format.as_raw() as u64);
         }
         mix(self.sampler_units.len() as u64);
         for unit in &self.sampler_units {

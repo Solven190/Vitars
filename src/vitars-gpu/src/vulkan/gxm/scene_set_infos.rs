@@ -80,11 +80,11 @@ impl GxmSceneRenderer {
             }
         }
         for &rep in &set_plan.texture_sets {
-            for (_, texture, sampler) in &planned.draws[rep].textures {
+            for held in &planned.draws[rep].textures {
                 image_infos.push(
                     vk::DescriptorImageInfo::default()
-                        .sampler(*sampler)
-                        .image_view(res.textures[*texture].2)
+                        .sampler(held.sampler)
+                        .image_view(res.textures[held.texture].2)
                         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
                 );
             }

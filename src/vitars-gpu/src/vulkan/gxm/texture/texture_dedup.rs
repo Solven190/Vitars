@@ -69,14 +69,14 @@ pub(in super::super) fn direct_bind_index(
     direct: &DirectBinds,
 ) -> HashMap<DirectBindKey, &SampleBind> {
     let mut index = HashMap::with_capacity(direct.len());
-    for (draw, vertex, unit, bind) in direct {
+    for held in direct {
         index
             .entry(DirectBindKey {
-                draw: *draw,
-                vertex: *vertex,
-                unit: *unit,
+                draw: held.draw,
+                vertex: held.vertex,
+                unit: held.unit,
             })
-            .or_insert(bind);
+            .or_insert(&held.bind);
     }
     index
 }
@@ -169,9 +169,24 @@ mod dedup_index_tests {
     #[test]
     fn direct_bind_index_keeps_the_first_bind() {
         let direct: DirectBinds = vec![
-            (3, false, 1, byte_bind(16)),
-            (3, false, 1, byte_bind(32)),
-            (3, true, 1, byte_bind(64)),
+            DirectBind {
+                draw: 3,
+                vertex: false,
+                unit: 1,
+                bind: byte_bind(16),
+            },
+            DirectBind {
+                draw: 3,
+                vertex: false,
+                unit: 1,
+                bind: byte_bind(32),
+            },
+            DirectBind {
+                draw: 3,
+                vertex: true,
+                unit: 1,
+                bind: byte_bind(64),
+            },
         ];
         let index = direct_bind_index(&direct);
         let row = |key| match index.get(&key) {

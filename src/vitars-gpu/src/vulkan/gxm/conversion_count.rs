@@ -48,8 +48,8 @@ pub(super) fn count_conversions(direct: &DirectBinds) -> ConversionCounts {
     // string a bind.
     let mut shader_seen: Vec<ShaderConvertKey> = Vec::with_capacity(direct.len());
     let mut byte_seen: Vec<ByteConvertKey<'_>> = Vec::with_capacity(direct.len());
-    for (_, _, _, bind) in direct {
-        let fresh = match bind {
+    for held in direct {
+        let fresh = match &held.bind {
             SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
                 let key = ShaderConvertKey {
                     spec: *spec,
@@ -114,7 +114,7 @@ pub(super) fn count_conversions(direct: &DirectBinds) -> ConversionCounts {
         };
         if fresh {
             counted.conversions += 1;
-            match bind {
+            match &held.bind {
                 SampleBind::Convert(ConvertBind::Shader { .. }) => {
                     counted.shader += 1;
                 }

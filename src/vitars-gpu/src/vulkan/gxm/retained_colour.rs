@@ -363,11 +363,19 @@ pub(super) enum SampleBind {
     Earlier,
 }
 
-/// GPU samples one scene binds, by
-/// `(draw index, vertex stage, sampler unit)`: the retained
-/// image or conversion a binding names, instead of an
-/// upload of reconstructed bytes.
-pub(super) type DirectBinds = Vec<(usize, bool, u32, SampleBind)>;
+/// One GPU sample one scene binds: the draw, stage
+/// and sampler unit it answers, and the retained
+/// image or conversion it names instead of an upload
+/// of reconstructed bytes.
+pub(super) struct DirectBind {
+    pub(super) draw: usize,
+    pub(super) vertex: bool,
+    pub(super) unit: u32,
+    pub(super) bind: SampleBind,
+}
+
+/// The GPU samples one scene binds.
+pub(super) type DirectBinds = Vec<DirectBind>;
 
 /// Pooled retained images kept for reuse by shape, by
 /// count and by bytes: a steady chain reuses a handful,

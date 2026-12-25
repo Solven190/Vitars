@@ -316,7 +316,11 @@ mod tests {
             patched: Arc::from(&[][..]),
             colour_masked_off: false,
             attr_interface: 0,
-            vertex_layout: vec![(0, 0, vk::Format::R32G32B32A32_SFLOAT)],
+            vertex_layout: vec![VertexLayoutAttr {
+                location: 0,
+                offset: 0,
+                format: vk::Format::R32G32B32A32_SFLOAT,
+            }],
             sampler_units: vec![0],
             vertex_sampler_units: Vec::new(),
             mem_windows: [None, Some(true)],
@@ -765,7 +769,7 @@ mod tests {
         assert!(key != other);
         assert_ne!(key.index_hash(), other.index_hash());
         let mut other = pipeline_key();
-        other.vertex_layout[0].2 = vk::Format::R8G8B8A8_UNORM;
+        other.vertex_layout[0].format = vk::Format::R8G8B8A8_UNORM;
         assert_ne!(key.index_hash(), other.index_hash());
     }
 

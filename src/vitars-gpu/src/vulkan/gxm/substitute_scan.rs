@@ -156,7 +156,12 @@ impl<'a> SubstituteScan<'a> {
                             draw,
                         )
                     {
-                        self.direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
+                        self.direct.push(DirectBind {
+                            draw: draw_index,
+                            vertex,
+                            unit: bound.unit as u32,
+                            bind: SampleBind::Earlier,
+                        });
                         self.actions.push((draw_index, vertex, binding_index, SubstituteAction::Leave));
                         continue;
                     }
@@ -168,19 +173,24 @@ impl<'a> SubstituteScan<'a> {
                     match self.memo.action.get(&action_key) {
                         Some(MemoAction::Direct(bind, claimed_flag)) => {
                             Self::count_claimed(&mut self.claimed, *claimed_flag, false);
-                            self.direct.push((draw_index, vertex, bound.unit as u32, bind.clone()));
+                            self.direct.push(DirectBind {
+                                draw: draw_index,
+                                vertex,
+                                unit: bound.unit as u32,
+                                bind: bind.clone(),
+                            });
                             self.actions.push((draw_index, vertex, binding_index, SubstituteAction::Direct));
                             continue;
                         }
                         Some(MemoAction::Cpu(bytes, claimed_flag)) => {
                             Self::count_claimed(&mut self.claimed, *claimed_flag, false);
                             self.clone_needed = true;
-                            self.direct.push((
-                                draw_index,
+                            self.direct.push(DirectBind {
+                                draw: draw_index,
                                 vertex,
-                                bound.unit as u32,
-                                SampleBind::Earlier,
-                            ));
+                                unit: bound.unit as u32,
+                                bind: SampleBind::Earlier,
+                            });
                             self.actions.push((
                                 draw_index,
                                 vertex,
@@ -219,7 +229,12 @@ impl<'a> SubstituteScan<'a> {
                             action_key,
                             MemoAction::Cpu(bytes.clone(), claimed_flag),
                         );
-                        self.direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
+                        self.direct.push(DirectBind {
+                            draw: draw_index,
+                            vertex,
+                            unit: bound.unit as u32,
+                            bind: SampleBind::Earlier,
+                        });
                         self.actions.push((
                             draw_index,
                             vertex,
@@ -245,12 +260,12 @@ impl<'a> SubstituteScan<'a> {
                             action_key,
                             MemoAction::Direct(SampleBind::Direct(gpu), true),
                         );
-                        self.direct.push((
-                            draw_index,
+                        self.direct.push(DirectBind {
+                            draw: draw_index,
                             vertex,
-                            bound.unit as u32,
-                            SampleBind::Direct(gpu),
-                        ));
+                            unit: bound.unit as u32,
+                            bind: SampleBind::Direct(gpu),
+                        });
                         self.actions.push((draw_index, vertex, binding_index, SubstituteAction::Direct));
                         continue;
                     }
@@ -271,7 +286,12 @@ impl<'a> SubstituteScan<'a> {
                             action_key,
                             MemoAction::Direct(bind.clone(), claimed_flag),
                         );
-                        self.direct.push((draw_index, vertex, bound.unit as u32, bind));
+                        self.direct.push(DirectBind {
+                            draw: draw_index,
+                            vertex,
+                            unit: bound.unit as u32,
+                            bind,
+                        });
                         self.actions.push((draw_index, vertex, binding_index, SubstituteAction::Direct));
                         continue;
                     }
@@ -324,7 +344,12 @@ impl<'a> SubstituteScan<'a> {
                                 action_key,
                                 MemoAction::Direct(bind.clone(), true),
                             );
-                            self.direct.push((draw_index, vertex, bound.unit as u32, bind));
+                            self.direct.push(DirectBind {
+                                draw: draw_index,
+                                vertex,
+                                unit: bound.unit as u32,
+                                bind,
+                            });
                             self.actions.push((draw_index, vertex, binding_index, SubstituteAction::Direct));
                             continue;
                         }
@@ -488,7 +513,12 @@ impl<'a> SubstituteScan<'a> {
                     );
                     if matches!(action, SubstituteAction::Cpu(_)) {
                         self.clone_needed = true;
-                        self.direct.push((draw_index, vertex, bound.unit as u32, SampleBind::Earlier));
+                        self.direct.push(DirectBind {
+                            draw: draw_index,
+                            vertex,
+                            unit: bound.unit as u32,
+                            bind: SampleBind::Earlier,
+                        });
                     }
                     self.actions.push((draw_index, vertex, binding_index, action));
                 }

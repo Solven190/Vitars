@@ -2365,7 +2365,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
     )
     .expect("converted sub-rectangle");
     assert_eq!(direct.len(), 1);
-    match &direct[0].3 {
+    match &direct[0].bind {
         SampleBind::Convert(ConvertBind::Shader { spec, source }) => {
             assert_eq!(spec.src_offset, (128, 384));
             assert_eq!((source.width, source.height), (256, 512));
@@ -2386,7 +2386,7 @@ fn logged_subrectangle_samples_and_converts_exactly() {
         &|_| Ok(None),
     )
     .expect("reconstructed sub-rectangle");
-    assert!(direct.iter().all(|(_, _, _, bind)| matches!(bind, SampleBind::Earlier)));
+    assert!(direct.iter().all(|held| matches!(held.bind, SampleBind::Earlier)));
     let bound_tex = &scene_out.draws[0].gxp.as_ref().expect("gxp").textures[0].tex;
     assert!(bound_tex
         .rgba

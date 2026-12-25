@@ -311,7 +311,11 @@ impl GxmSceneRenderer {
                 std::array::from_fn(|c| attr_fill(c, attr.surplus_fill[c].value()));
             let observed: [bool; 4] =
                 std::array::from_fn(|c| attr.surplus_fill[c].observed());
-            vertex_layout.push((attr.location, 0, vk::Format::UNDEFINED));
+            vertex_layout.push(VertexLayoutAttr {
+                location: attr.location,
+                offset: 0,
+                format: vk::Format::UNDEFINED,
+            });
             guest_attrs.push(GuestAttr {
                 guest,
                 fill,
@@ -334,8 +338,8 @@ impl GxmSceneRenderer {
                 .contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
         });
         for (layout, attr) in vertex_layout.iter_mut().zip(&packed) {
-            layout.1 = attr.offset;
-            layout.2 = attr.format;
+            layout.offset = attr.offset;
+            layout.format = attr.format;
         }
 
         // Samplers: 2D and cube, each unit bound exactly once.
