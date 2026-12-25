@@ -61,23 +61,22 @@ pub(super) struct CachedPipeline {
     /// Sets 0, 1 and 3 bind buffers dynamically, so draws
     /// through this pipeline can share them per scene.
     pub(super) dynamic: bool,
+    /// The shared set layouts and pipeline layout this
+    /// pipeline was created through, owned by the state's
+    /// shape caches, not by this entry: a state variant of
+    /// the same shape names the same handles.
     pub(super) layouts: [vk::DescriptorSetLayout; 4],
-    pub(super) module: vk::ShaderModule,
     pub(super) layout: vk::PipelineLayout,
     pub(super) pipeline: vk::Pipeline,
 }
 
 impl CachedPipeline {
     pub(super) fn destroy(&self, device: &ash::Device) {
-        // SAFETY: the owner idled the device first, and every handle
-        // here was created on it by `create_pipeline`.
+        // SAFETY: the owner idled the device first, and the
+        // pipeline was created on it. The layouts and module
+        // are shared cache entries and outlive this pipeline.
         unsafe {
             device.destroy_pipeline(self.pipeline, None);
-            device.destroy_pipeline_layout(self.layout, None);
-            device.destroy_shader_module(self.module, None);
-            for layout in self.layouts {
-                device.destroy_descriptor_set_layout(layout, None);
-            }
         }
     }
 }

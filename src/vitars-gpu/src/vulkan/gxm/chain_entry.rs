@@ -24,7 +24,8 @@ impl GxmSceneRenderer {
             state: GxmState {
                 device: device.handle().clone(),
                 pipelines: Vec::new(),
-                layout_epoch: 0,
+                set_layouts: Vec::new(),
+                pipeline_layouts: Vec::new(),
                 pipeline_index: HashMap::with_capacity(128),
                 samplers: HashMap::new(),
                 cache_tick: 0,

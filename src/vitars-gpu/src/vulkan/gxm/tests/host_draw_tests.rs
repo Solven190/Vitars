@@ -2521,7 +2521,7 @@ fn pipeline_variants_share_one_spirv_translation() {
     // translate once: destination input none, single and
     // multisample, and the depth-clamp spelling over the
     // single destination shape. A repeat of a spelling
-    // is a hit serving the identical words.
+    // is a hit serving the identical module.
     let vprog: Arc<[u8]> = vertex_program().into();
     let fprog: Arc<[u8]> = dest_fragment().into();
     let dest_linked = vitars_shader::link_programs_memo_arc(
@@ -2542,31 +2542,31 @@ fn pipeline_variants_share_one_spirv_translation() {
     let before = renderer.state.pipe_stats;
     let plain = renderer
         .state
-        .spirv_words(&dest_linked, false, DestInput::None)
-        .expect("plain words");
+        .spirv_module(device.handle(), &dest_linked, false, DestInput::None)
+        .expect("plain module");
     let single = renderer
         .state
-        .spirv_words(&dest_linked, false, DestInput::Single)
-        .expect("single destination words");
+        .spirv_module(device.handle(), &dest_linked, false, DestInput::Single)
+        .expect("single destination module");
     let multi = renderer
         .state
-        .spirv_words(&dest_linked, false, DestInput::Multisample)
-        .expect("multisample destination words");
+        .spirv_module(device.handle(), &dest_linked, false, DestInput::Multisample)
+        .expect("multisample destination module");
     let clamped = renderer
         .state
-        .spirv_words(&dest_linked, true, DestInput::Single)
-        .expect("depth-clamp words");
+        .spirv_module(device.handle(), &dest_linked, true, DestInput::Single)
+        .expect("depth-clamp module");
     let stats = renderer.state.pipe_stats;
     assert_eq!(stats.spirv_new, before.spirv_new + 4);
     assert_eq!(stats.spirv_hits, before.spirv_hits);
-    assert_ne!(&*plain, &*single);
-    assert_ne!(&*single, &*multi);
-    assert_ne!(&*single, &*clamped);
+    assert_ne!(plain, single);
+    assert_ne!(single, multi);
+    assert_ne!(single, clamped);
     let again = renderer
         .state
-        .spirv_words(&dest_linked, false, DestInput::Single)
-        .expect("single destination words again");
-    assert!(Arc::ptr_eq(&single, &again));
+        .spirv_module(device.handle(), &dest_linked, false, DestInput::Single)
+        .expect("single destination module again");
+    assert_eq!(single, again);
     let stats = renderer.state.pipe_stats;
     assert_eq!(stats.spirv_new, before.spirv_new + 4);
     assert_eq!(stats.spirv_hits, before.spirv_hits + 1);

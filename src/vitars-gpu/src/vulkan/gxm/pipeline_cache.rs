@@ -56,34 +56,56 @@ impl DestInput {
 /// spelling and the destination-input shape - blend,
 /// depth, stencil, cull and every other pipeline-state
 /// variant of the program spells the same words - so
-/// variants share this entry and each still creates its
-/// own shader module, layouts and pipeline. The held
-/// `Arc` is the identity proof and keeps the allocation
-/// from recycling under a different program.
+/// variants share this entry and the shader module made
+/// from its words, each still creating its own pipeline.
+/// The held `Arc` is the identity proof and keeps the
+/// allocation from recycling under a different program.
 pub(super) struct CachedSpirv {
     linked: Arc<vitars_shader::LinkedProgram>,
     depth_clamp: bool,
     dest: DestInput,
     words: Arc<[u32]>,
+    /// The module made from `words`, null until a pipeline
+    /// first names this entry. Destroyed with the entry:
+    /// a pipeline already created from a module stands
+    /// without it, so eviction never invalidates one.
+    module: vk::ShaderModule,
     last_used: u64,
 }
 
+impl CachedSpirv {
+    /// Destroy the shared module, where one was made. The
+    /// caller idled the device or evicted the entry, so no
+    /// pipeline creation names the module again.
+    pub(super) fn destroy_module(&self, device: &ash::Device) {
+        if self.module != vk::ShaderModule::null() {
+            // SAFETY: as the caller's contract above.
+            unsafe { device.destroy_shader_module(self.module, None) };
+        }
+    }
+}
+
 /// Shared translations held before the coldest quarter
-/// evicts at an insert. Words alone are held, no driver
-/// object, so eviction is safe mid-chain: a pipeline
-/// being built holds its own `Arc` of the words.
+/// evicts at an insert. Eviction destroys the entry's
+/// module mid-chain safely: a pipeline already created
+/// from a module stands without it, and the pipeline
+/// being built names the module this insert returns,
+/// never an evicted one.
 pub(super) const SPIRV_CACHE_CAP: usize = 256;
 
 impl GxmState {
-    /// The shared words for one program spelling,
-    /// translating on a miss. A refused translation
-    /// caches nothing, so the refusal repeats by name.
-    pub(super) fn spirv_words(
+    /// The shared module for one program spelling,
+    /// translating and creating it on a miss. A refused
+    /// translation caches nothing, so the refusal repeats
+    /// by name; a refused module creation caches the words
+    /// with no module, so the next variant retries it.
+    pub(super) fn spirv_module(
         &mut self,
+        device: &ash::Device,
         linked: &Arc<vitars_shader::LinkedProgram>,
         depth_clamp: bool,
         dest: DestInput,
-    ) -> PlanResult<Arc<[u32]>> {
+    ) -> PlanResult<vk::ShaderModule> {
         if let Some(index) = self.spirv_cache.iter().position(|entry| {
             Arc::ptr_eq(&entry.linked, linked)
                 && entry.depth_clamp == depth_clamp
@@ -92,7 +114,7 @@ impl GxmState {
             self.cache_tick += 1;
             self.spirv_cache[index].last_used = self.cache_tick;
             self.pipe_stats.spirv_hits += 1;
-            return Ok(self.spirv_cache[index].words.clone());
+            return self.spirv_entry_module(device, index);
         }
         // The clip fixup, spelled for Vulkan: the guest viewport depth
         // mapping, and clip Y negated against the positive-height
@@ -139,23 +161,87 @@ impl GxmState {
         let evict = eviction_count(self.spirv_cache.len(), SPIRV_CACHE_CAP);
         if evict > 0 {
             self.spirv_cache.sort_by_key(|entry| entry.last_used);
-            self.spirv_cache.drain(..evict);
+            for entry in self.spirv_cache.drain(..evict) {
+                entry.destroy_module(device);
+            }
         }
         self.cache_tick += 1;
         self.spirv_cache.push(CachedSpirv {
             linked: linked.clone(),
             depth_clamp,
             dest,
-            words: words.clone(),
+            words,
+            module: vk::ShaderModule::null(),
             last_used: self.cache_tick,
         });
-        Ok(words)
+        self.spirv_entry_module(device, self.spirv_cache.len() - 1)
+    }
+
+    /// The entry's module, creating it from the shared
+    /// words where no variant has yet.
+    fn spirv_entry_module(
+        &mut self,
+        device: &ash::Device,
+        index: usize,
+    ) -> PlanResult<vk::ShaderModule> {
+        let entry = &mut self.spirv_cache[index];
+        if entry.module == vk::ShaderModule::null() {
+            let started = std::time::Instant::now();
+            let info = vk::ShaderModuleCreateInfo::default().code(&entry.words);
+            // SAFETY: info and the words it borrows outlive the call.
+            let created =
+                unsafe { device.create_shader_module(&info, None) }.map_err(VulkanError::from);
+            self.pipe_stats.driver_create += started.elapsed();
+            entry.module = created?;
+        }
+        Ok(entry.module)
+    }
+
+    /// The shared set layout for one binding shape,
+    /// creating it on a miss.
+    pub(super) fn set_layout(
+        &mut self,
+        device: &ash::Device,
+        bindings: &[(u32, vk::DescriptorType, vk::ShaderStageFlags)],
+    ) -> Result<vk::DescriptorSetLayout, VulkanError> {
+        if let Some((_, layout)) = self
+            .set_layouts
+            .iter()
+            .find(|(shape, _)| shape.as_slice() == bindings)
+        {
+            return Ok(*layout);
+        }
+        let layout = descriptor_layout(device, bindings)?;
+        self.set_layouts.push((bindings.to_vec(), layout));
+        Ok(layout)
+    }
+
+    /// The shared pipeline layout for four set layouts,
+    /// creating it on a miss.
+    pub(super) fn pipeline_layout(
+        &mut self,
+        device: &ash::Device,
+        layouts: [vk::DescriptorSetLayout; 4],
+    ) -> Result<vk::PipelineLayout, VulkanError> {
+        if let Some((_, layout)) = self
+            .pipeline_layouts
+            .iter()
+            .find(|(shape, _)| *shape == layouts)
+        {
+            return Ok(*layout);
+        }
+        let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+        // SAFETY: info and the layouts it borrows outlive the call.
+        let layout =
+            unsafe { device.create_pipeline_layout(&info, None) }.map_err(VulkanError::from)?;
+        self.pipeline_layouts.push((layouts, layout));
+        Ok(layout)
     }
 }
 
 impl GxmSceneRenderer {
-    /// The cached pipeline for `key`, creating it from the linked
-    /// module on a miss. Creation failure frees exactly what was made.
+    /// The cached pipeline for `key`, creating it through the
+    /// shared module and layouts on a miss.
     pub(super) fn pipeline(
         &mut self,
         device: &Device,
@@ -188,26 +274,38 @@ impl GxmSceneRenderer {
             self.state.spares.absorb_key(key);
             return refuse(IneligibleReason::ResourceLimit);
         }
-        // The words are shared across this program's
+        // The module is shared across this program's
         // pipeline-state variants; only the depth-clamp
-        // and destination-input spellings divide them.
-        let words = self
-            .state
-            .spirv_words(linked, key.depth_clamp, DestInput::of(&key))?;
+        // and destination-input spellings divide the words
+        // it was made from. The set and pipeline layouts are
+        // shared by binding shape likewise, so a variant
+        // creates the pipeline alone.
         let d = device.handle().clone();
-
-        // Dynamic buffer descriptors where the device
-        // carries the counts a set needs (two uniform, one
-        // storage): the shader declares the same blocks,
-        // only the layout type and bind offsets change.
-        let limits = device.limits();
-        let dynamic = limits.max_descriptor_set_uniform_buffers_dynamic >= 2
-            && limits.max_descriptor_set_storage_buffers_dynamic >= 1;
-        let mut layouts = [vk::DescriptorSetLayout::null(); 4];
-        let mut module = vk::ShaderModule::null();
-        let mut layout = vk::PipelineLayout::null();
+        let module = match self.state.spirv_module(
+            &d,
+            linked,
+            key.depth_clamp,
+            DestInput::of(&key),
+        ) {
+            Ok(module) => module,
+            Err(error) => {
+                self.state.spares.absorb_key(key);
+                return Err(error);
+            }
+        };
         let driver_started = std::time::Instant::now();
-        let built = (|| -> PlanResult<vk::Pipeline> {
+        let shared = (|| -> PlanResult<(
+            [vk::DescriptorSetLayout; 4],
+            vk::PipelineLayout,
+            bool,
+        )> {
+            // Dynamic buffer descriptors where the device
+            // carries the counts a set needs (two uniform, one
+            // storage): the shader declares the same blocks,
+            // only the layout type and bind offsets change.
+            let limits = device.limits();
+            let dynamic = limits.max_descriptor_set_uniform_buffers_dynamic >= 2
+                && limits.max_descriptor_set_storage_buffers_dynamic >= 1;
             let uniform = if dynamic {
                 vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
             } else {
@@ -241,13 +339,9 @@ impl GxmSceneRenderer {
                 }
                 bindings
             };
-            layouts[0] = descriptor_layout(
-                &d,
-                &stage_bindings(key.vsa_lanes, key.mem_windows[0], vertex))?;
-            layouts[1] = descriptor_layout(
-                &d,
-                &stage_bindings(key.fsa_lanes, key.mem_windows[1], fragment))?;
-            let mut sampler_bindings = Vec::with_capacity((key.sampler_units.len() + key.vertex_sampler_units.len()) * 2);
+            let mut sampler_bindings = Vec::with_capacity(
+                (key.sampler_units.len() + key.vertex_sampler_units.len()) * 2,
+            );
             for i in 0..key.sampler_units.len() as u32 {
                 sampler_bindings.push((i * 2, vk::DescriptorType::SAMPLED_IMAGE, fragment));
                 sampler_bindings.push((i * 2 + 1, vk::DescriptorType::SAMPLER, fragment));
@@ -262,9 +356,9 @@ impl GxmSceneRenderer {
                 sampler_bindings.push((
                     vertex_base + i * 2 + 1,
                     vk::DescriptorType::SAMPLER,
-                    vertex));
+                    vertex,
+                ));
             }
-            layouts[2] = descriptor_layout(&d, &sampler_bindings)?;
             let mut depth_bindings = vec![(0, uniform, vertex | fragment)];
             if key.needs_dest {
                 depth_bindings.push((
@@ -277,17 +371,32 @@ impl GxmSceneRenderer {
                     fragment,
                 ));
             }
-            layouts[3] = descriptor_layout(&d, &depth_bindings)?;
-
-            let module_info = vk::ShaderModuleCreateInfo::default().code(&words);
-            // SAFETY: module_info and the words it borrows outlive the call.
-            module =
-                unsafe { d.create_shader_module(&module_info, None) }.map_err(VulkanError::from)?;
-            let layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
-            // SAFETY: layout_info and the layouts it borrows outlive the call.
-            layout = unsafe { d.create_pipeline_layout(&layout_info, None) }
-                .map_err(VulkanError::from)?;
-
+            let layouts = [
+                self.state.set_layout(
+                    &d,
+                    &stage_bindings(key.vsa_lanes, key.mem_windows[0], vertex),
+                )?,
+                self.state.set_layout(
+                    &d,
+                    &stage_bindings(key.fsa_lanes, key.mem_windows[1], fragment),
+                )?,
+                self.state.set_layout(&d, &sampler_bindings)?,
+                self.state.set_layout(&d, &depth_bindings)?,
+            ];
+            let layout = self.state.pipeline_layout(&d, layouts)?;
+            Ok((layouts, layout, dynamic))
+        })();
+        let (layouts, layout, dynamic) = match shared {
+            Ok(shared) => shared,
+            Err(error) => {
+                self.state.pipe_stats.driver_create += driver_started.elapsed();
+                self.state.spares.absorb_key(key);
+                return Err(error);
+            }
+        };
+        let built = (|| -> PlanResult<vk::Pipeline> {
+            let vertex = vk::ShaderStageFlags::VERTEX;
+            let fragment = vk::ShaderStageFlags::FRAGMENT;
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vertex)
@@ -559,7 +668,6 @@ impl GxmSceneRenderer {
                     last_used: self.state.cache_tick,
                     dynamic,
                     layouts,
-                    module,
                     layout,
                     pipeline,
                 });
@@ -568,21 +676,9 @@ impl GxmSceneRenderer {
                 Ok(index)
             }
             Err(error) => {
-                // SAFETY: nothing here was submitted; destroy exactly
-                // what creation made, in reverse order.
-                unsafe {
-                    if layout != vk::PipelineLayout::null() {
-                        d.destroy_pipeline_layout(layout, None);
-                    }
-                    if module != vk::ShaderModule::null() {
-                        d.destroy_shader_module(module, None);
-                    }
-                    for set_layout in layouts {
-                        if set_layout != vk::DescriptorSetLayout::null() {
-                            d.destroy_descriptor_set_layout(set_layout, None);
-                        }
-                    }
-                }
+                // The layouts and module are shared cache
+                // entries; a refused pipeline destroys none
+                // of them.
                 self.state.spares.absorb_key(key);
                 Err(error)
             }

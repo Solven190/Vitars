@@ -286,7 +286,6 @@ impl GxmSceneRenderer {
                 }
             }
             self.state.pipelines = survivors;
-            self.state.layout_epoch += 1;
             // The survivors renumber, so every held draw
             // state's pipeline index is stale whole.
             self.state.draw_states.clear();

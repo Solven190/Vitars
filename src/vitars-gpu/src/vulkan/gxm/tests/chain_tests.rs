@@ -5924,6 +5924,41 @@ fn the_host_shares_one_pipeline_across_replace_spellings() {
     assert_eq!(renderer.state.pipelines.len(), pipelines + 1);
 }
 
+/// State variants of one program share the objects their
+/// shape alone decides: the four descriptor set layouts,
+/// the pipeline layout built from them and the shader
+/// module built from the shared words. A variant that
+/// remade them paid four layout creations, a pipeline
+/// layout and a module parse beside its driver compile,
+/// and its descriptor sets could never reuse a pooled
+/// scene's held sets, whose layouts spelled another
+/// pipeline's handles. The pictures still differ by
+/// equation. Hosts without Vulkan skip.
+#[test]
+fn the_host_shares_layouts_across_state_variants() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let clear = [0.0, 0.0, 1.0, 0.5];
+    let spelled = |renderer: &mut GxmSceneRenderer, blend_state: [u8; 7]| {
+        let mut one = draw([1.0, 0.0, 0.0, 0.25]);
+        one.gxp.as_mut().expect("gxp").blend_state = blend_state;
+        drawn(
+            renderer
+                .draw_scene(&device, &scene(vec![one]), clear)
+                .expect("variant scene"),
+        )
+    };
+    let pixels = spelled(&mut renderer, [15, 0, 0, 0, 0, 0, 0]);
+    assert!(pixels.chunks_exact(4).all(|t| t == [255, 0, 0, 64]));
+    let pixels = spelled(&mut renderer, [15, 1, 1, 4, 5, 1, 0]);
+    assert!(pixels.chunks_exact(4).all(|t| t == [64, 0, 191, 64]));
+    assert_eq!(renderer.state.pipelines.len(), 2);
+    let (first, second) = (&renderer.state.pipelines[0], &renderer.state.pipelines[1]);
+    assert_eq!(first.layouts, second.layouts, "set layouts remade per variant");
+    assert_eq!(first.layout, second.layout, "pipeline layout remade per variant");
+}
+
 /// Guest-memory windows and vertex samplers draw on the real
 /// loader: a vertex window, a fragment window, a vertex
 /// sampler, and an unbound fragment unit's zero texel. Each

@@ -13,11 +13,22 @@ pub(super) struct GxmState {
     /// presentation that owns the device.
     pub(super) device: ash::Device,
     pub(super) pipelines: Vec<CachedPipeline>,
-    /// Bumped where pipeline eviction destroys set
-    /// layouts: descriptor sets a pooled resource set
-    /// holds from an older epoch name layouts that may
-    /// be gone, so they are never reused across it.
-    pub(super) layout_epoch: u64,
+    /// Descriptor set layouts by binding shape, shared by
+    /// every pipeline spelling that shape: the shape alone
+    /// decides the layout, so a state variant remaking it
+    /// paid a driver creation for a handle its sibling
+    /// already held, and pooled descriptor sets could
+    /// never reuse across variants. Shapes are bounded by
+    /// the binding spellings planning makes, so the cache
+    /// stands whole until drop; pipeline eviction destroys
+    /// no layout a held set names.
+    pub(super) set_layouts:
+        Vec<(Vec<(u32, vk::DescriptorType, vk::ShaderStageFlags)>, vk::DescriptorSetLayout)>,
+    /// Pipeline layouts by their four shared set layouts,
+    /// shared likewise: descriptor sets bound through one
+    /// stay bound across a pipeline change to another
+    /// variant of the same layout.
+    pub(super) pipeline_layouts: Vec<([vk::DescriptorSetLayout; 4], vk::PipelineLayout)>,
     /// Pipeline indices by `PipelineKey::index_hash`
     /// bucket, cleared with `pipelines` wherever it is.
     pub(super) pipeline_index: HashMap<u64, Vec<usize>>,
@@ -119,6 +130,21 @@ impl Drop for GxmState {
         self.readback.borrow_mut().destroy(device);
         for pipeline in &self.pipelines {
             pipeline.destroy(device);
+        }
+        // SAFETY: as above; the shared layouts and modules
+        // were created on this device, the pipelines naming
+        // them are destroyed, and nothing uses them after
+        // the idle.
+        unsafe {
+            for (_, layout) in &self.pipeline_layouts {
+                device.destroy_pipeline_layout(*layout, None);
+            }
+            for (_, layout) in &self.set_layouts {
+                device.destroy_descriptor_set_layout(*layout, None);
+            }
+            for entry in &self.spirv_cache {
+                entry.destroy_module(device);
+            }
         }
         // SAFETY: as above; samplers and the passes were created on this
         // device and nothing uses them after the idle.

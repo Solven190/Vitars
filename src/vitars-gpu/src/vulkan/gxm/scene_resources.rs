@@ -128,8 +128,6 @@ pub(super) struct SceneResources {
     /// a previous scene named is read through them.
     pub(super) held_sets: Vec<vk::DescriptorSet>,
     pub(super) held_layouts: Vec<vk::DescriptorSetLayout>,
-    /// The layout epoch `held_sets` were allocated in.
-    pub(super) held_epoch: u64,
     pub(super) command_pool: vk::CommandPool,
     pub(super) fence: vk::Fence,
     pub(super) submitted: bool,
@@ -176,7 +174,6 @@ impl SceneResources {
             descriptor_pool: vk::DescriptorPool::null(),
             held_sets: Vec::new(),
             held_layouts: Vec::new(),
-            held_epoch: 0,
             command_pool: vk::CommandPool::null(),
             fence: vk::Fence::null(),
             submitted: false,

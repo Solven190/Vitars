@@ -22,11 +22,13 @@ struct BoundIndex {
 }
 
 /// The descriptor state already bound: the pipeline
-/// whose layout the sets bind through, the four set
-/// handles, and the dynamic offsets they bind with.
+/// layout the sets bind through, the four set handles,
+/// and the dynamic offsets they bind with. Layouts are
+/// shared by shape, so a pipeline change to a variant
+/// of the same layout leaves the sets bound.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct BoundSets {
-    pipeline: usize,
+    layout: vk::PipelineLayout,
     sets: [vk::DescriptorSet; 4],
     offsets: DynamicOffsets,
 }
@@ -288,13 +290,13 @@ pub(super) unsafe fn record_draws(
             // a dynamic offset moved; a lone texture-set
             // change binds set 2 alone.
             let bound = BoundSets {
-                pipeline: draw.pipeline,
+                layout: cached.layout,
                 sets: *sets,
                 offsets: *offsets,
             };
             if bound_sets != Some(bound) {
                 let texture_only = bound_sets.is_some_and(|held| {
-                    held.pipeline == bound.pipeline
+                    held.layout == bound.layout
                         && held.sets[0] == bound.sets[0]
                         && held.sets[1] == bound.sets[1]
                         && held.sets[3] == bound.sets[3]

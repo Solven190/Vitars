@@ -1236,3 +1236,39 @@ fn bench_depthless_unread_chain() {
         renderer.chain_timing.colour_store_unread_passes,
     );
 }
+
+/// Pipeline state variants of one program: 24 blend
+/// equations in one scene over fresh renderers, so every
+/// draw creates a pipeline and whatever beside it creation
+/// makes. Ignored bench.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_pipeline_state_variants() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let variants: Vec<GxmDraw> = (0..24u8)
+        .map(|i| {
+            let mut one = draw([1.0, 0.0, 0.0, 0.5]);
+            one.gxp.as_mut().expect("gxp").blend_state =
+                [15, 1, 1, i % 10, (i / 10) % 10, 1, 0];
+            one
+        })
+        .collect();
+    let mut pipelines = 0usize;
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        let pixels = drawn(
+            renderer
+                .draw_scene(&device, &scene(variants.clone()), [0.0, 0.0, 1.0, 1.0])
+                .expect("variant scene"),
+        );
+        assert_eq!(pixels.len(), 8 * 4 * 4);
+        pipelines += renderer.state.pipelines.len();
+    }
+    eprintln!(
+        "bench pipeline variants: {} pipelines in {:.1}ms",
+        pipelines,
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+}

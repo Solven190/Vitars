@@ -133,8 +133,7 @@ impl GxmSceneRenderer {
     let mut sets_reused = 0u64;
     let sets = if layouts.is_empty() {
         Vec::new()
-    } else if res.held_epoch == self.state.layout_epoch
-        && res.held_layouts == layouts
+    } else if res.held_layouts == layouts
         && res.held_sets.len() == layouts.len()
     {
         sets_reused = layouts.len() as u64;
@@ -161,7 +160,6 @@ impl GxmSceneRenderer {
         // at least these sets and descriptors.
         let allocated = unsafe { d.allocate_descriptor_sets(&set_info) }?;
         res.held_layouts.clone_from(&layouts);
-        res.held_epoch = self.state.layout_epoch;
         allocated
     };
     let mut group_sets = take_cleared(&mut spares.group_sets);
