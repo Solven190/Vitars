@@ -3,7 +3,7 @@
 //! spells it exactly, deduped by image, view and
 //! format.
 
-use super::texture_plan::linear_proof_holds;
+use super::linear_proof::linear_proof_holds;
 use super::*;
 
 use ash::vk::Handle as _;

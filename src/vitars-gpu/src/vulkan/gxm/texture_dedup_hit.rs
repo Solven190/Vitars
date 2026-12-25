@@ -5,7 +5,7 @@
 //! proofs the first spelling passed.
 
 use super::*;
-use super::texture_plan::linear_proof_holds;
+use super::linear_proof::linear_proof_holds;
 
 impl GxmSceneRenderer {
     /// The planned index a verified dedup hit answers,

@@ -2,7 +2,7 @@
 //! descriptor: convert, byte-view and guest-decode plans, and
 //! planning the converted binding a scene samples through.
 
-use super::texture_plan::linear_proof_holds;
+use super::linear_proof::linear_proof_holds;
 use super::*;
 use crate::gxm::float_guest_chain_present;
 

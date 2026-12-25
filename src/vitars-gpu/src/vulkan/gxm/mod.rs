@@ -299,6 +299,7 @@ mod ineligible_reason;
 mod guest_encode;
 mod gxm_state;
 mod gxm_to_vulkan;
+mod linear_proof;
 mod live_state;
 mod mem_window;
 mod mixed_clip;

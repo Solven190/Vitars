@@ -28,7 +28,7 @@
 //! converted image the window binds is planned here
 //! too, deduped by spelling and source.
 
-use super::texture_plan::linear_proof_holds;
+use super::linear_proof::linear_proof_holds;
 use super::*;
 
 /// Which attachment contents a self window converts.
