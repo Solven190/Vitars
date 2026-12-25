@@ -342,6 +342,7 @@ mod self_start_record;
 mod shape_detail;
 mod self_convert;
 mod self_window;
+mod self_window_plan;
 mod state;
 mod state_plan;
 mod substitute_clone;
