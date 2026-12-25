@@ -4,8 +4,10 @@
 //! reads take the input attachment, whether the pass
 //! renders into the retained colour image itself,
 //! whether a self window may convert out of the colour
-//! attachment, and which format features that attachment
-//! must carry. Each
+//! attachment, which format features that attachment
+//! must carry, whether a raw multisample pass expands
+//! or seeds its stored grid, and whether a sampled
+//! depth surface is retained for the chain. Each
 //! judgement is pure over the facts planning already
 //! holds, so each denying fact is pinned by a test
 //! instead of resting on a long boolean chain in the
@@ -231,6 +233,97 @@ impl ColourRequired {
             required |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
         }
         required
+    }
+}
+
+/// What a raw multisample pass does with its stored
+/// grid at the end of the pass.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RawExpand {
+    /// No expansion: the pass is not raw, or its
+    /// surface is not retained, so nothing reads the
+    /// grid back per sample.
+    Skip,
+    /// The grid is retained but the colour format
+    /// cannot sample per sample, so the raw grid
+    /// cannot be kept exact and the scene refuses
+    /// whole rather than resolving into it.
+    Refuse,
+    /// Expand the multisampled attachment per sample
+    /// into the stored grid.
+    Expand,
+}
+
+/// A raw pass retaining its surface expands the
+/// multisampled attachment per sample: the format must
+/// sample at the guest count, or the scene refuses by
+/// name. A wrong fact here either resolves into a grid
+/// the guest reads back per sample - a wrong picture -
+/// or refuses a scene the device could serve exact.
+pub(super) struct RawExpandGate {
+    pub(super) raw: bool,
+    pub(super) retain_colour: bool,
+    pub(super) sampled_feature: bool,
+}
+
+impl RawExpandGate {
+    /// `sampled_counts_ok` answers whether the device
+    /// samples the colour format at the guest count;
+    /// it runs only where the cheap facts still need
+    /// the expansion, before the sampled feature is
+    /// judged, as the planner's chain ordered them.
+    pub(super) fn verdict(self, sampled_counts_ok: impl FnOnce() -> bool) -> RawExpand {
+        if !self.raw || !self.retain_colour {
+            return RawExpand::Skip;
+        }
+        if sampled_counts_ok() && self.sampled_feature {
+            RawExpand::Expand
+        } else {
+            RawExpand::Refuse
+        }
+    }
+}
+
+/// A raw composition seed contracts the stored grid per
+/// sample, naming its sample index: without sample-rate
+/// shading every sample would load the same stored
+/// texel, so the load refuses by name. A raw clear
+/// needs no seed and still draws, and a pass that is
+/// not raw seeds by the ordinary copy whatever the
+/// device shades at.
+pub(super) struct RawSeedGate {
+    pub(super) raw: bool,
+    pub(super) loads: bool,
+}
+
+impl RawSeedGate {
+    /// `sample_rate_shading` answers whether the device
+    /// shades per sample; it runs only where the cheap
+    /// facts still need the seed.
+    pub(super) fn refuses(self, sample_rate_shading: impl FnOnce() -> bool) -> bool {
+        self.raw && self.loads && !sample_rate_shading()
+    }
+}
+
+/// A depth surface a later pass samples is retained for
+/// the chain whether or not the guest stores it, unless
+/// the guest store already retains it. An unnamed depth
+/// surface has no key to retain under. An empty sampled
+/// depth-only pass retains its clear the same way, as
+/// the wgpu chain registers its converted depth; it
+/// still neither loads nor stores. A wrong fact here
+/// either drops a surface a later pass samples - it
+/// then reads cleared depth - or retains a second copy
+/// under the store's own key.
+pub(super) struct DepthSampleStoreGate {
+    pub(super) retain_depth_sample: bool,
+    pub(super) guest_store: bool,
+    pub(super) depth_named: bool,
+}
+
+impl DepthSampleStoreGate {
+    pub(super) fn allows(self) -> bool {
+        self.retain_depth_sample && !self.guest_store && self.depth_named
     }
 }
 
@@ -559,5 +652,111 @@ mod tests {
             .flags(),
             colour_required().flags() | F::SAMPLED_IMAGE
         );
+    }
+
+    fn expand_gate() -> RawExpandGate {
+        RawExpandGate {
+            raw: true,
+            retain_colour: true,
+            sampled_feature: true,
+        }
+    }
+
+    #[test]
+    fn raw_expand_refuses_only_a_retained_grid_it_cannot_sample() {
+        assert_eq!(expand_gate().verdict(|| true), RawExpand::Expand);
+        // Either device fact alone refuses whole: the
+        // count query runs even where the format never
+        // samples, as the planner ordered it.
+        assert_eq!(expand_gate().verdict(|| false), RawExpand::Refuse);
+        assert_eq!(
+            RawExpandGate {
+                sampled_feature: false,
+                ..expand_gate()
+            }
+            .verdict(|| true),
+            RawExpand::Refuse
+        );
+        assert_eq!(
+            RawExpandGate {
+                sampled_feature: false,
+                ..expand_gate()
+            }
+            .verdict(|| false),
+            RawExpand::Refuse
+        );
+        for skip in [
+            RawExpandGate {
+                raw: false,
+                ..expand_gate()
+            },
+            RawExpandGate {
+                retain_colour: false,
+                ..expand_gate()
+            },
+        ] {
+            // A pass keeping no grid never queries the
+            // device, whatever its format samples.
+            assert_eq!(
+                skip.verdict(|| panic!("sample count query reached")),
+                RawExpand::Skip
+            );
+        }
+    }
+
+    fn seed_gate() -> RawSeedGate {
+        RawSeedGate {
+            raw: true,
+            loads: true,
+        }
+    }
+
+    #[test]
+    fn raw_seed_refuses_only_a_load_it_cannot_shade_per_sample() {
+        assert!(seed_gate().refuses(|| false));
+        assert!(!seed_gate().refuses(|| true));
+        for allow in [
+            RawSeedGate {
+                raw: false,
+                ..seed_gate()
+            },
+            RawSeedGate {
+                loads: false,
+                ..seed_gate()
+            },
+        ] {
+            // A clear, and a pass that is not raw, never
+            // ask how the device shades.
+            assert!(!allow.refuses(|| panic!("shading query reached")));
+        }
+    }
+
+    fn sample_store_gate() -> DepthSampleStoreGate {
+        DepthSampleStoreGate {
+            retain_depth_sample: true,
+            guest_store: false,
+            depth_named: true,
+        }
+    }
+
+    #[test]
+    fn depth_sample_store_retains_only_an_unstored_named_surface() {
+        assert!(sample_store_gate().allows());
+        for deny in [
+            DepthSampleStoreGate {
+                retain_depth_sample: false,
+                ..sample_store_gate()
+            },
+            DepthSampleStoreGate {
+                guest_store: true,
+                ..sample_store_gate()
+            },
+            DepthSampleStoreGate {
+                depth_named: false,
+                ..sample_store_gate()
+            },
+        ] {
+            assert!(!deny.allows());
+        }
     }
 }

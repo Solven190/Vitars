@@ -199,18 +199,22 @@ impl GxmSceneRenderer {
         }
         .flags();
         // A raw pass retaining its surface expands the
-        // multisampled attachment per sample: the format
-        // must sample at the guest count, or the raw grid
-        // cannot be kept exact and the scene refuses by
-        // name rather than resolving into it.
-        let expand = if raw && pass_intent.retain_colour {
-            let sampled_counts = device.image_sample_counts(
-                colour.format(),
-                vk::ImageUsageFlags::SAMPLED,
-            );
-            if !colour_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
-                || !sampled_counts.is_some_and(|counts| counts.contains(sample_flags(samples)))
-            {
+        // multisampled attachment per sample, or refuses
+        // by name where the format cannot sample it.
+        // The gate's facts and their tests live in
+        // scene_gates.
+        let expand_gate = RawExpandGate {
+            raw,
+            retain_colour: pass_intent.retain_colour,
+            sampled_feature: colour_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE),
+        };
+        let expand = match expand_gate.verdict(|| {
+            device
+                .image_sample_counts(colour.format(), vk::ImageUsageFlags::SAMPLED)
+                .is_some_and(|counts| counts.contains(sample_flags(samples)))
+        }) {
+            RawExpand::Skip => None,
+            RawExpand::Refuse => {
                 return refuse_detail(
                     IneligibleReason::TargetMsaa,
                     format!(
@@ -219,16 +223,18 @@ impl GxmSceneRenderer {
                     ),
                 );
             }
-            Some(self.expand_pipeline(device, samples, colour)?)
-        } else {
-            None
+            RawExpand::Expand => Some(self.expand_pipeline(device, samples, colour)?),
         };
-        // A raw composition seed contracts the stored grid
-        // per sample, naming its sample index: without
-        // sample-rate shading every sample would load the
-        // same stored texel, so the load refuses by name.
-        // A raw clear needs no seed and still draws.
-        if raw && start.loads() && !device.sample_rate_shading() {
+        // A raw composition seed needs sample-rate
+        // shading, or the load refuses by name; a raw
+        // clear needs no seed and still draws. The
+        // gate's facts and their tests live in
+        // scene_gates.
+        let seed_gate = RawSeedGate {
+            raw,
+            loads: start.loads(),
+        };
+        if seed_gate.refuses(|| device.sample_rate_shading()) {
             return refuse_detail(
                 IneligibleReason::TargetMsaa,
                 format!(
@@ -288,15 +294,16 @@ impl GxmSceneRenderer {
                 ),
             );
         }
-        // A surface a later pass samples is retained for the
-        // chain whether or not the guest stores it, unless the
-        // store already retains it. An empty sampled
-        // depth-only pass retains its clear the same way,
-        // as the wgpu chain registers its converted depth;
-        // it still neither loads nor stores.
-        let depth_sample_store = (pass_intent.retain_depth_sample
-            && intent.store.is_none()
-            && scene.depth_addr != 0)
+        // A surface a later pass samples is retained for
+        // the chain unless the guest store already
+        // retains it. The gate's facts and their tests
+        // live in scene_gates.
+        let depth_sample_store = DepthSampleStoreGate {
+            retain_depth_sample: pass_intent.retain_depth_sample,
+            guest_store: intent.store.is_some(),
+            depth_named: scene.depth_addr != 0,
+        }
+        .allows()
         .then(|| {
             depth_key_samples(scene.depth_addr, target.width, target.height, depth_format, samples)
         });
