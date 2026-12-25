@@ -247,6 +247,123 @@ pub fn half_to_unorm2(h: u16) -> u32 {
     }
 }
 
+/// Three half lanes in memory order as an SE5M9M9M9
+/// word: three 9-bit mantissas under the finest shared
+/// 5-bit exponent the largest lane fits, rounded half
+/// up, negative and NaN lanes writing 0, a lane past
+/// the largest word saturating every mantissa as the
+/// exponent search it replaces fell off its end. The
+/// candidate exponent is the largest lane's own, one
+/// past its field, corrected by the one step the 511.5
+/// mantissa bound allows: widening each lane to f32 and
+/// searching the exponent from zero priced every texel
+/// of a float surface's substitute encode and writeback
+/// at up to thirty-two roundings a lane.
+pub fn halves_to_se5(lanes: [u16; 3]) -> u32 {
+    // A positive finite half orders by its bits whole;
+    // negative and NaN lanes clean to zero, and a
+    // positive infinity saturates the word whole.
+    let mut clean = [0u16; 3];
+    for (dst, h) in clean.iter_mut().zip(lanes) {
+        if h == 0x7c00 {
+            return (31 << 27) | (0x1ff << 18) | (0x1ff << 9) | 0x1ff;
+        }
+        if h < 0x7c00 {
+            *dst = h;
+        }
+    }
+    let top = clean[0].max(clean[1]).max(clean[2]);
+    if top == 0 {
+        return 0;
+    }
+    let top_exp = u32::from(top >> 10);
+    let mut exp = if top_exp > 0 {
+        top_exp + 1
+    } else {
+        // A subnormal top: its mantissa's leading bit
+        // names the exponent, eight below it.
+        (31 - u32::from(top).leading_zeros()).saturating_sub(8)
+    };
+    // Only the largest lane can pass the bound, so it
+    // alone judges the correction before every lane
+    // spells its mantissa at the settled exponent.
+    if se5_mantissa(top, exp) > 0x1ff {
+        if exp == 31 {
+            return (31 << 27) | (0x1ff << 18) | (0x1ff << 9) | 0x1ff;
+        }
+        exp += 1;
+    }
+    let m = clean.map(|h| se5_mantissa(h, exp));
+    (exp << 27) | (m[2] << 18) | (m[1] << 9) | m[0]
+}
+
+/// One clean half lane's SE5M9M9M9 mantissa at shared
+/// exponent `exp`: the lane scaled by 2^(24-exp),
+/// rounded half up, on its significand bits alone.
+fn se5_mantissa(h: u16, exp: u32) -> u32 {
+    if h == 0 {
+        return 0;
+    }
+    let e = u32::from(h >> 10);
+    // The value is `sig` scaled by 2^-shift at the
+    // shared exponent; a subnormal lane's significand
+    // carries no implicit one.
+    let (sig, shift) = if e == 0 {
+        (u32::from(h & 0x3ff), exp as i32)
+    } else {
+        (1024 + u32::from(h & 0x3ff), exp as i32 + 1 - e as i32)
+    };
+    if shift < 0 {
+        sig << (-shift) as u32
+    } else if shift >= 12 {
+        // Below half of one mantissa step whole: the
+        // significand never reaches 2048.
+        0
+    } else if shift == 0 {
+        sig
+    } else {
+        (sig + (1 << (shift - 1))) >> shift
+    }
+}
+
+/// One SE5M9M9M9 lane - a 9-bit mantissa under the
+/// shared exponent, value `mantissa` scaled by
+/// 2^(exp-24) - as the half it widens to. The lane is
+/// exact in a half whole, subnormal spellings
+/// included, so the widening is its leading bit
+/// naming the half's exponent field, never a rounding:
+/// through f32 and back priced every texel of a float
+/// surface's substitute reconstruction.
+pub fn se5_lane_to_half(mantissa: u32, exp: u32) -> u16 {
+    if mantissa == 0 {
+        return 0;
+    }
+    let lead = 31 - mantissa.leading_zeros();
+    if exp + lead <= 9 {
+        // A half subnormal: the lane in units of 2^-24.
+        (mantissa << exp) as u16
+    } else {
+        (((exp + lead - 9) << 10) | ((mantissa << (10 - lead)) & 0x3ff)) as u16
+    }
+}
+
+/// One SE5M9M9M9 lane as the byte a sample reads: its
+/// value clamped to one, scaled by 255, rounded half
+/// up, on the bits alone beside [`se5_lane_to_half`].
+pub fn se5_lane_to_byte(mantissa: u32, exp: u32) -> u8 {
+    if mantissa == 0 {
+        return 0;
+    }
+    if exp >= 24 {
+        return 255;
+    }
+    let shift = 24 - exp;
+    if mantissa >= 1 << shift {
+        return 255;
+    }
+    ((mantissa * 255 + (1 << (shift - 1))) >> shift) as u8
+}
+
 /// Encode an f32 as an IEEE-754 half-float,
 /// round-to-nearest-even, overflow saturating to
 /// infinity and underflow through the subnormals.
@@ -2379,7 +2496,8 @@ pub const GXM_BASE_FORMAT_YUV422: u32 = 0x92;
 mod tests {
     use super::{
         TexelSeam, TextureIdentityCounts, TextureIdentityEvent, color_format_to_texture_format,
-        decode_wide_texel, half_to_f32, half_to_unorm2, half_to_unsigned_float, wide_base_format,
+        decode_wide_texel, f32_to_half, half_to_f32, half_to_unorm2, half_to_unsigned_float,
+        halves_to_se5, se5_lane_to_byte, se5_lane_to_half, wide_base_format,
     };
 
     #[test]
@@ -2536,6 +2654,85 @@ mod tests {
             }
             let want = ((v.clamp(0.0, 1.0) * 3.0).round() as u32) & 3;
             assert_eq!(half_to_unorm2(h), want, "{h:#06x} alpha");
+        }
+    }
+
+    #[test]
+    fn se5_spells_every_lane_as_the_float_search_did() {
+        // The widening and exponent search this replaces,
+        // as oracle: every one of the 65,536 halves in
+        // every lane position, alone and beside companions
+        // at the subnormal, unit, saturation and
+        // non-finite thresholds, lands on the same word.
+        let search = |lanes: [f32; 3]| {
+            for exp in 0..=31u32 {
+                let scale = f32::from_bits((151 - exp) << 23);
+                let m = lanes.map(|v| (v.max(0.0) * scale).round() as u32);
+                if m.iter().all(|m| *m <= 0x1ff) {
+                    return (exp << 27) | (m[2] << 18) | (m[1] << 9) | m[0];
+                }
+            }
+            (31 << 27) | (0x1ff << 18) | (0x1ff << 9) | 0x1ff
+        };
+        let companions = [
+            0x0000, 0x0001, 0x03ff, 0x0400, 0x1400, 0x3400, 0x3800, 0x3c00, 0x5800, 0x7bff,
+            0x7c00, 0x7e00,
+        ];
+        for h in 0..=u16::MAX {
+            for lanes in [[h, 0, 0], [0, h, 0], [0, 0, h]] {
+                assert_eq!(
+                    halves_to_se5(lanes),
+                    search(lanes.map(half_to_f32)),
+                    "{lanes:04x?}"
+                );
+            }
+            for &c in &companions {
+                for lanes in [[h, c, c >> 1], [c, h, 0x3c00], [0x8000 | (h & 0x7fff), c, h]] {
+                    assert_eq!(
+                        halves_to_se5(lanes),
+                        search(lanes.map(half_to_f32)),
+                        "{lanes:04x?}"
+                    );
+                }
+            }
+        }
+        // Every exponent field against every mantissa
+        // boundary, both signs, in structured triples.
+        let mut values = Vec::new();
+        for e in 0..=31u16 {
+            for mant in [0u16, 1, 255, 256, 511, 512, 767, 1023] {
+                values.push((e << 10) | mant);
+                values.push(0x8000 | (e << 10) | mant);
+            }
+        }
+        for &a in &values {
+            for &b in &values {
+                for lanes in [[a, b, a ^ b & 0x7fff], [a, b, 0x3c00]] {
+                    assert_eq!(
+                        halves_to_se5(lanes),
+                        search(lanes.map(half_to_f32)),
+                        "{lanes:04x?}"
+                    );
+                }
+            }
+        }
+        // The decode whole: every mantissa under every
+        // shared exponent, against the float widening
+        // rounded to half and the clamped byte.
+        for exp in 0..=31u32 {
+            for mantissa in 0..=0x1ffu32 {
+                let v = mantissa as f32 * f32::from_bits((exp + 103) << 23);
+                assert_eq!(
+                    se5_lane_to_half(mantissa, exp),
+                    f32_to_half(v),
+                    "mantissa {mantissa} exp {exp}"
+                );
+                assert_eq!(
+                    se5_lane_to_byte(mantissa, exp),
+                    (v.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    "mantissa {mantissa} exp {exp}"
+                );
+            }
         }
     }
 }

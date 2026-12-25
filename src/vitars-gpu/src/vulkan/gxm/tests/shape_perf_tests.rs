@@ -2478,9 +2478,20 @@ fn aux_surface_shaders_carry_no_exp2_or_se5_search() {
         );
     }
     // The candidate spelling the shader takes,
-    // against the CPU search over lanes at every
-    // exponent, both sides of the 511.5 mantissa
-    // threshold, and the saturation end.
+    // against the exponent search the CPU encode
+    // spelled before its bit-direct form, over lanes
+    // at every exponent, both sides of the 511.5
+    // mantissa threshold, and the saturation end.
+    let search = |lanes: [f32; 3]| -> u32 {
+        for exp in 0..=31u32 {
+            let scale = f32::from_bits((151 - exp) << 23);
+            let m = lanes.map(|v| (v.max(0.0) * scale).round() as u32);
+            if m.iter().all(|m| *m <= 0x1ff) {
+                return (exp << 27) | (m[2] << 18) | (m[1] << 9) | m[0];
+            }
+        }
+        (31 << 27) | (0x1ff << 18) | (0x1ff << 9) | 0x1ff
+    };
     let direct = |lanes: [f32; 3]| -> u32 {
         let clean = lanes.map(|v| {
             let v = v.max(0.0);
@@ -2526,14 +2537,14 @@ fn aux_surface_shaders_carry_no_exp2_or_se5_search() {
         for lanes in [[a, a * 0.5, a * 0.25], [0.0, a, 0.0], [a, f32::NAN, -3.0]] {
             assert_eq!(
                 direct(lanes),
-                encode_se5_float(lanes),
+                search(lanes),
                 "lanes {lanes:?}"
             );
         }
     }
     // The byte spelling whole: every byte triple's
     // largest lane decides, so sweep the largest
-    // against the CPU byte search at each selector.
+    // against the CPU byte encode at each selector.
     for sel in [0u32, 1] {
         for hi in 0..=255u8 {
             for lanes in [[hi, hi / 2, hi / 3], [0, hi, 0]] {

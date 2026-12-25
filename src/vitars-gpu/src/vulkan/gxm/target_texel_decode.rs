@@ -23,10 +23,12 @@ pub(super) fn decode_float_texel(base_format: u32, sel: u32, guest: &[u8]) -> Op
         0x11 => [word16(0), word16(1), 0, one],
         // F32 rounds to the attachment's half.
         0x12 => [f32_to_half(f32::from_bits(word32)), 0, 0, one],
-        // SE5M9M9M9 under its shared exponent, opaque.
+        // SE5M9M9M9 under its shared exponent, opaque,
+        // widened lane by lane on the bits.
         0x19 => {
-            let scale = f32::from_bits(((word32 >> 27) + 103) << 23);
-            let m = |sh: u32| f32_to_half(((word32 >> sh) & 0x1ff) as f32 * scale);
+            let m = |sh: u32| {
+                vitars_platform::gpu::se5_lane_to_half((word32 >> sh) & 0x1ff, word32 >> 27)
+            };
             if sel == 1 {
                 [m(18), m(9), m(0), one]
             } else {
@@ -183,11 +185,24 @@ pub(super) fn decode_wide_descriptor_texel(base_format: u32, sel: u32, guest: &[
     if let Some(lanes) = decode_snorm8_texel(snorm8_half_table(), base_format, sel, guest) {
         return lanes;
     }
-    // The packed small-float bases widen lane by lane on
-    // the bits: through the shared f32 decoder and back
-    // to half priced every texel of a float surface's
-    // substitute reconstruction, where the encode beside
-    // it had already paid a conversion a lane.
+    // The packed small-float and shared-exponent bases
+    // widen lane by lane on the bits: through the shared
+    // f32 decoder and back to half priced every texel of
+    // a float surface's substitute reconstruction, where
+    // the encode beside it had already paid a conversion
+    // a lane.
+    if base_format == 0x19 {
+        let byte = |i: usize| guest.get(i).copied().unwrap_or(0);
+        let word32 = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
+        let m = |sh: u32| {
+            vitars_platform::gpu::se5_lane_to_half((word32 >> sh) & 0x1ff, word32 >> 27)
+        };
+        return if sel == 1 {
+            [m(18), m(9), m(0), 0x3c00]
+        } else {
+            [m(0), m(9), m(18), 0x3c00]
+        };
+    }
     if matches!(base_format, 0x1a | 0x9a) {
         let byte = |i: usize| guest.get(i).copied().unwrap_or(0);
         let word32 = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);

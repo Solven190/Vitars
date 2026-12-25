@@ -127,15 +127,15 @@ pub(in super::super) fn decode_rgba8(base_format: u32, sel: u32, guest: &[u8]) -
                 [clamp_byte(c0), clamp_byte(c1), clamp_byte(c2), 255]
             }
         }
-        // SE5M9M9M9.
+        // SE5M9M9M9, its lanes clamped to the byte on
+        // the bits.
         0x19 => {
             let w = word32(0);
-            let scale = f32::from_bits(((w >> 27) + 103) << 23);
-            let m = |sh: u32| (((w >> sh) & 0x1ff) as f32 * scale).clamp(0.0, 1.0);
+            let m = |sh: u32| vitars_platform::gpu::se5_lane_to_byte((w >> sh) & 0x1ff, w >> 27);
             if sel == 1 {
-                [clamp_byte(m(18)), clamp_byte(m(9)), clamp_byte(m(0)), 255]
+                [m(18), m(9), m(0), 255]
             } else {
-                [clamp_byte(m(0)), clamp_byte(m(9)), clamp_byte(m(18)), 255]
+                [m(0), m(9), m(18), 255]
             }
         }
         // Four byte lanes: U8U8U8U8 and its siblings.

@@ -6,7 +6,7 @@
 use super::target_sample_budget::zeroed;
 use super::*;
 use crate::gxm::half_to_f32;
-use vitars_platform::gpu::{half_to_unorm2, half_to_unsigned_float};
+use vitars_platform::gpu::{half_to_unorm2, half_to_unsigned_float, halves_to_se5};
 
 /// Whether encoding the readback into guest bytes changes
 /// nothing: the raw64 attachment holds the guest words
@@ -283,9 +283,9 @@ fn encode_texel_float(base: u32, sel: u32, px: &[u8], out: &mut [u8]) {
         0x3100_0000 => {
             // SE5M9M9M9: the finest shared exponent the
             // largest lane fits, lanes past one kept.
-            let (r, g, b) = (c(0), c(1), c(2));
+            let (r, g, b) = (h(0), h(1), h(2));
             let lanes = if sel == 1 { [b, g, r] } else { [r, g, b] };
-            put(out, &encode_se5_float(lanes).to_le_bytes());
+            put(out, &halves_to_se5(lanes).to_le_bytes());
         }
         0x4100_0000 => {
             // U2F10F10F10 under a 2-bit unorm alpha.

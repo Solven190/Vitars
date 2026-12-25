@@ -14,7 +14,7 @@
 //! written, WHEN a target's memory is ours to write, and at what stride.
 
 use crate::capture::{ColorSurface, Scene};
-use vitars_platform::gpu::{half_to_unorm2, half_to_unsigned_float};
+use vitars_platform::gpu::{half_to_unorm2, half_to_unsigned_float, halves_to_se5};
 
 /// `VITARS_GXM_RTT_WRITEBACK=<max texels>` - the size cap on a written-back target, in
 /// texels. `0` turns the writeback off. Default 65536 (256x256), which covers every CPU-read
@@ -1233,18 +1233,9 @@ fn encode_row_float(format: u32, row: &[u8], out: &mut Vec<u8>) {
             0x3100_0000 => {
                 // SE5M9M9M9: the finest shared exponent
                 // the largest lane fits, HDR kept.
-                let (r, g, b) = (c(0), c(1), c(2));
+                let (r, g, b) = (h(0), h(1), h(2));
                 let lanes = if swizzle == 1 { [b, g, r] } else { [r, g, b] };
-                let mut w = (31u32 << 27) | (0x1ff << 18) | (0x1ff << 9) | 0x1ff;
-                for exp in 0..=31u32 {
-                    let scale = f32::from_bits((151 - exp) << 23);
-                    let m = lanes.map(|v| (v.max(0.0) * scale).round() as u32);
-                    if m.iter().all(|m| *m <= 0x1ff) {
-                        w = (exp << 27) | (m[2] << 18) | (m[1] << 9) | m[0];
-                        break;
-                    }
-                }
-                out.extend_from_slice(&w.to_le_bytes());
+                out.extend_from_slice(&halves_to_se5(lanes).to_le_bytes());
             }
             0x4100_0000 => {
                 let (r, g, b, a) = (h(0), h(1), h(2), h(3));

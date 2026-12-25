@@ -3193,12 +3193,10 @@ pub(super) fn decode_uncompressed_at(t: &BoundTexture, off: usize) -> [u8; 4] {
         // leading one - the RGB9E5 layout). SWIZZLE3 BGR/RGB.
         0x19 => {
             let w = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
-            let scale = 2f32.powi((w >> 27) as i32 - 15 - 9);
-            let m = |sh: u32| (((w >> sh) & 0x1ff) as f32 * scale).clamp(0.0, 1.0);
-            let q = |v: f32| (v * 255.0).round() as u8;
+            let m = |sh: u32| vitars_platform::gpu::se5_lane_to_byte((w >> sh) & 0x1ff, w >> 27);
             match swizzle {
-                1 => [q(m(18)), q(m(9)), q(m(0)), 255], // RGB
-                _ => [q(m(0)), q(m(9)), q(m(18)), 255], // BGR
+                1 => [m(18), m(9), m(0), 255], // RGB
+                _ => [m(0), m(9), m(18), 255], // BGR
             }
         }
         // 32-bit four-channel (U8U8U8U8 et al). SWIZZLE4 permutes the memory bytes.
