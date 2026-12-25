@@ -51,6 +51,7 @@ use super::msaa_raw::stored_extent;
 use super::overlay_cover::*;
 use super::plane_geometry::*;
 use super::texel_codec::*;
+use super::texel_decode::*;
 use super::draw_state::ColourKind;
 use crate::gxm::{
     f32_to_half, float_guest_chain_present, guest_chain_selected, guest_levels_rule,

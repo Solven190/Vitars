@@ -561,6 +561,7 @@ mod surface_stats;
 mod target_encode;
 mod target_sample;
 mod texel_codec;
+mod texel_decode;
 mod texel_encode;
 mod texture_cache;
 mod texture_miss;
