@@ -24,7 +24,7 @@
 //! themselves live here too, shared with the
 //! retained-surface conversion.
 
-use super::colour_convert::{CONVERT_HELPERS, byte_lanes_wgsl, ten_bit_table_wgsl};
+use super::colour_convert::{byte_lanes_wgsl, convert_helpers_wgsl, ten_bit_table_wgsl};
 use super::*;
 
 /// Memory-order lanes whose SWIZZLE4 decode is the
@@ -390,7 +390,10 @@ pub(super) fn guest_encode_wgsl(spec: GuestEncodeSpec) -> String {
             format!(
                 "{}{}",
                 ten_bit_table_wgsl(spec.float_source, spec.surface_base),
-                CONVERT_HELPERS
+                convert_helpers_wgsl(&format!(
+                    "{lanes}{}",
+                    colour_encode_wgsl(convert)
+                ))
             ),
             format!(
                 "let c = textureLoad(src_tex, vec2<i32>(i32(x), i32(y)), 0);\n\

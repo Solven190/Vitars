@@ -6,7 +6,7 @@
 //! decode arms themselves live here too, shared
 //! with the retained-surface conversion.
 
-use super::colour_convert::{build_convert_pipeline, CONVERT_HELPERS};
+use super::colour_convert::{build_convert_pipeline, convert_helpers_wgsl};
 use super::*;
 
 /// SWIZZLE1 over one decoded lane, as the CPU decode
@@ -474,7 +474,13 @@ pub(super) fn guest_decode_wgsl(spec: GuestDecodeSpec) -> String {
              let w32hi = g4 | (g5 << 8u) | (g6 << 16u) | (g7 << 24u);\n\
              return {decode};\n\
          }}\n",
-        helpers = CONVERT_HELPERS,
+        helpers = convert_helpers_wgsl(&if spec.raw_texels {
+            colour_decode_raw_wgsl(spec)
+        } else if spec.float_output() {
+            colour_decode_float_wgsl(convert)
+        } else {
+            colour_decode_wgsl(convert)
+        }),
         raw_helper = if spec.raw_texels {
             "fn f32_half_bits(bits: u32) -> u32 {\n\
                  let sign = (bits >> 16u) & 0x8000u;\n\

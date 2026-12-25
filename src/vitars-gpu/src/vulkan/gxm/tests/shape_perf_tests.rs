@@ -2234,3 +2234,83 @@ fn bench_textured_fullscreen_draws() {
         times[0]
     );
 }
+
+/// An auxiliary shader splices only the lane helpers
+/// its own encode and decode call: the whole helper
+/// block rode every convert, decode and encode
+/// variant, and naga keeps an uncalled function in
+/// the module, so a plain byte conversion compiled
+/// the SE5 search's successor, the signed lanes and
+/// every packed-float spelling beside its own three
+/// helpers - 3117 SPIR-V words and 22 functions for
+/// a texel copy and a ten-bit decode. The driver
+/// compiles that module whole a variant, toward the
+/// same cache cap the shared layouts relieved. A
+/// spelling that calls a helper keeps it, its own
+/// callees with it.
+#[test]
+fn aux_shaders_splice_only_the_helpers_they_call() {
+    let convert = colour_convert_wgsl(ColourConvertSpec {
+        surface_base: 0x0000_0000,
+        colour_selector: 0,
+        descriptor_base: 0x9a,
+        descriptor_selector: 0,
+        float_source: false,
+        src_offset: (0, 0),
+        byte_map: [0; 4],
+        float_output: false,
+    });
+    for kept in ["fn clamped", "fn ten_bit_value", "fn pow2_scale"] {
+        assert!(convert.contains(kept), "convert lost {kept}:\n{convert}");
+    }
+    for dead in [
+        "fn se5_word",
+        "fn signed5",
+        "fn packed_word",
+        "fn s5_byte",
+        "fn quantise",
+        "fn half_bits",
+    ] {
+        assert!(!convert.contains(dead), "convert carries {dead}:\n{convert}");
+    }
+    let words = wgsl_to_spirv(&convert).expect("convert spirv");
+    assert!(
+        words.len() < 1500,
+        "convert module {} words, helpers uncalled ride it",
+        words.len()
+    );
+    // A spelling that calls the heavy helper keeps it
+    // and what it calls.
+    let se5 = colour_convert_wgsl(ColourConvertSpec {
+        surface_base: 0x3100_0000,
+        colour_selector: 0,
+        descriptor_base: 0x1a,
+        descriptor_selector: 0,
+        float_source: true,
+        src_offset: (0, 0),
+        byte_map: [0; 4],
+        float_output: false,
+    });
+    assert!(se5.contains("fn se5_word"), "se5 convert lost its encode:\n{se5}");
+    assert!(se5.contains("fn pow2_scale"), "se5 convert lost a callee:\n{se5}");
+    assert!(!se5.contains("fn signed5"), "se5 convert carries signed5:\n{se5}");
+    // The decode and encode twins splice the same way.
+    let decode = guest_decode_wgsl(GuestDecodeSpec {
+        base_format: 0x9a,
+        selector: 0,
+        float_texels: false,
+        byte_texels: false,
+        raw_texels: false,
+    });
+    assert!(decode.contains("fn ten_bit_value"), "decode lost its lane:\n{decode}");
+    assert!(!decode.contains("fn se5_word"), "decode carries se5_word:\n{decode}");
+    let encode = guest_encode_wgsl(GuestEncodeSpec {
+        surface_base: 0x0000_0000,
+        colour_selector: 0,
+        float_source: false,
+        raw_halves: false,
+    });
+    assert!(encode.contains("fn clamped"), "encode lost its lanes:\n{encode}");
+    assert!(!encode.contains("fn se5_word"), "encode carries se5_word:\n{encode}");
+    assert!(!encode.contains("fn ten_bit_value"), "encode carries ten_bit_value:\n{encode}");
+}

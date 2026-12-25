@@ -53,30 +53,38 @@ pub(super) fn convert_format(spec: ColourConvertSpec) -> vk::Format {
 /// bound allows, saturating where the CPU search
 /// fell off its end - where the search paid that
 /// sequence up to thirty-two times a texel.
-pub(super) const CONVERT_HELPERS: &str = r#"
-    fn clamped(v: f32) -> f32 {
+/// One lane helper a spelling may call, by the name
+/// its call sites spell.
+const CONVERT_HELPER_TABLE: &[(&str, &str)] = &[
+    ("clamped", r#"    fn clamped(v: f32) -> f32 {
     return min(select(0.0, v, v > 0.0), 1.0);
     }
-    fn clamp_byte(v: f32) -> u32 {
+"#),
+    ("clamp_byte", r#"    fn clamp_byte(v: f32) -> u32 {
     let x = clamped(v) * 255.0;
     let f = floor(x);
     return u32(f) + select(0u, 1u, x - f >= 0.5);
     }
-    fn quantise(c: u32, max: u32) -> u32 {
+"#),
+    ("quantise", r#"    fn quantise(c: u32, max: u32) -> u32 {
     return (c * max + 127u) / 255u;
     }
-    fn signed5(c: u32) -> u32 {
+"#),
+    ("signed5", r#"    fn signed5(c: u32) -> u32 {
     let x = (f32(c) / 255.0 * 2.0 - 1.0) * 15.0;
     let s = i32(sign(x) * floor(abs(x) + 0.5));
     return u32(clamp(s, -15, 15)) & 0x1fu;
     }
-    fn half_bits(v: f32) -> u32 {
+"#),
+    ("half_bits", r#"    fn half_bits(v: f32) -> u32 {
     return pack2x16float(vec2<f32>(v, 0.0)) & 0xffffu;
     }
-    fn half_value(bits: u32) -> f32 {
+"#),
+    ("half_value", r#"    fn half_value(bits: u32) -> f32 {
     return unpack2x16float(bits).x;
     }
-    fn packed_word(v: f32, mant: u32) -> u32 {
+"#),
+    ("packed_word", r#"    fn packed_word(v: f32, mant: u32) -> u32 {
     if (!(v > 0.0)) { return 0u; }
     let max_finite = (30u << mant) | ((1u << mant) - 1u);
     let bits = bitcast<u32>(v);
@@ -96,10 +104,12 @@ pub(super) const CONVERT_HELPERS: &str = r#"
     }
     return min((full + (1u << (shift - 1u))) >> shift, max_finite);
     }
-    fn pow2_scale(biased: u32) -> f32 {
+"#),
+    ("pow2_scale", r#"    fn pow2_scale(biased: u32) -> f32 {
     return bitcast<f32>(biased << 23u);
     }
-    fn ten_bit_value(bits: u32) -> f32 {
+"#),
+    ("ten_bit_value", r#"    fn ten_bit_value(bits: u32) -> f32 {
     let exp = bits >> 5u;
     let mant = bits & 0x1fu;
     if (exp == 0u) {
@@ -107,10 +117,12 @@ pub(super) const CONVERT_HELPERS: &str = r#"
     }
     return (1.0 + f32(mant) * 0.03125) * pow2_scale(exp + 112u);
     }
-    fn ten_bit_byte(bits: u32) -> u32 {
+"#),
+    ("ten_bit_byte", r#"    fn ten_bit_byte(bits: u32) -> u32 {
     return clamp_byte(ten_bit_value(bits));
     }
-    fn f11_value(bits: u32, mant: u32) -> f32 {
+"#),
+    ("f11_value", r#"    fn f11_value(bits: u32, mant: u32) -> f32 {
     let exp = bits >> mant;
     let frac = f32(bits & ((1u << mant) - 1u)) * pow2_scale(127u - mant);
     if (exp == 0u) {
@@ -118,13 +130,16 @@ pub(super) const CONVERT_HELPERS: &str = r#"
     }
     return (1.0 + frac) * pow2_scale(exp + 112u);
     }
-    fn f11_byte(bits: u32, mant: u32) -> u32 {
+"#),
+    ("f11_byte", r#"    fn f11_byte(bits: u32, mant: u32) -> u32 {
     return clamp_byte(f11_value(bits, mant));
     }
-    fn se5_value(m: u32, exp: u32) -> f32 {
+"#),
+    ("se5_value", r#"    fn se5_value(m: u32, exp: u32) -> f32 {
     return f32(m) * pow2_scale(exp + 103u);
     }
-    fn se5_word(a0: f32, a1: f32, a2: f32) -> u32 {
+"#),
+    ("se5_word", r#"    fn se5_word(a0: f32, a1: f32, a2: f32) -> u32 {
     let x0 = max(a0, 0.0);
     let x1 = max(a1, 0.0);
     let x2 = max(a2, 0.0);
@@ -150,18 +165,22 @@ pub(super) const CONVERT_HELPERS: &str = r#"
     }
     return (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;
     }
-    fn se5_byte(m: u32, exp: u32) -> u32 {
+"#),
+    ("se5_byte", r#"    fn se5_byte(m: u32, exp: u32) -> u32 {
     return clamp_byte(se5_value(m, exp));
     }
-    fn unorm16_byte(raw: u32) -> u32 {
+"#),
+    ("unorm16_byte", r#"    fn unorm16_byte(raw: u32) -> u32 {
     return (raw * 255u + 32767u) / 65535u;
     }
-    fn snorm16_byte(raw: u32) -> u32 {
+"#),
+    ("snorm16_byte", r#"    fn snorm16_byte(raw: u32) -> u32 {
     let v = bitcast<i32>(raw << 16u) >> 16u;
     if (v <= 0) { return 0u; }
     return (u32(v) * 255u + 16383u) / 32767u;
     }
-    fn s5_byte(v: u32) -> u32 {
+"#),
+    ("s5_byte", r#"    fn s5_byte(v: u32) -> u32 {
     const S5_BYTE: array<u32, 32> = array<u32, 32>(
     128u, 136u, 145u, 153u, 162u, 170u, 179u, 187u,
     196u, 204u, 213u, 221u, 230u, 238u, 247u, 255u,
@@ -169,11 +188,59 @@ pub(super) const CONVERT_HELPERS: &str = r#"
     59u, 68u, 77u, 85u, 94u, 102u, 111u, 119u);
     return S5_BYTE[v & 31u];
     }
-    fn s8_byte(b: u32) -> u32 {
+"#),
+    ("s8_byte", r#"    fn s8_byte(b: u32) -> u32 {
     let s = bitcast<i32>(b << 24u) >> 24u;
     return clamp_byte(f32(s) / 127.0);
     }
-"#;
+"#),
+];
+
+/// The lane helpers `body` calls, their own callees
+/// with them, in table order: a spelling splices
+/// only its own helpers, where the whole block rode
+/// every convert, decode and encode variant and
+/// naga keeps an uncalled function in the module,
+/// so the driver compiled every lane spelling a
+/// variant - 3117 SPIR-V words and 22 functions for
+/// a byte copy and a ten-bit decode. A call names
+/// its helper whole: the name stands before its
+/// parenthesis with no identifier character before
+/// it, so `f32_half_bits(` never summons
+/// `half_bits`.
+pub(super) fn convert_helpers_wgsl(body: &str) -> String {
+    let calls = |text: &str, name: &str| {
+        text.match_indices(name).any(|(at, _)| {
+            text[at + name.len()..].starts_with('(')
+                && (at == 0
+                    || !text[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'))
+        })
+    };
+    let mut kept = vec![false; CONVERT_HELPER_TABLE.len()];
+    let mut work = body.to_string();
+    loop {
+        let mut grew = false;
+        for (at, (name, text)) in CONVERT_HELPER_TABLE.iter().enumerate() {
+            if !kept[at] && calls(&work, name) {
+                kept[at] = true;
+                work.push_str(text);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    CONVERT_HELPER_TABLE
+        .iter()
+        .zip(&kept)
+        .filter(|(_, kept)| **kept)
+        .map(|((_, text), _)| *text)
+        .collect()
+}
 
 /// The byte-source U2F10 encode's nearest-word table
 /// as WGSL, where the spelling needs it: a search per
@@ -291,7 +358,15 @@ pub(super) fn colour_convert_wgsl(spec: ColourConvertSpec) -> String {
              let w32hi = 0u;\n\
              return {decode};\n\
          }}\n",
-        helpers = CONVERT_HELPERS,
+        helpers = convert_helpers_wgsl(&format!(
+            "{lanes}{}{}",
+            colour_encode_wgsl(spec),
+            if descriptor_is_wide(spec.descriptor_base) || spec.float_output {
+                colour_decode_float_wgsl(spec)
+            } else {
+                colour_decode_wgsl(spec)
+            }
+        )),
         encode = colour_encode_wgsl(spec),
         decode = if descriptor_is_wide(spec.descriptor_base) || spec.float_output {
             colour_decode_float_wgsl(spec)
