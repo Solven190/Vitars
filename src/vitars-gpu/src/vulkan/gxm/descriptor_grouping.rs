@@ -16,14 +16,39 @@ pub(super) fn dynamic_type(ty: vk::DescriptorType, dynamic: bool) -> vk::Descrip
     }
 }
 
-pub(super) type Binding = (u32, u32, u64, u64, vk::DescriptorType);
+/// One buffer binding a draw names: its set and
+/// binding numbers, the arena offset and range it
+/// binds, and its descriptor type.
+#[derive(Clone, Copy)]
+pub(super) struct Binding {
+    pub(super) set: u32,
+    pub(super) binding: u32,
+    pub(super) offset: u64,
+    pub(super) range: u64,
+    pub(super) ty: vk::DescriptorType,
+}
+
+/// One binding's place in a group's shape: set,
+/// binding and descriptor type, without the offset
+/// and range each draw spells its own.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct BindingShape {
+    pub(super) set: u32,
+    pub(super) binding: u32,
+    pub(super) ty: i32,
+}
 
 /// A candidate group's identity: pipeline, destination
-/// need, and the ordered binding shape, `(set, binding,
-/// type)` a binding with the shape's length. Offsets and
-/// ranges differ a draw and ride the dynamic offsets; the
-/// shape is what one shared set can spell.
-pub(super) type GroupKey = (usize, bool, [(u32, u32, i32); 5], usize);
+/// need, and the ordered binding shape with its length.
+/// Offsets and ranges differ a draw and ride the dynamic
+/// offsets; the shape is what one shared set can spell.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct GroupKey {
+    pub(super) pipeline: usize,
+    pub(super) needs_dest: bool,
+    pub(super) shape: [BindingShape; 5],
+    pub(super) shape_len: usize,
+}
 
 /// One candidate group under judgement: its shared
 /// ranges' worst arena overhang, its draw count, whether
@@ -38,22 +63,44 @@ pub(super) struct Candidate {
 }
 
 pub(super) fn group_key(draw: &DrawBinding, bindings: &[Binding]) -> GroupKey {
-    let mut shape = [(0, 0, 0); 5];
-    for (slot, &(set, binding, _, _, ty)) in shape.iter_mut().zip(bindings) {
-        *slot = (set, binding, ty.as_raw());
+    let mut shape = [BindingShape {
+        set: 0,
+        binding: 0,
+        ty: 0,
+    }; 5];
+    for (slot, binding) in shape.iter_mut().zip(bindings) {
+        *slot = BindingShape {
+            set: binding.set,
+            binding: binding.binding,
+            ty: binding.ty.as_raw(),
+        };
     }
-    (draw.pipeline, draw.needs_dest, shape, bindings.len())
+    GroupKey {
+        pipeline: draw.pipeline,
+        needs_dest: draw.needs_dest,
+        shape,
+        shape_len: bindings.len(),
+    }
 }
 
 /// A draw's buffer bindings in dynamic-offset order, in a
 /// fixed array: planning a scene allocates none a draw.
 pub(super) fn ordered(draw: &DrawBinding) -> ([Binding; 5], usize) {
-    let mut bindings = [(0, 0, 0, 0, vk::DescriptorType::UNIFORM_BUFFER); 5];
+    let mut bindings = [Binding {
+        set: 0,
+        binding: 0,
+        offset: 0,
+        range: 0,
+        ty: vk::DescriptorType::UNIFORM_BUFFER,
+    }; 5];
     let count = draw.uniforms.len().min(5);
-    for (slot, &(set, binding, offset, range, ty)) in bindings.iter_mut().zip(draw.uniforms) {
-        *slot = (set, binding, offset, range, dynamic_type(ty, draw.dynamic));
+    for (slot, binding) in bindings.iter_mut().zip(draw.uniforms) {
+        *slot = Binding {
+            ty: dynamic_type(binding.ty, draw.dynamic),
+            ..*binding
+        };
     }
-    bindings[..count].sort_by_key(|&(set, binding, ..)| (set, binding));
+    bindings[..count].sort_by_key(|binding| (binding.set, binding.binding));
     (bindings, count)
 }
 

@@ -2233,8 +2233,8 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
         .map(|d| {
             d.uniforms
                 .iter()
-                .filter(|(set, binding, ..)| *binding == 0 && *set < 2)
-                .map(|(_, _, offset, ..)| *offset)
+                .filter(|binding| binding.binding == 0 && binding.set < 2)
+                .map(|binding| binding.offset)
                 .collect()
         })
         .collect();
@@ -2254,8 +2254,8 @@ fn shared_sa_banks_place_once_in_the_scene_arena() {
     let sa_range = planned.draws[0]
         .uniforms
         .iter()
-        .find(|(set, binding, ..)| *set == 0 && *binding == 0)
-        .map(|(_, _, _, range, _)| *range)
+        .find(|binding| binding.set == 0 && binding.binding == 0)
+        .map(|binding| binding.range)
         .expect("vertex SA binding");
     assert_eq!(planned.arena_bytes.geometry, 3 * 76);
     assert_eq!(planned.arena_bytes.sa, sa_range);
@@ -2339,8 +2339,8 @@ fn shared_windows_and_depth_blocks_place_once_in_the_scene_arena() {
             .filter_map(|d| {
                 d.uniforms
                     .iter()
-                    .find(|(_, binding, ..)| *binding == 1)
-                    .map(|(_, _, offset, ..)| *offset)
+                    .find(|binding| binding.binding == 1)
+                    .map(|binding| binding.offset)
             })
             .collect()
     };

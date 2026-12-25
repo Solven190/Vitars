@@ -32,8 +32,11 @@ pub(super) fn judge_group_pads(
         let pad = bindings[..*count]
             .iter()
             .zip(&candidates[slot].bindings)
-            .map(|(&(_, _, offset, _, _), held)| {
-                offset.saturating_add(held.3).saturating_sub(arena_len)
+            .map(|(binding, held)| {
+                binding
+                    .offset
+                    .saturating_add(held.range)
+                    .saturating_sub(arena_len)
             })
             .max()
             .unwrap_or(0);

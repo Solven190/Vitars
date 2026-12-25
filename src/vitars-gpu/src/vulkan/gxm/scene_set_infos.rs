@@ -70,12 +70,12 @@ impl GxmSceneRenderer {
         let mut image_infos = take_cleared(&mut spares.image_infos);
         image_infos.reserve(bound_count);
         for group in &set_plan.groups {
-            for (_, _, offset, range, _) in &group.bindings {
+            for binding in &group.bindings {
                 buffer_infos.push(
                     vk::DescriptorBufferInfo::default()
                         .buffer(res.arena_buffer)
-                        .offset(*offset)
-                        .range(*range),
+                        .offset(binding.offset)
+                        .range(binding.range),
                 );
             }
         }

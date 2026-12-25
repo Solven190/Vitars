@@ -23,10 +23,10 @@ pub(super) struct PlannedDraw {
     pub(super) index_offset: u64,
     pub(super) index_count: u32,
     pub(super) index_type: vk::IndexType,
-    /// `(set, binding, arena offset, range, type)` buffer
-    /// bindings: SA and depth uniforms, memory windows uniform
-    /// or storage as the linked module declared them.
-    pub(super) uniforms: Vec<(u32, u32, u64, u64, vk::DescriptorType)>,
+    /// Buffer bindings: SA and depth uniforms, memory
+    /// windows uniform or storage as the linked module
+    /// declared them.
+    pub(super) uniforms: Vec<Binding>,
     /// `(binding in set 2, texture index, sampler)` sampled images;
     /// the sampler binding follows each image binding.
     pub(super) textures: Vec<(u32, usize, vk::Sampler)>,

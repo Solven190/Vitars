@@ -249,9 +249,13 @@ impl GxmSceneRenderer {
                     offset
                 }
             };
-            uniforms.push((set, 0, offset, len as u64,
-                vk::DescriptorType::UNIFORM_BUFFER,
-            ));
+            uniforms.push(Binding {
+                set,
+                binding: 0,
+                offset,
+                range: len as u64,
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+            });
         }
         for (set, spec, captured) in [
             (0u32, mem_specs[0], &gxp.mem_windows),
@@ -458,17 +462,17 @@ impl GxmSceneRenderer {
                     }
                 }
             }
-            uniforms.push((
+            uniforms.push(Binding {
                 set,
-                1,
+                binding: 1,
                 offset,
-                window_plan.len as u64,
-                if storage {
+                range: window_plan.len as u64,
+                ty: if storage {
                     vk::DescriptorType::STORAGE_BUFFER
                 } else {
                     vk::DescriptorType::UNIFORM_BUFFER
                 },
-            ));
+            });
         }
         // The depth block's head is the draw state's,
         // cached with it; the texture biases are this
@@ -514,8 +518,13 @@ impl GxmSceneRenderer {
                 offset
             }
         };
-        uniforms.push((3, 0, depth_block_offset, 28 * 4,
-            vk::DescriptorType::UNIFORM_BUFFER));
+        uniforms.push(Binding {
+            set: 3,
+            binding: 0,
+            offset: depth_block_offset,
+            range: 28 * 4,
+            ty: vk::DescriptorType::UNIFORM_BUFFER,
+        });
 
         // Textures, in linked sampler order: fragment pairs
         // first, vertex pairs after them in set 2, as the

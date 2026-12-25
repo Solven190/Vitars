@@ -233,14 +233,18 @@ pub(super) fn write_scene_sets(
     );
     let mut buffer_at = 0usize;
     for (group, sets) in set_plan.groups.iter().zip(group_sets) {
-        for (set, binding, _, _, ty) in &group.bindings {
+        for binding in &group.bindings {
             // Group sets are 0, 1 and 3 in that order.
-            let slot = if *set == 3 { 2 } else { *set as usize };
+            let slot = if binding.set == 3 {
+                2
+            } else {
+                binding.set as usize
+            };
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_set(sets[slot])
-                    .dst_binding(*binding)
-                    .descriptor_type(*ty)
+                    .dst_binding(binding.binding)
+                    .descriptor_type(binding.ty)
                     .buffer_info(std::slice::from_ref(&buffer_infos[buffer_at])),
             );
             buffer_at += 1;

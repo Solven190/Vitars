@@ -29,7 +29,7 @@ pub(super) struct DrawBinding<'a> {
     /// Fragment and vertex sampler counts: set 2's layout
     /// stage split, which deduplication must respect.
     pub(super) samplers: (usize, usize),
-    pub(super) uniforms: &'a [(u32, u32, u64, u64, vk::DescriptorType)],
+    pub(super) uniforms: &'a [Binding],
     pub(super) textures: &'a [(u32, usize, vk::Sampler)],
     pub(super) needs_dest: bool,
 }
@@ -40,8 +40,8 @@ pub(super) struct DrawBinding<'a> {
 pub(super) struct SetGroup {
     pub(super) pipeline: usize,
     pub(super) needs_dest: bool,
-    /// `(set, binding, descriptor offset, range, type)` in
-    /// dynamic-offset order: set, then binding.
+    /// Bindings in dynamic-offset order: set, then
+    /// binding.
     pub(super) bindings: Vec<Binding>,
 }
 
@@ -208,7 +208,7 @@ pub(super) fn plan_scene_sets(
                 held.extend(
                     bindings
                         .iter()
-                        .map(|&(set, binding, _, range, ty)| (set, binding, 0, range, ty)),
+                        .map(|binding| Binding { offset: 0, ..*binding }),
                 );
                 candidates.push(SetGroup {
                     pipeline: draw.pipeline,
@@ -234,7 +234,7 @@ pub(super) fn plan_scene_sets(
         state.draws += 1;
         state.fallback |= !(draw.dynamic && draw.uniforms.len() <= 5);
         for (held, new) in candidates[slot].bindings.iter_mut().zip(bindings) {
-            held.3 = held.3.max(new.3);
+            held.range = held.range.max(new.range);
         }
         draw_group.push(slot);
     }
@@ -278,8 +278,8 @@ pub(super) fn plan_scene_sets(
             }
             draw_group[index] = candidate_state[candidate].slot;
             let mut dynamic = [0u32; 5];
-            for (slot, &(_, _, offset, _, _)) in dynamic.iter_mut().zip(bindings) {
-                *slot = offset as u32;
+            for (slot, binding) in dynamic.iter_mut().zip(bindings) {
+                *slot = binding.offset as u32;
             }
             offsets.push((dynamic, *count));
         }
@@ -307,8 +307,8 @@ pub(super) fn plan_scene_sets(
     let mut descriptors = [0u32; 7];
     let mut writes = 0u32;
     for group in &groups {
-        for &(_, _, _, _, ty) in &group.bindings {
-            descriptors[pool_slot(ty)] += 1;
+        for binding in &group.bindings {
+            descriptors[pool_slot(binding.ty)] += 1;
             writes += 1;
         }
         if group.needs_dest {
@@ -344,7 +344,7 @@ mod tests {
     fn draw<'a>(
         pipeline: usize,
         dynamic: bool,
-        uniforms: &'a [(u32, u32, u64, u64, vk::DescriptorType)],
+        uniforms: &'a [Binding],
         textures: &'a [(u32, usize, vk::Sampler)],
     ) -> DrawBinding<'a> {
         DrawBinding {
@@ -357,6 +357,22 @@ mod tests {
         }
     }
 
+    fn binding(
+        set: u32,
+        binding: u32,
+        offset: u64,
+        range: u64,
+        ty: vk::DescriptorType,
+    ) -> Binding {
+        Binding {
+            set,
+            binding,
+            offset,
+            range,
+            ty,
+        }
+    }
+
     #[test]
     fn shared_groups_offsets_and_counts() {
         // Uniforms arrive SA, SA, window, depth; dynamic
@@ -364,16 +380,16 @@ mod tests {
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
         let storage = vk::DescriptorType::STORAGE_BUFFER;
         let first = [
-            (0, 0, 256, 64, uniform),
-            (1, 0, 512, 32, uniform),
-            (1, 1, 1024, 100, storage),
-            (3, 0, 2048, 112, uniform),
+            binding(0, 0, 256, 64, uniform),
+            binding(1, 0, 512, 32, uniform),
+            binding(1, 1, 1024, 100, storage),
+            binding(3, 0, 2048, 112, uniform),
         ];
         let second = [
-            (0, 0, 4096, 64, uniform),
-            (1, 0, 4352, 32, uniform),
-            (1, 1, 4608, 300, storage),
-            (3, 0, 8192, 112, uniform),
+            binding(0, 0, 4096, 64, uniform),
+            binding(1, 0, 4352, 32, uniform),
+            binding(1, 1, 4608, 300, storage),
+            binding(3, 0, 8192, 112, uniform),
         ];
         let sampler = vk::Sampler::null();
         let textures = [(0, 7, sampler)];
@@ -385,8 +401,8 @@ mod tests {
         let plan = plan_scene_sets(&draws, false, 8200, &mut SetPlanSpares::default());
         assert_eq!(plan.groups.len(), 1);
         // Scene-max window range, descriptor at zero.
-        assert_eq!(plan.groups[0].bindings[2].2, 0);
-        assert_eq!(plan.groups[0].bindings[2].3, 300);
+        assert_eq!(plan.groups[0].bindings[2].offset, 0);
+        assert_eq!(plan.groups[0].bindings[2].range, 300);
         assert_eq!(plan.offsets[0], ([256, 512, 1024, 2048, 0], 4));
         // The last depth block overhangs the arena end.
         assert_eq!(plan.arena_pad, 104);
@@ -405,12 +421,12 @@ mod tests {
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
         let arena = PAD_CAP + 8192;
         let small = [
-            (1, 1, arena - 16, 16, uniform),
-            (3, 0, arena - 128, 112, uniform),
+            binding(1, 1, arena - 16, 16, uniform),
+            binding(3, 0, arena - 128, 112, uniform),
         ];
         let huge = [
-            (1, 1, 512, PAD_CAP + 4096, uniform),
-            (3, 0, 256, 112, uniform),
+            binding(1, 1, 512, PAD_CAP + 4096, uniform),
+            binding(3, 0, 256, 112, uniform),
         ];
         let plan = plan_scene_sets(
             &[draw(1, true, &huge, &[]), draw(1, true, &small, &[])],
@@ -435,7 +451,7 @@ mod tests {
     #[test]
     fn texture_split_and_dest_count() {
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
-        let uniforms = [(3, 0, 0, 112, uniform)];
+        let uniforms = [binding(3, 0, 0, 112, uniform)];
         let sampler = vk::Sampler::null();
         let textures = [(0, 1, sampler), (2, 2, sampler)];
         let mut a = draw(1, true, &uniforms, &textures);
@@ -459,7 +475,7 @@ mod tests {
         // order, and every repeat lands on its first match,
         // as the linear scans left them.
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
-        let uniforms = [(3, 0, 0, 112, uniform)];
+        let uniforms = [binding(3, 0, 0, 112, uniform)];
         let sampler = vk::Sampler::null();
         let a = [(0, 1, sampler)];
         let b = [(0, 2, sampler)];
@@ -487,8 +503,8 @@ mod tests {
         // One pipeline whose draws alternate destination
         // need: two shared groups, not a set a draw.
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
-        let a = [(3, 0, 0, 112, uniform)];
-        let b = [(3, 0, 4096, 112, uniform)];
+        let a = [binding(3, 0, 0, 112, uniform)];
+        let b = [binding(3, 0, 4096, 112, uniform)];
         let mut draws = [
             draw(7, true, &a, &[]),
             draw(7, true, &b, &[]),
@@ -511,7 +527,7 @@ mod tests {
 
         // The same pipeline spelling two binding shapes
         // groups by shape the same way.
-        let wide = [(1, 0, 0, 32, uniform), (3, 0, 256, 112, uniform)];
+        let wide = [binding(1, 0, 0, 32, uniform), binding(3, 0, 256, 112, uniform)];
         let draws = [
             draw(7, true, &a, &[]),
             draw(7, true, &wide, &[]),
@@ -532,15 +548,15 @@ mod tests {
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
         let arena = PAD_CAP + 8192;
         let huge = [
-            (1, 1, 512, PAD_CAP + 4096, uniform),
-            (3, 0, 256, 112, uniform),
+            binding(1, 1, 512, PAD_CAP + 4096, uniform),
+            binding(3, 0, 256, 112, uniform),
         ];
         let small = [
-            (1, 1, arena - 16, 16, uniform),
-            (3, 0, arena - 128, 112, uniform),
+            binding(1, 1, arena - 16, 16, uniform),
+            binding(3, 0, arena - 128, 112, uniform),
         ];
-        let sibling_a = [(3, 0, 4096, 112, uniform)];
-        let sibling_b = [(3, 0, arena - 64, 112, uniform)];
+        let sibling_a = [binding(3, 0, 4096, 112, uniform)];
+        let sibling_b = [binding(3, 0, arena - 64, 112, uniform)];
         let draws = [
             draw(1, true, &huge, &[]),
             draw(2, true, &sibling_a, &[]),
@@ -555,9 +571,9 @@ mod tests {
         // Fallback draws name exact offsets in their sets
         // and bind zero dynamically; the sibling binds its
         // offsets against the shared set at zero.
-        assert_eq!(plan.groups[0].bindings[0].2, 512);
+        assert_eq!(plan.groups[0].bindings[0].offset, 512);
         assert_eq!(plan.offsets[0], ([0; 5], 2));
-        assert_eq!(plan.groups[1].bindings[0].2, 0);
+        assert_eq!(plan.groups[1].bindings[0].offset, 0);
         assert_eq!(plan.offsets[3], ([(arena - 64) as u32, 0, 0, 0, 0], 1));
         assert_eq!(plan.sets, 3 * 3 + 1);
         assert_eq!(plan.descriptors[5], 5);
@@ -569,8 +585,8 @@ mod tests {
         // A pipeline without dynamic layouts splits a set
         // a draw; the dynamic sibling still shares.
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
-        let a = [(3, 0, 0, 112, uniform)];
-        let b = [(3, 0, 4096, 112, uniform)];
+        let a = [binding(3, 0, 0, 112, uniform)];
+        let b = [binding(3, 0, 4096, 112, uniform)];
         let draws = [
             draw(1, false, &a, &[]),
             draw(2, true, &a, &[]),
@@ -596,14 +612,14 @@ mod tests {
     fn bench_plan_mixed_thousand_draws() {
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
         let storage = vk::DescriptorType::STORAGE_BUFFER;
-        let blocks: Vec<[(u32, u32, u64, u64, vk::DescriptorType); 4]> = (0..1000u64)
+        let blocks: Vec<[Binding; 4]> = (0..1000u64)
             .map(|index| {
                 let base = index * 256;
                 [
-                    (0, 0, base, 64, uniform),
-                    (1, 0, base + 64, 32, uniform),
-                    (1, 1, base + 96, 100 + index % 7 * 16, storage),
-                    (3, 0, base + 128, 112, uniform),
+                    binding(0, 0, base, 64, uniform),
+                    binding(1, 0, base + 64, 32, uniform),
+                    binding(1, 1, base + 96, 100 + index % 7 * 16, storage),
+                    binding(3, 0, base + 128, 112, uniform),
                 ]
             })
             .collect();
@@ -653,7 +669,7 @@ mod tests {
         // keep their capacities, so the next scene
         // refills instead of allocating.
         let uniform = vk::DescriptorType::UNIFORM_BUFFER;
-        let uniforms = [(3, 0, 0, 112, uniform)];
+        let uniforms = [binding(3, 0, 0, 112, uniform)];
         let sampler = vk::Sampler::null();
         let textures = [(0, 1, sampler)];
         let draws = [
