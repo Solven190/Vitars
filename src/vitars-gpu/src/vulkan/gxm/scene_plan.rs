@@ -476,31 +476,23 @@ impl GxmSceneRenderer {
         let adopt_depth =
             depth_load_adopts(depth_load.map(|(key, _, _)| key), intent.store);
 
-        // Arena reserve from the draws' uniform estimate,
-        // capped: both SA banks, the depth block, alignment
-        // padding and captured window bytes a draw. Resident
-        // geometry bypasses the arena, so the old
-        // geometry-sized reserve allocated its 256 KB cap a
-        // scene for an arena a tenth that size; geometry
-        // still on the arena path grows it by doubling.
-        let arena_reserve = scene
-            .draws
-            .iter()
-            .filter_map(|draw| draw.gxp.as_ref())
-            .fold(0usize, |total, gxp| {
-                let windows = gxp
-                    .mem_windows
-                    .iter()
-                    .chain(gxp.frag_mem_windows.iter())
-                    .fold(0usize, |sum, window| sum.saturating_add(window.1.len()));
-                total
-                    .saturating_add(gxp.vert_sa.len())
-                    .saturating_add(gxp.frag_sa.len())
-                    .saturating_add(28 * 4)
-                    .saturating_add(4 * uniform_align)
-                    .saturating_add(windows)
-            })
-            ;
+        // The arena reserve estimate and its tests
+        // live in arena, beside the reservations it
+        // sizes.
+        let arena_reserve = arena_reserve_estimate(
+            scene
+                .draws
+                .iter()
+                .filter_map(|draw| draw.gxp.as_ref())
+                .map(|gxp| {
+                    (
+                        gxp.vert_sa.len(),
+                        gxp.frag_sa.len(),
+                        arena_window_bytes(&gxp.mem_windows, &gxp.frag_mem_windows),
+                    )
+                }),
+            uniform_align,
+        );
         // The tail assembly and its derivations live
         // in planned, beside the scene they spell.
         let mut planned = PlannedScene::assemble(

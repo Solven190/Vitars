@@ -115,6 +115,45 @@ pub(super) unsafe fn arena_reserve_filled(
     Ok(offset as u64)
 }
 
+/// Captured window bytes one draw carries, both
+/// stages: what its packed window blocks will place
+/// in the arena, before dedup shares any of them.
+pub(super) fn arena_window_bytes(
+    vert_windows: &[(u32, Arc<[u8]>)],
+    frag_windows: &[(u32, Arc<[u8]>)],
+) -> usize {
+    vert_windows
+        .iter()
+        .chain(frag_windows.iter())
+        .fold(0usize, |sum, window| sum.saturating_add(window.1.len()))
+}
+
+/// Arena reserve from the draws' uniform estimate:
+/// both SA banks, the 28-word depth block, four
+/// alignment paddings and the captured window bytes
+/// a draw, summed saturating over the shader draws
+/// as `(vert_sa, frag_sa, windows)` byte counts.
+/// Resident geometry bypasses the arena, so the old
+/// geometry-sized reserve allocated its 256 KB cap a
+/// scene for an arena a tenth that size; geometry
+/// still on the arena path grows it by doubling. An
+/// estimate short of the placements costs a regrow
+/// mid-plan, never a wrong byte: every placement
+/// reserves exact through [`PlannedScene::arena_reserve`].
+pub(super) fn arena_reserve_estimate(
+    draws: impl IntoIterator<Item = (usize, usize, usize)>,
+    uniform_align: usize,
+) -> usize {
+    draws.into_iter().fold(0usize, |total, (vert_sa, frag_sa, windows)| {
+        total
+            .saturating_add(vert_sa)
+            .saturating_add(frag_sa)
+            .saturating_add(28 * 4)
+            .saturating_add(4 * uniform_align)
+            .saturating_add(windows)
+    })
+}
+
 impl PlannedScene {
     /// Reserve `len` zeroed arena bytes for `family` at
     /// `align`, counting the bytes and the alignment
@@ -229,5 +268,40 @@ mod tests {
         summed += bytes;
         assert_eq!(summed.total(), 40);
         assert_eq!(summed.geometry, 20);
+    }
+
+    #[test]
+    fn window_bytes_sum_both_stages() {
+        let vert = [(0x1000, Arc::from([0u8; 64])), (0x2000, Arc::from([0u8; 32]))];
+        let frag = [(0x3000, Arc::from([0u8; 16]))];
+        assert_eq!(arena_window_bytes(&vert, &frag), 112);
+        assert_eq!(arena_window_bytes(&[], &[]), 0);
+    }
+
+    #[test]
+    fn reserve_estimate_prices_each_draw_whole() {
+        // No shader draws, no reserve: a fixed-function
+        // or empty scene places no uniforms.
+        assert_eq!(arena_reserve_estimate([], 256), 0);
+        // One draw: both banks, the depth block, four
+        // alignment paddings and its window bytes.
+        assert_eq!(
+            arena_reserve_estimate([(128, 64, 112)], 256),
+            128 + 64 + 28 * 4 + 4 * 256 + 112
+        );
+        // Draws sum, each carrying its own depth block
+        // and padding; the alignment the device asks
+        // for prices in exact.
+        assert_eq!(
+            arena_reserve_estimate([(128, 64, 0), (0, 0, 48)], 16),
+            (128 + 64 + 28 * 4 + 4 * 16) + (28 * 4 + 4 * 16 + 48)
+        );
+        // The sum saturates instead of wrapping: a
+        // wrapped estimate would reserve a small arena
+        // and regrow through the whole plan.
+        assert_eq!(
+            arena_reserve_estimate([(usize::MAX, 1, 1)], 256),
+            usize::MAX
+        );
     }
 }
