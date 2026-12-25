@@ -69,28 +69,22 @@ pub(super) fn raw_payload_is_identity(texture: &GxmTexture) -> bool {
 }
 
 /// One refused exact sample, every field of the descriptor
-/// and the target it named, so the log alone says which
+/// and the surface it named, so the log alone says which
 /// condition failed.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn exact_target_refusal(
     prefix: &str,
     texture: &GxmTexture,
-    addr: u32,
-    width: u32,
-    height: u32,
-    stride_px: u32,
-    format: u32,
-    gamma: bool,
+    surface: &TargetSurface,
 ) -> String {
-    let kind = kind_of(addr, width, height, stride_px, format, gamma);
-    let guest_bpp = crate::gpu_state::gxm_color_bytes_per_pixel(format);
+    let kind = surface_kind(surface);
+    let guest_bpp = crate::gpu_state::gxm_color_bytes_per_pixel(surface.format);
     let desc_bpp = descriptor_bytes(texture.base_format);
-    let guest_pitch = guest_bpp.map(|bpp| stride_px.max(width) as u64 * bpp as u64);
+    let guest_pitch = guest_bpp.map(|bpp| surface_pitch_px(surface) as u64 * bpp as u64);
     // A descriptor starting before the target has no span
     // into it; the wrapping subtraction spelled that as a
     // near-2^32 span in the log.
     let span = desc_bpp.and_then(|bpp| {
-        texture.data_addr.checked_sub(addr).map(|offset| {
+        texture.data_addr.checked_sub(surface.addr).map(|offset| {
             offset as u128
                 + texture.height.saturating_sub(1) as u128 * texture.row_bytes as u128
                 + texture.width as u128 * bpp as u128
@@ -179,19 +173,19 @@ pub(super) fn exact_target_refusal(
         texture.key,
         texture.rgba.resident_len(),
         descriptor_supported(texture),
-        addr,
-        width,
-        height,
-        stride_px,
-        format,
-        gamma,
+        surface.addr,
+        surface.width,
+        surface.height,
+        surface.stride_px,
+        surface.format,
+        surface.gamma,
         kind,
         guest_bpp,
         guest_pitch,
-        guest_pitch.map(|pitch| pitch as u128 * height as u128),
+        guest_pitch.map(|pitch| pitch as u128 * surface.height as u128),
         span,
-        encode_supported(kind, format),
-        width as u64 * kind.bytes_per_texel() as u64,
+        encode_supported(kind, surface.format),
+        surface.width as u64 * kind.bytes_per_texel() as u64,
     )
 }
 

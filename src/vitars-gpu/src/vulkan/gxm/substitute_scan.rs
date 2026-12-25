@@ -423,12 +423,7 @@ impl<'a> SubstituteScan<'a> {
                                         exact_target_refusal(
                                             "rendered inexact",
                                             tex,
-                                            surface.addr,
-                                            surface.width,
-                                            surface.height,
-                                            surface.stride_px,
-                                            surface.format,
-                                            surface.gamma,
+                                            &surface,
                                         ),
                                         self.standing
                                             .iter()

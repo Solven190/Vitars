@@ -187,16 +187,7 @@ pub(super) fn substitute_retained(
                                 key.gamma
                             ),
                             || {
-                                exact_target_refusal(
-                                    "retained inexact",
-                                    tex,
-                                    key.addr,
-                                    key.width,
-                                    key.height,
-                                    key.stride_px,
-                                    key.format,
-                                    key.gamma,
-                                )
+                                exact_target_refusal("retained inexact", tex, key)
                             },
                         );
                         return refuse(IneligibleReason::Texture);
