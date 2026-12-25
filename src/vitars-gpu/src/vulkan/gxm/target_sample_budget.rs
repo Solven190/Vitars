@@ -57,3 +57,43 @@ pub(super) unsafe fn filled(bytes: usize, fill: impl FnOnce(&mut [u8])) -> Optio
     unsafe { buffer.set_len(bytes) };
     Some(buffer)
 }
+
+/// The first `bytes` of a reused scratch filled by
+/// `fill` in place, or `None` when growing it cannot
+/// be allocated: the overlay span scratch a resize
+/// zero-filled on its first span and again whenever a
+/// narrow span had truncated it before a wide one,
+/// under bytes the span encode replaces whole. The
+/// scratch keeps its widest length, so a narrow span
+/// leaves the tail for the next wide one and no span
+/// pays a zero pass or a fresh allocation. The length
+/// extends only once `fill` returns, so a panicking
+/// fill leaves the old length standing.
+///
+/// # Safety
+///
+/// `fill` must write every byte of the slice it is
+/// given and read none of it: past the old length the
+/// slice is spare capacity whose bytes are
+/// uninitialised until `fill` writes them, and the
+/// scratch's length then covers them whole.
+pub(super) unsafe fn fill_scratch(
+    scratch: &mut Vec<u8>,
+    bytes: usize,
+    fill: impl FnOnce(&mut [u8]),
+) -> Option<()> {
+    if bytes > scratch.len() {
+        scratch.try_reserve_exact(bytes - scratch.len()).ok()?;
+        // SAFETY: `fill` writes every byte and reads
+        // none, by the contract above; the reservation
+        // sized the capacity for `bytes` whole, and
+        // `MaybeUninit<u8>` and `u8` share a layout, so
+        // the allocation is the slice it fills. The
+        // length extends after, over written bytes.
+        fill(unsafe { std::slice::from_raw_parts_mut(scratch.as_mut_ptr(), bytes) });
+        unsafe { scratch.set_len(bytes) };
+    } else {
+        fill(&mut scratch[..bytes]);
+    }
+    Some(())
+}

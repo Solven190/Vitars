@@ -895,6 +895,50 @@ fn filled_guest_rows_write_every_guest_byte() {
     }
 }
 
+/// The overlay span scratch fills unzeroed across a
+/// narrow span between wide ones: each fill lands
+/// whole over the last, the scratch keeps its widest
+/// length and allocation once grown, and a growth that
+/// cannot be allocated refuses without filling, as the
+/// guest rows' filled buffer refuses. The encode that
+/// fills it in the paint writes every byte whole, as
+/// the sentinel oracle above spells it.
+#[test]
+fn overlay_span_scratch_fills_unzeroed_across_spans() {
+    let mut scratch: Vec<u8> = Vec::new();
+    let mut grown: *const u8 = std::ptr::null();
+    for (seed, bytes) in [(11u8, 720 * 4), (23, 64 * 4), (37, 720 * 4), (41, 4)] {
+        // SAFETY: the fill writes every byte it is
+        // given and reads none of it.
+        unsafe {
+            fill_scratch(&mut scratch, bytes, |out| {
+                for (at, byte) in out.iter_mut().enumerate() {
+                    *byte = seed.wrapping_add((at as u8).wrapping_mul(37));
+                }
+            })
+        }
+        .expect("scratch fills");
+        assert_eq!(scratch.len(), 720 * 4, "widest span kept");
+        for (at, byte) in scratch[..bytes].iter().enumerate() {
+            assert_eq!(
+                *byte,
+                seed.wrapping_add((at as u8).wrapping_mul(37)),
+                "span seed {seed} byte {at}"
+            );
+        }
+        if grown.is_null() {
+            grown = scratch.as_ptr();
+        }
+        assert_eq!(scratch.as_ptr(), grown, "one allocation reused");
+    }
+    // SAFETY: the fill never runs on a refused growth.
+    let refused = unsafe {
+        fill_scratch(&mut scratch, usize::MAX, |_| panic!("not filled"))
+    };
+    assert!(refused.is_none());
+    assert_eq!(scratch.len(), 720 * 4);
+}
+
 /// The whole-surface reconstruction split at its two
 /// passes: the float surface's encode to guest rows and
 /// the descriptor's decode of those rows, the measured

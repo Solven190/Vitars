@@ -8,7 +8,7 @@ use vitars_platform::gpu::GxmTexture;
 
 use super::overlay_cover::*;
 use super::target_encode::{encode_guest_rows, encode_guest_texels, encode_is_identity};
-use super::target_sample_budget::zeroed;
+use super::target_sample_budget::{fill_scratch, zeroed};
 use super::target_spelling::TargetSurface;
 
 /// The descriptor's tight guest rows reconstructed from
@@ -115,15 +115,31 @@ pub(super) fn paint_guest_rows(
                     let first = src / geometry.guest_bpp;
                     let last = (src + len - 1) / geometry.guest_bpp;
                     let texels = last - first + 1;
-                    scratch.resize(texels * geometry.guest_bpp, 0);
                     let seam = geometry.kind.bytes_per_texel();
-                    encode_guest_texels(
-                        geometry.kind,
-                        surface.format,
-                        geometry.guest_bpp,
-                        &readback[first * seam..(last + 1) * seam],
-                        &mut scratch,
-                    );
+                    // The geometry judgement admitted only
+                    // a supported spelling, the readback
+                    // judgement above sized it whole, and
+                    // the span names whole texels of it:
+                    // the encode writes every scratch byte
+                    // and reads none, so the scratch fills
+                    // unzeroed and keeps its widest span.
+                    // SAFETY: that whole-chunk write, as
+                    // the filled guest rows spell it.
+                    unsafe {
+                        fill_scratch(
+                            &mut scratch,
+                            texels.checked_mul(geometry.guest_bpp)?,
+                            |out| {
+                                encode_guest_texels(
+                                    geometry.kind,
+                                    surface.format,
+                                    geometry.guest_bpp,
+                                    &readback[first * seam..(last + 1) * seam],
+                                    out,
+                                );
+                            },
+                        )?;
+                    }
                     let at = src - first * geometry.guest_bpp;
                     guest_rows[dst..dst + len]
                         .copy_from_slice(&scratch[at..at + len]);
