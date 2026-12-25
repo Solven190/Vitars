@@ -107,8 +107,7 @@ impl SetPlanSpares {
             ..
         } = plan;
         for group in &mut groups {
-            let mut bindings = std::mem::take(&mut group.bindings);
-            bindings.clear();
+            let bindings = take_cleared(&mut group.bindings);
             self.binding_pool.push(bindings);
         }
         recycle(&mut self.groups, groups);
@@ -149,12 +148,9 @@ pub(super) fn plan_scene_sets(
     // a hash of exactly those fields, representatives in
     // insertion order, so the first exact match is the one
     // the linear scan found and a collision only compares.
-    let mut texture_sets = std::mem::take(&mut spares.texture_sets);
-    texture_sets.clear();
-    let mut texture_buckets = std::mem::take(&mut spares.texture_buckets);
-    texture_buckets.clear();
-    let mut draw_texture_set = std::mem::take(&mut spares.draw_texture_set);
-    draw_texture_set.clear();
+    let mut texture_sets = take_cleared(&mut spares.texture_sets);
+    let mut texture_buckets = take_cleared_map(&mut spares.texture_buckets);
+    let mut draw_texture_set = take_cleared(&mut spares.draw_texture_set);
     draw_texture_set.reserve(draws.len());
     for (index, draw) in draws.iter().enumerate() {
         let hash = texture_set_hash(draw);
@@ -187,8 +183,7 @@ pub(super) fn plan_scene_sets(
     // Each draw's bindings in dynamic-offset order, once:
     // the shared grouping, the pad, the offsets and the
     // fallback all read the same ordering.
-    let mut ordered_draws = std::mem::take(&mut spares.ordered);
-    ordered_draws.clear();
+    let mut ordered_draws = take_cleared(&mut spares.ordered);
     ordered_draws.extend(draws.iter().map(ordered));
 
     // Candidate groups by pipeline, destination need and
@@ -197,17 +192,12 @@ pub(super) fn plan_scene_sets(
     // A group shares its sets where every draw's layouts
     // are dynamic and its pad fits the cap; a group that
     // fails either splits a set a draw, alone.
-    let mut candidates = std::mem::take(&mut spares.candidates);
-    candidates.clear();
-    let mut candidate_state = std::mem::take(&mut spares.candidate_state);
-    candidate_state.clear();
-    let mut groups = std::mem::take(&mut spares.groups);
-    groups.clear();
-    let mut draw_group = std::mem::take(&mut spares.draw_group);
-    draw_group.clear();
+    let mut candidates = take_cleared(&mut spares.candidates);
+    let mut candidate_state = take_cleared(&mut spares.candidate_state);
+    let mut groups = take_cleared(&mut spares.groups);
+    let mut draw_group = take_cleared(&mut spares.draw_group);
     draw_group.reserve(draws.len());
-    let mut group_index = std::mem::take(&mut spares.group_index);
-    group_index.clear();
+    let mut group_index = take_cleared_map(&mut spares.group_index);
     for (draw, (bindings, count)) in draws.iter().zip(&ordered_draws) {
         let bindings = &bindings[..*count];
         let key = group_key(draw, bindings);
@@ -248,8 +238,7 @@ pub(super) fn plan_scene_sets(
         }
         draw_group.push(slot);
     }
-    group_index.clear();
-    spares.group_index = group_index;
+    recycle_map(&mut spares.group_index, group_index);
     let (arena_pad, fallback_groups, fallback_draws) = judge_group_pads(
         &ordered_draws,
         &draw_group,
@@ -262,8 +251,7 @@ pub(super) fn plan_scene_sets(
     // a fallen group a set a draw naming exact offsets
     // and binding zero dynamically. An all-sharing scene
     // and an all-fallback scene plan exactly as before.
-    let mut offsets = std::mem::take(&mut spares.offsets);
-    offsets.clear();
+    let mut offsets = take_cleared(&mut spares.offsets);
     offsets.reserve(draws.len());
     for (index, (draw, (bindings, count))) in draws.iter().zip(&ordered_draws).enumerate() {
         let bindings = &bindings[..*count];
@@ -300,25 +288,21 @@ pub(super) fn plan_scene_sets(
     // binding list pools, a sharing group's moved whole
     // into the plan and returns with it.
     for candidate in &mut candidates {
-        let mut bindings = std::mem::take(&mut candidate.bindings);
+        let bindings = take_cleared(&mut candidate.bindings);
         if bindings.capacity() > 0 {
-            bindings.clear();
             spares.binding_pool.push(bindings);
         }
     }
-    candidates.clear();
-    spares.candidates = candidates;
-    candidate_state.clear();
-    spares.candidate_state = candidate_state;
+    recycle(&mut spares.candidates, candidates);
+    recycle(&mut spares.candidate_state, candidate_state);
     // Planning maps and the ordered list return cleared
     // with their capacities; bucket lists pool.
     for (_, mut bucket) in texture_buckets.drain() {
         bucket.clear();
         spares.bucket_pool.push(bucket);
     }
-    spares.texture_buckets = texture_buckets;
-    ordered_draws.clear();
-    spares.ordered = ordered_draws;
+    recycle_map(&mut spares.texture_buckets, texture_buckets);
+    recycle(&mut spares.ordered, ordered_draws);
 
     let mut descriptors = [0u32; 7];
     let mut writes = 0u32;

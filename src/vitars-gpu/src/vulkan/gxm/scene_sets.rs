@@ -53,8 +53,7 @@ impl GxmSceneRenderer {
                 )
         })
         .count();
-    let mut layouts = std::mem::take(&mut spares.layouts);
-    layouts.clear();
+    let mut layouts = take_cleared(&mut spares.layouts);
     layouts.reserve(set_plan.sets as usize + convert_count + 1);
     for group in &set_plan.groups {
         let held = &self.state.pipelines[group.pipeline].layouts;
@@ -165,19 +164,16 @@ impl GxmSceneRenderer {
         res.held_epoch = self.state.layout_epoch;
         allocated
     };
-    let mut group_sets = std::mem::take(&mut spares.group_sets);
-    group_sets.clear();
+    let mut group_sets = take_cleared(&mut spares.group_sets);
     group_sets.extend(
         sets.chunks_exact(3)
             .take(set_plan.groups.len())
             .map(|sets| [sets[0], sets[1], sets[2]]),
     );
-    let mut texture_sets = std::mem::take(&mut spares.texture_sets);
-    texture_sets.clear();
+    let mut texture_sets = take_cleared(&mut spares.texture_sets);
     texture_sets
         .extend_from_slice(&sets[set_plan.groups.len() * 3..set_plan.sets as usize]);
-    let mut draw_sets = std::mem::take(&mut spares.draw_sets);
-    draw_sets.clear();
+    let mut draw_sets = take_cleared(&mut spares.draw_sets);
     draw_sets.extend(planned.draws.iter().enumerate().map(|(index, _)| {
         let group = group_sets[set_plan.draw_group[index]];
         [

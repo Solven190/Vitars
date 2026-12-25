@@ -483,6 +483,43 @@ mod tests {
     }
 
     #[test]
+    fn take_cleared_empties_the_slot_keeping_the_allocation() {
+        // A refill takes its spare cleared in the same
+        // allocation and leaves the slot empty, for
+        // lists and maps alike, whatever the spare
+        // still held.
+        let mut spare: Vec<u8> = Vec::with_capacity(64);
+        spare.extend_from_slice(&[1, 2, 3]);
+        let spare_ptr = spare.as_ptr();
+        let list = take_cleared(&mut spare);
+        assert!(list.is_empty());
+        assert_eq!(list.as_ptr(), spare_ptr);
+        assert!(spare.is_empty() && spare.capacity() == 0);
+        let mut spare: HashMap<u32, u32> = HashMap::with_capacity(64);
+        spare.insert(1, 2);
+        let spare_cap = spare.capacity();
+        let map = take_cleared_map(&mut spare);
+        assert!(map.is_empty());
+        assert_eq!(map.capacity(), spare_cap);
+        assert!(spare.is_empty() && spare.capacity() == 0);
+        // The dedup slot spells the same discipline:
+        // taken whole, returned cleared in its own
+        // allocations for the next scene.
+        let mut spares = PlanSpares::default();
+        let mut dedup = spares.take_dedup();
+        dedup.identity.insert((1, 2, 3, 4, 5, 6), 0);
+        let identity_cap = dedup.identity.capacity();
+        spares.return_dedup(dedup);
+        assert!(spares.dedup.identity.is_empty());
+        assert_eq!(spares.dedup.identity.capacity(), identity_cap);
+        let dedup = spares.take_dedup();
+        assert!(dedup.identity.is_empty());
+        assert_eq!(dedup.identity.capacity(), identity_cap);
+        assert!(spares.dedup.identity.is_empty());
+        assert_eq!(spares.dedup.identity.capacity(), 0);
+    }
+
+    #[test]
     fn absorb_scene_recycles_the_scene_buffers_cleared() {
         // A submitted scene must hand its arena, staging,
         // draw, texture and geometry buffers back as

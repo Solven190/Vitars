@@ -226,8 +226,7 @@ impl VertexCache {
         if buffer.is_some() || entry.gpu_failed {
             // Settled resident state: no promotion lookup
             // follows, so the layout recycles.
-            let mut layout = std::mem::take(&mut key.layout);
-            layout.clear();
+            let layout = take_cleared(&mut key.layout);
             (Some((packed, None, buffer, entry.gpu_failed)), layout)
         } else {
             // Promotable: the key stays whole for the

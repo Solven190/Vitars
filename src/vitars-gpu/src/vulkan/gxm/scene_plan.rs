@@ -517,7 +517,7 @@ impl GxmSceneRenderer {
         );
         // Texture images deduplicated by content identity plus every
         // property that changes the image; sampler state is separate.
-        let mut dedup = std::mem::take(&mut self.state.spares.dedup);
+        let mut dedup = self.state.spares.take_dedup();
         let direct_index = direct_bind_index(direct);
         // The Settings anisotropy cap, read once a scene
         // instead of once a sampler: the knob cannot move
@@ -598,8 +598,7 @@ impl GxmSceneRenderer {
         // tests live in clip_verdict, beside the verdict it patches
         // in.
         self.state.clip.patch_planned(scene, &mut planned);
-        dedup.clear();
-        self.state.spares.dedup = dedup;
+        self.state.spares.return_dedup(dedup);
         Ok(planned)
     }
 }

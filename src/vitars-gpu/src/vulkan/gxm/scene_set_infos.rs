@@ -48,8 +48,7 @@ impl GxmSceneRenderer {
         res: &mut SceneResources,
         spares: &mut SubmitSpares,
     ) -> Result<SceneSetInfos, VulkanError> {
-        let mut convert_sets = std::mem::take(&mut spares.convert_sets);
-        convert_sets.clear();
+        let mut convert_sets = take_cleared(&mut spares.convert_sets);
         convert_sets.reserve(planned.textures.len());
         let infos_started = std::time::Instant::now();
         // Infos first, whole, so the writes below can borrow
@@ -66,11 +65,9 @@ impl GxmSceneRenderer {
             .iter()
             .map(|&rep| planned.draws[rep].textures.len())
             .sum();
-        let mut buffer_infos = std::mem::take(&mut spares.buffer_infos);
-        buffer_infos.clear();
+        let mut buffer_infos = take_cleared(&mut spares.buffer_infos);
         buffer_infos.reserve(uniform_count);
-        let mut image_infos = std::mem::take(&mut spares.image_infos);
-        image_infos.clear();
+        let mut image_infos = take_cleared(&mut spares.image_infos);
         image_infos.reserve(bound_count);
         for group in &set_plan.groups {
             for (_, _, offset, range, _) in &group.bindings {
@@ -109,14 +106,11 @@ impl GxmSceneRenderer {
         // with `planned.textures`; their infos join the batch.
         // A depth conversion binds two source views, a
         // colour conversion one.
-        let mut convert_infos = std::mem::take(&mut spares.convert_infos);
-        convert_infos.clear();
+        let mut convert_infos = take_cleared(&mut spares.convert_infos);
         convert_infos.reserve(convert_count * 2);
-        let mut convert_writes = std::mem::take(&mut spares.convert_writes);
-        convert_writes.clear();
+        let mut convert_writes = take_cleared(&mut spares.convert_writes);
         convert_writes.reserve(convert_count * 2);
-        let mut decode_writes = std::mem::take(&mut spares.decode_writes);
-        decode_writes.clear();
+        let mut decode_writes = take_cleared(&mut spares.decode_writes);
         let mut next_set = set_plan.sets as usize;
         for (index, texture) in planned.textures.iter().enumerate() {
             if let Some(
@@ -241,11 +235,9 @@ impl GxmSceneRenderer {
         // the scratch and the group's arena entries as
         // storage, the plane aspects it loads as sampled
         // images through views this scene alone holds.
-        let mut patch_sets = std::mem::take(&mut spares.patch_sets);
-        patch_sets.clear();
+        let mut patch_sets = take_cleared(&mut spares.patch_sets);
         patch_sets.reserve(planned.textures.len());
-        let mut patch_writes = std::mem::take(&mut spares.patch_writes);
-        patch_writes.clear();
+        let mut patch_writes = take_cleared(&mut spares.patch_writes);
         for texture in &planned.textures {
             let mut held = Vec::new();
             if let Some(ColourSamplePlan::Byte { patch, .. }) = &texture.colour_sample {
@@ -316,11 +308,9 @@ impl GxmSceneRenderer {
         // the encode reads raw halves. Their writes ride
         // the patch write list, the same two descriptor
         // shapes.
-        let mut encode_sets = std::mem::take(&mut spares.encode_sets);
-        encode_sets.clear();
+        let mut encode_sets = take_cleared(&mut spares.encode_sets);
         encode_sets.reserve(planned.textures.len());
-        let mut seed_encode_sets = std::mem::take(&mut spares.seed_encode_sets);
-        seed_encode_sets.clear();
+        let mut seed_encode_sets = take_cleared(&mut spares.seed_encode_sets);
         // One encode set's two writes, spelled once for
         // a texture's parts and the seed decode's alike.
         let mut write_encode_set =

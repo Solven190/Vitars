@@ -57,6 +57,26 @@ pub(super) fn recycle<T>(spare: &mut Vec<T>, mut list: Vec<T>) {
     }
 }
 
+/// Take `spare`'s list out cleared for refill,
+/// leaving the slot empty: the take half of the
+/// spare discipline [`recycle`] returns under, so
+/// a refill never spells take and clear apart.
+pub(super) fn take_cleared<T>(spare: &mut Vec<T>) -> Vec<T> {
+    let mut list = std::mem::take(spare);
+    list.clear();
+    list
+}
+
+/// Take `spare`'s map out cleared for refill, as
+/// [`take_cleared`] does for lists.
+pub(super) fn take_cleared_map<K, V, S: Default>(
+    spare: &mut HashMap<K, V, S>,
+) -> HashMap<K, V, S> {
+    let mut map = std::mem::take(spare);
+    map.clear();
+    map
+}
+
 /// Clear `map` into `spare`, keeping the larger
 /// allocation, as [`recycle`] does for lists.
 pub(super) fn recycle_map<K, V, S>(
@@ -70,6 +90,23 @@ pub(super) fn recycle_map<K, V, S>(
 }
 
 impl PlanSpares {
+    /// Take the scene texture dedup indexes out for
+    /// one scene's planning, leaving the slot empty.
+    /// The slot stands cleared by [`Self::return_dedup`]
+    /// or default after a refused scene dropped its
+    /// indexes, so the take spells no clear of its own.
+    pub(super) fn take_dedup(&mut self) -> TextureDedup {
+        std::mem::take(&mut self.dedup)
+    }
+
+    /// Return a planned scene's dedup indexes cleared
+    /// into their empty slot, keeping the map
+    /// allocations for the next scene.
+    pub(super) fn return_dedup(&mut self, mut dedup: TextureDedup) {
+        dedup.clear();
+        self.dedup = dedup;
+    }
+
     /// Take back a key the pipeline cache did not keep,
     /// cleared for the next draw.
     pub(super) fn absorb_key(&mut self, key: PipelineKey) {

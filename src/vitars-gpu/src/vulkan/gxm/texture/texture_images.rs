@@ -17,8 +17,7 @@ impl GxmSceneRenderer {
         // in `res.textures` is sRGB or cube, the
         // framebuffer names the layer-0 view the
         // conversion writes through.
-        let mut attach_views = std::mem::take(&mut spares.attach_views);
-        attach_views.clear();
+        let mut attach_views = take_cleared(&mut spares.attach_views);
         attach_views.reserve(planned.textures.len());
         res.textures.reserve(planned.textures.len());
         res.cached_textures.reserve(planned.textures.len());
