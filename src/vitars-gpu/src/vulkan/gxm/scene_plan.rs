@@ -55,9 +55,7 @@ impl GxmSceneRenderer {
         // judged at the points below so refusal
         // precedence never moves. The gate's facts and
         // their tests live in scene_gates.
-        let scene_limits = SceneLimitsGate {
-            extent_cap: vitars_platform::gpu::MAX_SURFACE_EXTENT,
-        };
+        let scene_limits = SceneLimitsGate::standing();
         if scene_limits.extent_refuses(target.width, target.height) {
             return refuse(IneligibleReason::ResourceLimit);
         }
@@ -75,14 +73,14 @@ impl GxmSceneRenderer {
         let skipped =
             |draw: &GxmDraw| !draw_rasterises_in(draw, target.width, target.height);
         let draws_anything = !scene.draws.iter().all(&skipped);
+        // The colour kind, derived once for every gate
+        // and attachment below that names it.
+        let colour = ColourKind::of(target);
         // The attachments' sample count, or the refusal
-        // that decides it. The gate's facts and their
+        // that decides it. The gate's assembly and its
         // tests live in scene_gates.
-        let sample_count_gate = SampleCountGate {
-            draws_anything,
-            depth_only: depth_only.is_some(),
-            raw_colour: ColourKind::of(target) == ColourKind::Raw64,
-        };
+        let sample_count_gate =
+            SampleCountGate::assemble(draws_anything, depth_only.is_some(), colour);
         let samples = match sample_count_gate.verdict(diagnostic_knob_set, || {
             target_sample_count(
                 target.multisample,
@@ -143,20 +141,10 @@ impl GxmSceneRenderer {
         // The colour attachment and its resolve, at the
         // guest's count: the format's own sample counts and
         // the framebuffer limits must both carry it. The
-        // gate's facts and their tests live in scene_gates.
-        let framebuffer_gate = MsaaFramebufferGate {
-            samples,
-            sample_flag: sample_flags(samples),
-            framebuffer_colour: limits.framebuffer_color_sample_counts,
-            framebuffer_depth: limits.framebuffer_depth_sample_counts,
-            framebuffer_stencil: limits.framebuffer_stencil_sample_counts,
-            has_stencil: has_stencil(depth_format),
-        };
+        // gate's assembly and its tests live in scene_gates.
+        let framebuffer_gate = MsaaFramebufferGate::assemble(samples, limits, depth_format);
         if framebuffer_gate.refuses(|| {
-            device.image_sample_counts(
-                ColourKind::of(target).format(),
-                vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            )
+            device.image_sample_counts(colour.format(), vk::ImageUsageFlags::COLOR_ATTACHMENT)
         }) {
             return refuse(IneligibleReason::TargetMsaa);
         }
@@ -164,7 +152,6 @@ impl GxmSceneRenderer {
         // take the seeding copy when composing - and the sampled
         // formats below must sample; checked per format where used,
         // this one up front.
-        let colour = ColourKind::of(target);
         let colour_features = device.format_features(colour.format());
         // A self window converts out of the attachment, so
         // the attachment format must sample; the gate's

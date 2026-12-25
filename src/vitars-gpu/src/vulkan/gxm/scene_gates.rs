@@ -24,6 +24,8 @@
 
 use ash::vk;
 
+use super::{ColourKind, has_stencil, sample_flags};
+
 /// The depth attachment no reader touches: no stencil
 /// plane (which already covers a named stencil surface,
 /// a hand-off and a later sample), no load, store or
@@ -403,6 +405,25 @@ pub(super) struct MsaaFramebufferGate {
 }
 
 impl MsaaFramebufferGate {
+    /// The gate for one scene's count: the count's
+    /// own flag, each framebuffer limit in the slot
+    /// its attachment reads, and whether the depth
+    /// format carries a stencil plane to carry.
+    pub(super) fn assemble(
+        samples: u32,
+        limits: vk::PhysicalDeviceLimits,
+        depth_format: vk::Format,
+    ) -> Self {
+        Self {
+            samples,
+            sample_flag: sample_flags(samples),
+            framebuffer_colour: limits.framebuffer_color_sample_counts,
+            framebuffer_depth: limits.framebuffer_depth_sample_counts,
+            framebuffer_stencil: limits.framebuffer_stencil_sample_counts,
+            has_stencil: has_stencil(depth_format),
+        }
+    }
+
     /// `colour_counts` answers the sample counts the
     /// device attaches the colour format at, or `None`
     /// where it cannot attach it at all; it runs only
@@ -457,6 +478,18 @@ pub(super) struct SampleCountGate {
 }
 
 impl SampleCountGate {
+    /// The gate for one scene: whether it draws,
+    /// whether it is depth-only, and the colour kind
+    /// the planner derived once, whose raw spelling
+    /// alone keeps the scene single-sample.
+    pub(super) fn assemble(draws_anything: bool, depth_only: bool, colour: ColourKind) -> Self {
+        Self {
+            draws_anything,
+            depth_only,
+            raw_colour: colour == ColourKind::Raw64,
+        }
+    }
+
     /// `diagnostic` answers whether a diagnostic knob
     /// is set and `guest_count` the count the guest
     /// mode and setting decide, or `None` where that
@@ -503,6 +536,15 @@ pub(super) struct SceneLimitsGate {
 }
 
 impl SceneLimitsGate {
+    /// The standing limits every scene plans under:
+    /// the surface extent cap the guest surfaces
+    /// themselves spell.
+    pub(super) fn standing() -> Self {
+        Self {
+            extent_cap: vitars_platform::gpu::MAX_SURFACE_EXTENT,
+        }
+    }
+
     /// The raster extent itself: an empty axis spells
     /// no surface, and either axis past the cap
     /// refuses whole.
@@ -1221,5 +1263,47 @@ mod tests {
         assert!(!gate().descriptor_sets_refuse(8));
         assert!(gate().descriptor_sets_refuse(3));
         assert!(gate().descriptor_sets_refuse(0));
+    }
+
+    #[test]
+    fn head_gate_assembly_spells_every_derivation() {
+        use vk::SampleCountFlags as S;
+        // The standing cap is the surface cap: at it
+        // a scene serves, one past it refuses.
+        let cap = vitars_platform::gpu::MAX_SURFACE_EXTENT;
+        assert!(!SceneLimitsGate::standing().extent_refuses(cap, cap));
+        assert!(SceneLimitsGate::standing().extent_refuses(cap + 1, cap));
+        // Only the raw colour kind spells the
+        // single-sample fact; every other kind takes
+        // the guest count the setting decides.
+        assert_eq!(
+            SampleCountGate::assemble(true, false, ColourKind::Raw64)
+                .verdict(|| false, || panic!("guest count reached")),
+            SampleCount::Samples(1)
+        );
+        for colour in [ColourKind::Unorm8, ColourKind::Srgb8, ColourKind::Float16] {
+            assert_eq!(
+                SampleCountGate::assemble(true, false, colour).verdict(|| false, || Some(4)),
+                SampleCount::Samples(4),
+                "{colour:?}"
+            );
+        }
+        // Each framebuffer limit lands in its own
+        // slot, the count spells its own flag, and
+        // only a stencil format names a stencil plane.
+        let mut limits = vk::PhysicalDeviceLimits::default();
+        limits.framebuffer_color_sample_counts = S::TYPE_2;
+        limits.framebuffer_depth_sample_counts = S::TYPE_4;
+        limits.framebuffer_stencil_sample_counts = S::TYPE_1 | S::TYPE_4;
+        let gate = MsaaFramebufferGate::assemble(4, limits, vk::Format::D24_UNORM_S8_UINT);
+        assert_eq!(gate.samples, 4);
+        assert_eq!(gate.sample_flag, S::TYPE_4);
+        assert_eq!(gate.framebuffer_colour, S::TYPE_2);
+        assert_eq!(gate.framebuffer_depth, S::TYPE_4);
+        assert_eq!(gate.framebuffer_stencil, S::TYPE_1 | S::TYPE_4);
+        assert!(gate.has_stencil);
+        let gate = MsaaFramebufferGate::assemble(2, limits, vk::Format::D32_SFLOAT);
+        assert_eq!(gate.sample_flag, S::TYPE_2);
+        assert!(!gate.has_stencil);
     }
 }
