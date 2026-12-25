@@ -477,6 +477,7 @@ mod depth_readback;
 mod depth_store;
 mod descriptor_sets;
 mod dest_input;
+mod direct_return_record;
 mod driver_cache;
 mod draw_plan;
 mod draw_record;
@@ -540,6 +541,7 @@ use chain_pending::*;
 use chain_shape::*;
 use convert_bind::*;
 use depth_load_record::*;
+use direct_return_record::*;
 use pass_shape::*;
 use chain_substitute::*;
 use colour_convert::{
