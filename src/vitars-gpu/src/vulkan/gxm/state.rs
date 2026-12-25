@@ -1234,10 +1234,15 @@ mod tests {
         direct.canonicalize();
         assert!(saturate == direct);
         assert_eq!(saturate.index_hash(), direct.index_hash());
-        // A plain target keeps saturate in both equations.
+        // A plain target keeps saturate in the colour
+        // equation, where it scales by the saturate term,
+        // and respells it one in the alpha equation, whose
+        // saturate component is one: the two alpha
+        // spellings are one canonical key, not two
+        // pipelines.
         let mut plain = pipeline_key();
-        plain.blend_state = [15, 1, 1, 10, 0, 10, 0];
+        plain.blend_state = [15, 1, 1, 10, 0, 10, 11];
         plain.canonicalize();
-        assert_eq!(plain.blend_state, [15, 1, 1, 10, 0, 10, 0]);
+        assert_eq!(plain.blend_state, [15, 1, 1, 10, 0, 1, 1]);
     }
 }

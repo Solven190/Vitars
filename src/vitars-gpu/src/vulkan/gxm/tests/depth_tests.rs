@@ -1144,6 +1144,9 @@ fn guest_state_tables_map_exactly() {
     );
     assert_eq!(blend_factor(11, false), None);
     assert_eq!(blend_factor(11, true), Some(vk::BlendFactor::ONE));
+    // Factor 10's alpha component is one too, so the alpha
+    // equation spells it one exact, as factor 11 there.
+    assert_eq!(blend_factor(10, true), Some(vk::BlendFactor::ONE));
     assert_eq!(
         blend_component(0, 11, 11, false),
         Some((

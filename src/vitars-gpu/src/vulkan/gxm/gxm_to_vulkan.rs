@@ -79,10 +79,10 @@ pub(super) fn stencil_op(code: u32) -> vk::StencilOp {
 /// there is no exact spelling: factor 11 (`DST_ALPHA_SATURATE`) in
 /// the colour equation is approximated on the wgpu path and refused
 /// here rather than copied. In the alpha equation a saturate
-/// factor's alpha component is one, so factor 11 spells `ONE`
-/// exact there, as factor 10 already does on alpha-single targets.
+/// factor's alpha component is one, so factors 10 and 11 both
+/// spell `ONE` exact there, on every target.
 pub(super) fn blend_factor(code: u8, alpha: bool) -> Option<vk::BlendFactor> {
-    if alpha && code == 11 {
+    if alpha && matches!(code, 10 | 11) {
         return Some(vk::BlendFactor::ONE);
     }
     Some(match code {

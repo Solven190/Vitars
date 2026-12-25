@@ -366,8 +366,7 @@ impl PipelineKey {
                 let respell = |f: u8| match f {
                     8 if self.alpha_single => 6,
                     9 if self.alpha_single => 7,
-                    10 | 11 if self.alpha_single => 1,
-                    11 => 1,
+                    10 | 11 => 1,
                     other => other,
                 };
                 (alpha.0, respell(alpha.1), respell(alpha.2))
