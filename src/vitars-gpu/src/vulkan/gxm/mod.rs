@@ -447,6 +447,7 @@ mod texture_plan;
 mod texture_shape;
 mod texture_upload_record;
 mod vertex_cache;
+mod vertex_format;
 mod vertex_pack;
 mod window_fill_record;
 
@@ -557,6 +558,7 @@ use texture_dedup::{TextureDedup, convert_dedup_hash, direct_bind_index};
 use texture_shape::*;
 use texture_upload_record::*;
 use vertex_cache::*;
+use vertex_format::*;
 use vertex_pack::*;
 use window_fill_record::*;
 
