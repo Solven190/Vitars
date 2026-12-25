@@ -2058,3 +2058,80 @@ fn bench_se5_convert_chain() {
         times[times.len() / 2]
     );
 }
+
+/// A fullscreen 960x544 draw whose heavy fragment
+/// (256 multiply-adds a pixel) is masked off whole:
+/// the colour it computes lands nowhere and the draw
+/// exists for its depth, so the fragment body is the
+/// whole cost where it runs. Ignored bench.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_masked_heavy_fragment() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else { return };
+    let mut masked = draw([0.5, 0.25, 0.125, 1.0]);
+    {
+        let gxp = masked.gxp.as_mut().expect("gxp");
+        gxp.fprog = heavy_fragment().into();
+        gxp.blend_state[0] = 0;
+        gxp.viewport = [480.0, 272.0, 480.0, -272.0, 0.5, 0.5];
+    }
+    masked.viewport = [480.0, 272.0, 480.0, -272.0, 0.5, 0.5];
+    let mut pass = scene(vec![masked]);
+    {
+        let target = pass.target.as_mut().expect("target");
+        target.data_addr = 0x1000_0000;
+        target.width = 960;
+        target.height = 544;
+        target.stride_px = 960;
+    }
+    let mut renderer = GxmSceneRenderer::new(&device);
+    for _ in 0..3 {
+        chain_drawn(
+            renderer
+                .draw_chain(&device, std::slice::from_ref(&pass), [0.0, 0.0, 0.0, 1.0], 16)
+                .expect("masked heavy bench chain"),
+        );
+    }
+    let mut times = Vec::new();
+    for _ in 0..5 {
+        let started = std::time::Instant::now();
+        for _ in 0..20 {
+            chain_drawn(
+                renderer
+                    .draw_chain(&device, std::slice::from_ref(&pass), [0.0, 0.0, 0.0, 1.0], 16)
+                    .expect("masked heavy bench chain"),
+            );
+        }
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    // Fresh renderer a chain: pipeline creation for the
+    // masked draw stands in this number whole.
+    let mut fresh = Vec::new();
+    let mut naga = std::time::Duration::ZERO;
+    let mut driver = std::time::Duration::ZERO;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        for _ in 0..5 {
+            let mut renderer = GxmSceneRenderer::new(&device);
+            chain_drawn(
+                renderer
+                    .draw_chain(&device, std::slice::from_ref(&pass), [0.0, 0.0, 0.0, 1.0], 16)
+                    .expect("masked heavy fresh chain"),
+            );
+            naga = renderer.state.pipe_stats.naga;
+            driver = renderer.state.pipe_stats.driver_create;
+        }
+        fresh.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    fresh.sort_by(f64::total_cmp);
+    eprintln!(
+        "bench masked heavy fragment: 20 chains median {:.1}ms min {:.1}ms; fresh renderer 5 chains median {:.1}ms min {:.1}ms",
+        times[times.len() / 2],
+        times[0],
+        fresh[fresh.len() / 2],
+        fresh[0]
+    );
+    eprintln!("bench masked heavy fragment: last fresh naga {naga:?} driver {driver:?}");
+}

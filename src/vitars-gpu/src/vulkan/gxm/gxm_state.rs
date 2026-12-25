@@ -81,6 +81,11 @@ pub(super) struct GxmState {
     /// Shared SPIR-V words by program spelling, see
     /// [`CachedSpirv`].
     pub(super) spirv_cache: Vec<CachedSpirv>,
+    /// The shared trivial fragment module an elided
+    /// draw binds, null until one first names it.
+    /// Destroyed with the state, after the pipelines
+    /// naming it.
+    pub(super) trivial_fragment: vk::ShaderModule,
     pub(super) render_passes: Vec<RenderPasses>,
     pub(super) seed_pipelines: Vec<CachedSeed>,
     pub(super) alpha_fix: Option<CachedAlphaFix>,
@@ -147,6 +152,9 @@ impl Drop for GxmState {
             }
             for entry in &self.spirv_cache {
                 entry.destroy_module(device);
+            }
+            if self.trivial_fragment != vk::ShaderModule::null() {
+                device.destroy_shader_module(self.trivial_fragment, None);
             }
         }
         // SAFETY: as above; samplers and the passes were created on this

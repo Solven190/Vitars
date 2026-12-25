@@ -246,6 +246,12 @@ pub(super) struct PipelineKey {
     /// built against the depthless pass spelling and
     /// never shares with a depth-carrying one.
     pub(super) depthless: bool,
+    /// The fragment body is elided whole (see
+    /// `fragment_elided`): creation binds the shared
+    /// trivial fragment and shades no sample for it,
+    /// so an elided variant never shares a pipeline
+    /// with the same program writing colour.
+    pub(super) fragment_elided: bool,
 }
 
 impl PartialEq for PipelineKey {
@@ -286,6 +292,7 @@ impl PartialEq for PipelineKey {
             && self.depth_clamp == other.depth_clamp
             && self.depth_only == other.depth_only
             && self.depthless == other.depthless
+            && self.fragment_elided == other.fragment_elided
             && blob(&self.vprog, &other.vprog)
             && blob(&self.fprog, &other.fprog)
             && blob(&self.patched, &other.patched)
@@ -575,6 +582,7 @@ impl PipelineKey {
         mix(u64::from(self.depth_clamp));
         mix(u64::from(self.depth_only));
         mix(u64::from(self.depthless));
+        mix(u64::from(self.fragment_elided));
         hash
     }
 }

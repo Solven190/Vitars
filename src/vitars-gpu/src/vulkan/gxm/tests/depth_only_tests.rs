@@ -978,3 +978,143 @@ fn no_effective_colour_clear_draws_for_composition() {
         "composition loads the clear the writer owed"
     );
 }
+
+/// A depth-only draw whose fragment reads the
+/// destination colour draws on direct Vulkan: no
+/// colour attachment stands for the read to name and
+/// the colour it computes lands nowhere, so the read
+/// is pure and the draw's whole effect is its depth.
+/// The near strip occludes the mid-depth reader behind
+/// it exactly as a plain depth writer does.
+#[test]
+fn depth_only_destination_reader_writes_its_depth() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let mut strip = near_strip();
+    strip.gxp.as_mut().expect("gxp").fprog = dest_fragment().into();
+    let writer = depth_only(vec![strip], 0x0006_6000 | 0x4);
+    let mut green = at_depth([0.0, 1.0, 0.0, 1.0], 0.0);
+    green.gxp.as_mut().expect("gxp").depth_func = 3 << 22;
+    let mut reader = scene(vec![green]);
+    reader.target.as_mut().expect("target").data_addr = 0x3000;
+    reader.depth_addr = 0x4000;
+    reader.stencil_addr = 0x5000;
+    reader.zls_control = 0x2;
+    let mut renderer = GxmSceneRenderer::new(&device);
+    match renderer
+        .draw_chain(&device, &[writer, reader], blue, 32)
+        .expect("depth-only destination reader chain")
+    {
+        GxmChainOutcome::Drawn(targets) => {
+            assert_eq!(targets.len(), 1, "depth-only pass returns no entry");
+            assert_eq!(
+                texel(&targets[0].rgba, 0, 0),
+                [0, 0, 255, 255],
+                "the strip's depth occludes the reader"
+            );
+            assert_eq!(texel(&targets[0].rgba, 7, 0), [0, 255, 0, 255]);
+        }
+        GxmChainOutcome::Ineligible(IneligibleReason::DepthLoad) => {
+            eprintln!("depth format cannot transfer on this host - skipping");
+        }
+        GxmChainOutcome::Ineligible(reason) => {
+            panic!("depth-only destination reader refused: {}", reason.as_str())
+        }
+    }
+}
+
+/// A masked-off heavy fragment still writes its depth
+/// and stencil whole, and a colour draw behind it
+/// paints only where the mask-off draw left depth the
+/// reader passes: eliding the fragment body where its
+/// colour cannot land must not elide the fixed-function
+/// effects the draw exists for.
+#[test]
+fn masked_off_heavy_fragment_still_writes_depth() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let clear = [0.0, 0.0, 1.0, 1.0];
+    let mut writer = at_depth([1.0, 0.0, 0.0, 1.0], -1.0);
+    {
+        let gxp = writer.gxp.as_mut().expect("gxp");
+        gxp.fprog = heavy_fragment().into();
+        gxp.blend_state[0] = 0;
+    }
+    writer.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 3, 3],
+    };
+    let mut reader = at_depth([0.0, 1.0, 0.0, 1.0], 0.0);
+    reader.gxp.as_mut().expect("gxp").depth_func = 3 << 22;
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![writer, reader]), clear)
+            .expect("masked heavy depth scene"),
+    );
+    assert_eq!(
+        texel(&pixels, 0, 0),
+        [0, 0, 255, 255],
+        "masked writer's depth occludes the reader"
+    );
+    assert_eq!(texel(&pixels, 7, 0), [0, 255, 0, 255]);
+}
+
+/// The elision judgement whole: colour that cannot
+/// land with a pure body elides; colour that lands, a
+/// kill, a depth write and a store each keep the body.
+#[test]
+fn fragment_elision_judgement() {
+    let pure = "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+    assert!(fragment_elided(true, false, 15, true, pure));
+    assert!(fragment_elided(false, false, 0, true, pure));
+    assert!(fragment_elided(false, false, 15, false, pure));
+    assert!(fragment_elided(false, true, 0x0e, true, pure));
+    assert!(!fragment_elided(false, false, 15, true, pure));
+    assert!(!fragment_elided(false, true, 0x01, true, pure));
+    for effect in ["discard;", "@builtin(frag_depth)", "gxp_store_word(a, v);"] {
+        assert!(
+            !fragment_elided(true, false, 0, true, effect),
+            "{effect} keeps the body"
+        );
+    }
+}
+
+/// A masked-off destination reader in a colour pass
+/// draws its depth without a destination copy: the
+/// colour it would blend lands nowhere, so no pass
+/// split serves it and the reader behind it tests
+/// the depth it wrote.
+#[test]
+fn masked_destination_reader_writes_its_depth() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let clear = [0.0, 0.0, 1.0, 1.0];
+    let mut writer = at_depth([1.0, 0.0, 0.0, 1.0], -1.0);
+    {
+        let gxp = writer.gxp.as_mut().expect("gxp");
+        gxp.fprog = dest_fragment().into();
+        gxp.blend_state[0] = 0;
+    }
+    writer.region_clip = RegionClip {
+        mode: RegionClip::INSIDE,
+        rect: [0, 0, 3, 3],
+    };
+    let mut reader = at_depth([0.0, 1.0, 0.0, 1.0], 0.0);
+    reader.gxp.as_mut().expect("gxp").depth_func = 3 << 22;
+    let mut renderer = GxmSceneRenderer::new(&device);
+    let pixels = drawn(
+        renderer
+            .draw_scene(&device, &scene(vec![writer, reader]), clear)
+            .expect("masked destination reader scene"),
+    );
+    assert_eq!(texel(&pixels, 0, 0), [0, 0, 255, 255]);
+    assert_eq!(texel(&pixels, 7, 0), [0, 255, 0, 255]);
+}

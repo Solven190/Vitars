@@ -3968,6 +3968,7 @@ fn pipeline_key_equality_is_exact() {
         depth_clamp: false,
         depth_only: false,
         depthless: false,
+        fragment_elided: false,
     };
     let shared: Arc<[u8]> = Arc::from([1u8; 64]);
     // Same shared blob, same state: equal. Equal content in

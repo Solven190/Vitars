@@ -336,6 +336,7 @@ mod tests {
             alpha_single: false,
             needs_dest: false,
             dest_input: false,
+            fragment_elided: false,
             dual_source: false,
             dest_blend: None,
             primitive: 0,

@@ -169,6 +169,39 @@ pub(super) fn alpha_single_write_mask(
     }
 }
 
+/// Whether a draw's fragment body can be elided whole:
+/// its colour cannot land (a depth-only pass, a zero
+/// write mask, or the fragment program disabled) and
+/// the body has no other effect. The effects a linked
+/// fragment can carry beside its colour are a kill
+/// (`discard`), its own depth write (`frag_depth`) and
+/// a store through a guest window (`gxp_store_word`
+/// over `gxp_fst`); each spelling is the linker's own,
+/// and a marker appearing anywhere in the module keeps
+/// the body, so a false reading only ever costs the
+/// elision. A destination read is pure: where the
+/// colour lands nowhere it names nothing, which is
+/// what lets a depth-only destination reader draw
+/// instead of refusing the scene whole.
+pub(super) fn fragment_elided(
+    depth_only: bool,
+    alpha_single: bool,
+    mask: u8,
+    fragment_enabled: bool,
+    wgsl: &str,
+) -> bool {
+    let written = if alpha_single {
+        alpha_single_write_mask(mask, fragment_enabled)
+    } else {
+        colour_write_mask(mask, fragment_enabled)
+    };
+    (depth_only || written.is_empty())
+        && !wgsl.contains("discard")
+        && !wgsl.contains("frag_depth")
+        && !wgsl.contains("gxp_store_word")
+        && !wgsl.contains("gxp_fst")
+}
+
 /// Which guest blend equations a pipeline actually blends
 /// with, `(colour, alpha)`: neither where a dual-source or
 /// recovered dest blend replaces both, blending is

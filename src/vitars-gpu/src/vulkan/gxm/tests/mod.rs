@@ -541,6 +541,69 @@ fn colour_fragment() -> Vec<u8> {
     )
 }
 
+/// A heavy fragment: 256 multiply-adds chained through
+/// one temp register over the interpolated colour, then
+/// the colour pack. No kill, no depth write, no store:
+/// its only effect is the colour it writes.
+fn heavy_fragment() -> Vec<u8> {
+    let mut words = Vec::new();
+    for at in 0..256 {
+        words.push(
+            asm::mad(
+                false,
+                Dest::new(Bank::Temp, 0),
+                [true, true, true, false],
+                Src::reg(Bank::PrimaryAttr, 0),
+                Src::reg(if at == 0 { Bank::PrimaryAttr } else { Bank::Temp }, 0),
+                Src::reg(Bank::PrimaryAttr, 0),
+            )
+            .expect("mad"),
+        );
+    }
+    words.push(
+        asm::alu(
+            vitars_shader::ir::Op::Add,
+            false,
+            Dest::new(Bank::Temp, 0),
+            [false, false, false, true],
+            Src::reg(Bank::PrimaryAttr, 0),
+            Src::reg(Bank::PrimaryAttr, 0),
+        )
+        .expect("add"),
+    );
+    words.push(
+        asm::pack(
+            Dest::new(Bank::Output, 0),
+            asm::PackFmt::U8,
+            Bank::Temp,
+            0,
+            asm::PackFmt::F32,
+            [0, 1, 2, 3],
+            [true; 4],
+            true,
+        )
+        .expect("pack"),
+    );
+    gxpwrite::write(
+        &ProgramSpec::fragment(words)
+            .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+            .with_default_uniform_regs(16)
+            .with_containers(vec![
+                ContainerSpec {
+                    index: 14,
+                    base_sa: 0,
+                    size_regs: 16,
+                },
+                ContainerSpec {
+                    index: 16,
+                    base_sa: 16,
+                    size_regs: 4,
+                },
+            ])
+            .with_registers(4, 20, 8),
+    )
+}
+
 fn texture_fragment() -> Vec<u8> {
     sampler_fragment(2, false)
 }

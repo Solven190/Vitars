@@ -46,6 +46,7 @@ impl GxmSceneRenderer {
                 submit_spares: SubmitSpares::default(),
                 pipe_stats: PipeStats::default(),
                 spirv_cache: Vec::new(),
+                trivial_fragment: vk::ShaderModule::null(),
                 render_passes: Vec::new(),
                 seed_pipelines: Vec::new(),
                 alpha_fix: None,

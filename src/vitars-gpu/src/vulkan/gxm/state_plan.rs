@@ -196,20 +196,33 @@ impl GxmSceneRenderer {
         ) {
             return refuse_detail(IneligibleReason::BlendState, format!("blend state {:?}", gxp.blend_state));
         }
+        // A fragment whose colour cannot land and whose
+        // body has no other effect is elided whole: it
+        // reads no destination, blends through no second
+        // source and shades no sample, whatever the
+        // linked module spells.
+        let fragment_elided = fragment_elided(
+            planned.depth_only,
+            alpha_single,
+            gxp.blend_state[0],
+            gxp.fragment_program_enabled,
+            &linked.wgsl,
+        );
         // A destination read the dual-source lowering did
         // not take is served by an attachment copy bound at
         // set 3 binding 1, split from the pass before the
         // draw, exactly as the wgpu chain serves it; a
         // recovered ALU blend blends through the pipeline.
         // A depth-only pass has no colour attachment for
-        // a destination read to name, in place or copied.
-        if planned.depth_only && linked.reads_dest_color {
+        // a destination read to name, in place or copied,
+        // where the fragment body stands.
+        if planned.depth_only && linked.reads_dest_color && !fragment_elided {
             return refuse_detail(
                 IneligibleReason::DestinationBlend,
                 "depth-only draw reads the destination colour".to_string(),
             );
         }
-        if linked.dual_source && !device.dual_src_blend() {
+        if linked.dual_source && !fragment_elided && !device.dual_src_blend() {
             return refuse_detail(
                 IneligibleReason::DestinationBlend,
                 "linked module lowered to dual-source on a device without it".to_string(),
@@ -219,6 +232,7 @@ impl GxmSceneRenderer {
         // index, so it shades per sample; without the
         // feature every sample would read the same texel.
         if planned.samples > 1
+            && !fragment_elided
             && linked.reads_dest_color
             && !linked.dual_source
             && !device.sample_rate_shading()
@@ -229,6 +243,7 @@ impl GxmSceneRenderer {
             );
         }
         if linked.reads_dest_color
+            && !fragment_elided
             && !planned.dest_input
             && !device.format_features(planned.colour.format()).contains(
                 vk::FormatFeatureFlags::SAMPLED_IMAGE
@@ -427,8 +442,9 @@ impl GxmSceneRenderer {
             colour: planned.colour,
             alpha_single,
             samples: planned.samples,
-            needs_dest: linked.reads_dest_color,
+            needs_dest: linked.reads_dest_color && !fragment_elided,
             dest_input: planned.dest_input,
+            fragment_elided,
             dual_source: linked.dual_source,
             dest_blend: linked.dest_blend,
             primitive: gxp.primitive,
@@ -468,7 +484,7 @@ impl GxmSceneRenderer {
             },
         };
         let viewport_enabled = gxp.viewport_enable != SCE_GXM_VIEWPORT_DISABLED;
-        let needs_dest = linked.reads_dest_color;
+        let needs_dest = linked.reads_dest_color && !fragment_elided;
         let depth_head = depth_block_head(scene, gxp, planned, pair_key);
         draw_state.insert(DrawStateEntry {
             key,

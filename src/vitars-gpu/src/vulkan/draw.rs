@@ -255,6 +255,17 @@ fn choose_depth_format(offered: &[(vk::Format, vk::FormatFeatureFlags)]) -> Opti
 /// guest scenes against the clip fixup's own y negation, and the
 /// present quad had to pre-flip to compensate.
 pub(crate) fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, VulkanError> {
+    wgsl_to_spirv_entry(wgsl, None)
+}
+
+/// As [`wgsl_to_spirv`], translating one named entry
+/// point alone where one is named: an elided fragment
+/// never reaches the words, so neither the SPIR-V
+/// writer nor the driver compiles its body.
+pub(crate) fn wgsl_to_spirv_entry(
+    wgsl: &str,
+    entry: Option<&str>,
+) -> Result<Vec<u32>, VulkanError> {
     let module =
         naga::front::wgsl::parse_str(wgsl).map_err(|e| VulkanError::Shader(e.to_string()))?;
     let info = naga::valid::Validator::new(
@@ -295,7 +306,11 @@ pub(crate) fn wgsl_to_spirv(wgsl: &str) -> Result<Vec<u32>, VulkanError> {
     options
         .flags
         .remove(naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE);
-    naga::back::spv::write_vec(&module, &info, &options, None)
+    let pipeline = entry.map(|entry_point| naga::back::spv::PipelineOptions {
+        shader_stage: naga::ShaderStage::Vertex,
+        entry_point: entry_point.to_string(),
+    });
+    naga::back::spv::write_vec(&module, &info, &options, pipeline.as_ref())
         .map_err(|e| VulkanError::Shader(e.to_string()))
 }
 

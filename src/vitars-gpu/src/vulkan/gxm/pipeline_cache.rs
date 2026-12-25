@@ -64,6 +64,9 @@ pub(super) struct CachedSpirv {
     linked: Arc<vitars_shader::LinkedProgram>,
     depth_clamp: bool,
     dest: DestInput,
+    /// The words carry the vertex entry alone: the
+    /// fragment body was elided and never translated.
+    fragment_elided: bool,
     words: Arc<[u32]>,
     /// The module made from `words`, null until a pipeline
     /// first names this entry. Destroyed with the entry:
@@ -105,11 +108,13 @@ impl GxmState {
         linked: &Arc<vitars_shader::LinkedProgram>,
         depth_clamp: bool,
         dest: DestInput,
+        fragment_elided: bool,
     ) -> PlanResult<vk::ShaderModule> {
         if let Some(index) = self.spirv_cache.iter().position(|entry| {
             Arc::ptr_eq(&entry.linked, linked)
                 && entry.depth_clamp == depth_clamp
                 && entry.dest == dest
+                && entry.fragment_elided == fragment_elided
         }) {
             self.cache_tick += 1;
             self.spirv_cache[index].last_used = self.cache_tick;
@@ -129,8 +134,23 @@ impl GxmState {
         // wgpu path's unclipped-depth answer cannot leak in.
         let naga_started = std::time::Instant::now();
         let words = (|| -> PlanResult<Vec<u32>> {
+            // An elided fragment is cut from the module
+            // text at the fragment interface the linker
+            // spells after the vertex entry whole, so
+            // naga parses and validates the vertex stage
+            // alone; a module without that spelling
+            // translates whole and the entry selection
+            // below still keeps the body from the words.
+            let source = if fragment_elided {
+                match linked.wgsl.find("\nstruct FsIn {") {
+                    Some(at) => &linked.wgsl[..at],
+                    None => &linked.wgsl,
+                }
+            } else {
+                &linked.wgsl
+            };
             let wgsl = inject_clip_fixup(
-                &linked.wgsl,
+                source,
                 ZFix::Viewport,
                 true,
                 false,
@@ -140,8 +160,11 @@ impl GxmState {
             )
             .ok_or_else(|| refuse_err(IneligibleReason::ClipFixup))?;
             let wgsl = vitars_shader::wgsl::hoist_diagnostics(&wgsl);
-            let words =
-                wgsl_to_spirv(&wgsl).map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+            let words = wgsl_to_spirv_entry(
+                &wgsl,
+                fragment_elided.then_some("vs_main"),
+            )
+            .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
             // A destination reader in an input-attachment scene
             // reads the colour attachment in place: its sampled
             // destination declaration becomes a subpass input.
@@ -170,6 +193,7 @@ impl GxmState {
             linked: linked.clone(),
             depth_clamp,
             dest,
+            fragment_elided,
             words,
             module: vk::ShaderModule::null(),
             last_used: self.cache_tick,
@@ -195,6 +219,26 @@ impl GxmState {
             entry.module = created?;
         }
         Ok(entry.module)
+    }
+
+    /// The shared trivial fragment module an elided
+    /// draw binds: no inputs, no outputs, no body, so
+    /// the draw's depth and stencil are its whole
+    /// effect and no varying is interpolated for it.
+    pub(super) fn trivial_fragment_module(
+        &mut self,
+        device: &ash::Device,
+    ) -> PlanResult<vk::ShaderModule> {
+        if self.trivial_fragment == vk::ShaderModule::null() {
+            let words = wgsl_to_spirv("@fragment fn fs_main() {}")
+                .map_err(|_| refuse_err(IneligibleReason::LinkFailed))?;
+            let info = vk::ShaderModuleCreateInfo::default().code(&words);
+            // SAFETY: info and the words it borrows outlive the call.
+            self.trivial_fragment =
+                unsafe { device.create_shader_module(&info, None) }
+                    .map_err(VulkanError::from)?;
+        }
+        Ok(self.trivial_fragment)
     }
 
     /// The shared set layout for one binding shape,
@@ -286,12 +330,24 @@ impl GxmSceneRenderer {
             linked,
             key.depth_clamp,
             DestInput::of(&key),
+            key.fragment_elided,
         ) {
             Ok(module) => module,
             Err(error) => {
                 self.state.spares.absorb_key(key);
                 return Err(error);
             }
+        };
+        let fragment_module = if key.fragment_elided {
+            match self.state.trivial_fragment_module(&d) {
+                Ok(module) => module,
+                Err(error) => {
+                    self.state.spares.absorb_key(key);
+                    return Err(error);
+                }
+            }
+        } else {
+            module
         };
         let driver_started = std::time::Instant::now();
         let shared = (|| -> PlanResult<(
@@ -404,7 +460,7 @@ impl GxmSceneRenderer {
                     .name(c"vs_main"),
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(fragment)
-                    .module(module)
+                    .module(fragment_module)
                     .name(c"fs_main"),
             ];
             // Every attribute reads as vec4<f32> in the
@@ -485,7 +541,8 @@ impl GxmSceneRenderer {
             // multisampled destination read the dual-source
             // lowering did not take. Planning refuses that
             // draw where the device cannot shade per sample.
-            let sample_shading = key.samples > 1 && key.needs_dest && !key.dual_source;
+            let sample_shading =
+                key.samples > 1 && key.needs_dest && !key.dual_source && !key.fragment_elided;
             let multisample = vk::PipelineMultisampleStateCreateInfo::default()
                 .rasterization_samples(sample_flags(key.samples))
                 .sample_shading_enable(sample_shading)

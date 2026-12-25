@@ -2542,19 +2542,19 @@ fn pipeline_variants_share_one_spirv_translation() {
     let before = renderer.state.pipe_stats;
     let plain = renderer
         .state
-        .spirv_module(device.handle(), &dest_linked, false, DestInput::None)
+        .spirv_module(device.handle(), &dest_linked, false, DestInput::None, false)
         .expect("plain module");
     let single = renderer
         .state
-        .spirv_module(device.handle(), &dest_linked, false, DestInput::Single)
+        .spirv_module(device.handle(), &dest_linked, false, DestInput::Single, false)
         .expect("single destination module");
     let multi = renderer
         .state
-        .spirv_module(device.handle(), &dest_linked, false, DestInput::Multisample)
+        .spirv_module(device.handle(), &dest_linked, false, DestInput::Multisample, false)
         .expect("multisample destination module");
     let clamped = renderer
         .state
-        .spirv_module(device.handle(), &dest_linked, true, DestInput::Single)
+        .spirv_module(device.handle(), &dest_linked, true, DestInput::Single, false)
         .expect("depth-clamp module");
     let stats = renderer.state.pipe_stats;
     assert_eq!(stats.spirv_new, before.spirv_new + 4);
@@ -2564,7 +2564,7 @@ fn pipeline_variants_share_one_spirv_translation() {
     assert_ne!(single, clamped);
     let again = renderer
         .state
-        .spirv_module(device.handle(), &dest_linked, false, DestInput::Single)
+        .spirv_module(device.handle(), &dest_linked, false, DestInput::Single, false)
         .expect("single destination module again");
     assert_eq!(single, again);
     let stats = renderer.state.pipe_stats;
