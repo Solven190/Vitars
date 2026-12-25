@@ -495,6 +495,7 @@ mod target_sample;
 mod texel_codec;
 mod texture_cache;
 mod texture_plan;
+mod texture_shape;
 mod vertex_cache;
 mod vertex_pack;
 
@@ -540,6 +541,7 @@ use surface_stats::*;
 use target_sample::*;
 use texel_codec::*;
 use texture_cache::*;
+use texture_shape::*;
 use vertex_cache::*;
 use vertex_pack::*;
 
