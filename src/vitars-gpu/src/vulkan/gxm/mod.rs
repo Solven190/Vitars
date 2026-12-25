@@ -519,6 +519,7 @@ mod texture_plan;
 mod texture_shape;
 mod vertex_cache;
 mod vertex_pack;
+mod window_fill_record;
 
 pub use chain_pending::{ChainSubmission, PendingChain};
 #[cfg(test)]
@@ -574,6 +575,7 @@ use texture_cache::*;
 use texture_shape::*;
 use vertex_cache::*;
 use vertex_pack::*;
+use window_fill_record::*;
 
 /// Plan time outside the three timed per-draw families:
 /// scene setup, uniforms, arena appends and the draw
