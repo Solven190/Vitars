@@ -100,6 +100,15 @@ pub(super) fn apply_substitute_clone<'a>(
     // the clone, so a captured list's address names it
     // for the whole walk.
     let mut mutated: Vec<MutatedList> = Vec::new();
+    // Raw64 window refills by the captured window they
+    // came from: a refill is a function of the captured
+    // allocation, its guest address and the standing
+    // surfaces, all one across the draws naming that
+    // window, so those draws share the refill whole, as
+    // they shared the capture, instead of rebuilding it
+    // a draw. The captured allocation is held, so its
+    // identity cannot recycle while the clone walks.
+    let mut refills: Vec<(u32, Arc<[u8]>, Arc<[u8]>)> = Vec::new();
     let extent = raster_extent(scene);
     let mut scene = scene.clone();
     for (draw_index, draw) in scene.draws.iter_mut().enumerate() {
@@ -135,6 +144,16 @@ pub(super) fn apply_substitute_clone<'a>(
             }) {
                 continue;
             }
+            if let Some((_, _, filled)) = refills.iter().find(|(addr, captured, _)| {
+                *addr == window.0
+                    && captured.len() == window.1.len()
+                    && Arc::ptr_eq(captured, &window.1)
+            }) {
+                window.1 = filled.clone();
+                continue;
+            }
+            let captured_window = window.1.clone();
+            let mut refilled = false;
             for &index in standing {
                 let surface = live[index].surface;
                 if !vitars_platform::gpu::raw64_color_format(surface.format)
@@ -183,7 +202,7 @@ pub(super) fn apply_substitute_clone<'a>(
                     live[index].cpu = Some(materialised?);
                 }
                 if let Some(cpu) = &live[index].cpu {
-                    fill_window_from_raw(
+                    refilled |= fill_window_from_raw(
                         window,
                         surface.addr,
                         surface.width,
@@ -192,6 +211,10 @@ pub(super) fn apply_substitute_clone<'a>(
                         cpu,
                     );
                 }
+            }
+            if refilled {
+                claimed.split.clone_windows += 1;
+                refills.push((window.0, captured_window, window.1.clone()));
             }
         }
         for vertex in [false, true] {

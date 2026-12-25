@@ -51,6 +51,12 @@ pub(super) struct SubstituteSplit {
     /// built, so this against `clone_draws` names the
     /// clone's sharing whole.
     pub(super) clone_lists: u64,
+    /// Raw64 window refills the clone actually built:
+    /// draws naming one captured window at one address
+    /// share the refill, so this against the windows
+    /// named names the refill sharing whole, as
+    /// `clone_lists` names the binding lists'.
+    pub(super) clone_windows: u64,
     pub(super) mat_live: u64,
     pub(super) mat_retained: u64,
     pub(super) mat_window: u64,
@@ -69,6 +75,7 @@ impl SubstituteSplit {
         self.cpu_distinct += other.cpu_distinct;
         self.clone_draws += other.clone_draws;
         self.clone_lists += other.clone_lists;
+        self.clone_windows += other.clone_windows;
         self.mat_live += other.mat_live;
         self.mat_retained += other.mat_retained;
         self.mat_window += other.mat_window;

@@ -325,6 +325,139 @@ fn bench_substitute_clone_sharing() {
     );
 }
 
+/// The clone's raw64 window shape: 296 draws naming 32
+/// captured windows of a standing 64x64 raw64 surface in
+/// both stages, as the snapshot cache hands one window
+/// allocation to every draw naming it unchanged. The
+/// surface's CPU bytes stand materialised, so the refill
+/// alone is priced. Returns the scene and its live slot.
+fn raw64_window_clone_shape() -> (RenderScene, Vec<LiveColour>) {
+    const BASE: u32 = 0x8000_0000;
+    const BYTES: usize = 64 * 64 * 8;
+    let readback: Vec<u8> = (0..BYTES).map(|at| (at % 251) as u8).collect();
+    let mut slot = LiveColour::new(TargetSurface {
+        addr: BASE,
+        width: 64,
+        height: 64,
+        stride_px: 64,
+        // F16F16F16F16, a raw64 colour format.
+        format: 0x0100_0000,
+        gamma: false,
+    });
+    slot.cpu = Some(readback.into());
+    let windows: Vec<Arc<[u8]>> = (0..32).map(|_| vec![9u8; BYTES].into()).collect();
+    let draws: Vec<GxmDraw> = (0..296)
+        .map(|at| {
+            let mut bound = draw([1.0, 0.0, 0.0, 1.0]);
+            let gxp = bound.gxp.as_mut().expect("gxp");
+            gxp.mem_windows = vec![(BASE, windows[at % 32].clone())];
+            gxp.frag_mem_windows = vec![(BASE, windows[at % 32].clone())];
+            bound
+        })
+        .collect();
+    (scene(draws), vec![slot])
+}
+
+fn apply_raw64_window_shape<'a>(
+    scene: &'a RenderScene,
+    live: &mut [LiveColour],
+) -> (std::borrow::Cow<'a, RenderScene>, ClaimedStats) {
+    let (out, _, _, claimed) = apply_substitute_clone(
+        scene,
+        live,
+        &[0],
+        ConvertSupport::default(),
+        &|_| panic!("raw64 window shape must not materialise"),
+        &colour_surface_overlaps,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        ClaimedStats::default(),
+    )
+    .expect("raw64 window shape applies");
+    (out, claimed)
+}
+
+/// Draws naming one captured raw64 window at one address
+/// share its refill whole, both stages included: the
+/// refill is a function of the captured allocation, the
+/// address and the standing surfaces, all one across
+/// those draws, so rebuilding it a draw pays the window
+/// bytes 592 times for 32 refills. The same allocation
+/// at another address is another refill, its bytes
+/// shifted by the address.
+#[test]
+fn substitute_clone_shares_raw64_window_refills() {
+    let (scene, mut live) = raw64_window_clone_shape();
+    let (out, claimed) = apply_raw64_window_shape(&scene, &mut live);
+    let window = |at: usize, frag: bool| {
+        let gxp = out.draws[at].gxp.as_ref().expect("gxp");
+        if frag {
+            &gxp.frag_mem_windows[0].1
+        } else {
+            &gxp.mem_windows[0].1
+        }
+    };
+    assert!(
+        Arc::ptr_eq(window(0, false), window(0, true)),
+        "both stages share one refill"
+    );
+    assert!(
+        Arc::ptr_eq(window(0, false), window(32, false)),
+        "one captured window, one refill"
+    );
+    assert!(
+        !Arc::ptr_eq(window(0, false), window(1, false)),
+        "distinct captured windows keep distinct refills"
+    );
+    // The refill lands the surface's bytes whole, as the
+    // unshared fill spelled them.
+    let readback: Vec<u8> = (0..64 * 64 * 8).map(|at| (at % 251) as u8).collect();
+    assert_eq!(&window(0, false)[..], &readback[..]);
+    assert_eq!(claimed.split.clone_draws, 296);
+    assert_eq!(claimed.split.clone_windows, 32);
+
+    // The same allocation at another address refills
+    // apart: its first bytes are the surface's at that
+    // offset, not the first spelling's.
+    let (mut shifted, mut live) = raw64_window_clone_shape();
+    shifted.draws.truncate(1);
+    let gxp = shifted.draws[0].gxp.as_mut().expect("gxp");
+    gxp.frag_mem_windows[0].0 += 16;
+    let (out, claimed) = apply_raw64_window_shape(&shifted, &mut live);
+    let gxp = out.draws[0].gxp.as_ref().expect("gxp");
+    assert!(!Arc::ptr_eq(
+        &gxp.mem_windows[0].1,
+        &gxp.frag_mem_windows[0].1
+    ));
+    assert_eq!(&gxp.frag_mem_windows[0].1[..16], &readback[16..32]);
+    assert_eq!(claimed.split.clone_windows, 2);
+}
+
+/// Ignored: a bench, run explicitly. Median clone a
+/// 296-draw scene naming 32 raw64 windows in both
+/// stages over a standing raw64 surface.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_substitute_clone_raw64_windows() {
+    let (scene, mut live) = raw64_window_clone_shape();
+    let mut clone_ms = Vec::new();
+    let mut clone_windows = 0;
+    for _ in 0..31 {
+        let started = std::time::Instant::now();
+        let (out, claimed) = apply_raw64_window_shape(&scene, &mut live);
+        clone_ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        clone_windows = claimed.split.clone_windows;
+        std::hint::black_box(out.draws.len());
+    }
+    clone_ms.sort_by(f64::total_cmp);
+    eprintln!(
+        "bench substitute clone raw64 windows: median {:.3}ms clone-windows {}",
+        clone_ms[clone_ms.len() / 2],
+        clone_windows
+    );
+}
+
 /// A draw whose viewport is the rectangle
 /// `(x, y, width, height)` of a 720x408 target.
 fn viewport_draw(x: f32, y: f32, width: f32, height: f32) -> GxmDraw {

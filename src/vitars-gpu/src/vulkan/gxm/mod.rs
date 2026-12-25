@@ -560,6 +560,7 @@ struct ChainTiming {
     cpu_distinct: u64,
     clone_draws: u64,
     clone_lists: u64,
+    clone_windows: u64,
     mat_live: u64,
     mat_retained: u64,
     mat_window: u64,

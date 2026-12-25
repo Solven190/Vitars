@@ -140,6 +140,7 @@ pub(super) struct PendingTiming {
     pub(super) cpu_distinct: u64,
     pub(super) clone_draws: u64,
     pub(super) clone_lists: u64,
+    pub(super) clone_windows: u64,
     pub(super) mat_live: u64,
     pub(super) mat_retained: u64,
     pub(super) mat_window: u64,
