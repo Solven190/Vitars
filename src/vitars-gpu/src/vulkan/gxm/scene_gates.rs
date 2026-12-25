@@ -6,8 +6,9 @@
 //! whether a self window may convert out of the colour
 //! attachment, which format features that attachment
 //! must carry, whether a raw multisample pass expands
-//! or seeds its stored grid, and whether a sampled
-//! depth surface is retained for the chain. Each
+//! or seeds its stored grid, whether a sampled
+//! depth surface is retained for the chain, and
+//! whether a depth hand-off can transfer at all. Each
 //! judgement is pure over the facts planning already
 //! holds, so each denying fact is pinned by a test
 //! instead of resting on a long boolean chain in the
@@ -324,6 +325,55 @@ pub(super) struct DepthSampleStoreGate {
 impl DepthSampleStoreGate {
     pub(super) fn allows(self) -> bool {
         self.retain_depth_sample && !self.guest_store && self.depth_named
+    }
+}
+
+/// A depth hand-off copies through the depth format:
+/// a guest store, a load a retained surface serves, or
+/// a retention for a later sample. A load naming
+/// nothing retained copies nothing and starts cleared,
+/// so it is no hand-off here. At a multisample count
+/// the retained image itself is per-sample and loads
+/// and stores by copies between same-count attachments,
+/// so the format must carry transfer usage at that
+/// count; at any count the copies need the format's
+/// transfer features both ways. A wrong fact here
+/// either drops a surface the chain reads back - a
+/// later pass then tests cleared depth - or refuses a
+/// scene whose depth never leaves the attachment.
+#[derive(Clone, Copy)]
+pub(super) struct DepthHandoffGate {
+    pub(super) samples: u32,
+    pub(super) depth_store: bool,
+    pub(super) depth_load: bool,
+    pub(super) depth_sample_store: bool,
+}
+
+impl DepthHandoffGate {
+    fn present(self) -> bool {
+        self.depth_store || self.depth_load || self.depth_sample_store
+    }
+
+    /// `transfer_counts_ok` answers whether the device
+    /// carries the depth format as a depth attachment
+    /// with transfer usage both ways at the guest
+    /// count; it runs only where a multisampled
+    /// hand-off still needs it.
+    pub(super) fn refuses_msaa_transfer(
+        self,
+        transfer_counts_ok: impl FnOnce() -> bool,
+    ) -> bool {
+        self.samples > 1 && self.present() && !transfer_counts_ok()
+    }
+
+    /// The format features the hand-off copies need,
+    /// judged at any sample count: a single-sample
+    /// hand-off copies just the same.
+    pub(super) fn refuses_transfer_features(self, features: vk::FormatFeatureFlags) -> bool {
+        self.present()
+            && !features.contains(
+                vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST,
+            )
     }
 }
 
@@ -758,5 +808,63 @@ mod tests {
         ] {
             assert!(!deny.allows());
         }
+    }
+
+    fn handoff_gate() -> DepthHandoffGate {
+        DepthHandoffGate {
+            samples: 4,
+            depth_store: true,
+            depth_load: false,
+            depth_sample_store: false,
+        }
+    }
+
+    #[test]
+    fn depth_handoff_refuses_only_a_transfer_it_cannot_serve() {
+        use vk::FormatFeatureFlags as F;
+        // Each hand-off arm alone copies through the
+        // format, so each alone refuses both ways.
+        for gate in [
+            handoff_gate(),
+            DepthHandoffGate {
+                depth_store: false,
+                depth_load: true,
+                ..handoff_gate()
+            },
+            DepthHandoffGate {
+                depth_store: false,
+                depth_sample_store: true,
+                ..handoff_gate()
+            },
+        ] {
+            assert!(gate.refuses_msaa_transfer(|| false));
+            assert!(!gate.refuses_msaa_transfer(|| true));
+            // Either transfer direction missing refuses;
+            // both together serve, extra features aside.
+            assert!(gate.refuses_transfer_features(F::empty()));
+            assert!(gate.refuses_transfer_features(F::TRANSFER_SRC));
+            assert!(gate.refuses_transfer_features(F::TRANSFER_DST));
+            assert!(!gate.refuses_transfer_features(F::TRANSFER_SRC | F::TRANSFER_DST));
+            assert!(!gate
+                .refuses_transfer_features(F::TRANSFER_SRC | F::TRANSFER_DST | F::SAMPLED_IMAGE));
+        }
+        // No hand-off copies nothing, whatever the
+        // device carries, and never queries its counts.
+        let none = DepthHandoffGate {
+            depth_store: false,
+            ..handoff_gate()
+        };
+        assert!(!none.refuses_msaa_transfer(|| panic!("sample count query reached")));
+        assert!(!none.refuses_transfer_features(F::empty()));
+        // A single-sample hand-off needs no per-sample
+        // transfer count and never queries one, but its
+        // copy still needs the transfer features.
+        let single = DepthHandoffGate {
+            samples: 1,
+            ..handoff_gate()
+        };
+        assert!(!single.refuses_msaa_transfer(|| panic!("sample count query reached")));
+        assert!(single.refuses_transfer_features(F::TRANSFER_SRC));
+        assert!(!single.refuses_transfer_features(F::TRANSFER_SRC | F::TRANSFER_DST));
     }
 }

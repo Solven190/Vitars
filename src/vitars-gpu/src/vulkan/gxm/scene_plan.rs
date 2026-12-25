@@ -312,10 +312,16 @@ impl GxmSceneRenderer {
         // loads and stores by copies between same-count
         // attachments. The retained image carries transfer
         // and sampled usage at that count; a device whose
-        // format cannot refuses by name.
-        if samples > 1
-            && (intent.store.is_some() || depth_load.is_some() || depth_sample_store.is_some())
-            && !device
+        // format cannot refuses by name. The gate's facts
+        // and their tests live in scene_gates.
+        let depth_handoff = DepthHandoffGate {
+            samples,
+            depth_store: intent.store.is_some(),
+            depth_load: depth_load.is_some(),
+            depth_sample_store: depth_sample_store.is_some(),
+        };
+        if depth_handoff.refuses_msaa_transfer(|| {
+            device
                 .image_sample_counts(
                     depth_format,
                     vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
@@ -323,7 +329,7 @@ impl GxmSceneRenderer {
                         | vk::ImageUsageFlags::TRANSFER_DST,
                 )
                 .is_some_and(|counts| counts.contains(sample_flags(samples)))
-        {
+        }) {
             return refuse_detail(
                 IneligibleReason::TargetMsaa,
                 format!(
@@ -350,12 +356,12 @@ impl GxmSceneRenderer {
                     .is_some_and(|gxp| !depth_test_needed(gxp.depth_func, gxp.depth_write))
             })
         });
+        // The same hand-off at any count copies through
+        // the depth format, so a device that cannot
+        // transfer it refuses whole rather than dropping
+        // the surface.
         let depth_features = device.format_features(depth_format);
-        if (intent.store.is_some() || depth_load.is_some() || depth_sample_store.is_some())
-            && !depth_features.contains(
-                vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST,
-            )
-        {
+        if depth_handoff.refuses_transfer_features(depth_features) {
             return refuse(IneligibleReason::DepthLoad);
         }
         // Destination readers the dual-source lowering
