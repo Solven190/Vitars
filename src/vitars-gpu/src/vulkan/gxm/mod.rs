@@ -467,6 +467,7 @@ mod chain_substitute;
 mod colour_convert;
 mod convert_bind;
 mod convert_plan;
+mod depth_handoff;
 mod depth_plan;
 mod depth_readback;
 mod depth_store;
