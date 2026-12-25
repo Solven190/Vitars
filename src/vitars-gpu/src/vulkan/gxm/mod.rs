@@ -543,11 +543,9 @@ use planned::*;
 use readback::*;
 use resource_pool::*;
 use retained_colour::*;
-use scene_plan::{TextureDedup, convert_dedup_hash};
+use scene_plan::{TextureDedup, clamp_indices_into, convert_dedup_hash};
 use scene_resources::*;
 use shape_detail::*;
-#[cfg(test)]
-use scene_plan::clamp_indices_into;
 use self_window::*;
 use state::*;
 use surface_stats::*;
