@@ -1593,8 +1593,8 @@ mod tests {
         set_native_f16(false);
 
         for m in [&pack, &portable, &native] {
-            assert!(m.contains("fn gxp_hlo("), "every arm defines the store helpers:\n{m}");
-            assert!(m.contains("fn gxp_hq("), "...and the round trip:\n{m}");
+            assert!(m.contains("fn gxp_hpk("), "every arm defines the called helper:\n{m}");
+            assert!(!m.contains("fn gxp_hlo("), "uncalled helpers stay out:\n{m}");
             assert!(m.ends_with(body), "the BODY is untouched by the arm:\n{m}");
         }
         // Only the control arm hands the builtin a value that still NEEDS rounding, which is
@@ -1624,7 +1624,42 @@ mod tests {
     fn adding_the_helpers_twice_defines_them_once() {
         let once = add_half_helpers("  r[0] = gxp_hpk(x, y);\n".to_string());
         assert_eq!(add_half_helpers(once.clone()), once);
-        assert_eq!(once.matches("fn gxp_f16b(").count(), 1, "{once}");
+        assert_eq!(once.matches("fn gxp_hpk(").count(), 1, "{once}");
+    }
+
+    /// A module splices only the helpers it calls, callees
+    /// with them: a pair store carries no single-half or
+    /// quantise helper, one IEEE helper summons no other,
+    /// and the depth helpers a body never calls leave the
+    /// module while the uniform they read stays declared.
+    #[test]
+    fn a_module_splices_only_the_helpers_it_calls() {
+        let module = format!(
+            "{}\n@fragment\nfn fs_main() {{\n  r[0] = gxp_hpk(x, y);\n  r[1] = bitcast<u32>(gxp_rcp(x));\n}}\n",
+            crate::link::GXP_DEPTH_DECL
+        );
+        let helped = add_half_helpers(module);
+        assert!(helped.contains("fn gxp_hpk("), "{helped}");
+        assert!(!helped.contains("fn gxp_hlo("), "{helped}");
+        assert!(!helped.contains("fn gxp_hhi("), "{helped}");
+        assert!(!helped.contains("fn gxp_hq("), "{helped}");
+        assert!(helped.contains("fn gxp_rcp("), "{helped}");
+        assert!(!helped.contains("fn gxp_rsq("), "{helped}");
+        assert!(!helped.contains("fn gxp_log2("), "{helped}");
+        assert!(!helped.contains("fn gxp_exp2("), "{helped}");
+        assert!(!helped.contains("fn gxp_guest_depth("), "{helped}");
+        assert!(!helped.contains("fn gxp_window_position("), "{helped}");
+        assert!(!helped.contains("fn gxp_depth_to_window("), "{helped}");
+        assert!(helped.contains("var<uniform> gxp_depth: GxpDepth;"), "{helped}");
+        // A called depth helper keeps its own callee.
+        let module = format!(
+            "{}\n@fragment\nfn fs_main() {{\n  let p = gxp_window_position(pos);\n}}\n",
+            crate::link::GXP_DEPTH_DECL
+        );
+        let helped = add_half_helpers(module);
+        assert!(helped.contains("fn gxp_window_position("), "{helped}");
+        assert!(helped.contains("fn gxp_guest_depth("), "{helped}");
+        assert!(!helped.contains("fn gxp_depth_to_window("), "{helped}");
     }
 
     /// THE PORTABLE NARROWING IS THE ONE FUNCTION WHOSE WRONGNESS WOULD BE INVISIBLE, SO

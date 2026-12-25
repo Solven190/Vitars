@@ -1065,9 +1065,8 @@ pub(super) const HALF_HELPERS_PACK: &str = include_str!("../f16rounding/pack.wgs
 
 /// The helper definitions a module needs, in the arm this run is on.
 ///
-/// All five are emitted together whenever any is called. WGSL has no dead-function warning and
-/// a backend drops what nothing calls, so splitting them per call site would buy nothing and
-/// would be five more ways for the text to disagree with itself.
+/// The text holds every helper; a module splices only
+/// the ones it calls, callees with them.
 /// The f16 saturation test in the form this build uses - see [`crate::link::F16_FCMP_ARM`]. The
 /// `src/f16rounding` texts carry the CLAMP form (what the phone proved): one finite
 /// test, and `clamp(v, -65504, 65504)`, which a finite value inside the range
@@ -1173,14 +1172,146 @@ fn gxp_exp2(x: f32) -> f32 {
 }
 ";
 
+/// The `fn` blocks a helper text spells, as
+/// `(name, start, end)` over the text.
+fn helper_blocks(text: &str) -> Vec<(&str, usize, usize)> {
+    let mut blocks = Vec::new();
+    let mut at = 0;
+    while let Some(found) = text[at..].find("fn ") {
+        let start = at + found;
+        if start > 0 && !text[..start].ends_with('\n') {
+            at = start + 3;
+            continue;
+        }
+        let name_start = start + 3;
+        let Some(paren) = text[name_start..].find('(') else {
+            break;
+        };
+        let name = &text[name_start..name_start + paren];
+        let Some(brace) = text[name_start..].find('{') else {
+            break;
+        };
+        let mut depth = 0usize;
+        let mut end = text.len();
+        for (offset, ch) in text[name_start + brace..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = name_start + brace + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        blocks.push((name, start, end));
+        at = end;
+    }
+    blocks
+}
+
+/// Whether `text` calls `name` whole: the name before
+/// its parenthesis, no identifier character before it,
+/// and not its own definition.
+fn calls_helper(text: &str, name: &str) -> bool {
+    text.match_indices(name).any(|(at, _)| {
+        text[at + name.len()..].starts_with('(')
+            && !text[..at].ends_with("fn ")
+            && (at == 0
+                || !text[..at]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_'))
+    })
+}
+
+/// The helper blocks `body` calls, their own callees
+/// with them, in the helper text's order. Naga keeps
+/// an uncalled function in the module, so the driver
+/// compiled every helper a spelling carried: the
+/// whole IEEE, half and depth blocks rode modules
+/// calling one of them.
+fn splice_helpers(body: &str, helpers: &str) -> String {
+    let blocks = helper_blocks(helpers);
+    let mut kept = vec![false; blocks.len()];
+    let mut work = body.to_string();
+    loop {
+        let mut grew = false;
+        for (at, (name, start, end)) in blocks.iter().enumerate() {
+            if !kept[at] && calls_helper(&work, name) {
+                kept[at] = true;
+                work.push_str(&helpers[*start..*end]);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    blocks
+        .iter()
+        .zip(&kept)
+        .filter(|(_, kept)| **kept)
+        .map(|((_, start, end), _)| &helpers[*start..*end])
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `module` with the named helper definitions it
+/// never calls removed, callees of a called helper
+/// kept. The definitions already stand in the module
+/// - the depth helpers ride its declaration - so
+/// this is [`splice_helpers`] from the other side.
+fn strip_uncalled_helpers(module: String, names: &[&str]) -> String {
+    let blocks: Vec<(String, usize, usize)> = helper_blocks(&module)
+        .into_iter()
+        .filter(|(name, _, _)| names.contains(name))
+        .map(|(name, start, end)| (name.to_string(), start, end))
+        .collect();
+    if blocks.is_empty() {
+        return module;
+    }
+    let mut outside = module.clone();
+    for (_, start, end) in blocks.iter().rev() {
+        outside.replace_range(*start..*end, "");
+    }
+    let mut kept = vec![false; blocks.len()];
+    loop {
+        let mut grew = false;
+        for (at, (name, start, end)) in blocks.iter().enumerate() {
+            if !kept[at] && calls_helper(&outside, name) {
+                kept[at] = true;
+                outside.push_str(&module[*start..*end]);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    let mut out = module;
+    for ((_, start, end), kept) in blocks.iter().zip(&kept).rev() {
+        if !kept {
+            out.replace_range(*start..*end, "");
+        }
+    }
+    out
+}
+
 /// Give a module the [`IEEE_HELPERS`] its body calls, after its directives. Idempotent.
 pub(super) fn add_ieee_helpers(module: String) -> String {
-    let calls = ["gxp_rsq(", "gxp_rcp(", "gxp_log2(", "gxp_exp2("].iter().any(|f| module.contains(f));
-    if !calls || module.contains("fn gxp_rsq(") {
+    const NAMES: [&str; 4] = ["gxp_rsq", "gxp_rcp", "gxp_log2", "gxp_exp2"];
+    if NAMES.iter().any(|name| module.contains(&format!("fn {name}("))) {
+        return strip_uncalled_helpers(module, &NAMES);
+    }
+    let helpers = splice_helpers(&module, IEEE_HELPERS);
+    if helpers.is_empty() {
         return module;
     }
     let mut out = module;
-    out.insert_str(crate::link::directives_end(&out), IEEE_HELPERS);
+    out.insert_str(crate::link::directives_end(&out), &format!("{helpers}\n"));
     out
 }
 
@@ -1205,13 +1336,34 @@ pub(super) fn calls_half_helpers(module: &str) -> bool {
 /// Idempotent: a module that already carries the definitions is returned unchanged, so a
 /// builder that wraps another builder's output cannot emit them twice.
 pub fn add_half_helpers(module: String) -> String {
+    // The depth helpers ride the declaration every
+    // module carries; the ones this body never calls
+    // leave it, the uniform they read staying.
+    let module = strip_uncalled_helpers(
+        module,
+        &["gxp_guest_depth", "gxp_window_position", "gxp_depth_to_window"],
+    );
     let module = add_ieee_helpers(module);
-    if !calls_half_helpers(&module) || module.contains(&format!("fn {HALF_BITS_FN}(")) {
+    const NAMES: [&str; 7] = [
+        HALF_LO_FN,
+        HALF_HI_FN,
+        HALF_PK_FN,
+        HALF_QUANT_FN,
+        HALF_BITS_FN,
+        "gxp_f16r",
+        "gxp_f16c",
+    ];
+    if NAMES.iter().any(|name| module.contains(&format!("fn {name}("))) {
+        return strip_uncalled_helpers(module, &NAMES);
+    }
+    if !calls_half_helpers(&module) {
         return module;
     }
     let mut out = module;
-    let (text, needs_enable) = half_helper_text();
-    out.insert_str(crate::link::directives_end(&out), &text);
+    let (text, _) = half_helper_text();
+    let helpers = splice_helpers(&out, &text);
+    let needs_enable = helpers.contains("f16(");
+    out.insert_str(crate::link::directives_end(&out), &format!("{helpers}\n"));
     if needs_enable {
         out.insert_str(0, "enable f16;\n");
     }
