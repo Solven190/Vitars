@@ -355,24 +355,7 @@ pub(super) fn substitute_rendered_with_specs<'a>(
                     note_mixed_depth_overlap(tex, range, writers);
                     return refuse(IneligibleReason::Texture);
                 }
-                // Direct binding is the first answer, over
-                // every standing surface, not only the
-                // claiming one: a neighbour may claim the
-                // priced range through its padding while an
-                // earlier surface spells the descriptor
-                // exactly, and its image binds whole - no
-                // conversion, copy or readback link for a
-                // zero to hide in - where no later surface's
-                // tight rows wrote over the descriptor.
-                let direct_at = standing.iter().enumerate().rev().find_map(|(at, &index)| {
-                    let gpu = live[index].gpu?;
-                    (gpu.direct_view_ready()
-                        && direct_sample(tex, &live[index].surface)
-                        && !standing[at + 1..].iter().any(|&later| {
-                            surface_tight_intersects_descriptor(tex, &live[later].surface)
-                        }))
-                    .then_some(gpu)
-                });
+                let direct_at = direct_standing_bind(tex, &standing, live);
                 if !mixed_injects
                     && let Some(gpu) = direct_at
                 {

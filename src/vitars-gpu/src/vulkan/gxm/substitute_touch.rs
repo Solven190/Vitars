@@ -390,3 +390,30 @@ pub(super) fn note_unanswered_claim(
         },
     );
 }
+
+/// The standing surface's GPU image a descriptor binds
+/// directly, where one spells it exactly.
+pub(super) fn direct_standing_bind(
+    tex: &GxmTexture,
+    standing: &[usize],
+    live: &[LiveColour],
+) -> Option<ColourRef> {
+    // Direct binding is the first answer, over
+    // every standing surface, not only the
+    // claiming one: a neighbour may claim the
+    // priced range through its padding while an
+    // earlier surface spells the descriptor
+    // exactly, and its image binds whole - no
+    // conversion, copy or readback link for a
+    // zero to hide in - where no later surface's
+    // tight rows wrote over the descriptor.
+    standing.iter().enumerate().rev().find_map(|(at, &index)| {
+        let gpu = live[index].gpu?;
+        (gpu.direct_view_ready()
+            && direct_sample(tex, &live[index].surface)
+            && !standing[at + 1..].iter().any(|&later| {
+                surface_tight_intersects_descriptor(tex, &live[later].surface)
+            }))
+        .then_some(gpu)
+    })
+}
