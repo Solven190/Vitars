@@ -1,0 +1,76 @@
+//! Sampling across the colour overlay into an earlier
+//! depth or stencil plane: the mixed byte space, every
+//! writer in pass order, the latest write of each byte
+//! answering the descriptor.
+
+use vitars_platform::gpu::GxmTexture;
+
+use super::mixed_overlay::MixedPlan;
+use super::overlay_cover::overlay_shape;
+use super::overlay_rows::paint_guest_rows;
+use super::plane_geometry::{PlaneBytes, PlaneSegment, PlaneWriter};
+use super::target_sample::decode_guest_rows;
+use super::target_spelling::TargetSurface;
+
+/// The descriptor's image reconstructed from the mixed
+/// byte space under a judged `plan`: the colour overlay
+/// painted as always, the plan's plane guest bytes
+/// injected where the plane wrote last, then the
+/// descriptor's own decode. `planes` carries each
+/// injection writer's crossed guest pieces; a byte no
+/// piece covers refuses whole rather than injecting
+/// zeroes where the plane wrote.
+pub(super) fn mixed_overlay_sample_bytes(
+    texture: &GxmTexture,
+    surfaces: &[(TargetSurface, &[u8])],
+    plan: &MixedPlan,
+    planes: &[(PlaneWriter, PlaneBytes)],
+) -> Option<Vec<u8>> {
+    let geometries: Vec<TargetSurface> = surfaces.iter().map(|(surface, _)| *surface).collect();
+    let shape = overlay_shape(texture, &geometries)?;
+    let (mut guest_rows, desc_bpp) = paint_guest_rows(texture, surfaces, &shape)?;
+    for injection in &plan.injections {
+        let plane = &injection.writer;
+        let bytes = planes
+            .iter()
+            .find(|(held, _)| held == plane)
+            .map(|(_, bytes)| bytes)?;
+        // The crossed pieces sorted once, so each segment
+        // finds its piece by binary search instead of
+        // rescanning every piece a row: pieces of one
+        // writer spell the same guest bytes where they
+        // overlap, so the latest starting at or before
+        // the offset answers as the first covering did.
+        let mut pieces: Vec<&PlaneSegment> = bytes
+            .segments
+            .iter()
+            .filter(|piece| piece.stencil == injection.stencil)
+            .collect();
+        pieces.sort_by_key(|piece| piece.offset);
+        for &(dst, src, len) in &injection.segments {
+            // Walk the crossed pieces covering this
+            // segment; they may split it where two
+            // crossings met, and a gap refuses whole.
+            let mut done = 0usize;
+            while done < len {
+                let at = src.checked_add(done)?;
+                let found = pieces.partition_point(|piece| piece.offset <= at);
+                let piece = pieces[..found]
+                    .iter()
+                    .rev()
+                    .find(|piece| at < piece.offset + piece.bytes.len())
+                    .copied()?;
+                let take = (piece.offset + piece.bytes.len() - at).min(len - done);
+                guest_rows
+                    .get_mut(dst + done..dst.checked_add(done + take)?)?
+                    .copy_from_slice(
+                        piece
+                            .bytes
+                            .get(at - piece.offset..at - piece.offset + take)?,
+                    );
+                done += take;
+            }
+        }
+    }
+    decode_guest_rows(texture, guest_rows, desc_bpp)
+}
