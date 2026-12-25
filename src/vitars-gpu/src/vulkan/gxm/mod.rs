@@ -493,6 +493,7 @@ mod scene_record;
 mod scene_resources;
 mod scene_submit;
 mod seed_pipeline;
+mod shape_detail;
 mod self_window;
 mod state;
 mod state_plan;
@@ -542,6 +543,7 @@ use resource_pool::*;
 use retained_colour::*;
 use scene_plan::{TextureDedup, convert_dedup_hash};
 use scene_resources::*;
+use shape_detail::*;
 #[cfg(test)]
 use scene_plan::clamp_indices_into;
 use self_window::*;
