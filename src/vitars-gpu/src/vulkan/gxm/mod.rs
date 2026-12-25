@@ -509,6 +509,7 @@ mod surface_stats;
 mod target_sample;
 mod texel_codec;
 mod texture_cache;
+mod texture_images;
 mod texture_plan;
 mod texture_shape;
 mod vertex_cache;
