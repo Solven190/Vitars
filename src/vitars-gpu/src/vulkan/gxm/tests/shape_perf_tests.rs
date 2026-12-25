@@ -637,6 +637,122 @@ fn bench_raw64_window_refill() {
     }
 }
 
+/// One float surface and a descriptor naming a window
+/// of it, for the overlay reconstruction shapes below.
+fn overlay_window_shape(
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> (GxmTexture, TargetSurface, Vec<u8>) {
+    const BASE: u32 = 0x8000_0000;
+    let surface = TargetSurface {
+        addr: BASE,
+        width: 720,
+        height: 408,
+        stride_px: 720,
+        format: 0x4100_0000,
+        gamma: false,
+    };
+    let readback: Vec<u8> = (0..720usize * 408 * 8)
+        .map(|at| ((at / 2) % 251) as u8)
+        .collect();
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = BASE + (y * 720 + x) * 4;
+    tex.width = width;
+    tex.height = height;
+    tex.base_format = 0x9a;
+    tex.row_bytes = 720 * 4;
+    tex.guest_bytes_unwritten = true;
+    tex.gamma = false;
+    (tex.clone(), surface, readback)
+}
+
+/// A window reconstruction spells the same texels the
+/// whole-surface reconstruction spells at that window,
+/// at every placement swept, edges and odd offsets
+/// included: the paint may encode only the spans the
+/// descriptor's rows touch, never different bytes.
+#[test]
+fn overlay_window_reconstruction_matches_the_whole_surface() {
+    let (whole_tex, surface, readback) = overlay_window_shape(0, 0, 720, 408);
+    let whole = overlay_sample_bytes(&whole_tex, &[(surface, &readback)])
+        .expect("whole surface exact");
+    for (x, y, width, height) in [
+        (0, 0, 720, 408),
+        (64, 102, 360, 204),
+        (65, 103, 63, 61),
+        (656, 344, 64, 64),
+        (1, 1, 1, 1),
+        (719, 407, 1, 1),
+        (0, 200, 720, 8),
+        (300, 0, 8, 408),
+    ] {
+        let (tex, surface, readback) = overlay_window_shape(x, y, width, height);
+        let bytes = overlay_sample_bytes(&tex, &[(surface, &readback)])
+            .expect("window exact");
+        let seam = bytes.len() / (width as usize * height as usize);
+        for row in 0..height as usize {
+            let src = ((y as usize + row) * 720 + x as usize) * seam;
+            let dst = row * width as usize * seam;
+            assert_eq!(
+                &bytes[dst..dst + width as usize * seam],
+                &whole[src..src + width as usize * seam],
+                "window {x},{y} {width}x{height} row {row}"
+            );
+        }
+    }
+}
+
+/// Ignored: a bench, run explicitly. Median overlay
+/// reconstruction of a window of one 720x408 float
+/// surface, the whole surface, and a two-surface
+/// overlay spelling it whole.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_overlay_window_reconstruction() {
+    let shapes: [(&str, u32, u32, u32, u32, bool); 4] = [
+        ("window-360x204", 64, 102, 360, 204, false),
+        ("window-64x64", 656, 344, 64, 64, false),
+        ("whole-720x408", 0, 0, 720, 408, false),
+        ("overlay-720x408", 0, 0, 720, 408, true),
+    ];
+    for (name, x, y, width, height, overlay) in shapes {
+        let (tex, surface, readback) = overlay_window_shape(x, y, width, height);
+        let later = TargetSurface {
+            width: 360,
+            ..surface
+        };
+        let later_bytes = vec![7u8; 360 * 408 * 8];
+        let run = || {
+            if overlay {
+                overlay_sample_bytes(
+                    &tex,
+                    &[(surface, &readback), (later, &later_bytes)],
+                )
+            } else {
+                overlay_sample_bytes(&tex, &[(surface, &readback)])
+            }
+            .expect("bench shape exact")
+        };
+        for _ in 0..5 {
+            std::hint::black_box(run());
+        }
+        let mut times = Vec::new();
+        for _ in 0..31 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            times.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench overlay reconstruction {name}: median {:.3}ms",
+            times[times.len() / 2]
+        );
+    }
+}
+
 /// A draw whose viewport is the rectangle
 /// `(x, y, width, height)` of a 720x408 target.
 fn viewport_draw(x: f32, y: f32, width: f32, height: f32) -> GxmDraw {

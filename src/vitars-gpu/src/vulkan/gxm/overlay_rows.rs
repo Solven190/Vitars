@@ -7,7 +7,7 @@
 use vitars_platform::gpu::GxmTexture;
 
 use super::overlay_cover::*;
-use super::target_encode::{encode_guest_rows, encode_is_identity};
+use super::target_encode::{encode_guest_rows, encode_guest_texels, encode_is_identity};
 use super::target_sample_budget::zeroed;
 use super::target_spelling::TargetSurface;
 
@@ -70,6 +70,8 @@ pub(super) fn paint_guest_rows(
         return Some((guest_rows, shape.desc_bpp));
     }
     let mut guest_rows = zeroed(desc_tight.checked_mul(texture.height as usize)?)?;
+    // The encoded span scratch, reused a span at a time.
+    let mut scratch: Vec<u8> = Vec::new();
     // Paint in pass order: each surface's tight rows land
     // where they sit in guest memory, overwriting what an
     // earlier surface left there and nothing else.
@@ -88,19 +90,7 @@ pub(super) fn paint_guest_rows(
         }
         // Where the encode is the identity byte layout the
         // readback already is the guest tight rows.
-        let encoded;
-        let guest: &[u8] = if encode_is_identity(geometry.kind, surface.format) {
-            readback
-        } else {
-            encoded = encode_guest_rows(
-                geometry.kind,
-                surface.format,
-                surface.width,
-                surface.height,
-                readback,
-            )?;
-            &encoded
-        };
+        let identity = encode_is_identity(geometry.kind, surface.format);
         let guest_tight = surface.width as usize * geometry.guest_bpp;
         let (mut i, mut j) = (0, 0);
         while i < tight.len() && j < shape.rows.len() {
@@ -111,7 +101,33 @@ pub(super) fn paint_guest_rows(
                     + usize::try_from(start - tight[i].0).ok()?;
                 let dst = shape.rows[j].2 as usize * desc_tight
                     + usize::try_from(start - shape.rows[j].0).ok()?;
-                guest_rows[dst..dst + len].copy_from_slice(&guest[src..src + len]);
+                if identity {
+                    guest_rows[dst..dst + len]
+                        .copy_from_slice(&readback[src..src + len]);
+                } else {
+                    // Encode only the texels this span
+                    // touches, edge texels whole into the
+                    // scratch so bytes outside the span keep
+                    // what an earlier surface painted: a
+                    // window of a surface paid the whole
+                    // surface's encode before, however
+                    // little of it the descriptor read.
+                    let first = src / geometry.guest_bpp;
+                    let last = (src + len - 1) / geometry.guest_bpp;
+                    let texels = last - first + 1;
+                    scratch.resize(texels * geometry.guest_bpp, 0);
+                    let seam = geometry.kind.bytes_per_texel();
+                    encode_guest_texels(
+                        geometry.kind,
+                        surface.format,
+                        geometry.guest_bpp,
+                        &readback[first * seam..(last + 1) * seam],
+                        &mut scratch,
+                    );
+                    let at = src - first * geometry.guest_bpp;
+                    guest_rows[dst..dst + len]
+                        .copy_from_slice(&scratch[at..at + len]);
+                }
             }
             if tight[i].1 <= shape.rows[j].1 {
                 i += 1;

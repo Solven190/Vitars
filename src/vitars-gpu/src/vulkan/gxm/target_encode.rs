@@ -212,13 +212,30 @@ pub(super) fn encode_guest_rows(
     // same set), so the rows land in a pre-sized buffer
     // a texel chunk at a time.
     let mut out = zeroed(width as usize * height as usize * guest_bpp)?;
+    encode_guest_texels(kind, format, guest_bpp, readback, &mut out);
+    Some(out)
+}
+
+/// Readback texels encoded into guest bytes a texel
+/// chunk at a time: `readback` whole texels of the
+/// kind's seam, `out` the same count of guest texels.
+/// Every supported spelling writes its guest bytes
+/// whole (the arms and `encode_supported` name the
+/// same set), so a span of texels encodes exactly as
+/// the whole surface's rows spelled it.
+pub(super) fn encode_guest_texels(
+    kind: ColourKind,
+    format: u32,
+    guest_bpp: usize,
+    readback: &[u8],
+    out: &mut [u8],
+) {
     for (px, dst) in readback
         .chunks_exact(kind.bytes_per_texel())
         .zip(out.chunks_exact_mut(guest_bpp))
     {
         encode_texel(kind, format, px, dst);
     }
-    Some(out)
 }
 
 /// One attachment texel as guest bytes. The colour swizzle
