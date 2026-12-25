@@ -359,48 +359,10 @@ impl GxmSceneRenderer {
             ));
             return Err(IneligibleReason::Texture.into());
         }
-        // A retained image with these exact bytes samples as
-        // it stands: no staging, no mip chain, no upload.
-        // Nothing between planning and execution evicts, and
-        // eviction itself waits for a scene fence, so the
-        // image outlives the submission that names it.
-        if let Some((cached, held_len)) =
-            self.state.textures.lookup(cache_key, &texture.rgba)
-        {
-            // The held length judges this spelling's
-            // shape; reading the decode to learn it is
-            // exactly the forced work the hit avoids.
-            if held_len != shape.expected_bytes {
-                note_texture_refusal(format!(
-                    "decoded {held_len} bytes, shape expects {} ({}x{} faces {})",
-                    shape.expected_bytes, texture.width, texture.height, texture.faces
-                ));
-                return Err(IneligibleReason::Texture.into());
-            }
-            let cached = (cached.image, cached.view);
-            let index = planned.textures.len();
-            planned.textures.push(PlannedTexture {
-                width: texture.width,
-                height: texture.height,
-                levels: shape.levels,
-                layers: shape.layers,
-                cube: shape.cube,
-                format: shape.format,
-                source_len: held_len,
-                source_id: Some(texture.rgba.clone()),
-                copies: Vec::new(),
-                depth_sample: None,
-                colour_sample: None,
-                cache_key: Some(cache_key),
-                cached: Some(cached),
-                direct: false,
-                linear_proven: linear,
-                upload_bytes: 0,
-                generate_mips: false,
-            });
-            dedup.identity.entry(identity).or_insert(index);
-            self.state.texture_hits += 1;
-            return Ok(index);
+        if let Some(hit) = self.plan_texture_cache_hit(
+            texture, &shape, identity, cache_key, linear, planned, dedup,
+        ) {
+            return hit;
         }
         // Miss path only: the upload reads these bytes
         // whole, so their length is judged here and
