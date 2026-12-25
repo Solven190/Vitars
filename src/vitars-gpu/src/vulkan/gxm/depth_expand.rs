@@ -180,20 +180,7 @@ impl GxmSceneRenderer {
                         return Err(error.into());
                     }
                 };
-                let view_info = vk::ImageViewCreateInfo::default()
-                    .image(source)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(source_format)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: aspect,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    });
-                // SAFETY: view_info outlives the call and
-                // names the retained surface.
-                let source_view = match unsafe { d.create_image_view(&view_info, None) } {
+                let source_view = match plane_aspect_view(&d, source, source_format, aspect) {
                     Ok(source_view) => source_view,
                     Err(error) => {
                         // SAFETY: nothing submitted names these.
@@ -203,7 +190,7 @@ impl GxmSceneRenderer {
                             d.destroy_image(image, None);
                             d.free_memory(memory, None);
                         }
-                        return Err(error.into());
+                        return Err(error);
                     }
                 };
                 planes.push(ExpandedPlane {

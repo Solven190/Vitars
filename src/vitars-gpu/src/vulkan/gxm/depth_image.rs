@@ -99,3 +99,31 @@ pub(super) fn take_pooled_depth(
     })?;
     Some(pool.swap_remove(index))
 }
+
+/// A view of one plane of a retained depth-stencil
+/// surface, made for the scene or expansion that reads
+/// it and destroyed with that work: a conversion binds
+/// the depth and stencil aspects apart, where the
+/// attachment view names both whole.
+pub(super) fn plane_aspect_view(
+    device: &ash::Device,
+    image: vk::Image,
+    format: vk::Format,
+    aspect: vk::ImageAspectFlags,
+) -> Result<vk::ImageView, VulkanError> {
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D)
+        .format(format)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: aspect,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    // SAFETY: view_info outlives the call and names a
+    // retained surface the caller keeps alive past the
+    // submission that reads the view.
+    Ok(unsafe { device.create_image_view(&view_info, None) }?)
+}

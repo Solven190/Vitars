@@ -342,21 +342,7 @@ impl GxmSceneRenderer {
                 if !wanted {
                     continue;
                 }
-                let view_info = vk::ImageViewCreateInfo::default()
-                    .image(sample.source)
-                    .view_type(vk::ImageViewType::TYPE_2D)
-                    .format(sample.source_format)
-                    .subresource_range(vk::ImageSubresourceRange {
-                        aspect_mask: aspect,
-                        base_mip_level: 0,
-                        level_count: 1,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    });
-                // SAFETY: view_info outlives the call and names
-                // the retained surface, which outlives the
-                // submission through the depth stores.
-                let view = unsafe { d.create_image_view(&view_info, None) }?;
+                let view = plane_aspect_view(&d, sample.source, sample.source_format, aspect)?;
                 res.convert_views.push(view);
                 convert_writes.push((set, binding, convert_infos.len()));
                 convert_infos.push(
@@ -423,21 +409,12 @@ impl GxmSceneRenderer {
                         if !wanted {
                             continue;
                         }
-                        let view_info = vk::ImageViewCreateInfo::default()
-                            .image(group.group.source.image)
-                            .view_type(vk::ImageViewType::TYPE_2D)
-                            .format(group.group.source.format)
-                            .subresource_range(vk::ImageSubresourceRange {
-                                aspect_mask: aspect,
-                                base_mip_level: 0,
-                                level_count: 1,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            });
-                        // SAFETY: view_info outlives the call and names
-                        // the retained surface, which outlives the
-                        // submission through the depth stores.
-                        let view = unsafe { d.create_image_view(&view_info, None) }?;
+                        let view = plane_aspect_view(
+                            &d,
+                            group.group.source.image,
+                            group.group.source.format,
+                            aspect,
+                        )?;
                         res.convert_views.push(view);
                         patch_writes.push((
                             set,
