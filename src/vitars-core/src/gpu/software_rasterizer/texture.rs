@@ -3147,18 +3147,10 @@ pub(super) fn decode_uncompressed_at(t: &BoundTexture, off: usize) -> [u8; 4] {
         // title's club shaft was.
         0x9a => {
             let w = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
-            let ten = |sh: u32| -> u8 {
-                let bits = (w >> sh) & 0x3ff;
-                let (exp, mant) = (bits >> 5, bits & 0x1f);
-                let v = if exp == 0 {
-                    // Denormal: no implicit leading one.
-                    mant as f32 / 32.0 * 2f32.powi(-14)
-                } else {
-                    (1.0 + mant as f32 / 32.0) * 2f32.powi(exp as i32 - 15)
-                };
-                (v.clamp(0.0, 1.0) * 255.0).round() as u8
+            let ten = |sh: u32| {
+                vitars_platform::gpu::small_float_lane_to_byte((w >> sh) & 0x3ff, 5)
             };
-            let a = (((w >> 30) & 0x3) as f32 / 3.0 * 255.0).round() as u8;
+            let a = [0, 85, 170, 255][((w >> 30) & 0x3) as usize];
             match swizzle {
                 1 => [ten(20), ten(10), ten(0), a], // ARGB
                 _ => [ten(0), ten(10), ten(20), a], // ABGR
@@ -3169,24 +3161,12 @@ pub(super) fn decode_uncompressed_at(t: &BoundTexture, off: usize) -> [u8; 4] {
         // a shorter mantissa. SWIZZLE3 BGR/RGB.
         0x1a => {
             let w = u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]);
-            let small = |bits: u32, mant_bits: u32| -> f32 {
-                let exp = bits >> mant_bits;
-                let mant = bits & ((1 << mant_bits) - 1);
-                let scale = (1u32 << mant_bits) as f32;
-                if exp == 0 {
-                    // Denormal: no implicit leading one.
-                    mant as f32 / scale * 2f32.powi(-14)
-                } else {
-                    (1.0 + mant as f32 / scale) * 2f32.powi(exp as i32 - 15)
-                }
-            };
-            let c0 = small(w & 0x7ff, 6);
-            let c1 = small((w >> 11) & 0x7ff, 6);
-            let c2 = small((w >> 22) & 0x3ff, 5);
-            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let c0 = vitars_platform::gpu::small_float_lane_to_byte(w & 0x7ff, 6);
+            let c1 = vitars_platform::gpu::small_float_lane_to_byte((w >> 11) & 0x7ff, 6);
+            let c2 = vitars_platform::gpu::small_float_lane_to_byte((w >> 22) & 0x3ff, 5);
             match swizzle {
-                1 => [q(c2), q(c1), q(c0), 255], // RGB
-                _ => [q(c0), q(c1), q(c2), 255], // BGR
+                1 => [c2, c1, c0, 255], // RGB
+                _ => [c0, c1, c2, 255], // BGR
             }
         }
         // SE5M9M9M9: three 9-bit mantissas sharing one 5-bit exponent (bias 15, no implicit

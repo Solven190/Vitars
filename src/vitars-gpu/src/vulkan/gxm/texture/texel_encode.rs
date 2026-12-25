@@ -4,15 +4,12 @@
 
 use super::super::*;
 
-use crate::gxm::f32_to_half;
-
 /// An 8-bit surface's texel from its RGBA bytes: the
 /// inverse of the equivalent texture format's decode at
 /// the same selector, quantised as the core writeback
 /// quantises where it has an encoder.
 pub(in super::super) fn encode_texel_bytes(base: u32, sel: u32, px: &[u8], out: &mut [u8]) {
     let (r, g, b, a) = (px[0], px[1], px[2], px[3]);
-    let v = |c: u8| c as f32 / 255.0;
     match base {
         // Four byte lanes permuted by the selector.
         0x0000_0000 | 0xD080_0000 | 0xE080_0000 => {
@@ -59,12 +56,17 @@ pub(in super::super) fn encode_texel_bytes(base: u32, sel: u32, px: &[u8], out: 
                 | quantise(lanes[0], 3);
             put(out, &(w as u16).to_le_bytes());
         }
-        0xF000_0000 => put(out, &f32_to_half(v(r)).to_le_bytes()),
+        // The float formats on a byte attachment, their
+        // lanes spelled from the byte on the bits.
+        0xF000_0000 => put(out, &vitars_platform::gpu::unorm8_to_half(r).to_le_bytes()),
         0x0080_0000 => {
-            put(out, &f32_to_half(v(r)).to_le_bytes());
-            put(&mut out[2..], &f32_to_half(v(g)).to_le_bytes());
+            put(out, &vitars_platform::gpu::unorm8_to_half(r).to_le_bytes());
+            put(
+                &mut out[2..],
+                &vitars_platform::gpu::unorm8_to_half(g).to_le_bytes(),
+            );
         }
-        0x1080_0000 => put(out, &v(r).to_le_bytes()),
+        0x1080_0000 => put(out, &vitars_platform::gpu::unorm8_to_f32(r).to_le_bytes()),
         0x2080_0000 => put(out, &snorm(r, 32767).to_le_bytes()),
         0x3080_0000 => {
             put(out, &snorm(r, 32767).to_le_bytes());
@@ -101,9 +103,9 @@ pub(in super::super) fn encode_texel_bytes(base: u32, sel: u32, px: &[u8], out: 
         }
         0x2100_0000 => {
             let (l0, l1, l2) = if sel == 1 { (b, g, r) } else { (r, g, b) };
-            let w = unsigned_float(v(l0), 6)
-                | (unsigned_float(v(l1), 6) << 11)
-                | (unsigned_float(v(l2), 5) << 22);
+            let w = vitars_platform::gpu::unorm8_to_unsigned_float(l0, 6)
+                | (vitars_platform::gpu::unorm8_to_unsigned_float(l1, 6) << 11)
+                | (vitars_platform::gpu::unorm8_to_unsigned_float(l2, 5) << 22);
             put(out, &w.to_le_bytes());
         }
         0x3100_0000 => put(out, &encode_se5([r, g, b], sel).to_le_bytes()),

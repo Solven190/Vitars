@@ -55,30 +55,6 @@ pub(in super::super) fn encode_se5(rgb: [u8; 3], sel: u32) -> u32 {
     (exp << 27) | ((m[2] as u32) << 18) | ((m[1] as u32) << 9) | m[0] as u32
 }
 
-/// `v` as an unsigned small float - 5 exponent bits (bias
-/// 15) over `mant` mantissa bits, no sign - rounded to
-/// nearest, as the core writeback packs the float lanes.
-pub(in super::super) fn unsigned_float(v: f32, mant: u32) -> u32 {
-    if v.is_nan() || v <= 0.0 {
-        return 0;
-    }
-    let max_finite = (30 << mant) | ((1 << mant) - 1);
-    let bits = v.to_bits();
-    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-    let frac = bits & 0x7f_ffff;
-    let (full, shift) = if exp >= 1 {
-        ((exp as u32) << 23 | frac, 23 - mant)
-    } else {
-        let s = (23 - mant) as i32 + 1 - exp;
-        if s >= 32 {
-            return 0;
-        }
-        (frac | 0x80_0000, s as u32)
-    };
-    let r = (full + (1 << (shift - 1))) >> shift;
-    r.min(max_finite)
-}
-
 /// For each byte, the 10-bit float word whose decode is
 /// nearest it; ties take the smaller word.
 pub(in super::super) fn ten_bit_nearest() -> &'static [u16; 256] {
@@ -87,7 +63,8 @@ pub(in super::super) fn ten_bit_nearest() -> &'static [u16; 256] {
         let mut best = [0u16; 256];
         let mut err = [i32::MAX; 256];
         for word in 0u16..1024 {
-            let decoded = decode_ten_bit_float(word) as i32;
+            let decoded =
+                vitars_platform::gpu::small_float_lane_to_byte(u32::from(word), 5) as i32;
             for (c, (b, e)) in best.iter_mut().zip(err.iter_mut()).enumerate() {
                 let d = (decoded - c as i32).abs();
                 if d < *e {
@@ -98,35 +75,6 @@ pub(in super::super) fn ten_bit_nearest() -> &'static [u16; 256] {
         }
         best
     })
-}
-
-/// One 10-bit lane of U2F10F10F10 as the decoder reads it.
-pub(in super::super) fn ten_bit_float(bits: u16) -> f32 {
-    let (exp, mant) = (bits >> 5, bits & 0x1f);
-    // Powers of two by exponent field, exact as `powi`.
-    if exp == 0 {
-        mant as f32 * f32::from_bits(108 << 23)
-    } else {
-        (1.0 + mant as f32 / 32.0) * f32::from_bits(((exp as u32) + 112) << 23)
-    }
-}
-
-pub(in super::super) fn decode_ten_bit_float(bits: u16) -> u8 {
-    (ten_bit_float(bits).clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-/// One unsigned small-float lane - 5 exponent bits (bias
-/// 15) over `mant_bits` mantissa bits, no sign - as the
-/// decoder reads it.
-pub(in super::super) fn small_float(bits: u32, mant_bits: u32) -> f32 {
-    let exp = bits >> mant_bits;
-    let mant = bits & ((1 << mant_bits) - 1);
-    let scale = (1u32 << mant_bits) as f32;
-    if exp == 0 {
-        mant as f32 / scale * f32::from_bits(113 << 23)
-    } else {
-        (1.0 + mant as f32 / scale) * f32::from_bits((exp + 112) << 23)
-    }
 }
 
 pub(in super::super) fn unorm16_to_u8(raw: u16) -> u8 {
@@ -913,6 +861,265 @@ mod tests {
         assert!(!decode_float_rows(0x12, 0, &[0; 4], 4, &mut [0; 8]));
     }
 
+    /// The packed-float byte seam and the byte
+    /// attachment's float encode are the float spellings
+    /// bit for bit: every lane value of F11F11F10 and
+    /// U2F10F10F10 in every position through the byte
+    /// decode, selector swap, 2-bit alpha, exponent 31
+    /// and a short guest included, and every byte in
+    /// every lane through the F16, F16F16, F32 and
+    /// F11F11F10 encodes against the division by 255 and
+    /// narrowing - the paths they replace. The lane and
+    /// byte helpers sweep whole in the platform oracle
+    /// beside them; SE5M9M9M9 and the U2F10F10F10 table
+    /// already spelled theirs on the bits.
+    #[test]
+    fn packed_float_byte_seam_and_encode_match_float_spelling() {
+        use super::super::texel_encode::encode_texel_bytes;
+        let small = |bits: u32, mant: u32| -> f32 {
+            let exp = bits >> mant;
+            let frac = bits & ((1 << mant) - 1);
+            let scale = (1u32 << mant) as f32;
+            if exp == 0 {
+                frac as f32 / scale * f32::from_bits(113 << 23)
+            } else {
+                (1.0 + frac as f32 / scale) * f32::from_bits((exp + 112) << 23)
+            }
+        };
+        let clamp_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        for sel in [0, 1, 2] {
+            for lane in 0..2048u32 {
+                for word in [
+                    lane,
+                    lane << 11,
+                    (lane & 0x3ff) << 22,
+                    lane | lane << 11 | (lane & 0x3ff) << 22,
+                ] {
+                    let c0 = clamp_byte(small(word & 0x7ff, 6));
+                    let c1 = clamp_byte(small((word >> 11) & 0x7ff, 6));
+                    let c2 = clamp_byte(small((word >> 22) & 0x3ff, 5));
+                    let want = if sel == 1 {
+                        [c2, c1, c0, 255]
+                    } else {
+                        [c0, c1, c2, 255]
+                    };
+                    assert_eq!(
+                        decode_rgba8(0x1a, sel, &word.to_le_bytes()),
+                        want,
+                        "f11 sel {sel} word {word:#010x}"
+                    );
+                }
+            }
+            for lane in 0..1024u32 {
+                for alpha in 0..4u32 {
+                    let word = alpha << 30 | lane | lane << 10 | lane << 20;
+                    let ten = clamp_byte(small(lane, 5));
+                    let a = (alpha as f32 / 3.0 * 255.0).round() as u8;
+                    assert_eq!(
+                        decode_rgba8(0x9a, sel, &word.to_le_bytes()),
+                        [ten, ten, ten, a],
+                        "u2f10 sel {sel} word {word:#010x}"
+                    );
+                }
+            }
+            for base_format in [0x1a, 0x9a] {
+                for len in 0..4 {
+                    let guest = [0xffu8, 0x7f, 0xc0, 0x01];
+                    let mut padded = [0u8; 4];
+                    padded[..len].copy_from_slice(&guest[..len]);
+                    assert_eq!(
+                        decode_rgba8(base_format, sel, &guest[..len]),
+                        decode_rgba8(base_format, sel, &padded),
+                        "base {base_format:#04x} sel {sel} len {len}"
+                    );
+                }
+            }
+        }
+        let unsigned_float = |v: f32, mant: u32| {
+            if v.is_nan() || v <= 0.0 {
+                return 0;
+            }
+            let max_finite = (30 << mant) | ((1 << mant) - 1);
+            let bits = v.to_bits();
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let frac = bits & 0x7f_ffff;
+            let (full, shift) = if exp >= 1 {
+                ((exp as u32) << 23 | frac, 23 - mant)
+            } else {
+                let s = (23 - mant) as i32 + 1 - exp;
+                if s >= 32 {
+                    return 0;
+                }
+                (frac | 0x80_0000, s as u32)
+            };
+            ((full + (1 << (shift - 1))) >> shift).min(max_finite)
+        };
+        for sel in [0, 1, 2] {
+            for c in 0..=255u8 {
+                let px = [c, 255 - c, c ^ 0xa5, 255];
+                let v = |lane: u8| lane as f32 / 255.0;
+                let mut out = [0u8; 4];
+                encode_texel_bytes(0xF000_0000, sel, &px, &mut out);
+                assert_eq!(
+                    out[..2],
+                    vitars_platform::gpu::f32_to_half(v(px[0])).to_le_bytes(),
+                    "f16 sel {sel} byte {c}"
+                );
+                encode_texel_bytes(0x0080_0000, sel, &px, &mut out);
+                assert_eq!(
+                    out[..2],
+                    vitars_platform::gpu::f32_to_half(v(px[0])).to_le_bytes(),
+                    "f16f16 sel {sel} byte {c}"
+                );
+                assert_eq!(
+                    out[2..],
+                    vitars_platform::gpu::f32_to_half(v(px[1])).to_le_bytes(),
+                    "f16f16 sel {sel} byte {c}"
+                );
+                encode_texel_bytes(0x1080_0000, sel, &px, &mut out);
+                assert_eq!(out, v(px[0]).to_le_bytes(), "f32 sel {sel} byte {c}");
+                let (l0, l1, l2) = if sel == 1 {
+                    (px[2], px[1], px[0])
+                } else {
+                    (px[0], px[1], px[2])
+                };
+                let want = unsigned_float(v(l0), 6)
+                    | (unsigned_float(v(l1), 6) << 11)
+                    | (unsigned_float(v(l2), 5) << 22);
+                encode_texel_bytes(0x2100_0000, sel, &px, &mut out);
+                assert_eq!(out, want.to_le_bytes(), "f11 sel {sel} byte {c}");
+            }
+        }
+    }
+
+    /// Synthetic bench: the packed-float byte decode and
+    /// the byte attachment's float encode at the measured
+    /// 720x408 shape and its window shapes, the f32
+    /// widening and division a texel against the
+    /// bit-direct spelling, median a round. Ignored: run
+    /// explicitly, in the profile named.
+    #[test]
+    #[ignore = "bench: run explicitly with --ignored"]
+    fn bench_packed_float_byte_shapes() {
+        use super::super::texel_encode::encode_texel_bytes;
+        for (width, height) in [(720usize, 408usize), (960, 544), (360, 204), (64, 64)] {
+            let count = width * height;
+            let words: Vec<u32> = (0..count)
+                .map(|i| {
+                    let x = (i as u32).wrapping_mul(2_654_435_761) >> 8;
+                    let lane11 = |sh: u32| ((10 + ((x >> sh) % 6)) << 6) | ((x >> sh) & 0x3f);
+                    let lane10 = (10 + ((x >> 9) % 6)) << 5 | ((x >> 9) & 0x1f);
+                    lane11(0) | (lane11(5) << 11) | (lane10 << 22)
+                })
+                .collect();
+            let guest: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let bytes: Vec<[u8; 4]> = (0..count)
+                .map(|i| {
+                    let x = i.wrapping_mul(2_654_435_761) >> 8;
+                    [x as u8, (x >> 8) as u8, (x >> 16) as u8, 255]
+                })
+                .collect();
+            let bench = |name: &str, mut run: Box<dyn FnMut() -> u64>| {
+                for _ in 0..3 {
+                    std::hint::black_box(run());
+                }
+                let mut times = Vec::new();
+                for _ in 0..31 {
+                    let started = std::time::Instant::now();
+                    std::hint::black_box(run());
+                    times.push(started.elapsed().as_secs_f64() * 1000.0);
+                }
+                times.sort_by(f64::total_cmp);
+                eprintln!(
+                    "bench packed byte {width}x{height} {name}: median {:.3}ms",
+                    times[15]
+                );
+            };
+            bench(
+                "decode f32",
+                Box::new(move || {
+                    let small = |bits: u32, mant: u32| -> f32 {
+                        let exp = bits >> mant;
+                        let frac = bits & ((1 << mant) - 1);
+                        let scale = (1u32 << mant) as f32;
+                        if exp == 0 {
+                            frac as f32 / scale * f32::from_bits(113 << 23)
+                        } else {
+                            (1.0 + frac as f32 / scale) * f32::from_bits((exp + 112) << 23)
+                        }
+                    };
+                    let clamp_byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u64;
+                    words
+                        .iter()
+                        .map(|word| {
+                            clamp_byte(small(word & 0x7ff, 6))
+                                + clamp_byte(small((word >> 11) & 0x7ff, 6))
+                                + clamp_byte(small((word >> 22) & 0x3ff, 5))
+                        })
+                        .sum()
+                }),
+            );
+            bench(
+                "decode bits",
+                Box::new(move || {
+                    guest
+                        .chunks_exact(4)
+                        .map(|texel| {
+                            decode_rgba8(0x1a, 0, texel)
+                                .iter()
+                                .map(|byte| u64::from(*byte))
+                                .sum::<u64>()
+                        })
+                        .sum()
+                }),
+            );
+            let encode_bytes = bytes.clone();
+            bench(
+                "encode f11 f32",
+                Box::new(move || {
+                    let unsigned_float = |v: f32, mant: u32| {
+                        if v <= 0.0 {
+                            return 0;
+                        }
+                        let bits = v.to_bits();
+                        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+                        let frac = bits & 0x7f_ffff;
+                        let (full, shift) = if exp >= 1 {
+                            ((exp as u32) << 23 | frac, 23 - mant)
+                        } else {
+                            (frac | 0x80_0000, ((23 - mant) as i32 + 1 - exp) as u32)
+                        };
+                        (full + (1 << (shift - 1))) >> shift
+                    };
+                    encode_bytes
+                        .iter()
+                        .map(|px| {
+                            let v = |lane: u8| lane as f32 / 255.0;
+                            u64::from(
+                                unsigned_float(v(px[0]), 6)
+                                    | (unsigned_float(v(px[1]), 6) << 11)
+                                    | (unsigned_float(v(px[2]), 5) << 22),
+                            )
+                        })
+                        .sum()
+                }),
+            );
+            bench(
+                "encode f11 bits",
+                Box::new(move || {
+                    let mut out = [0u8; 4];
+                    bytes
+                        .iter()
+                        .map(|px| {
+                            encode_texel_bytes(0x2100_0000, 0, px, &mut out);
+                            u64::from(u32::from_le_bytes(out))
+                        })
+                        .sum()
+                }),
+            );
+        }
+    }
+
     /// Synthetic bench: a float target's seed decode at
     /// the measured 720x408 U2F10F10F10 shape and its
     /// window shapes, the f32 widening a texel against
@@ -953,9 +1160,15 @@ mod tests {
                         .iter()
                         .map(|word| {
                             let ten = |sh: u32| {
-                                u64::from(vitars_platform::gpu::f32_to_half(ten_bit_float(
-                                    ((word >> sh) & 0x3ff) as u16,
-                                )))
+                                let bits = (word >> sh) & 0x3ff;
+                                let (exp, mant) = (bits >> 5, bits & 0x1f);
+                                let v = if exp == 0 {
+                                    mant as f32 * f32::from_bits(108 << 23)
+                                } else {
+                                    (1.0 + mant as f32 / 32.0)
+                                        * f32::from_bits((exp + 112) << 23)
+                                };
+                                u64::from(vitars_platform::gpu::f32_to_half(v))
                             };
                             ten(0) + ten(10) + ten(20)
                                 + u64::from(vitars_platform::gpu::f32_to_half(

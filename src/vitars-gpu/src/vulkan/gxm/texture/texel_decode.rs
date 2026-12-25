@@ -104,27 +104,31 @@ pub(in super::super) fn decode_rgba8(base_format: u32, sel: u32, guest: &[u8]) -
                 [ten(0), ten(10), ten(20), a]
             }
         }
-        // U2F10F10F10.
+        // U2F10F10F10, its lanes clamped to the byte on
+        // the bits and the 2-bit alpha by its four bytes.
         0x9a => {
             let w = word32(0);
-            let ten = |sh: u32| decode_ten_bit_float(((w >> sh) & 0x3ff) as u16);
-            let a = (((w >> 30) & 0x3) as f32 / 3.0 * 255.0).round() as u8;
+            let ten = |sh: u32| {
+                vitars_platform::gpu::small_float_lane_to_byte((w >> sh) & 0x3ff, 5)
+            };
+            let a = [0, 85, 170, 255][((w >> 30) & 0x3) as usize];
             if sel == 1 {
                 [ten(20), ten(10), ten(0), a]
             } else {
                 [ten(0), ten(10), ten(20), a]
             }
         }
-        // F11F11F10.
+        // F11F11F10, its lanes clamped to the byte on
+        // the bits.
         0x1a => {
             let w = word32(0);
-            let c0 = small_float(w & 0x7ff, 6);
-            let c1 = small_float((w >> 11) & 0x7ff, 6);
-            let c2 = small_float((w >> 22) & 0x3ff, 5);
+            let c0 = vitars_platform::gpu::small_float_lane_to_byte(w & 0x7ff, 6);
+            let c1 = vitars_platform::gpu::small_float_lane_to_byte((w >> 11) & 0x7ff, 6);
+            let c2 = vitars_platform::gpu::small_float_lane_to_byte((w >> 22) & 0x3ff, 5);
             if sel == 1 {
-                [clamp_byte(c2), clamp_byte(c1), clamp_byte(c0), 255]
+                [c2, c1, c0, 255]
             } else {
-                [clamp_byte(c0), clamp_byte(c1), clamp_byte(c2), 255]
+                [c0, c1, c2, 255]
             }
         }
         // SE5M9M9M9, its lanes clamped to the byte on

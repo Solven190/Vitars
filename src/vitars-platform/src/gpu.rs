@@ -364,6 +364,162 @@ pub fn se5_lane_to_byte(mantissa: u32, exp: u32) -> u8 {
     ((mantissa * 255 + (1 << (shift - 1))) >> shift) as u8
 }
 
+/// One unsigned small-float lane - 5 exponent bits (bias
+/// 15) over `mant` mantissa bits, no sign, the F11F11F10
+/// and U2F10F10F10 lanes - as the byte a sample reads:
+/// its value clamped to one, scaled by 255, rounded half
+/// up, beside [`se5_lane_to_byte`]. The lane is a dyadic
+/// value whole, so the float decode and clamp it
+/// replaces landed on this scaling exactly; widening
+/// through f32 priced every texel a byte seam or the
+/// software decoder read of a packed-float surface. A
+/// lane has only 1,024 or 2,048 spellings, so the byte
+/// is tabled by the scaling itself at compile time, as
+/// the S8 halves are tabled beside their decode.
+pub fn small_float_lane_to_byte(bits: u32, mant: u32) -> u8 {
+    if mant == 5 {
+        SMALL_FLOAT5_BYTE[(bits & 0x3ff) as usize]
+    } else {
+        SMALL_FLOAT6_BYTE[(bits & 0x7ff) as usize]
+    }
+}
+
+const fn small_float_lane_byte(bits: u32, mant: u32) -> u8 {
+    let exp = bits >> mant;
+    if exp >= 15 {
+        return 255;
+    }
+    let frac = bits & ((1 << mant) - 1);
+    // The value is `sig` scaled by 2^-shift, subnormal
+    // lanes carrying no implicit one.
+    let (sig, shift) = if exp == 0 {
+        (frac, mant + 14)
+    } else {
+        ((1 << mant) | frac, mant + 15 - exp)
+    };
+    ((sig * 255 + (1 << (shift - 1))) >> shift) as u8
+}
+
+const SMALL_FLOAT5_BYTE: [u8; 1024] = {
+    let mut table = [0u8; 1024];
+    let mut bits = 0;
+    while bits < 1024 {
+        table[bits] = small_float_lane_byte(bits as u32, 5);
+        bits += 1;
+    }
+    table
+};
+
+const SMALL_FLOAT6_BYTE: [u8; 2048] = {
+    let mut table = [0u8; 2048];
+    let mut bits = 0;
+    while bits < 2048 {
+        table[bits] = small_float_lane_byte(bits as u32, 6);
+        bits += 1;
+    }
+    table
+};
+
+/// One byte lane over 255 as the significand of a float
+/// format with `mant` mantissa bits, with the value's
+/// own exponent: the byte attachment's float encode
+/// spelled on the integers alone, where dividing by 255
+/// in f32 and narrowing priced every texel of a float
+/// surface held on bytes. No byte over 255 lands on a
+/// rounding tie - a tie is dyadic, and 255 shares no
+/// factor with a power of two - so rounding half up on
+/// the scaled byte is the nearest the float division
+/// and narrowing landed, ties to even included. A byte
+/// has only 256 spellings, so each width's encode is
+/// tabled by this scaling at compile time, as the
+/// U2F10F10F10 nearest word is tabled beside its encode.
+const fn unorm8_significand(c: u8, mant: u32) -> (i32, u32) {
+    let lead = 31 - (c as u32).leading_zeros() as i32;
+    // The value sits in [2^(lead-8), 2^(lead-7)) unless
+    // the byte's top bits carry it over the upper bound.
+    let mut exp = if (c as u32) << 7 >= 255 << lead {
+        lead - 7
+    } else {
+        lead - 8
+    };
+    let shift = (mant as i32 - exp) as u32;
+    let mut sig = (((c as u64) << shift) + 127) / 255;
+    if sig == 1 << (mant + 1) {
+        sig >>= 1;
+        exp += 1;
+    }
+    (exp, sig as u32)
+}
+
+const UNORM8_HALF: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut c = 1;
+    while c < 256 {
+        let (exp, sig) = unorm8_significand(c as u8, 10);
+        table[c] = (((exp + 15) as u32) << 10 | (sig - 1024)) as u16;
+        c += 1;
+    }
+    table
+};
+
+const UNORM8_F32: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut c = 1;
+    while c < 256 {
+        let (exp, sig) = unorm8_significand(c as u8, 23);
+        table[c] = ((exp + 127) as u32) << 23 | (sig - (1 << 23));
+        c += 1;
+    }
+    table
+};
+
+const UNORM8_SMALL5: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut c = 1;
+    while c < 256 {
+        let (exp, sig) = unorm8_significand(c as u8, 5);
+        table[c] = (((exp + 15) as u32) << 5 | (sig - 32)) as u16;
+        c += 1;
+    }
+    table
+};
+
+const UNORM8_SMALL6: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut c = 1;
+    while c < 256 {
+        let (exp, sig) = unorm8_significand(c as u8, 6);
+        table[c] = (((exp + 15) as u32) << 6 | (sig - 64)) as u16;
+        c += 1;
+    }
+    table
+};
+
+/// A byte lane over 255 as the half it encodes to on a
+/// byte attachment: the value is normal in a half whole,
+/// a byte step standing far above the subnormal range.
+pub fn unorm8_to_half(c: u8) -> u16 {
+    UNORM8_HALF[c as usize]
+}
+
+/// A byte lane over 255 as the f32 it encodes to on a
+/// byte attachment.
+pub fn unorm8_to_f32(c: u8) -> f32 {
+    f32::from_bits(UNORM8_F32[c as usize])
+}
+
+/// A byte lane over 255 as an unsigned small float -
+/// 5 exponent bits (bias 15) over `mant` mantissa bits,
+/// no sign - the F11F11F10 encode a byte attachment
+/// spells.
+pub fn unorm8_to_unsigned_float(c: u8, mant: u32) -> u32 {
+    if mant == 5 {
+        u32::from(UNORM8_SMALL5[c as usize])
+    } else {
+        u32::from(UNORM8_SMALL6[c as usize])
+    }
+}
+
 /// Encode an f32 as an IEEE-754 half-float,
 /// round-to-nearest-even, overflow saturating to
 /// infinity and underflow through the subnormals.
@@ -2497,7 +2653,8 @@ mod tests {
     use super::{
         TexelSeam, TextureIdentityCounts, TextureIdentityEvent, color_format_to_texture_format,
         decode_wide_texel, f32_to_half, half_to_f32, half_to_unorm2, half_to_unsigned_float,
-        halves_to_se5, se5_lane_to_byte, se5_lane_to_half, wide_base_format,
+        halves_to_se5, se5_lane_to_byte, se5_lane_to_half, small_float_lane_to_byte,
+        unorm8_to_f32, unorm8_to_half, unorm8_to_unsigned_float, wide_base_format,
     };
 
     #[test]
@@ -2731,6 +2888,64 @@ mod tests {
                     se5_lane_to_byte(mantissa, exp),
                     (v.clamp(0.0, 1.0) * 255.0).round() as u8,
                     "mantissa {mantissa} exp {exp}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn packed_float_byte_spelling_matches_float_decode_and_encode() {
+        // The float spellings this replaces, as oracle:
+        // every packed lane value at both mantissa widths
+        // clamped to the byte, and every byte encoded to
+        // a half, an f32 and both small-float widths
+        // through the division by 255.
+        let small = |bits: u32, mant: u32| -> f32 {
+            let exp = bits >> mant;
+            let frac = bits & ((1 << mant) - 1);
+            let scale = (1u32 << mant) as f32;
+            if exp == 0 {
+                frac as f32 / scale * f32::from_bits(113 << 23)
+            } else {
+                (1.0 + frac as f32 / scale) * f32::from_bits((exp + 112) << 23)
+            }
+        };
+        for mant in [5, 6] {
+            for bits in 0..(1u32 << (mant + 5)) {
+                assert_eq!(
+                    small_float_lane_to_byte(bits, mant),
+                    (small(bits, mant).clamp(0.0, 1.0) * 255.0).round() as u8,
+                    "bits {bits:#x} mant {mant}"
+                );
+            }
+        }
+        let unsigned_float = |v: f32, mant: u32| {
+            if v.is_nan() || v <= 0.0 {
+                return 0;
+            }
+            let max_finite = (30 << mant) | ((1 << mant) - 1);
+            let bits = v.to_bits();
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let frac = bits & 0x7f_ffff;
+            let (full, shift) = if exp >= 1 {
+                ((exp as u32) << 23 | frac, 23 - mant)
+            } else {
+                let s = (23 - mant) as i32 + 1 - exp;
+                if s >= 32 {
+                    return 0;
+                }
+                (frac | 0x80_0000, s as u32)
+            };
+            ((full + (1 << (shift - 1))) >> shift).min(max_finite)
+        };
+        for c in 0..=255u8 {
+            let v = c as f32 / 255.0;
+            assert_eq!(unorm8_to_half(c), f32_to_half(v), "byte {c} half");
+            assert_eq!(unorm8_to_f32(c).to_bits(), v.to_bits(), "byte {c} f32");
+            for mant in [5, 6] {
+                assert_eq!(
+                    unorm8_to_unsigned_float(c, mant),
+                    unsigned_float(v, mant),
+                    "byte {c} mant {mant}"
                 );
             }
         }
