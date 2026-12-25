@@ -490,6 +490,7 @@ mod state;
 mod surface_stats;
 mod target_sample;
 mod texture_cache;
+mod texture_plan;
 mod vertex_cache;
 mod vertex_pack;
 
@@ -523,7 +524,7 @@ use planned::*;
 use readback::*;
 use resource_pool::*;
 use retained_colour::*;
-use scene_plan::TextureDedup;
+use scene_plan::{TextureDedup, convert_dedup_hash};
 use scene_resources::*;
 #[cfg(test)]
 use scene_plan::clamp_indices_into;
