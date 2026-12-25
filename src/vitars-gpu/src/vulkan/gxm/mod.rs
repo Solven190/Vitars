@@ -482,6 +482,7 @@ mod readback;
 mod resource_pool;
 mod retained_colour;
 mod scene_plan;
+mod scene_resources;
 mod scene_submit;
 mod self_window;
 mod state;
@@ -522,9 +523,9 @@ use readback::*;
 use resource_pool::*;
 use retained_colour::*;
 use scene_plan::TextureDedup;
+use scene_resources::*;
 #[cfg(test)]
 use scene_plan::clamp_indices_into;
-use scene_submit::*;
 use self_window::*;
 use state::*;
 use surface_stats::*;
