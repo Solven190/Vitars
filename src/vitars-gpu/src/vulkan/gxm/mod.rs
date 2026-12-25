@@ -486,6 +486,7 @@ mod scene_plan;
 mod scene_record;
 mod scene_resources;
 mod scene_submit;
+mod seed_pipeline;
 mod self_window;
 mod state;
 mod surface_stats;
