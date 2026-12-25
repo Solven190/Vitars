@@ -61,21 +61,6 @@ impl GxmSceneRenderer {
                     new_layout, image, aspect,
                 )
             };
-            let colour_barrier = |src_stage,
-                                  dst_stage,
-                                  src_access,
-                                  dst_access,
-                                  old_layout,
-                                  new_layout,
-                                  image| {
-                record_colour_barrier(
-                    d, command, src_stage, dst_stage, src_access, dst_access, old_layout,
-                    new_layout, image,
-                )
-            };
-            let memory_barrier = |src_stage, dst_stage, src_access, dst_access| {
-                record_memory_barrier(d, command, src_stage, dst_stage, src_access, dst_access)
-            };
             record_window_fills(d, command, planned, res);
             let mut scratch_used = record_conversions(
                 self,
@@ -187,114 +172,16 @@ impl GxmSceneRenderer {
 
             record_expand(self, d, command, planned, res, store_colour, expand_set);
 
-            // The colour attachment rests in transfer-source
-            // layout for composition, sampling or the next
-            // frame: it is the retained image itself where the
-            // pass retained, so nothing copies out whole; to
-            // the CPU only where the final picture or a small
-            // writeback needs the bytes. A pass neither
-            // retains nor reads back copies nothing.
-            if planned.readback || store_colour.is_some() {
-                colour_barrier(
-                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    colour_attachment,
-                );
-                if let Some((retained, initialized)) = store_colour
-                    && retained != colour_attachment
-                    && expand_set.is_none()
-                {
-                    colour_barrier(
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        if initialized {
-                            vk::AccessFlags::TRANSFER_READ
-                        } else {
-                            vk::AccessFlags::empty()
-                        },
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        if initialized {
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-                        } else {
-                            vk::ImageLayout::UNDEFINED
-                        },
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        retained,
-                    );
-                    d.cmd_copy_image(
-                        command,
-                        colour_attachment,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        retained,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[vk::ImageCopy::default()
-                            .src_subresource(vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: 0,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })
-                            .dst_subresource(vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: 0,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })
-                            .extent(vk::Extent3D {
-                                width: planned.width,
-                                height: planned.height,
-                                depth: 1,
-                            })],
-                    );
-                    colour_barrier(
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::AccessFlags::TRANSFER_READ,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        retained,
-                    );
-                }
-                if planned.readback {
-                    // The scratch buffer's last byte-view read
-                    // orders before this write reuses it.
-                    if scratch_used {
-                        memory_barrier(
-                            vk::PipelineStageFlags::TRANSFER
-                                | vk::PipelineStageFlags::FRAGMENT_SHADER
-                                | vk::PipelineStageFlags::COMPUTE_SHADER,
-                            vk::PipelineStageFlags::TRANSFER,
-                            vk::AccessFlags::TRANSFER_READ
-                                | vk::AccessFlags::SHADER_READ
-                                | vk::AccessFlags::SHADER_WRITE,
-                            vk::AccessFlags::TRANSFER_WRITE,
-                        );
-                    }
-                    d.cmd_copy_image_to_buffer(
-                        command,
-                        colour_attachment,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        res.readback_buffer,
-                        &[vk::BufferImageCopy::default()
-                            .image_subresource(vk::ImageSubresourceLayers {
-                                aspect_mask: vk::ImageAspectFlags::COLOR,
-                                mip_level: 0,
-                                base_array_layer: 0,
-                                layer_count: 1,
-                            })
-                            .image_extent(vk::Extent3D {
-                                width: planned.width,
-                                height: planned.height,
-                                depth: 1,
-                            })],
-                    );
-                }
-            }
+            record_colour_store(
+                d,
+                command,
+                planned,
+                res,
+                colour_attachment,
+                store_colour,
+                expand_set,
+                scratch_used,
+            );
 
             // Depth store: the attachment is the retained image
             // itself, resting in transfer-source layout for a
