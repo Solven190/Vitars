@@ -1,8 +1,11 @@
 //! The scene plan's gates: whether the final pass may
 //! render at twice the guest extent, whether its depth
 //! attachment has no reader at all, whether destination
-//! reads take the input attachment, and whether the pass
-//! renders into the retained colour image itself. Each
+//! reads take the input attachment, whether the pass
+//! renders into the retained colour image itself,
+//! whether a self window may convert out of the colour
+//! attachment, and which format features that attachment
+//! must carry. Each
 //! judgement is pure over the facts planning already
 //! holds, so each denying fact is pinned by a test
 //! instead of resting on a long boolean chain in the
@@ -11,6 +14,8 @@
 //! closures the gate calls only where the cheap facts
 //! still allow, exactly where the planner's chain
 //! reached them.
+
+use ash::vk;
 
 /// The depth attachment no reader touches: no stencil
 /// plane (which already covers a named stencil surface,
@@ -168,6 +173,64 @@ impl AdoptColourGate {
             && self.samples == 1
             && self.retain_colour
             && load_unbound()
+    }
+}
+
+/// A self window converting out of the colour
+/// attachment: single-sample with a colour target at
+/// all, judged on the exact window spelling alone,
+/// before planning. A binding the judgement then keeps
+/// on an earlier answer costs the sampled requirement
+/// below, never correctness; a window the gate misses
+/// would sample an attachment whose format was never
+/// required to sample.
+pub(super) struct SelfWindowGate {
+    pub(super) depth_only: bool,
+    pub(super) samples: u32,
+}
+
+impl SelfWindowGate {
+    /// `window_bound` answers whether any rasterising
+    /// draw binds the target's own surface in a spelling
+    /// the self window takes; it runs only where the
+    /// cheap facts still allow.
+    pub(super) fn allows(self, window_bound: impl FnOnce() -> bool) -> bool {
+        !self.depth_only && self.samples == 1 && window_bound()
+    }
+}
+
+/// The format features the colour attachment must
+/// carry, judged up front so a device that cannot
+/// serve the pass refuses whole instead of failing at
+/// image creation: attach and read back always, blend
+/// unless the colour is raw64 words, take the seeding
+/// copy when composing - sampled as the seed texture
+/// at a multisample count - and sample where a self
+/// window converts out of it.
+pub(super) struct ColourRequired {
+    pub(super) raw_colour: bool,
+    pub(super) loads: bool,
+    pub(super) samples: u32,
+    pub(super) self_window: bool,
+}
+
+impl ColourRequired {
+    pub(super) fn flags(self) -> vk::FormatFeatureFlags {
+        let mut required =
+            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC;
+        if !self.raw_colour {
+            required |= vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
+        }
+        if self.loads {
+            required |= vk::FormatFeatureFlags::TRANSFER_DST;
+            if self.samples > 1 {
+                required |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
+            }
+        }
+        if self.self_window {
+            required |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
+        }
+        required
     }
 }
 
@@ -399,5 +462,102 @@ mod tests {
             // A cheap denial never scans the direct binds.
             assert!(!deny.allows(|| panic!("bind scan reached")));
         }
+    }
+
+    #[test]
+    fn self_window_allows_only_the_single_sample_colour_pass() {
+        let gate = || SelfWindowGate {
+            depth_only: false,
+            samples: 1,
+        };
+        assert!(gate().allows(|| true));
+        assert!(!gate().allows(|| false));
+        for deny in [
+            SelfWindowGate {
+                depth_only: true,
+                ..gate()
+            },
+            SelfWindowGate {
+                samples: 4,
+                ..gate()
+            },
+        ] {
+            // A cheap denial never scans the bound textures.
+            assert!(!deny.allows(|| panic!("texture scan reached")));
+        }
+    }
+
+    fn colour_required() -> ColourRequired {
+        ColourRequired {
+            raw_colour: false,
+            loads: false,
+            samples: 1,
+            self_window: false,
+        }
+    }
+
+    #[test]
+    fn colour_required_names_each_feature_fact() {
+        use vk::FormatFeatureFlags as F;
+        // A clearing single-sample pass attaches, blends
+        // and reads back, and nothing more.
+        assert_eq!(
+            colour_required().flags(),
+            F::COLOR_ATTACHMENT | F::TRANSFER_SRC | F::COLOR_ATTACHMENT_BLEND
+        );
+        // Raw64 words never blend.
+        assert_eq!(
+            ColourRequired {
+                raw_colour: true,
+                ..colour_required()
+            }
+            .flags(),
+            F::COLOR_ATTACHMENT | F::TRANSFER_SRC
+        );
+        // A single-sample load takes the seeding copy;
+        // a multisampled load also samples as its seed.
+        assert_eq!(
+            ColourRequired {
+                loads: true,
+                ..colour_required()
+            }
+            .flags(),
+            F::COLOR_ATTACHMENT
+                | F::TRANSFER_SRC
+                | F::COLOR_ATTACHMENT_BLEND
+                | F::TRANSFER_DST
+        );
+        assert_eq!(
+            ColourRequired {
+                loads: true,
+                samples: 4,
+                ..colour_required()
+            }
+            .flags(),
+            F::COLOR_ATTACHMENT
+                | F::TRANSFER_SRC
+                | F::COLOR_ATTACHMENT_BLEND
+                | F::TRANSFER_DST
+                | F::SAMPLED_IMAGE
+        );
+        // Multisampling alone, clearing, samples nothing.
+        assert_eq!(
+            ColourRequired {
+                samples: 4,
+                ..colour_required()
+            }
+            .flags(),
+            colour_required().flags()
+        );
+        // A self window samples the attachment it
+        // converts out of, load or clear.
+        assert_eq!(
+            ColourRequired {
+                self_window: true,
+                ..colour_required()
+            }
+            .flags(),
+            colour_required().flags() | F::SAMPLED_IMAGE
+        );
     }
 }

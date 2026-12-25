@@ -167,28 +167,15 @@ impl GxmSceneRenderer {
         // this one up front.
         let colour = ColourKind::of(target);
         let colour_features = device.format_features(colour.format());
-        let mut colour_required =
-            vk::FormatFeatureFlags::COLOR_ATTACHMENT | vk::FormatFeatureFlags::TRANSFER_SRC;
-        if colour != ColourKind::Raw64 {
-            colour_required |= vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
-        }
-        if start.loads() {
-            // A single-sample load copies the retained image in;
-            // a multisampled load uploads it as the seed texture
-            // the seed draw loads per texel.
-            colour_required |= vk::FormatFeatureFlags::TRANSFER_DST;
-            if samples > 1 {
-                colour_required |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
-            }
-        }
         // A self window converts out of the attachment, so
-        // the attachment format must sample. Judged on the
-        // exact window spelling alone, before planning:
-        // a binding the judgement then keeps on an earlier
-        // answer costs the requirement, never correctness.
-        let self_window_possible = depth_only.is_none()
-            && samples == 1
-            && scene.draws.iter().filter(|draw| !skipped(draw)).any(|draw| {
+        // the attachment format must sample; the gate's
+        // facts and their tests live in scene_gates.
+        let self_window_possible = SelfWindowGate {
+            depth_only: depth_only.is_some(),
+            samples,
+        }
+        .allows(|| {
+            scene.draws.iter().filter(|draw| !skipped(draw)).any(|draw| {
                 draw.gxp.as_ref().is_some_and(|gxp| {
                     gxp.textures
                         .iter()
@@ -202,10 +189,15 @@ impl GxmSceneRenderer {
                                 .is_some()
                         })
                 })
-            });
-        if self_window_possible {
-            colour_required |= vk::FormatFeatureFlags::SAMPLED_IMAGE;
+            })
+        });
+        let colour_required = ColourRequired {
+            raw_colour: colour == ColourKind::Raw64,
+            loads: start.loads(),
+            samples,
+            self_window: self_window_possible,
         }
+        .flags();
         // A raw pass retaining its surface expands the
         // multisampled attachment per sample: the format
         // must sample at the guest count, or the raw grid
