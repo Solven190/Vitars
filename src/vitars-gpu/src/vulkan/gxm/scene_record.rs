@@ -48,19 +48,6 @@ impl GxmSceneRenderer {
         // registers in its store at submission, before any
         // later pass plans against it.
         unsafe {
-            let depth_barrier = |src_stage,
-                                 dst_stage,
-                                 src_access,
-                                 dst_access,
-                                 old_layout,
-                                 new_layout,
-                                 image,
-                                 aspect| {
-                record_depth_barrier(
-                    d, command, src_stage, dst_stage, src_access, dst_access, old_layout,
-                    new_layout, image, aspect,
-                )
-            };
             record_window_fills(d, command, planned, res);
             let mut scratch_used = record_conversions(
                 self,
@@ -183,58 +170,7 @@ impl GxmSceneRenderer {
                 scratch_used,
             );
 
-            // Depth store: the attachment is the retained image
-            // itself, resting in transfer-source layout for a
-            // later load after this barrier; the copy below is
-            // only for a pass whose attachment was not retained.
-            // The barrier carries the fragment tests' writes to
-            // the transfer read.
-            if let Some(retained) = store_image {
-                depth_barrier(
-                    vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
-                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
-                        | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    depth_attachment,
-                    depth_aspect(planned.depth_format),
-                );
-                if retained == depth_attachment {
-                    // Already resting where a later load expects.
-                } else {
-                depth_barrier(
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::AccessFlags::empty(),
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::ImageLayout::UNDEFINED,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    retained,
-                    depth_aspect(planned.depth_format),
-                );
-                d.cmd_copy_image(
-                    command,
-                    depth_attachment,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    retained,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &depth_copy_regions(planned.depth_format, planned.width, planned.height),
-                );
-                depth_barrier(
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::AccessFlags::TRANSFER_WRITE,
-                    vk::AccessFlags::TRANSFER_READ,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    retained,
-                    depth_aspect(planned.depth_format),
-                );
-                }
-            }
+            record_depth_store(d, command, planned, depth_attachment, store_image);
         }
         binds
     }
