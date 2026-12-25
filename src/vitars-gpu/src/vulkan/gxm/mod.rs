@@ -304,6 +304,7 @@ mod mixed_overlay;
 mod mixed_patch;
 mod msaa_raw;
 mod overlay_cover;
+mod overlay_rows;
 mod pass_cache;
 mod pass_shape;
 mod pipeline_cache;
