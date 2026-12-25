@@ -44,7 +44,7 @@
 use vitars_platform::gpu::{GxmTexture, RttTarget, TexelSeam, Texels};
 
 use super::msaa_raw::stored_extent;
-use super::state::ColourKind;
+use super::draw_state::ColourKind;
 use crate::gxm::{
     f32_to_half, float_guest_chain_present, guest_chain_selected, guest_levels_rule,
     guest_mip_bytes, half_to_f32, mip_chain_cap, mips_for_texture,
