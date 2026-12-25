@@ -24,8 +24,11 @@
 //! Only an exact translated window converts: the same
 //! proof a retained-surface conversion demands, so row
 //! pitch, texel seam, mip, cube, float-seam and
-//! multisample shapes refuse by name as before.
+//! multisample shapes refuse by name as before. The
+//! converted image the window binds is planned here
+//! too, deduped by spelling and source.
 
+use super::texture_plan::linear_proof_holds;
 use super::*;
 
 /// Which attachment contents a self window converts.
@@ -357,5 +360,151 @@ impl SelfWindowSpecCache {
             return false;
         };
         spec_wins(spec, texture, target, drawn, reader)
+    }
+}
+
+impl GxmSceneRenderer {
+    /// Plan one self-window binding: the attachment
+    /// window converted through the colour-conversion
+    /// shader into its own image, deduped by spelling
+    /// and source - a start image is converted once
+    /// before the pass and never overwritten by a live
+    /// refill a later reader needs.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_self_window(
+        &mut self,
+        device: &Device,
+        texture: &GxmTexture,
+        spec: ColourConvertSpec,
+        source: SelfWindowSource,
+        limits: &vk::PhysicalDeviceLimits,
+        planned: &mut PlannedScene,
+        dedup: &mut TextureDedup,
+    ) -> PlanResult<usize> {
+        let float = descriptor_is_wide(spec.descriptor_base);
+        let sample_format = if float {
+            vk::Format::R16G16B16A16_SFLOAT
+        } else if texture.gamma {
+            vk::Format::R8G8B8A8_SRGB
+        } else {
+            vk::Format::R8G8B8A8_UNORM
+        };
+        let linear = texture_filter_linear(texture, 1)
+            && linear_filter_supported(device, sample_format);
+        let refused = |detail: String| {
+            note_texture_refusal(detail);
+            IneligibleReason::Texture
+        };
+        if texture.width > limits.max_image_dimension2_d
+            || texture.height > limits.max_image_dimension2_d
+            || address_mode(texture.addr_mode_u).is_none()
+            || address_mode(texture.addr_mode_v).is_none()
+        {
+            return Err(refused(format!(
+                "self-window shape addr {:#x} {}x{} addr modes {} {}",
+                texture.data_addr,
+                texture.width,
+                texture.height,
+                texture.addr_mode_u,
+                texture.addr_mode_v
+            ))
+            .into());
+        }
+        let dedup_key = (
+            texture.width,
+            texture.height,
+            sample_format.as_raw(),
+            spec,
+            texture.gamma,
+            source,
+        );
+        if let Some(&index) = dedup.self_window.get(&dedup_key) {
+            if !linear_proof_holds(device, &mut planned.textures[index], sample_format, linear) {
+                return Err(refused(format!(
+                    "self-window linear addr {:#x} {}x{}",
+                    texture.data_addr, texture.width, texture.height
+                ))
+                .into());
+            }
+            return Ok(index);
+        }
+        if !self.convert_support.shader
+            || (float && !self.convert_support.float_shader)
+        {
+            return Err(refused(format!(
+                "self-window conversion unsupported addr {:#x} {}x{}",
+                texture.data_addr, texture.width, texture.height
+            ))
+            .into());
+        }
+        if !converted_format_usable(device.format_features(sample_format), linear, float)
+            || !device
+                .image_format_properties(
+                    convert_format(spec),
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+                    if float {
+                        vk::ImageCreateFlags::empty()
+                    } else {
+                        vk::ImageCreateFlags::MUTABLE_FORMAT
+                    },
+                )
+                .is_some_and(|properties| {
+                    texture.width <= properties.max_extent.width
+                        && texture.height <= properties.max_extent.height
+                })
+        {
+            return Err(refused(format!(
+                "self-window format addr {:#x} {}x{} sample_format {sample_format:?}",
+                texture.data_addr, texture.width, texture.height
+            ))
+            .into());
+        }
+        let convert = self.colour_convert(device, spec)?;
+        let index = planned.textures.len();
+        planned.textures.push(PlannedTexture {
+            width: texture.width,
+            height: texture.height,
+            levels: 1,
+            layers: 1,
+            cube: false,
+            format: sample_format,
+            source_len: 0,
+            source_id: None,
+            copies: Vec::new(),
+            depth_sample: None,
+            colour_sample: Some(ColourSamplePlan::SelfWindow {
+                spec,
+                gamma: texture.gamma,
+                convert,
+                source,
+            }),
+            cache_key: None,
+            cached: None,
+            direct: false,
+            linear_proven: linear,
+            upload_bytes: 0,
+            generate_mips: false,
+        });
+        dedup.self_window.entry(dedup_key).or_insert(index);
+        if source == SelfWindowSource::Start {
+            planned.self_start.push(index);
+        }
+        note_once_keyed(
+            format!(
+                "self-window {}x{} at {},{} source {source:?}",
+                texture.width, texture.height, spec.src_offset.0, spec.src_offset.1
+            ),
+            || {
+                format!(
+                    "self-window: sampler {:#x} reads {}x{} window at ({}, {}) of its own target, converted from the attachment ({source:?})",
+                    texture.data_addr,
+                    texture.width,
+                    texture.height,
+                    spec.src_offset.0,
+                    spec.src_offset.1
+                )
+            },
+        );
+        Ok(index)
     }
 }
