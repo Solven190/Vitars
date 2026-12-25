@@ -355,6 +355,7 @@ mod texel_decode;
 mod texel_encode;
 mod texture_cache;
 mod texture_miss;
+mod texture_miss_charge;
 mod texture_entry;
 mod texture_dedup;
 mod texture_images;

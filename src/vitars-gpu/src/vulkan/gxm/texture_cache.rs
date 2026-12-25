@@ -56,11 +56,11 @@ pub(super) struct TextureCache<T> {
     /// contents retained under its own key instead of
     /// every retained texture (1444 hits a chain against
     /// hundreds of entries was plan time).
-    index: std::collections::HashMap<TextureCacheKey, Vec<usize>>,
+    pub(super) index: std::collections::HashMap<TextureCacheKey, Vec<usize>>,
     /// Entries retained per texture identity, so a miss
     /// can tell a re-keyed identity from a new one
     /// without scanning every entry.
-    identities: std::collections::HashMap<u64, usize>,
+    pub(super) identities: std::collections::HashMap<u64, usize>,
     bytes: u64,
     cap: u64,
     clock: u64,
@@ -78,13 +78,13 @@ pub(super) struct TextureCache<T> {
     evictions: u64,
     /// `(key, decode identity)` the cap evicted lately,
     /// for [`TextureMissReasons::evicted`], oldest first.
-    evicted_ring: std::collections::VecDeque<(TextureCacheKey, u64)>,
+    pub(super) evicted_ring: std::collections::VecDeque<(TextureCacheKey, u64)>,
     /// Evictions in the ring not yet charged to a miss,
     /// counted per `(key, decode identity)` so charging
     /// one is a map probe, not a ring scan. The same
     /// pair can be evicted twice before either is
     /// charged, so the count, not presence, is the fact.
-    evicted_unread: std::collections::HashMap<(TextureCacheKey, u64), usize>,
+    pub(super) evicted_unread: std::collections::HashMap<(TextureCacheKey, u64), usize>,
     /// Ring entries a miss already charged, counted the
     /// same way: the charge leaves the ring entry in
     /// place, and when the ring later drops it this
@@ -92,8 +92,8 @@ pub(super) struct TextureCache<T> {
     /// settles. Which duplicate was charged is
     /// indistinguishable and does not matter; the two
     /// counts together always split the ring whole.
-    evicted_read: std::collections::HashMap<(TextureCacheKey, u64), usize>,
-    miss_reasons: TextureMissReasons,
+    pub(super) evicted_read: std::collections::HashMap<(TextureCacheKey, u64), usize>,
+    pub(super) miss_reasons: TextureMissReasons,
 }
 
 impl<T> TextureCache<T> {
@@ -195,54 +195,6 @@ impl<T> TextureCache<T> {
         self.entries[index].epoch = self.epoch;
         let entry = &self.entries[index];
         Some((&entry.payload, entry.source_len))
-    }
-
-    /// Charge one planner miss to its reason; see
-    /// [`TextureMissReasons`]. Called once per counted
-    /// miss, never on a speculative lookup.
-    pub(super) fn note_miss(&mut self, key: TextureCacheKey, source: &Texels) {
-        let decode_id = source.decode_id();
-        // The same decode evicted under another key: known
-        // contents re-keyed by a sampler or upload-spelling
-        // change, not a never-seen texture. Charged against
-        // that eviction, once, like the exact case below -
-        // reading it as new hides key instability behind
-        // genuine streaming, which is how a chain of 94
-        // misses could read all-new beside 93 evictions.
-        let rekeyed = (decode_id != 0)
-            .then(|| {
-                self.evicted_unread
-                    .keys()
-                    .find(|&&(known, id)| id == decode_id && known != key)
-                    .copied()
-            })
-            .flatten();
-        if let Some(evicted_id) = rekeyed {
-            settle_count(&mut self.evicted_unread, &evicted_id);
-            *self.evicted_read.entry(evicted_id).or_default() += 1;
-            self.miss_reasons.key_changed += 1;
-        } else if decode_id != 0 && self.evicted_unread.contains_key(&(key, decode_id)) {
-            // Counted once per eviction: the re-upload
-            // retains it again, so a second charge would
-            // blame the same eviction twice. The ring
-            // entry stays for the ring's own bound; the
-            // read count is what its eventual drop
-            // settles.
-            settle_count(&mut self.evicted_unread, &(key, decode_id));
-            *self.evicted_read.entry((key, decode_id)).or_default() += 1;
-            self.miss_reasons.evicted += 1;
-        } else if self.index.contains_key(&key) {
-            self.miss_reasons.content_changed += 1;
-        } else if self.identities.contains_key(&key.identity) {
-            self.miss_reasons.key_changed += 1;
-        } else {
-            self.miss_reasons.never_seen += 1;
-        }
-    }
-
-    /// Miss reasons so far; see [`TextureMissReasons`].
-    pub(super) fn miss_reasons(&self) -> TextureMissReasons {
-        self.miss_reasons
     }
 
     /// Uploads retained so far; see `promotions`.
@@ -356,25 +308,7 @@ impl<T> TextureCache<T> {
             let old = self.remove_entry(index);
             self.bytes -= old.bytes;
             self.evictions += 1;
-            if old.decode_id != 0 {
-                let evicted_id = (old.key, old.decode_id);
-                self.evicted_ring.push_back(evicted_id);
-                *self.evicted_unread.entry(evicted_id).or_default() += 1;
-                while self.evicted_ring.len() > EVICTED_RING_CAP {
-                    let dropped = self
-                        .evicted_ring
-                        .pop_front()
-                        .expect("the ring is over its cap, so not empty");
-                    // A charged entry's drop settles the
-                    // read count; an uncharged one is
-                    // forgotten and settles the unread.
-                    if self.evicted_read.contains_key(&dropped) {
-                        settle_count(&mut self.evicted_read, &dropped);
-                    } else {
-                        settle_count(&mut self.evicted_unread, &dropped);
-                    }
-                }
-            }
+            self.note_evicted(old.key, old.decode_id);
             evicted.push(old.payload);
         }
         evicted
@@ -385,9 +319,7 @@ impl<T> TextureCache<T> {
         self.bytes = 0;
         self.index.clear();
         self.identities.clear();
-        self.evicted_ring.clear();
-        self.evicted_unread.clear();
-        self.evicted_read.clear();
+        self.forget_evicted();
         self.entries.drain(..).map(|entry| entry.payload).collect()
     }
 }
