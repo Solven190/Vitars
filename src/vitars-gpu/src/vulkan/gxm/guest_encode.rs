@@ -20,12 +20,291 @@
 //! load a repack could canonicalise. A spelling the
 //! encode cannot spell - a device without the
 //! support, a pipeline the cache cannot build -
-//! keeps the CPU overlay whole.
+//! keeps the CPU overlay whole. The encode arms
+//! themselves live here too, shared with the
+//! retained-surface conversion.
 
-use super::colour_convert::{
-    CONVERT_HELPERS, byte_lanes_wgsl, colour_encode_wgsl, ten_bit_table_wgsl,
-};
+use super::colour_convert::{CONVERT_HELPERS, byte_lanes_wgsl, ten_bit_table_wgsl};
 use super::*;
+
+/// Memory-order lanes whose SWIZZLE4 decode is the
+/// attachment's RGBA, as the CPU encode names them.
+fn inverse_swizzle4_lanes(sel: u32) -> [&'static str; 4] {
+    match sel {
+        1 => ["b", "g", "r", "a"],
+        2 => ["a", "b", "g", "r"],
+        3 => ["a", "r", "g", "b"],
+        _ => ["r", "g", "b", "a"],
+    }
+}
+
+/// WGSL statements spelling the low `bytes` of `word` as
+/// the guest bytes `g0` and up, little-endian as guest
+/// memory holds them.
+fn guest_bytes(word: &str, bytes: usize) -> String {
+    let mut out = format!("let w = {word};\n");
+    for i in 0..bytes {
+        if i == 0 {
+            out.push_str("g0 = w & 0xffu;\n");
+        } else {
+            out.push_str(&format!("g{i} = (w >> {}u) & 0xffu;\n", i * 8));
+        }
+    }
+    out
+}
+
+/// The encode half of a conversion: WGSL statements
+/// writing the surface format's guest bytes into `g0`
+/// and up, from the byte lanes `r`..`a` a byte surface
+/// recovered or the halves `c` a float surface loaded,
+/// mirroring the CPU encode table lane for lane.
+pub(super) fn colour_encode_wgsl(spec: ColourConvertSpec) -> String {
+    let cs = spec.colour_selector;
+    if spec.float_source {
+        return match spec.surface_base {
+            // F16 and F16F16 carry their halves' bits.
+            0xF000_0000 => guest_bytes("half_bits(c.r)", 2),
+            0x0080_0000 => guest_bytes("half_bits(c.r) | (half_bits(c.g) << 16u)", 4),
+            // F32 carries the widened red lane's bits.
+            0x1080_0000 => guest_bytes("bitcast<u32>(c.r)", 4),
+            // F11F11F10: selector 1 puts red in the 10-bit
+            // lane at the top; alpha is not stored.
+            0x2100_0000 => {
+                let (l0, l1, l2) = if cs == 1 {
+                    ("c.b", "c.g", "c.r")
+                } else {
+                    ("c.r", "c.g", "c.b")
+                };
+                guest_bytes(
+                    &format!(
+                        "packed_word({l0}, 6u) | (packed_word({l1}, 6u) << 11u) \
+                         | (packed_word({l2}, 5u) << 22u)"
+                    ),
+                    4,
+                )
+            }
+            // SE5M9M9M9: the finest shared exponent the
+            // largest lane fits, lanes past one kept.
+            0x3100_0000 => {
+                let lanes = if cs == 1 {
+                    ["c.b", "c.g", "c.r"]
+                } else {
+                    ["c.r", "c.g", "c.b"]
+                };
+                format!(
+                    "var se5 = (31u << 27u) | (0x1ffu << 18u) | (0x1ffu << 9u) | 0x1ffu;\n\
+                     for (var exp = 0u; exp <= 31u; exp++) {{\n\
+                         let scale = exp2(24.0 - f32(exp));\n\
+                         let m0 = u32(floor(max({}, 0.0) * scale + 0.5));\n\
+                         let m1 = u32(floor(max({}, 0.0) * scale + 0.5));\n\
+                         let m2 = u32(floor(max({}, 0.0) * scale + 0.5));\n\
+                         if (m0 <= 0x1ffu && m1 <= 0x1ffu && m2 <= 0x1ffu) {{\n\
+                             se5 = (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;\n\
+                             break;\n\
+                         }}\n\
+                     }}\n\
+                     {}",
+                    lanes[0],
+                    lanes[1],
+                    lanes[2],
+                    guest_bytes("se5", 4)
+                )
+            }
+            // U2F10F10F10 under a 2-bit unorm alpha, red
+            // at the top under selector 1.
+            _ => {
+                let (hi, mid, lo) = if cs == 1 {
+                    ("c.r", "c.g", "c.b")
+                } else {
+                    ("c.b", "c.g", "c.r")
+                };
+                guest_bytes(
+                    &format!(
+                        "(u32(floor(clamped(c.a) * 3.0 + 0.5)) << 30u) \
+                         | (packed_word({hi}, 5u) << 20u) \
+                         | (packed_word({mid}, 5u) << 10u) | packed_word({lo}, 5u)"
+                    ),
+                    4,
+                )
+            }
+        };
+    }
+    match spec.surface_base {
+        // Four byte lanes permuted by the selector.
+        0x0000_0000 | 0xD080_0000 | 0xE080_0000 => {
+            let lanes = inverse_swizzle4_lanes(cs);
+            format!(
+                "g0 = {}; g1 = {}; g2 = {}; g3 = {};\n",
+                lanes[0], lanes[1], lanes[2], lanes[3]
+            )
+        }
+        // U8U8U8: BGR at selector 0, RGB at 1.
+        0x1000_0000 => {
+            if cs == 1 {
+                "g0 = b; g1 = g; g2 = r;\n".to_string()
+            } else {
+                "g0 = r; g1 = g; g2 = b;\n".to_string()
+            }
+        }
+        // U5U6U5.
+        0x3000_0000 => {
+            let (hi, lo) = if cs == 0 { ("b", "r") } else { ("r", "b") };
+            guest_bytes(
+                &format!(
+                    "(quantise({hi}, 31u) << 11u) | (quantise(g, 63u) << 5u) \
+                     | quantise({lo}, 31u)"
+                ),
+                2,
+            )
+        }
+        // U1U5U5U5.
+        0x4000_0000 => {
+            let (hi, mid, lo) = if cs == 1 {
+                ("r", "g", "b")
+            } else {
+                ("b", "g", "r")
+            };
+            guest_bytes(
+                &format!(
+                    "(quantise(a, 1u) << 15u) | (quantise({hi}, 31u) << 10u) \
+                     | (quantise({mid}, 31u) << 5u) | quantise({lo}, 31u)"
+                ),
+                2,
+            )
+        }
+        // U4U4U4U4: nibble lanes in memory order.
+        0x5000_0000 => {
+            let lanes = inverse_swizzle4_lanes(cs);
+            guest_bytes(
+                &format!(
+                    "quantise({}, 15u) | (quantise({}, 15u) << 4u) \
+                     | (quantise({}, 15u) << 8u) | (quantise({}, 15u) << 12u)",
+                    lanes[0], lanes[1], lanes[2], lanes[3]
+                ),
+                2,
+            )
+        }
+        // U8U3U3U2: lanes MSB to LSB 8/3/3/2.
+        0x6000_0000 => {
+            let lanes = inverse_swizzle4_lanes(cs);
+            guest_bytes(
+                &format!(
+                    "({} << 8u) | (quantise({}, 7u) << 5u) \
+                     | (quantise({}, 7u) << 2u) | quantise({}, 3u)",
+                    lanes[3], lanes[2], lanes[1], lanes[0]
+                ),
+                2,
+            )
+        }
+        // The float formats on a byte attachment, the
+        // spelling with float targets turned off.
+        0xF000_0000 => guest_bytes("half_bits(f32(r) / 255.0)", 2),
+        0x0080_0000 => guest_bytes(
+            "half_bits(f32(r) / 255.0) | (half_bits(f32(g) / 255.0) << 16u)",
+            4,
+        ),
+        0x1080_0000 => guest_bytes("bitcast<u32>(f32(r) / 255.0)", 4),
+        // S16 and S16S16: the positive half the decoder
+        // maps back onto the byte range, as `quantise`
+        // spells the CPU's signed-normalised lane.
+        0x2080_0000 => guest_bytes("quantise(r, 32767u)", 2),
+        0x3080_0000 => guest_bytes("quantise(r, 32767u) | (quantise(g, 32767u) << 16u)", 4),
+        // U16 and U16U16.
+        0x4080_0000 => guest_bytes("r * 257u", 2),
+        0x5080_0000 => guest_bytes("(r * 257u) | ((g * 257u) << 16u)", 4),
+        // U2U10U10U10.
+        0x6080_0000 => {
+            let (hi, mid, lo) = if cs == 1 {
+                ("r", "g", "b")
+            } else {
+                ("b", "g", "r")
+            };
+            guest_bytes(
+                &format!(
+                    "(quantise(a, 3u) << 30u) | (quantise({hi}, 1023u) << 20u) \
+                     | (quantise({mid}, 1023u) << 10u) | quantise({lo}, 1023u)"
+                ),
+                4,
+            )
+        }
+        // U8 and S8 take red, in memory order.
+        0x8080_0000 | 0x9080_0000 => "g0 = r;\n".to_string(),
+        // S5S5U6: signed 5-bit lanes over a 6-bit lane.
+        0xA080_0000 => {
+            let (hi, lo) = if cs == 1 { ("r", "b") } else { ("b", "r") };
+            guest_bytes(
+                &format!("(signed5({hi}) << 11u) | (signed5(g) << 6u) | quantise({lo}, 63u)"),
+                2,
+            )
+        }
+        // U8U8 in memory order; S8S8 quantised as the
+        // CPU's signed-normalised byte lane.
+        0xB080_0000 => "g0 = r; g1 = g;\n".to_string(),
+        0xC080_0000 => "g0 = quantise(r, 127u); g1 = quantise(g, 127u);\n".to_string(),
+        // F11F11F10 from bytes.
+        0x2100_0000 => {
+            let (l0, l1, l2) = if cs == 1 {
+                ("b", "g", "r")
+            } else {
+                ("r", "g", "b")
+            };
+            guest_bytes(
+                &format!(
+                    "packed_word(f32({l0}) / 255.0, 6u) \
+                     | (packed_word(f32({l1}) / 255.0, 6u) << 11u) \
+                     | (packed_word(f32({l2}) / 255.0, 5u) << 22u)"
+                ),
+                4,
+            )
+        }
+        // SE5M9M9M9: the finest shared exponent the
+        // largest channel fits, as the CPU encode walks
+        // it, so the decode lands nearest the bytes.
+        0x3100_0000 => {
+            let lanes = if cs == 1 {
+                ["b", "g", "r"]
+            } else {
+                ["r", "g", "b"]
+            };
+            format!(
+                "var se5 = 0u;\n\
+                 for (var exp = 0u; exp <= 31u; exp++) {{\n\
+                     let scale = exp2(24.0 - f32(exp));\n\
+                     let m0 = u32(floor(f32({}) / 255.0 * scale + 0.5));\n\
+                     let m1 = u32(floor(f32({}) / 255.0 * scale + 0.5));\n\
+                     let m2 = u32(floor(f32({}) / 255.0 * scale + 0.5));\n\
+                     if (m0 <= 0x1ffu && m1 <= 0x1ffu && m2 <= 0x1ffu) {{\n\
+                         se5 = (exp << 27u) | (m2 << 18u) | (m1 << 9u) | m0;\n\
+                         break;\n\
+                     }}\n\
+                 }}\n\
+                 {}",
+                lanes[0],
+                lanes[1],
+                lanes[2],
+                guest_bytes("se5", 4)
+            )
+        }
+        // U2F10F10F10 from bytes: the lane word whose
+        // decode is nearest the byte, ties to the
+        // smaller word, as the CPU tables it.
+        _ => {
+            let (hi, mid, lo) = if cs == 1 {
+                ("r", "g", "b")
+            } else {
+                ("b", "g", "r")
+            };
+            guest_bytes(
+                &format!(
+                    "(quantise(a, 3u) << 30u) | (ten_bit_nearest({hi}) << 20u) \
+                     | (ten_bit_nearest({mid}) << 10u) | ten_bit_nearest({lo})"
+                ),
+                4,
+            )
+        }
+    }
+}
+
 
 /// Threads one encode dispatch launches for a part:
 /// a one- or two-byte guest texel groups the texels
