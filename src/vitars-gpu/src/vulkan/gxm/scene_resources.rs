@@ -301,6 +301,66 @@ pub(super) fn write_mapped(mapped: usize, offset: usize, bytes: &[u8]) {
     }
 }
 
+/// Write every mapped upload a planned scene carries -
+/// arena, texture staging and the composition seed -
+/// into its pooled mappings, returning the seed's
+/// staging offset and the whole host-to-mapping time
+/// the submit split records. The seed's upscale is
+/// planning work and stays outside that interval.
+pub(super) fn write_scene_uploads(
+    planned: &PlannedScene,
+    res: &SceneResources,
+) -> (u64, std::time::Duration) {
+    // Texture staging first, then the composition seed: the
+    // record step copies it from this offset into the colour
+    // target before the load pass begins.
+    let seed_offset = planned.staging_len as u64;
+    // A scaled pass seeds from the guest surface
+    // upscaled whole: nearest blocks, so the load is
+    // the surface the guest left at the scaled extent.
+    let seed_upscaled;
+    let seed_bytes: &[u8] = match &planned.start {
+        ColourStart::LoadCpu(pixels) if planned.scale > 1 => {
+            seed_upscaled = upscale_nearest_2x(
+                pixels,
+                planned.stored_width,
+                planned.stored_height,
+            );
+            &seed_upscaled
+        }
+        ColourStart::LoadCpu(pixels) => pixels,
+        ColourStart::Clear(_) | ColourStart::LoadGpu(_) | ColourStart::LoadSeed(_) => &[],
+    };
+    // Every mapped upload copy in one interval - arena,
+    // texture staging and seed - so the split names the
+    // whole host-to-mapping cost a scene pays, not the
+    // arena's share of it. The seed's upscale above is
+    // planning work and stays outside.
+    let arena_write_started = std::time::Instant::now();
+    if !planned.arena.is_empty() {
+        write_mapped(res.mapped[0], 0, &planned.arena);
+    }
+    // Each staging piece from where its bytes live:
+    // filled pieces from the staging list, plain
+    // texture copies straight from the decode, the
+    // one host copy those bytes make.
+    for write in &planned.staging_writes {
+        match &write.source {
+            StagingSource::Filled(range) => {
+                write_mapped(res.mapped[1], write.dst, &planned.staging[range.clone()]);
+            }
+            StagingSource::Direct(source, range) => {
+                write_mapped(res.mapped[1], write.dst, &source[range.clone()]);
+            }
+        }
+    }
+    if !seed_bytes.is_empty() {
+        write_mapped(res.mapped[1], seed_offset as usize, seed_bytes);
+    }
+    let arena_write_time = arena_write_started.elapsed();
+    (seed_offset, arena_write_time)
+}
+
 /// Submit lists kept for reuse: a scene's descriptor
 /// layouts, set lists, infos and writes return cleared,
 /// so a steady scene allocates none of them. The
