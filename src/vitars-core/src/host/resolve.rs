@@ -1,5 +1,6 @@
 use super::snapshots::{
-    StampDecline, StampSetOutcome, memo_sweep_stats, stack_offer_stats, tex_read_stats,
+    StampDecline, StampDepDedup, StampSetOutcome, memo_sweep_stats, stack_offer_stats,
+    tex_read_stats,
 };
 use super::*;
 
@@ -395,6 +396,11 @@ pub struct StampStats {
     /// first proof's outcome, hit or miss, instead of
     /// rescanning every dependency per draw.
     pub(super) stamp_dedup: std::sync::atomic::AtomicU64,
+    /// Dependencies distinct sets of one job shared, answered
+    /// from the first set's stamp scan instead of rescanning
+    /// the shared range per set - the repeat the set dedup
+    /// cannot see, named beside the hits it cheapens.
+    pub(super) stamp_dep_dedup: std::sync::atomic::AtomicU64,
     pub(super) activity_declines: std::sync::atomic::AtomicU64,
     pub(super) retries: std::sync::atomic::AtomicU64,
     pub(super) queued: std::sync::atomic::AtomicU64,
@@ -452,6 +458,7 @@ pub struct StampStatsSnapshot {
     pub hits: u64,
     pub misses: u64,
     pub stamp_dedup: u64,
+    pub stamp_dep_dedup: u64,
     pub activity_declines: u64,
     pub retries: u64,
     pub queued: u64,
@@ -489,6 +496,7 @@ impl StampStats {
             hits: self.hits.load(Relaxed),
             misses: self.misses.load(Relaxed),
             stamp_dedup: self.stamp_dedup.load(Relaxed),
+            stamp_dep_dedup: self.stamp_dep_dedup.load(Relaxed),
             activity_declines: self.activity_declines.load(Relaxed),
             retries: self.retries.load(Relaxed),
             queued: self.queued.load(Relaxed),
@@ -555,12 +563,13 @@ impl StampStatsSnapshot {
     pub fn report(&self) -> String {
         let tex = tex_read_stats();
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} stamp-dedup {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-range-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
+            "stamp prover: queued {} applied {} hits {} misses {} stamp-dedup {} stamp-dep-dedup {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-range-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
             self.queued,
             self.applied,
             self.hits,
             self.misses,
             self.stamp_dedup,
+            self.stamp_dep_dedup,
             self.activity_declines,
             self.retries,
             self.backpressure,
@@ -1517,6 +1526,13 @@ fn prove_tex_chunks(
             Option<(Arc<[crate::capture::BoundTexture]>, Arc<[u8]>)>,
         )>,
     > = FxHashMap::default();
+    // Distinct sets sharing a dependency scan it once a
+    // job, as a repeat set proves once and a shared range
+    // compares once: alternating materials over one texture
+    // are distinct sets, so neither dedup above sees the
+    // shared dep's repeated dirty scan, landing reads and
+    // stamp inserts.
+    let mut dep_dedup = StampDepDedup::default();
     for draws in tex.chunks(chunk) {
         let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
         crate::perf::snaps_taken(crate::site!());
@@ -1540,7 +1556,10 @@ fn prove_tex_chunks(
                         list
                     });
                 }
-                let outcome = stamp_validate(snaps, stamps, stats, key, tag, binds);
+                let dep_hits = dep_dedup.hits;
+                let outcome =
+                    stamp_validate(snaps, &mut dep_dedup, stamps, stats, key, tag, binds);
+                StampStats::note_by(&stats.stamp_dep_dedup, dep_dedup.hits - dep_hits);
                 stamp_dedup
                     .entry((key, tag))
                     .or_default()
@@ -2026,6 +2045,7 @@ fn compare_ranges(
 /// decline is a miss at once. Counted either way.
 fn stamp_validate(
     snaps: &mut TextureSnapshots,
+    dedup: &mut StampDepDedup,
     stamps: &StampHandle,
     stats: &StampStats,
     key: u64,
@@ -2033,7 +2053,14 @@ fn stamp_validate(
     binds: &[TextureBinding],
 ) -> Option<(Arc<[crate::capture::BoundTexture]>, Arc<[u8]>)> {
     for attempt in 1..=STAMP_MAX_ATTEMPTS {
-        match snaps.set_validated_stamp_outcome(stamps.map(), stamps.base(), key, tag, binds) {
+        match snaps.set_validated_stamp_outcome(
+            Some(&mut *dedup),
+            stamps.map(),
+            stamps.base(),
+            key,
+            tag,
+            binds,
+        ) {
             StampSetOutcome::Hit(list, drop_codes) => {
                 StampStats::note(&stats.hits);
                 return Some((list, drop_codes));

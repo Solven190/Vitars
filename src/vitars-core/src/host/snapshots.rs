@@ -207,6 +207,55 @@ pub(super) enum StampProof {
     Activity,
 }
 
+/// One range verdict a prover job's stamp proof remembers,
+/// keyed by base, range and held buffer: distinct sets
+/// sharing a dependency - alternating materials over one
+/// texture - take the first set's scan verdict on that
+/// range instead of rescanning its pages, re-reading the
+/// landing accounting either side and re-inserting its
+/// stamps per set. The held buffer rides the verdict so
+/// its address cannot be reused by another buffer while
+/// the job remembers it, and a repeat checks the pointer,
+/// not the key alone.
+///
+/// A clean verdict transfers only in its own generation
+/// and scene stamp, to a dep recorded at or after the
+/// epoch it proved clean since: no page stamped at or
+/// after the earlier epoch is stamped at or after a later
+/// one either. A dirty verdict transfers only in its own
+/// generation, to a dep recorded at or under the epoch it
+/// declined at, by the same comparison read the other
+/// way. Every other decline is re-derived, and an
+/// activity decline is never remembered: its retry is
+/// the point. The transfer rests on the job's terms, as
+/// the set and compare-range dedups do: one deferred
+/// scene, whose sync points bar a rewrite landing before
+/// the apply installs the lists, so a landing after the
+/// first scan is the next scene's write, not this one's.
+/// The resident entry is re-checked on a hit, so a range
+/// re-established over another buffer between chunks
+/// declines exactly as a rescan would.
+#[derive(Default)]
+pub(super) struct StampDepDedup {
+    verdicts: FxHashMap<(u32, u32, usize, usize), StampDepVerdict>,
+    /// Ranges answered from a remembered verdict.
+    pub(super) hits: u64,
+}
+
+enum StampDepVerdict {
+    Proven {
+        held: Arc<[u8]>,
+        recorded: u8,
+        scene_stamp: u8,
+        generation: u64,
+    },
+    Dirty {
+        held: Arc<[u8]>,
+        recorded: u8,
+        generation: u64,
+    },
+}
+
 /// Epoch arms that offered the stacks, and stack pages offered
 /// across them, cumulative: their ratio is the stack span each
 /// arm used to restamp, read off the stamp-prover line instead
@@ -1126,6 +1175,119 @@ impl TextureSnapshots {
         Some(epoch)
     }
 
+    /// [`Self::prove_stamp_clean_map`] through a job's
+    /// [`StampDepDedup`]: a range an earlier set of the job
+    /// decided takes that verdict on the terms the dedup
+    /// states, with the recency and stamp inserts a clean
+    /// proof owes replicated, and every other range proves
+    /// whole and is remembered where its verdict transfers.
+    #[allow(clippy::too_many_arguments)]
+    fn prove_range_deduped(
+        &mut self,
+        dedup: &mut StampDepDedup,
+        map: &dyn StampMap,
+        base: u32,
+        snap: (u32, usize),
+        stamp: Option<(u8, u64)>,
+        used_frame: &mut u64,
+        held: &Arc<[u8]>,
+        scene_scoped: bool,
+    ) -> StampProof {
+        // The declines no verdict transfers over, derived
+        // exactly as the whole proof derives them, before
+        // any remembered verdict is consulted.
+        if texture_check() == TextureCheck::Bytes || stamp_verify() || stamp.is_none() {
+            return self.prove_stamp_clean_map(
+                map, base, snap, stamp, used_frame, held, scene_scoped,
+            );
+        }
+        self.arm_scene_stamp_map(map, base);
+        let Some(recorded) = stamp.and_then(|stamp| self.translate_stamp(stamp)) else {
+            return self.prove_stamp_clean_map(
+                map, base, snap, stamp, used_frame, held, scene_scoped,
+            );
+        };
+        if self.scene_stamp == 0 {
+            return StampProof::Declined(StampDecline::Generation);
+        }
+        let resident = match self.entries.get(&snap) {
+            Some(entry) if Arc::ptr_eq(entry, held) => true,
+            Some(_) => return StampProof::Declined(StampDecline::ResidentDiffers),
+            None => false,
+        };
+        if snap.0.checked_sub(base).is_none() {
+            return StampProof::Declined(StampDecline::Range);
+        }
+        let key = (base, snap.0, snap.1, held.as_ptr() as usize);
+        match dedup.verdicts.get(&key) {
+            Some(StampDepVerdict::Proven {
+                held: proven,
+                recorded: since,
+                scene_stamp,
+                generation,
+            }) if Arc::ptr_eq(proven, held)
+                && *generation == self.stamp_generation
+                && *scene_stamp == self.scene_stamp
+                && recorded >= *since =>
+            {
+                dedup.hits += 1;
+                if *used_frame != self.frame_seq {
+                    if resident {
+                        self.used.insert(snap, self.frame_seq);
+                    }
+                    *used_frame = self.frame_seq;
+                }
+                if resident {
+                    self.stamps.insert(snap, self.scene_stamp);
+                    if scene_scoped {
+                        self.checked_this_scene.insert(snap);
+                    }
+                }
+                return StampProof::Proven((self.scene_stamp, self.stamp_generation));
+            }
+            Some(StampDepVerdict::Dirty {
+                held: declined,
+                recorded: since,
+                generation,
+            }) if Arc::ptr_eq(declined, held)
+                && *generation == self.stamp_generation
+                && recorded <= *since =>
+            {
+                dedup.hits += 1;
+                return StampProof::Declined(StampDecline::Dirty);
+            }
+            _ => {}
+        }
+        let proof = self.prove_stamp_clean_map(
+            map, base, snap, stamp, used_frame, held, scene_scoped,
+        );
+        match &proof {
+            StampProof::Proven((scene_stamp, generation)) => {
+                dedup.verdicts.insert(
+                    key,
+                    StampDepVerdict::Proven {
+                        held: held.clone(),
+                        recorded,
+                        scene_stamp: *scene_stamp,
+                        generation: *generation,
+                    },
+                );
+            }
+            StampProof::Declined(StampDecline::Dirty) => {
+                dedup.verdicts.insert(
+                    key,
+                    StampDepVerdict::Dirty {
+                        held: held.clone(),
+                        recorded,
+                        generation: self.stamp_generation,
+                    },
+                );
+            }
+            _ => {}
+        }
+        proof
+    }
+
     /// [`Self::prove_stamp_clean_map`] for a decode's whole input: the
     /// snapshot range, and - for a paletted texture - the colour table
     /// beside it ([`PaletteDep`]). The buffer the memo holds for a
@@ -1139,6 +1301,7 @@ impl TextureSnapshots {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prove_inputs_clean_map(
         &mut self,
+        mut dedup: Option<&mut StampDepDedup>,
         map: &dyn StampMap,
         base: u32,
         snap: (u32, usize),
@@ -1152,28 +1315,52 @@ impl TextureSnapshots {
             Some(p) => p.indices.clone(),
             None => held.clone(),
         };
-        let stamp = match self.prove_stamp_clean_map(
-            map,
-            base,
-            snap,
-            stamp,
-            used_frame,
-            &index_held,
-            scene_scoped,
-        ) {
+        let stamp = match match &mut dedup {
+            Some(dedup) => self.prove_range_deduped(
+                dedup,
+                map,
+                base,
+                snap,
+                stamp,
+                used_frame,
+                &index_held,
+                scene_scoped,
+            ),
+            None => self.prove_stamp_clean_map(
+                map,
+                base,
+                snap,
+                stamp,
+                used_frame,
+                &index_held,
+                scene_scoped,
+            ),
+        } {
             StampProof::Proven(stamp) => stamp,
             declined => return declined,
         };
         if let Some(p) = palette {
-            match self.prove_stamp_clean_map(
-                map,
-                base,
-                p.snap,
-                p.stamp,
-                &mut p.used_frame,
-                &p.palette,
-                scene_scoped,
-            ) {
+            match match &mut dedup {
+                Some(dedup) => self.prove_range_deduped(
+                    dedup,
+                    map,
+                    base,
+                    p.snap,
+                    p.stamp,
+                    &mut p.used_frame,
+                    &p.palette,
+                    scene_scoped,
+                ),
+                None => self.prove_stamp_clean_map(
+                    map,
+                    base,
+                    p.snap,
+                    p.stamp,
+                    &mut p.used_frame,
+                    &p.palette,
+                    scene_scoped,
+                ),
+            } {
                 StampProof::Proven(stamp) => p.stamp = Some(stamp),
                 declined => return declined,
             }
@@ -1193,6 +1380,7 @@ impl TextureSnapshots {
         palette: Option<&mut PaletteDep>,
     ) -> Option<(u8, u64)> {
         match self.prove_inputs_clean_map(
+            None,
             &CtxStampMap(ctx),
             ctx.base,
             snap,
@@ -4040,7 +4228,7 @@ impl TextureSnapshots {
         tag: u64,
         bindings: &[TextureBinding],
     ) -> Option<Arc<[crate::capture::BoundTexture]>> {
-        match self.set_validated_stamp_outcome(map, base, key, tag, bindings) {
+        match self.set_validated_stamp_outcome(None, map, base, key, tag, bindings) {
             StampSetOutcome::Hit(list, _) => Some(list),
             StampSetOutcome::Miss(_) | StampSetOutcome::Activity => None,
         }
@@ -4052,6 +4240,7 @@ impl TextureSnapshots {
     /// ladder's.
     pub(super) fn set_validated_stamp_outcome(
         &mut self,
+        mut dedup: Option<&mut StampDepDedup>,
         map: &dyn StampMap,
         base: u32,
         key: u64,
@@ -4094,6 +4283,7 @@ impl TextureSnapshots {
         let proved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for dep in deps.iter_mut() {
                 match self.prove_inputs_clean_map(
+                    dedup.as_deref_mut(),
                     map,
                     base,
                     dep.snap,

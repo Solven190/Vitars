@@ -51,6 +51,9 @@ struct LentStampMap {
     complete_on_scan: Arc<AtomicU32>,
     /// Panic inside the next scan: the worker-panic fixture.
     panic_on_scan: Arc<AtomicBool>,
+    /// Dirty scans run, so a dedup test counts scans, not
+    /// outcomes a rescan would answer the same way.
+    scans: Arc<AtomicU32>,
     /// Block inside the next scan until released, signalling
     /// entry first: the lock-order fixture.
     block_on_scan: Option<Arc<Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>>>,
@@ -68,6 +71,7 @@ impl LentStampMap {
 
 impl StampMap for LentStampMap {
     fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
+        self.scans.fetch_add(1, Ordering::SeqCst);
         if self.panic_on_scan.swap(false, Ordering::SeqCst) {
             panic!("stamp scan panic fixture");
         }
@@ -173,6 +177,7 @@ impl StampedMemory {
             activity: Arc::new(Mutex::new(StampActivity::default())),
             complete_on_scan: Arc::new(AtomicU32::new(0)),
             panic_on_scan: Arc::new(AtomicBool::new(false)),
+            scans: Arc::new(AtomicU32::new(0)),
             block_on_scan: None,
             rebase_refused: Arc::new(AtomicBool::new(false)),
         }
@@ -2991,7 +2996,7 @@ fn stamp_declines_name_their_reason() {
     let lent = mem.lent();
     let decline = |snaps: &mut TextureSnapshots, key: u64, binding: &TextureBinding| {
         snaps.begin_scene();
-        match snaps.set_validated_stamp_outcome(&lent, 0, key, 9, std::slice::from_ref(binding)) {
+        match snaps.set_validated_stamp_outcome(None, &lent, 0, key, 9, std::slice::from_ref(binding)) {
             StampSetOutcome::Miss(reason) => reason,
             StampSetOutcome::Hit(..) => panic!("expected a decline"),
             StampSetOutcome::Activity => panic!("expected a decline, got activity"),
@@ -6292,6 +6297,155 @@ fn a_repeated_set_stamp_proves_once_a_job() {
         (0, 2, 30, 2, 2),
         "one stamp decline a set a job"
     );
+}
+
+/// Distinct sets in one job sharing a dependency stamp-scan
+/// it once: the set dedup cannot answer a different set and
+/// the range dedup answers only the compare, but the shared
+/// dep's clean scan - same range, same held buffer, same
+/// deferred scene - is the first set's, on the recorded-epoch
+/// terms a clean verdict transfers on. A dirty verdict
+/// transfers only to a dep recorded at or under the epoch it
+/// declined at, so the dirty half runs the sets newest-first.
+#[test]
+fn stamp_proof_dedups_a_dep_shared_across_sets_in_a_job() {
+    const SETS: usize = 4;
+    let mut mem = StampedMemory::new(256 * PAGE, Counters::default());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let sets = kept_sets_sharing_a_range(
+        &mut mem,
+        &mut snaps,
+        &mut regs,
+        &mut vfp,
+        SETS,
+        32 * PAGE,
+    );
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    let tex_of = |order: &[usize]| -> Vec<_> {
+        order
+            .iter()
+            .map(|&i| {
+                Some(Box::new(DeferredTextures {
+                    span: Some(sampler_span_of(&sets[i].0)),
+                    fheader: 9,
+                    want: 0,
+                    albedo: None,
+                    vert: None,
+                }))
+            })
+            .collect()
+    };
+    // Clean: the shared range scans once, each own range
+    // once - five scans for four sets, not eight.
+    snaps.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(1, tex_of(&[0, 1, 2, 3]));
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    for (out, (_, list)) in job.out.iter().zip(&sets) {
+        match out.as_ref().map(|t| &t.frag) {
+            Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, list)),
+            _ => panic!("every set answers its kept list"),
+        }
+    }
+    assert_eq!(
+        lent.scans.load(Ordering::SeqCst),
+        5,
+        "shared dep scans once a job, own deps once each"
+    );
+    assert_eq!(stats.snapshot().stamp_dep_dedup, 3);
+    // Dirty shared range, newest set first: its decline
+    // answers the older-recorded sets behind it, one scan
+    // whole, and every set still misses to the compare.
+    mem.guest_store(8 * PAGE, 3);
+    lent.scans.store(0, Ordering::SeqCst);
+    snaps.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(2, tex_of(&[3, 2, 1, 0]));
+    let stats = StampStats::default();
+    prove_stamp_job(&snaps, &lent.handle(0), None, &mut job, &stats);
+    assert!(
+        job.out
+            .iter()
+            .all(|out| matches!(out.as_ref().map(|t| &t.frag), Some(TexSet::Miss(..)))),
+        "every dirty set misses to the ladder"
+    );
+    assert_eq!(
+        lent.scans.load(Ordering::SeqCst),
+        1,
+        "shared dirty dep declines once a job"
+    );
+    let s = stats.snapshot();
+    assert_eq!((s.misses, s.decline_dirty, s.stamp_dep_dedup), (4, 4, 3));
+}
+
+/// Shared-dep stamp bench, ignored, local synthetic:
+/// thirty-two clean sets sharing one 128 KiB range, each
+/// with its own page, one job a scene. Scans asserted
+/// exact, times this host's, not a phone's.
+#[test]
+#[ignore]
+fn shared_dep_stamp_bench() {
+    const SETS: usize = 32;
+    const SCENES: usize = 200;
+    let mut mem = StampedMemory::new(256 * PAGE, Counters::default());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let sets = kept_sets_sharing_a_range(
+        &mut mem,
+        &mut snaps,
+        &mut regs,
+        &mut vfp,
+        SETS,
+        32 * PAGE,
+    );
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    let stats = StampStats::default();
+    let started = std::time::Instant::now();
+    for scene in 0..SCENES {
+        snaps.lock().unwrap().begin_scene();
+        let tex: Vec<_> = sets
+            .iter()
+            .map(|(bindings, _)| {
+                Some(Box::new(DeferredTextures {
+                    span: Some(sampler_span_of(bindings)),
+                    fheader: 9,
+                    want: 0,
+                    albedo: None,
+                    vert: None,
+                }))
+            })
+            .collect();
+        let mut job = StampJob::for_test(scene as u64 + 1, tex);
+        prove_stamp_job(
+            &snaps,
+            &lent.handle(0),
+            Some((&mut mem, 0)),
+            &mut job,
+            &stats,
+        );
+        assert!(
+            job.out
+                .iter()
+                .all(|out| matches!(out.as_ref().map(|t| &t.frag), Some(TexSet::Hit(_))))
+        );
+    }
+    let s = stats.snapshot();
+    eprintln!(
+        "shared dep stamp bench (local synthetic): {SCENES} scenes of {SETS} clean sets sharing a 128 KiB dep, prover {:?}, scans {}, stamp hits {}, stamp dep dedup {}",
+        started.elapsed(),
+        lent.scans.load(Ordering::SeqCst),
+        s.hits,
+        s.stamp_dep_dedup
+    );
+    assert_eq!(lent.scans.load(Ordering::SeqCst), (SCENES * (SETS + 1)) as u32);
 }
 
 /// Repeated-set bench, ignored, local synthetic: fifty
