@@ -612,13 +612,13 @@ pub(super) fn flush_flights(
     for &i in &pending {
         flights[i].1.res.submitted = true;
     }
-    let _queue = device.lock_queue();
-    // SAFETY: submits and the command buffers they name outlive
+    let queue = device.lock_queue();
+    // Submits and the command buffers they name outlive
     // the call; the queue lock is held and every resource the
     // recordings name outlives the fence wait in
     // `drain_flights`, which owns the flights until then. On
     // error some batches may have submitted, which `submitted`
     // already states, so drops idle before destroying.
-    unsafe { device.handle().queue_submit(device.graphics_queue(), &submits, fence) }?;
+    submit_locked(device, &queue, &submits, fence)?;
     Ok(())
 }

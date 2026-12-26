@@ -6,6 +6,11 @@
 
 use super::*;
 
+/// The arena's reservation cap: past it a scene
+/// refuses whole by name instead of growing the
+/// host allocation without bound.
+const ARENA_CAP: u64 = 512 * 1024 * 1024;
+
 /// Which family one arena placement belongs to, for the
 /// chain line's arena split.
 #[derive(Clone, Copy)]
@@ -61,15 +66,15 @@ impl std::ops::AddAssign for ArenaBytes {
 /// SA bank shorter than its block, the zero vertex after
 /// repacked geometry - so those reservations keep it.
 pub(super) fn arena_reserve(arena: &mut Vec<u8>, len: usize, align: usize) -> PlanResult<u64> {
-    let offset = arena.len().next_multiple_of(align.max(1));
-    let end = offset
-        .checked_add(len)
-        .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
-    if end > 512 * 1024 * 1024 {
-        return refuse(IneligibleReason::ResourceLimit);
-    }
-    arena.resize(end, 0);
-    Ok(offset as u64)
+    let (offset, end) = UploadRing::place(
+        arena.len() as u64,
+        len as u64,
+        align as u64,
+        ARENA_CAP,
+    )
+    .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
+    arena.resize(end as usize, 0);
+    Ok(offset)
 }
 
 /// Reserve `len` bytes in an arena at `align`, filled by
@@ -93,13 +98,14 @@ pub(super) unsafe fn arena_reserve_filled(
     align: usize,
     fill: impl FnOnce(&mut [u8]),
 ) -> PlanResult<u64> {
-    let offset = arena.len().next_multiple_of(align.max(1));
-    let end = offset
-        .checked_add(len)
-        .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
-    if end > 512 * 1024 * 1024 {
-        return refuse(IneligibleReason::ResourceLimit);
-    }
+    let (offset, end) = UploadRing::place(
+        arena.len() as u64,
+        len as u64,
+        align as u64,
+        ARENA_CAP,
+    )
+    .ok_or_else(|| refuse_err(IneligibleReason::ResourceLimit))?;
+    let (offset, end) = (offset as usize, end as usize);
     arena.resize(offset, 0);
     arena.reserve(len);
     let spare = &mut arena.spare_capacity_mut()[..len];

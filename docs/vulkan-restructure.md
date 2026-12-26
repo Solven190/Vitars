@@ -442,6 +442,23 @@ enumeration in `device_instance.rs`, the cached format
 answers in `device_formats.rs`; `VulkanError` stays in
 `mod.rs`, the public seam, and the persisted driver pipeline
 cache file still lives with its old-tree caller until
-`pipeline_cache.rs`. Next files follow the target tree order
-of independence: `frame.rs`, behind the existing seam with
-the old renderer still the default.
+`pipeline_cache.rs`. `frame.rs` landed fourth: the present
+cycle's frame slot (command pool and buffer, acquire
+semaphore, signaled fence, broken recovery state) whole,
+and the synchronisation every submit shares spelled once
+(command pool and primary buffer creation, fence and
+semaphore creation, fence wait and reset, command reset
+and begin, submit under the caller's queue lock), called
+by the swapchain, scene submit and finish, the resource
+pool recycle, readback, depth expansion and the draw
+tests, so lock scopes, flags and error paths are unchanged.
+The upload ring's placement arithmetic is the single
+definition the scene arena reserves through at its cap,
+with the segment type (reserve, refuse past capacity,
+rewind after the fence, reservation count) pinned by
+oracle tests; the GPU ring buffer itself still lives with
+its old-tree owners (arena staging, readback) and segment
+ownership lands with `scene.rs`, which is next, behind the
+existing seam with the old renderer still the default. How
+many frame slots rotate is that slice's measurement; the
+present path still runs one.

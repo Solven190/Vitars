@@ -103,34 +103,19 @@ impl ReadbackPool {
     fn ensure(&mut self, device: &Device, total: u64) -> Result<(), VulkanError> {
         let d = device.handle();
         if self.pool == vk::CommandPool::null() {
-            let family = device
-                .candidate()
-                .graphics_family
-                .expect("selection only picks a graphics family");
-            let pool_info = vk::CommandPoolCreateInfo::default()
-                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
-                .queue_family_index(family);
-            // SAFETY: pool_info outlives the call.
-            self.pool = unsafe { d.create_command_pool(&pool_info, None) }?;
-            let command_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(self.pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            // SAFETY: command_info outlives the call.
-            self.command = match unsafe { d.allocate_command_buffers(&command_info) } {
-                Ok(commands) => commands[0],
+            self.pool = create_command_pool(device, true)?;
+            self.command = match allocate_primary_command(d, self.pool) {
+                Ok(command) => command,
                 Err(error) => {
                     self.destroy(d);
-                    return Err(error.into());
+                    return Err(error);
                 }
             };
-            let fence_info = vk::FenceCreateInfo::default();
-            // SAFETY: fence_info outlives the call.
-            self.fence = match unsafe { d.create_fence(&fence_info, None) } {
+            self.fence = match create_fence(d, false) {
                 Ok(fence) => fence,
                 Err(error) => {
                     self.destroy(d);
-                    return Err(error.into());
+                    return Err(error);
                 }
             };
         }
@@ -194,14 +179,9 @@ impl ReadbackPool {
             // SAFETY: the previous copy was fence-waited,
             // so the command buffer is resettable and the
             // fence unsignalled-or-resettable.
-            unsafe {
-                d.reset_command_buffer(self.command, vk::CommandBufferResetFlags::empty())?;
-                d.reset_fences(&[self.fence])?;
-            }
-            let begin_info = vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-            // SAFETY: the command buffer was just reset.
-            unsafe { d.begin_command_buffer(self.command, &begin_info) }?;
+            reset_command(&d, self.command)?;
+            reset_fence(&d, self.fence)?;
+            begin_command(&d, self.command, true)?;
             // SAFETY: recording on the live command
             // buffer; each image rests in transfer-source
             // layout and its owner outlives this
@@ -251,17 +231,13 @@ impl ReadbackPool {
             // submission CPU-side for the whole drain, and a
             // fence wait needs no queue synchronisation.
             let submitted = {
-                let _queue = device.lock_queue();
-                // SAFETY: submit outlives the call and the
-                // queue lock is held.
-                unsafe { d.queue_submit(device.graphics_queue(), &[submit], self.fence) }
+                let queue = device.lock_queue();
+                submit_locked(device, &queue, &[submit], self.fence)
             };
-            let submitted = match submitted {
-                // SAFETY: the fence was submitted above.
-                Ok(()) => unsafe { d.wait_for_fences(&[self.fence], true, u64::MAX) },
-                Err(error) => Err(error),
-            };
-            submitted?;
+            match submitted {
+                Ok(()) => wait_fence(&d, self.fence)?,
+                Err(error) => return Err(error.into()),
+            }
             Ok(())
         })();
         if let Err(error) = run {

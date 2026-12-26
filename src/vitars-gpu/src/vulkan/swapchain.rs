@@ -15,6 +15,9 @@ use ash::vk;
 use super::draw::{SceneDraw, ScenePipeline, check_scene, create_scene, create_scene_pipeline};
 use super::gxm::GxmFinalImage;
 use super::device::{Device, choose_index};
+use super::frame::{
+    FrameSlot, begin_command, create_semaphore, reset_command, reset_fence, submit_locked,
+};
 use super::device_instance::{Instance, enumerate, open_instance};
 use super::VulkanError;
 
@@ -205,81 +208,6 @@ impl Swapchain {
     }
 }
 
-/// The one frame in flight: its command buffer, the semaphore acquire
-/// signals and the submit waits, and the fence that says the previous
-/// submit finished before either is reused. One slot is enough while
-/// nothing shipped presents through here; the frame loop that replaces
-/// wgpu decides how many it wants.
-struct Frame {
-    pool: vk::CommandPool,
-    command: vk::CommandBuffer,
-    available: vk::Semaphore,
-    fence: vk::Fence,
-    /// Recovery could not release an acquired image; the sync state is
-    /// unknown, so presenting again refuses by name instead.
-    broken: bool,
-}
-
-impl Frame {
-    fn new(device: &Device) -> Result<Self, VulkanError> {
-        let d = device.handle();
-        let family = device
-            .candidate()
-            .graphics_family
-            .expect("selection only picks a graphics family");
-        let pool_info = vk::CommandPoolCreateInfo::default()
-            .queue_family_index(family)
-            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
-        // SAFETY: pool_info outlives the call.
-        let pool = unsafe { d.create_command_pool(&pool_info, None) }?;
-        let built = (|| {
-            let command_info = vk::CommandBufferAllocateInfo::default()
-                .command_pool(pool)
-                .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            // SAFETY: command_info outlives the call and names the pool
-            // just created.
-            let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
-            let semaphore_info = vk::SemaphoreCreateInfo::default();
-            // SAFETY: semaphore_info outlives the call.
-            let available = unsafe { d.create_semaphore(&semaphore_info, None) }?;
-            // Signaled, so the first frame's wait passes at once.
-            let fence_info = vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED);
-            // SAFETY: fence_info outlives the call; on failure the
-            // semaphore is destroyed by the cleanup below.
-            let fence = match unsafe { d.create_fence(&fence_info, None) } {
-                Ok(fence) => fence,
-                Err(error) => {
-                    // SAFETY: the semaphore was never submitted or waited.
-                    unsafe { d.destroy_semaphore(available, None) };
-                    return Err(error.into());
-                }
-            };
-            Ok(Self {
-                pool,
-                command,
-                available,
-                fence,
-                broken: false,
-            })
-        })();
-        if built.is_err() {
-            // SAFETY: nothing from the pool was submitted.
-            unsafe { d.destroy_command_pool(pool, None) };
-        }
-        built
-    }
-
-    fn destroy(self, device: &ash::Device) {
-        // SAFETY: the device is idle; the pool frees its command buffer.
-        unsafe {
-            device.destroy_semaphore(self.available, None);
-            device.destroy_fence(self.fence, None);
-            device.destroy_command_pool(self.pool, None);
-        }
-    }
-}
-
 /// The desktop window systems whose Vulkan surface extension and handle
 /// shape this opener implements. AppKit and UIKit are deliberately absent:
 /// their raw handles name a view, while Vulkan needs a `CAMetalLayer` whose
@@ -341,7 +269,7 @@ fn desktop_surface(
 /// before the logical device and instance.
 pub struct Presentation {
     swapchain: Option<Swapchain>,
-    frame: Option<Frame>,
+    frame: Option<FrameSlot>,
     /// The present scene's resources, retained across presents
     /// with the picture identity its texture already holds:
     /// recreating its image, buffers and descriptor set every
@@ -505,7 +433,7 @@ impl Presentation {
             .frame
             .as_ref()
             .expect("frame lives with the presentation")
-            .broken
+            .broken()
         {
             return Err(VulkanError::InvalidDraw(
                 "presentation frame could not recover; reopen it",
@@ -639,7 +567,7 @@ impl Presentation {
             .frame
             .as_ref()
             .expect("frame lives with the presentation")
-            .broken
+            .broken()
         {
             return Err(VulkanError::InvalidDraw(
                 "presentation frame could not recover; reopen it",
@@ -737,18 +665,10 @@ impl Presentation {
     /// its command buffer, semaphore, scene resources and cached
     /// pipeline may be reused or replaced.
     fn wait_frame_fence(&self) -> Result<(), VulkanError> {
-        let fence = self
-            .frame
+        self.frame
             .as_ref()
             .expect("frame lives with the presentation")
-            .fence;
-        // SAFETY: the fence came from this device and stays live here.
-        unsafe {
-            self.device
-                .handle()
-                .wait_for_fences(&[fence], true, u64::MAX)
-        }?;
-        Ok(())
+            .wait(&self.device)
     }
 
     /// One acquire, record, submit and present cycle. `record` fills
@@ -780,7 +700,7 @@ impl Presentation {
             .frame
             .as_ref()
             .expect("frame lives with the presentation")
-            .broken
+            .broken()
         {
             return Err(VulkanError::InvalidDraw(
                 "presentation frame could not recover; reopen it",
@@ -797,7 +717,7 @@ impl Presentation {
         // SAFETY: the swapchain and semaphore are live; the fence is
         // null because the submit's fence below is the one waited.
         let (index, acquire_suboptimal) = match unsafe {
-            loader.acquire_next_image(handle, u64::MAX, frame.available, vk::Fence::null())
+            loader.acquire_next_image(handle, u64::MAX, frame.available(), vk::Fence::null())
         } {
             Ok(acquired) => acquired,
             Err(code) => {
@@ -809,16 +729,13 @@ impl Presentation {
         };
         let index = index as usize;
         let recorded = (|| -> Result<(), VulkanError> {
-            // SAFETY: the fence wait above proves the previous submit
+            // The fence wait above proves the previous submit
             // using this command buffer finished.
-            unsafe { d.reset_command_buffer(frame.command, vk::CommandBufferResetFlags::empty()) }?;
-            let begin_info = vk::CommandBufferBeginInfo::default();
-            // SAFETY: begin_info outlives the call; the buffer was just
-            // reset and is not recording.
-            unsafe { d.begin_command_buffer(frame.command, &begin_info) }?;
+            reset_command(&d, frame.command())?;
+            begin_command(&d, frame.command(), false)?;
             record(
                 &self.device,
-                frame.command,
+                frame.command(),
                 render_pass,
                 framebuffers[index],
                 extent,
@@ -826,7 +743,7 @@ impl Presentation {
             // SAFETY: recording ends on the live command buffer; what it
             // names outlives the submission through the swapchain and
             // the caller's scene resources.
-            unsafe { d.end_command_buffer(frame.command) }?;
+            unsafe { d.end_command_buffer(frame.command()) }?;
             Ok(())
         })();
         if let Err(error) = recorded {
@@ -843,8 +760,7 @@ impl Presentation {
         }
         // Reset only now: a recording failure above leaves the fence
         // signaled for the recovery submit to reset itself.
-        // SAFETY: the fence is live and its previous submit finished.
-        if let Err(code) = unsafe { d.reset_fences(&[frame.fence]) } {
+        if let Err(code) = reset_fence(&d, frame.fence()) {
             recover_acquired(
                 &self.device,
                 frame,
@@ -856,9 +772,9 @@ impl Presentation {
             );
             return Err(code.into());
         }
-        let wait_semaphores = [frame.available];
+        let wait_semaphores = [frame.available()];
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-        let commands = [frame.command];
+        let commands = [frame.command()];
         let signal_semaphores = [finished[index]];
         let submit = vk::SubmitInfo::default()
             .wait_semaphores(&wait_semaphores)
@@ -873,13 +789,9 @@ impl Presentation {
             .image_indices(&indices);
         // One queue draws and presents, under its lock across both, so
         // no other thread submits or presents into the cycle meanwhile.
-        let _queue = self.device.lock_queue();
-        // SAFETY: submit and everything it borrows outlive the call; the
-        // queue is the device's one graphics and present queue.
-        if let Err(code) =
-            unsafe { d.queue_submit(self.device.graphics_queue(), &[submit], frame.fence) }
-        {
-            drop(_queue);
+        let queue = self.device.lock_queue();
+        if let Err(code) = submit_locked(&self.device, &queue, &[submit], frame.fence()) {
+            drop(queue);
             recover_acquired(
                 &self.device,
                 frame,
@@ -1134,7 +1046,7 @@ impl Presentation {
                 return Err(error);
             }
         };
-        let frame = match Frame::new(&device) {
+        let frame = match FrameSlot::new(&device) {
             Ok(frame) => frame,
             Err(error) => {
                 // Nothing was acquired or submitted; the swapchain and
@@ -1336,9 +1248,7 @@ fn create_swapchain(
             // SAFETY: framebuffer_info outlives the call and names the
             // view just created with the pass above.
             framebuffers.push(unsafe { d.create_framebuffer(&framebuffer_info, None) }?);
-            let semaphore_info = vk::SemaphoreCreateInfo::default();
-            // SAFETY: semaphore_info outlives the call.
-            finished.push(unsafe { d.create_semaphore(&semaphore_info, None) }?);
+            finished.push(create_semaphore(d)?);
         }
         Ok(())
     })();
@@ -1407,7 +1317,7 @@ fn present_clear_values(colour: [f32; 4]) -> [vk::ClearValue; 1] {
 /// fails, the frame is marked broken and presenting refuses by name.
 fn recover_acquired(
     device: &Device,
-    frame: &mut Frame,
+    frame: &mut FrameSlot,
     loader: &ash::khr::swapchain::Device,
     handle: vk::SwapchainKHR,
     image: vk::Image,
@@ -1416,12 +1326,10 @@ fn recover_acquired(
 ) {
     let d = device.handle();
     let recovered = (|| -> Result<(), vk::Result> {
-        // SAFETY: the failed submit, if any, was never enqueued, so the
+        // The failed submit, if any, was never enqueued, so the
         // command buffer is not pending and can be reset and re-recorded.
-        unsafe { d.reset_command_buffer(frame.command, vk::CommandBufferResetFlags::empty()) }?;
-        let begin_info = vk::CommandBufferBeginInfo::default();
-        // SAFETY: begin_info outlives the call.
-        unsafe { d.begin_command_buffer(frame.command, &begin_info) }?;
+        reset_command(d, frame.command())?;
+        begin_command(d, frame.command(), false)?;
         let barrier = vk::ImageMemoryBarrier::default()
             .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
@@ -1441,7 +1349,7 @@ fn recover_acquired(
         // to the swapchain the caller still owns.
         unsafe {
             d.cmd_pipeline_barrier(
-                frame.command,
+                frame.command(),
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 vk::DependencyFlags::empty(),
@@ -1449,12 +1357,12 @@ fn recover_acquired(
                 &[],
                 &[barrier],
             );
-            d.end_command_buffer(frame.command)?;
-            d.reset_fences(&[frame.fence])?;
+            d.end_command_buffer(frame.command())?;
+            reset_fence(d, frame.fence())?;
         }
-        let wait_semaphores = [frame.available];
+        let wait_semaphores = [frame.available()];
         let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-        let commands = [frame.command];
+        let commands = [frame.command()];
         let signal_semaphores = [finished];
         let submit = vk::SubmitInfo::default()
             .wait_semaphores(&wait_semaphores)
@@ -1467,11 +1375,11 @@ fn recover_acquired(
             .wait_semaphores(&signal_semaphores)
             .swapchains(&swapchains)
             .image_indices(&indices);
-        let _queue = device.lock_queue();
-        // SAFETY: submit and present_info outlive their calls on the one
+        let queue = device.lock_queue();
+        // SAFETY: present_info outlives its call on the one
         // graphics and present queue, under its lock.
         unsafe {
-            d.queue_submit(device.graphics_queue(), &[submit], frame.fence)?;
+            submit_locked(device, &queue, &[submit], frame.fence())?;
             match loader.queue_present(device.graphics_queue(), &present_info) {
                 // Out of date still enqueued the semaphore wait and
                 // released the acquisition; the caller's resize is the
@@ -1482,7 +1390,7 @@ fn recover_acquired(
         }
     })();
     if recovered.is_err() {
-        frame.broken = true;
+        frame.mark_broken();
     }
 }
 

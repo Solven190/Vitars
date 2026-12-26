@@ -247,25 +247,10 @@ impl GxmSceneRenderer {
                 // outlive the call.
                 unsafe { d.update_descriptor_sets(&writes, &[]) };
             }
-            let family = device
-                .candidate()
-                .graphics_family
-                .expect("selection only picks a graphics family");
-            let command_pool_info =
-                vk::CommandPoolCreateInfo::default().queue_family_index(family);
-            // SAFETY: command_pool_info outlives the call.
-            let command_pool = unsafe { d.create_command_pool(&command_pool_info, None) }?;
+            let command_pool = create_command_pool(device, false)?;
             let result = (|| -> Result<Vec<u8>, VulkanError> {
-                let command_info = vk::CommandBufferAllocateInfo::default()
-                    .command_pool(command_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1);
-                // SAFETY: command_info outlives the call.
-                let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
-                let begin_info = vk::CommandBufferBeginInfo::default()
-                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-                // SAFETY: the command buffer was just allocated.
-                unsafe { d.begin_command_buffer(command, &begin_info) }?;
+                let command = allocate_primary_command(&d, command_pool)?;
+                begin_command(&d, command, true)?;
                 let barrier = |src_stage: vk::PipelineStageFlags,
                                dst_stage: vk::PipelineStageFlags,
                                src_access: vk::AccessFlags,
@@ -433,24 +418,15 @@ impl GxmSceneRenderer {
                 );
                 // SAFETY: recording is complete.
                 unsafe { d.end_command_buffer(command) }?;
-                let fence_info = vk::FenceCreateInfo::default();
-                // SAFETY: fence_info outlives the call.
-                let fence = unsafe { d.create_fence(&fence_info, None) }?;
+                let fence = create_fence(&d, false)?;
                 let commands = [command];
                 let submit = vk::SubmitInfo::default().command_buffers(&commands);
                 let submitted = {
-                    let _queue = device.lock_queue();
-                    // SAFETY: submit outlives the call; the
-                    // queue lock is held and everything
-                    // recorded outlives the fence wait.
-                    let sent =
-                        unsafe { d.queue_submit(device.graphics_queue(), &[submit], fence) };
-                    match sent {
-                        Ok(()) => {
-                            // SAFETY: the fence was just
-                            // submitted on this device.
-                            unsafe { d.wait_for_fences(&[fence], true, u64::MAX) }
-                        }
+                    let queue = device.lock_queue();
+                    // Everything recorded outlives the
+                    // fence wait.
+                    match submit_locked(device, &queue, &[submit], fence) {
+                        Ok(()) => wait_fence(&d, fence),
                         Err(error) => Err(error),
                     }
                 };

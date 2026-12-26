@@ -558,16 +558,8 @@ pub(super) fn create_scene_resources(
         .max_sets(needs.sets);
     // SAFETY: pool_info and its sizes outlive the call.
     res.descriptor_pool = unsafe { d.create_descriptor_pool(&pool_info, None) }?;
-    let family = device
-        .candidate()
-        .graphics_family
-        .expect("selection only picks a graphics family");
-    let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
-    // SAFETY: pool_info outlives the call.
-    res.command_pool = unsafe { d.create_command_pool(&pool_info, None) }?;
-    let fence_info = vk::FenceCreateInfo::default();
-    // SAFETY: fence_info outlives the call.
-    res.fence = unsafe { d.create_fence(&fence_info, None) }?;
+    res.command_pool = create_command_pool(device, false)?;
+    res.fence = create_fence(&d, false)?;
     Ok(res)
 }
 
@@ -631,7 +623,7 @@ pub(super) fn recycle_scene_resources(
         if device
                 .reset_command_pool(res.command_pool, vk::CommandPoolResetFlags::empty())
                 .is_err()
-            || device.reset_fences(&[res.fence]).is_err()
+            || reset_fence(device, res.fence).is_err()
         {
             return;
         }

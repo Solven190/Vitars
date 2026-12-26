@@ -28,6 +28,7 @@ mod device;
 mod device_formats;
 mod device_instance;
 mod draw;
+pub(crate) mod frame;
 mod gxm;
 pub(crate) mod refusal;
 pub(crate) mod translate;

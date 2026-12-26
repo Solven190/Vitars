@@ -90,6 +90,10 @@ use super::draw::{
     create_image_mutable,
     create_image_samples, host_buffer, wgsl_to_spirv, wgsl_to_spirv_entry,
 };
+use super::frame::{
+    UploadRing, allocate_primary_command, begin_command, create_command_pool, create_fence,
+    reset_command, reset_fence, submit_locked, wait_fence,
+};
 use super::{Device, VulkanError};
 
 /// One chain target: its guest colour address and extent, with

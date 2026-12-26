@@ -137,16 +137,8 @@ impl GxmSceneRenderer {
             &mut spares,
         )?;
         let record_started = std::time::Instant::now();
-        let command_info = vk::CommandBufferAllocateInfo::default()
-            .command_pool(res.command_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: command_info outlives the call.
-        let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
-        let begin_info = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: the command buffer was just allocated.
-        unsafe { d.begin_command_buffer(command, &begin_info) }?;
+        let command = allocate_primary_command(&d, res.command_pool)?;
+        begin_command(&d, command, true)?;
         let adopted_colour = match &planned.start {
             ColourStart::LoadGpu(colour) if planned.adopt_colour => Some(*colour),
             _ => None,

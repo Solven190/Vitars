@@ -35,14 +35,14 @@ impl GxmSceneRenderer {
             res.submitted = true;
             let commands = [res.command];
             let submit = vk::SubmitInfo::default().command_buffers(&commands);
-            let _queue = device.lock_queue();
-            // SAFETY: as `flush_flights`, for this one scene.
-            unsafe { d.queue_submit(device.graphics_queue(), &[submit], res.fence) }?;
+            let queue = device.lock_queue();
+            // As `flush_flights`, for this one scene.
+            submit_locked(device, &queue, &[submit], res.fence)?;
         }
         if !waited {
-            // SAFETY: the fence was submitted on this device and
+            // The fence was submitted on this device and
             // nothing has waited or reset it since.
-            unsafe { d.wait_for_fences(&[res.fence], true, u64::MAX) }?;
+            wait_fence(&d, res.fence)?;
         }
         res.submitted = false;
         // The fence proves this scene done, so its uploads
@@ -205,13 +205,9 @@ impl GxmSceneRenderer {
             .res
             .fence;
         let fence_started = std::time::Instant::now();
-        // SAFETY: the fence was submitted on this device and
+        // The fence was submitted on this device and
         // has not been waited or reset since.
-        unsafe {
-            device
-                .handle()
-                .wait_for_fences(&[fence], true, u64::MAX)
-        }?;
+        wait_fence(device.handle(), fence)?;
         let fence_wait = fence_started.elapsed();
         for (index, flight) in flights.drain(..) {
             let (pixels, retained) = self.finish_scene(device, flight, true)?;

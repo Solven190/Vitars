@@ -17,6 +17,11 @@ use std::sync::OnceLock;
 
 use ash::vk;
 
+#[cfg(test)]
+use super::frame::{
+    allocate_primary_command, begin_command, create_command_pool, create_fence, submit_locked,
+    wait_fence,
+};
 use super::{Device, VulkanError};
 
 use crate::present_scale::{
@@ -976,22 +981,17 @@ fn submit_and_readback(
     size: u64,
 ) -> Result<Vec<u8>, VulkanError> {
     let d = device.handle();
-    let fence_info = vk::FenceCreateInfo::default();
-    // SAFETY: fence_info outlives the call.
-    res.fence = unsafe { d.create_fence(&fence_info, None) }?;
+    res.fence = create_fence(d, false)?;
     let commands = [command];
     let submit = vk::SubmitInfo::default().command_buffers(&commands);
     {
         // The queue's external synchronization, held across submit and
         // wait so no other thread submits into the same queue meanwhile.
-        let _queue = device.lock_queue();
+        let queue = device.lock_queue();
         res.submitted = true;
-        // SAFETY: submit outlives the call; the queue is the device's
-        // graphics queue, held under its lock, and everything recorded
-        // outlives the fence wait below.
-        unsafe { d.queue_submit(device.graphics_queue(), &[submit], res.fence) }?;
-        // SAFETY: the fence was just submitted on this device.
-        unsafe { d.wait_for_fences(&[res.fence], true, u64::MAX) }?;
+        // Everything recorded outlives the fence wait below.
+        submit_locked(device, &queue, &[submit], res.fence)?;
+        wait_fence(d, res.fence)?;
         res.submitted = false;
     }
     // SAFETY: the readback memory is host-visible and coherent, the fence
@@ -2067,23 +2067,9 @@ fn draw_textured_scene_format(
     )?;
 
     // Record the scene, then copy the target out.
-    let family = device
-        .candidate()
-        .graphics_family
-        .expect("selection only picks a graphics family");
-    let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
-    // SAFETY: pool_info outlives the call.
-    res.command_pool = unsafe { d.create_command_pool(&pool_info, None) }?;
-    let command_info = vk::CommandBufferAllocateInfo::default()
-        .command_pool(res.command_pool)
-        .level(vk::CommandBufferLevel::PRIMARY)
-        .command_buffer_count(1);
-    // SAFETY: command_info outlives the call.
-    let command = unsafe { d.allocate_command_buffers(&command_info) }?[0];
-    let begin_info =
-        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-    // SAFETY: the command buffer was just allocated and is not recording.
-    unsafe { d.begin_command_buffer(command, &begin_info) }?;
+    res.command_pool = create_command_pool(device, false)?;
+    let command = allocate_primary_command(d, res.command_pool)?;
+    begin_command(d, command, true)?;
     scene.record(
         device,
         command,
