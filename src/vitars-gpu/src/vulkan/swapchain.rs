@@ -14,7 +14,9 @@ use ash::vk;
 
 use super::draw::{SceneDraw, ScenePipeline, check_scene, create_scene, create_scene_pipeline};
 use super::gxm::GxmFinalImage;
-use super::{Device, VulkanError, choose_index, enumerate, open_instance};
+use super::device::{Device, choose_index};
+use super::device_instance::{Instance, enumerate, open_instance};
+use super::VulkanError;
 
 /// What one acquire and present cycle concluded. `Suboptimal` presented
 /// but the swapchain no longer matches the surface, and `OutOfDate`
@@ -1021,7 +1023,7 @@ impl Presentation {
     /// swapchain. On failure the surface is destroyed here, while the
     /// instance it belongs to is still alive.
     fn open_on_surface(
-        instance: super::Instance,
+        instance: Instance,
         surface_loader: &ash::khr::surface::Instance,
         surface: vk::SurfaceKHR,
         width: u32,

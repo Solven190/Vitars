@@ -427,6 +427,21 @@ log record whole. Recorded as staying in the old tree for now:
 the shape details a refusal log spells, which name old-renderer
 surface and descriptor types and move with the caches that will
 own those types, and the clip fixup judgement, which is shader
-work and moves with `shader.rs`. Next files follow the target
-tree order of independence: `device.rs` and `frame.rs`, each
-behind the existing seam with the old renderer still the default.
+work and moves with `shader.rs`. `device.rs` landed third:
+instance and physical-device selection, the logical device
+with its one graphics queue, and the feature gates
+(dual-source blending, native shader float16, depth clamp,
+sample-rate shading, sampler anisotropy) as pure judgements,
+called through the `mod.rs` re-exports so the chosen device,
+the enabled features, the probe report and the
+`VITARS_REQUIRE_VULKAN` skip discipline are unchanged, with
+oracle tests pinning the candidate ranking, every gate
+spelling and the skip verdicts. Recorded splits so
+`device.rs` stays inside its budget: instance creation and
+enumeration in `device_instance.rs`, the cached format
+answers in `device_formats.rs`; `VulkanError` stays in
+`mod.rs`, the public seam, and the persisted driver pipeline
+cache file still lives with its old-tree caller until
+`pipeline_cache.rs`. Next files follow the target tree order
+of independence: `frame.rs`, behind the existing seam with
+the old renderer still the default.
