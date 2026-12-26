@@ -28,6 +28,8 @@ use ash::vk;
 
 mod draw;
 mod gxm;
+#[cfg(test)]
+pub(crate) mod oracle_fixtures;
 mod swapchain;
 
 pub use draw::SceneVertex;
