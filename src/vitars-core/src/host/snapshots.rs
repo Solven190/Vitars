@@ -4760,24 +4760,24 @@ impl TextureSnapshots {
         // One verdict a plan range: its own entry where it
         // has one, else a repeated range's first verdict,
         // conjoined where entries for one range disagree.
+        // Indexed in O(N + M) under the snapshot lock.
+        let mut by_key: crate::fasthash::FxHashMap<(u32, usize, usize), bool> =
+            crate::fasthash::FxHashMap::with_capacity_and_hasher(equal.len(), Default::default());
+        for &(index, entry) in equal {
+            if let Some(first) = plan.ranges.get(index) {
+                let key = (first.addr, first.held.as_ptr() as usize, first.held.len());
+                by_key
+                    .entry(key)
+                    .and_modify(|v| *v &= entry)
+                    .or_insert(entry);
+            }
+        }
         let recordable: Vec<bool> = plan
             .ranges
             .iter()
-            .enumerate()
-            .map(|(at, range)| {
-                let mut verdict: Option<bool> = None;
-                for &(index, entry) in equal {
-                    let same = index == at
-                        || plan.ranges.get(index).is_some_and(|first| {
-                            first.addr == range.addr
-                                && first.held.len() == range.held.len()
-                                && Arc::ptr_eq(&first.held, &range.held)
-                        });
-                    if same {
-                        verdict = Some(verdict.unwrap_or(true) && entry);
-                    }
-                }
-                verdict.unwrap_or(false)
+            .map(|range| {
+                let key = (range.addr, range.held.as_ptr() as usize, range.held.len());
+                by_key.get(&key).copied().unwrap_or(false)
             })
             .collect();
         if self

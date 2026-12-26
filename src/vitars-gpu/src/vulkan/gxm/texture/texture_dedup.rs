@@ -8,6 +8,7 @@ use super::super::direct_plan::DirectDedupKey;
 use super::super::*;
 
 use ash::vk::Handle as _;
+use vitars_platform::fasthash::{FxHashMap, FxHasher};
 
 /// First-match hash indexes over one scene's planned
 /// textures, one a dedup class. Each replaces a linear
@@ -21,20 +22,20 @@ pub(in super::super) struct TextureDedup {
     /// Uploaded and retained-cache textures, by the
     /// retained cache's own key: content identity plus
     /// every property that changes the image.
-    pub(in super::super) identity: HashMap<TextureCacheKey, usize>,
+    pub(in super::super) identity: FxHashMap<TextureCacheKey, usize>,
     /// Direct retained binds, by sample format, image, view.
-    pub(in super::super) direct: HashMap<DirectDedupKey, usize>,
+    pub(in super::super) direct: FxHashMap<DirectDedupKey, usize>,
     /// Retained conversions, bucketed by a hash of exactly
     /// the fields the dedup compares; the bucket keeps
     /// insertion order and the exact compare still decides,
     /// so a hash collision costs a compare, never a wrong
     /// texture.
-    pub(in super::super) convert: HashMap<u64, Vec<usize>>,
+    pub(in super::super) convert: FxHashMap<u64, Vec<usize>>,
     /// Self windows, by extent, format, spec, gamma, source.
-    pub(in super::super) self_window: HashMap<SelfWindowDedupKey, usize>,
+    pub(in super::super) self_window: FxHashMap<SelfWindowDedupKey, usize>,
     /// Depth plane conversions, by format, extent, spec,
     /// source image, source samples and expansion.
-    pub(in super::super) depth: HashMap<DepthDedupKey, usize>,
+    pub(in super::super) depth: FxHashMap<DepthDedupKey, usize>,
 }
 
 impl TextureDedup {
@@ -67,8 +68,8 @@ impl TextureDedup {
 /// and without cloning the bind for a dedup hit.
 pub(in super::super) fn direct_bind_index(
     direct: &DirectBinds,
-) -> HashMap<DirectBindKey, &SampleBind> {
-    let mut index = HashMap::with_capacity(direct.len());
+) -> FxHashMap<DirectBindKey, &SampleBind> {
+    let mut index = FxHashMap::with_capacity_and_hasher(direct.len(), Default::default());
     for held in direct {
         index
             .entry(DirectBindKey {
@@ -95,7 +96,7 @@ pub(in super::super) fn convert_dedup_hash(
     convert: &ConvertBind,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = FxHasher::default();
     (width, height, levels, cube, sample_format.as_raw()).hash(&mut hasher);
     match convert {
         ConvertBind::Shader { spec, source } => {

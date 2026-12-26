@@ -56,11 +56,11 @@ pub(in super::super) struct TextureCache<T> {
     /// contents retained under its own key instead of
     /// every retained texture (1444 hits a chain against
     /// hundreds of entries was plan time).
-    pub(in super::super) index: std::collections::HashMap<TextureCacheKey, Vec<usize>>,
+    pub(in super::super) index: vitars_platform::fasthash::FxHashMap<TextureCacheKey, Vec<usize>>,
     /// Entries retained per texture identity, so a miss
     /// can tell a re-keyed identity from a new one
     /// without scanning every entry.
-    pub(in super::super) identities: std::collections::HashMap<u64, usize>,
+    pub(in super::super) identities: vitars_platform::fasthash::FxHashMap<u64, usize>,
     bytes: u64,
     cap: u64,
     clock: u64,
@@ -84,7 +84,7 @@ pub(in super::super) struct TextureCache<T> {
     /// one is a map probe, not a ring scan. The same
     /// pair can be evicted twice before either is
     /// charged, so the count, not presence, is the fact.
-    pub(in super::super) evicted_unread: std::collections::HashMap<(TextureCacheKey, u64), usize>,
+    pub(in super::super) evicted_unread: vitars_platform::fasthash::FxHashMap<(TextureCacheKey, u64), usize>,
     /// Ring entries a miss already charged, counted the
     /// same way: the charge leaves the ring entry in
     /// place, and when the ring later drops it this
@@ -92,7 +92,7 @@ pub(in super::super) struct TextureCache<T> {
     /// settles. Which duplicate was charged is
     /// indistinguishable and does not matter; the two
     /// counts together always split the ring whole.
-    pub(in super::super) evicted_read: std::collections::HashMap<(TextureCacheKey, u64), usize>,
+    pub(in super::super) evicted_read: vitars_platform::fasthash::FxHashMap<(TextureCacheKey, u64), usize>,
     pub(in super::super) miss_reasons: TextureMissReasons,
 }
 
@@ -100,8 +100,8 @@ impl<T> TextureCache<T> {
     pub(in super::super) fn new(cap: u64) -> Self {
         Self {
             entries: Vec::new(),
-            index: std::collections::HashMap::new(),
-            identities: std::collections::HashMap::new(),
+            index: vitars_platform::fasthash::FxHashMap::default(),
+            identities: vitars_platform::fasthash::FxHashMap::default(),
             bytes: 0,
             cap,
             clock: 0,
@@ -109,8 +109,8 @@ impl<T> TextureCache<T> {
             promotions: 0,
             evictions: 0,
             evicted_ring: std::collections::VecDeque::new(),
-            evicted_unread: std::collections::HashMap::new(),
-            evicted_read: std::collections::HashMap::new(),
+            evicted_unread: vitars_platform::fasthash::FxHashMap::default(),
+            evicted_read: vitars_platform::fasthash::FxHashMap::default(),
             miss_reasons: TextureMissReasons::default(),
         }
     }

@@ -24,7 +24,7 @@ pub(super) struct DrawLoopFacts<'a> {
     pub(super) device: &'a Device,
     pub(super) scene: &'a RenderScene,
     pub(super) target: &'a RttTarget,
-    pub(super) direct: &'a HashMap<DirectBindKey, &'a SampleBind>,
+    pub(super) direct: &'a vitars_platform::fasthash::FxHashMap<DirectBindKey, &'a SampleBind>,
     pub(super) anisotropy: u32,
     pub(super) depth_format: vk::Format,
     pub(super) render_pass: vk::RenderPass,

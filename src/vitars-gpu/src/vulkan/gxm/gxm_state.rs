@@ -31,10 +31,10 @@ pub(super) struct GxmState {
     pub(super) pipeline_layouts: Vec<([vk::DescriptorSetLayout; 4], vk::PipelineLayout)>,
     /// Pipeline indices by `PipelineKey::index_hash`
     /// bucket, cleared with `pipelines` wherever it is.
-    pub(super) pipeline_index: HashMap<u64, Vec<usize>>,
+    pub(super) pipeline_index: vitars_platform::fasthash::FxHashMap<u64, Vec<usize>>,
     /// Samplers by key, with the cache tick of their
     /// last planning hit or creation.
-    pub(super) samplers: HashMap<SamplerKey, (vk::Sampler, u64)>,
+    pub(super) samplers: vitars_platform::fasthash::FxHashMap<SamplerKey, (vk::Sampler, u64)>,
     /// Monotonic tick stamping pipeline and sampler use,
     /// so each cache evicts its own coldest entries.
     pub(super) cache_tick: u64,
@@ -81,6 +81,7 @@ pub(super) struct GxmState {
     /// Shared SPIR-V words by program spelling, see
     /// [`CachedSpirv`].
     pub(super) spirv_cache: Vec<CachedSpirv>,
+    pub(super) spirv_index: vitars_platform::fasthash::FxHashMap<(usize, bool, DestInput, bool), usize>,
     /// The shared trivial fragment module an elided
     /// draw binds, null until one first names it.
     /// Destroyed with the state, after the pipelines

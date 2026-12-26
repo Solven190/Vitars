@@ -1839,6 +1839,8 @@ enum CompareRanges {
 struct CompareScratch {
     /// Range indices no remembered verdict answered.
     fresh: Vec<usize>,
+    /// Keys already placed in `fresh`, for O(1) duplicate skipping.
+    fresh_keys: crate::fasthash::FxHashSet<(u32, usize, usize)>,
     /// `(range index, start, end)` per run to compare.
     runs: Vec<(usize, usize, usize)>,
     /// Absolute `(start, end)` spans to arm, merged.
@@ -2101,13 +2103,14 @@ fn compare_ranges(
     // range repeated inside one plan is its own first
     // verdict, decided by the fresh compare below.
     compare.fresh.clear();
+    compare.fresh_keys.clear();
     compare.clean_skipped.clear();
     compare.remembered_equal.clear();
     compare.equal_siblings.clear();
     let mut remembered_changed: Option<ChangedRange> = None;
     for (index, range) in ranges.iter().enumerate() {
         let key = key_of(range);
-        if compare.fresh.iter().any(|&at| key_of(&ranges[at]) == key) {
+        if compare.fresh_keys.contains(&key) {
             StampStats::note(&stats.compare_range_dedup);
             continue;
         }
@@ -2172,7 +2175,10 @@ fn compare_ranges(
                 );
                 return CompareRanges::Declined;
             }
-            _ => compare.fresh.push(index),
+            _ => {
+                compare.fresh_keys.insert(key);
+                compare.fresh.push(index);
+            }
         }
     }
     // Validate every fresh range before arming any: an
@@ -2247,7 +2253,9 @@ fn compare_ranges(
     let mut merged: Option<(usize, usize)> = None;
     for &(start, end) in &compare.spans {
         match merged {
-            Some((span_start, span_end)) if start <= span_end => {
+            Some((span_start, span_end))
+                if (start >> DIRTY_SHIFT) <= ((span_end - 1) >> DIRTY_SHIFT) =>
+            {
                 merged = Some((span_start, span_end.max(end)));
             }
             Some((span_start, span_end)) => {

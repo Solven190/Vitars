@@ -42,7 +42,7 @@ pub(in super::super) const EVICTED_RING_CAP: usize = 4096;
 /// settles nothing: the counts are bookkeeping, and a
 /// drifted one must not take the cache down with it.
 pub(in super::super) fn settle_count<K: std::hash::Hash + Eq>(
-    counts: &mut std::collections::HashMap<K, usize>,
+    counts: &mut vitars_platform::fasthash::FxHashMap<K, usize>,
     key: &K,
 ) {
     if let Some(count) = counts.get_mut(key) {

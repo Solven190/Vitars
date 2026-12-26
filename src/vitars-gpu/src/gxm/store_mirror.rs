@@ -682,10 +682,17 @@ mod tests {
         assert!(StencilPlane::of(&scene(0x0012_20ef, 0x924c_0000), 992, 544).is_err());
     }
 
-    /// A headless device, or `None` (the GPU tests skip).
+    /// A headless device supporting depth/stencil buffer copies, or `None` (the GPU tests skip).
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
+        if !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES)
+        {
+            return None;
+        }
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("store-mirror-test"),
             required_features: wgpu::Features::empty(),

@@ -1350,6 +1350,7 @@ impl SharedMemory {
             .protect_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
         for page in first..=last {
             if self.dirty.protected[page].load(Ordering::SeqCst) {
                 continue;
@@ -1359,13 +1360,17 @@ impl SharedMemory {
                 let guest = self.base.wrapping_add((page * CODE_PAGE_BYTES) as u32);
                 table.unmap(guest);
             }
+            changed = true;
         }
         // The Dekker pair with the fence an unarmed-page write
         // rechecks behind (see `write_stamped_ranges`): the
         // establishment read that follows this arm either sees
         // that write's bytes or the write's recheck sees this
-        // arm and stamps.
-        std::sync::atomic::fence(Ordering::SeqCst);
+        // arm and stamps. Skip the fence when every page in
+        // the range was already armed (no new arm exists).
+        if changed {
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
     }
 }
 

@@ -13,7 +13,7 @@ impl GxmSceneRenderer {
         target: &RttTarget,
         draw: &GxmDraw,
         draw_index: usize,
-        direct: &HashMap<DirectBindKey, &SampleBind>,
+        direct: &vitars_platform::fasthash::FxHashMap<DirectBindKey, &SampleBind>,
         anisotropy: u32,
         depth_format: vk::Format,
         render_pass: vk::RenderPass,

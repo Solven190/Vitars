@@ -88,9 +88,9 @@ pub(super) struct SceneSetPlan {
 /// pool beside their owners.
 #[derive(Default)]
 pub(super) struct SetPlanSpares {
-    texture_buckets: HashMap<u64, Vec<usize>>,
+    texture_buckets: vitars_platform::fasthash::FxHashMap<u64, Vec<usize>>,
     bucket_pool: Vec<Vec<usize>>,
-    group_index: HashMap<GroupKey, usize>,
+    group_index: vitars_platform::fasthash::FxHashMap<GroupKey, usize>,
     ordered: Vec<OrderedBindings>,
     candidates: Vec<SetGroup>,
     candidate_state: Vec<Candidate>,

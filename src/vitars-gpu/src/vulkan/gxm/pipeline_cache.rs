@@ -30,7 +30,7 @@ pub(super) fn descriptor_layout(
 /// the only sample-count spelling in the words, and it
 /// runs exactly where a destination reader's scene
 /// serves the read in place.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum DestInput {
     None,
     Single,
@@ -77,6 +77,15 @@ pub(super) struct CachedSpirv {
 }
 
 impl CachedSpirv {
+    fn index_key(&self) -> (usize, bool, DestInput, bool) {
+        (
+            Arc::as_ptr(&self.linked) as usize,
+            self.depth_clamp,
+            self.dest,
+            self.fragment_elided,
+        )
+    }
+
     /// Destroy the shared module, where one was made. The
     /// caller idled the device or evicted the entry, so no
     /// pipeline creation names the module again.
@@ -110,16 +119,24 @@ impl GxmState {
         dest: DestInput,
         fragment_elided: bool,
     ) -> PlanResult<vk::ShaderModule> {
-        if let Some(index) = self.spirv_cache.iter().position(|entry| {
-            Arc::ptr_eq(&entry.linked, linked)
+        let index_key = (
+            Arc::as_ptr(linked) as usize,
+            depth_clamp,
+            dest,
+            fragment_elided,
+        );
+        if let Some(&index) = self.spirv_index.get(&index_key) {
+            let entry = &mut self.spirv_cache[index];
+            if Arc::ptr_eq(&entry.linked, linked)
                 && entry.depth_clamp == depth_clamp
                 && entry.dest == dest
                 && entry.fragment_elided == fragment_elided
-        }) {
-            self.cache_tick += 1;
-            self.spirv_cache[index].last_used = self.cache_tick;
-            self.pipe_stats.spirv_hits += 1;
-            return self.spirv_entry_module(device, index);
+            {
+                self.cache_tick += 1;
+                entry.last_used = self.cache_tick;
+                self.pipe_stats.spirv_hits += 1;
+                return self.spirv_entry_module(device, index);
+            }
         }
         // The clip fixup, spelled for Vulkan: the guest viewport depth
         // mapping, and clip Y negated against the positive-height
@@ -187,8 +204,13 @@ impl GxmState {
             for entry in self.spirv_cache.drain(..evict) {
                 entry.destroy_module(device);
             }
+            self.spirv_index.clear();
+            for (index, entry) in self.spirv_cache.iter().enumerate() {
+                self.spirv_index.insert(entry.index_key(), index);
+            }
         }
         self.cache_tick += 1;
+        let index = self.spirv_cache.len();
         self.spirv_cache.push(CachedSpirv {
             linked: linked.clone(),
             depth_clamp,
@@ -198,7 +220,8 @@ impl GxmState {
             module: vk::ShaderModule::null(),
             last_used: self.cache_tick,
         });
-        self.spirv_entry_module(device, self.spirv_cache.len() - 1)
+        self.spirv_index.insert(index_key, index);
+        self.spirv_entry_module(device, index)
     }
 
     /// The entry's module, creating it from the shared

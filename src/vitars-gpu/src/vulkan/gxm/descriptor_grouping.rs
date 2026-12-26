@@ -124,7 +124,7 @@ pub(super) fn ordered(draw: &DrawBinding) -> OrderedBindings {
 pub(super) fn texture_set_hash(draw: &DrawBinding) -> u64 {
     use ash::vk::Handle as _;
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = vitars_platform::fasthash::FxHasher::default();
     draw.samplers.hash(&mut hasher);
     draw.textures.len().hash(&mut hasher);
     for held in draw.textures {

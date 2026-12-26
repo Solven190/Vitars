@@ -241,7 +241,7 @@ pub(super) fn window_block_hash(
     align: usize,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = vitars_platform::fasthash::FxHasher::default();
     align.hash(&mut hasher);
     spec.len().hash(&mut hasher);
     for window in spec {

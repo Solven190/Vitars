@@ -96,14 +96,14 @@ struct ClampEntry {
 }
 
 pub(super) struct VertexCache {
-    repacked: HashMap<RepackKey, RepackEntry>,
-    clamped: HashMap<ClampKey, ClampEntry>,
+    repacked: vitars_platform::fasthash::FxHashMap<RepackKey, RepackEntry>,
+    clamped: vitars_platform::fasthash::FxHashMap<ClampKey, ClampEntry>,
     /// First sightings awaiting a second, weakly: the
     /// note pins no snapshot, and a dead note whose
     /// address a new allocation recycled reads as the
     /// first sighting it is.
-    seen_packed: HashMap<RepackKey, Weak<[u8]>>,
-    seen_clamped: HashMap<ClampKey, Weak<[u8]>>,
+    seen_packed: vitars_platform::fasthash::FxHashMap<RepackKey, Weak<[u8]>>,
+    seen_clamped: vitars_platform::fasthash::FxHashMap<ClampKey, Weak<[u8]>>,
     bytes: usize,
     hits: u64,
     misses: u64,
@@ -117,10 +117,10 @@ pub(super) struct VertexCache {
 impl VertexCache {
     pub(super) fn new() -> Self {
         Self {
-            repacked: HashMap::new(),
-            clamped: HashMap::new(),
-            seen_packed: HashMap::new(),
-            seen_clamped: HashMap::new(),
+            repacked: vitars_platform::fasthash::FxHashMap::default(),
+            clamped: vitars_platform::fasthash::FxHashMap::default(),
+            seen_packed: vitars_platform::fasthash::FxHashMap::default(),
+            seen_clamped: vitars_platform::fasthash::FxHashMap::default(),
             bytes: 0,
             hits: 0,
             misses: 0,
