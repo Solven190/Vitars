@@ -2643,6 +2643,126 @@ fn mixed_plan_skips_colour_pieces() {
     );
 }
 
+/// A mixed plan's reverse walk stops once the
+/// claimed set covers the descriptor's rows whole:
+/// every segment clips to those rows, so an earlier
+/// writer's pieces are empty - a plane injects
+/// nothing, a blocked writer refuses nothing - and
+/// its claim adds nothing, where the walk before
+/// re-merged the whole claimed set a colour writer
+/// at a time. At this shape - descriptor rows
+/// pitched past their tight width, seven colour
+/// writers over the descriptor whole and a plane
+/// writer over its last four rows, walked in
+/// reverse - claiming examined 112 intervals: the
+/// plane's four segments, the first colour writer's
+/// eight against the plane's four claimed, and each
+/// of the six colour writers behind it re-merging
+/// eight claimed intervals with its own eight. The
+/// walk now examines 16 and stops, the plan's
+/// answer standing whole. A blocked or injectable
+/// writer behind the covering colour writer still
+/// answers nothing, and where coverage stands
+/// partial the walk still reaches a blocked writer
+/// and refuses.
+#[test]
+fn mixed_plan_stops_claiming_once_rows_stand_covered() {
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x1000;
+    tex.width = 8;
+    tex.height = 8;
+    tex.base_format = 0x0c;
+    tex.row_bytes = 64;
+    tex.gamma = false;
+    let tex = tex.clone();
+    let surface = TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 8,
+        stride_px: 16,
+        format: 0,
+        gamma: false,
+    };
+    let surfaces = [surface; 7];
+    let writer = PlaneWriter {
+        depth_addr: 0x1100,
+        stencil_addr: 0,
+        width: 8,
+        height: 4,
+        stride_samples: 16,
+        guest_format: 0,
+        layout: PlaneLayout::Linear,
+    };
+    let mut writers: Vec<ByteWriter> = (0..7).map(ByteWriter::Colour).collect();
+    writers.push(ByteWriter::Plane {
+        ranges: writer.ranges(),
+        writer: Some(writer),
+    });
+    reset_claim_visits();
+    let (plan, _) = mixed_overlay_plan(&tex, &surfaces, &writers).expect("mixed plan");
+    assert_eq!(plan.injections.len(), 1);
+    assert_eq!(
+        plan.injections[0].segments,
+        [(128, 0, 32), (160, 32, 32), (192, 64, 32), (224, 96, 32)],
+        "the plane's rows inject whole over the colour"
+    );
+    assert_eq!(
+        claim_visits(),
+        16,
+        "the plane and one colour writer claim, the rest stand covered"
+    );
+    // Writers behind the covering colour writer
+    // answer nothing: an earlier plane injects
+    // nothing over it and an earlier blocked span
+    // refuses nothing.
+    let early = PlaneWriter {
+        depth_addr: 0x1000,
+        height: 8,
+        ..writer
+    };
+    let writers = [
+        ByteWriter::Plane {
+            ranges: [(0x1000, 512), (0, 0)],
+            writer: None,
+        },
+        ByteWriter::Plane {
+            ranges: early.ranges(),
+            writer: Some(early),
+        },
+        ByteWriter::Colour(0),
+        ByteWriter::Plane {
+            ranges: writer.ranges(),
+            writer: Some(writer),
+        },
+    ];
+    let (plan, _) = mixed_overlay_plan(&tex, &surfaces, &writers).expect("mixed plan");
+    assert_eq!(plan.injections.len(), 1, "only the latest plane injects");
+    assert_eq!(
+        plan.injections[0].segments,
+        [(128, 0, 32), (160, 32, 32), (192, 64, 32), (224, 96, 32)],
+        "the earlier plane and blocked span stand covered whole"
+    );
+    // Coverage partial: the walk still reaches the
+    // blocked writer behind the colour writer and
+    // refuses the byte it wrote last.
+    let half = TargetSurface {
+        height: 4,
+        ..surface
+    };
+    let writers = [
+        ByteWriter::Plane {
+            ranges: [(0x11c0, 32), (0, 0)],
+            writer: None,
+        },
+        ByteWriter::Colour(0),
+    ];
+    assert!(
+        mixed_overlay_plan(&tex, &[half], &writers).is_none(),
+        "a blocked byte past partial coverage still refuses"
+    );
+}
+
 /// A covers judgement stands a surface whose rows
 /// tile its span as the one interval they tile: an
 /// anchored surface's tight rows and pitch padding
@@ -2904,6 +3024,7 @@ fn bench_mixed_plan_colour_pieces_skip() {
         for _ in 0..65 {
             claimed = Vec::new();
             let mut scratch = Vec::new();
+            let mut claimed_bytes = 0;
             for (index, segments) in writers.iter().enumerate() {
                 let mut cursor = 0;
                 for segment in segments {
@@ -2916,7 +3037,8 @@ fn bench_mixed_plan_colour_pieces_skip() {
                         .map(|&(start, end)| usize::try_from(end - start).expect("piece"))
                         .sum::<usize>();
                 }
-                claim_segments(&mut claimed, &mut scratch, segments);
+                claimed_bytes =
+                    claim_segments(&mut claimed, &mut scratch, segments, claimed_bytes);
             }
         }
         (claimed, piece_bytes, piece_claimed_visits())
@@ -3016,8 +3138,10 @@ fn bench_mixed_plan_claimed_merge() {
         for _ in 0..65 {
             claimed = Vec::new();
             let mut scratch = Vec::new();
+            let mut claimed_bytes = 0;
             for segments in &writers {
-                claim_segments(&mut claimed, &mut scratch, segments);
+                claimed_bytes =
+                    claim_segments(&mut claimed, &mut scratch, segments, claimed_bytes);
             }
         }
         (claimed, 0, 0)
@@ -3039,6 +3163,128 @@ fn bench_mixed_plan_claimed_merge() {
         ms.sort_by(f64::total_cmp);
         eprintln!(
             "bench mixed plan claimed merge {name}: median {:.4}ms",
+            ms[ms.len() / 2]
+        );
+    }
+}
+
+/// Ignored: a bench, run explicitly. The mixed
+/// plan's reverse walk at the phone chain's counts:
+/// 65 distinct judgements, each claiming a plane
+/// writer's last-row segment and seven colour
+/// writers' 204 row segments apiece in reverse
+/// order, the descriptor rows pitched past their
+/// tight width so the claimed set stands 204
+/// intervals whole. The first colour writer covers
+/// the rows whole beside the plane's row, so the
+/// six colour writers behind it claim nothing an
+/// earlier writer could answer from. The old arm
+/// re-merges the whole claimed set a colour writer
+/// at a time, the production merge spelled whole;
+/// the new arm is the production claim, stopping
+/// where the claimed bytes meet the rows'. Median
+/// a chain of 65 judgements.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_mixed_plan_claimed_covered_stop() {
+    const BASE: u128 = 0x8000_0000;
+    let rows: Vec<WriterSegment> = (0..204u128)
+        .map(|row| WriterSegment {
+            start: BASE + row * 2880,
+            end: BASE + row * 2880 + 1440,
+            dst: 0,
+            src: 0,
+        })
+        .collect();
+    let mut writers: Vec<Vec<WriterSegment>> = vec![vec![WriterSegment {
+        start: BASE + 203 * 2880,
+        end: BASE + 203 * 2880 + 1440,
+        dst: 0,
+        src: 0,
+    }]];
+    for _ in 0..7 {
+        writers.push(
+            rows.iter()
+                .map(|segment| WriterSegment {
+                    start: segment.start,
+                    end: segment.end,
+                    dst: 0,
+                    src: 0,
+                })
+                .collect(),
+        );
+    }
+    let row_bytes = 204 * 1440;
+    let old = || {
+        let mut visits = 0usize;
+        let mut claimed: Vec<(u128, u128)> = Vec::new();
+        for _ in 0..65 {
+            claimed = Vec::new();
+            let mut scratch: Vec<(u128, u128)> = Vec::new();
+            for segments in &writers {
+                scratch.clear();
+                let (mut held, mut next) = (0, 0);
+                while held < claimed.len() || next < segments.len() {
+                    visits += 1;
+                    let interval = if next == segments.len()
+                        || (held < claimed.len() && claimed[held].0 <= segments[next].start)
+                    {
+                        let interval = claimed[held];
+                        held += 1;
+                        interval
+                    } else {
+                        let segment = &segments[next];
+                        next += 1;
+                        (segment.start, segment.end)
+                    };
+                    match scratch.last_mut() {
+                        Some(last) if interval.0 <= last.1 => {
+                            last.1 = last.1.max(interval.1)
+                        }
+                        _ => scratch.push(interval),
+                    }
+                }
+                std::mem::swap(&mut claimed, &mut scratch);
+            }
+        }
+        (claimed, visits)
+    };
+    let new = || {
+        reset_claim_visits();
+        let mut claimed = Vec::new();
+        for _ in 0..65 {
+            claimed = Vec::new();
+            let mut scratch = Vec::new();
+            let mut claimed_bytes = 0;
+            for segments in &writers {
+                claimed_bytes =
+                    claim_segments(&mut claimed, &mut scratch, segments, claimed_bytes);
+                if claimed_bytes == row_bytes {
+                    break;
+                }
+            }
+        }
+        (claimed, claim_visits())
+    };
+    let (old_claimed, old_visits) = old();
+    let (new_claimed, new_visits) = new();
+    assert_eq!(old_visits, 172_510, "the whole set re-merged a writer, old");
+    assert_eq!(new_visits, 13_390, "the walk stops covered whole, new");
+    assert_eq!(new_claimed, old_claimed, "the claimed set stands whole");
+    assert_eq!(old_claimed.len(), 204);
+    for (name, run) in [
+        ("old", &old as &dyn Fn() -> (Vec<(u128, u128)>, usize)),
+        ("new", &new),
+    ] {
+        let mut ms = Vec::new();
+        for _ in 0..401 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench mixed plan claimed covered stop {name}: median {:.4}ms",
             ms[ms.len() / 2]
         );
     }

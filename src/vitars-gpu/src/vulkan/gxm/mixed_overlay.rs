@@ -95,6 +95,36 @@ pub(super) fn reset_piece_claimed_visits() {
     PIECE_CLAIMED_VISITS.with(|visits| visits.set(0));
 }
 
+// Intervals a mixed plan's claiming examined, claimed
+// and segment alike, for the count test: once the
+// claimed set covers the descriptor's rows whole, an
+// earlier writer's pieces are empty and its claim
+// adds nothing, so the walk stops instead of
+// re-merging the whole claimed set a writer.
+#[cfg(test)]
+thread_local! {
+    static CLAIM_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_claim_visit() {
+    CLAIM_VISITS.with(|visits| visits.set(visits.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_claim_visit() {}
+
+#[cfg(test)]
+pub(super) fn claim_visits() -> usize {
+    CLAIM_VISITS.with(|visits| visits.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_claim_visits() {
+    CLAIM_VISITS.with(|visits| visits.set(0));
+}
+
 /// One plane's bytes landing in the descriptor's guest
 /// rows: `(row offset, plane tight offset, length)`
 /// segments, in the order the reverse walk found them.
@@ -187,18 +217,26 @@ pub(super) fn judge_mixed_plane(
 /// writer. A writer clipping to nothing claims
 /// nothing and leaves the set standing. Touching
 /// intervals merge, as the sorted spelling merged
-/// them.
+/// them. The set's byte total stands beside it:
+/// `claimed_bytes` is the total before this writer
+/// and the return the total after, priced as the
+/// merge spells each interval, so the walk knows
+/// when the set covers the descriptor's rows whole
+/// without re-walking it to ask.
 pub(super) fn claim_segments(
     claimed: &mut Vec<(u128, u128)>,
     scratch: &mut Vec<(u128, u128)>,
     segments: &[WriterSegment],
-) {
+    claimed_bytes: u128,
+) -> u128 {
     if segments.is_empty() {
-        return;
+        return claimed_bytes;
     }
     scratch.clear();
+    let mut total = 0;
     let (mut held, mut next) = (0, 0);
     while held < claimed.len() || next < segments.len() {
+        note_claim_visit();
         let interval = if next == segments.len()
             || (held < claimed.len() && claimed[held].0 <= segments[next].start)
         {
@@ -211,11 +249,18 @@ pub(super) fn claim_segments(
             (segment.start, segment.end)
         };
         match scratch.last_mut() {
-            Some(last) if interval.0 <= last.1 => last.1 = last.1.max(interval.1),
-            _ => scratch.push(interval),
+            Some(last) if interval.0 <= last.1 => {
+                total += interval.1.saturating_sub(last.1);
+                last.1 = last.1.max(interval.1);
+            }
+            _ => {
+                total += interval.1.saturating_sub(interval.0);
+                scratch.push(interval);
+            }
         }
     }
     std::mem::swap(claimed, scratch);
+    total
 }
 
 /// The pieces of one writer segment no later writer
@@ -415,6 +460,12 @@ pub(super) fn mixed_overlay_plan(
     // claimed are the bytes it wrote last.
     let mut claimed: Vec<(u128, u128)> = Vec::new();
     let mut claimed_scratch: Vec<(u128, u128)> = Vec::new();
+    let mut claimed_bytes = 0;
+    // Every segment clips to the descriptor's tight
+    // rows, so the claimed set stands inside them
+    // and its byte total meets the rows' exactly
+    // where it covers them whole.
+    let row_bytes = desc_tight as u128 * shape.rows.len() as u128;
     let mut injections: Vec<PlaneInjection> = Vec::new();
     let mut injected: Vec<(u128, u128)> = Vec::new();
     let mut total = 0usize;
@@ -472,7 +523,18 @@ pub(super) fn mixed_overlay_plan(
         }
         // This writer's bytes stand claimed for every
         // earlier writer, merged into the sorted set.
-        claim_segments(&mut claimed, &mut claimed_scratch, segments);
+        claimed_bytes =
+            claim_segments(&mut claimed, &mut claimed_scratch, segments, claimed_bytes);
+        // The rows stand covered whole: an earlier
+        // writer's segments clip to them, so its
+        // pieces are empty - a plane injects nothing,
+        // a blocked writer refuses nothing - and its
+        // claim adds nothing. The walk stops instead
+        // of re-merging the whole claimed set a
+        // colour writer at a time.
+        if claimed_bytes == row_bytes {
+            break;
+        }
     }
     overlay_covers(&shape, surfaces, &injected).then_some((MixedPlan { injections }, shape))
 }
