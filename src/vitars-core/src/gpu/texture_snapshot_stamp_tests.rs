@@ -15,6 +15,8 @@ struct Counters {
     borrows: Rc<Cell<u32>>,
     /// Times guest bytes were copied out through `read`.
     reads: Rc<Cell<u32>>,
+    /// Guest bytes copied out through `read`, in total.
+    bytes_read: Rc<Cell<u64>>,
     /// Times the epoch ran out and the map had to be wiped.
     wraps: Rc<Cell<u32>>,
     /// Times a proved range was re-armed for store trapping.
@@ -212,6 +214,9 @@ impl GuestMemory for StampedMemory {
     }
     fn read(&self, off: usize, buf: &mut [u8]) {
         self.c.reads.set(self.c.reads.get() + 1);
+        self.c
+            .bytes_read
+            .set(self.c.bytes_read.get() + buf.len() as u64);
         buf.copy_from_slice(&self.bytes[off..off + buf.len()]);
     }
     fn write(&mut self, off: usize, bytes: &[u8]) {
@@ -8728,5 +8733,270 @@ fn a_landing_overlapping_instanced_filing_records_no_memo() {
     assert_eq!(
         third[4 * 6 + 4], 0xEE,
         "no instanced memo may be filed over an overlapping landing"
+    );
+}
+
+/// [`StampedMemory`] behind a backing that cannot lend its
+/// bytes: every compare that reaches the whole range must
+/// copy through `read` to decide, as the unlent exit names.
+struct UnlentMemory(StampedMemory);
+
+impl GuestMemory for UnlentMemory {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn read(&self, off: usize, buf: &mut [u8]) {
+        self.0.read(off, buf)
+    }
+    fn write(&mut self, off: usize, bytes: &[u8]) {
+        self.0.write(off, bytes)
+    }
+    fn note_stack_range(&self, off: usize, len: usize) {
+        self.0.note_stack_range(off, len)
+    }
+    fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
+        self.0.dirty_since(off, len, stamp)
+    }
+    fn dirty_runs_since(
+        &self,
+        off: usize,
+        len: usize,
+        stamp: u8,
+        out: &mut Vec<(usize, usize)>,
+    ) -> Option<()> {
+        self.0.dirty_runs_since(off, len, stamp, out)
+    }
+    fn bump_dirty_epoch(&self) -> Option<(u8, bool)> {
+        self.0.bump_dirty_epoch()
+    }
+    fn dirty_epoch(&self) -> Option<u8> {
+        self.0.dirty_epoch()
+    }
+    fn rebase_dirty_epoch(&self, floor: u8) -> Option<u8> {
+        self.0.rebase_dirty_epoch(floor)
+    }
+    fn protect_range(&self, off: usize, len: usize) {
+        self.0.protect_range(off, len)
+    }
+    fn stamp_activity_range(&self, off: usize, len: usize) -> StampActivity {
+        self.0.stamp_activity_range(off, len)
+    }
+}
+
+/// AN UNLENT UNCHANGED SNAPSHOT COMPARES WITHOUT A WHOLE COPY.
+///
+/// The unlent exit copied the whole range into a fresh
+/// allocation - zeroed, copied, compared, discarded - only
+/// to hand the retained buffer back, 2.79 GB of it
+/// cumulative on the phone log. Two shapes reach it: a
+/// range running past the region end, whose retained
+/// buffer is the clamped prefix the backing CAN lend in
+/// place, and a backing that cannot lend at all, where the
+/// compare can read through a reused scratch in chunks and
+/// stop at the first difference instead of materialising
+/// the range to learn it changed in its first bytes. The
+/// arm before the compare is unchanged either way: one
+/// whole-range protect a repeat, as the establishment
+/// owes under parallel resumes.
+#[test]
+fn an_unlent_unchanged_snapshot_compares_without_a_whole_copy() {
+    // Overhang: 4 pages resident of an 8-page range.
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let (addr, len) = (60 * PAGE as u32, 8 * PAGE);
+    mem.bytes[addr as usize..].fill(3);
+    let first = {
+        snaps.begin_scene();
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        let pixels = snaps.get_or_read(&ctx, addr, len);
+        snaps.end_scene_for_test();
+        pixels
+    };
+    assert_eq!(first.len(), 4 * PAGE, "the retained buffer is the clamped prefix");
+    for _ in 0..4 {
+        mem.guest_store(addr as usize, 3);
+        c.borrows.set(0);
+        c.reads.set(0);
+        c.bytes_read.set(0);
+        c.protects.set(0);
+        snaps.begin_scene();
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        let pixels = snaps.get_or_read(&ctx, addr, len);
+        snaps.end_scene_for_test();
+        assert!(Arc::ptr_eq(&pixels, &first), "unchanged keeps its buffer");
+        assert_eq!(
+            (c.reads.get(), c.bytes_read.get()),
+            (0, 0),
+            "no byte is copied out to decide an overhang range unchanged"
+        );
+        assert_eq!(
+            c.borrows.get(),
+            3,
+            "whole borrow refused, prefix borrowed, prefix-plus-one refused"
+        );
+        assert_eq!(c.protects.get(), 1, "the whole range still arms before the compare");
+    }
+    // A change in the resident prefix still establishes fresh bytes.
+    mem.guest_store(addr as usize, 9);
+    snaps.begin_scene();
+    let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+    let changed = snaps.get_or_read(&ctx, addr, len);
+    snaps.end_scene_for_test();
+    assert_eq!(changed[0], 9);
+    assert!(!Arc::ptr_eq(&changed, &first));
+
+    // Unlent backing, 1 MiB range re-dirtied over more than
+    // three quarters of its pages with identical bytes, so
+    // the dirty-run re-read declines and the whole compare
+    // decides.
+    let c = Counters::default();
+    let mut mem = UnlentMemory(StampedMemory::new(320 * PAGE, c.clone()));
+    let mut snaps = TextureSnapshots::new();
+    let (addr, len) = (8 * PAGE as u32, 256 * PAGE);
+    mem.0.bytes[addr as usize..addr as usize + len].fill(5);
+    let first = {
+        snaps.begin_scene();
+        let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let pixels = snaps.get_or_read(&ctx, addr, len);
+        snaps.end_scene_for_test();
+        pixels
+    };
+    for page in 0..224 {
+        mem.0.guest_store(addr as usize + page * PAGE, 5);
+    }
+    c.reads.set(0);
+    c.bytes_read.set(0);
+    c.protects.set(0);
+    snaps.begin_scene();
+    let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+    let pixels = snaps.get_or_read(&ctx, addr, len);
+    snaps.end_scene_for_test();
+    assert!(Arc::ptr_eq(&pixels, &first), "unchanged keeps its buffer");
+    assert_eq!(
+        c.bytes_read.get(),
+        len as u64,
+        "the compare reads the range once, through scratch"
+    );
+    assert_eq!(c.reads.get(), 4, "in 256 KiB chunks, not one whole copy");
+    assert_eq!(c.protects.get(), 1, "the whole range still arms before the compare");
+    // A difference in the first chunk stops the compare
+    // there; only the establishment copy reads whole.
+    for page in 0..224 {
+        mem.0.guest_store(addr as usize + page * PAGE, 5);
+    }
+    mem.0.guest_store(addr as usize, 7);
+    c.reads.set(0);
+    c.bytes_read.set(0);
+    snaps.begin_scene();
+    let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+    let changed = snaps.get_or_read(&ctx, addr, len);
+    snaps.end_scene_for_test();
+    assert_eq!(changed[0], 7);
+    assert!(!Arc::ptr_eq(&changed, &first));
+    assert_eq!(
+        c.bytes_read.get(),
+        (64 * PAGE + len) as u64,
+        "one chunk compared, then the establishment copy"
+    );
+}
+
+/// Unlent bench, ignored, local synthetic: thirty-two
+/// 128 KiB overhang ranges and thirty-two 128 KiB unlent
+/// ranges a scene, each re-dirtied identically over most
+/// of its pages so the whole compare decides. Counts
+/// printed, not asserted, so the same bench runs before
+/// and after the whole-copy removal; times are this
+/// host's, not a phone's.
+#[test]
+#[ignore]
+fn unlent_whole_copy_bench() {
+    const SETS: usize = 32;
+    const SCENES: usize = 50;
+    const LEN: usize = 32 * PAGE;
+    // Overhang arm: each range's last 8 pages run past the
+    // region end, so 24 pages are resident.
+    let c = Counters::default();
+    let mut mem = StampedMemory::new((SETS * 40) * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let mut addrs = Vec::new();
+    for i in 0..SETS {
+        let addr = ((i * 40 + 16) * PAGE) as u32;
+        mem.bytes[addr as usize..].fill(3);
+        addrs.push(addr);
+    }
+    // One region end serves one overhang range; the rest
+    // sit wholly inside and take the lent compare, so this
+    // arm prices the last range's shape at SETS width by
+    // re-reading it under distinct lengths past the end.
+    let addr = addrs[SETS - 1];
+    let lens: Vec<usize> = (0..SETS).map(|i| LEN + i * PAGE).collect();
+    for &len in &lens {
+        snaps.begin_scene();
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        let _ = snaps.get_or_read(&ctx, addr, len);
+        snaps.end_scene_for_test();
+    }
+    c.borrows.set(0);
+    c.reads.set(0);
+    c.bytes_read.set(0);
+    c.protects.set(0);
+    let started = std::time::Instant::now();
+    for _ in 0..SCENES {
+        mem.guest_store(addr as usize, 3);
+        snaps.begin_scene();
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        for &len in &lens {
+            let _ = snaps.get_or_read(&ctx, addr, len);
+        }
+        snaps.end_scene_for_test();
+    }
+    eprintln!(
+        "unlent bench overhang (local synthetic): {SCENES} scenes of {SETS} overhang ranges, ladder {:?}, borrows {}, reads {} ({}B), protects {}",
+        started.elapsed(),
+        c.borrows.get(),
+        c.reads.get(),
+        c.bytes_read.get(),
+        c.protects.get()
+    );
+    // Unlent arm: distinct ranges, no lending at all.
+    let c = Counters::default();
+    let mut mem = UnlentMemory(StampedMemory::new((16 + SETS * 40) * PAGE, c.clone()));
+    let mut snaps = TextureSnapshots::new();
+    let mut addrs = Vec::new();
+    for i in 0..SETS {
+        let addr = ((8 + i * 40) * PAGE) as u32;
+        mem.0.bytes[addr as usize..addr as usize + LEN].fill(5);
+        addrs.push(addr);
+        snaps.begin_scene();
+        let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        let _ = snaps.get_or_read(&ctx, addr, LEN);
+        snaps.end_scene_for_test();
+    }
+    c.reads.set(0);
+    c.bytes_read.set(0);
+    c.protects.set(0);
+    let started = std::time::Instant::now();
+    for _ in 0..SCENES {
+        for &addr in &addrs {
+            for page in 0..28 {
+                mem.0.guest_store(addr as usize + page * PAGE, 5);
+            }
+        }
+        snaps.begin_scene();
+        let ctx = GuestCtx::new(&mut regs, &mut vfp, &mut mem, 0);
+        for &addr in &addrs {
+            let _ = snaps.get_or_read(&ctx, addr, LEN);
+        }
+        snaps.end_scene_for_test();
+    }
+    eprintln!(
+        "unlent bench unlent (local synthetic): {SCENES} scenes of {SETS} unlent ranges, ladder {:?}, reads {} ({}B), protects {}",
+        started.elapsed(),
+        c.reads.get(),
+        c.bytes_read.get(),
+        c.protects.get()
     );
 }

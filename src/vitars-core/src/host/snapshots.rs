@@ -582,6 +582,9 @@ impl TextureSnapshots {
         // Whether this call already armed the whole range
         // before an establishment read of it.
         let mut establishment_armed = false;
+        // The unlent compare below already proved a change:
+        // the establishment copy owes no second compare.
+        let mut unlent_changed = false;
         // The whole compare proved a change: the establishment
         // below is a changed exit, not a fresh one.
         let mut whole_changed = false;
@@ -796,7 +799,25 @@ impl TextureSnapshots {
                     // Already proved different - the re-read below must not compare again.
                     retained = None;
                 }
-                None => {}
+                // Unlent whole: decide without materialising
+                // the range - see [`Self::unlent_unchanged`].
+                // Where it cannot decide, the copy below
+                // decides exactly as before.
+                None => match self.unlent_unchanged(ctx, addr, len, p) {
+                    Some(true) => {
+                        let current = retained.clone().expect("set whenever an entry exists");
+                        if Self::stamp_recordable(ctx, addr, len, activity) {
+                            self.restamp(ctx, addr, len);
+                        }
+                        note_tex_exit(
+                            &TEX_UNLENT_UNCHANGED,
+                            Some((&TEX_UNLENT_UNCHANGED_BYTES, len as u64)),
+                        );
+                        return current;
+                    }
+                    Some(false) => unlent_changed = true,
+                    None => {}
+                },
             }
         }
         // COUNTED, BECAUSE ON THE BROWSER THIS *IS* THE COMPARE AND IT LOOKED FREE.
@@ -816,17 +837,19 @@ impl TextureSnapshots {
             self.arm_range(ctx, addr, len);
         }
         let raw = ctx.read_bytes_arc(addr, len);
-        if retained.is_some() {
+        if retained.is_some() && !unlent_changed {
             crate::perf::note_bytes(crate::perf::Phase::DrawTextureCompare, raw.len());
         }
-        // A backing that cannot LEND its bytes (`borrow_bytes` returned `None`) reaches here
-        // every scene, whatever the texture is doing, so the copy above is the only way to
-        // find out whether anything changed. Compare it: consumers key their decode and
-        // upload caches on this buffer's IDENTITY, so handing back a fresh `Arc` holding
-        // byte-identical pixels would re-decode and re-upload an unchanged texture every
+        // A resident range the unlent compare above could
+        // not decide reaches here, and the copy is its
+        // compare: consumers key their decode and upload
+        // caches on this buffer's IDENTITY, so handing back
+        // a fresh `Arc` holding byte-identical pixels would
+        // re-decode and re-upload an unchanged texture every
         // scene. Same answer, same bytes, one buffer.
         let was_resident = retained.is_some();
         if let Some(p) = retained
+            && !unlent_changed
             && bytes_eq(&raw, &p)
         {
             if Self::stamp_recordable(ctx, addr, len, activity) {
@@ -865,6 +888,64 @@ impl TextureSnapshots {
             self.restamp(ctx, addr, len);
         }
         bytes
+    }
+
+    /// Whether guest memory still holds `retained` over
+    /// `[addr, addr + len)`, where borrowing the whole range
+    /// was refused: `Some` where the compare decides without
+    /// materialising the range, `None` where it cannot and
+    /// the establishment copy decides as before. The caller
+    /// has already armed the whole range, as it arms before
+    /// the lent compare.
+    ///
+    /// A retained buffer shorter than the range is the
+    /// clamped prefix an establishment past the region end
+    /// copied; that prefix is exactly what a re-read would
+    /// copy again, and a backing that lends it - while
+    /// refusing one byte more, so the prefix is the whole
+    /// resident part - compares it in place. A retained
+    /// buffer of the range's own length over a range the
+    /// region wholly maps is a backing that cannot lend:
+    /// read it through the reused scratch in chunks and
+    /// stop at the first difference, where the whole copy
+    /// allocated, zeroed and copied every byte to learn
+    /// the same verdict. Every other shape - a range below
+    /// the region, a buffer longer than its range, a
+    /// prefix no backing lends - declines whole.
+    fn unlent_unchanged(
+        &mut self,
+        ctx: &GuestCtx,
+        addr: u32,
+        len: usize,
+        retained: &Arc<[u8]>,
+    ) -> Option<bool> {
+        let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
+        if retained.len() < len {
+            let live = ctx.borrow_bytes(addr, retained.len())?;
+            if ctx.borrow_bytes(addr, retained.len() + 1).is_some() {
+                return None;
+            }
+            crate::perf::note_bytes(crate::perf::Phase::DrawTextureCompare, retained.len());
+            return Some(live == &retained[..]);
+        }
+        if retained.len() != len || !ctx.maps_range(addr, len) {
+            return None;
+        }
+        const CHUNK: usize = 256 * 1024;
+        if self.compare_scratch.len() < CHUNK {
+            self.compare_scratch.resize(CHUNK, 0);
+        }
+        let mut at = 0;
+        while at < len {
+            let n = (len - at).min(CHUNK);
+            crate::perf::note_bytes(crate::perf::Phase::DrawTextureCompare, n);
+            ctx.read_into(addr + at as u32, &mut self.compare_scratch[..n]);
+            if self.compare_scratch[..n] != retained[at..at + n] {
+                return Some(false);
+            }
+            at += n;
+        }
+        Some(true)
     }
 
     /// Record that this entry's bytes are current as of THIS SCENE, so a later

@@ -484,6 +484,10 @@ pub(super) struct TextureSnapshots {
     /// Reused buffer for the dirty-page runs of one re-read - see
     /// [`TextureSnapshots::reread_dirty_runs`], which runs per texture per scene.
     pub(super) run_scratch: Vec<(usize, usize)>,
+    /// Reused chunk buffer for comparing a range a backing
+    /// cannot lend, without materialising it whole - see
+    /// [`TextureSnapshots::unlent_unchanged`].
+    pub(super) compare_scratch: Vec<u8>,
 }
 
 /// What a page-granular re-read established. See [`TextureSnapshots::reread_dirty_runs`].

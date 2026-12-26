@@ -2218,9 +2218,15 @@ fn compare_ranges(
             let equal = match mem.borrow(off + at, n) {
                 Some(live) => live == held,
                 None => {
-                    scratch.resize(n, 0);
-                    mem.read(off + at, scratch);
-                    scratch.as_slice() == held
+                    // Grow once and keep the length: resizing
+                    // to each chunk zero-filled the bytes the
+                    // read then overwrote, a pass a chunk
+                    // wherever chunk sizes alternated.
+                    if scratch.len() < n {
+                        scratch.resize(n, 0);
+                    }
+                    mem.read(off + at, &mut scratch[..n]);
+                    scratch[..n] == *held
                 }
             };
             if !equal {
