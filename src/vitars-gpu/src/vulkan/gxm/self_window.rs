@@ -193,21 +193,36 @@ pub(super) struct DrawnRects {
 }
 
 impl DrawnRects {
+    /// Rects held, for the duplicate-count tests.
+    #[cfg(test)]
+    pub(super) fn held(&self) -> usize {
+        self.rects.len()
+    }
+
     pub(super) fn push_draw(&mut self, draw: &GxmDraw, width: u32, height: u32) {
         if draw_rasterises_in(draw, width, height) {
             let rect = viewport_pixel_rect(draw, width, height);
-            if rect.2 > 0.0 && rect.3 > 0.0 {
-                let (right, bottom) = (rect.0 + rect.2, rect.1 + rect.3);
-                self.union = Some(match self.union {
-                    Some((left, top, held_right, held_bottom)) => (
-                        left.min(rect.0),
-                        top.min(rect.1),
-                        held_right.max(right),
-                        held_bottom.max(bottom),
-                    ),
-                    None => (rect.0, rect.1, right, bottom),
-                });
+            // A rect with no area covers no window, and
+            // a pass's draws share one viewport for long
+            // runs, so a repeat of the rect just held
+            // answers nothing the held one does not:
+            // neither earns an entry the `wrote` scan
+            // below then walks a reader. A viewport the
+            // pass returns to after another is held
+            // again, as the scan's order always had it.
+            if rect.2 <= 0.0 || rect.3 <= 0.0 || self.rects.last() == Some(&rect) {
+                return;
             }
+            let (right, bottom) = (rect.0 + rect.2, rect.1 + rect.3);
+            self.union = Some(match self.union {
+                Some((left, top, held_right, held_bottom)) => (
+                    left.min(rect.0),
+                    top.min(rect.1),
+                    held_right.max(right),
+                    held_bottom.max(bottom),
+                ),
+                None => (rect.0, rect.1, right, bottom),
+            });
             self.rects.push(rect);
         }
     }

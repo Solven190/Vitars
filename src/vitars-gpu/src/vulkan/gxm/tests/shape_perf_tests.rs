@@ -1187,6 +1187,38 @@ fn drawn_rects_union_reject_matches_the_scan() {
     assert!(!drawn.wrote(180, 0, 180, 102));
 }
 
+/// A pass's draws share one viewport for long runs -
+/// the phone log binds a viewport 22 times over 553
+/// draws - so the rects a self-window reader's `wrote`
+/// scan walks must not hold that viewport once a draw:
+/// a consecutive repeat earns no entry. A viewport the
+/// pass returns to after another earns its own again,
+/// and every verdict stands as the full list answered.
+#[test]
+fn drawn_rects_hold_a_shared_viewport_once() {
+    let mut drawn = DrawnRects::default();
+    for _ in 0..37 {
+        drawn.push_draw(&viewport_draw(0.0, 0.0, 180.0, 102.0), 720, 408);
+    }
+    assert_eq!(drawn.held(), 1, "one viewport, held once");
+    assert!(drawn.wrote(0, 0, 180, 102));
+    assert!(drawn.wrote(179, 101, 1, 1));
+    assert!(!drawn.wrote(180, 0, 180, 102));
+    assert!(!drawn.wrote(360, 0, 360, 408));
+    // Another viewport, then back to the first: each
+    // run holds its rect once.
+    for _ in 0..5 {
+        drawn.push_draw(&viewport_draw(0.0, 306.0, 180.0, 102.0), 720, 408);
+    }
+    for _ in 0..5 {
+        drawn.push_draw(&viewport_draw(0.0, 0.0, 180.0, 102.0), 720, 408);
+    }
+    assert_eq!(drawn.held(), 3, "one rect a viewport run");
+    assert!(drawn.wrote(0, 306, 180, 102));
+    // The gap between the tiles, inside the union.
+    assert!(!drawn.wrote(0, 102, 180, 204));
+}
+
 /// The spec cache holds the spelling alone, keyed by
 /// binding set, stage, slot and target: another target,
 /// slot or stage is judged its own spelling, a repeat
