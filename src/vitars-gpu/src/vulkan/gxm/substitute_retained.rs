@@ -79,11 +79,13 @@ pub(super) fn substitute_retained(
                         .and_then(|entry| entry.reference(*key))
                 })
                 .collect();
-            // The retained judgement's own verdict,
-            // over the held surfaces: the conversion,
-            // the exact overlay and the reconstruction
-            // answer from the one spelling.
+            // The retained judgement's own verdict and
+            // touching list, over the held surfaces:
+            // the conversion, the exact overlay and
+            // the reconstruction answer from the one
+            // spelling and the one list.
             let mut verdict = OverlayVerdict::default();
+            let mut touching = TouchingList::default();
             if let Some(convert) = convert_bind(
                 tex,
                 &geometries,
@@ -91,6 +93,7 @@ pub(super) fn substitute_retained(
                 Some(held.len() - 1),
                 support,
                 &mut verdict,
+                &mut touching,
                 convert_ready,
                 decode_ready,
                 encode_ready,
@@ -107,18 +110,28 @@ pub(super) fn substitute_retained(
                 SubstituteAction::Direct
             } else {
                 if verdict.covers(tex, &geometries, &[]) {
-                    let touching: Vec<TargetSurface> = geometries
+                    let needed: Vec<RetainedKey> = touching
+                        .get(tex, &geometries)
                         .iter()
-                        .copied()
-                        .filter(|surface| {
-                            surface_tight_intersects_descriptor(tex, surface)
+                        .map(|&at| held[at])
+                        .filter(|key| {
+                            retained.images[key].cpu.is_none()
+                                && retained.images[key].reference(*key).is_some()
                         })
                         .collect();
-                    if held.iter().zip(&geometries).any(|(key, surface)| {
-                        surface_tight_intersects_descriptor(tex, surface)
-                            && retained.images[key].cpu.is_none()
-                            && retained.images[key].gpu.is_some()
-                    }) {
+                    if touching
+                        .get(tex, &geometries)
+                        .iter()
+                        .any(|&at| {
+                            retained.images[&held[at]].cpu.is_none()
+                                && retained.images[&held[at]].gpu.is_some()
+                        })
+                    {
+                        let touching: Vec<TargetSurface> = touching
+                            .get(tex, &geometries)
+                            .iter()
+                            .map(|&at| geometries[at])
+                            .collect();
                         note_materialisation(
                             "retained",
                             tex,
@@ -127,18 +140,6 @@ pub(super) fn substitute_retained(
                             support,
                         );
                     }
-                    let needed: Vec<RetainedKey> = held
-                        .iter()
-                        .zip(&geometries)
-                        .filter(|(key, surface)| {
-                            surface_tight_intersects_descriptor(tex, surface)
-                                && retained.images[key].cpu.is_none()
-                                && retained.images[key]
-                                    .reference(**key)
-                                    .is_some()
-                        })
-                        .map(|(key, _)| *key)
-                        .collect();
                     if !needed.is_empty() {
                         claimed.split.mat_retained += needed.len() as u64;
                         let colours: Vec<ColourRef> = needed

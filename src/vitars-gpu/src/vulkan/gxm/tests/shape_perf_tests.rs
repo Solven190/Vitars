@@ -1,5 +1,367 @@
 use super::*;
 
+/// Seven live surfaces a window judgement stands
+/// against, the first at the measured shape's base.
+fn window_verdict_live(format: u32, kind: ColourKind) -> Vec<LiveColour> {
+    (0..7u32)
+        .map(|at| {
+            let mut slot = LiveColour::new(TargetSurface {
+                addr: 0x8000_0000 + at * 0x20_0000,
+                width: 64,
+                height: 64,
+                stride_px: 64,
+                format,
+                gamma: false,
+            });
+            let mut gpu = null_colour(64, 64).reference(format);
+            gpu.kind = kind;
+            slot.gpu = Some(gpu);
+            slot
+        })
+        .collect()
+}
+
+/// Seven earlier planes clear of the window shape.
+fn window_verdict_planes() -> Vec<EarlierPlane> {
+    (0..7u32)
+        .map(|at| EarlierPlane {
+            ranges: [
+                (0x8100_0000 + at * 0x20_0000, 64 * 64 * 4),
+                (0x8110_0000 + at * 0x20_0000, 64 * 64),
+            ],
+            depth_addr: 0x8100_0000 + at * 0x20_0000,
+            stencil_addr: 0x8110_0000 + at * 0x20_0000,
+            width: 64,
+            height: 64,
+            scale_x: 1,
+            scale_y: 1,
+            colour_addr: 0,
+            live_after: 0,
+        })
+        .collect()
+}
+
+/// The measured clone shape's windows: 296 draws
+/// naming 32 captured raw64 windows in both stages,
+/// over seven live surfaces and seven earlier planes.
+fn window_verdict_shape() -> (RenderScene, Vec<LiveColour>, Vec<EarlierPlane>) {
+    let windows: Vec<Arc<[u8]>> = (0..32).map(|_| vec![9u8; 64 * 64 * 8].into()).collect();
+    let draws: Vec<GxmDraw> = (0..296)
+        .map(|at| {
+            let mut bound = draw([1.0, 0.0, 0.0, 1.0]);
+            let gxp = bound.gxp.as_mut().expect("gxp");
+            gxp.mem_windows = vec![(0x8000_0000, windows[at % 32].clone())];
+            gxp.frag_mem_windows = vec![(0x8000_0000, windows[at % 32].clone())];
+            bound
+        })
+        .collect();
+    (
+        scene(draws),
+        window_verdict_live(0x0100_0000, ColourKind::Raw64),
+        window_verdict_planes(),
+    )
+}
+
+/// One captured window, one judgement a scene: 296
+/// draws naming 32 captured raw64 windows in both
+/// stages judge 32 windows whole, not 592, and every
+/// repeat answers from the verdict the first spelling
+/// earned. The verdict's own semantics stand whole: a
+/// set no copy aligns withdraws a GPU fill to the CPU
+/// fill, or to the refusal where a non-raw64 surface
+/// stands under it; a weak first spelling keeps the
+/// weaker verdict under a later aligned set; a window
+/// touching nothing stays untouched.
+#[test]
+fn substitute_window_verdict_answers_repeats() {
+    const BASE: u32 = 0x8000_0000;
+    const BYTES: usize = 64 * 64 * 8;
+    let live = window_verdict_live;
+    let planes = window_verdict_planes();
+    let judge = |scene: &RenderScene, live: &[LiveColour], planes: &[EarlierPlane]| {
+        reset_window_judged();
+        let mut claimed = ClaimedStats::default();
+        let judged = judge_substitute_windows(
+            scene,
+            live,
+            planes,
+            &colour_surface_overlaps,
+            &mut claimed,
+        );
+        (judged, claimed.split.window_fills, window_judged_count())
+    };
+    let windowed = |sets: Vec<Vec<(u32, Arc<[u8]>)>>| {
+        scene(
+            sets.into_iter()
+                .map(|set| {
+                    let mut bound = draw([1.0, 0.0, 0.0, 1.0]);
+                    bound.gxp.as_mut().expect("gxp").mem_windows = set;
+                    bound
+                })
+                .collect(),
+        )
+    };
+    let (shape, shape_live, shape_planes) = window_verdict_shape();
+    let (judged, fills, count) = judge(&shape, &shape_live, &shape_planes);
+    let (window_fills, clone_forced) = judged.expect("window shape judges");
+    assert_eq!(window_fills.len(), 32, "one fill a captured window");
+    assert_eq!(fills, 32, "one counted fill a captured window");
+    assert!(!clone_forced, "GPU fills force no clone");
+    assert_eq!(count, 32, "one judgement a captured window, not 592");
+
+    // Withdraw: an aligned set fills on the GPU, a set
+    // naming an unaligned window beside the same
+    // captured window withdraws it to the raw64 CPU
+    // fill, and a later aligned set does not refill it.
+    let captured: Arc<[u8]> = vec![9u8; BYTES].into();
+    let stray: Arc<[u8]> = vec![9u8; 64].into();
+    let aligned = vec![(BASE, captured.clone())];
+    let unaligned = vec![(BASE, captured.clone()), (BASE + 0xE0_0002, stray.clone())];
+    let (judged, fills, count) = judge(
+        &windowed(vec![aligned.clone(), unaligned.clone(), aligned.clone()]),
+        &live(0x0100_0000, ColourKind::Raw64),
+        &planes,
+    );
+    let (window_fills, clone_forced) = judged.expect("withdraw judges");
+    assert!(window_fills.is_empty(), "the fill leaves whole");
+    assert_eq!(fills, 0, "the withdrawn fill is uncounted");
+    assert!(clone_forced, "the raw64 CPU fill forces its clone");
+    assert_eq!(count, 2, "the captured and stray windows, judged once each");
+
+    // Weak first: the unaligned set answers first and
+    // the aligned set behind it earns no GPU fill.
+    let (judged, fills, count) = judge(
+        &windowed(vec![unaligned, aligned]),
+        &live(0x0100_0000, ColourKind::Raw64),
+        &planes,
+    );
+    let (window_fills, clone_forced) = judged.expect("weak first judges");
+    assert!(window_fills.is_empty(), "the weaker verdict stands whole");
+    assert_eq!(fills, 0);
+    assert!(clone_forced);
+    assert_eq!(count, 2, "the captured and stray windows, judged once each");
+
+    // Withdraw over a non-raw64 identity surface
+    // refuses, as the unaligned spelling always did.
+    let captured: Arc<[u8]> = vec![9u8; 64 * 64 * 4].into();
+    let aligned = vec![(BASE, captured.clone())];
+    let unaligned = vec![(BASE, captured), (BASE + 0xE0_0002, stray)];
+    let (judged, _, count) = judge(
+        &windowed(vec![aligned, unaligned]),
+        &live(0, ColourKind::Unorm8),
+        &planes,
+    );
+    assert!(judged.is_err(), "withdrawn over colour refuses whole");
+    assert_eq!(count, 1, "the refusal answers before the stray is judged");
+
+    // Untouched repeats stay untouched: no fill, no
+    // clone, one judgement however many draws name it.
+    let captured: Arc<[u8]> = vec![9u8; 64].into();
+    let far = vec![(BASE + 0xE0_0000, captured)];
+    let (judged, fills, count) = judge(
+        &windowed(vec![far.clone(), far.clone(), far]),
+        &live(0x0100_0000, ColourKind::Raw64),
+        &planes,
+    );
+    let (window_fills, clone_forced) = judged.expect("untouched judges");
+    assert!(window_fills.is_empty() && !clone_forced && fills == 0);
+    assert_eq!(count, 1, "one judgement for three untouched spellings");
+}
+
+/// Ignored: a bench, run explicitly. The window
+/// judgement at the measured clone shape: 296 draws
+/// naming 32 captured raw64 windows in both stages
+/// over seven live surfaces and seven earlier planes,
+/// judged fresh a spelling as the verdict list was
+/// consulted only behind the depth scan, the touching
+/// list and the copy spelling, against the verdict
+/// answering repeats first. The old arm spells those
+/// three a spelling and discards a repeat's copies;
+/// the new arm is the production judgement. Median a
+/// scene.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_substitute_window_verdict_repeats() {
+    let (shape, live, planes) = window_verdict_shape();
+    let old = || {
+        let mut verdicts: Vec<(usize, u32, bool)> = Vec::new();
+        let mut fills = 0usize;
+        let mut judged = 0usize;
+        for draw in shape.draws.iter().filter_map(|draw| draw.gxp.as_ref()) {
+            for set in [&draw.mem_windows, &draw.frag_mem_windows] {
+                let set_aligned = set.iter().all(|window| window.0 % 4 == 0);
+                for window in set {
+                    judged += 1;
+                    let depth_overlap = planes.iter().any(|plane| {
+                        plane
+                            .ranges
+                            .iter()
+                            .any(|&(addr, bytes)| window_overlaps(window, addr, bytes))
+                    });
+                    let touching: Vec<usize> = live
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, slot)| {
+                            colour_surface_overlaps(
+                                window.0,
+                                window.1.len() as u64,
+                                &slot.surface,
+                            )
+                        })
+                        .map(|(index, _)| index)
+                        .collect();
+                    let gpu_fill = if depth_overlap || touching.is_empty() || !set_aligned {
+                        None
+                    } else {
+                        let mut copies = Vec::new();
+                        let mut spelled = true;
+                        for &index in &touching {
+                            let slot = &live[index];
+                            match (slot.standing, slot.gpu) {
+                                (true, Some(source)) => {
+                                    match window_fill_copies(window, &slot.surface, source) {
+                                        Some(mut part) => copies.append(&mut part),
+                                        None => spelled = false,
+                                    }
+                                }
+                                _ => spelled = false,
+                            }
+                            if !spelled {
+                                break;
+                            }
+                        }
+                        spelled.then_some(copies)
+                    };
+                    let key = (Arc::as_ptr(&window.1) as *const u8 as usize, window.0);
+                    let held = verdicts
+                        .iter()
+                        .find(|held| held.0 == key.0 && held.1 == key.1)
+                        .map(|held| held.2);
+                    if gpu_fill.is_some() && held != Some(false) && held.is_none() {
+                        verdicts.push((key.0, key.1, true));
+                        fills += 1;
+                    }
+                }
+            }
+        }
+        (fills, judged)
+    };
+    let new = || {
+        reset_window_judged();
+        let mut claimed = ClaimedStats::default();
+        let (fills, clone_forced) = judge_substitute_windows(
+            &shape,
+            &live,
+            &planes,
+            &colour_surface_overlaps,
+            &mut claimed,
+        )
+        .expect("window shape judges");
+        assert!(!clone_forced);
+        (fills.len(), window_judged_count())
+    };
+    assert_eq!(old(), (32, 592), "a judgement a spelling, old");
+    assert_eq!(new(), (32, 32), "a judgement a captured window, new");
+    for (name, run) in [("old", &old as &dyn Fn() -> (usize, usize)), ("new", &new)] {
+        let mut ms = Vec::new();
+        for _ in 0..401 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench substitute window verdict {name}: median {:.4}ms",
+            ms[ms.len() / 2]
+        );
+    }
+}
+
+/// An identity spelling's verdict stands in the
+/// spelling list, which answers every repeat before
+/// the overlay and convert maps are probed, and its
+/// key's identity bit keeps a non-identity probe from
+/// ever naming its entries: those maps serve
+/// non-identity spellings alone, so an identity
+/// spelling spells no key for them, probes neither
+/// and inserts into neither.
+#[test]
+fn identity_spelling_never_touches_overlay_or_convert_maps() {
+    let draw = textured_draw(2, 0.0, 1.0);
+    let tex = &draw.gxp.as_ref().expect("gxp").textures[0].tex;
+    assert!(SubstituteMemo::spelling_key(tex).is_some(), "identity");
+    let mut memo = SubstituteMemo::default();
+    reset_map_touches();
+    memo.insert_overlay(false, tex, Texels::ready(vec![0; 16]));
+    memo.insert_convert(false, tex, SampleBind::Earlier);
+    assert!(memo.overlay(tex).is_none(), "no overlay entry held");
+    assert!(memo.convert(tex).is_none(), "no convert entry held");
+    assert_eq!(map_touch_count(), 0, "no key spelled for either map");
+    assert!(memo.overlay.is_empty() && memo.convert.is_empty());
+}
+
+/// Ignored: a bench, run explicitly. The overlay and
+/// convert map touches at the phone chain's bound
+/// count: 65 distinct identity judgements, each
+/// probing both maps live and retained and inserting
+/// its success, against the spelling list answering
+/// repeats and neither map touched. The old arm
+/// spells and hashes 65 * 5 keys a chain, the new
+/// arm none. Median a chain.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_identity_spelling_map_touches_bound() {
+    let draw = textured_draw(2, 0.0, 1.0);
+    let base = draw.gxp.as_ref().expect("gxp").textures[0].tex.clone();
+    let texes: Vec<GxmTexture> = (0..65)
+        .map(|at| {
+            let mut tex = base.clone();
+            tex.data_addr = 0x2000 + at * 0x1000;
+            tex
+        })
+        .collect();
+    let old = || {
+        let overlay: vitars_platform::fasthash::FxHashMap<OverlayKey, u32> = Default::default();
+        let mut convert: vitars_platform::fasthash::FxHashMap<OverlayKey, u32> = Default::default();
+        let mut touches = 0usize;
+        for tex in &texes {
+            touches += overlay.contains_key(&overlay_key(false, tex)) as usize + 1;
+            touches += overlay.contains_key(&overlay_key(true, tex)) as usize + 1;
+            touches += convert.contains_key(&overlay_key(false, tex)) as usize + 1;
+            touches += convert.contains_key(&overlay_key(true, tex)) as usize + 1;
+            convert.insert(overlay_key(false, tex), 1);
+            touches += 1;
+        }
+        std::hint::black_box((&overlay, &convert));
+        touches
+    };
+    let new = || {
+        let mut memo = SubstituteMemo::default();
+        reset_map_touches();
+        for tex in &texes {
+            std::hint::black_box(memo.overlay(tex));
+            std::hint::black_box(memo.convert(tex));
+            memo.insert_convert(false, tex, SampleBind::Earlier);
+        }
+        map_touch_count()
+    };
+    assert_eq!(old(), 65 * 5, "five keys spelled a judgement, old");
+    assert_eq!(new(), 0, "no key spelled a judgement, new");
+    for (name, run) in [("old", &old as &dyn Fn() -> usize), ("new", &new)] {
+        let mut ms = Vec::new();
+        for _ in 0..401 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench identity spelling map touches {name}: median {:.4}ms",
+            ms[ms.len() / 2]
+        );
+    }
+}
+
 /// The measured steady chain's shape, spelled with the
 /// test helpers: eight 720x408 float passes, 37 draws
 /// each (296 whole), the reader passes binding an early
@@ -1467,7 +1829,7 @@ fn substitute_claimed_repeats_probe_wins_once() {
     }
     let mut scene = scene(vec![bound; 10]);
     scene.target = Some(RttTarget {
-        data_addr: BASE + 0x80_0000,
+        data_addr: BASE + 0xE0_0000,
         width: 720,
         height: 408,
         format: 0x4100_0000,
@@ -1587,7 +1949,7 @@ fn substitute_spelling_memo_answers_distinct_sets() {
     draws.push(direct);
     let mut scene = scene(draws);
     scene.target = Some(RttTarget {
-        data_addr: BASE + 0x80_0000,
+        data_addr: BASE + 0xE0_0000,
         width: 720,
         height: 408,
         format: 0x4100_0000,
@@ -1667,6 +2029,103 @@ fn substitute_spelling_memo_answers_distinct_sets() {
             distinct_claimed: 7,
             ..Default::default()
         }
+    );
+}
+
+/// One distinct judgement spells the surfaces its
+/// tight rows touch once: the byte parts, the decode
+/// parts behind them and the exact overlay's
+/// materialisation scan are the one predicate over
+/// the one descriptor and standing surfaces, so a
+/// judgement falling through every stage - shader
+/// probe refused, byte bind's encode probe refused,
+/// decode probe refused, CPU overlay answering -
+/// builds one touching list, not one a stage. The
+/// phone log counts 65 distinct claimed judgements a
+/// chain, each paying the repeat over its standing
+/// surfaces where it falls through.
+#[test]
+fn substitute_judgement_spells_touching_once() {
+    const BASE: u32 = 0x8000_0000;
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = BASE + (102 * 720 + 64) * 4;
+        tex.width = 360;
+        tex.height = 204;
+        tex.rgba = Texels::ready(vec![0; 16]);
+        tex.base_format = 0x0c;
+        tex.row_bytes = 720 * 4;
+        tex.guest_bytes_unwritten = true;
+        tex.gamma = false;
+    }
+    let mut scene = scene(vec![bound]);
+    scene.target = Some(RttTarget {
+        data_addr: BASE + 0xE0_0000,
+        width: 720,
+        height: 408,
+        format: 0x4100_0000,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: 720,
+    });
+    let mut slot = LiveColour::new(TargetSurface {
+        addr: BASE,
+        width: 720,
+        height: 408,
+        stride_px: 720,
+        format: 0x4100_0000,
+        gamma: false,
+    });
+    slot.standing = true;
+    let mut gpu = null_colour(720, 408).reference(0x4100_0000);
+    gpu.kind = ColourKind::Float16;
+    slot.gpu = Some(gpu);
+    slot.cpu = Some(vec![7; 720 * 408 * 8].into());
+    reset_seed_spells();
+    let (_, direct, _, claimed) = substitute_rendered_with_specs(
+        &scene,
+        &mut [slot],
+        &mut RetainedTargets::new(),
+        &|_| panic!("cpu bytes held must not materialise"),
+        &mut |_| false,
+        ConvertSupport {
+            shader: true,
+            float_shader: true,
+            byte: true,
+            byte_lane: true,
+            byte_word_snorm: true,
+            byte_word_float: true,
+            byte_float32: true,
+            byte_decode: true,
+            byte_decode_range: u64::MAX,
+            byte_encode: true,
+            byte_encode_raw: true,
+            raw_seed: false,
+            mip_unorm: true,
+            mip_srgb: true,
+            mip_half: true,
+        },
+        &[],
+        &[],
+        &|_| Ok(None),
+        &mut |_, _| None,
+        &mut |_| false,
+        &mut |_| false,
+        &mut SelfWindowSpecCache::default(),
+    )
+    .expect("fallthrough substitution");
+    assert_eq!(direct.len(), 1);
+    assert!(matches!(direct[0].bind, SampleBind::Earlier));
+    assert_eq!(
+        (claimed.claimed_bindings, claimed.distinct_claimed),
+        (1, 1)
+    );
+    assert_eq!(
+        seed_spells().2,
+        1,
+        "one touching list for the byte, decode and overlay stages"
     );
 }
 
@@ -2003,6 +2462,586 @@ fn mixed_plan_covers_verdict_seeds_the_parts_behind_it() {
     assert!(byte_view_parts_judged(&tex, &[surface], &mut verdict).is_some());
     assert!(guest_decode_parts_judged(&tex, &[surface], &mut verdict).is_some());
     assert_eq!(covers_judged(), 1, "an empty plan seeds the plain parts");
+}
+
+/// A mixed plan claims each writer's bytes into the
+/// sorted claimed set without re-sorting it: the
+/// claimed intervals stand sorted and merged between
+/// writers and a writer's clipped segments stand in
+/// start order, so the two ordered lists merge
+/// whole. At this shape - a far colour writer
+/// clipping to nothing, seven colour writers over
+/// the descriptor whole and a plane writer over its
+/// last four rows, walked in reverse - the old
+/// spelling pushed each writer's segments onto the
+/// claimed set, sorted the whole set and allocated
+/// a fresh merged vector a writer: nine sorts of
+/// 68 intervals in all, the empty writer's
+/// included. The plan's answer stands whole: the
+/// plane's four rows inject over the colour.
+#[test]
+fn mixed_plan_claims_writers_without_resorting() {
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x1000;
+    tex.width = 8;
+    tex.height = 8;
+    tex.base_format = 0x0c;
+    tex.row_bytes = 32;
+    tex.gamma = false;
+    let tex = tex.clone();
+    let surface = TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 8,
+        stride_px: 8,
+        format: 0,
+        gamma: false,
+    };
+    let far = TargetSurface {
+        addr: 0x8000,
+        ..surface
+    };
+    let mut surfaces = vec![far];
+    surfaces.extend([surface; 7]);
+    let writer = PlaneWriter {
+        depth_addr: 0x1080,
+        stencil_addr: 0,
+        width: 8,
+        height: 4,
+        stride_samples: 8,
+        guest_format: 0,
+        layout: PlaneLayout::Linear,
+    };
+    let mut writers = vec![ByteWriter::Colour(0)];
+    writers.extend((1..=7).map(ByteWriter::Colour));
+    writers.push(ByteWriter::Plane {
+        ranges: writer.ranges(),
+        writer: Some(writer),
+    });
+    reset_claimed_sorted();
+    let (plan, _) = mixed_overlay_plan(&tex, &surfaces, &writers).expect("mixed plan");
+    assert_eq!(plan.injections.len(), 1);
+    assert_eq!(
+        plan.injections[0].segments,
+        [(128, 0, 32), (160, 32, 32), (192, 64, 32), (224, 96, 32)],
+        "the plane's rows inject whole over the colour"
+    );
+    assert_eq!(
+        claimed_sorted(),
+        (0, 0),
+        "no writer re-sorts the claimed set it merges into"
+    );
+}
+
+/// A mixed plan's reverse walk computes no pieces
+/// for a colour writer: its pieces - its segments
+/// minus the bytes a later writer already claimed -
+/// were spelled segment by segment and discarded,
+/// the claim below it merging the segments
+/// themselves and no answer reading the pieces. At
+/// this shape - descriptor rows pitched past their
+/// tight width, seven colour writers over the
+/// descriptor whole and a plane writer over its
+/// last four rows, walked in reverse - the plane
+/// answers against an empty claimed set and every
+/// claimed interval examined was a colour writer's:
+/// 101 with one cursor carried through a writer,
+/// the dead interval a segment steps over and the
+/// interval covering it, and none once colour is
+/// skipped whole. The plan's answer stands whole:
+/// the plane's four rows inject over the colour,
+/// and a plane or blocked writer's pieces still
+/// carry the cursor, as the overlapping segments
+/// below pin.
+#[test]
+fn mixed_plan_skips_colour_pieces() {
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = 0x1000;
+    tex.width = 8;
+    tex.height = 8;
+    tex.base_format = 0x0c;
+    tex.row_bytes = 64;
+    tex.gamma = false;
+    let tex = tex.clone();
+    let surface = TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 8,
+        stride_px: 16,
+        format: 0,
+        gamma: false,
+    };
+    let surfaces = [surface; 7];
+    let writer = PlaneWriter {
+        depth_addr: 0x1100,
+        stencil_addr: 0,
+        width: 8,
+        height: 4,
+        stride_samples: 16,
+        guest_format: 0,
+        layout: PlaneLayout::Linear,
+    };
+    let mut writers: Vec<ByteWriter> = (0..7).map(ByteWriter::Colour).collect();
+    writers.push(ByteWriter::Plane {
+        ranges: writer.ranges(),
+        writer: Some(writer),
+    });
+    reset_piece_claimed_visits();
+    let (plan, _) = mixed_overlay_plan(&tex, &surfaces, &writers).expect("mixed plan");
+    assert_eq!(plan.injections.len(), 1);
+    assert_eq!(
+        plan.injections[0].segments,
+        [(128, 0, 32), (160, 32, 32), (192, 64, 32), (224, 96, 32)],
+        "the plane's rows inject whole over the colour"
+    );
+    assert_eq!(
+        piece_claimed_visits(),
+        0,
+        "no colour writer's discarded pieces are computed"
+    );
+    // Overlapping segments of one writer keep the
+    // interval a later segment still meets: the
+    // cursor steps only over intervals ending at or
+    // before a segment's start, never over the
+    // interval that covered the segment before it.
+    let claimed = [(10, 20), (30, 40)];
+    let segments = [
+        WriterSegment {
+            start: 0,
+            end: 50,
+            dst: 0,
+            src: 0,
+        },
+        WriterSegment {
+            start: 15,
+            end: 35,
+            dst: 0,
+            src: 0,
+        },
+        WriterSegment {
+            start: 25,
+            end: 45,
+            dst: 0,
+            src: 0,
+        },
+    ];
+    let mut cursor = 0;
+    let pieces: Vec<Vec<(u128, u128)>> = segments
+        .iter()
+        .map(|segment| unclaimed_pieces(segment, &claimed, &mut cursor))
+        .collect();
+    assert_eq!(
+        pieces,
+        [
+            vec![(0, 10), (20, 30), (40, 50)],
+            vec![(20, 30)],
+            vec![(25, 30), (40, 45)],
+        ],
+        "a later segment re-meets the claimed interval it overlaps"
+    );
+}
+
+/// A covers judgement stands a surface whose rows
+/// tile its span as the one interval they tile: an
+/// anchored surface's tight rows and pitch padding
+/// meet row to row and the grace row past its end
+/// meets them, and an unanchored surface pitched at
+/// its tight width tiles the same way, so neither
+/// enumerates a row a surface into the covered set
+/// the judgement then sorts and merges. At this
+/// shape - seven anchored surfaces pitched past
+/// their tight width over an eight-row descriptor,
+/// one injected interval beside them - the old
+/// spelling enumerated eight tight rows and seven
+/// padding rows a surface, 106 intervals sorted and
+/// merged; the tiled spelling sorts eight, the seven
+/// surfaces and the injection. The verdicts stand
+/// whole: the grace covers one row past the end and
+/// no more, an unanchored padded surface still
+/// refuses its padding gaps, and a span past the
+/// interval budget still refuses whole.
+#[test]
+fn overlay_covers_tiles_a_surface_without_enumerating_its_rows() {
+    let descriptor = |addr: u32, height: u32, row_bytes: u32| {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = 8;
+        tex.height = height;
+        tex.base_format = 0x0c;
+        tex.row_bytes = row_bytes;
+        tex.gamma = false;
+        tex.clone()
+    };
+    let surface = TargetSurface {
+        addr: 0x1000,
+        width: 8,
+        height: 8,
+        stride_px: 16,
+        format: 0,
+        gamma: false,
+    };
+    let surfaces = [surface; 7];
+    let tex = descriptor(0x1000, 8, 64);
+    let shape = overlay_shape(&tex, &surfaces).expect("shape");
+    assert!(shape.anchored);
+    reset_covered_sorted();
+    assert!(overlay_covers(&shape, &surfaces, &[(0x1000, 0x1020)]));
+    assert_eq!(
+        covered_sorted(),
+        (1, 8),
+        "seven tiled surfaces and the injection, no row enumerated"
+    );
+    // The grace row past the end covers, the row
+    // past that does not.
+    for (height, covered) in [(9, true), (10, false)] {
+        let tex = descriptor(0x1000, height, 64);
+        let shape = overlay_shape(&tex, &[surface]).expect("shape");
+        assert_eq!(overlay_covers(&shape, &[surface], &[]), covered);
+    }
+    // Unanchored and pitched at the tight width, the
+    // rows tile the span the same way.
+    let tight_surface = TargetSurface {
+        height: 256,
+        stride_px: 8,
+        ..surface
+    };
+    let tex = descriptor(0x1000 + 4128, 8, 32);
+    let shape = overlay_shape(&tex, &[tight_surface]).expect("shape");
+    assert!(!shape.anchored);
+    reset_covered_sorted();
+    assert!(overlay_covers(&shape, &[tight_surface], &[]));
+    assert_eq!(covered_sorted(), (1, 1), "one tiled surface sorted");
+    // Unanchored and pitched past it, the padding
+    // gaps still refuse: rows landing on tight rows
+    // cover, rows crossing or landing in the padding
+    // do not.
+    let padded_surface = TargetSurface {
+        height: 256,
+        ..surface
+    };
+    for (addr, row_bytes, covered) in [
+        (0x1000 + 8192, 64, true),
+        (0x1000 + 8192, 32, false),
+        (0x1000 + 8192 + 32, 64, false),
+    ] {
+        let tex = descriptor(addr, 8, row_bytes);
+        let shape = overlay_shape(&tex, &[padded_surface]).expect("shape");
+        assert!(!shape.anchored);
+        assert_eq!(overlay_covers(&shape, &[padded_surface], &[]), covered);
+    }
+    // A span pricing past the interval budget
+    // refuses whole, tiled or not.
+    let tall_surface = TargetSurface {
+        height: 2_000_000,
+        ..surface
+    };
+    let tex = descriptor(0x1000, 8, 1 << 24);
+    let shape = overlay_shape(&tex, &[tall_surface]).expect("shape");
+    assert!(!overlay_covers(&shape, &[tall_surface], &[]));
+}
+
+/// Ignored: a bench, run explicitly. The covers
+/// judgement at the phone chain's counts: 65
+/// distinct judgements, each a 360x204 descriptor
+/// anchored at seven standing surfaces pitched past
+/// their tight width, so a surface's tight rows and
+/// padding tile its span whole. The old arm
+/// enumerates every tight and padding row a surface
+/// into the covered set, sorts it and allocates the
+/// merged vector behind it; the new arm is the
+/// production judgement, one tiled interval a
+/// surface. The shape stands spelled in both arms,
+/// as the verdict spells it once a judgement.
+/// Median a chain of 65 judgements.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_overlay_covers_tiled_surfaces() {
+    const BASE: u32 = 0x8000_0000;
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+    tex.data_addr = BASE;
+    tex.width = 360;
+    tex.height = 204;
+    tex.base_format = 0x0c;
+    tex.row_bytes = 2880;
+    tex.gamma = false;
+    let tex = tex.clone();
+    let surface = TargetSurface {
+        addr: BASE,
+        width: 720,
+        height: 408,
+        stride_px: 1440,
+        format: 0,
+        gamma: false,
+    };
+    let surfaces = [surface; 7];
+    let shape = overlay_shape(&tex, &surfaces).expect("shape");
+    assert!(shape.anchored);
+    let old = || {
+        let (mut sorts, mut intervals, mut answered) = (0usize, 0usize, 0usize);
+        for _ in 0..65 {
+            let lo = shape.rows.first().map_or(0, |row| row.0);
+            let hi = shape.rows.last().map_or(0, |row| row.1);
+            let mut budget = TARGET_SAMPLE_MAX_INTERVALS - shape.rows.len();
+            let mut covered: Vec<(u128, u128)> = Vec::new();
+            for (surface, geometry) in surfaces.iter().zip(&shape.geometries) {
+                let geometry = geometry.as_ref().expect("geometry");
+                let tight = tight_intervals(surface, Some(geometry), lo, hi, &mut budget)
+                    .expect("tight rows");
+                covered.extend(tight.iter().map(|&(start, end, _)| (start, end)));
+                let padding = row_intervals(
+                    surface.addr as u128 + geometry.tight,
+                    geometry.pitch,
+                    geometry.pitch - geometry.tight,
+                    surface.height,
+                    lo,
+                    hi,
+                    &mut budget,
+                )
+                .expect("padding rows");
+                covered.extend(padding.iter().map(|&(start, end, _)| (start, end)));
+            }
+            sorts += 1;
+            intervals += covered.len();
+            covered.sort_unstable();
+            let mut merged: Vec<(u128, u128)> = Vec::with_capacity(covered.len());
+            for interval in covered {
+                match merged.last_mut() {
+                    Some(last) if interval.0 <= last.1 => last.1 = last.1.max(interval.1),
+                    _ => merged.push(interval),
+                }
+            }
+            let mut at = 0;
+            answered += shape.rows.iter().all(|&(start, end, _)| {
+                while at < merged.len() && merged[at].1 <= start {
+                    at += 1;
+                }
+                at < merged.len() && merged[at].0 <= start && merged[at].1 >= end
+            }) as usize;
+        }
+        (answered, sorts, intervals)
+    };
+    let new = || {
+        reset_covered_sorted();
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            answered += overlay_covers(&shape, &surfaces, &[]) as usize;
+        }
+        let (sorts, intervals) = covered_sorted();
+        (answered, sorts, intervals)
+    };
+    assert_eq!(old(), (65, 65, 92_820), "every row enumerated, old");
+    assert_eq!(new(), (65, 65, 455), "one tiled interval a surface, new");
+    for (name, run) in [
+        ("old", &old as &dyn Fn() -> (usize, usize, usize)),
+        ("new", &new),
+    ] {
+        let mut ms = Vec::new();
+        for _ in 0..401 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench overlay covers tiled surfaces {name}: median {:.4}ms",
+            ms[ms.len() / 2]
+        );
+    }
+}
+
+/// Ignored: a bench, run explicitly. The mixed
+/// plan's reverse walk at the phone chain's counts:
+/// 65 distinct judgements, each walking a plane
+/// writer's last-row segment and seven colour
+/// writers' 204 row segments apiece in reverse
+/// order, the descriptor rows pitched past their
+/// tight width so the claimed set stands 204
+/// intervals whole. The old arm spells every colour
+/// writer's pieces with one cursor carried through
+/// it and discards them; the new arm spells only
+/// the plane writer's pieces - the first writer
+/// here - and claims colour whole, the production
+/// spelling both, the claim paid either way.
+/// Median a chain of 65 judgements.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_mixed_plan_colour_pieces_skip() {
+    const BASE: u128 = 0x8000_0000;
+    let rows: Vec<WriterSegment> = (0..204u128)
+        .map(|row| WriterSegment {
+            start: BASE + row * 2880,
+            end: BASE + row * 2880 + 1440,
+            dst: 0,
+            src: 0,
+        })
+        .collect();
+    let mut writers: Vec<Vec<WriterSegment>> = vec![vec![WriterSegment {
+        start: BASE + 203 * 2880,
+        end: BASE + 203 * 2880 + 1440,
+        dst: 0,
+        src: 0,
+    }]];
+    for _ in 0..7 {
+        writers.push(
+            rows.iter()
+                .map(|segment| WriterSegment {
+                    start: segment.start,
+                    end: segment.end,
+                    dst: 0,
+                    src: 0,
+                })
+                .collect(),
+        );
+    }
+    let run = |skip_colour: bool| {
+        reset_piece_claimed_visits();
+        let mut claimed = Vec::new();
+        let mut piece_bytes = 0usize;
+        for _ in 0..65 {
+            claimed = Vec::new();
+            let mut scratch = Vec::new();
+            for (index, segments) in writers.iter().enumerate() {
+                let mut cursor = 0;
+                for segment in segments {
+                    if skip_colour && index > 0 {
+                        break;
+                    }
+                    let pieces = unclaimed_pieces(segment, &claimed, &mut cursor);
+                    piece_bytes += pieces
+                        .iter()
+                        .map(|&(start, end)| usize::try_from(end - start).expect("piece"))
+                        .sum::<usize>();
+                }
+                claim_segments(&mut claimed, &mut scratch, segments);
+            }
+        }
+        (claimed, piece_bytes, piece_claimed_visits())
+    };
+    let (old_claimed, old_bytes, old_visits) = run(false);
+    let (new_claimed, new_bytes, new_visits) = run(true);
+    assert_eq!(old_visits, 65 * 2_646, "colour pieces examined, old");
+    assert_eq!(new_visits, 0, "no colour pieces examined, new");
+    assert_eq!(new_bytes, 65 * 1440, "the plane row injects whole");
+    assert_eq!(old_bytes, 65 * 204 * 1440, "the plane row and 203 colour rows");
+    assert_eq!(new_claimed, old_claimed, "the claimed set stands whole");
+    assert_eq!(old_claimed.len(), 204);
+    for (name, skip_colour) in [("old", false), ("new", true)] {
+        let mut ms = Vec::new();
+        for _ in 0..401 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run(skip_colour));
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench mixed plan colour pieces skip {name}: median {:.4}ms",
+            ms[ms.len() / 2]
+        );
+    }
+}
+
+/// Ignored: a bench, run explicitly. The mixed
+/// plan's claimed set at the phone chain's counts:
+/// 65 distinct judgements, each claiming a plane
+/// writer's last-row segment and seven colour
+/// writers' 204 row segments apiece in reverse
+/// order, the descriptor rows pitched past their
+/// tight width so the claimed set stands 204
+/// intervals whole. The old arm pushes each
+/// writer's segments onto the claimed set, sorts
+/// the whole set and allocates a fresh merged
+/// vector a writer; the new arm is the production
+/// merge of the two ordered lists into a reused
+/// buffer. Median a chain of 65 judgements.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_mixed_plan_claimed_merge() {
+    const BASE: u128 = 0x8000_0000;
+    let rows: Vec<WriterSegment> = (0..204u128)
+        .map(|row| WriterSegment {
+            start: BASE + row * 2880,
+            end: BASE + row * 2880 + 1440,
+            dst: 0,
+            src: 0,
+        })
+        .collect();
+    let mut writers: Vec<Vec<WriterSegment>> = vec![vec![WriterSegment {
+        start: BASE + 203 * 2880,
+        end: BASE + 203 * 2880 + 1440,
+        dst: 0,
+        src: 0,
+    }]];
+    for _ in 0..7 {
+        writers.push(
+            rows.iter()
+                .map(|segment| WriterSegment {
+                    start: segment.start,
+                    end: segment.end,
+                    dst: 0,
+                    src: 0,
+                })
+                .collect(),
+        );
+    }
+    let old = || {
+        let (mut sorts, mut intervals) = (0usize, 0usize);
+        let mut claimed = Vec::new();
+        for _ in 0..65 {
+            claimed = Vec::new();
+            for segments in &writers {
+                claimed.extend(segments.iter().map(|segment| (segment.start, segment.end)));
+                sorts += 1;
+                intervals += claimed.len();
+                claimed.sort_unstable();
+                let mut merged: Vec<(u128, u128)> = Vec::with_capacity(claimed.len());
+                for interval in claimed.drain(..) {
+                    match merged.last_mut() {
+                        Some(last) if interval.0 <= last.1 => {
+                            last.1 = last.1.max(interval.1)
+                        }
+                        _ => merged.push(interval),
+                    }
+                }
+                claimed = merged;
+            }
+        }
+        (claimed, sorts, intervals)
+    };
+    let new = || {
+        let mut claimed = Vec::new();
+        for _ in 0..65 {
+            claimed = Vec::new();
+            let mut scratch = Vec::new();
+            for segments in &writers {
+                claim_segments(&mut claimed, &mut scratch, segments);
+            }
+        }
+        (claimed, 0, 0)
+    };
+    let (old_claimed, sorts, intervals) = old();
+    assert_eq!((sorts, intervals), (520, 172_510), "a sort a writer, old");
+    assert_eq!(new().0, old_claimed, "the merge claims the sorted set whole");
+    assert_eq!(old_claimed.len(), 204);
+    for (name, run) in [
+        ("old", &old as &dyn Fn() -> (Vec<(u128, u128)>, usize, usize)),
+        ("new", &new),
+    ] {
+        let mut ms = Vec::new();
+        for _ in 0..401 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench mixed plan claimed merge {name}: median {:.4}ms",
+            ms[ms.len() / 2]
+        );
+    }
 }
 
 /// One pass start's seed judgement spells its covers
@@ -2623,6 +3662,81 @@ fn bench_overlay_covers_stages_bound() {
         ms.sort_by(f64::total_cmp);
         eprintln!(
             "bench overlay covers stages {name}: median {:.4}ms",
+            ms[ms.len() / 2]
+        );
+    }
+}
+
+/// Ignored: a bench, run explicitly. The touching
+/// list at the phone log's bound count: 65 distinct
+/// judgements, each falling through the byte parts
+/// to the decode parts, a window descriptor over the
+/// first of seven standing surfaces, the list spelled
+/// fresh a stage and carried through them. The
+/// covers verdict carries in both arms, as it
+/// already did. Median a chain.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_touching_list_stages_bound() {
+    let (mut tex, surface, _) = overlay_window_shape(64, 102, 360, 204);
+    tex.base_format = 0x0c;
+    let surfaces: Vec<TargetSurface> = (0..7u32)
+        .map(|at| TargetSurface {
+            addr: surface.addr + at * 0x20_0000,
+            ..surface
+        })
+        .collect();
+    let fresh = || {
+        reset_seed_spells();
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            let mut verdict = OverlayVerdict::default();
+            answered += byte_view_parts_judged(&tex, &surfaces, &mut verdict).is_some() as usize;
+            answered +=
+                guest_decode_parts_judged(&tex, &surfaces, &mut verdict).is_some() as usize;
+        }
+        (answered, seed_spells().2)
+    };
+    let carried = || {
+        reset_seed_spells();
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            let mut verdict = OverlayVerdict::default();
+            let mut touching = TouchingList::default();
+            answered += byte_view_parts_mixed_touching(
+                &tex,
+                &surfaces,
+                &[],
+                &mut verdict,
+                &mut touching,
+            )
+            .is_some() as usize;
+            answered += guest_decode_parts_mixed_touching(
+                &tex,
+                &surfaces,
+                &[],
+                &mut verdict,
+                &mut touching,
+            )
+            .is_some() as usize;
+        }
+        (answered, seed_spells().2)
+    };
+    assert_eq!(fresh(), (65 * 2, 130), "a list a stage, fresh");
+    assert_eq!(carried(), (65 * 2, 65), "one list a judgement, carried");
+    for (name, run) in [
+        ("fresh", &fresh as &dyn Fn() -> (usize, usize)),
+        ("carried", &carried),
+    ] {
+        let mut ms = Vec::new();
+        for _ in 0..101 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "bench touching list stages {name}: median {:.4}ms",
             ms[ms.len() / 2]
         );
     }

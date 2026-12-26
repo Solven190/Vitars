@@ -23,6 +23,46 @@ pub(super) struct ByteViewPart {
     pub(super) encode: Option<super::GuestEncodeSpec>,
 }
 
+/// The surfaces one descriptor's tight rows touch, by
+/// their place among the surfaces judged, spelled at
+/// the first stage of a judgement that reads them:
+/// the byte parts, the decode parts behind them and
+/// the exact overlay's materialisation scan are the
+/// one predicate over the one descriptor and surface
+/// list, so the list answers every stage and a stage
+/// refusing before it - no routing, no decode
+/// spelling, a shader conversion answering first -
+/// spells nothing. One list names one descriptor and
+/// one surface list in pass order; no stage answers
+/// a different question from a list another spelled.
+#[derive(Default)]
+pub(super) struct TouchingList {
+    spelled: Option<Vec<usize>>,
+}
+
+impl TouchingList {
+    pub(super) fn get(
+        &mut self,
+        texture: &GxmTexture,
+        surfaces: &[TargetSurface],
+    ) -> &[usize] {
+        if self.spelled.is_none() {
+            note_touching_list_built();
+            self.spelled = Some(
+                surfaces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, surface)| {
+                        surface_tight_intersects_descriptor(texture, surface)
+                    })
+                    .map(|(index, _)| index)
+                    .collect(),
+            );
+        }
+        self.spelled.as_deref().expect("spelled above")
+    }
+}
+
 /// How one surface's tight rows land in the scratch
 /// byte space: copied whole where its encode is the
 /// identity byte layout, encoded through its guest
@@ -85,6 +125,7 @@ pub(super) fn byte_view_parts(
 /// [`byte_view_parts`] answering coverage from the
 /// judgement's carried verdict, spelled here where
 /// no earlier stage spelled it.
+#[cfg(test)]
 pub(super) fn byte_view_parts_judged(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
@@ -99,11 +140,31 @@ pub(super) fn byte_view_parts_judged(
 /// patch writes the injected bytes over it, so coverage
 /// is the overlay's plus the injections' guest
 /// intervals, judged by the one overlay judgement.
+#[cfg(test)]
 pub(super) fn byte_view_parts_mixed(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
     injected: &[(u128, u128)],
     verdict: &mut OverlayVerdict,
+) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
+    byte_view_parts_mixed_touching(
+        texture,
+        surfaces,
+        injected,
+        verdict,
+        &mut TouchingList::default(),
+    )
+}
+
+/// The mixed byte parts answering the touching
+/// surfaces from the judgement's carried list,
+/// spelled here where no earlier stage spelled it.
+pub(super) fn byte_view_parts_mixed_touching(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    injected: &[(u128, u128)],
+    verdict: &mut OverlayVerdict,
+    touching: &mut TouchingList,
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     let (texel_bytes, components) = byte_view_routing(texture)?;
     byte_space_parts(
@@ -114,7 +175,7 @@ pub(super) fn byte_view_parts_mixed(
         components,
         true,
         verdict,
-        None,
+        Touching::Lazy(touching),
     )
 }
 
@@ -158,6 +219,7 @@ pub(super) fn guest_decode_parts(
 /// the judgement's carried verdict: where the byte
 /// parts already spelled it, the decode parts spell
 /// nothing again.
+#[cfg(test)]
 pub(super) fn guest_decode_parts_judged(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
@@ -169,11 +231,32 @@ pub(super) fn guest_decode_parts_judged(
 /// The guest decode parts where plane injections
 /// cover the descriptor bytes the colour overlay
 /// does not, as [`byte_view_parts_mixed`] spells it.
+#[cfg(test)]
 pub(super) fn guest_decode_parts_mixed(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
     injected: &[(u128, u128)],
     verdict: &mut OverlayVerdict,
+) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
+    guest_decode_parts_mixed_touching(
+        texture,
+        surfaces,
+        injected,
+        verdict,
+        &mut TouchingList::default(),
+    )
+}
+
+/// The mixed decode parts answering the
+/// touching surfaces from the judgement's carried
+/// list: where the byte parts already spelled it,
+/// the decode parts spell nothing again.
+pub(super) fn guest_decode_parts_mixed_touching(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    injected: &[(u128, u128)],
+    verdict: &mut OverlayVerdict,
+    touching: &mut TouchingList,
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     guest_decode_spec(texture)?;
     let texel_bytes = u32::try_from(descriptor_bytes(texture.base_format)?).ok()?;
@@ -185,7 +268,7 @@ pub(super) fn guest_decode_parts_mixed(
         0,
         false,
         verdict,
-        None,
+        Touching::Lazy(touching),
     )
 }
 
@@ -212,8 +295,17 @@ pub(super) fn guest_decode_parts_judged_touching(
         0,
         false,
         verdict,
-        Some(touching),
+        Touching::Held(touching),
     )
+}
+
+/// Where the parts' touching surfaces come from: a
+/// list a stage before spelled whole, or the
+/// judgement's carried list spelled here, past
+/// coverage, where no earlier stage spelled it.
+enum Touching<'a> {
+    Held(&'a [usize]),
+    Lazy(&'a mut TouchingList),
 }
 
 /// The parts landing the descriptor's guest byte
@@ -223,10 +315,10 @@ pub(super) fn guest_decode_parts_judged_touching(
 /// texels - an encode writes guest bytes at any
 /// offset, so it owes no alignment. `aligned` is the
 /// plain byte view's upload alignment, which the
-/// decode pass does not owe. A carried `touching`
-/// list names the surfaces the descriptor's tight
-/// rows touch over these surfaces, as a stage before
-/// spelled it; without one the parts spell it here.
+/// decode pass does not owe. The touching surfaces
+/// answer from `touching`, held or carried lazy, so
+/// the parts spell the list only where no stage
+/// before them did.
 fn byte_space_parts(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
@@ -235,7 +327,7 @@ fn byte_space_parts(
     components: u32,
     aligned: bool,
     verdict: &mut OverlayVerdict,
-    touching: Option<&[usize]>,
+    touching: Touching<'_>,
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     // A declared mip chain is the caller's judgement
     // against the image the parts land in
@@ -247,19 +339,9 @@ fn byte_space_parts(
     {
         return None;
     }
-    let spelled_touching;
     let touching: &[usize] = match touching {
-        Some(touching) => touching,
-        None => {
-            note_touching_list_built();
-            spelled_touching = surfaces
-                .iter()
-                .enumerate()
-                .filter(|(_, surface)| surface_tight_intersects_descriptor(texture, surface))
-                .map(|(index, _)| index)
-                .collect::<Vec<usize>>();
-            &spelled_touching
-        }
+        Touching::Held(touching) => touching,
+        Touching::Lazy(touching) => touching.get(texture, surfaces),
     };
     if touching.is_empty() {
         return None;

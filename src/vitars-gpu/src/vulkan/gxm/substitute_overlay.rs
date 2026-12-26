@@ -8,9 +8,10 @@ use super::*;
 /// or `None` where no candidate, plane shape or exact
 /// overlay spelling serves it. The exact spelling and
 /// the reconstruction answer from `verdict`, the
-/// judgement's carried overlay verdict, so a
-/// conversion that fell through leaves them nothing
-/// to spell again. Materialisations and
+/// judgement's carried overlay verdict, and the
+/// materialisation scan from `touching`, its carried
+/// list, so a conversion that fell through leaves
+/// them nothing to spell again. Materialisations and
 /// plane crossings are counted into `claimed` as they
 /// are paid.
 #[allow(clippy::too_many_arguments)]
@@ -26,6 +27,7 @@ pub(super) fn substitute_overlay(
     claiming: Option<usize>,
     support: ConvertSupport,
     verdict: &mut OverlayVerdict,
+    touching: &mut TouchingList,
     materialize: &dyn Fn(&[ColourRef]) -> Result<Vec<Arc<[u8]>>, VulkanError>,
     plane_bytes: &dyn Fn(&PlaneRequest<'_>) -> Result<Option<PlaneBytes>, VulkanError>,
     plane_cache: &mut Vec<(PlaneWriter, PlaneBytes)>,
@@ -85,16 +87,18 @@ pub(super) fn substitute_overlay(
         && (!plane_shaped || at_live_base)
         && (mixed_injects || verdict.covers(tex, standing_surfaces, &[]))
     {
-        let touching: Vec<TargetSurface> = standing
+        let needed: Vec<usize> = touching
+            .get(tex, standing_surfaces)
             .iter()
-            .map(|&index| live[index].surface)
-            .filter(|surface| surface_tight_intersects_descriptor(tex, surface))
+            .map(|&at| standing[at])
+            .filter(|&index| live[index].cpu.is_none() && live[index].gpu.is_some())
             .collect();
-        if standing.iter().any(|&index| {
-            surface_tight_intersects_descriptor(tex, &live[index].surface)
-                && live[index].cpu.is_none()
-                && live[index].gpu.is_some()
-        }) {
+        if !needed.is_empty() {
+            let touching: Vec<TargetSurface> = touching
+                .get(tex, standing_surfaces)
+                .iter()
+                .map(|&at| standing_surfaces[at])
+                .collect();
             note_materialisation(
                 "live",
                 tex,
@@ -103,15 +107,6 @@ pub(super) fn substitute_overlay(
                 support,
             );
         }
-        let needed: Vec<usize> = standing
-            .iter()
-            .copied()
-            .filter(|&index| {
-                surface_tight_intersects_descriptor(tex, &live[index].surface)
-                    && live[index].cpu.is_none()
-                    && live[index].gpu.is_some()
-            })
-            .collect();
         if !needed.is_empty() {
             claimed.split.mat_live += needed.len() as u64;
             let colours: Vec<ColourRef> = needed

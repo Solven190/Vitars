@@ -46,7 +46,10 @@ pub(super) fn own_surface_sample_refused(texture: &GxmTexture, target_addr: u32,
 /// Coverage answers from `verdict`, the judgement's
 /// carried overlay verdict, so the exact overlay
 /// behind a conversion that fell through spells
-/// nothing the byte or decode parts already spelled.
+/// nothing the byte or decode parts already spelled;
+/// the touching surfaces answer from `touching`, its
+/// carried list, the same way.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn convert_bind(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
@@ -54,6 +57,7 @@ pub(super) fn convert_bind(
     claiming: Option<usize>,
     support: ConvertSupport,
     verdict: &mut OverlayVerdict,
+    touching: &mut TouchingList,
     convert_ready: &mut dyn FnMut(ColourConvertSpec) -> bool,
     decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
     encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
@@ -119,7 +123,8 @@ pub(super) fn convert_bind(
     }
     if support.byte
         && byte_view_supported(texture, support)
-        && let Some(parts) = byte_view_parts_judged(texture, surfaces, verdict)
+        && let Some(parts) =
+            byte_view_parts_mixed_touching(texture, surfaces, &[], verdict, touching)
         && let Some(bind) = byte_bind(texture, gpus, parts, Vec::new(), None, support, encode_ready)
         && chain_honoured(texture, &bind, support)
     {
@@ -133,7 +138,8 @@ pub(super) fn convert_bind(
     if support.byte
         && support.byte_decode
         && let Some(spec) = guest_decode_spec(texture)
-        && let Some(parts) = guest_decode_parts_judged(texture, surfaces, verdict)
+        && let Some(parts) =
+            guest_decode_parts_mixed_touching(texture, surfaces, &[], verdict, touching)
         && decode_range_fits(texture, &parts, support)
         && decode_ready(spec)
         && let Some(bind) =
@@ -264,7 +270,10 @@ fn byte_bind(
 /// `None` where no byte view spells the colour part, a
 /// writer's image is not held, or the patch passes its
 /// bound - the CPU mixed reconstruction answers then,
-/// exactly as before.
+/// exactly as before. Coverage and the touching
+/// surfaces answer from the judgement's carried
+/// `verdict` and `touching`, as in [`convert_bind`].
+#[allow(clippy::too_many_arguments)]
 pub(super) fn mixed_byte_bind(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
@@ -272,6 +281,7 @@ pub(super) fn mixed_byte_bind(
     plan: &MixedPlan,
     support: ConvertSupport,
     verdict: &mut OverlayVerdict,
+    touching: &mut TouchingList,
     plane_source: &mut dyn FnMut(&PlaneWriter, bool) -> Option<PlaneSource>,
     decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
     encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
@@ -297,7 +307,8 @@ pub(super) fn mixed_byte_bind(
         })
         .collect();
     if byte_view_supported(texture, support)
-        && let Some(parts) = byte_view_parts_mixed(texture, surfaces, &injected, verdict)
+        && let Some(parts) =
+            byte_view_parts_mixed_touching(texture, surfaces, &injected, verdict, touching)
         && let Some(patch) = plane_patch_groups(texture, plan, parts.2, plane_source)
         && let Some(bind) = byte_bind(texture, gpus, parts, patch, None, support, encode_ready)
         && chain_honoured(texture, &bind, support)
@@ -308,7 +319,8 @@ pub(super) fn mixed_byte_bind(
     // decodes over the patched scratch the same way.
     if support.byte_decode
         && let Some(spec) = guest_decode_spec(texture)
-        && let Some(parts) = guest_decode_parts_mixed(texture, surfaces, &injected, verdict)
+        && let Some(parts) =
+            guest_decode_parts_mixed_touching(texture, surfaces, &injected, verdict, touching)
         && decode_range_fits(texture, &parts, support)
         && decode_ready(spec)
         && let Some(patch) = plane_patch_groups(texture, plan, parts.2, plane_source)

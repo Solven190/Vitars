@@ -412,6 +412,12 @@ impl<'a> SubstituteScan<'a> {
                     // mixed parts alone; the exact overlay
                     // behind it is short-circuited by the
                     // injections, never answered from it.
+                    // The touching surfaces carry the same
+                    // way: the byte parts, the decode
+                    // parts and the overlay's
+                    // materialisation scan spell the one
+                    // list between them.
+                    let mut touching = TouchingList::default();
                     if !plane_shaped || at_live_base {
                         let claiming_at =
                             claiming.and_then(|index| self.standing.iter().position(|&held| held == index));
@@ -424,6 +430,7 @@ impl<'a> SubstituteScan<'a> {
                                     plan,
                                     self.support,
                                     &mut overlay_verdict,
+                                    &mut touching,
                                     &mut *self.plane_source,
                                     &mut *self.decode_ready,
                                     &mut *self.encode_ready,
@@ -437,6 +444,7 @@ impl<'a> SubstituteScan<'a> {
                                 claiming_at,
                                 self.support,
                                 &mut overlay_verdict,
+                                &mut touching,
                                 &mut *self.convert_ready,
                                 &mut *self.decode_ready,
                                 &mut *self.encode_ready,
@@ -476,6 +484,7 @@ impl<'a> SubstituteScan<'a> {
                         claiming,
                         self.support,
                         &mut overlay_verdict,
+                        &mut touching,
                         self.materialize,
                         self.plane_bytes,
                         &mut self.memo.plane_cache,

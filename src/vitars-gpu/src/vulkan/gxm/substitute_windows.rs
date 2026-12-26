@@ -5,6 +5,55 @@
 
 use super::*;
 
+// Full window judgements a scene ran, for the count
+// test: a captured window judged against the earlier
+// planes and live surfaces whole, however many draws
+// and stages name it again.
+#[cfg(test)]
+thread_local! {
+    static WINDOW_JUDGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn note_window_judged() {
+    #[cfg(test)]
+    WINDOW_JUDGED.with(|judged| judged.set(judged.get() + 1));
+}
+
+#[cfg(test)]
+pub(super) fn window_judged_count() -> usize {
+    WINDOW_JUDGED.with(|judged| judged.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_window_judged() {
+    WINDOW_JUDGED.with(|judged| judged.set(0));
+}
+
+/// The verdict one captured window earned, answering
+/// every later spelling of it in the scene: the live
+/// surfaces and earlier planes do not change during the
+/// judgement, so a window's depth overlap, touching
+/// surfaces and copy spelling are the first spelling's
+/// whole, and only its set's alignment varies a repeat.
+/// A weak verdict's clone or refusal answered at the
+/// spelling that earned it - a surviving weak window
+/// owes no refusal, and its clone stands forced where
+/// one was owed - so its repeats answer nothing again.
+/// An untouched window met no plane and no surface, and
+/// meets none on a repeat. A GPU fill stands under an
+/// aligned set and withdraws under one no copy aligns,
+/// to the answer its held colour overlap names: no
+/// depth stood under the fill and every touching
+/// surface stood, so the withdrawal forces the raw64
+/// clone where no non-raw64 surface touched and refuses
+/// where one did.
+#[derive(Clone, Copy)]
+enum WindowVerdict {
+    Gpu { colour_overlap: bool },
+    Weak,
+    Untouched,
+}
+
 /// The window fills this scene's memory windows take from
 /// earlier surfaces, and whether a raw64 window forces the
 /// clone its CPU fill lands in. `claimed` counts the fills
@@ -38,8 +87,11 @@ pub(super) fn judge_substitute_windows(
     // One verdict a captured allocation: the same window
     // bound by two draws under spellings only one of
     // which a copy can align fills by the weaker verdict
-    // whole, never half on the GPU and half stale.
-    let mut window_verdicts: Vec<(usize, u32, bool)> = Vec::new();
+    // whole, never half on the GPU and half stale. The
+    // verdict answers a repeat before the depth scan,
+    // the touching list or the copy spelling is spelled
+    // again for it.
+    let mut window_verdicts: Vec<(usize, u32, WindowVerdict)> = Vec::new();
     for draw in scene
         .draws
         .iter()
@@ -51,8 +103,48 @@ pub(super) fn judge_substitute_windows(
         // address: a set naming a window off the word
         // grid cannot promise a copy's destination
         // alignment, so its windows keep the old verdict.
-        let set_aligned = set.iter().all(|window| window.0 % 4 == 0);
+        // Spelled only where a window's answer turns on
+        // it: a weak or untouched repeat, and a first
+        // spelling no copy could fill either way, never
+        // read it.
+        let mut set_aligned: Option<bool> = None;
         for window in set {
+        let key = (Arc::as_ptr(&window.1) as *const u8 as usize, window.0);
+        // The refusal this spelling owes, by its depth
+        // and colour overlaps, where it owes one.
+        let refusal: (bool, bool);
+        if let Some(at) = window_verdicts
+            .iter()
+            .position(|held| held.0 == key.0 && held.1 == key.1)
+        {
+            match window_verdicts[at].2 {
+                WindowVerdict::Weak | WindowVerdict::Untouched => continue,
+                WindowVerdict::Gpu { colour_overlap } => {
+                    if *set_aligned
+                        .get_or_insert_with(|| set.iter().all(|window| window.0 % 4 == 0))
+                    {
+                        continue;
+                    }
+                    // A later spelling of a GPU-filled
+                    // window no copy aligns: the fill
+                    // leaves whole and the old verdict
+                    // below answers every spelling.
+                    window_verdicts[at].2 = WindowVerdict::Weak;
+                    claimed.split.window_fills -= 1;
+                    window_fills.retain(|fill| {
+                        !(Arc::ptr_eq(&fill.captured, &window.1) && fill.addr == window.0)
+                    });
+                    if !colour_overlap {
+                        // The raw64 CPU fill below, in
+                        // the clone it forces.
+                        clone_forced = true;
+                        continue;
+                    }
+                    refusal = (false, true);
+                }
+            }
+        } else {
+        note_window_judged();
         let depth_overlap = earlier_planes.iter().any(|plane| {
             plane
                 .ranges
@@ -65,13 +157,20 @@ pub(super) fn judge_substitute_windows(
             .filter(|(_, slot)| overlaps(window.0, window.1.len() as u64, &slot.surface))
             .map(|(index, _)| index)
             .collect();
-        let gpu_fill = if depth_overlap || touching.is_empty() || !set_aligned {
+        let mut colour_overlap = false;
+        let gpu_fill = if depth_overlap
+            || touching.is_empty()
+            || !*set_aligned
+                .get_or_insert_with(|| set.iter().all(|window| window.0 % 4 == 0))
+        {
             None
         } else {
             let mut copies = Vec::new();
             let mut spelled = true;
             for &index in &touching {
                 let slot = &live[index];
+                colour_overlap |=
+                    !vitars_platform::gpu::raw64_color_format(slot.surface.format);
                 match (slot.standing, slot.gpu) {
                     (true, Some(source)) => {
                         match window_fill_copies(window, &slot.surface, source) {
@@ -87,39 +186,25 @@ pub(super) fn judge_substitute_windows(
             }
             spelled.then_some(copies)
         };
-        let key = (Arc::as_ptr(&window.1) as *const u8 as usize, window.0);
-        let held = window_verdicts
-            .iter()
-            .find(|held| held.0 == key.0 && held.1 == key.1)
-            .map(|held| held.2);
-        if let Some(copies) = gpu_fill.filter(|_| held != Some(false)) {
-            if held.is_none() {
-                window_verdicts.push((key.0, key.1, true));
-                claimed.split.window_fills += 1;
-                window_fills.push(WindowFill {
-                    captured: window.1.clone(),
-                    addr: window.0,
-                    copies,
-                });
-            }
+        if let Some(copies) = gpu_fill {
+            window_verdicts.push((
+                key.0,
+                key.1,
+                WindowVerdict::Gpu { colour_overlap },
+            ));
+            claimed.split.window_fills += 1;
+            window_fills.push(WindowFill {
+                captured: window.1.clone(),
+                addr: window.0,
+                copies,
+            });
             continue;
         }
-        if held == Some(true) {
-            // A later spelling of a GPU-filled window no
-            // copy aligns: the fill leaves whole and the
-            // old verdict below answers every spelling.
-            window_verdicts
-                .iter_mut()
-                .find(|held| held.0 == key.0 && held.1 == key.1)
-                .expect("held checked")
-                .2 = false;
-            claimed.split.window_fills -= 1;
-            window_fills.retain(|fill| {
-                !(Arc::ptr_eq(&fill.captured, &window.1) && fill.addr == window.0)
-            });
-        } else if held.is_none() && !touching.is_empty() {
-            window_verdicts.push((key.0, key.1, false));
+        if touching.is_empty() && !depth_overlap {
+            window_verdicts.push((key.0, key.1, WindowVerdict::Untouched));
+            continue;
         }
+        window_verdicts.push((key.0, key.1, WindowVerdict::Weak));
         let colour_overlap = touching.iter().any(|&index| {
             !vitars_platform::gpu::raw64_color_format(live[index].surface.format)
         });
@@ -131,7 +216,12 @@ pub(super) fn judge_substitute_windows(
             // forces.
             clone_forced = true;
         }
-        if depth_overlap || colour_overlap {
+        if !depth_overlap && !colour_overlap {
+            continue;
+        }
+        refusal = (depth_overlap, colour_overlap);
+        }
+        let (depth_overlap, _colour_overlap) = refusal;
             let class = if depth_overlap { "depth" } else { "colour" };
             // Both claim families count into the key: a
             // window crossing a plane and a colour
@@ -211,7 +301,6 @@ pub(super) fn judge_substitute_windows(
                 },
             );
             return refuse(IneligibleReason::MemoryWindow);
-        }
         }
       }
     }

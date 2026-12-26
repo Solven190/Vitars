@@ -35,7 +35,14 @@ use super::*;
 // byte compare repeats per binding. The standing and
 // retained surfaces do not change during this scan, so
 // the descriptor fields alone key the result; the tag
-// separates a live overlay from a retained one.
+// separates a live overlay from a retained one. The
+// overlay and convert maps below serve a spelling past
+// the identity alone: an identity spelling's verdict
+// stands in the spelling list, which answers every
+// repeat before either map is probed, and the key's
+// identity bit keeps a non-identity probe from naming
+// an identity entry, so probing or inserting one
+// spells a key no judgement can ever answer from.
 // Plane guest bytes crossed for this scene's mixed
 // reconstructions, by writer: only the ranges each
 // plan injects cross, and a later binding injecting
@@ -124,6 +131,28 @@ pub(super) fn reset_judged() {
     JUDGED.with(|judged| judged.set(0));
 }
 
+// Overlay and convert map touches a scan ran, for the
+// key tests: one a key spelled for a probe or insert.
+#[cfg(test)]
+thread_local! {
+    static MAP_TOUCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn note_map_touch() {
+    #[cfg(test)]
+    MAP_TOUCHES.with(|touches| touches.set(touches.get() + 1));
+}
+
+#[cfg(test)]
+pub(super) fn map_touch_count() -> usize {
+    MAP_TOUCHES.with(|touches| touches.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_map_touches() {
+    MAP_TOUCHES.with(|touches| touches.set(0));
+}
+
 impl SubstituteMemo {
     /// The spelling key a verdict may be held under,
     /// where one may: a raw payload past the identity
@@ -155,12 +184,18 @@ impl SubstituteMemo {
 
     /// A reconstruction this scene already spelled,
     /// live first, with whether it claimed a live
-    /// surface.
+    /// surface. An identity spelling answers from the
+    /// spelling list, never here - see the note above.
     pub(super) fn overlay(&self, tex: &GxmTexture) -> Option<(Texels, bool)> {
+        if raw_payload_is_identity(tex) {
+            return None;
+        }
+        note_map_touch();
         self.overlay
             .get(&overlay_key(false, tex))
             .map(|bytes| (bytes.clone(), true))
             .or_else(|| {
+                note_map_touch();
                 self.overlay
                     .get(&overlay_key(true, tex))
                     .map(|bytes| (bytes.clone(), false))
@@ -169,11 +204,18 @@ impl SubstituteMemo {
 
     /// A conversion this scene already spelled, live
     /// first, with whether it claimed a live surface.
+    /// An identity spelling answers from the spelling
+    /// list, never here - see the note above.
     pub(super) fn convert(&self, tex: &GxmTexture) -> Option<(SampleBind, bool)> {
+        if raw_payload_is_identity(tex) {
+            return None;
+        }
+        note_map_touch();
         self.convert
             .get(&overlay_key(false, tex))
             .map(|bind| (bind.clone(), true))
             .or_else(|| {
+                note_map_touch();
                 self.convert
                     .get(&overlay_key(true, tex))
                     .map(|bind| (bind.clone(), false))
@@ -181,10 +223,18 @@ impl SubstituteMemo {
     }
 
     pub(super) fn insert_overlay(&mut self, retained: bool, tex: &GxmTexture, bytes: Texels) {
+        if raw_payload_is_identity(tex) {
+            return;
+        }
+        note_map_touch();
         self.overlay.insert(overlay_key(retained, tex), bytes);
     }
 
     pub(super) fn insert_convert(&mut self, retained: bool, tex: &GxmTexture, bind: SampleBind) {
+        if raw_payload_is_identity(tex) {
+            return;
+        }
+        note_map_touch();
         self.convert.insert(overlay_key(retained, tex), bind);
     }
 }

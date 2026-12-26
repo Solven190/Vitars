@@ -104,6 +104,46 @@ pub(super) fn overlay_shape(texture: &GxmTexture, surfaces: &[TargetSurface]) ->
     })
 }
 
+/// The rows of one pitched surface the span `[lo, hi)`
+/// can touch, as a row range, or `None` where no row
+/// can touch it.
+fn row_interval_range(
+    base: u128,
+    pitch: u128,
+    width: u128,
+    height: u32,
+    lo: u128,
+    hi: u128,
+) -> Option<(u128, u128)> {
+    if width == 0 || pitch == 0 || height == 0 || hi <= base {
+        return None;
+    }
+    let first = lo.saturating_sub(base + width - 1) / pitch;
+    let end = (((hi - 1 - base) / pitch) + 1).min(height as u128);
+    (end > first).then_some((first, end))
+}
+
+/// Price the rows [`row_intervals`] would enumerate
+/// against the interval budget, enumerating none of
+/// them: the same count charged in the same order,
+/// and the same refusal past the budget, for a caller
+/// whose rows stand as the interval they tile.
+fn charge_row_intervals(
+    base: u128,
+    pitch: u128,
+    width: u128,
+    height: u32,
+    lo: u128,
+    hi: u128,
+    budget: &mut usize,
+) -> Option<()> {
+    if let Some((first, end)) = row_interval_range(base, pitch, width, height, lo, hi) {
+        let count = usize::try_from(end - first).ok()?;
+        *budget = budget.checked_sub(count)?;
+    }
+    Some(())
+}
+
 /// The row intervals of one pitched surface intersecting
 /// `[lo, hi)`, as `(start, end, row)`, or `None` past the
 /// interval budget. Only rows the span can touch are
@@ -117,16 +157,11 @@ pub(super) fn row_intervals(
     hi: u128,
     budget: &mut usize,
 ) -> Option<Vec<(u128, u128, u32)>> {
-    if width == 0 || pitch == 0 || height == 0 || hi <= base {
+    charge_row_intervals(base, pitch, width, height, lo, hi, budget)?;
+    let Some((first, end)) = row_interval_range(base, pitch, width, height, lo, hi) else {
         return Some(Vec::new());
-    }
-    let first = lo.saturating_sub(base + width - 1) / pitch;
-    let end = (((hi - 1 - base) / pitch) + 1).min(height as u128);
-    if end <= first {
-        return Some(Vec::new());
-    }
+    };
     let count = usize::try_from(end - first).ok()?;
-    *budget = budget.checked_sub(count)?;
     let mut intervals = Vec::with_capacity(count);
     for y in first..end {
         let start = base + y * pitch;
@@ -196,44 +231,80 @@ pub(super) fn overlay_covers(
     let mut budget = TARGET_SAMPLE_MAX_INTERVALS - shape.rows.len();
     let mut covered: Vec<(u128, u128)> = Vec::new();
     for (surface, geometry) in surfaces.iter().zip(&shape.geometries) {
-        let Some(tight) = tight_intervals(surface, geometry.as_ref(), lo, hi, &mut budget) else {
-            return false;
-        };
-        if geometry.is_none() {
+        let Some(geometry) = geometry else {
+            let Some(tight) = tight_intervals(surface, None, lo, hi, &mut budget) else {
+                return false;
+            };
             if intervals_intersect(&tight, &shape.rows) {
                 return false;
             }
             continue;
-        }
-        let geometry = geometry.as_ref().expect("checked");
-        covered.extend(tight.iter().map(|&(start, end, _)| (start, end)));
-        if !shape.anchored {
-            continue;
-        }
-        // The zero grace: pitch padding, and one guest row
-        // past the surface's end.
-        if geometry.pitch > geometry.tight {
-            let Some(padding) = row_intervals(
-                surface.addr as u128 + geometry.tight,
+        };
+        if shape.anchored || geometry.pitch == geometry.tight {
+            // The rows tile the span whole: an anchored
+            // surface's tight rows meet its pitch
+            // padding row to row and the zero grace's
+            // row past its end meets them, and a
+            // surface pitched at its tight width tiles
+            // with tight rows alone. The one interval
+            // they tile covers a descriptor row exactly
+            // where the enumerated rows did - a row
+            // byte in it lies in the tiling row that
+            // holds it, and that row meets the
+            // descriptor's span - so the surface stands
+            // as that interval, its rows priced against
+            // the budget as enumerating them priced
+            // them, in the same order.
+            if charge_row_intervals(
+                surface.addr as u128,
                 geometry.pitch,
-                geometry.pitch - geometry.tight,
+                geometry.tight,
                 surface.height,
                 lo,
                 hi,
                 &mut budget,
-            ) else {
+            )
+            .is_none()
+            {
                 return false;
-            };
-            covered.extend(padding.iter().map(|&(start, end, _)| (start, end)));
+            }
+            if shape.anchored && geometry.pitch > geometry.tight {
+                // The zero grace's pitch padding.
+                if charge_row_intervals(
+                    surface.addr as u128 + geometry.tight,
+                    geometry.pitch,
+                    geometry.pitch - geometry.tight,
+                    surface.height,
+                    lo,
+                    hi,
+                    &mut budget,
+                )
+                .is_none()
+                {
+                    return false;
+                }
+            }
+            let start = surface.addr as u128;
+            let end = start
+                + geometry.span()
+                + if shape.anchored { geometry.pitch } else { 0 };
+            if start < hi && end > lo {
+                covered.push((start, end));
+            }
+            continue;
         }
-        let past_end = surface.addr as u128 + geometry.span();
-        if past_end < hi && past_end + geometry.pitch > lo {
-            covered.push((past_end, past_end + geometry.pitch));
-        }
+        // Unanchored and pitched past the tight width:
+        // the padding gaps refuse, so the tight rows
+        // stand enumerated as they stood.
+        let Some(tight) = tight_intervals(surface, Some(geometry), lo, hi, &mut budget) else {
+            return false;
+        };
+        covered.extend(tight.iter().map(|&(start, end, _)| (start, end)));
     }
     // Bytes a plane writer wrote last and the mixed
     // reconstruction injects cover as tight rows do.
     covered.extend_from_slice(extra);
+    note_covered_sorted(covered.len());
     covered.sort_unstable();
     let mut merged: Vec<(u128, u128)> = Vec::with_capacity(covered.len());
     for interval in covered {
@@ -463,6 +534,40 @@ pub(super) fn covers_judged() -> usize {
 #[cfg(test)]
 pub(super) fn reset_covers_judged() {
     COVERS_JUDGED.with(|judged| judged.set(0));
+}
+
+// Covered-set sorts a covers judgement ran, and the
+// intervals they sorted, for the count test: a
+// surface whose tight rows and anchored padding tile
+// its span whole stands as the one interval they
+// tile, so the sort and the merged vector behind it
+// are sized by the surfaces and the injected set,
+// not by every row of every surface.
+#[cfg(test)]
+thread_local! {
+    static COVERED_SORTED: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+fn note_covered_sorted(intervals: usize) {
+    COVERED_SORTED.with(|sorted| {
+        let (sorts, total) = sorted.get();
+        sorted.set((sorts + 1, total + intervals));
+    });
+}
+
+#[cfg(not(test))]
+fn note_covered_sorted(_intervals: usize) {}
+
+#[cfg(test)]
+pub(super) fn covered_sorted() -> (usize, usize) {
+    COVERED_SORTED.with(|sorted| sorted.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_covered_sorted() {
+    COVERED_SORTED.with(|sorted| sorted.set((0, 0)));
 }
 
 /// One distinct judgement's overlay verdict, carried

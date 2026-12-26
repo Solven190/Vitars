@@ -33,6 +33,67 @@ const MIXED_PLANE_MAX_BYTES: usize = 64 * 1024;
 /// on the same bound.
 const MIXED_PLANE_MAX_SEGMENTS: usize = 16 * 1024;
 
+// Claimed-interval sorts a mixed plan ran, and the
+// intervals they sorted, for the count test: the
+// claimed set stands sorted and merged between
+// writers and a writer's segments stand in start
+// order, so claiming a writer merges the two
+// ordered lists and sorts nothing.
+#[cfg(test)]
+thread_local! {
+    static CLAIMED_SORTED: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn note_claimed_sorted(intervals: usize) {
+    CLAIMED_SORTED.with(|sorted| {
+        let (sorts, total) = sorted.get();
+        sorted.set((sorts + 1, total + intervals));
+    });
+}
+
+#[cfg(test)]
+pub(super) fn claimed_sorted() -> (usize, usize) {
+    CLAIMED_SORTED.with(|sorted| sorted.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_claimed_sorted() {
+    CLAIMED_SORTED.with(|sorted| sorted.set((0, 0)));
+}
+
+// Claimed intervals a mixed plan's pieces computation
+// examined, for the count test: a writer's segments
+// and the claimed set both stand in start order, so
+// one cursor carried across a writer's segments
+// examines each claimed interval a writer a bounded
+// number of times instead of rescanning the claimed
+// prefix a segment.
+#[cfg(test)]
+thread_local! {
+    static PIECE_CLAIMED_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_piece_claimed_visit() {
+    PIECE_CLAIMED_VISITS.with(|visits| visits.set(visits.get() + 1));
+}
+
+#[cfg(not(test))]
+fn note_piece_claimed_visit() {}
+
+#[cfg(test)]
+pub(super) fn piece_claimed_visits() -> usize {
+    PIECE_CLAIMED_VISITS.with(|visits| visits.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_piece_claimed_visits() {
+    PIECE_CLAIMED_VISITS.with(|visits| visits.set(0));
+}
 
 /// One plane's bytes landing in the descriptor's guest
 /// rows: `(row offset, plane tight offset, length)`
@@ -115,6 +176,98 @@ pub(super) fn judge_mixed_plane(
         return refuse(IneligibleReason::Texture);
     }
     Ok((plane_intersects, mixed, mixed_injects, verdict))
+}
+
+/// Claim one writer's segments into the claimed set:
+/// the set stands sorted and merged between writers
+/// and the segments stand in start order, as
+/// `clip_to_rows` spells them, so the two ordered
+/// lists merge whole into `scratch`, whose buffer
+/// the set's old buffer then replaces for the next
+/// writer. A writer clipping to nothing claims
+/// nothing and leaves the set standing. Touching
+/// intervals merge, as the sorted spelling merged
+/// them.
+pub(super) fn claim_segments(
+    claimed: &mut Vec<(u128, u128)>,
+    scratch: &mut Vec<(u128, u128)>,
+    segments: &[WriterSegment],
+) {
+    if segments.is_empty() {
+        return;
+    }
+    scratch.clear();
+    let (mut held, mut next) = (0, 0);
+    while held < claimed.len() || next < segments.len() {
+        let interval = if next == segments.len()
+            || (held < claimed.len() && claimed[held].0 <= segments[next].start)
+        {
+            let interval = claimed[held];
+            held += 1;
+            interval
+        } else {
+            let segment = &segments[next];
+            next += 1;
+            (segment.start, segment.end)
+        };
+        match scratch.last_mut() {
+            Some(last) if interval.0 <= last.1 => last.1 = last.1.max(interval.1),
+            _ => scratch.push(interval),
+        }
+    }
+    std::mem::swap(claimed, scratch);
+}
+
+/// The pieces of one writer segment no later writer
+/// claimed: the segment minus the claimed intervals
+/// meeting it. `first` is the writer's cursor into
+/// the claimed set, carried across its segments:
+/// the segments `clip_to_rows` spells and the
+/// claimed intervals both stand in start order, so
+/// an interval ending at or before this segment's
+/// start meets no later segment either and the
+/// cursor steps over it for good, where the
+/// spelling before rescanned that dead prefix a
+/// segment. The cursor never steps over an interval
+/// meeting this segment, so a later segment
+/// overlapping it - a writer pitched under its
+/// tight width - meets it again. The claimed set
+/// stands merged, its intervals disjoint, so past
+/// the dead prefix no interval ends at or before
+/// the walk's place: the next interval starts past
+/// the last one's end.
+pub(super) fn unclaimed_pieces(
+    segment: &WriterSegment,
+    claimed: &[(u128, u128)],
+    first: &mut usize,
+) -> Vec<(u128, u128)> {
+    let mut pieces = Vec::new();
+    let mut at = segment.start;
+    let mut index = *first;
+    while index < claimed.len() {
+        let (start, end) = claimed[index];
+        note_piece_claimed_visit();
+        if end <= segment.start {
+            index += 1;
+            *first = index;
+            continue;
+        }
+        if start >= segment.end {
+            break;
+        }
+        if start > at {
+            pieces.push((at, start.min(segment.end)));
+        }
+        at = at.max(end);
+        if at >= segment.end {
+            break;
+        }
+        index += 1;
+    }
+    if at < segment.end {
+        pieces.push((at, segment.end));
+    }
+    pieces
 }
 
 /// Judge `texture` against the mixed byte space
@@ -261,42 +414,30 @@ pub(super) fn mixed_overlay_plan(
     // segments minus the bytes a later writer already
     // claimed are the bytes it wrote last.
     let mut claimed: Vec<(u128, u128)> = Vec::new();
+    let mut claimed_scratch: Vec<(u128, u128)> = Vec::new();
     let mut injections: Vec<PlaneInjection> = Vec::new();
     let mut injected: Vec<(u128, u128)> = Vec::new();
     let mut total = 0usize;
     let mut segment_count = 0usize;
     for (kind, segments) in ordered.iter().rev() {
-        for segment in segments {
-            // The pieces of this segment no later writer
-            // claimed.
-            let mut pieces: Vec<(u128, u128)> = Vec::new();
-            let mut at = segment.start;
-            for &(start, end) in &claimed {
-                if end <= at {
-                    continue;
-                }
-                if start >= segment.end {
-                    break;
-                }
-                if start > at {
-                    pieces.push((at, start.min(segment.end)));
-                }
-                at = at.max(end);
-                if at >= segment.end {
-                    break;
-                }
-            }
-            if at < segment.end {
-                pieces.push((at, segment.end));
-            }
-            match kind {
-                Kind::Colour => {}
-                Kind::Blocked => {
+        // A colour writer's pieces answer nothing: the
+        // claim below merges its segments themselves,
+        // and only a plane writer's pieces inject or
+        // refuse, so colour is claimed without
+        // spelling the pieces it would discard.
+        if !matches!(kind, Kind::Colour) {
+            // One cursor into the claimed set a writer,
+            // carried across its start-ordered segments.
+            let mut first = 0;
+            for segment in segments {
+                // The pieces of this segment no later
+                // writer claimed.
+                let pieces = unclaimed_pieces(segment, &claimed, &mut first);
+                if matches!(kind, Kind::Blocked) {
                     if !pieces.is_empty() {
                         return None;
                     }
-                }
-                Kind::Inject(plane, stencil) => {
+                } else if let Kind::Inject(plane, stencil) = kind {
                     for (start, end) in pieces {
                         let len = usize::try_from(end - start).ok()?;
                         total = total.checked_add(len)?;
@@ -331,18 +472,7 @@ pub(super) fn mixed_overlay_plan(
         }
         // This writer's bytes stand claimed for every
         // earlier writer, merged into the sorted set.
-        for segment in segments {
-            claimed.push((segment.start, segment.end));
-        }
-        claimed.sort_unstable();
-        let mut merged: Vec<(u128, u128)> = Vec::with_capacity(claimed.len());
-        for interval in claimed.drain(..) {
-            match merged.last_mut() {
-                Some(last) if interval.0 <= last.1 => last.1 = last.1.max(interval.1),
-                _ => merged.push(interval),
-            }
-        }
-        claimed = merged;
+        claim_segments(&mut claimed, &mut claimed_scratch, segments);
     }
     overlay_covers(&shape, surfaces, &injected).then_some((MixedPlan { injections }, shape))
 }
