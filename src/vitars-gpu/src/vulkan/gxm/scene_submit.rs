@@ -85,6 +85,12 @@ impl GxmSceneRenderer {
                 create_scene_resources(device, &planned, &needs)?
             }
         };
+        // The pool judged the ring fit before the
+        // set was taken, fresh or pooled, so the
+        // claim stands exact; a refusal names a pool
+        // bug, never a scene shape.
+        let claimed = res.ring.claim(needs.buffers);
+        debug_assert!(claimed);
         let direct_colour = self.stage_retained_images(
             device,
             &d,
@@ -137,8 +143,7 @@ impl GxmSceneRenderer {
             &mut spares,
         )?;
         let record_started = std::time::Instant::now();
-        let command = allocate_primary_command(&d, res.command_pool)?;
-        begin_command(&d, command, true)?;
+        let command = res.commands.begin_prerender(&d)?;
         let adopted_colour = match &planned.start {
             ColourStart::LoadGpu(colour) if planned.adopt_colour => Some(*colour),
             _ => None,
@@ -214,7 +219,6 @@ impl GxmSceneRenderer {
             staged,
             staged_colour,
             adopted_colour,
-            command,
             binds,
             sets: scene_sets,
             infos,

@@ -32,7 +32,7 @@ pub(super) unsafe fn record_window_fills(
                     vk::DependencyFlags::empty(),
                     &[],
                     &[vk::BufferMemoryBarrier::default()
-                        .buffer(res.arena_buffer)
+                        .buffer(res.ring.arena_buffer())
                         .offset(0)
                         .size(vk::WHOLE_SIZE)
                         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -99,7 +99,7 @@ pub(super) unsafe fn record_window_fills(
                     command,
                     fill.source.image,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    res.arena_buffer,
+                    res.ring.arena_buffer(),
                     &[region],
                 );
             }

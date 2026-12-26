@@ -322,7 +322,7 @@ pub(super) unsafe fn record_conversions(
             );
             d.cmd_copy_buffer_to_image(
                 command,
-                res.readback_buffer,
+                res.ring.readback_buffer(),
                 *image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[vk::BufferImageCopy::default()

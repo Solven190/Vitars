@@ -31,6 +31,7 @@ mod draw;
 pub(crate) mod frame;
 mod gxm;
 pub(crate) mod refusal;
+pub(crate) mod scene;
 pub(crate) mod translate;
 #[cfg(test)]
 pub(crate) mod oracle_fixtures;

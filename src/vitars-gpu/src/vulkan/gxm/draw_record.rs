@@ -357,7 +357,7 @@ pub(super) unsafe fn record_draws(
                 bound_stencil = Some(draw.stencil_refs);
                 binds.stencil += 1;
             }
-            let vertex_buffer = draw.vertex_buffer.unwrap_or(res.arena_buffer);
+            let vertex_buffer = draw.vertex_buffer.unwrap_or(res.ring.arena_buffer());
             let (vertex_bound, vertex_offset) =
                 vertex_bind(draw.vertex_offset, draw.packed_stride);
             let vertex = BoundVertex {
@@ -369,7 +369,7 @@ pub(super) unsafe fn record_draws(
                 bound_vertex = Some(vertex);
                 binds.vertex += 1;
             }
-            let index_buffer = draw.index_buffer.unwrap_or(res.arena_buffer);
+            let index_buffer = draw.index_buffer.unwrap_or(res.ring.arena_buffer());
             let (index_bound, first_index) =
                 index_bind(draw.index_offset, draw.index_type);
             let index = BoundIndex {

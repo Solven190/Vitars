@@ -94,6 +94,7 @@ use super::frame::{
     UploadRing, allocate_primary_command, begin_command, create_command_pool, create_fence,
     reset_command, reset_fence, submit_locked, wait_fence,
 };
+use super::scene::{SceneCommands, SceneRing, submit_batch};
 use super::{Device, VulkanError};
 
 /// One chain target: its guest colour address and extent, with

@@ -73,7 +73,7 @@ impl GxmSceneRenderer {
             for binding in &group.bindings {
                 buffer_infos.push(
                     vk::DescriptorBufferInfo::default()
-                        .buffer(res.arena_buffer)
+                        .buffer(res.ring.arena_buffer())
                         .offset(binding.offset)
                         .range(binding.range),
                 );
@@ -173,7 +173,7 @@ impl GxmSceneRenderer {
                 decode_writes.push((set, buffer_infos.len()));
                 buffer_infos.push(
                     vk::DescriptorBufferInfo::default()
-                        .buffer(res.readback_buffer)
+                        .buffer(res.ring.readback_buffer())
                         .offset(0)
                         .range(
                             *offset
@@ -253,7 +253,7 @@ impl GxmSceneRenderer {
                     ));
                     buffer_infos.push(
                         vk::DescriptorBufferInfo::default()
-                            .buffer(res.readback_buffer)
+                            .buffer(res.ring.readback_buffer())
                             .offset(0)
                             .range(vk::WHOLE_SIZE),
                     );
@@ -265,7 +265,7 @@ impl GxmSceneRenderer {
                     ));
                     buffer_infos.push(
                         vk::DescriptorBufferInfo::default()
-                            .buffer(res.arena_buffer)
+                            .buffer(res.ring.arena_buffer())
                             .offset(group.entries_offset)
                             .range(group.entries_bytes),
                     );
@@ -323,7 +323,7 @@ impl GxmSceneRenderer {
                 ));
                 buffer_infos.push(
                     vk::DescriptorBufferInfo::default()
-                        .buffer(res.readback_buffer)
+                        .buffer(res.ring.readback_buffer())
                         .offset(0)
                         .range(vk::WHOLE_SIZE),
                 );
@@ -393,7 +393,7 @@ impl GxmSceneRenderer {
                     decode_writes.push((set, buffer_infos.len()));
                     buffer_infos.push(
                         vk::DescriptorBufferInfo::default()
-                            .buffer(res.readback_buffer)
+                            .buffer(res.ring.readback_buffer())
                             .offset(0)
                             .range(
                                 *offset

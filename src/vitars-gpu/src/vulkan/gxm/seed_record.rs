@@ -319,7 +319,7 @@ pub(super) unsafe fn record_seed(
                 _ => {
                     d.cmd_copy_buffer_to_image(
                         command,
-                        res.staging_buffer,
+                        res.ring.staging_buffer(),
                         image,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                         &[vk::BufferImageCopy::default()

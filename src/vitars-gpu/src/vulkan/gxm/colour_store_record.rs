@@ -118,7 +118,7 @@ pub(super) unsafe fn record_colour_store(
                     command,
                     colour_attachment,
                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    res.readback_buffer,
+                    res.ring.readback_buffer(),
                     &[vk::BufferImageCopy::default()
                         .image_subresource(vk::ImageSubresourceLayers {
                             aspect_mask: vk::ImageAspectFlags::COLOR,

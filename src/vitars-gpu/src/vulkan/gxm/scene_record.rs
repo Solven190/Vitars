@@ -137,6 +137,9 @@ impl GxmSceneRenderer {
                     },
                 })
                 .clear_values(clears);
+            // The prerender half stands recorded; the
+            // render half begins at the pass.
+            res.commands.begin_render();
             d.cmd_begin_render_pass(command, &pass_begin, vk::SubpassContents::INLINE);
             record_seed_draw(self, d, command, planned, seed_set);
             binds = record_draws(

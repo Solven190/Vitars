@@ -31,20 +31,10 @@ impl GxmSceneRenderer {
             stats: _,
         } = flight;
         let d = device.handle().clone();
-        if !res.submitted {
-            res.submitted = true;
-            let commands = [res.command];
-            let submit = vk::SubmitInfo::default().command_buffers(&commands);
-            let queue = device.lock_queue();
-            // As `flush_flights`, for this one scene.
-            submit_locked(device, &queue, &[submit], res.fence)?;
-        }
-        if !waited {
-            // The fence was submitted on this device and
-            // nothing has waited or reset it since.
-            wait_fence(&d, res.fence)?;
-        }
-        res.submitted = false;
+        // As `flush_flights`, for this one scene,
+        // then its fence waited unless the chain
+        // waited every fence together.
+        res.commands.complete(device, waited)?;
         // The fence proves this scene done, so its uploads
         // move into the retained cache. Whatever they evict
         // waits in the graveyard: a later pass in the chain
@@ -93,7 +83,7 @@ impl GxmSceneRenderer {
             // fence proves the copy finished.
             unsafe {
                 std::slice::from_raw_parts(
-                    res.mapped[2] as *const u8,
+                    res.ring.readback_mapped() as *const u8,
                     readback_size as usize
                 )
                 .to_vec()
@@ -203,7 +193,8 @@ impl GxmSceneRenderer {
             .expect("flights checked non-empty")
             .1
             .res
-            .fence;
+            .commands
+            .fence();
         let fence_started = std::time::Instant::now();
         // The fence was submitted on this device and
         // has not been waited or reset since.

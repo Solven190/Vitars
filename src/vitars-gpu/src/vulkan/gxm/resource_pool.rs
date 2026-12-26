@@ -496,46 +496,11 @@ pub(super) fn create_scene_resources(
         .layers(1);
     // SAFETY: framebuffer_info outlives the call and names live views.
     res.framebuffer = unsafe { d.create_framebuffer(&framebuffer_info, None) }?;
-    (res.arena_buffer, res.arena_memory) = host_buffer(
-        device,
-        needs.buffers[0],
-        vk::BufferUsageFlags::VERTEX_BUFFER
-            | vk::BufferUsageFlags::INDEX_BUFFER
-            | vk::BufferUsageFlags::UNIFORM_BUFFER
-            | vk::BufferUsageFlags::STORAGE_BUFFER
-            // Transfer-destination unconditionally: a GPU
-            // window fill copies an earlier surface into
-            // the packed window block, and a pooled
-            // shape's eligibility never rests on which
-            // buffers the pool happened to hold.
-            | vk::BufferUsageFlags::TRANSFER_DST,
-    )?;
-    (res.staging_buffer, res.staging_memory) =
-        host_buffer(device, needs.buffers[1], vk::BufferUsageFlags::TRANSFER_SRC)?;
-    (res.readback_buffer, res.readback_memory) = host_buffer(
-        device,
-        needs.buffers[2],
-        // Storage as well as transfer: a mixed patch
-        // dispatch writes its guest bytes into the byte
-        // view's scratch in place.
-        vk::BufferUsageFlags::TRANSFER_DST
-            | vk::BufferUsageFlags::TRANSFER_SRC
-            | vk::BufferUsageFlags::STORAGE_BUFFER,
-    )?;
-    // Map the three host buffers once for the set's life: a
-    // pooled set then writes and reads them with no map or
-    // unmap call a pass. On failure the partial set drops and
-    // unmaps whatever mapped before it.
-    for (slot, memory, size) in [
-        (0, res.arena_memory, needs.buffers[0]),
-        (1, res.staging_memory, needs.buffers[1]),
-        (2, res.readback_memory, needs.buffers[2]),
-    ] {
-        // SAFETY: the memory is host-visible and coherent,
-        // sized `size`, and nothing else maps it.
-        let mapped = unsafe { d.map_memory(memory, 0, size, vk::MemoryMapFlags::empty()) }?;
-        res.mapped[slot] = mapped as usize;
-    }
+    // The arena, staging and readback ring
+    // segments whole, mapped once for the set's
+    // life; on failure the partial set drops and
+    // destroys whatever was made and mapped.
+    res.ring.create(device, needs.buffers)?;
     let pool_sizes: Vec<vk::DescriptorPoolSize> = [
         (vk::DescriptorType::UNIFORM_BUFFER, needs.descriptors[0]),
         (vk::DescriptorType::STORAGE_BUFFER, needs.descriptors[1]),
@@ -558,8 +523,7 @@ pub(super) fn create_scene_resources(
         .max_sets(needs.sets);
     // SAFETY: pool_info and its sizes outlive the call.
     res.descriptor_pool = unsafe { d.create_descriptor_pool(&pool_info, None) }?;
-    res.command_pool = create_command_pool(device, false)?;
-    res.fence = create_fence(&d, false)?;
+    res.commands.open(device)?;
     Ok(res)
 }
 
@@ -593,7 +557,6 @@ pub(super) fn recycle_scene_resources(
         // The direct depth view is the retained depth
         // image's own; it stages on with that image.
         res.direct_depth_view = vk::ImageView::null();
-        res.command = vk::CommandBuffer::null();
         for framebuffer in res.convert_framebuffers.drain(..) {
             device.destroy_framebuffer(framebuffer, None);
         }
@@ -620,11 +583,7 @@ pub(super) fn recycle_scene_resources(
         // was destroyed at recycle and created again.
         // Resets first: a set a reset refuses drops whole
         // without evicting pooled sets for it.
-        if device
-                .reset_command_pool(res.command_pool, vk::CommandPoolResetFlags::empty())
-                .is_err()
-            || reset_fence(device, res.fence).is_err()
-        {
+        if !res.commands.recycle_reset(device) {
             return;
         }
         let incoming = res.meta.map(pinned_bytes).unwrap_or(0);
@@ -644,5 +603,9 @@ pub(super) fn recycle_scene_resources(
             drop(oldest);
         }
     }
+    // A pooled set stands rewound: the fence was
+    // waited, so the next scene claims its ring
+    // segments from their heads again.
+    res.ring.rewind();
     pooled.push(res);
 }

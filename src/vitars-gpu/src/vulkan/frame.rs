@@ -6,12 +6,10 @@
 //! the present cycle reuses, the pools scene and
 //! readback work allocate from, and the fence waits
 //! that pace them are exactly what they were before
-//! the move, spelled once. The GPU ring buffer itself
-//! still lives with its old-tree owners (the scene
-//! arena staging buffer and the readback buffer); what
-//! moved here is the placement arithmetic they reserve
-//! through, and the segment type the scene slice will
-//! own a buffer with.
+//! the move, spelled once. The placement arithmetic
+//! here is what the scene arena reserves through,
+//! and the segment type is what `scene` owns its
+//! ring buffers with.
 
 use std::sync::MutexGuard;
 
@@ -310,11 +308,8 @@ impl UploadRing {
         (end <= capacity).then_some((offset, end))
     }
 
-    // Segment ownership lands with the scene slice,
-    // which gives the slot its ring buffer; until
-    // then the type is pinned by its oracle tests and
-    // its placement is live through the arena.
-    #[allow(dead_code)]
+    /// A segment of `capacity` bytes, head at its
+    /// start. `scene` owns one a ring buffer.
     pub(crate) fn new(capacity: u64) -> Self {
         Self {
             capacity,
@@ -326,7 +321,6 @@ impl UploadRing {
     /// Reserve `len` bytes at `align`, answering the
     /// offset, or `None` where the segment cannot
     /// hold it and the head stands unchanged.
-    #[allow(dead_code)]
     pub(crate) fn allocate(&mut self, len: u64, align: u64) -> Option<u64> {
         let (offset, end) = Self::place(self.head, len, align, self.capacity)?;
         self.head = end;
@@ -337,7 +331,6 @@ impl UploadRing {
     /// Rewind the segment whole. The caller has
     /// waited the slot fence, so nothing submitted
     /// still reads the bytes being handed out again.
-    #[allow(dead_code)]
     pub(crate) fn rewind(&mut self) {
         self.head = 0;
     }

@@ -458,7 +458,33 @@ with the segment type (reserve, refuse past capacity,
 rewind after the fence, reservation count) pinned by
 oracle tests; the GPU ring buffer itself still lives with
 its old-tree owners (arena staging, readback) and segment
-ownership lands with `scene.rs`, which is next, behind the
-existing seam with the old renderer still the default. How
-many frame slots rotate is that slice's measurement; the
-present path still runs one.
+ownership lands with `scene.rs`. How many frame slots
+rotate is a later slice's measurement; the present path
+still runs one. `scene.rs` landed fifth: the scene
+lifecycle whole where it was one spelling - the prerender
+and render command pair with its pool and fence, the phase
+that replaces the submitted flag (idle, prerender, render,
+recorded, submitted, finished), recording begin and end,
+the one submit spelling a single-scene finish and a chain
+batch share (pass order, fenced by the last, marked
+submitted before the submit so an error still idles on
+drop), finish with its fence wait, and recycle reset - and
+the upload ring segment ownership the frame slice
+promised: the arena, staging and readback segments with
+their buffers, persistent mappings and usage spellings,
+claimed whole a scene against the pool-judged fit and
+rewound at recycle after the fence. The old renderer calls
+it from scene submit, record, tail, finish and the
+resource pool, so submit order, lock scope, destroy order
+and error paths are unchanged, with oracle tests pinning
+the phase walk, the batch fence rule and segment claim,
+refusal and rewind. Recorded as staying in the old tree:
+the pair still records both halves into one command
+buffer, because splitting it into two submitted buffers
+changes which barrier edges are cross-submission and that
+split waits for the dual-run gate to prove it; planning
+and judging a scene, the record sequencing inside each
+half, surface registration at submission and the chain
+entry loop stay with the caches and draw recording that
+own their types. `draw.rs` is next, behind the existing
+seam with the old renderer still the default.

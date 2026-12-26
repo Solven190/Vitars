@@ -86,19 +86,16 @@ pub(super) struct SceneResources {
     /// scene renders directly into it; borrowed, never
     /// destroyed with the scene.
     pub(super) direct_depth_view: vk::ImageView,
-    pub(super) command: vk::CommandBuffer,
-    pub(super) arena_buffer: vk::Buffer,
-    pub(super) arena_memory: vk::DeviceMemory,
-    pub(super) staging_buffer: vk::Buffer,
-    pub(super) staging_memory: vk::DeviceMemory,
-    pub(super) readback_buffer: vk::Buffer,
-    pub(super) readback_memory: vk::DeviceMemory,
-    /// Persistent host mappings of the arena, staging and
-    /// readback memories, as addresses (0 when unmapped):
-    /// mapping and unmapping three buffers a pass was driver
-    /// work a pooled set never needed to repeat. Unmapped in
-    /// drop before the memories are freed.
-    pub(super) mapped: [usize; 3],
+    /// The prerender and render command pair, its
+    /// pool and fence, and the phase that says
+    /// whether a submission may still be running.
+    pub(super) commands: SceneCommands,
+    /// The arena, staging and readback ring
+    /// segments, their buffers and persistent
+    /// mappings: mapping and unmapping three
+    /// buffers a pass was driver work a pooled set
+    /// never needed to repeat.
+    pub(super) ring: SceneRing,
     pub(super) textures: Vec<SceneTexture>,
     /// Which texture entries this struct must not destroy
     /// through `textures`: a retained-cache hit it already
@@ -128,9 +125,6 @@ pub(super) struct SceneResources {
     /// a previous scene named is read through them.
     pub(super) held_sets: Vec<vk::DescriptorSet>,
     pub(super) held_layouts: Vec<vk::DescriptorSetLayout>,
-    pub(super) command_pool: vk::CommandPool,
-    pub(super) fence: vk::Fence,
-    pub(super) submitted: bool,
     /// The pooled shape and capacities, once created whole.
     pub(super) meta: Option<ScenePoolMeta>,
 }
@@ -157,14 +151,8 @@ impl SceneResources {
             framebuffer: vk::Framebuffer::null(),
             direct_framebuffer: vk::Framebuffer::null(),
             direct_depth_view: vk::ImageView::null(),
-            command: vk::CommandBuffer::null(),
-            arena_buffer: vk::Buffer::null(),
-            arena_memory: vk::DeviceMemory::null(),
-            staging_buffer: vk::Buffer::null(),
-            staging_memory: vk::DeviceMemory::null(),
-            readback_buffer: vk::Buffer::null(),
-            readback_memory: vk::DeviceMemory::null(),
-            mapped: [0; 3],
+            commands: SceneCommands::empty(),
+            ring: SceneRing::empty(),
             textures: Vec::new(),
             cached_textures: Vec::new(),
             converted: Vec::new(),
@@ -174,9 +162,6 @@ impl SceneResources {
             descriptor_pool: vk::DescriptorPool::null(),
             held_sets: Vec::new(),
             held_layouts: Vec::new(),
-            command_pool: vk::CommandPool::null(),
-            fence: vk::Fence::null(),
-            submitted: false,
             meta: None,
         }
     }
@@ -184,21 +169,20 @@ impl SceneResources {
 
 impl Drop for SceneResources {
     fn drop(&mut self) {
-        if self.submitted {
+        if self.commands.submitted() {
             // SAFETY: the device is live; its owner outlives this struct.
             let _ = unsafe { self.device.device_wait_idle() };
         }
         // SAFETY: every non-null handle was created on this device by
         // the execution that owns this struct, and nothing submitted
         // is still running (fence waited, idled above, or never sent).
+        // The pair's fence and pool first, as the
+        // loose handles destroyed before; the ring
+        // segments at their buffers' old point
+        // below, after the framebuffers.
+        self.commands.destroy(&self.device);
         unsafe {
             let d = &self.device;
-            if self.fence != vk::Fence::null() {
-                d.destroy_fence(self.fence, None);
-            }
-            if self.command_pool != vk::CommandPool::null() {
-                d.destroy_command_pool(self.command_pool, None);
-            }
             if self.descriptor_pool != vk::DescriptorPool::null() {
                 d.destroy_descriptor_pool(self.descriptor_pool, None);
             }
@@ -227,21 +211,7 @@ impl Drop for SceneResources {
             if self.framebuffer != vk::Framebuffer::null() {
                 d.destroy_framebuffer(self.framebuffer, None);
             }
-            for (buffer, memory, mapped) in [
-                (self.readback_buffer, self.readback_memory, self.mapped[2]),
-                (self.staging_buffer, self.staging_memory, self.mapped[1]),
-                (self.arena_buffer, self.arena_memory, self.mapped[0]),
-            ] {
-                if mapped != 0 {
-                    d.unmap_memory(memory);
-                }
-                if buffer != vk::Buffer::null() {
-                    d.destroy_buffer(buffer, None);
-                }
-                if memory != vk::DeviceMemory::null() {
-                    d.free_memory(memory, None);
-                }
-            }
+            self.ring.destroy(d);
             if self.depth_view != vk::ImageView::null() {
                 d.destroy_image_view(self.depth_view, None);
             }
@@ -291,24 +261,6 @@ impl Drop for SceneResources {
     }
 }
 
-/// Copy `bytes` into a persistent host mapping at `offset`.
-/// The mapping is host-visible and coherent and sized for the
-/// write by the pool shape that created it, and nothing
-/// submitted reads it yet (or, for readback, the fence proved
-/// the copy finished).
-pub(super) fn write_mapped(mapped: usize, offset: usize, bytes: &[u8]) {
-    debug_assert!(mapped != 0);
-    // SAFETY: as above; the caller owns the mapping's buffer
-    // and no submission names it while this runs.
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            (mapped as *mut u8).add(offset),
-            bytes.len()
-        );
-    }
-}
-
 /// Write every mapped upload a planned scene carries -
 /// arena, texture staging and the composition seed -
 /// into its pooled mappings, returning the seed's
@@ -346,7 +298,7 @@ pub(super) fn write_scene_uploads(
     // planning work and stays outside.
     let arena_write_started = std::time::Instant::now();
     if !planned.arena.is_empty() {
-        write_mapped(res.mapped[0], 0, &planned.arena);
+        res.ring.write_arena(0, &planned.arena);
     }
     // Each staging piece from where its bytes live:
     // filled pieces from the staging list, plain
@@ -355,15 +307,15 @@ pub(super) fn write_scene_uploads(
     for write in &planned.staging_writes {
         match &write.source {
             StagingSource::Filled(range) => {
-                write_mapped(res.mapped[1], write.dst, &planned.staging[range.clone()]);
+                res.ring.write_staging(write.dst, &planned.staging[range.clone()]);
             }
             StagingSource::Direct(source, range) => {
-                write_mapped(res.mapped[1], write.dst, &source[range.clone()]);
+                res.ring.write_staging(write.dst, &source[range.clone()]);
             }
         }
     }
     if !seed_bytes.is_empty() {
-        write_mapped(res.mapped[1], seed_offset as usize, seed_bytes);
+        res.ring.write_staging(seed_offset as usize, seed_bytes);
     }
     let arena_write_time = arena_write_started.elapsed();
     (seed_offset, arena_write_time)
@@ -593,32 +545,17 @@ pub(super) fn flush_flights(
     device: &Device,
     flights: &mut [(Option<usize>, InFlight)],
 ) -> Result<(), VulkanError> {
-    let pending: Vec<usize> = flights
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, flight))| !flight.res.submitted)
-        .map(|(index, _)| index)
+    let mut pending: Vec<&mut SceneCommands> = flights
+        .iter_mut()
+        .filter(|(_, flight)| !flight.res.commands.submitted())
+        .map(|(_, flight)| &mut flight.res.commands)
         .collect();
-    if pending.is_empty() {
-        return Ok(());
-    }
-    let commands: Vec<[vk::CommandBuffer; 1]> =
-        pending.iter().map(|&i| [flights[i].1.res.command]).collect();
-    let submits: Vec<vk::SubmitInfo> = commands
-        .iter()
-        .map(|command| vk::SubmitInfo::default().command_buffers(command))
-        .collect();
-    let fence = flights[*pending.last().expect("pending checked")].1.res.fence;
-    for &i in &pending {
-        flights[i].1.res.submitted = true;
-    }
-    let queue = device.lock_queue();
-    // Submits and the command buffers they name outlive
-    // the call; the queue lock is held and every resource the
+    // Submits and the command buffers they name
+    // outlive the call; every resource the
     // recordings name outlives the fence wait in
-    // `drain_flights`, which owns the flights until then. On
-    // error some batches may have submitted, which `submitted`
-    // already states, so drops idle before destroying.
-    submit_locked(device, &queue, &submits, fence)?;
-    Ok(())
+    // `drain_flights`, which owns the flights until
+    // then. On error some batches may have
+    // submitted, which the phase already states, so
+    // drops idle before destroying.
+    submit_batch(device, &mut pending)
 }

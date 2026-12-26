@@ -19,7 +19,6 @@ pub(super) struct RecordedScene {
     pub(super) staged: StagedDepthImage,
     pub(super) staged_colour: StagedColourImage,
     pub(super) adopted_colour: Option<ColourRef>,
-    pub(super) command: vk::CommandBuffer,
     pub(super) binds: BindCounts,
     pub(super) sets: SceneSets,
     pub(super) infos: SceneSetInfos,
@@ -46,7 +45,6 @@ impl GxmSceneRenderer {
             mut staged,
             staged_colour,
             adopted_colour,
-            command,
             binds,
             sets: scene_sets,
             infos,
@@ -85,8 +83,7 @@ impl GxmSceneRenderer {
             ..
         } = infos;
         let alloc_update_time = alloc_update_time + infos_time;
-        // SAFETY: recording continues on the live command buffer.
-        unsafe { d.end_command_buffer(command) }?;
+        res.commands.end_recording(&d)?;
         let record_time = record_started.elapsed();
         self.state.submit_split.set_plan += set_plan_time;
         self.state.submit_split.alloc_update += alloc_update_time;
@@ -97,7 +94,6 @@ impl GxmSceneRenderer {
         // `flush_flights` in pass order, so queue order - and
         // every barrier's cross-submission edge - is unchanged
         // whether a pass submits at once or with its batch.
-        res.command = command;
         let colour_ref = staged_colour
             .image
             .as_ref()

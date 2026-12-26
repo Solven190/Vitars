@@ -54,7 +54,7 @@ pub(super) unsafe fn record_scratch_copies(
             // rounding names the same fill.
             d.cmd_fill_buffer(
                 command,
-                res.readback_buffer,
+                res.ring.readback_buffer(),
                 0,
                 scratch_fill_bytes(scratch),
                 0,
@@ -155,7 +155,7 @@ pub(super) unsafe fn record_scratch_copies(
                 command,
                 copy.source.image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                res.readback_buffer,
+                res.ring.readback_buffer(),
                 &[vk::BufferImageCopy::default()
                     .buffer_offset(copy.shift)
                     .buffer_row_length(copy.pitch_px)
