@@ -25,6 +25,8 @@ struct Counters {
     activity_reads: Rc<Cell<u32>>,
     /// Dirty-run scans named through the lent memory.
     runs_scans: Rc<Cell<u32>>,
+    /// Dirty scans through the guest memory.
+    dirty_scans: Rc<Cell<u32>>,
 }
 
 /// Guest memory with a working dirty map: one byte per page holding the epoch of the last
@@ -262,6 +264,7 @@ impl GuestMemory for StampedMemory {
         Some(())
     }
     fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
+        self.c.dirty_scans.set(self.c.dirty_scans.get() + 1);
         if len == 0 {
             return Some(false);
         }
@@ -6649,8 +6652,8 @@ fn the_guest_ladder_does_not_reprove_its_clean_prefix() {
     assert!(Arc::ptr_eq(&got, list));
     assert_eq!(
         c.activity_reads.get(),
-        8,
-        "the clean prefix is proved once, not once a pass"
+        6,
+        "the clean prefix is proved once, not once a pass, and the fallen dep is not reproved"
     );
     assert_eq!(c.runs_scans.get(), 1, "only the dirty dependency names its runs");
     // A changed store into the clean dependency still kills
@@ -6661,6 +6664,172 @@ fn the_guest_ladder_does_not_reprove_its_clean_prefix() {
     assert!(
         snaps.set_validated(&ctx, key, 9, bindings).is_none(),
         "changed bytes in the clean prefix kill the set"
+    );
+}
+
+/// A dependency the guest ladder's stamp proof declined
+/// dirty is not scanned twice more by the ladder it fell
+/// to: the per-binding proof re-ran the same scan on the
+/// same stamp and buffer to decline dirty again, and the
+/// re-read then scanned a third time to learn the range
+/// was touched before naming its dirty runs - the one
+/// scan that decides the bytes. The fallen dependency
+/// goes straight to that runs scan, on the proof's own
+/// verdict where the decode carries the proof's exact
+/// inputs. A changed store into it still kills the set,
+/// and the stamp the ladder recaptures still proves the
+/// next scene clean, so standing on the verdict masks
+/// nothing and records nothing less.
+#[test]
+fn the_guest_ladder_scans_a_fallen_dependency_once() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(56 * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let sets = kept_sets_clean_then_own(&mut mem, &mut snaps, &mut regs, &mut vfp, 1, 32 * PAGE);
+    let (bindings, list) = &sets[0];
+    let key = fold_set_key(9, bindings);
+    // The second dependency written identically: the clean
+    // first dependency proves, the set declines dirty on
+    // the second, and the guest ladder decides it.
+    mem.guest_store(bindings[1].addr as usize, 4);
+    snaps.begin_scene();
+    c.activity_reads.set(0);
+    c.runs_scans.set(0);
+    c.dirty_scans.set(0);
+    let got = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.set_validated(&ctx, key, 9, bindings)
+    }
+    .expect("the ladder proves the dirty-but-identical set");
+    assert!(Arc::ptr_eq(&got, list));
+    assert_eq!(
+        (c.activity_reads.get(), c.dirty_scans.get(), c.runs_scans.get()),
+        (6, 2, 1),
+        "each dependency is proof-scanned once; the fallen one then names its runs"
+    );
+    // The recaptured stamp proves the next scene clean
+    // with no runs scan at all.
+    snaps.begin_scene();
+    c.activity_reads.set(0);
+    c.runs_scans.set(0);
+    c.dirty_scans.set(0);
+    let got = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.set_validated(&ctx, key, 9, bindings)
+    }
+    .expect("the recaptured stamp proves the set");
+    assert!(Arc::ptr_eq(&got, list));
+    assert_eq!(
+        (c.activity_reads.get(), c.dirty_scans.get(), c.runs_scans.get()),
+        (4, 2, 0),
+        "the next scene is two clean proofs and nothing else"
+    );
+    // A changed store into the fallen dependency still
+    // kills the set.
+    mem.guest_store(bindings[1].addr as usize, 9);
+    snaps.begin_scene();
+    let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+    assert!(
+        snaps.set_validated(&ctx, key, 9, bindings).is_none(),
+        "changed bytes in the fallen dependency kill the set"
+    );
+}
+
+/// Guest-ladder bench, ignored, local synthetic: fifty
+/// scenes of thirty-two sets, one 128 KiB dependency a
+/// set re-dirtied identically every scene, each set
+/// decided by the guest ladder. Counts printed, not
+/// asserted, so the same bench runs before and after the
+/// fallen-dependency change; times are this host's, not
+/// a phone's.
+#[test]
+#[ignore]
+fn guest_ladder_fallen_dep_bench() {
+    const SETS: usize = 32;
+    const SCENES: usize = 50;
+    const LEN: usize = 32 * PAGE;
+    let c = Counters::default();
+    let mut mem = StampedMemory::new((16 + SETS * 40) * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let words = [0x1111_2222, 0x3333_4444, 0, 0];
+    let mut sets = Vec::new();
+    for i in 0..SETS {
+        let addr = ((8 + i * 40) * PAGE) as u32;
+        mem.bytes[addr as usize..addr as usize + LEN].fill(4);
+        let bindings = vec![TextureBinding {
+            unit: 0,
+            addr,
+            words,
+            from_precomputed: false,
+        }];
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.begin_scene();
+        let pixels = snaps.get_or_read(&ctx, addr, LEN);
+        let tex = crate::capture::BoundTexture {
+            unit: 0,
+            base_format: 0x0c,
+            swizzle: 0,
+            tex_type: 3,
+            width: 64,
+            height: 64,
+            stride: 256,
+            faces: 1,
+            face_bytes: LEN as u32,
+            levels: 1,
+            declared_levels: 1,
+            data_addr: addr,
+            pixels,
+            pixels_id: 7,
+            u_addr_mode: 0,
+            v_addr_mode: 0,
+            lod_bias: 0,
+            lod_min: 0,
+            min_filter: 0,
+            mag_filter: 0,
+            mip_filter: 0,
+            gamma: 0,
+            yuv_profile: 0,
+        };
+        snaps.decoded.insert(
+            (addr, words),
+            DecodedEntry {
+                res: Ok(tex.clone()),
+                snap: Some((addr, LEN)),
+                valid_scene: snaps.scene_seq,
+                stamp: snaps.proof_stamp((addr, LEN)),
+                used_frame: snaps.frame_seq,
+                palette: None,
+            },
+        );
+        let list: Arc<[crate::capture::BoundTexture]> = vec![tex].into();
+        snaps.set_insert(fold_set_key(9, &bindings), 9, &bindings, list.clone());
+        sets.push((bindings, list));
+    }
+    c.activity_reads.set(0);
+    c.runs_scans.set(0);
+    c.dirty_scans.set(0);
+    let started = std::time::Instant::now();
+    for _ in 0..SCENES {
+        for (bindings, _) in &sets {
+            mem.guest_store(bindings[0].addr as usize, 4);
+        }
+        snaps.begin_scene();
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        for (bindings, list) in &sets {
+            let got = snaps
+                .set_validated(&ctx, fold_set_key(9, bindings), 9, bindings)
+                .expect("the ladder proves every set");
+            assert!(Arc::ptr_eq(&got, list));
+        }
+    }
+    eprintln!(
+        "guest ladder fallen dep bench (local synthetic): {SCENES} scenes of {SETS} sets, one 128 KiB dep re-dirtied identically, ladder {:?}, activity reads {}, dirty scans {}, runs scans {}",
+        started.elapsed(),
+        c.activity_reads.get(),
+        c.dirty_scans.get(),
+        c.runs_scans.get()
     );
 }
 

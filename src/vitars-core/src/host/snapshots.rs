@@ -542,6 +542,27 @@ impl TextureSnapshots {
     /// The current bytes of the texture of `len` bytes at guest address `addr`,
     /// reusing the retained snapshot when guest memory still holds the same bytes.
     pub(super) fn get_or_read(&mut self, ctx: &GuestCtx, addr: u32, len: usize) -> Arc<[u8]> {
+        self.get_or_read_known(ctx, addr, len, false)
+    }
+
+    /// [`Self::get_or_read`] where a stamp proof has just
+    /// declined this decode's inputs dirty: the untouched
+    /// scan below would only repeat that verdict, so the
+    /// re-read goes straight to naming the dirty runs -
+    /// the scan that decides the bytes, empty where a
+    /// newer recorded stamp already covers the store.
+    /// The falsifier modes keep their scan: a dirty
+    /// decline never arises there, and their whole point
+    /// is comparing where the stamps say untouched.
+    fn get_or_read_known(
+        &mut self,
+        ctx: &GuestCtx,
+        addr: u32,
+        len: usize,
+        known_dirty: bool,
+    ) -> Arc<[u8]> {
+        let known_dirty =
+            known_dirty && texture_check() != TextureCheck::Bytes && !stamp_verify();
         let _owner = vitars_platform::heap::owner_scope(vitars_platform::heap::Owner::TextureSnapshot);
         // One epoch per scene, taken at the scene's first snapshot - see `restamp` for why this
         // is not per texture, and what it cost when it was.
@@ -639,7 +660,7 @@ impl TextureSnapshots {
             //
             // Charged to the compare phase, because it IS the compare on that engine -
             // filing it elsewhere would make the phase look solved rather than moved.
-            let untouched = texture_check() != TextureCheck::Bytes && {
+            let untouched = !known_dirty && texture_check() != TextureCheck::Bytes && {
                 let _t = crate::perf::scope(crate::perf::Phase::DrawTextureCompare);
                 match self.stamps.get(&(addr, len)) {
                     Some(&s) => ctx.dirty_since(addr, len, s) == Some(false),
@@ -1431,7 +1452,10 @@ impl TextureSnapshots {
         StampProof::Proven(stamp, completed)
     }
 
-    /// [`Self::prove_inputs_clean_map`] on the guest thread.
+    /// [`Self::prove_inputs_clean_map`] on the guest thread,
+    /// with the decline's reason kept: a dirty decline is
+    /// the verdict the ladder below stands on instead of
+    /// rescanning for it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prove_inputs_clean(
         &mut self,
@@ -1441,8 +1465,8 @@ impl TextureSnapshots {
         used_frame: &mut u64,
         held: &Arc<[u8]>,
         palette: Option<&mut PaletteDep>,
-    ) -> Option<(u8, u64)> {
-        match self.prove_inputs_clean_map(
+    ) -> StampProof {
+        self.prove_inputs_clean_map(
             None,
             &CtxStampMap(ctx),
             ctx.base,
@@ -1452,10 +1476,7 @@ impl TextureSnapshots {
             held,
             palette,
             true,
-        ) {
-            StampProof::Proven(stamp, _) => Some(stamp),
-            StampProof::Declined(_) | StampProof::Activity => None,
-        }
+        )
     }
 
     /// THE HOST WRITES THIS TEXTURE, SO NOBODY HAS TO FIND OUT WHETHER IT CHANGED.
@@ -4037,6 +4058,22 @@ impl TextureSnapshots {
         ctx: &GuestCtx,
         key: (u32, [u32; 4]),
     ) -> Option<Result<crate::capture::BoundTexture, u8>> {
+        self.decoded_validated_fallen(ctx, key, false)
+    }
+
+    /// [`Self::decoded_validated`] where the set proof has
+    /// just declined this decode's exact inputs dirty -
+    /// same snapshot, stamp, held buffer and palette, as
+    /// [`Self::set_validated`] verifies before passing
+    /// `fallen_dirty`: re-running the proof here would
+    /// rescan every page to decline dirty again, so the
+    /// ladder decides from the runs scan alone.
+    fn decoded_validated_fallen(
+        &mut self,
+        ctx: &GuestCtx,
+        key: (u32, [u32; 4]),
+        fallen_dirty: bool,
+    ) -> Option<Result<crate::capture::BoundTexture, u8>> {
         // THE ALREADY-PROVEN CASE TAKES ONE PROBE AND TOUCHES NOTHING ELSE.
         //
         // This used to read the entry, clone the pixel `Arc` out of it, compare the scene, and
@@ -4068,10 +4105,11 @@ impl TextureSnapshots {
                 || palette
                     .as_ref()
                     .is_some_and(|p| self.compare_changed.contains(&p.snap)));
-        if !noted_changed
+        if !fallen_dirty
+            && !noted_changed
             && let Some(snap) = snap
             && let Some(held) = &held_pixels
-            && let Some(stamp) = self.prove_inputs_clean(
+            && let StampProof::Proven(stamp, _) = self.prove_inputs_clean(
                 ctx,
                 snap,
                 stamp,
@@ -4103,12 +4141,15 @@ impl TextureSnapshots {
         // back a different buffer is a different texture, and the entry
         // dies for the rebuild; a range written with identical bytes hands
         // back the same buffer and the expansion stands.
-        let current = self.get_or_read(ctx, addr, len);
+        let current = self.get_or_read_known(ctx, addr, len, fallen_dirty);
         let proven = match &palette {
             None => Arc::ptr_eq(&current, &held),
             Some(p) => {
                 Arc::ptr_eq(&current, &p.indices)
-                    && Arc::ptr_eq(&self.get_or_read(ctx, p.snap.0, p.snap.1), &p.palette)
+                    && Arc::ptr_eq(
+                        &self.get_or_read_known(ctx, p.snap.0, p.snap.1, fallen_dirty),
+                        &p.palette,
+                    )
             }
         };
         if proven {
@@ -4190,7 +4231,18 @@ impl TextureSnapshots {
         // an evicted range could only regress it - answered
         // nothing the proof had not. Only the declined
         // dependency and those after it take the ladder.
+        // The declined dependency itself, where the proof
+        // declined it dirty and its decode carries the
+        // proof's exact inputs, is not scanned twice more
+        // by that ladder - the per-binding proof declining
+        // dirty again, then the re-read's untouched scan
+        // ahead of the runs scan that decides the bytes:
+        // it goes straight to the runs. A decode whose
+        // stamp or buffers have moved on from the dep's
+        // keeps its own proof, which may yet answer clean
+        // where the dep's declined.
         let mut clean_prefix = 0;
+        let mut fallen_dirty = false;
         for dep in deps.iter_mut() {
             match self.prove_inputs_clean(
                 ctx,
@@ -4200,21 +4252,25 @@ impl TextureSnapshots {
                 &dep.pixels,
                 dep.palette.as_mut(),
             ) {
-                Some(stamp) => {
+                StampProof::Proven(stamp, _) => {
                     dep.stamp = Some(stamp);
                     clean_prefix += 1;
                 }
-                None => break,
+                StampProof::Declined(StampDecline::Dirty) => {
+                    fallen_dirty = self.decoded_inputs_match(dep);
+                    break;
+                }
+                StampProof::Declined(_) | StampProof::Activity => break,
             }
         }
         let mut proven = clean_prefix == deps.len();
         if !proven {
             proven = true;
-            for dep in deps[clean_prefix..].iter() {
+            for (at, dep) in deps[clean_prefix..].iter().enumerate() {
                 // The pointer compare against the SET's own buffer is what makes this exact
                 // even when the per-binding entry was independently rebuilt this scene: a
                 // "valid" decode holding DIFFERENT bytes than this list must kill the list.
-                if !self.decoded_pixels_are(ctx, dep.key, &dep.pixels) {
+                if !self.decoded_pixels_are(ctx, dep.key, &dep.pixels, at == 0 && fallen_dirty) {
                     proven = false;
                     break;
                 }
@@ -4878,6 +4934,29 @@ impl TextureSnapshots {
         })
     }
 
+    /// Whether the decode behind `dep` carries the dep's
+    /// exact proof inputs - snapshot, stamp, held buffer
+    /// and palette - so a dirty decline on the dep is a
+    /// dirty decline on the decode, scan for scan.
+    fn decoded_inputs_match(&self, dep: &SetDep) -> bool {
+        let Some(e) = self.decoded.get(&dep.key) else {
+            return false;
+        };
+        e.snap == Some(dep.snap)
+            && e.stamp == dep.stamp
+            && matches!(&e.res, Ok(t) if Arc::ptr_eq(&t.pixels, &dep.pixels))
+            && match (&dep.palette, &e.palette) {
+                (None, None) => true,
+                (Some(p), Some(d)) => {
+                    p.snap == d.snap
+                        && p.stamp == d.stamp
+                        && Arc::ptr_eq(&p.indices, &d.indices)
+                        && Arc::ptr_eq(&p.palette, &d.palette)
+                }
+                _ => false,
+            }
+    }
+
     /// Just the PIXELS of a memoised decode, proven current for this scene.
     ///
     /// The set re-proof compares pixel buffers by pointer and wants nothing else, so it does
@@ -4888,6 +4967,7 @@ impl TextureSnapshots {
         ctx: &GuestCtx,
         key: (u32, [u32; 4]),
         held: &Arc<[u8]>,
+        fallen_dirty: bool,
     ) -> bool {
         // THE ANSWER IS A POINTER COMPARE, SO THE BUFFER IS NEVER CLONED OUT.
         //
@@ -4902,7 +4982,10 @@ impl TextureSnapshots {
         {
             return matches!(e.res.as_ref(), Ok(t) if Arc::ptr_eq(&t.pixels, held));
         }
-        matches!(self.decoded_validated(ctx, key), Some(Ok(t)) if Arc::ptr_eq(&t.pixels, held))
+        matches!(
+            self.decoded_validated_fallen(ctx, key, fallen_dirty),
+            Some(Ok(t)) if Arc::ptr_eq(&t.pixels, held)
+        )
     }
 
     /// The PREVIOUS draw's finished fragment list, if this draw's sampler block is byte
