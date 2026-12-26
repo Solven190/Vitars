@@ -110,6 +110,56 @@ impl<'a> SubstituteScan<'a> {
         }
     }
 
+    /// Answer one binding from a memoised verdict,
+    /// counting it claimed as the judgement that
+    /// earned it counted: distinct where the binding
+    /// set is new to the scan, however its spelling was
+    /// answered.
+    fn push_memo(
+        &mut self,
+        draw_index: usize,
+        vertex: bool,
+        binding_index: usize,
+        unit: u32,
+        action: MemoAction,
+        distinct: bool,
+    ) {
+        match action {
+            MemoAction::Direct(bind, claimed_flag) => {
+                Self::count_claimed(&mut self.claimed, claimed_flag, distinct);
+                self.direct.push(DirectBind {
+                    draw: draw_index,
+                    vertex,
+                    unit,
+                    bind,
+                });
+                self.actions
+                    .push((draw_index, vertex, binding_index, SubstituteAction::Direct));
+            }
+            MemoAction::Cpu(bytes, claimed_flag) => {
+                Self::count_claimed(&mut self.claimed, claimed_flag, distinct);
+                self.clone_needed = true;
+                self.direct.push(DirectBind {
+                    draw: draw_index,
+                    vertex,
+                    unit,
+                    bind: SampleBind::Earlier,
+                });
+                self.actions.push((
+                    draw_index,
+                    vertex,
+                    binding_index,
+                    SubstituteAction::Cpu(bytes),
+                ));
+            }
+            MemoAction::Leave(claimed_flag) => {
+                Self::count_claimed(&mut self.claimed, claimed_flag, distinct);
+                self.actions
+                    .push((draw_index, vertex, binding_index, SubstituteAction::Leave));
+            }
+        }
+    }
+
     /// Judge every binding, returning the standing
     /// surfaces, the direct binds and per-binding
     /// actions earned, whether a CPU action forces the
@@ -170,42 +220,40 @@ impl<'a> SubstituteScan<'a> {
                         vertex,
                         binding_index,
                     );
-                    match self.memo.action.get(&action_key) {
-                        Some(MemoAction::Direct(bind, claimed_flag)) => {
-                            Self::count_claimed(&mut self.claimed, *claimed_flag, false);
-                            self.direct.push(DirectBind {
-                                draw: draw_index,
-                                vertex,
-                                unit: bound.unit as u32,
-                                bind: bind.clone(),
-                            });
-                            self.actions.push((draw_index, vertex, binding_index, SubstituteAction::Direct));
-                            continue;
-                        }
-                        Some(MemoAction::Cpu(bytes, claimed_flag)) => {
-                            Self::count_claimed(&mut self.claimed, *claimed_flag, false);
-                            self.clone_needed = true;
-                            self.direct.push(DirectBind {
-                                draw: draw_index,
-                                vertex,
-                                unit: bound.unit as u32,
-                                bind: SampleBind::Earlier,
-                            });
-                            self.actions.push((
-                                draw_index,
-                                vertex,
-                                binding_index,
-                                SubstituteAction::Cpu(bytes.clone()),
-                            ));
-                            continue;
-                        }
-                        Some(MemoAction::Leave(claimed_flag)) => {
-                            Self::count_claimed(&mut self.claimed, *claimed_flag, false);
-                            self.actions.push((draw_index, vertex, binding_index, SubstituteAction::Leave));
-                            continue;
-                        }
-                        None => self.memo.pins.push(bound_textures.clone()),
+                    if let Some(action) = self.memo.action.get(&action_key).cloned() {
+                        self.push_memo(
+                            draw_index,
+                            vertex,
+                            binding_index,
+                            bound.unit as u32,
+                            action,
+                            false,
+                        );
+                        continue;
                     }
+                    self.memo.pins.push(bound_textures.clone());
+                    // A distinct set spelling a descriptor
+                    // an earlier set already judged takes
+                    // that verdict whole, counted distinct
+                    // as its own judgement counted: the
+                    // claim, mixed-plane, direct and
+                    // conversion scans behind it turn on
+                    // the spelling and surfaces that do
+                    // not change during the scan.
+                    let spelling_key = SubstituteMemo::spelling_key(tex);
+                    if let Some(action) = self.memo.spelling_verdict(spelling_key) {
+                        self.memo.action.insert(action_key, action.clone());
+                        self.push_memo(
+                            draw_index,
+                            vertex,
+                            binding_index,
+                            bound.unit as u32,
+                            action,
+                            true,
+                        );
+                        continue;
+                    }
+                    note_judged();
                     let (plane_shaped, range, claiming, at_live_base, depth_exact) =
                         substitute_claim_shape(
                             tex,
@@ -227,6 +275,10 @@ impl<'a> SubstituteScan<'a> {
                         self.clone_needed = true;
                         self.memo.action.insert(
                             action_key,
+                            MemoAction::Cpu(bytes.clone(), claimed_flag),
+                        );
+                        self.memo.insert_spelling(
+                            spelling_key,
                             MemoAction::Cpu(bytes.clone(), claimed_flag),
                         );
                         self.direct.push(DirectBind {
@@ -260,6 +312,10 @@ impl<'a> SubstituteScan<'a> {
                             action_key,
                             MemoAction::Direct(SampleBind::Direct(gpu), true),
                         );
+                        self.memo.insert_spelling(
+                            spelling_key,
+                            MemoAction::Direct(SampleBind::Direct(gpu), true),
+                        );
                         self.direct.push(DirectBind {
                             draw: draw_index,
                             vertex,
@@ -284,6 +340,10 @@ impl<'a> SubstituteScan<'a> {
                         Self::count_claimed(&mut self.claimed, claimed_flag, true);
                         self.memo.action.insert(
                             action_key,
+                            MemoAction::Direct(bind.clone(), claimed_flag),
+                        );
+                        self.memo.insert_spelling(
+                            spelling_key,
                             MemoAction::Direct(bind.clone(), claimed_flag),
                         );
                         self.direct.push(DirectBind {
@@ -342,6 +402,10 @@ impl<'a> SubstituteScan<'a> {
                             Self::count_claimed(&mut self.claimed, true, true);
                             self.memo.action.insert(
                                 action_key,
+                                MemoAction::Direct(bind.clone(), true),
+                            );
+                            self.memo.insert_spelling(
+                                spelling_key,
                                 MemoAction::Direct(bind.clone(), true),
                             );
                             self.direct.push(DirectBind {
@@ -498,19 +562,18 @@ impl<'a> SubstituteScan<'a> {
                         None => SubstituteAction::Leave,
                     };
                     Self::count_claimed(&mut self.claimed, final_claimed, true);
-                    self.memo.action.insert(
-                        action_key,
-                        match &action {
-                            SubstituteAction::Direct => MemoAction::Direct(
-                                final_bind.expect("a direct verdict pushed its bind"),
-                                final_claimed,
-                            ),
-                            SubstituteAction::Cpu(bytes) => {
-                                MemoAction::Cpu(bytes.clone(), final_claimed)
-                            }
-                            SubstituteAction::Leave => MemoAction::Leave(final_claimed),
-                        },
-                    );
+                    let memo_action = match &action {
+                        SubstituteAction::Direct => MemoAction::Direct(
+                            final_bind.expect("a direct verdict pushed its bind"),
+                            final_claimed,
+                        ),
+                        SubstituteAction::Cpu(bytes) => {
+                            MemoAction::Cpu(bytes.clone(), final_claimed)
+                        }
+                        SubstituteAction::Leave => MemoAction::Leave(final_claimed),
+                    };
+                    self.memo.action.insert(action_key, memo_action.clone());
+                    self.memo.insert_spelling(spelling_key, memo_action);
                     if matches!(action, SubstituteAction::Cpu(_)) {
                         self.clone_needed = true;
                         self.direct.push(DirectBind {

@@ -120,6 +120,7 @@ fn bench_measured_chain_substitute() {
             })
             .collect();
         let mut retained = RetainedTargets::new();
+        reset_judged();
         let substitute_started = std::time::Instant::now();
         let mut kinds = [0u64; 3];
         let mut stats = ClaimedStats::default();
@@ -166,14 +167,21 @@ fn bench_measured_chain_substitute() {
                 }] += 1;
             }
         }
-        (substitute_started.elapsed(), stats, kinds)
+        (
+            substitute_started.elapsed(),
+            stats,
+            kinds,
+            judged_count(),
+        )
     };
     for _ in 0..5 {
         std::hint::black_box(run(&scenes));
     }
     let mut substitute_ms = Vec::new();
+    let mut judged = 0;
     for _ in 0..101 {
-        let (substitute, stats, kinds) = run(&scenes);
+        let (substitute, stats, kinds, judged_now) = run(&scenes);
+        judged = judged_now;
         assert_eq!(
             stats,
             ClaimedStats {
@@ -190,8 +198,9 @@ fn bench_measured_chain_substitute() {
         values[values.len() / 2]
     };
     eprintln!(
-        "bench measured chain: substitute median {:.3}ms",
+        "bench measured chain: substitute median {:.3}ms judged {}",
         median(&mut substitute_ms),
+        judged,
     );
 }
 
@@ -1385,6 +1394,134 @@ fn substitute_action_memo_excludes_self_window_verdict() {
         })
         .collect();
     assert_eq!(kinds, ["convert", "earlier", "earlier"]);
+}
+
+/// Distinct binding sets spelling one descriptor take
+/// the first set's verdict: the standing surfaces,
+/// writers and retained store do not change during a
+/// scan, so re-judging the spelling a set - claim
+/// shape, mixed plane, direct bind and conversion
+/// scans, tight-row walks included - decided nothing
+/// the first judgement had not. A repeat of one set
+/// still answers by identity, and the claimed ledger
+/// still counts every distinct claimed set.
+#[test]
+fn substitute_spelling_memo_answers_distinct_sets() {
+    const BASE: u32 = 0x8000_0000;
+    // One binding set spelling `addr` at `width`x`height`
+    // over the 720-wide guest pitch, as a fresh Arc.
+    let binding = |addr: u32, width: u32, height: u32, unwritten: bool| {
+        let mut bound = textured_draw(2, 0.0, 1.0);
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = addr;
+        tex.width = width;
+        tex.height = height;
+        tex.rgba = Texels::ready(vec![0; 16]);
+        tex.base_format = 0x9a;
+        tex.row_bytes = 720 * 4;
+        tex.guest_bytes_unwritten = unwritten;
+        tex.gamma = false;
+        bound
+    };
+    // Four sets spelling the standing surface whole
+    // (direct), three a window of it (converted), two
+    // an ordinary texture elsewhere (leave), and a
+    // repeat draw of the first set (identity).
+    let direct = binding(BASE, 720, 408, true);
+    let mut draws = vec![direct.clone()];
+    for _ in 0..3 {
+        draws.push(binding(BASE, 720, 408, true));
+    }
+    for _ in 0..3 {
+        draws.push(binding(BASE + (102 * 720 + 64) * 4, 360, 204, true));
+    }
+    for _ in 0..2 {
+        draws.push(binding(BASE + 0x40_0000, 256, 256, false));
+    }
+    draws.push(direct);
+    let mut scene = scene(draws);
+    scene.target = Some(RttTarget {
+        data_addr: BASE + 0x80_0000,
+        width: 720,
+        height: 408,
+        format: 0x4100_0000,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: 720,
+    });
+    let mut slot = LiveColour::new(TargetSurface {
+        addr: BASE,
+        width: 720,
+        height: 408,
+        stride_px: 720,
+        format: 0x4100_0000,
+        gamma: false,
+    });
+    slot.standing = true;
+    let mut gpu = null_colour(720, 408).reference(0x4100_0000);
+    gpu.kind = ColourKind::Float16;
+    slot.gpu = Some(gpu);
+    reset_judged();
+    let (_, direct, _, claimed) = substitute_rendered_with_specs(
+        &scene,
+        &mut [slot],
+        &mut RetainedTargets::new(),
+        &|_| panic!("direct, converted and leave verdicts must not materialise"),
+        &mut |_| true,
+        ConvertSupport {
+            shader: true,
+            float_shader: true,
+            byte: true,
+            byte_lane: true,
+            byte_word_snorm: true,
+            byte_word_float: true,
+            byte_float32: true,
+            byte_decode: false,
+            byte_decode_range: 0,
+            byte_encode: false,
+            byte_encode_raw: false,
+            raw_seed: false,
+            mip_unorm: true,
+            mip_srgb: true,
+            mip_half: true,
+        },
+        &[],
+        &[],
+        &|_| Ok(None),
+        &mut |_, _| None,
+        &mut |_| false,
+        &mut |_| false,
+        &mut SelfWindowSpecCache::default(),
+    )
+    .expect("spelling substitution");
+    assert_eq!(
+        judged_count(),
+        3,
+        "one full judgement a spelling: direct, converted, leave"
+    );
+    let kinds: Vec<&str> = direct
+        .iter()
+        .map(|held| match &held.bind {
+            SampleBind::Direct(_) => "direct",
+            SampleBind::Convert(_) => "convert",
+            SampleBind::Earlier => "earlier",
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "direct", "direct", "direct", "direct", "convert", "convert", "convert", "direct"
+        ]
+    );
+    assert_eq!(
+        claimed,
+        ClaimedStats {
+            claimed_bindings: 8,
+            distinct_claimed: 7,
+            ..Default::default()
+        }
+    );
 }
 
 /// The descriptor-row judgements walk rows a row at a
