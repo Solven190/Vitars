@@ -30,7 +30,7 @@ pub(super) fn descriptor_layout(
 /// the only sample-count spelling in the words, and it
 /// runs exactly where a destination reader's scene
 /// serves the read in place.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DestInput {
     None,
     Single,
@@ -77,15 +77,6 @@ pub(super) struct CachedSpirv {
 }
 
 impl CachedSpirv {
-    fn index_key(&self) -> (usize, bool, DestInput, bool) {
-        (
-            Arc::as_ptr(&self.linked) as usize,
-            self.depth_clamp,
-            self.dest,
-            self.fragment_elided,
-        )
-    }
-
     /// Destroy the shared module, where one was made. The
     /// caller idled the device or evicted the entry, so no
     /// pipeline creation names the module again.
@@ -119,24 +110,16 @@ impl GxmState {
         dest: DestInput,
         fragment_elided: bool,
     ) -> PlanResult<vk::ShaderModule> {
-        let index_key = (
-            Arc::as_ptr(linked) as usize,
-            depth_clamp,
-            dest,
-            fragment_elided,
-        );
-        if let Some(&index) = self.spirv_index.get(&index_key) {
-            let entry = &mut self.spirv_cache[index];
-            if Arc::ptr_eq(&entry.linked, linked)
+        if let Some(index) = self.spirv_cache.iter().position(|entry| {
+            Arc::ptr_eq(&entry.linked, linked)
                 && entry.depth_clamp == depth_clamp
                 && entry.dest == dest
                 && entry.fragment_elided == fragment_elided
-            {
-                self.cache_tick += 1;
-                entry.last_used = self.cache_tick;
-                self.pipe_stats.spirv_hits += 1;
-                return self.spirv_entry_module(device, index);
-            }
+        }) {
+            self.cache_tick += 1;
+            self.spirv_cache[index].last_used = self.cache_tick;
+            self.pipe_stats.spirv_hits += 1;
+            return self.spirv_entry_module(device, index);
         }
         // The clip fixup, spelled for Vulkan: the guest viewport depth
         // mapping, and clip Y negated against the positive-height
@@ -204,13 +187,8 @@ impl GxmState {
             for entry in self.spirv_cache.drain(..evict) {
                 entry.destroy_module(device);
             }
-            self.spirv_index.clear();
-            for (index, entry) in self.spirv_cache.iter().enumerate() {
-                self.spirv_index.insert(entry.index_key(), index);
-            }
         }
         self.cache_tick += 1;
-        let index = self.spirv_cache.len();
         self.spirv_cache.push(CachedSpirv {
             linked: linked.clone(),
             depth_clamp,
@@ -220,8 +198,7 @@ impl GxmState {
             module: vk::ShaderModule::null(),
             last_used: self.cache_tick,
         });
-        self.spirv_index.insert(index_key, index);
-        self.spirv_entry_module(device, index)
+        self.spirv_entry_module(device, self.spirv_cache.len() - 1)
     }
 
     /// The entry's module, creating it from the shared
@@ -516,21 +493,18 @@ impl GxmSceneRenderer {
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(&vertex_bindings)
                 .vertex_attribute_descriptions(&vertex_attributes);
+            // The gate refused an unknown primitive family
+            // before planning; the fallback keeps the old
+            // pipeline spelling for a key built past it.
             let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(
-                match key.primitive {
-                    // Lines, points and triangle edges rasterise
-                    // as the wgpu chain spells them; the builder
-                    // already expanded strips, fans and edges
-                    // into the index list.
-                    0x0400_0000 | 0x1400_0000 => vk::PrimitiveTopology::LINE_LIST,
-                    0x0800_0000 => vk::PrimitiveTopology::POINT_LIST,
-                    _ => vk::PrimitiveTopology::TRIANGLE_LIST,
-                });
+                primitive_topology(key.primitive)
+                    .unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST),
+            );
             // Viewport, scissor and stencil reference are per-draw.
             let viewport_state = vk::PipelineViewportStateCreateInfo::default()
                 .viewport_count(1)
                 .scissor_count(1);
-            let has_faces = !matches!(key.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000);
+            let has_faces = primitive_has_faces(key.primitive);
             let cull = if has_faces {
                 cull_flags(key.cull_mode).ok_or_else(|| refuse_err(IneligibleReason::BlendState))?
             } else {
@@ -538,15 +512,9 @@ impl GxmSceneRenderer {
             };
             let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
                 .depth_clamp_enable(key.depth_clamp)
-                .polygon_mode(vk::PolygonMode::FILL)
+                .polygon_mode(POLYGON_MODE)
                 .cull_mode(cull)
-                // Counter-clockwise front, as under wgpu: the clip
-                // fixup's Y flip already reverses winding before
-                // this positive-height viewport, so the guest cull
-                // mapping, the stencil faces and the shader's
-                // front_facing keep the measured wgpu sense; a
-                // clockwise front would flip them a second time.
-                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                .front_face(FRONT_FACE)
                 // Guest (factor, units) spelled as the wgpu path
                 // spells them: slope factor, constant factor.
                 .depth_bias_enable(
@@ -638,23 +606,12 @@ impl GxmSceneRenderer {
             } else {
                 match key.dest_blend {
                     Some(blend) => {
-                        let factor = |f: vitars_shader::module::BlendFactor| match f {
-                            vitars_shader::module::BlendFactor::Zero => vk::BlendFactor::ZERO,
-                            vitars_shader::module::BlendFactor::One => vk::BlendFactor::ONE,
-                            vitars_shader::module::BlendFactor::Src => vk::BlendFactor::SRC_COLOR,
-                            vitars_shader::module::BlendFactor::SrcAlpha => {
-                                vk::BlendFactor::SRC_ALPHA
-                            }
-                            vitars_shader::module::BlendFactor::OneMinusSrcAlpha => {
-                                vk::BlendFactor::ONE_MINUS_SRC_ALPHA
-                            }
-                        };
                         (
-                            factor(blend.color.src),
-                            factor(blend.color.dst),
+                            dest_blend_factor(blend.color.src),
+                            dest_blend_factor(blend.color.dst),
                             vk::BlendOp::ADD,
-                            factor(blend.alpha.src),
-                            factor(blend.alpha.dst),
+                            dest_blend_factor(blend.alpha.src),
+                            dest_blend_factor(blend.alpha.dst),
                             vk::BlendOp::ADD,
                         )
                 }

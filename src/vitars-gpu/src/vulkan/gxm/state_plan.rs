@@ -113,7 +113,7 @@ impl GxmSceneRenderer {
         dual_source: Option<bool>,
         draw_state: &mut DrawStateCache,
     ) -> PlanResult<PlannedDrawState> {
-        if !matches!(gxp.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000)
+        if primitive_has_faces(gxp.primitive)
             && cull_flags(effective_cull_mode(&draw.space, gxp.cull_mode)).is_none()
         {
             return refuse_detail(

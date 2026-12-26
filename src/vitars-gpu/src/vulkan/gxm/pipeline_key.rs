@@ -53,7 +53,7 @@ pub(super) struct PlanSpares {
     pub(super) window_blocks:
         vitars_platform::fasthash::FxHashMap<u64, Vec<WindowPlacement>>,
     pub(super) window_buckets: Vec<Vec<WindowPlacement>>,
-    pub(super) depth_blocks: vitars_platform::fasthash::FxHashMap<DepthBlockKey, u64>,
+    pub(super) depth_blocks: HashMap<DepthBlockKey, u64>,
     /// The scene depth-block memo list, returned
     /// cleared with the depth map.
     pub(super) depth_memo: Vec<(u64, [u32; 16], u64)>,
@@ -421,7 +421,7 @@ impl PipelineKey {
             // recovered dest blend overrides nothing.
             self.dest_blend = None;
         }
-        let has_faces = !matches!(self.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000);
+        let has_faces = primitive_has_faces(self.primitive);
         self.primitive = match self.primitive {
             0x0400_0000 | 0x1400_0000 => 0x0400_0000,
             0x0800_0000 => 0x0800_0000,

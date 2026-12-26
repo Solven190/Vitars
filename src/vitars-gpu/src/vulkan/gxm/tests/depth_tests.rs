@@ -1,4 +1,5 @@
 use super::*;
+use crate::vulkan::translate::{blend_factor, stencil_op};
 
 /// A guest multisampled target rasterises at its exact
 /// count and resolves: a diagonal edge blends where the

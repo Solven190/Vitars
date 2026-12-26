@@ -9,10 +9,7 @@ use super::*;
 /// primitive family or fragment store windows have no
 /// exact spelling here.
 pub(super) fn draw_gate(draw: &GxmDraw, gxp: &GxpRecompile) -> PlanResult<Option<()>> {
-    if !matches!(
-        gxp.primitive,
-        0x0000_0000 | 0x0400_0000 | 0x0800_0000 | 0x0C00_0000 | 0x1000_0000 | 0x1400_0000
-    ) {
+    if primitive_topology(gxp.primitive).is_none() {
         return refuse_detail(
             IneligibleReason::Primitive,
             format!("primitive {:#x}", gxp.primitive),

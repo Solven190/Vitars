@@ -165,10 +165,7 @@ pub(super) fn dry_run_refusals(
                 );
                 continue;
             };
-            if !matches!(
-                gxp.primitive,
-                0x0000_0000 | 0x0400_0000 | 0x0800_0000 | 0x0C00_0000 | 0x1000_0000 | 0x1400_0000
-            ) {
+            if primitive_topology(gxp.primitive).is_none() {
                 push(
                     IneligibleReason::Primitive,
                     format!("primitive {:#x}", gxp.primitive),
@@ -195,7 +192,7 @@ pub(super) fn dry_run_refusals(
                     format!("scene {index} draw {draw_index} {detail}"),
                 );
             }
-            if !matches!(gxp.primitive, 0x0400_0000 | 0x0800_0000 | 0x1400_0000)
+            if primitive_has_faces(gxp.primitive)
                 && cull_flags(effective_cull_mode(&draw.space, gxp.cull_mode)).is_none()
             {
                 push(

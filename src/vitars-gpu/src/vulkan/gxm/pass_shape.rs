@@ -21,12 +21,7 @@ pub(super) fn effective_index_count(draw: &GxmDraw) -> u32 {
 /// there is not this judgement's to guess.
 pub(super) fn whole_index_count(draw: &GxmDraw) -> Option<u32> {
     let gxp = draw.gxp.as_ref()?;
-    let multiple = match gxp.primitive {
-        0x0400_0000 | 0x1400_0000 => 2,
-        0x0800_0000 => 1,
-        0x0000_0000 | 0x0C00_0000 | 0x1000_0000 => 3,
-        _ => return None,
-    };
+    let multiple = primitive_index_multiple(gxp.primitive)?;
     Some(gxp.index_count - gxp.index_count % multiple)
 }
 

@@ -44,12 +44,11 @@ impl ColourKind {
         }
     }
     pub(super) fn format(self) -> vk::Format {
-        match self {
-            Self::Unorm8 => vk::Format::R8G8B8A8_UNORM,
-            Self::Srgb8 => vk::Format::R8G8B8A8_SRGB,
-            Self::Float16 => vk::Format::R16G16B16A16_SFLOAT,
-            Self::Raw64 => vk::Format::R32G32_UINT,
-        }
+        colour_format(
+            self == Self::Raw64,
+            self == Self::Float16,
+            self == Self::Srgb8,
+        )
     }
     pub(super) fn bytes_per_texel(self) -> usize {
         match self {

@@ -44,21 +44,10 @@ impl GxmSceneRenderer {
         if self.state.samplers.len() >= SAMPLER_CACHE_HARD_CAP {
             return refuse(IneligibleReason::ResourceLimit);
         }
-        let filter = |linear: bool| {
-            if linear {
-                vk::Filter::LINEAR
-            } else {
-                vk::Filter::NEAREST
-            }
-        };
         let info = vk::SamplerCreateInfo::default()
-            .mag_filter(filter(key.mag_linear))
-            .min_filter(filter(key.min_linear))
-            .mipmap_mode(if key.mip_linear {
-                vk::SamplerMipmapMode::LINEAR
-            } else {
-                vk::SamplerMipmapMode::NEAREST
-            })
+            .mag_filter(sampler_filter(key.mag_linear))
+            .min_filter(sampler_filter(key.min_linear))
+            .mipmap_mode(sampler_mipmap_mode(key.mip_linear))
             .address_mode_u(address_mode(key.addr_u).ok_or_else(|| {
                 note_refusal(
                     IneligibleReason::SamplerState,

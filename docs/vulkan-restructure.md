@@ -414,6 +414,10 @@ down before it passes against the fix or the new renderer.
 
 ## Next step
 
-Gate 2: identify and port the oracle tests, starting with the refusal
-families and the sampled-surface cases, and report the list before
-new renderer code begins.
+Gate 3, file by file beside the old renderer. `translate.rs` landed
+first: the pure GXM to Vulkan tables, called by the old renderer
+through its re-export so no spelling changed, with oracle tests
+pinning every arm including the refusal arms. Next files follow the
+target tree order of independence: `refusal.rs`, then `device.rs`
+and `frame.rs`, each behind the existing seam with the old renderer
+still the default.
