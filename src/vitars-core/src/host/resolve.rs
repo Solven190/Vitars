@@ -162,6 +162,11 @@ pub struct SettleStats {
     /// wait near it too means routing gained nothing.
     pub(super) geometry_worker_us: std::sync::atomic::AtomicU64,
     pub(super) geometry_present_wait_us: std::sync::atomic::AtomicU64,
+    /// Queued stamp/geometry jobs the present head proved
+    /// or read itself instead of waiting, and the time
+    /// that took: the head's parallel share of the settle.
+    pub(super) present_helped: std::sync::atomic::AtomicU64,
+    pub(super) present_help_us: std::sync::atomic::AtomicU64,
     /// Diagnostics: sync points that had to settle the
     /// geometry worker, and the guest thread's whole time
     /// in that settle - the A/B cost a sync-heavy title
@@ -203,6 +208,8 @@ pub struct SettleStatsSnapshot {
     pub geometry_backpressure: u64,
     pub geometry_worker_us: u64,
     pub geometry_present_wait_us: u64,
+    pub present_helped: u64,
+    pub present_help_us: u64,
     pub geometry_sync_waits: u64,
     pub geometry_sync_wait_us: u64,
     pub stamp_forced: u64,
@@ -237,6 +244,8 @@ impl SettleStats {
             geometry_backpressure: self.geometry_backpressure.load(Relaxed),
             geometry_worker_us: self.geometry_worker_us.load(Relaxed),
             geometry_present_wait_us: self.geometry_present_wait_us.load(Relaxed),
+            present_helped: self.present_helped.load(Relaxed),
+            present_help_us: self.present_help_us.load(Relaxed),
             geometry_sync_waits: self.geometry_sync_waits.load(Relaxed),
             geometry_sync_wait_us: self.geometry_sync_wait_us.load(Relaxed),
             stamp_forced: self.stamp_forced.load(Relaxed),
@@ -259,7 +268,7 @@ impl SettleStatsSnapshot {
             }
         };
         format!(
-            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) changed {:.1}/settle dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms geometry-sync-waits {} geometry-sync-wait {:.2}ms/wait compare-hits {:.1}/settle compare-declines {:.1}/settle stamp-forced {} compare {:.2}ms/settle compare-recorded {:.1}/settle compare-record-skipped {:.1}/settle compare-arm-pages {:.1}/settle | stamp hits {} misses {} backpressure {} failed {}",
+            "flip settle: {} settles {:.0} draws/settle stamp-outstanding {:.1}/settle wait {:.2}ms take {:.2}ms geometry {:.2}ms posted-apply {:.2}ms geo-apply {:.2}ms miss-builds {:.1}/settle proved {:.1}/settle (ladder {:.2}ms) rebuilt {:.1}/settle (build {:.2}ms) changed {:.1}/settle dedup {:.1}/settle ({:.2}ms) max {:.2}ms helped {:.1}/settle ({:.2}ms) left {:.1}/settle geometry-declines {} geometry-queued {} geometry-backpressure {} geometry-worker {:.2}ms geometry-present-wait {:.2}ms present-helped {} ({:.2}ms) geometry-sync-waits {} geometry-sync-wait {:.2}ms/wait compare-hits {:.1}/settle compare-declines {:.1}/settle stamp-forced {} compare {:.2}ms/settle compare-recorded {:.1}/settle compare-record-skipped {:.1}/settle compare-arm-pages {:.1}/settle | stamp hits {} misses {} backpressure {} failed {}",
             self.settles,
             if self.settles == 0 {
                 0.0
@@ -321,6 +330,8 @@ impl SettleStatsSnapshot {
             self.geometry_backpressure,
             per(self.geometry_worker_us),
             per(self.geometry_present_wait_us),
+            self.present_helped,
+            per(self.present_help_us),
             self.geometry_sync_waits,
             if self.geometry_sync_waits == 0 {
                 0.0
@@ -642,12 +653,6 @@ impl AsyncResolve {
         {
             slot = self.cv.wait(slot).unwrap_or_else(|e| e.into_inner());
         }
-    }
-
-    /// Charge one present head's wait for the geometry
-    /// worker - see [`SettleStats::geometry_worker_us`].
-    pub fn note_geometry_present_wait(&self, us: u64) {
-        SettleStats::note(&self.settle_stats.geometry_present_wait_us, us);
     }
 
     /// The stamp prover's counters so far.

@@ -111,6 +111,15 @@ impl VitaEnv {
         self.state.apply_posted_resolve(&ctx);
     }
 
+    /// See [`VitaState::settle_posted_geometry`]: the
+    /// present head's settle over lent guest memory.
+    pub fn settle_posted_geometry(&mut self, mem: &mut dyn GuestMemory, base: u32) {
+        let mut regs = [0u32; REG_COUNT];
+        let mut vfp = [0u32; VFP_ARG_COUNT];
+        let mut ctx = GuestCtx::new(&mut regs, &mut vfp, mem, base);
+        self.state.settle_posted_geometry(&mut ctx);
+    }
+
     /// The hand-off a presenting worker waits on (see [`AsyncResolve::wait_idle`]) before it
     /// applies the posted jobs.
     pub fn async_resolve_handle(&self) -> Arc<AsyncResolve> {

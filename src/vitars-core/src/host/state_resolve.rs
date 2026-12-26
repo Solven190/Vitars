@@ -510,12 +510,19 @@ impl VitaState {
     /// neither side takes the other's proof over a guest
     /// rewrite between them.
     pub fn apply_posted_resolve(&mut self, ctx: &GuestCtx) {
+        self.apply_posted_resolve_memo(ctx, &mut FinishMemo::default());
+    }
+
+    /// [`Self::apply_posted_resolve`] with the caller's
+    /// miss memo, so a settle applying in several batches
+    /// dedups a repeat miss across batches as one batch
+    /// would.
+    fn apply_posted_resolve_memo(&mut self, ctx: &GuestCtx, memo: &mut FinishMemo) {
         let ladder = self.scene.is_some() && self.posted_ladder_work();
         if ladder {
             snaps!(self).invalidate_scene_marks();
         }
-        let mut memo = FinishMemo::default();
-        self.apply_stamp_done(ctx, &mut memo);
+        self.apply_stamp_done(ctx, memo);
         let done = std::mem::take(
             &mut self
                 .async_resolve
@@ -533,10 +540,164 @@ impl VitaState {
                 compute_resolve_job(&mut snaps, ctx, &mut job);
                 job.failed = false;
             }
-            self.apply_resolve_job(ctx, job, &mut memo);
+            self.apply_resolve_job(ctx, job, memo);
         }
         if ladder {
             snaps!(self).invalidate_scene_marks();
+        }
+    }
+
+    /// The present head's settle: every geometry job
+    /// posted and applied, and every stamp job up to the
+    /// last queued geometry boundary posted and applied,
+    /// before the frame is taken - the boundary
+    /// [`AsyncResolve::wait_geometry_applied`] waits on,
+    /// without the idle wait. The head first applies
+    /// whatever has already posted, so a stamp miss's
+    /// ladder overlaps the geometry read still in flight
+    /// instead of queuing behind it; then, while a needed
+    /// job is still queued, it proves or reads that job
+    /// itself, in parallel with the workers, on the
+    /// workers' own terms (slot released before the
+    /// snapshot lock, compare over lent memory, a panic
+    /// posting tex-failed for the ladder). Only when
+    /// every needed job is already being proven or read
+    /// and nothing has posted does it wait, and then only
+    /// for the next posting. On the phone log this head
+    /// was 18.7-26.9ms serial with the guest stopped -
+    /// the flip settle the geometry worker moved, not
+    /// removed - while the stamp compare alone measured
+    /// 4.7ms a present on the prover and 10.5 compare
+    /// declines a present fell to this apply.
+    pub fn settle_posted_geometry(&mut self, ctx: &mut GuestCtx) {
+        let stamps = ctx.stamp_handle();
+        let stats = self.async_resolve.settle_stats.clone();
+        let mut memo = FinishMemo::default();
+        loop {
+            let started = std::time::Instant::now();
+            self.apply_posted_resolve_memo(ctx, &mut memo);
+            SettleStats::note(
+                &stats.posted_apply_us,
+                started.elapsed().as_micros() as u64,
+            );
+            enum Steal {
+                Stamp(StampJob),
+                Geometry(ResolveJob),
+                Wait,
+                Done,
+            }
+            let steal = {
+                let mut slot = self
+                    .async_resolve
+                    .slot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let upto = slot.geometry_upto;
+                let needed = slot.in_flight > 0
+                    || slot.stamp_queue.iter().any(|j| j.id <= upto)
+                    || slot.stamp_proving.iter().any(|id| *id <= upto);
+                if !needed {
+                    Steal::Done
+                } else if let Some(job) = stamps.as_ref().and_then(|_| {
+                    slot.stamp_queue
+                        .iter()
+                        .position(|j| j.id <= upto)
+                        .and_then(|at| slot.stamp_queue.remove(at))
+                }) {
+                    slot.stamp_proving.push(job.id);
+                    Steal::Stamp(job)
+                } else if let Some(job) = slot.geometry_queue.pop_front() {
+                    slot.geometry_proving
+                        .extend(job.scenes.iter().map(|rs| rs.id));
+                    Steal::Geometry(job)
+                } else {
+                    // Nothing posted, nothing queued: the
+                    // workers hold every needed job. Wait
+                    // for the next posting, counted as the
+                    // present wait it is.
+                    let started = std::time::Instant::now();
+                    let slot = self
+                        .async_resolve
+                        .cv
+                        .wait(slot)
+                        .unwrap_or_else(|e| e.into_inner());
+                    drop(slot);
+                    SettleStats::note(
+                        &stats.geometry_present_wait_us,
+                        started.elapsed().as_micros() as u64,
+                    );
+                    Steal::Wait
+                }
+            };
+            let started = std::time::Instant::now();
+            match steal {
+                Steal::Done => return,
+                Steal::Wait => continue,
+                Steal::Stamp(mut job) => {
+                    if self.capture.scenes.iter().any(|s| s.deferred_id == job.id) {
+                        let stamps = stamps.as_ref().expect("a steal needs the lent map");
+                        let snaps = self.texture_snapshots.clone();
+                        let base = ctx.base;
+                        let proven =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                prove_stamp_job(
+                                    &snaps,
+                                    stamps,
+                                    Some((&mut *ctx.mem, base)),
+                                    &mut job,
+                                    &self.async_resolve.stamp_stats,
+                                );
+                            }));
+                        if proven.is_err() {
+                            tracing::warn!(
+                                target: "vitars::gxm",
+                                deferred_id = job.id,
+                                frame = job.frame,
+                                "stamp proof panicked on the present head; posting it tex-failed for the settle"
+                            );
+                            job.failed = true;
+                            job.out.clear();
+                            StampStats::note(&self.async_resolve.stamp_stats.failed);
+                        }
+                    } else {
+                        job.failed = true;
+                        job.out.clear();
+                    }
+                    let mut slot = self
+                        .async_resolve
+                        .slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    slot.stamp_proving.retain(|id| *id != job.id);
+                    slot.stamp_done.push(job);
+                    slot.stamp_in_flight -= 1;
+                    self.async_resolve.cv.notify_all();
+                }
+                Steal::Geometry(job) => {
+                    let ids: Vec<u64> = job.scenes.iter().map(|rs| rs.id).collect();
+                    compute_geometry_flip_resolve_job(
+                        FlipResolveJob {
+                            job,
+                            post: self.async_resolve.clone(),
+                            snaps: self.texture_snapshots.clone(),
+                        },
+                        &mut *ctx.mem,
+                        ctx.base,
+                    );
+                    let mut slot = self
+                        .async_resolve
+                        .slot
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    slot.geometry_proving.retain(|id| !ids.contains(id));
+                    self.async_resolve.cv.notify_all();
+                }
+            }
+            SettleStats::note(&stats.present_helped, 1);
+            SettleStats::note(
+                &stats.present_help_us,
+                started.elapsed().as_micros() as u64,
+            );
         }
     }
 

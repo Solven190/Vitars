@@ -3928,6 +3928,109 @@ fn flip_queues_past_stamp_backpressure_instead_of_settling_inline() {
     stamp_worker.join().expect("stamp worker stops");
 }
 
+/// The present head applies what has posted instead of
+/// idling for the rest: a stamp miss already posted is
+/// finished through the ladder while the geometry job is
+/// still in flight, so the apply overlaps the geometry
+/// read instead of queuing behind it. And work still
+/// queued when the head arrives - no worker has picked
+/// it - is proved and read by the head itself, in
+/// parallel with the workers, instead of waited on.
+#[test]
+fn present_settle_applies_posted_stamp_while_geometry_in_flight() {
+    let _guard = attach_stamp_prover();
+    set_geometry_worker_attached(true);
+    let binding = stamp_binding();
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, _list) = state_with_kept_set(&mut mem, &binding);
+    end_scene_with_deferred_draw(&mut st, &binding);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_at_flip(&ctx);
+    }
+    // The stamp job posts tex-failed (its apply runs the
+    // ladder); the geometry job is computed but held in
+    // flight until the poster sees that ladder run.
+    let geometry_job = {
+        let mut slot = st.async_resolve.slot.lock().unwrap();
+        let mut stamp_job = slot.stamp_queue.pop_front().expect("stamp job queued");
+        stamp_job.failed = true;
+        stamp_job.out.clear();
+        slot.stamp_done.push(stamp_job);
+        slot.stamp_in_flight -= 1;
+        let mut job = slot
+            .geometry_queue
+            .pop_front()
+            .expect("the flip queued its geometry");
+        slot.geometry_proving
+            .extend(job.scenes.iter().map(|rs| rs.id));
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        assert!(compute_geometry_job_chunked(
+            &mut job,
+            &st.texture_snapshots,
+            &ctx,
+            16
+        ));
+        job
+    };
+    let post = st.async_resolve.clone();
+    let poster = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut saw_miss = false;
+        while std::time::Instant::now() < deadline {
+            if post.stamp_stats().applied >= 1 {
+                saw_miss = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut slot = post.slot.lock().unwrap();
+        slot.geometry_proving.clear();
+        slot.done.push(geometry_job);
+        slot.in_flight -= 1;
+        post.cv.notify_all();
+        saw_miss
+    });
+    {
+        let mut ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.settle_posted_geometry(&mut ctx);
+    }
+    assert!(
+        poster.join().expect("poster joins"),
+        "the posted stamp job applied before the geometry posted"
+    );
+    let scene = &st.capture.scenes[0];
+    assert_eq!(scene.deferred_id, 0);
+    assert!(!scene.draws[0].textures.is_empty());
+    assert_eq!(&*scene.draws[0].indices, &[0, 0, 1, 0, 2, 0]);
+
+    // Queued work no worker picked: the head steals and
+    // finishes it rather than waiting for a worker that
+    // is busy elsewhere.
+    let mut mem = stamped_mem_with_geometry();
+    let (mut st, list) = state_with_kept_set(&mut mem, &binding);
+    end_scene_with_deferred_draw(&mut st, &binding);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.resolve_at_flip(&ctx);
+    }
+    {
+        let mut ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        st.settle_posted_geometry(&mut ctx);
+    }
+    assert!(
+        st.async_resolve.settle_stats().present_helped >= 2,
+        "the head proved the queued stamp job and read the queued geometry"
+    );
+    let scene = &st.capture.scenes[0];
+    assert_eq!(scene.deferred_id, 0);
+    assert!(Arc::ptr_eq(&scene.draws[0].textures, &list));
+    assert_eq!(&*scene.draws[0].indices, &[0, 0, 1, 0, 2, 0]);
+    assert_eq!(scene.draws[0].vertices.len(), 12);
+}
+
 /// Flip bench, ignored, local synthetic: forty-eight
 /// scenes of ten deferred draws end past the thirty-two
 /// stamp cap, then the guest flips with both workers up.
@@ -4000,10 +4103,9 @@ fn flip_past_stamp_cap_bench() {
         }
         guest_total += started.elapsed();
         let started = std::time::Instant::now();
-        st.async_resolve.wait_geometry_applied();
         {
-            let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
-            st.apply_posted_resolve(&ctx);
+            let mut ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+            st.settle_posted_geometry(&mut ctx);
         }
         present_total += started.elapsed();
         let settle = st.async_resolve.settle_stats();
@@ -4014,7 +4116,7 @@ fn flip_past_stamp_cap_bench() {
         geo_worker.join().expect("geometry worker stops");
     }
     eprintln!(
-        "flip past stamp cap bench: 20 flips of 48x10 draws, guest flip {guest_total:?}, present wait+apply {present_total:?}, geometry-queued {queued}, geometry-declines {declines}"
+        "flip past stamp cap bench: 20 flips of 48x10 draws, guest flip {guest_total:?}, present settle {present_total:?}, geometry-queued {queued}, geometry-declines {declines}"
     );
 }
 

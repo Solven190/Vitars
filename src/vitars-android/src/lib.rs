@@ -1630,18 +1630,17 @@ fn take_frame(
 ) -> TakenFrame {
     let sched = sched.lock().unwrap_or_else(|e| e.into_inner());
     // A queued flip job must land before its frame is
-    // taken: wait for the geometry worker (and the stamp
-    // prover) and apply, guest stopped, before any scene
-    // leaves the capture. The overlap already happened -
-    // the guest recorded beside the read - so this wait
-    // is only for whatever the worker had not finished.
+    // taken, guest stopped, before any scene leaves the
+    // capture. The settle applies whatever has posted
+    // and proves or reads whatever is still queued
+    // itself, in parallel with the workers, instead of
+    // idling for the whole job and applying behind it:
+    // the flip queues geometry at the frame's end, so
+    // the guest recorded almost nothing beside the read
+    // and the old wait was the settle moved, not removed.
     if vitars_core::host_calls::geometry_worker_attached() {
-        let handle = sched.host().async_resolve_handle();
-        let wait_started = Instant::now();
-        handle.wait_geometry_applied();
-        handle.note_geometry_present_wait(wait_started.elapsed().as_micros() as u64);
         let (mut mem, base) = sched.resolver_memory();
-        sched.host().apply_posted_resolve(&mut mem, base);
+        sched.host().settle_posted_geometry(&mut mem, base);
     }
     let mut host = sched.host();
     let display = host.state.display_size();
