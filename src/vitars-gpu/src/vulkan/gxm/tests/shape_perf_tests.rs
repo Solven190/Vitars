@@ -939,6 +939,139 @@ fn overlay_span_scratch_fills_unzeroed_across_spans() {
     assert_eq!(scratch.len(), 720 * 4);
 }
 
+/// The filled decode and seed surfaces spell the texel
+/// decodes whole: the wide packed-float and S8 arms and
+/// the byte seam over exact guest rows against the
+/// texel spellings, a row set short of the descriptor
+/// reading its missing texels as zero as the zeroed
+/// buffer spelled them, and both seed arms - a float
+/// target and a wide descriptor over a byte attachment
+/// - against their texel decodes of the encoded guest
+/// rows. Exact rows agreeing proves no uninitialised
+/// byte survives the filled buffer.
+#[test]
+fn filled_decode_and_seed_rows_write_every_byte() {
+    use super::guest_row_decode::decode_guest_rows;
+    use super::overlay_seed::overlay_seed_bytes;
+    use super::texture::texel_decode::{decode_rgba8, decode_texel};
+    let (width, height) = (37u32, 3u32);
+    let texels = width as usize * height as usize;
+    let guest: Vec<u8> = (0..texels * 4)
+        .map(|at| (at as u8).wrapping_mul(37).wrapping_add(11))
+        .collect();
+    for base_format in [0x9au32, 0x0d] {
+        for sel in [0u32, 1] {
+            let (mut tex, _, _) = overlay_window_shape(0, 0, width, height);
+            tex.base_format = base_format;
+            tex.swizzle = sel << 12;
+            tex.row_bytes = width * 4;
+            let mut want = vec![0u8; texels * 8];
+            for (word, dst) in guest
+                .chunks_exact(4)
+                .zip(want.chunks_exact_mut(8))
+            {
+                for (lane, at) in decode_wide_descriptor_texel(base_format, sel, word)
+                    .iter()
+                    .zip(dst.chunks_exact_mut(2))
+                {
+                    at.copy_from_slice(&lane.to_le_bytes());
+                }
+            }
+            assert_eq!(
+                decode_guest_rows(&tex, guest.clone(), 4).expect("wide rows decode"),
+                want,
+                "wide decode base {base_format:#x} sel {sel}"
+            );
+            let short = texels / 2;
+            let rows = decode_guest_rows(&tex, guest[..short * 4].to_vec(), 4)
+                .expect("short wide rows decode");
+            assert_eq!(rows[..short * 8], want[..short * 8], "short wide head");
+            assert!(
+                rows[short * 8..].iter().all(|byte| *byte == 0),
+                "short wide tail zero base {base_format:#x} sel {sel}"
+            );
+        }
+    }
+    // The byte seam under a permuting selector.
+    let (mut tex, _, _) = overlay_window_shape(0, 0, width, height);
+    tex.base_format = 0x0c;
+    tex.swizzle = 1 << 12;
+    tex.row_bytes = width * 4;
+    let mut want = vec![0u8; texels * 4];
+    for (word, dst) in guest
+        .chunks_exact(4)
+        .zip(want.chunks_exact_mut(4))
+    {
+        decode_texel(0x0c, 1, tex.texel, word, dst);
+    }
+    assert_eq!(
+        decode_guest_rows(&tex, guest.clone(), 4).expect("seam rows decode"),
+        want,
+        "seam decode"
+    );
+    let short = texels / 2;
+    let rows = decode_guest_rows(&tex, guest[..short * 4].to_vec(), 4)
+        .expect("short seam rows decode");
+    assert_eq!(rows[..short * 4], want[..short * 4], "short seam head");
+    assert!(
+        rows[short * 4..].iter().all(|byte| *byte == 0),
+        "short seam tail zero"
+    );
+    // Both seed arms over one standing surface each.
+    let target = |format: u32| RttTarget {
+        data_addr: 0x8000_0000,
+        width,
+        height,
+        format,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: width,
+    };
+    let surface = |format: u32| TargetSurface {
+        addr: 0x8000_0000,
+        width,
+        height,
+        stride_px: width,
+        format,
+        gamma: false,
+    };
+    let readback: Vec<u8> = (0..texels * 8)
+        .map(|at| ((at / 2) % 251) as u8)
+        .collect();
+    let seed = overlay_seed_bytes(&target(0x4100_0000), &[(surface(0x4100_0000), &readback)])
+        .expect("float seed exact");
+    let rows = encode_guest_rows(ColourKind::Float16, 0x4100_0000, width, height, &readback)
+        .expect("float rows encode");
+    let mut want = vec![0u8; texels * 8];
+    for (word, dst) in rows
+        .chunks_exact(4)
+        .zip(want.chunks_exact_mut(8))
+    {
+        let lanes = decode_float_texel(0x9a, 0, word).expect("packed float texel");
+        for (lane, at) in lanes.iter().zip(dst.chunks_exact_mut(2)) {
+            at.copy_from_slice(&lane.to_le_bytes());
+        }
+    }
+    fix_alpha_not_stored(0x4100_0000, &mut want);
+    assert_eq!(seed, want, "float seed");
+    let readback: Vec<u8> = (0..texels * 4)
+        .map(|at| (at as u8).wrapping_mul(37).wrapping_add(11))
+        .collect();
+    let seed = overlay_seed_bytes(&target(0xE080_0000), &[(surface(0xE080_0000), &readback)])
+        .expect("wide byte seed exact");
+    let rows = encode_guest_rows(ColourKind::Unorm8, 0xE080_0000, width, height, &readback)
+        .expect("wide byte rows encode");
+    let mut want = vec![0u8; texels * 4];
+    for (word, dst) in rows
+        .chunks_exact(4)
+        .zip(want.chunks_exact_mut(4))
+    {
+        dst.copy_from_slice(&decode_rgba8(0x0d, 0, word));
+    }
+    assert_eq!(seed, want, "wide byte seed");
+}
+
 /// The whole-surface reconstruction split at its two
 /// passes: the float surface's encode to guest rows and
 /// the descriptor's decode of those rows, the measured
