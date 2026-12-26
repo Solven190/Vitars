@@ -4181,7 +4181,16 @@ impl TextureSnapshots {
         // dependency that declines (written, renumbered, evicted)
         // falls through to that ladder, which decides as before;
         // stamps refreshed on the way stay refreshed either way.
-        let mut stamp_proven = true;
+        // The clean prefix before the decline stands on its proof
+        // in the ladder too: the proof scanned every page of it
+        // with the landing accounting either side and certified
+        // the very buffer the list holds, so the per-binding
+        // ladder rescanning it - and the recapture re-reading
+        // the stamp map over the stamp just recorded, which for
+        // an evicted range could only regress it - answered
+        // nothing the proof had not. Only the declined
+        // dependency and those after it take the ladder.
+        let mut clean_prefix = 0;
         for dep in deps.iter_mut() {
             match self.prove_inputs_clean(
                 ctx,
@@ -4191,17 +4200,17 @@ impl TextureSnapshots {
                 &dep.pixels,
                 dep.palette.as_mut(),
             ) {
-                Some(stamp) => dep.stamp = Some(stamp),
-                None => {
-                    stamp_proven = false;
-                    break;
+                Some(stamp) => {
+                    dep.stamp = Some(stamp);
+                    clean_prefix += 1;
                 }
+                None => break,
             }
         }
-        let mut proven = stamp_proven;
-        if !stamp_proven {
+        let mut proven = clean_prefix == deps.len();
+        if !proven {
             proven = true;
-            for dep in deps.iter() {
+            for dep in deps[clean_prefix..].iter() {
                 // The pointer compare against the SET's own buffer is what makes this exact
                 // even when the per-binding entry was independently rebuilt this scene: a
                 // "valid" decode holding DIFFERENT bytes than this list must kill the list.
@@ -4214,7 +4223,7 @@ impl TextureSnapshots {
                 // Recapture the stamps the ladder just re-established,
                 // so the next scene can take the stamp proof - the
                 // colour table's beside the indices'.
-                for dep in deps.iter_mut() {
+                for dep in deps[clean_prefix..].iter_mut() {
                     dep.stamp = self.proof_stamp(dep.snap);
                     dep.used_frame = self.frame_seq;
                     if let Some(p) = &mut dep.palette {

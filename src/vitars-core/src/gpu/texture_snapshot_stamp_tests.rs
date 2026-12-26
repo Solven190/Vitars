@@ -6613,6 +6613,98 @@ fn compare_does_not_rescan_a_dep_the_proof_proved_clean() {
     assert_eq!(stats.snapshot().hits, SETS as u64);
 }
 
+/// A dependency the guest ladder's stamp proof proved clean
+/// is not proved again by the ladder the set's other
+/// dependency fell to: the proof already scanned every page
+/// of it with the landing accounting either side, and the
+/// per-binding ladder rescanned them all to answer the same
+/// clean verdict, then the recapture read the stamp map
+/// again over the stamp the proof had just recorded. The
+/// clean prefix stands on its proof - the list holds the
+/// very buffer that proof certified - and only the declined
+/// dependency and those after it take the ladder. A changed
+/// store into the clean dependency still kills the set, so
+/// standing on the proof masks nothing.
+#[test]
+fn the_guest_ladder_does_not_reprove_its_clean_prefix() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(56 * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let sets = kept_sets_clean_then_own(&mut mem, &mut snaps, &mut regs, &mut vfp, 1, 32 * PAGE);
+    let (bindings, list) = &sets[0];
+    let key = fold_set_key(9, bindings);
+    // The second dependency written identically: the clean
+    // first dependency proves, the set declines dirty on the
+    // second, and the guest ladder decides it.
+    mem.guest_store(bindings[1].addr as usize, 4);
+    snaps.begin_scene();
+    c.activity_reads.set(0);
+    c.runs_scans.set(0);
+    let got = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        snaps.set_validated(&ctx, key, 9, bindings)
+    }
+    .expect("the ladder proves the dirty-but-identical set");
+    assert!(Arc::ptr_eq(&got, list));
+    assert_eq!(
+        c.activity_reads.get(),
+        8,
+        "the clean prefix is proved once, not once a pass"
+    );
+    assert_eq!(c.runs_scans.get(), 1, "only the dirty dependency names its runs");
+    // A changed store into the clean dependency still kills
+    // the set on the next scene.
+    mem.guest_store(bindings[0].addr as usize, 9);
+    snaps.begin_scene();
+    let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+    assert!(
+        snaps.set_validated(&ctx, key, 9, bindings).is_none(),
+        "changed bytes in the clean prefix kill the set"
+    );
+}
+
+/// Guest-ladder bench, ignored, local synthetic: fifty
+/// scenes of thirty-two sets, a clean 128 KiB dependency
+/// beside a page re-dirtied identically every scene, each
+/// set decided by the guest ladder. Counts printed, not
+/// asserted, so the same bench runs before and after the
+/// clean-prefix change; times are this host's, not a
+/// phone's.
+#[test]
+#[ignore]
+fn guest_ladder_clean_prefix_bench() {
+    const SETS: usize = 32;
+    const SCENES: usize = 50;
+    let c = Counters::default();
+    let mut mem = StampedMemory::new((16 + SETS * 40) * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let sets = kept_sets_clean_then_own(&mut mem, &mut snaps, &mut regs, &mut vfp, SETS, 32 * PAGE);
+    c.activity_reads.set(0);
+    c.runs_scans.set(0);
+    let started = std::time::Instant::now();
+    for _ in 0..SCENES {
+        for (bindings, _) in &sets {
+            mem.guest_store(bindings[1].addr as usize, 4);
+        }
+        snaps.begin_scene();
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        for (bindings, list) in &sets {
+            let got = snaps
+                .set_validated(&ctx, fold_set_key(9, bindings), 9, bindings)
+                .expect("the ladder proves every set");
+            assert!(Arc::ptr_eq(&got, list));
+        }
+    }
+    eprintln!(
+        "guest ladder clean prefix bench (local synthetic): {SCENES} scenes of {SETS} sets, clean 128 KiB dep beside a dirty page, ladder {:?}, activity reads {}, runs scans {}",
+        started.elapsed(),
+        c.activity_reads.get(),
+        c.runs_scans.get()
+    );
+}
+
 /// An equal dependency beside a changed one records the
 /// stamp its compare earned even though the set declines:
 /// the compare proved its dirty run identical, armed before
