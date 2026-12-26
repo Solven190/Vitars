@@ -1386,7 +1386,7 @@ pub(super) fn prove_stamp_job(
 /// One compare outcome a job's dedup remembers, verified
 /// against the exact bindings before a repeat set takes it.
 enum CompareOutcome {
-    Hit(Arc<[crate::capture::BoundTexture]>, u32),
+    Hit(Arc<[crate::capture::BoundTexture]>, Arc<[u8]>),
     /// Bytes differ: the changed snapshot range.
     Changed(Arc<[(u32, usize)]>),
     Declined,
@@ -1540,9 +1540,9 @@ fn compare_convert(
         .map(|(_, outcome)| outcome)
     {
         return match outcome {
-            CompareOutcome::Hit(list, null_drops) => {
-                for _ in 0..*null_drops {
-                    note_texture_drop(0);
+            CompareOutcome::Hit(list, drop_codes) => {
+                for &code in &**drop_codes {
+                    note_texture_drop(code as usize);
                 }
                 StampStats::note(&stats.compare_dedup);
                 TexSet::Hit(list.clone())
@@ -1586,18 +1586,18 @@ fn compare_convert(
         let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
         crate::perf::snaps_taken(crate::site!());
         s.set_compare_verify(key, tag, &binds, &plan, recordable)
-            .map(|(list, recorded)| Ok((list, plan.null_drops, recorded)))
+            .map(|(list, recorded)| Ok((list, plan.drop_codes.clone(), recorded)))
     });
     StampStats::note_by(&stats.compare_us, started.elapsed().as_micros() as u64);
     match proven {
-        Some(Ok((list, null_drops, recorded))) => {
+        Some(Ok((list, drop_codes, recorded))) => {
             StampStats::note(&stats.compare_hits);
             StampStats::note(if recorded {
                 &stats.compare_recorded
             } else {
                 &stats.compare_record_skipped
             });
-            remember(dedup, CompareOutcome::Hit(list.clone(), null_drops));
+            remember(dedup, CompareOutcome::Hit(list.clone(), drop_codes));
             TexSet::Hit(list)
         }
         Some(Err(changed)) => {

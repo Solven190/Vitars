@@ -2067,7 +2067,6 @@ fn a_clean_stamp_reproves_a_kept_set_without_rearming() {
             DecodedEntry {
                 res: Ok(tex.clone()),
                 snap: Some((addr, len)),
-                degraded: false,
                 valid_scene: snaps.scene_seq,
                 stamp: snaps.proof_stamp((addr, len)),
                 used_frame: snaps.frame_seq,
@@ -2205,7 +2204,6 @@ fn a_lent_stamp_map_proves_a_kept_set_and_declines_without_dropping_it() {
             DecodedEntry {
                 res: Ok(tex.clone()),
                 snap: Some((addr, len)),
-                degraded: false,
                 valid_scene: snaps.scene_seq,
                 stamp: snaps.proof_stamp((addr, len)),
                 used_frame: snaps.frame_seq,
@@ -2323,7 +2321,6 @@ fn kept_set(
         DecodedEntry {
             res: Ok(tex.clone()),
             snap: Some((addr, len)),
-            degraded: false,
             valid_scene: snaps.scene_seq,
             stamp: snaps.proof_stamp((addr, len)),
             used_frame: snaps.frame_seq,
@@ -2442,6 +2439,199 @@ fn stamp_only_collision_and_per_scene_entries_decline_kept() {
         "the ladder drops a per-scene entry"
     );
     assert!(!snaps.snapshot_sets.contains_key(&42));
+}
+
+/// A set carrying a dropped unit and a degraded (level-0
+/// only) unit still proves across scenes: the dropped unit's
+/// verdict is a function of its binding and the recorded
+/// format (a format change clears every set), and the
+/// degraded unit's level-0 range proves like any other dep.
+/// Before this, either unit poisoned the whole set to
+/// per-scene (`deps: None`): every scene declined
+/// deps-none on the prover and rebuilt the set on the
+/// present head's apply ladder - 8.2 such declines a
+/// present on the phone log, the largest compare-decline
+/// family. The drop is re-noted on each proof, on the
+/// null-handle cadence.
+#[test]
+fn a_set_with_dropped_and_degraded_units_proves_across_scenes() {
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c);
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let len = 2 * PAGE;
+    let good_addr = 8 * PAGE as u32;
+    let degraded_addr = 16 * PAGE as u32;
+    mem.bytes[good_addr as usize..good_addr as usize + len].fill(3);
+    mem.bytes[degraded_addr as usize..degraded_addr as usize + len].fill(5);
+    let (good, good_list) =
+        kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, 0, good_addr, len, 1, 9);
+    let dropped = TextureBinding {
+        unit: 1,
+        addr: 12 * PAGE as u32,
+        words: [0x2222_3333, 0x4444_5555, 0, 0],
+        from_precomputed: false,
+    };
+    snaps.decoded.insert(
+        (dropped.addr, dropped.words),
+        DecodedEntry {
+            res: Err(5),
+            snap: None,
+            valid_scene: snaps.scene_seq,
+            stamp: None,
+            used_frame: snaps.frame_seq,
+            palette: None,
+        },
+    );
+    let degraded = TextureBinding {
+        unit: 2,
+        addr: degraded_addr,
+        words: [0x3333_4444, 0x5555_6666, 0, 0],
+        from_precomputed: false,
+    };
+    let degraded_tex = {
+        let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+        let pixels = snaps.get_or_read(&ctx, degraded_addr, len);
+        let mut tex = good_list[0].clone();
+        tex.unit = 2;
+        tex.data_addr = degraded_addr;
+        tex.pixels = pixels;
+        tex
+    };
+    snaps.decoded.insert(
+        (degraded.addr, degraded.words),
+        DecodedEntry {
+            res: Ok(degraded_tex.clone()),
+            snap: Some((degraded_addr, len)),
+            valid_scene: snaps.scene_seq,
+            stamp: snaps.proof_stamp((degraded_addr, len)),
+            used_frame: snaps.frame_seq,
+            palette: None,
+        },
+    );
+    let bindings = [good, dropped, degraded];
+    let list: Arc<[crate::capture::BoundTexture]> =
+        vec![good_list[0].clone(), degraded_tex].into();
+    let key = fold_set_key(9, &bindings);
+    snaps.set_insert(key, 9, &bindings, list.clone());
+    let lent = mem.lent();
+    let drops_before = TEXTURE_DROPS[5].load(Ordering::Relaxed);
+    // Clean stamps prove the whole set on the prover.
+    snaps.begin_scene();
+    let got = snaps
+        .set_validated_stamp_only(&lent, 0, key, 9, &bindings)
+        .expect("dropped and degraded units do not poison the set");
+    assert!(Arc::ptr_eq(&got, &list));
+    assert!(
+        TEXTURE_DROPS[5].load(Ordering::Relaxed) > drops_before,
+        "the dropped unit is re-noted on the proof"
+    );
+    // Written identically, the compare proves it instead of
+    // declining deps-none to the apply ladder.
+    mem.guest_store(good_addr as usize, 3);
+    mem.guest_store(degraded_addr as usize, 5);
+    snaps.begin_scene();
+    let snaps = Arc::new(Mutex::new(snaps));
+    let mut span = vec![0u8; 16 * 24];
+    for binding in &bindings {
+        let at = binding.unit as usize * 24;
+        span[at..at + 4].copy_from_slice(&binding.addr.to_le_bytes());
+        for (i, w) in binding.words.iter().enumerate() {
+            span[at + 4 + i * 4..at + 8 + i * 4].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+    let mut job = StampJob::for_test(
+        1,
+        vec![Some(Box::new(DeferredTextures {
+            span: Some(span.into_boxed_slice()),
+            fheader: 9,
+            want: 0,
+            albedo: None,
+            vert: None,
+        }))],
+    );
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    match job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag) {
+        Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, &list)),
+        _ => panic!("the compare must prove a dropped/degraded set"),
+    }
+    let s = stats.snapshot();
+    assert_eq!(
+        (s.compare_hits, s.compare_declines, s.decline_deps_none),
+        (1, 0, 0)
+    );
+}
+
+/// Dropped-unit set bench, ignored, local synthetic:
+/// thirty-two sets a scene, each one good 128 KiB dep plus
+/// a dropped unit, proved over fifty scenes. Old arm:
+/// every proof declines deps-none and the set rebuilds on
+/// the apply ladder. New arm: stamp hits. Counts are
+/// printed, not asserted, so the same bench runs on both
+/// arms; times are this host's, not a phone's.
+#[test]
+#[ignore]
+fn dropped_unit_set_bench() {
+    const SETS: usize = 32;
+    const LEN: usize = 32 * PAGE;
+    const SCENES: usize = 50;
+    let mut mem = StampedMemory::new(1600 * PAGE, Counters::default());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let mut sets = Vec::new();
+    for i in 0..SETS {
+        let addr = ((8 + i * 40) * PAGE) as u32;
+        mem.bytes[addr as usize..addr as usize + LEN].fill(3);
+        let (good, list) =
+            kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, LEN, 1, 9);
+        let dropped = TextureBinding {
+            unit: 1,
+            addr: addr + (36 * PAGE) as u32,
+            words: [0x2222_3333, 0x4444_5555, 0, 0],
+            from_precomputed: false,
+        };
+        snaps.decoded.insert(
+            (dropped.addr, dropped.words),
+            DecodedEntry {
+                res: Err(5),
+                snap: None,
+                valid_scene: snaps.scene_seq,
+                stamp: None,
+                used_frame: snaps.frame_seq,
+                palette: None,
+            },
+        );
+        let bindings = [good, dropped];
+        let key = fold_set_key(9, &bindings);
+        snaps.set_insert(key, 9, &bindings, list);
+        sets.push((key, bindings));
+    }
+    let lent = mem.lent();
+    let mut hits = 0usize;
+    let started = std::time::Instant::now();
+    for _ in 0..SCENES {
+        snaps.begin_scene();
+        for (key, bindings) in &sets {
+            if snaps
+                .set_validated_stamp_only(&lent, 0, *key, 9, bindings)
+                .is_some()
+            {
+                hits += 1;
+            }
+        }
+    }
+    eprintln!(
+        "dropped-unit set bench (local synthetic): {SCENES} scenes of {SETS} sets in {:?}, stamp hits {hits}/{}",
+        started.elapsed(),
+        SETS * SCENES
+    );
 }
 
 /// The lent map proves at a non-zero region base: offsets are
@@ -2753,7 +2943,6 @@ fn three_hundred_sets_prove_across_a_forced_rebase() {
                 DecodedEntry {
                     res: Ok(tex.clone()),
                     snap: Some((addr, len)),
-                    degraded: false,
                     valid_scene: snaps.scene_seq,
                     stamp: snaps.proof_stamp((addr, len)),
                     used_frame: snaps.frame_seq,
@@ -5341,7 +5530,6 @@ fn compare_proves_a_paletted_set_over_both_ranges() {
             DecodedEntry {
                 res: Ok(tex.clone()),
                 snap: Some((addr, len)),
-                degraded: false,
                 valid_scene: snaps.scene_seq,
                 stamp: snaps.proof_stamp((addr, len)),
                 used_frame: snaps.frame_seq,

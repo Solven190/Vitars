@@ -142,7 +142,7 @@ pub(super) struct CompareRange {
 /// lock and checked with it released.
 pub(super) struct ComparePlan {
     pub(super) list: Arc<[crate::capture::BoundTexture]>,
-    pub(super) null_drops: u32,
+    pub(super) drop_codes: Arc<[u8]>,
     pub(super) ranges: Vec<CompareRange>,
     pub(super) dep_keys: Vec<(u32, [u32; 4])>,
     pub(super) generation: u64,
@@ -3183,14 +3183,14 @@ impl TextureSnapshots {
             // and sweeping by scene alone deleted every such set
             // once a frame, turning the next frame's proofs into
             // no-entry misses and guest rebuilds. Per-scene sets
-            // and degraded decodes keep the scene cadence.
+            // and per-scene sets keep the scene cadence.
             let recent = self.frame_seq.saturating_sub(1);
             let sets_before = self.snapshot_sets.len();
             self.snapshot_sets.retain(|_, e| {
                 e.valid_scene == scene || (e.deps.is_some() && e.proven_frame >= recent)
             });
             self.decoded.retain(|_, e| {
-                e.valid_scene == scene || (!e.degraded && e.used_frame >= recent)
+                e.valid_scene == scene || e.used_frame >= recent
             });
             use std::sync::atomic::Ordering::Relaxed;
             MEMO_SWEEPS.fetch_add(1, Relaxed);
@@ -3790,7 +3790,7 @@ impl TextureSnapshots {
         // answer ("proven earlier in this scene") paid two hashes and a refcount pair it had no
         // use for. It is called once per dependency of every set re-proven in a scene, which is
         // ~1,150 times a frame on a race.
-        let (snap, degraded, stamp, mut used_frame, mut palette) = match self.decoded.get(&key) {
+        let (snap, stamp, mut used_frame, mut palette) = match self.decoded.get(&key) {
             None => return None,
             Some(e)
                 if e.valid_scene == self.scene_seq
@@ -3799,7 +3799,7 @@ impl TextureSnapshots {
             {
                 return Some(e.res.clone());
             }
-            Some(e) => (e.snap, e.degraded, e.stamp, e.used_frame, e.palette.clone()),
+            Some(e) => (e.snap, e.stamp, e.used_frame, e.palette.clone()),
         };
         // Clean stamps answer alone - see `prove_inputs_clean`. A paletted
         // decode proves its index range and its colour table, the two
@@ -3814,8 +3814,7 @@ impl TextureSnapshots {
                 || palette
                     .as_ref()
                     .is_some_and(|p| self.compare_changed.contains(&p.snap)));
-        if !degraded
-            && !noted_changed
+        if !noted_changed
             && let Some(snap) = snap
             && let Some(held) = &held_pixels
             && let Some(stamp) = self.prove_inputs_clean(
@@ -3835,10 +3834,11 @@ impl TextureSnapshots {
             return Some(e.res.clone());
         }
         let pixels = held_pixels;
-        // A dropped or degraded decode is re-attempted each new scene, exactly as it was
-        // when this memo died with its scene: a texture that becomes readable is picked up
-        // at the next scene, not never.
-        let Some(held) = pixels.filter(|_| !degraded) else {
+        // A dropped decode is re-attempted each new scene at this per-binding level;
+        // a kept SET carrying one proves from its other deps and re-notes the drop
+        // (see [`SetEntry::drop_codes`]), so this retry is only for a binding reached
+        // outside a proven set.
+        let Some(held) = pixels else {
             self.decoded.remove(&key);
             return None;
         };
@@ -3915,13 +3915,13 @@ impl TextureSnapshots {
         // not a state anything can observe: the guest cannot run inside a host call, and every
         // exit below either restores it or removes the entry outright.
         let Some(mut deps) = self.snapshot_sets.get_mut(&key).and_then(|e| e.deps.take()) else {
-            // Built with a dropped or degraded unit: it dies with its scene, so the drop is
-            // counted - and the read retried - exactly as often as before.
+            // A unit's decode was already evicted when this set was built, so nothing
+            // recorded what it answered: the set dies with its scene.
             self.snapshot_sets.remove(&key);
             return None;
         };
         let e = self.snapshot_sets.get(&key)?;
-        let (list, null_drops) = (e.list.clone(), e.null_drops);
+        let (list, drop_codes) = (e.list.clone(), e.drop_codes.clone());
         // Clean stamps on every dependency answer alone, without the
         // per-binding ladder below - see `prove_inputs_clean`. A
         // dependency that declines (written, renumbered, evicted)
@@ -3974,10 +3974,10 @@ impl TextureSnapshots {
             self.snapshot_sets.remove(&key);
             return None;
         }
-        // The null-handle units' per-build drop notes, re-issued so keeping the set does
+        // The dropped units' per-build notes, re-issued so keeping the set does
         // not quiet the counter that reports them.
-        for _ in 0..null_drops {
-            note_texture_drop(0);
+        for &code in &*drop_codes {
+            note_texture_drop(code as usize);
         }
         // `get_or_read` inside the loop can clear this whole map (its insert enforces the
         // snapshot budget), so the entry may be gone - in which case there is nothing to
@@ -4074,11 +4074,11 @@ impl TextureSnapshots {
         let Some(mut deps) = self.snapshot_sets.get_mut(&key).and_then(|e| e.deps.take()) else {
             return StampSetOutcome::Miss(StampDecline::DepsNone);
         };
-        let (list, null_drops) = {
+        let (list, drop_codes) = {
             let Some(e) = self.snapshot_sets.get(&key) else {
                 return StampSetOutcome::Miss(StampDecline::NoEntry);
             };
-            (e.list.clone(), e.null_drops)
+            (e.list.clone(), e.drop_codes.clone())
         };
         let mut outcome = StampSetOutcome::Hit(list);
         // A panic inside the scan (the stamp worker's tex-failed
@@ -4129,8 +4129,8 @@ impl TextureSnapshots {
             std::panic::resume_unwind(payload);
         }
         if matches!(outcome, StampSetOutcome::Hit(_)) {
-            for _ in 0..null_drops {
-                note_texture_drop(0);
+            for &code in &*drop_codes {
+                note_texture_drop(code as usize);
             }
         }
         outcome
@@ -4165,7 +4165,7 @@ impl TextureSnapshots {
         // plan names, with its recorded stamps translated
         // against that generation.
         let shape = self.compare_shape(key, tag, bindings)?;
-        let (list, null_drops, ranges, dep_keys) = if self.scene_stamp == 0 {
+        let (list, drop_codes, ranges, dep_keys) = if self.scene_stamp == 0 {
             self.arm_scene_stamp_map(map, base);
             self.compare_shape(key, tag, bindings)?
         } else {
@@ -4173,7 +4173,7 @@ impl TextureSnapshots {
         };
         Some(ComparePlan {
             list,
-            null_drops,
+            drop_codes,
             ranges,
             dep_keys,
             generation: self.stamp_generation,
@@ -4358,8 +4358,8 @@ impl TextureSnapshots {
         if let Some(e) = self.snapshot_sets.get_mut(&key) {
             e.proven_frame = self.frame_seq;
         }
-        for _ in 0..plan.null_drops {
-            note_texture_drop(0);
+        for &code in &*plan.drop_codes {
+            note_texture_drop(code as usize);
         }
         Some((list, recorded_stamp))
     }
@@ -4377,7 +4377,7 @@ impl TextureSnapshots {
         bindings: &[TextureBinding],
     ) -> Option<(
         Arc<[crate::capture::BoundTexture]>,
-        u32,
+        Arc<[u8]>,
         Vec<CompareRange>,
         Vec<(u32, [u32; 4])>,
     )> {
@@ -4398,8 +4398,7 @@ impl TextureSnapshots {
         let mut dep_keys = Vec::with_capacity(deps.len());
         for (index, dep) in deps.iter().enumerate() {
             let decoded = self.decoded.get(&dep.key)?;
-            if decoded.degraded
-                || decoded.snap != Some(dep.snap)
+            if decoded.snap != Some(dep.snap)
                 || !matches!(&decoded.res, Ok(t) if Arc::ptr_eq(&t.pixels, &dep.pixels))
             {
                 return None;
@@ -4424,7 +4423,7 @@ impl TextureSnapshots {
                 _ => return None,
             }
         }
-        Some((entry.list.clone(), entry.null_drops, ranges, dep_keys))
+        Some((entry.list.clone(), entry.drop_codes.clone(), ranges, dep_keys))
     }
 
     /// One range of a compare plan. A resident snapshot
@@ -4586,7 +4585,7 @@ impl TextureSnapshots {
         bindings: &[TextureBinding],
         list: Arc<[crate::capture::BoundTexture]>,
     ) {
-        let mut null_drops = 0u32;
+        let mut drop_codes: Vec<u8> = Vec::new();
         let mut deps = Some(Vec::with_capacity(bindings.len()));
         for b in bindings {
             // Mirrors `decode_texture`'s early arms exactly. `addr == 0` returns `None`
@@ -4598,29 +4597,36 @@ impl TextureSnapshots {
                 continue;
             }
             if b.is_null() {
-                null_drops += 1;
+                drop_codes.push(0);
                 continue;
             }
             let dep_key = (b.addr, b.words);
             // The buffer recorded here is the one `list` holds for this unit: the list's
             // items are clones of the entry being probed, taken within this same host call,
-            // so nothing can have rebuilt it in between. A unit whose decode dropped or
-            // degraded (or whose entry the snapshot budget just evicted) makes the whole
-            // set per-scene.
-            let dep = self.decoded.get(&dep_key).and_then(|e| match (&e.res, e.degraded, e.snap) {
-                (Ok(t), false, Some(snap)) => Some(SetDep {
-                    key: dep_key,
-                    pixels: t.pixels.clone(),
-                    snap,
-                    stamp: e.stamp,
-                    used_frame: e.used_frame,
-                    palette: e.palette.clone(),
-                }),
-                _ => None,
-            });
-            match (deps.as_mut(), dep) {
-                (Some(d), Some(dep)) => d.push(dep),
-                _ => deps = None,
+            // so nothing can have rebuilt it in between. A dropped unit records only its
+            // drop code, for the re-note: the verdict is a function of the binding and
+            // the recorded format, and a format change clears every set, so it cannot
+            // move under a kept set (see [`SetEntry::deps`]). Only a unit whose decode
+            // entry is already gone - evicted between its decode and this insert, so
+            // nothing recorded what it answered - makes the whole set per-scene.
+            match self.decoded.get(&dep_key) {
+                Some(e) => match (&e.res, e.snap) {
+                    (Ok(t), Some(snap)) => {
+                        if let Some(d) = deps.as_mut() {
+                            d.push(SetDep {
+                                key: dep_key,
+                                pixels: t.pixels.clone(),
+                                snap,
+                                stamp: e.stamp,
+                                used_frame: e.used_frame,
+                                palette: e.palette.clone(),
+                            });
+                        }
+                    }
+                    (Err(code), _) => drop_codes.push(*code),
+                    _ => deps = None,
+                },
+                None => deps = None,
             }
         }
         // A bound on distinct sets held across a long run, in the spirit of
@@ -4643,7 +4649,7 @@ impl TextureSnapshots {
                 tag,
                 bindings: bindings.iter().map(|b| (b.unit, b.addr, b.words)).collect(),
                 deps,
-                null_drops,
+                drop_codes: drop_codes.into(),
                 valid_scene: self.scene_seq,
                 proven_frame: self.frame_seq,
             },
@@ -4783,7 +4789,7 @@ mod identity_history_tests {
                 tag: 0,
                 bindings: Vec::new(),
                 deps: None,
-                null_drops: 0,
+                drop_codes: Arc::from(&[][..]),
                 valid_scene: 0,
                 proven_frame: 0,
             },
@@ -4821,7 +4827,7 @@ mod identity_history_tests {
             tag: 0,
             bindings: Vec::new(),
             deps: Some(Vec::new()),
-            null_drops: 0,
+            drop_codes: Arc::from(&[][..]),
             valid_scene: 0,
             proven_frame,
         };

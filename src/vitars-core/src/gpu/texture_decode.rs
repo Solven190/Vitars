@@ -671,7 +671,7 @@ pub(super) fn decode_texture(
 }
 
 /// The decode itself - everything [`decode_texture`] memoises, returned with the facts the
-/// cross-scene re-proof needs ([`DecodedEntry::snap`] / [`DecodedEntry::degraded`]). An
+/// cross-scene re-proof needs ([`DecodedEntry::snap`]). An
 /// `Err(code)` result is a binding the decode DROPS, carrying the drop code its caller
 /// reports.
 pub(super) fn decode_texture_pixels(
@@ -718,22 +718,20 @@ pub(super) fn decode_texture_pixels(
     };
     let scene = cache.scene_seq;
     let frame = cache.frame_seq;
-    let entry = move |res, snap, degraded, stamp, palette| DecodedEntry {
+    let entry = move |res, snap, stamp, palette| DecodedEntry {
         res,
         snap,
-        degraded,
         valid_scene: scene,
         stamp,
         used_frame: frame,
         palette,
     };
     let Some(t) = template else {
-        return entry(Err(1), None, false, None, None);
+        return entry(Err(1), None, None, None);
     };
     let mut levels = t.snapshot_levels;
     let mut face_bytes = t.face_bytes;
     let mut snap_len = t.read_len as usize;
-    let mut degraded = false;
     let mut pixels = {
         let _r = crate::perf::scope(crate::perf::Phase::DrawTexRead);
         cache.get_or_read(ctx, t.data_addr, t.read_len as usize)
@@ -742,10 +740,11 @@ pub(super) fn decode_texture_pixels(
     // `BoundTexture::pixels_id`. Read here rather than derived downstream, because only this
     // layer knows whether the bytes are the ones it already held or a fresh read.
     let mut pixels_id = cache.pixels_id(t.data_addr, t.read_len as usize);
-    // THE CHAIN READ CAN FAIL, AND FALLING BACK IS NOT SILENT. A texture whose allocation
-    // really does end after level 0 (a render target sampled as a texture, say - it has no
-    // mips whatever its control word says) makes the fuller read unmappable. That is a fact
-    // about this texture, not an error, so it degrades to level 0 and SAYS SO once per format.
+    // THE CHAIN READ CAN FAIL, AND FALLING BACK IS NOT SILENT. The fuller read comes up
+    // short only where the range runs past the provisioned region - a fact of the
+    // binding's own arithmetic, not of guest state that can move under a kept decode -
+    // so it degrades to level 0, SAYS SO once per format, and the level-0 decode then
+    // re-proves across scenes like any other (see `SetEntry::deps`).
     if levels > 1 && pixels.len() < t.read_len as usize {
         report_mip_chain_unreadable(unit, t.base_format, t.data_addr, t.width, t.height, levels);
         levels = 1;
@@ -754,7 +753,6 @@ pub(super) fn decode_texture_pixels(
             face_bytes = t.level0_bytes;
         }
         snap_len = t.level0_read_len as usize;
-        degraded = true;
         pixels = cache.get_or_read(ctx, t.data_addr, t.level0_read_len as usize);
         pixels_id = cache.pixels_id(t.data_addr, t.level0_read_len as usize);
     }
@@ -767,7 +765,7 @@ pub(super) fn decode_texture_pixels(
             t.width,
             t.height,
         );
-        return entry(Err(2), None, false, None, None);
+        return entry(Err(2), None, None, None);
     }
     let snap = Some((t.data_addr, snap_len));
     // A PALETTED TEXTURE IS EXPANDED HERE, ONCE, RATHER THAN AT EVERY TEXEL FETCH.
@@ -803,7 +801,7 @@ pub(super) fn decode_texture_pixels(
                         palette.len(),
                         pal_len,
                     );
-                    return entry(Err(4), None, false, None, None);
+                    return entry(Err(4), None, None, None);
                 }
                 // THE EXPANSION IS REMEMBERED AGAINST ITS INPUTS, and the identity with
                 // it. See `TextureSnapshots::expanded_palette` for the measurement: minting a
@@ -887,7 +885,7 @@ pub(super) fn decode_texture_pixels(
                                     t.width,
                                     t.height,
                                 );
-                                return entry(Err(5), None, false, None, None);
+                                return entry(Err(5), None, None, None);
                             }
                         }
                     }
@@ -926,7 +924,6 @@ pub(super) fn decode_texture_pixels(
             yuv_profile: 0,
         }),
         snap,
-        degraded,
         snap.and_then(|snap| cache.proof_stamp(snap)),
         palette_dep,
     )

@@ -1147,9 +1147,9 @@ impl VitaState {
                 }
                 let set = build(self, &binds);
                 let mut snaps = snaps!(self);
-                // A range the build never read (a dropped or
-                // degraded binding) must not force a later
-                // scene's read to skip its compare.
+                // A range the build never read (a dropped
+                // binding) must not force a later scene's
+                // read to skip its compare.
                 snaps.clear_compare_changed(changed);
                 snaps.set_insert(key, tag, &binds, set.clone());
                 set

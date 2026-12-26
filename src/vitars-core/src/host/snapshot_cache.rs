@@ -528,10 +528,6 @@ pub(super) struct DecodedEntry {
     /// The `(addr, len)` snapshot the pixels came from - the [`TextureSnapshots::get_or_read`]
     /// key a re-proof asks about. `None` for a dropped binding, which has no pixels.
     pub(super) snap: Option<(u32, usize)>,
-    /// The decode fell back to level 0 (mip chain unreadable). Kept on the per-scene cadence -
-    /// dropped when its scene goes stale - so the retry semantics are unchanged: the fuller
-    /// chain is re-attempted each scene exactly as before the memo survived scenes.
-    pub(super) degraded: bool,
     /// Scene this entry was last PROVEN current in ([`TextureSnapshots::scene_seq`]).
     pub(super) valid_scene: u64,
     /// `(epoch, generation)` the snapshot was last proven at, copied
@@ -605,14 +601,19 @@ pub(super) struct SetEntry {
     /// ([[vitars-content-hash-cache-must-verify]]).
     pub(super) bindings: Vec<(u32, u32, [u32; 4])>,
     /// The [`TextureSnapshots::decoded`] key AND the pixel buffer `list` holds for each
-    /// non-null unit, for the per-scene re-proof: the entry survives a scene change only if
-    /// every one of these re-validates to the SAME buffer. `None` marks a set that must not
-    /// outlive its scene (a unit was dropped or degraded), so building it - and counting its
-    /// drops - stays a per-scene event.
+    /// decoded unit, for the per-scene re-proof: the entry survives a scene change only if
+    /// every one of these re-validates to the SAME buffer. A dropped unit contributes no
+    /// dep: its verdict is a function of its binding and the recorded format, and a
+    /// format change clears every set, so the verdict cannot move under a kept set -
+    /// likewise a level-0-only decode, whose chain read came up short only where the
+    /// range runs past the provisioned region, an arithmetic fact of the same inputs.
+    /// `None` marks a set that must not outlive its scene (a unit's decode was already
+    /// evicted when the set was built, so nothing recorded what it answered).
     pub(super) deps: Option<Vec<SetDep>>,
-    /// How many null-handle units `list` carries. Their per-set-build drop-0 notes are
-    /// re-issued when a kept set is re-proven, so the counter keeps its per-scene cadence.
-    pub(super) null_drops: u32,
+    /// The drop code of every unit the list does not carry - null handles (0) and
+    /// dropped decodes alike. Re-issued when a kept set is re-proven, so the drop
+    /// counter keeps its per-scene cadence.
+    pub(super) drop_codes: Arc<[u8]>,
     /// Scene this entry was last PROVEN current in.
     pub(super) valid_scene: u64,
     /// Frame this entry was last proven in, by either proof:
