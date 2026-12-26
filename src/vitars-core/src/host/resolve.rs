@@ -1676,7 +1676,7 @@ fn compare_convert(
         crate::perf::snaps_taken(crate::site!());
         s.set_compare_plan(stamps.map(), stamps.base(), key, tag, &binds)
     };
-    let proven = plan.and_then(|plan| {
+    let proven = plan.and_then(|mut plan| {
         let recordable = match compare_ranges(
             mem,
             base,
@@ -1696,7 +1696,7 @@ fn compare_convert(
         };
         let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
         crate::perf::snaps_taken(crate::site!());
-        s.set_compare_verify(key, tag, &binds, &plan, recordable)
+        s.set_compare_verify(key, tag, &binds, &mut plan, recordable)
             .map(|(list, recorded)| Ok((list, plan.drop_codes.clone(), recorded)))
     });
     StampStats::note_by(&stats.compare_us, started.elapsed().as_micros() as u64);
@@ -1752,6 +1752,9 @@ struct CompareScratch {
     spans: Vec<(usize, usize)>,
     /// One range's dirty runs as the map names them.
     named: Vec<(usize, usize)>,
+    /// Landing accounting over each fresh range, taken
+    /// after its arm and before its compare.
+    activity: Vec<StampActivity>,
 }
 
 /// Live guest bytes against each held buffer, dirty runs
@@ -1951,41 +1954,49 @@ fn compare_ranges(
     StampStats::note_by(&stats.compare_ranges, compare.fresh.len() as u64);
     StampStats::note_by(&stats.compare_arm_spans, arm_spans);
     StampStats::note_by(&stats.compare_arm_pages, arm_pages);
-    let activity: Vec<_> = compare
-        .fresh
-        .iter()
-        .map(|&index| {
-            let range = &ranges[index];
-            mem.stamp_activity_range(offset(range).expect("validated above"), range.held.len())
-        })
-        .collect();
+    compare.activity.clear();
+    for &index in &compare.fresh {
+        let range = &ranges[index];
+        compare.activity.push(
+            mem.stamp_activity_range(offset(range).expect("validated above"), range.held.len()),
+        );
+    }
     // Remember the fresh ranges before `upto` in fresh
     // order as equal, each with its own recording terms:
     // the landing accounting over it quiescent and
-    // unchanged across the compare that read it, as the
-    // whole-plan verdict required of every range.
+    // unchanged across the compare that read it. The
+    // conjunction is the whole plan's recording verdict
+    // too - a stamper starting after this read stamps at
+    // or after the plan stamp, on the terms above, so
+    // re-reading every range to re-decide the plan paid a
+    // bucket scan a range for an answer already in hand.
     let remember_equal = |mem: &mut (dyn GuestMemory + '_),
                           dedup: &mut RangeDedup,
-                          upto: usize| {
+                          upto: usize|
+     -> bool {
         let epoch = mem.dirty_epoch().is_some();
+        let mut recordable = epoch;
         for (at, &index) in compare.fresh.iter().take(upto).enumerate() {
             let range = &ranges[index];
-            let before = activity[at];
+            let before = compare.activity[at];
+            let range_recordable = epoch
+                && before.quiescent()
+                && mem.stamp_activity_range(
+                    offset(range).expect("validated above"),
+                    range.held.len(),
+                ) == before;
+            recordable &= range_recordable;
             dedup.insert(
                 key_of(range),
                 RangeVerdict::Equal {
                     held: range.held.clone(),
-                    recordable: epoch
-                        && before.quiescent()
-                        && mem.stamp_activity_range(
-                            offset(range).expect("validated above"),
-                            range.held.len(),
-                        ) == before,
+                    recordable: range_recordable,
                     generation,
                     stamp: plan_stamp,
                 },
             );
         }
+        recordable
     };
     for &(index, start, end) in &compare.runs {
         let range = &ranges[index];
@@ -2021,19 +2032,8 @@ fn compare_ranges(
         }
     }
     let fresh = compare.fresh.len();
-    remember_equal(mem, dedup, fresh);
-    CompareRanges::Equal(
-        remembered_recordable
-            && mem.dirty_epoch().is_some()
-            && compare.fresh.iter().zip(&activity).all(|(&index, before)| {
-                let range = &ranges[index];
-                before.quiescent()
-                    && mem.stamp_activity_range(
-                        offset(range).expect("validated above"),
-                        range.held.len(),
-                    ) == *before
-            }),
-    )
+    let recordable = remember_equal(mem, dedup, fresh);
+    CompareRanges::Equal(remembered_recordable && recordable)
 }
 
 /// One set from stamps alone, with the activity decline
