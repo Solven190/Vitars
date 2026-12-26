@@ -453,6 +453,11 @@ pub struct StampStats {
     /// for store trapping, against the ranges it compared.
     pub(super) compare_recorded: std::sync::atomic::AtomicU64,
     pub(super) compare_record_skipped: std::sync::atomic::AtomicU64,
+    /// Equal ranges a declined compare recorded anyway,
+    /// beside the changed or unmapped sibling that took
+    /// the set to the ladder: ranges, not sets, named
+    /// beside the declines they cheapen next scene.
+    pub(super) compare_sibling_recorded: std::sync::atomic::AtomicU64,
     pub(super) compare_ranges: std::sync::atomic::AtomicU64,
     pub(super) compare_arm_spans: std::sync::atomic::AtomicU64,
     pub(super) compare_arm_pages: std::sync::atomic::AtomicU64,
@@ -491,6 +496,7 @@ pub struct StampStatsSnapshot {
     pub compare_us: u64,
     pub compare_recorded: u64,
     pub compare_record_skipped: u64,
+    pub compare_sibling_recorded: u64,
     pub compare_ranges: u64,
     pub compare_arm_spans: u64,
     pub compare_arm_pages: u64,
@@ -530,6 +536,7 @@ impl StampStats {
             compare_us: self.compare_us.load(Relaxed),
             compare_recorded: self.compare_recorded.load(Relaxed),
             compare_record_skipped: self.compare_record_skipped.load(Relaxed),
+            compare_sibling_recorded: self.compare_sibling_recorded.load(Relaxed),
             compare_ranges: self.compare_ranges.load(Relaxed),
             compare_arm_spans: self.compare_arm_spans.load(Relaxed),
             compare_arm_pages: self.compare_arm_pages.load(Relaxed),
@@ -571,7 +578,7 @@ impl StampStatsSnapshot {
     pub fn report(&self) -> String {
         let tex = tex_read_stats();
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} stamp-dedup {} stamp-dep-dedup {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-range-dedup {} compare-clean-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
+            "stamp prover: queued {} applied {} hits {} misses {} stamp-dedup {} stamp-dep-dedup {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-range-dedup {} compare-clean-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-sibling-recorded {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
             self.queued,
             self.applied,
             self.hits,
@@ -602,6 +609,7 @@ impl StampStatsSnapshot {
             self.compare_us,
             self.compare_recorded,
             self.compare_record_skipped,
+            self.compare_sibling_recorded,
             self.compare_ranges,
             self.compare_arm_spans,
             self.compare_arm_pages,
@@ -1633,6 +1641,34 @@ fn prove_tex_chunks(
     tex_out
 }
 
+/// Record a declined compare's equal siblings under the
+/// snapshot lock, counted by the ranges recorded: the
+/// set's verdict is the ladder's either way, and the
+/// stamps the equal ranges earned are exact on the hit's
+/// terms whether or not a sibling changed.
+fn record_equal_siblings(
+    snaps: &std::sync::Mutex<TextureSnapshots>,
+    stats: &StampStats,
+    key: u64,
+    tag: u64,
+    binds: &[TextureBinding],
+    plan: &mut super::snapshots::ComparePlan,
+    compare_scratch: &CompareScratch,
+) {
+    let recorded = {
+        let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
+        crate::perf::snaps_taken(crate::site!());
+        s.set_compare_record_equal_siblings(
+            key,
+            tag,
+            binds,
+            plan,
+            &compare_scratch.equal_siblings,
+        )
+    };
+    StampStats::note_by(&stats.compare_sibling_recorded, recorded);
+}
+
 /// One stamp miss through the compare, or the same set's
 /// outcome already decided in this job. A hit is the kept
 /// list; anything else is the miss as found, for the apply
@@ -1703,9 +1739,29 @@ fn compare_convert(
         ) {
             CompareRanges::Equal(recordable) => recordable,
             CompareRanges::Changed(addr, len) => {
+                record_equal_siblings(
+                    snaps,
+                    stats,
+                    key,
+                    tag,
+                    &binds,
+                    &mut plan,
+                    compare_scratch,
+                );
                 return Some(Err(Arc::<[(u32, usize)]>::from([(addr, len)])));
             }
-            CompareRanges::Declined => return None,
+            CompareRanges::Declined => {
+                record_equal_siblings(
+                    snaps,
+                    stats,
+                    key,
+                    tag,
+                    &binds,
+                    &mut plan,
+                    compare_scratch,
+                );
+                return None;
+            }
         };
         let mut s = snaps.lock().unwrap_or_else(|e| e.into_inner());
         crate::perf::snaps_taken(crate::site!());
@@ -1768,13 +1824,106 @@ struct CompareScratch {
     /// Landing accounting over each fresh range, taken
     /// after its arm and before its compare.
     activity: Vec<StampActivity>,
-    /// `(offset, len, completed)` per range answered from
-    /// the stamp proof's clean verdict: the recording
-    /// re-reads their accounting after the compare, as a
-    /// fresh range's is re-read, so a landing completing
-    /// over one while its siblings compared declines the
-    /// recording instead of being recorded over.
-    clean_skipped: Vec<(usize, usize, u64)>,
+    /// `(index, offset, len, completed)` per range
+    /// answered from the stamp proof's clean verdict: the
+    /// recording re-reads their accounting after the
+    /// compare, as a fresh range's is re-read, so a landing
+    /// completing over one while its siblings compared
+    /// declines the recording instead of being recorded
+    /// over.
+    clean_skipped: Vec<(usize, usize, usize, u64)>,
+    /// `(index, recordable)` per range an earlier set of
+    /// the job proved equal, on the transfer terms the
+    /// classification states.
+    remembered_equal: Vec<(usize, bool)>,
+    /// `(index, recordable)` per range this compare proved
+    /// equal, remembered, clean-skipped and fresh alike:
+    /// what a declined compare records instead of
+    /// discarding beside its changed or unmapped sibling.
+    equal_siblings: Vec<(usize, bool)>,
+}
+
+/// Remember the fresh ranges before `upto` in fresh order
+/// as equal, each with its own recording terms: the
+/// landing accounting over it quiescent and unchanged
+/// across the compare that read it. The conjunction is
+/// the whole plan's recording verdict too - a stamper
+/// starting after this read stamps at or after the plan
+/// stamp, on [`compare_ranges`]' terms, so re-reading
+/// every range to re-decide the plan paid a bucket scan a
+/// range for an answer already in hand. The equal ranges
+/// also land in the scratch's sibling list with their
+/// per-range verdicts - remembered and clean-skipped
+/// beside the fresh - so a compare a changed or unmapped
+/// sibling declines records exactly the ranges it proved,
+/// each on its own terms, instead of discarding them.
+#[allow(clippy::too_many_arguments)]
+fn remember_equal(
+    mem: &mut (dyn GuestMemory + '_),
+    base: u32,
+    ranges: &[super::snapshots::CompareRange],
+    plan_stamp: u8,
+    generation: u64,
+    compare: &mut CompareScratch,
+    dedup: &mut RangeDedup,
+    upto: usize,
+) -> bool {
+    let mem_len = mem.len();
+    let offset = |range: &super::snapshots::CompareRange| {
+        range
+            .addr
+            .checked_sub(base)
+            .map(|off| off as usize)
+            .filter(|off| {
+                off.checked_add(range.held.len())
+                    .is_some_and(|end| end <= mem_len)
+            })
+    };
+    let epoch = mem.dirty_epoch().is_some();
+    let mut recordable = epoch;
+    compare.equal_siblings.clear();
+    compare
+        .equal_siblings
+        .extend_from_slice(&compare.remembered_equal);
+    for &(_, sibling) in &compare.remembered_equal {
+        recordable &= sibling;
+    }
+    for at in 0..upto {
+        let index = compare.fresh[at];
+        let range = &ranges[index];
+        let before = compare.activity[at];
+        let range_recordable = epoch
+            && before.quiescent()
+            && mem.stamp_activity_range(
+                offset(range).expect("validated above"),
+                range.held.len(),
+            ) == before;
+        recordable &= range_recordable;
+        compare.equal_siblings.push((index, range_recordable));
+        dedup.insert(
+            (range.addr, range.held.as_ptr() as usize, range.held.len()),
+            RangeVerdict::Equal {
+                held: range.held.clone(),
+                recordable: range_recordable,
+                generation,
+                stamp: plan_stamp,
+            },
+        );
+    }
+    // A clean-skipped range's recording terms are the
+    // fresh ranges' own, read at the same point: no
+    // landing in flight over it and none completed since
+    // the proof's accounting read. The hit stands either
+    // way; only the recording declines.
+    for at in 0..compare.clean_skipped.len() {
+        let (index, off, len, completed) = compare.clean_skipped[at];
+        let activity = mem.stamp_activity_range(off, len);
+        let range_recordable =
+            epoch && activity.quiescent() && activity.completed == completed;
+        recordable &= range_recordable;
+        compare.equal_siblings.push((index, range_recordable));
+    }
+    recordable
 }
 
 /// Live guest bytes against each held buffer, dirty runs
@@ -1831,6 +1980,16 @@ struct CompareScratch {
 /// proof names them fresh instead. The ranges counter and
 /// the arm spans count only the ranges actually compared,
 /// with the dedup counters beside them naming the repeats.
+///
+/// A changed or unmapped range declines the set, not the
+/// ranges beside it it proved equal: those land in the
+/// scratch's sibling list, each with its own recording
+/// verdict, for the caller to record on the hit's terms.
+/// The fresh ranges after a changed one are not compared
+/// to earn that recording - the verdict is already the
+/// ladder's, and comparing them would pay bytes no proof
+/// asked for - and a remembered changed range likewise
+/// decides the set without comparing its fresh siblings.
 fn compare_ranges(
     mem: &mut (dyn GuestMemory + '_),
     base: u32,
@@ -1879,7 +2038,8 @@ fn compare_ranges(
     // verdict, decided by the fresh compare below.
     compare.fresh.clear();
     compare.clean_skipped.clear();
-    let mut remembered_recordable = true;
+    compare.remembered_equal.clear();
+    compare.equal_siblings.clear();
     let mut remembered_changed: Option<(u32, usize)> = None;
     for (index, range) in ranges.iter().enumerate() {
         let key = key_of(range);
@@ -1910,7 +2070,7 @@ fn compare_ranges(
                 StampStats::note(&stats.compare_clean_dedup);
                 compare
                     .clean_skipped
-                    .push((off, range.held.len(), completed));
+                    .push((index, off, range.held.len(), completed));
                 continue;
             }
         }
@@ -1922,7 +2082,8 @@ fn compare_ranges(
                 stamp,
             }) if *proven == generation && Arc::ptr_eq(held, &range.held) => {
                 StampStats::note(&stats.compare_range_dedup);
-                remembered_recordable &= *recordable && plan_stamp <= *stamp;
+                let sibling = *recordable && plan_stamp <= *stamp;
+                compare.remembered_equal.push((index, sibling));
             }
             Some(RangeVerdict::Changed(held)) if Arc::ptr_eq(held, &range.held) => {
                 StampStats::note(&stats.compare_range_dedup);
@@ -1930,6 +2091,16 @@ fn compare_ranges(
             }
             Some(RangeVerdict::Declined) => {
                 StampStats::note(&stats.compare_range_dedup);
+                remember_equal(
+                    mem,
+                    base,
+                    ranges,
+                    plan_stamp,
+                    generation,
+                    compare,
+                    dedup,
+                    0,
+                );
                 return CompareRanges::Declined;
             }
             _ => compare.fresh.push(index),
@@ -1945,10 +2116,30 @@ fn compare_ranges(
     for &index in &compare.fresh {
         if offset(&ranges[index]).is_none() {
             dedup.insert(key_of(&ranges[index]), RangeVerdict::Declined);
+            remember_equal(
+                mem,
+                base,
+                ranges,
+                plan_stamp,
+                generation,
+                compare,
+                dedup,
+                0,
+            );
             return CompareRanges::Declined;
         }
     }
     if let Some((addr, len)) = remembered_changed {
+        remember_equal(
+            mem,
+            base,
+            ranges,
+            plan_stamp,
+            generation,
+            compare,
+            dedup,
+            0,
+        );
         return CompareRanges::Changed(addr, len);
     }
     compare.runs.clear();
@@ -2015,52 +2206,6 @@ fn compare_ranges(
             mem.stamp_activity_range(offset(range).expect("validated above"), range.held.len()),
         );
     }
-    // Remember the fresh ranges before `upto` in fresh
-    // order as equal, each with its own recording terms:
-    // the landing accounting over it quiescent and
-    // unchanged across the compare that read it. The
-    // conjunction is the whole plan's recording verdict
-    // too - a stamper starting after this read stamps at
-    // or after the plan stamp, on the terms above, so
-    // re-reading every range to re-decide the plan paid a
-    // bucket scan a range for an answer already in hand.
-    let remember_equal = |mem: &mut (dyn GuestMemory + '_),
-                          dedup: &mut RangeDedup,
-                          upto: usize|
-     -> bool {
-        let epoch = mem.dirty_epoch().is_some();
-        let mut recordable = epoch;
-        for (at, &index) in compare.fresh.iter().take(upto).enumerate() {
-            let range = &ranges[index];
-            let before = compare.activity[at];
-            let range_recordable = epoch
-                && before.quiescent()
-                && mem.stamp_activity_range(
-                    offset(range).expect("validated above"),
-                    range.held.len(),
-                ) == before;
-            recordable &= range_recordable;
-            dedup.insert(
-                key_of(range),
-                RangeVerdict::Equal {
-                    held: range.held.clone(),
-                    recordable: range_recordable,
-                    generation,
-                    stamp: plan_stamp,
-                },
-            );
-        }
-        // A clean-skipped range's recording terms are the
-        // fresh ranges' own, read at the same point: no
-        // landing in flight over it and none completed
-        // since the proof's accounting read. The hit stands
-        // either way; only the recording declines.
-        for &(off, len, completed) in &compare.clean_skipped {
-            let activity = mem.stamp_activity_range(off, len);
-            recordable &= activity.quiescent() && activity.completed == completed;
-        }
-        recordable
-    };
     for &(index, start, end) in &compare.runs {
         let range = &ranges[index];
         let off = offset(range).expect("validated above");
@@ -2084,7 +2229,16 @@ fn compare_ranges(
                     .iter()
                     .position(|&at| at == index)
                     .expect("a compared range is fresh");
-                remember_equal(mem, dedup, upto);
+                remember_equal(
+                    mem,
+                    base,
+                    ranges,
+                    plan_stamp,
+                    generation,
+                    compare,
+                    dedup,
+                    upto,
+                );
                 dedup.insert(
                     key_of(range),
                     RangeVerdict::Changed(range.held.clone()),
@@ -2095,8 +2249,17 @@ fn compare_ranges(
         }
     }
     let fresh = compare.fresh.len();
-    let recordable = remember_equal(mem, dedup, fresh);
-    CompareRanges::Equal(remembered_recordable && recordable)
+    let recordable = remember_equal(
+        mem,
+        base,
+        ranges,
+        plan_stamp,
+        generation,
+        compare,
+        dedup,
+        fresh,
+    );
+    CompareRanges::Equal(recordable)
 }
 
 /// One set from stamps alone, with the activity decline

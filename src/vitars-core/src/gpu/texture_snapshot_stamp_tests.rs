@@ -6613,6 +6613,235 @@ fn compare_does_not_rescan_a_dep_the_proof_proved_clean() {
     assert_eq!(stats.snapshot().hits, SETS as u64);
 }
 
+/// An equal dependency beside a changed one records the
+/// stamp its compare earned even though the set declines:
+/// the compare proved its dirty run identical, armed before
+/// it was read with the landing accounting quiescent across
+/// it, exactly the terms a hit records on - but the changed
+/// sibling took the whole verdict to the ladder and the
+/// equal range's recording was discarded with it, so the
+/// next scene stamp-declined it dirty and compared the same
+/// run again. Recording it leaves the changed range's
+/// verdict, the entry and the miss exactly as they were; a
+/// later changed store into the recorded range still
+/// misses, so the recording masks nothing.
+#[test]
+fn a_declined_compare_records_its_equal_siblings() {
+    const SETS: usize = 4;
+    let c = Counters::default();
+    let mut mem = StampedMemory::new((16 + SETS * 40) * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let sets = kept_sets_clean_then_own(&mut mem, &mut snaps, &mut regs, &mut vfp, SETS, 32 * PAGE);
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    let tex_of = |sets: &[(Vec<TextureBinding>, Arc<[crate::capture::BoundTexture]>)]| {
+        sets.iter()
+            .map(|(bindings, _)| {
+                Some(Box::new(DeferredTextures {
+                    span: Some(sampler_span_of(bindings)),
+                    fheader: 9,
+                    want: 0,
+                    albedo: None,
+                    vert: None,
+                }))
+            })
+            .collect::<Vec<_>>()
+    };
+    // First dependency written identically, second changed:
+    // the compare proves the first equal, declines on the
+    // second, and the miss carries the changed range.
+    for (bindings, _) in &sets {
+        mem.guest_store(bindings[0].addr as usize, 3);
+        mem.guest_store(bindings[1].addr as usize, 9);
+    }
+    snaps.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(1, tex_of(&sets));
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    for (out, (bindings, _)) in job.out.iter().zip(&sets) {
+        match out.as_ref().map(|t| &t.frag) {
+            Some(TexSet::Miss(_, _, changed)) => {
+                assert_eq!(&**changed, &[(bindings[1].addr, PAGE)])
+            }
+            _ => panic!("every set declines on its changed dependency"),
+        }
+    }
+    let s = stats.snapshot();
+    assert_eq!(
+        (
+            s.compare_hits,
+            s.compare_declines,
+            s.compare_changed,
+            s.compare_sibling_recorded
+        ),
+        (0, SETS as u64, SETS as u64, SETS as u64)
+    );
+    // The changed dependency restored identically: the equal
+    // sibling stamp-proves clean from the recording the
+    // declined compare left, so only the restored range
+    // names its runs and compares.
+    for (bindings, _) in &sets {
+        mem.guest_store(bindings[1].addr as usize, 4);
+    }
+    snaps.lock().unwrap().begin_scene();
+    let runs_before = c.runs_scans.get();
+    let mut job = StampJob::for_test(2, tex_of(&sets));
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    for (out, (_, list)) in job.out.iter().zip(&sets) {
+        match out.as_ref().map(|t| &t.frag) {
+            Some(TexSet::Hit(got)) => assert!(Arc::ptr_eq(got, list)),
+            _ => panic!("every set answers its kept list"),
+        }
+    }
+    assert_eq!(
+        c.runs_scans.get() - runs_before,
+        SETS as u32,
+        "only the restored dependency of each set names its runs"
+    );
+    let s = stats.snapshot();
+    assert_eq!(
+        (s.compare_hits, s.compare_recorded, s.compare_clean_dedup),
+        (SETS as u64, SETS as u64, SETS as u64)
+    );
+    assert_eq!(s.compare_bytes, (SETS * PAGE) as u64);
+    // A changed store into the recorded sibling is not
+    // masked by its recording.
+    for (bindings, _) in &sets {
+        mem.guest_store(bindings[0].addr as usize, 0xAB);
+    }
+    snaps.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(3, tex_of(&sets));
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &snaps,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    assert!(
+        job.out
+            .iter()
+            .all(|out| matches!(out.as_ref().map(|t| &t.frag), Some(TexSet::Miss(..)))),
+        "a changed store after the sibling recording misses"
+    );
+    assert_eq!(stats.snapshot().compare_changed, SETS as u64);
+}
+
+/// Declined-compare sibling bench, ignored, local
+/// synthetic: thirty-two sets alternating a declined scene
+/// (first dependency written identically, second changed)
+/// with a restored scene (second written back identically),
+/// so every other scene re-decides the equal sibling the
+/// declined compare proved. Run scans and compare bytes
+/// asserted exact, times this host's, not a phone's.
+#[test]
+#[ignore]
+fn declined_compare_sibling_bench() {
+    const SETS: usize = 32;
+    const CYCLES: usize = 25;
+    let c = Counters::default();
+    let mut mem = StampedMemory::new((16 + SETS * 40) * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let sets = kept_sets_clean_then_own(&mut mem, &mut snaps, &mut regs, &mut vfp, SETS, 32 * PAGE);
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    let stats = StampStats::default();
+    let started = std::time::Instant::now();
+    for cycle in 0..CYCLES {
+        for (bindings, _) in &sets {
+            mem.guest_store(bindings[0].addr as usize, 3);
+            mem.guest_store(bindings[1].addr as usize, 9);
+        }
+        snaps.lock().unwrap().begin_scene();
+        let tex: Vec<_> = sets
+            .iter()
+            .map(|(bindings, _)| {
+                Some(Box::new(DeferredTextures {
+                    span: Some(sampler_span_of(bindings)),
+                    fheader: 9,
+                    want: 0,
+                    albedo: None,
+                    vert: None,
+                }))
+            })
+            .collect();
+        let mut job = StampJob::for_test(2 * cycle as u64 + 1, tex);
+        prove_stamp_job(
+            &snaps,
+            &lent.handle(0),
+            Some((&mut mem, 0)),
+            &mut job,
+            &stats,
+        );
+        assert!(
+            job.out
+                .iter()
+                .all(|out| matches!(out.as_ref().map(|t| &t.frag), Some(TexSet::Miss(..))))
+        );
+        for (bindings, _) in &sets {
+            mem.guest_store(bindings[1].addr as usize, 4);
+        }
+        snaps.lock().unwrap().begin_scene();
+        let tex: Vec<_> = sets
+            .iter()
+            .map(|(bindings, _)| {
+                Some(Box::new(DeferredTextures {
+                    span: Some(sampler_span_of(bindings)),
+                    fheader: 9,
+                    want: 0,
+                    albedo: None,
+                    vert: None,
+                }))
+            })
+            .collect();
+        let mut job = StampJob::for_test(2 * cycle as u64 + 2, tex);
+        prove_stamp_job(
+            &snaps,
+            &lent.handle(0),
+            Some((&mut mem, 0)),
+            &mut job,
+            &stats,
+        );
+        assert!(
+            job.out
+                .iter()
+                .all(|out| matches!(out.as_ref().map(|t| &t.frag), Some(TexSet::Hit(_))))
+        );
+    }
+    let s = stats.snapshot();
+    eprintln!(
+        "declined compare sibling bench (local synthetic): {CYCLES} cycles of {SETS} sets, declined then restored, prover {:?}, runs scans {}, compare bytes {}, compare changed {}, compare hits {}",
+        started.elapsed(),
+        c.runs_scans.get(),
+        s.compare_bytes,
+        s.compare_changed,
+        s.compare_hits
+    );
+    assert_eq!(s.compare_changed, (SETS * CYCLES) as u64);
+    assert_eq!(s.compare_hits, (SETS * CYCLES) as u64);
+    // Per cycle a set names runs for both dependencies in
+    // the declined scene and only the restored one after
+    // it, comparing one dirty page each time.
+    assert_eq!(c.runs_scans.get(), (3 * SETS * CYCLES) as u32);
+    assert_eq!(s.compare_bytes, (3 * SETS * CYCLES * PAGE) as u64);
+}
+
 /// Clean-dep compare bench, ignored, local synthetic:
 /// thirty-two sets a scene, each a clean 128 KiB dependency
 /// beside a page written identically, re-dirtied every scene

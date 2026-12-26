@@ -144,6 +144,7 @@ pub(super) struct CompareRange {
     /// the plan, they cost no per-set allocation and no
     /// second hash probe to re-derive.
     pub(super) resident: bool,
+    pub(super) record_range: bool,
     pub(super) advance_dep: bool,
     pub(super) advance_decoded: bool,
 }
@@ -4499,23 +4500,105 @@ impl TextureSnapshots {
         plan: &mut ComparePlan,
         recordable: bool,
     ) -> Option<(Arc<[crate::capture::BoundTexture]>, bool)> {
+        let recorded_stamp = recordable && plan.scene_stamp != 0;
+        let list = self.compare_plan_walk(key, tag, bindings, plan, &|_, _| recordable)?;
+        self.spend_compare_recording(key, plan, true);
+        if let Some(e) = self.snapshot_sets.get_mut(&key) {
+            e.proven_frame = self.frame_seq;
+        }
+        for &code in &*plan.drop_codes {
+            note_texture_drop(code as usize);
+        }
+        Some((list, recorded_stamp))
+    }
+
+    /// Record the plan stamp for the ranges a declined
+    /// compare proved equal - `equal` names each by plan
+    /// index with its own recording verdict, the landing
+    /// accounting over it quiescent and unchanged across the
+    /// compare that read it, on the hit's terms above. The
+    /// changed or unmapped sibling took the set's verdict to
+    /// the ladder; discarding the equal ranges' recording
+    /// with it paid their dirty runs again next scene, for
+    /// as long as a sibling kept changing. Only the equal
+    /// ranges record: the entry, its list and every held
+    /// buffer re-verify whole first, in the plan's
+    /// generation, so a set rebuilt meanwhile records
+    /// nothing, and no scene mark, recency or drop note is
+    /// written for a set that was not proven. A range
+    /// repeated inside the plan under another dep records
+    /// on its first occurrence's verdict, the same address
+    /// and held buffer the compare decided once. Returns
+    /// the ranges recorded.
+    pub(super) fn set_compare_record_equal_siblings(
+        &mut self,
+        key: u64,
+        tag: u64,
+        bindings: &[TextureBinding],
+        plan: &mut ComparePlan,
+        equal: &[(usize, bool)],
+    ) -> u64 {
+        if plan.scene_stamp == 0 || !equal.iter().any(|&(_, recordable)| recordable) {
+            return 0;
+        }
+        // One verdict a plan range: its own entry where it
+        // has one, else a repeated range's first verdict,
+        // conjoined where entries for one range disagree.
+        let recordable: Vec<bool> = plan
+            .ranges
+            .iter()
+            .enumerate()
+            .map(|(at, range)| {
+                let mut verdict: Option<bool> = None;
+                for &(index, entry) in equal {
+                    let same = index == at
+                        || plan.ranges.get(index).is_some_and(|first| {
+                            first.addr == range.addr
+                                && first.held.len() == range.held.len()
+                                && Arc::ptr_eq(&first.held, &range.held)
+                        });
+                    if same {
+                        verdict = Some(verdict.unwrap_or(true) && entry);
+                    }
+                }
+                verdict.unwrap_or(false)
+            })
+            .collect();
+        if self
+            .compare_plan_walk(key, tag, bindings, plan, &|at, _| recordable[at])
+            .is_none()
+        {
+            return 0;
+        }
+        self.spend_compare_recording(key, plan, false)
+    }
+
+    /// Re-check the entry against the plan in place,
+    /// rather than re-deriving the plan's shape to compare
+    /// it with itself: the shape form allocated its ranges
+    /// and dep keys, cloned every held buffer and probed
+    /// the decode, resident and stamp maps a range, and
+    /// the recording then probed them all again to decide
+    /// and spend its advances - per set, per present, on
+    /// the prover and on the head when it helps. One walk
+    /// decides everything the recording spends, stashing
+    /// its verdicts on the plan's ranges; nothing mutates
+    /// until the whole entry verifies, so a set rebuilt
+    /// meanwhile still declines whole with nothing
+    /// recorded. `recordable` is the compare's verdict a
+    /// range, by plan index: every range on a hit, the
+    /// equal siblings alone on a decline.
+    fn compare_plan_walk(
+        &self,
+        key: u64,
+        tag: u64,
+        bindings: &[TextureBinding],
+        plan: &mut ComparePlan,
+        recordable: &dyn Fn(usize, &CompareRange) -> bool,
+    ) -> Option<Arc<[crate::capture::BoundTexture]>> {
         if plan.generation != self.stamp_generation {
             return None;
         }
-        // Re-check the entry against the plan in place,
-        // rather than re-deriving the plan's shape to
-        // compare it with itself: the shape form allocated
-        // its ranges and dep keys, cloned every held buffer
-        // and probed the decode, resident and stamp maps a
-        // range, and the recording then probed them all
-        // again to decide and spend its advances - per set,
-        // per present, on the prover and on the head when
-        // it helps. One walk decides everything the
-        // recording spends, stashing its verdicts on the
-        // plan's ranges; nothing mutates until the whole
-        // entry verifies, so a set rebuilt meanwhile still
-        // declines whole with nothing recorded.
-        let recorded_stamp = recordable && plan.scene_stamp != 0;
         // Whether an existing stamp is older than the
         // recording: an untranslatable stamp names no proof
         // in this generation, so the recording replaces it.
@@ -4525,42 +4608,41 @@ impl TextureSnapshots {
                 .and_then(|stamp| self.translate_stamp(stamp))
                 .is_none_or(|epoch| epoch < scene_stamp)
         };
-        let list = {
-            let entry = self.snapshot_sets.get(&key)?;
-            if entry.tag != tag
-                || entry.bindings.len() != bindings.len()
-                || !entry
-                    .bindings
-                    .iter()
-                    .zip(bindings)
-                    .all(|(&(u, a, w), b)| u == b.unit && a == b.addr && w == b.words)
+        let entry = self.snapshot_sets.get(&key)?;
+        if entry.tag != tag
+            || entry.bindings.len() != bindings.len()
+            || !entry
+                .bindings
+                .iter()
+                .zip(bindings)
+                .all(|(&(u, a, w), b)| u == b.unit && a == b.addr && w == b.words)
+        {
+            report_set_key_collision();
+            return None;
+        }
+        if !Arc::ptr_eq(&entry.list, &plan.list) {
+            return None;
+        }
+        let deps = entry.deps.as_ref()?;
+        if deps.len() != plan.dep_keys.len() {
+            return None;
+        }
+        let mut ranges = plan.ranges.iter_mut().enumerate();
+        for (index, dep) in deps.iter().enumerate() {
+            if dep.key != plan.dep_keys[index] {
+                return None;
+            }
+            let decoded = self.decoded.get(&dep.key)?;
+            if decoded.snap != Some(dep.snap)
+                || !matches!(&decoded.res, Ok(t) if Arc::ptr_eq(&t.pixels, &dep.pixels))
             {
-                report_set_key_collision();
                 return None;
             }
-            if !Arc::ptr_eq(&entry.list, &plan.list) {
-                return None;
-            }
-            let deps = entry.deps.as_ref()?;
-            if deps.len() != plan.dep_keys.len() {
-                return None;
-            }
-            let mut ranges = plan.ranges.iter_mut();
-            for (index, dep) in deps.iter().enumerate() {
-                if dep.key != plan.dep_keys[index] {
-                    return None;
-                }
-                let decoded = self.decoded.get(&dep.key)?;
-                if decoded.snap != Some(dep.snap)
-                    || !matches!(&decoded.res, Ok(t) if Arc::ptr_eq(&t.pixels, &dep.pixels))
-                {
-                    return None;
-                }
-                // The ranges this dep named at plan time, in
-                // plan order: its snapshot range, then its
-                // palette range where it has one.
-                let named: [Option<((u32, usize), &Arc<[u8]>, Option<(u8, u64)>, Option<(u8, u64)>)>;
-                    2] = match (&dep.palette, &decoded.palette) {
+            // The ranges this dep named at plan time, in
+            // plan order: its snapshot range, then its
+            // palette range where it has one.
+            let named: [Option<((u32, usize), &Arc<[u8]>, Option<(u8, u64)>, Option<(u8, u64)>)>; 2] =
+                match (&dep.palette, &decoded.palette) {
                     (None, None) => [Some((dep.snap, &dep.pixels, dep.stamp, decoded.stamp)), None],
                     (Some(p), Some(d))
                         if p.snap == d.snap
@@ -4574,60 +4656,81 @@ impl TextureSnapshots {
                     }
                     _ => return None,
                 };
-                for (palette, named) in named.into_iter().enumerate() {
-                    let Some((snap, held, dep_stamp, decoded_stamp)) = named else {
-                        continue;
-                    };
-                    let range = ranges.next()?;
-                    if range.dep != index
-                        || range.palette != (palette == 1)
-                        || range.addr != snap.0
-                        || held.len() != snap.1
-                        || !Arc::ptr_eq(&range.held, held)
-                    {
-                        return None;
-                    }
-                    range.resident = match self.entries.get(&snap) {
-                        Some(resident) if Arc::ptr_eq(resident, held) => true,
-                        Some(_) => return None,
-                        None => false,
-                    };
-                    range.advance_dep = recorded_stamp && older(dep_stamp);
-                    range.advance_decoded = recorded_stamp && older(decoded_stamp);
-                }
-            }
-            if ranges.next().is_some() {
-                return None;
-            }
-            entry.list.clone()
-        };
-        if recorded_stamp {
-            let recorded = (plan.scene_stamp, plan.generation);
-            for range in &plan.ranges {
-                let snap = (range.addr, range.held.len());
-                if range.resident
-                    && self
-                        .stamps
-                        .get(&snap)
-                        .is_none_or(|&epoch| epoch < plan.scene_stamp)
+            for (palette, named) in named.into_iter().enumerate() {
+                let Some((snap, held, dep_stamp, decoded_stamp)) = named else {
+                    continue;
+                };
+                let (at, range) = ranges.next()?;
+                if range.dep != index
+                    || range.palette != (palette == 1)
+                    || range.addr != snap.0
+                    || held.len() != snap.1
+                    || !Arc::ptr_eq(&range.held, held)
                 {
-                    self.stamps.insert(snap, plan.scene_stamp);
+                    return None;
                 }
+                range.resident = match self.entries.get(&snap) {
+                    Some(resident) if Arc::ptr_eq(resident, held) => true,
+                    Some(_) => return None,
+                    None => false,
+                };
+                range.record_range = recordable(at, range) && scene_stamp != 0;
+                range.advance_dep = range.record_range && older(dep_stamp);
+                range.advance_decoded = range.record_range && older(decoded_stamp);
             }
-            if let Some(deps) = self
-                .snapshot_sets
-                .get_mut(&key)
-                .and_then(|e| e.deps.as_mut())
+        }
+        if ranges.next().is_some() {
+            return None;
+        }
+        Some(entry.list.clone())
+    }
+
+    /// Spend the recording verdicts
+    /// [`Self::compare_plan_walk`] stashed: the resident
+    /// snapshot's stamp where the resident entry is the
+    /// very buffer compared, and the dep, palette and
+    /// per-binding decode stamps, each only where older
+    /// than the plan's - a stamp already newer is kept,
+    /// never regressed. `recency` is the hit's alone: a
+    /// declined set's equal siblings record their stamps
+    /// without claiming the set was used. Returns the
+    /// ranges recorded.
+    fn spend_compare_recording(
+        &mut self,
+        key: u64,
+        plan: &ComparePlan,
+        recency: bool,
+    ) -> u64 {
+        let recorded = (plan.scene_stamp, plan.generation);
+        let mut ranges_recorded = 0u64;
+        for range in &plan.ranges {
+            if !range.record_range {
+                continue;
+            }
+            ranges_recorded += 1;
+            let snap = (range.addr, range.held.len());
+            if range.resident
+                && self
+                    .stamps
+                    .get(&snap)
+                    .is_none_or(|&epoch| epoch < plan.scene_stamp)
             {
-                for range in &plan.ranges {
-                    if range.advance_dep && let Some(dep) = deps.get_mut(range.dep) {
-                        if range.palette {
-                            if let Some(palette) = &mut dep.palette {
-                                palette.stamp = Some(recorded);
-                            }
-                        } else {
-                            dep.stamp = Some(recorded);
+                self.stamps.insert(snap, plan.scene_stamp);
+            }
+        }
+        if let Some(deps) = self
+            .snapshot_sets
+            .get_mut(&key)
+            .and_then(|e| e.deps.as_mut())
+        {
+            for range in &plan.ranges {
+                if range.advance_dep && let Some(dep) = deps.get_mut(range.dep) {
+                    if range.palette {
+                        if let Some(palette) = &mut dep.palette {
+                            palette.stamp = Some(recorded);
                         }
+                    } else {
+                        dep.stamp = Some(recorded);
                     }
                 }
             }
@@ -4636,16 +4739,18 @@ impl TextureSnapshots {
         // its next proof declines dirty and pays the ladder
         // the set proof just saved; its recency rides the
         // same probe, once a dep on its snapshot range.
-        let recorded = (plan.scene_stamp, plan.generation);
         for range in &plan.ranges {
             if range.palette && !range.advance_decoded {
+                continue;
+            }
+            if !recency && !range.advance_decoded {
                 continue;
             }
             let Some(dep_key) = plan.dep_keys.get(range.dep) else {
                 continue;
             };
             if let Some(e) = self.decoded.get_mut(dep_key) {
-                if !range.palette {
+                if recency && !range.palette {
                     e.used_frame = self.frame_seq;
                 }
                 if range.advance_decoded {
@@ -4659,13 +4764,7 @@ impl TextureSnapshots {
                 }
             }
         }
-        if let Some(e) = self.snapshot_sets.get_mut(&key) {
-            e.proven_frame = self.frame_seq;
-        }
-        for &code in &*plan.drop_codes {
-            note_texture_drop(code as usize);
-        }
-        Some((list, recorded_stamp))
+        ranges_recorded
     }
 
     /// The kept list and compare ranges for `key`, verified
@@ -4764,6 +4863,7 @@ impl TextureSnapshots {
             dep,
             palette,
             resident: false,
+            record_range: false,
             advance_dep: false,
             advance_decoded: false,
         })
