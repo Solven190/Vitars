@@ -441,6 +441,15 @@ pub struct StampStats {
     /// Declines the compare decided by differing bytes, whose
     /// changed range rides the miss to the apply rebuild.
     pub(super) compare_changed: std::sync::atomic::AtomicU64,
+    /// Changed verdicts the prover copied whole beside the
+    /// verdict, for the build to establish from where the
+    /// carry's terms stand - see `CarriedBytes`. Against
+    /// compare-changed, the verdicts no carry rode: no
+    /// epoch to account a writer with, a landing in flight
+    /// over the range, or a backing that lends no whole
+    /// range to copy from.
+    pub(super) compare_carried: std::sync::atomic::AtomicU64,
+    pub(super) compare_carried_bytes: std::sync::atomic::AtomicU64,
     pub(super) compare_no_lent: std::sync::atomic::AtomicU64,
     pub(super) compare_bytes: std::sync::atomic::AtomicU64,
     pub(super) compare_us: std::sync::atomic::AtomicU64,
@@ -491,6 +500,8 @@ pub struct StampStatsSnapshot {
     pub compare_clean_dedup: u64,
     pub compare_declines: u64,
     pub compare_changed: u64,
+    pub compare_carried: u64,
+    pub compare_carried_bytes: u64,
     pub compare_no_lent: u64,
     pub compare_bytes: u64,
     pub compare_us: u64,
@@ -531,6 +542,8 @@ impl StampStats {
             compare_clean_dedup: self.compare_clean_dedup.load(Relaxed),
             compare_declines: self.compare_declines.load(Relaxed),
             compare_changed: self.compare_changed.load(Relaxed),
+            compare_carried: self.compare_carried.load(Relaxed),
+            compare_carried_bytes: self.compare_carried_bytes.load(Relaxed),
             compare_no_lent: self.compare_no_lent.load(Relaxed),
             compare_bytes: self.compare_bytes.load(Relaxed),
             compare_us: self.compare_us.load(Relaxed),
@@ -578,7 +591,7 @@ impl StampStatsSnapshot {
     pub fn report(&self) -> String {
         let tex = tex_read_stats();
         format!(
-            "stamp prover: queued {} applied {} hits {} misses {} stamp-dedup {} stamp-dep-dedup {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-range-dedup {} compare-clean-dedup {} compare-declines {} compare-changed {} compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-sibling-recorded {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) stamp-record-declined {}/{}",
+            "stamp prover: queued {} applied {} hits {} misses {} stamp-dedup {} stamp-dep-dedup {} activity-declines {} retries {} backpressure {} failed {} declines no-entry {} collision {} deps-none {} no-stamp {} generation {} resident-differs {} dirty {} check-mode {} range {} compare-hits {} compare-dedup {} compare-range-dedup {} compare-clean-dedup {} compare-declines {} compare-changed {} compare-carried {} ({}B) compare-no-lent {} compare-bytes {} compare-us {} compare-recorded {} compare-record-skipped {} compare-sibling-recorded {} compare-ranges {} compare-arm-spans {} compare-arm-pages {} stack-arms {} stack-pages-offered {} memo-sweeps {} sets-swept {} | tex-reads checked-scene {} frame-checked {} stamp-clean {} dirty-runs-unchanged {} ({}B) dirty-runs-changed {} ({}B) whole-unchanged {} ({}B) whole-changed {} ({}B) unlent-unchanged {} ({}B) fresh {} compare-changed {} ({}B) compare-carried {} ({}B) compare-carry-declined {} ({}B) stamp-record-declined {}/{}",
             self.queued,
             self.applied,
             self.hits,
@@ -604,6 +617,8 @@ impl StampStatsSnapshot {
             self.compare_clean_dedup,
             self.compare_declines,
             self.compare_changed,
+            self.compare_carried,
+            self.compare_carried_bytes,
             self.compare_no_lent,
             self.compare_bytes,
             self.compare_us,
@@ -633,6 +648,10 @@ impl StampStatsSnapshot {
             tex.fresh,
             tex.compare_changed,
             tex.compare_changed_bytes,
+            tex.compare_carried,
+            tex.compare_carried_bytes,
+            tex.compare_carry_declined,
+            tex.compare_carry_declined_bytes,
             tex.stamp_record_declined,
             tex.stamp_record_calls
         )
@@ -1428,8 +1447,9 @@ pub(super) fn prove_stamp_job(
 /// against the exact bindings before a repeat set takes it.
 enum CompareOutcome {
     Hit(Arc<[crate::capture::BoundTexture]>, Arc<[u8]>),
-    /// Bytes differ: the changed snapshot range.
-    Changed(Arc<[(u32, usize)]>),
+    /// Bytes differ: the changed snapshot range, with the
+    /// prover's carried copy where it made one.
+    Changed(Arc<[ChangedRange]>),
     Declined,
 }
 
@@ -1453,7 +1473,10 @@ enum RangeVerdict {
         generation: u64,
         stamp: u8,
     },
-    Changed(Arc<[u8]>),
+    Changed {
+        held: Arc<[u8]>,
+        carry: Option<CarriedBytes>,
+    },
     Declined,
 }
 
@@ -1738,7 +1761,7 @@ fn compare_convert(
             dep_dedup,
         ) {
             CompareRanges::Equal(recordable) => recordable,
-            CompareRanges::Changed(addr, len) => {
+            CompareRanges::Changed(changed) => {
                 record_equal_siblings(
                     snaps,
                     stats,
@@ -1748,7 +1771,7 @@ fn compare_convert(
                     &mut plan,
                     compare_scratch,
                 );
-                return Some(Err(Arc::<[(u32, usize)]>::from([(addr, len)])));
+                return Some(Err(Arc::<[ChangedRange]>::from([changed])));
             }
             CompareRanges::Declined => {
                 record_equal_siblings(
@@ -1801,8 +1824,9 @@ enum CompareRanges {
     Equal(bool),
     /// Live bytes differ from the held buffer of this
     /// snapshot range: the verdict the apply rebuild takes
-    /// instead of comparing the range a second time.
-    Changed(u32, usize),
+    /// instead of comparing the range a second time, with
+    /// the prover's carried copy where it made one.
+    Changed(ChangedRange),
     /// An unmapped range: no verdict either way.
     Declined,
 }
@@ -1926,6 +1950,39 @@ fn remember_equal(
     recordable
 }
 
+/// The changed range's establishment copy, made here
+/// beside the verdict for the build to establish from -
+/// see [`CarriedBytes`] for the terms. `activity` is the
+/// accounting captured after the range armed and before
+/// it compared; a landing in flight there, a backing
+/// with no epoch to account a writer with, or one that
+/// lends no whole range to copy from carries nothing,
+/// and the build copies live bytes as it always did.
+fn carry_changed(
+    mem: &mut (dyn GuestMemory + '_),
+    base: u32,
+    generation: u64,
+    range: &super::snapshots::CompareRange,
+    off: usize,
+    activity: StampActivity,
+    stats: &StampStats,
+) -> Option<CarriedBytes> {
+    if !activity.quiescent() || mem.dirty_epoch().is_none() {
+        return None;
+    }
+    let bytes: Arc<[u8]> = Arc::from(mem.borrow(off, range.held.len())?);
+    StampStats::note(&stats.compare_carried);
+    StampStats::note_by(&stats.compare_carried_bytes, bytes.len() as u64);
+    crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
+    Some(CarriedBytes {
+        bytes,
+        held: range.held.clone(),
+        activity,
+        base,
+        generation,
+    })
+}
+
 /// Live guest bytes against each held buffer, dirty runs
 /// only where the plan's recorded stamp names them. A run
 /// the map will not answer for compares whole instead.
@@ -1990,6 +2047,13 @@ fn remember_equal(
 /// ladder's, and comparing them would pay bytes no proof
 /// asked for - and a remembered changed range likewise
 /// decides the set without comparing its fresh siblings.
+/// The changed range itself is copied whole beside its
+/// verdict where [`carry_changed`]'s terms allow, so the
+/// establishment the verdict owes the build is paid here,
+/// beside the guest, instead of inside the flip settle;
+/// the accounting capture above is the carry's token, and
+/// a writer landing anywhere between it and the build
+/// declines the carry back to the build's own copy.
 fn compare_ranges(
     mem: &mut (dyn GuestMemory + '_),
     base: u32,
@@ -2040,7 +2104,7 @@ fn compare_ranges(
     compare.clean_skipped.clear();
     compare.remembered_equal.clear();
     compare.equal_siblings.clear();
-    let mut remembered_changed: Option<(u32, usize)> = None;
+    let mut remembered_changed: Option<ChangedRange> = None;
     for (index, range) in ranges.iter().enumerate() {
         let key = key_of(range);
         if compare.fresh.iter().any(|&at| key_of(&ranges[at]) == key) {
@@ -2085,9 +2149,14 @@ fn compare_ranges(
                 let sibling = *recordable && plan_stamp <= *stamp;
                 compare.remembered_equal.push((index, sibling));
             }
-            Some(RangeVerdict::Changed(held)) if Arc::ptr_eq(held, &range.held) => {
+            Some(RangeVerdict::Changed { held, carry })
+                if Arc::ptr_eq(held, &range.held) =>
+            {
                 StampStats::note(&stats.compare_range_dedup);
-                remembered_changed.get_or_insert((range.addr, range.held.len()));
+                remembered_changed.get_or_insert_with(|| ChangedRange {
+                    range: (range.addr, range.held.len()),
+                    carry: carry.clone(),
+                });
             }
             Some(RangeVerdict::Declined) => {
                 StampStats::note(&stats.compare_range_dedup);
@@ -2129,7 +2198,7 @@ fn compare_ranges(
             return CompareRanges::Declined;
         }
     }
-    if let Some((addr, len)) = remembered_changed {
+    if let Some(changed) = remembered_changed {
         remember_equal(
             mem,
             base,
@@ -2140,7 +2209,7 @@ fn compare_ranges(
             dedup,
             0,
         );
-        return CompareRanges::Changed(addr, len);
+        return CompareRanges::Changed(changed);
     }
     compare.runs.clear();
     compare.spans.clear();
@@ -2235,6 +2304,7 @@ fn compare_ranges(
                     .iter()
                     .position(|&at| at == index)
                     .expect("a compared range is fresh");
+                let activity = compare.activity[upto];
                 remember_equal(
                     mem,
                     base,
@@ -2245,11 +2315,18 @@ fn compare_ranges(
                     dedup,
                     upto,
                 );
+                let changed = ChangedRange {
+                    range: (range.addr, range.held.len()),
+                    carry: carry_changed(mem, base, generation, range, off, activity, stats),
+                };
                 dedup.insert(
                     key_of(range),
-                    RangeVerdict::Changed(range.held.clone()),
+                    RangeVerdict::Changed {
+                        held: range.held.clone(),
+                        carry: changed.carry.clone(),
+                    },
                 );
-                return CompareRanges::Changed(range.addr, range.held.len());
+                return CompareRanges::Changed(changed);
             }
             at += n;
         }
@@ -2902,9 +2979,11 @@ pub(super) struct DeferredTextures {
 pub(super) enum TexSet {
     Hit(Arc<[crate::capture::BoundTexture]>),
     /// Key, bindings, and the snapshot ranges the prover's
-    /// compare proved changed - empty where no compare
-    /// decided, so the guest ladder still decides those.
-    Miss(u64, Arc<[TextureBinding]>, Arc<[(u32, usize)]>),
+    /// compare proved changed, each with its carried
+    /// establishment where the prover copied one - empty
+    /// where no compare decided, so the guest ladder still
+    /// decides those.
+    Miss(u64, Arc<[TextureBinding]>, Arc<[ChangedRange]>),
 }
 
 impl TexSet {

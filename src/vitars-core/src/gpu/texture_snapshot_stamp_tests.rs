@@ -41,6 +41,11 @@ struct StampedMemory {
     map: Arc<Vec<AtomicU8>>,
     stack: Arc<Vec<AtomicBool>>,
     epoch: Arc<AtomicU8>,
+    // The landing accounting, shared with the lent map as the
+    // engine's tracker shares it: a guest store completes a
+    // landing here, so a proof window either side of one
+    // declines exactly as it declines on the engine.
+    activity: Arc<Mutex<StampActivity>>,
     c: Counters,
 }
 
@@ -171,6 +176,7 @@ impl StampedMemory {
                     .collect(),
             ),
             epoch: Arc::new(AtomicU8::new(1)),
+            activity: Arc::new(Mutex::new(StampActivity::default())),
             c,
         }
     }
@@ -182,7 +188,7 @@ impl StampedMemory {
             map: self.map.clone(),
             stack: self.stack.clone(),
             epoch: self.epoch.clone(),
-            activity: Arc::new(Mutex::new(StampActivity::default())),
+            activity: self.activity.clone(),
             complete_on_scan: Arc::new(AtomicU32::new(0)),
             panic_on_scan: Arc::new(AtomicBool::new(false)),
             scans: Arc::new(AtomicU32::new(0)),
@@ -192,9 +198,12 @@ impl StampedMemory {
     }
 
     /// A GUEST store: change the bytes and stamp the page, exactly as guest execution does.
+    /// The landing completes in the shared accounting, as the
+    /// engine's trap completes its own.
     fn guest_store(&mut self, off: usize, value: u8) {
         self.bytes[off] = value;
         self.map[off >> 12].store(self.epoch.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.activity.lock().unwrap().completed += 1;
     }
 }
 
@@ -208,8 +217,12 @@ impl GuestMemory for StampedMemory {
         }
         let shift = DIRTY_SHIFT;
         let last = ((off + len - 1) >> shift).min(self.stack.len().saturating_sub(1));
+        let mut fresh = false;
         for f in &self.stack[(off >> shift).min(last)..=last] {
-            f.store(true, Ordering::SeqCst);
+            fresh |= !f.swap(true, Ordering::SeqCst);
+        }
+        if fresh {
+            self.activity.lock().unwrap().completed += 1;
         }
     }
     fn read(&self, off: usize, buf: &mut [u8]) {
@@ -294,7 +307,7 @@ impl GuestMemory for StampedMemory {
     }
     fn stamp_activity_range(&self, _off: usize, _len: usize) -> StampActivity {
         self.c.activity_reads.set(self.c.activity_reads.get() + 1);
-        StampActivity::default()
+        *self.activity.lock().unwrap()
     }
     fn rebase_dirty_epoch(&self, floor: u8) -> Option<u8> {
         for s in self.map.iter() {
@@ -5390,11 +5403,11 @@ fn compare_changed_verdict_skips_the_guest_compare() {
         .flatten()
         .expect("one resolved draw");
     match &resolved.frag {
-        TexSet::Miss(_, _, changed) => assert_eq!(
-            &**changed,
-            &[(binding.addr, 2 * PAGE)],
-            "the changed range rides the miss"
-        ),
+        TexSet::Miss(_, _, changed) => {
+            assert_eq!(changed.len(), 1, "one changed range rides the miss");
+            assert_eq!(changed[0].range, (binding.addr, 2 * PAGE));
+            assert!(changed[0].carry.is_some(), "with its carried copy");
+        }
         TexSet::Hit(_) => panic!("changed bytes must miss"),
     }
     let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
@@ -5435,7 +5448,7 @@ fn a_noted_changed_range_rereads_without_the_whole_compare() {
     snaps.stamps.clear();
     mem.guest_store(7, 0xAB);
     mem.guest_store(4 * PAGE + 7, 0xCD);
-    snaps.note_compare_changed(&[(0, len)]);
+    snaps.note_compare_changed(&[ChangedRange::bare((0, len))]);
     let borrows = c.borrows.get();
     let noted = {
         let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
@@ -6934,7 +6947,8 @@ fn a_declined_compare_records_its_equal_siblings() {
     for (out, (bindings, _)) in job.out.iter().zip(&sets) {
         match out.as_ref().map(|t| &t.frag) {
             Some(TexSet::Miss(_, _, changed)) => {
-                assert_eq!(&**changed, &[(bindings[1].addr, PAGE)])
+                assert_eq!(changed.len(), 1);
+                assert_eq!(changed[0].range, (bindings[1].addr, PAGE));
             }
             _ => panic!("every set declines on its changed dependency"),
         }
@@ -8544,7 +8558,7 @@ fn compare_changed_bench() {
                 }
                 mem.guest_store(len - 1, round as u8);
                 if noted {
-                    snaps.note_compare_changed(&[(0, len)]);
+                    snaps.note_compare_changed(&[ChangedRange::bare((0, len))]);
                 }
                 let started = std::time::Instant::now();
                 let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
@@ -8997,6 +9011,253 @@ fn unlent_whole_copy_bench() {
         started.elapsed(),
         c.reads.get(),
         c.bytes_read.get(),
+        c.protects.get()
+    );
+}
+
+/// A COMPARE-CHANGED ESTABLISHMENT CARRIES ITS BYTES FROM
+/// THE PROVER. The changed verdict used to ride the miss
+/// as a bare range and the guest build then copied the
+/// whole range inside the flip settle - 3.59 GB of it
+/// cumulative on the phone log - although the prover had
+/// just read those bytes to decide them changed. The
+/// prover now copies the range whole beside its verdict
+/// and the build establishes from the carried buffer,
+/// borrowing nothing, where the landing accounting over
+/// the range stands quiescent and unchanged from the
+/// compare's own capture to the build: a guest rewriting
+/// the range between the two completes a landing, the
+/// carry declines, and the build copies live bytes
+/// exactly as before. The whole arm before the
+/// establishment stands either way, and the stamp the
+/// carried establishment records proves the next scene.
+#[test]
+fn a_compare_changed_establishment_carries_its_bytes() {
+    let binding = stamp_binding();
+    let c = Counters::default();
+    let mut mem = StampedMemory::new(64 * PAGE, c.clone());
+    mem.bytes[8 * PAGE..10 * PAGE].fill(3);
+    let (st, list) = state_with_kept_set(&mut mem, &binding);
+    let lent = mem.lent();
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    // Prove one changed scene, then establish the noted
+    // range as the build does and re-file the rebuilt list
+    // as `finish_miss` files it, returning that list.
+    let prove_and_build = |mem: &mut StampedMemory,
+                           regs: &mut [u32; REG_COUNT],
+                           vfp: &mut [u32; VFP_ARG_COUNT],
+                           scene: u64,
+                           held: &Arc<[crate::capture::BoundTexture]>,
+                           rewrite: Option<u8>|
+     -> Arc<[crate::capture::BoundTexture]> {
+        st.texture_snapshots.lock().unwrap().begin_scene();
+        let mut job = StampJob::for_test(scene, vec![deferred_tex(&binding, true)]);
+        let stats = StampStats::default();
+        c.borrows.set(0);
+        c.protects.set(0);
+        prove_stamp_job(
+            &st.texture_snapshots,
+            &lent.handle(0),
+            Some((mem, 0)),
+            &mut job,
+            &stats,
+        );
+        assert_eq!(stats.snapshot().compare_changed, 1);
+        assert_eq!(
+            (c.borrows.get(), c.protects.get()),
+            (2, 1),
+            "the dirty page compared, the whole range copied beside the verdict, one arm span"
+        );
+        if let Some(value) = rewrite {
+            mem.guest_store(8 * PAGE, value);
+        }
+        let resolved = job
+            .out
+            .into_iter()
+            .next()
+            .flatten()
+            .expect("one resolved draw");
+        let TexSet::Miss(_, _, changed) = resolved.frag else {
+            panic!("changed bytes must miss");
+        };
+        let mut snaps = st.texture_snapshots.lock().unwrap();
+        snaps.note_compare_changed(&changed);
+        c.borrows.set(0);
+        c.protects.set(0);
+        let ctx = ctx_over(regs, vfp, mem);
+        let pixels = snaps.get_or_read(&ctx, binding.addr, 2 * PAGE);
+        let mut tex = held[0].clone();
+        tex.pixels = pixels;
+        let entry = DecodedEntry {
+            res: Ok(tex.clone()),
+            snap: Some((binding.addr, 2 * PAGE)),
+            valid_scene: snaps.scene_seq,
+            stamp: snaps.proof_stamp((binding.addr, 2 * PAGE)),
+            used_frame: snaps.frame_seq,
+            palette: None,
+        };
+        snaps.decoded.insert((binding.addr, binding.words), entry);
+        let key = fold_set_key(9, std::slice::from_ref(&binding));
+        let live: Arc<[crate::capture::BoundTexture]> = vec![tex].into();
+        snaps.set_insert(key, 9, std::slice::from_ref(&binding), live.clone());
+        live
+    };
+    mem.guest_store(8 * PAGE, 9);
+    let live = prove_and_build(&mut mem, &mut regs, &mut vfp, 1, &list, None);
+    assert!(!Arc::ptr_eq(&live, &list), "the set rebuilds");
+    assert!(live[0].pixels.contains(&9), "over the carried byte");
+    assert_eq!(
+        (c.borrows.get(), c.protects.get()),
+        (0, 1),
+        "the build copies nothing; the whole range still arms before it establishes"
+    );
+    // The stamp the carried establishment recorded proves
+    // the next scene from the map alone.
+    st.texture_snapshots.lock().unwrap().begin_scene();
+    let mut job = StampJob::for_test(2, vec![deferred_tex(&binding, true)]);
+    let stats = StampStats::default();
+    prove_stamp_job(
+        &st.texture_snapshots,
+        &lent.handle(0),
+        Some((&mut mem, 0)),
+        &mut job,
+        &stats,
+    );
+    assert!(matches!(
+        job.out.first().and_then(|o| o.as_ref()).map(|t| &t.frag),
+        Some(TexSet::Hit(got)) if Arc::ptr_eq(got, &live)
+    ));
+    let s = stats.snapshot();
+    assert_eq!(
+        (s.hits, s.compare_hits, s.compare_bytes),
+        (1, 0, 0),
+        "recorded stamp proves, no re-compare"
+    );
+    // A guest rewriting the range between the prover's
+    // copy and the build declines the carry: the build
+    // copies the live byte, never the carried one.
+    mem.guest_store(8 * PAGE, 10);
+    let live = prove_and_build(&mut mem, &mut regs, &mut vfp, 3, &live, Some(11));
+    assert!(live[0].pixels.contains(&11), "over the live byte");
+    assert!(!live[0].pixels.contains(&10), "not the carried byte");
+    assert_eq!(
+        (c.borrows.get(), c.protects.get()),
+        (1, 1),
+        "a declined carry copies whole in the build, as before"
+    );
+}
+
+/// Carried-establishment bench, ignored, local synthetic:
+/// thirty-two sets of one 128 KiB dependency each, the
+/// guest rewriting a byte of every range a scene, the
+/// prover comparing and the establishment re-reading in
+/// turn, the rebuilt list re-filed as the build files it.
+/// Counts printed, not asserted, so the same bench runs
+/// before and after the carry; times are this host's,
+/// split prover against establishment, not a phone's.
+#[test]
+#[ignore]
+fn compare_carried_establishment_bench() {
+    const SETS: usize = 32;
+    const SCENES: usize = 50;
+    const LEN: usize = 32 * PAGE;
+    let c = Counters::default();
+    let mut mem = StampedMemory::new((16 + SETS * 40) * PAGE, c.clone());
+    let (mut regs, mut vfp) = ([0u32; REG_COUNT], [0u32; VFP_ARG_COUNT]);
+    let mut snaps = TextureSnapshots::new();
+    let words = [0x1111_2222, 0x3333_4444, 0, 0];
+    let mut bindings = Vec::new();
+    for i in 0..SETS {
+        let addr = ((8 + i * 40) * PAGE) as u32;
+        mem.bytes[addr as usize..addr as usize + LEN].fill(3);
+        let binding = TextureBinding {
+            unit: 0,
+            addr,
+            words,
+            from_precomputed: false,
+        };
+        let key = fold_set_key(9, std::slice::from_ref(&binding));
+        kept_set(&mut mem, &mut snaps, &mut regs, &mut vfp, 0, addr, LEN, key, 9);
+        bindings.push(binding);
+    }
+    let snaps = Arc::new(Mutex::new(snaps));
+    let lent = mem.lent();
+    c.borrows.set(0);
+    c.protects.set(0);
+    let mut prover = std::time::Duration::ZERO;
+    let mut build = std::time::Duration::ZERO;
+    for scene in 0..SCENES {
+        for binding in &bindings {
+            mem.guest_store(binding.addr as usize, 9 + (scene % 2) as u8);
+        }
+        snaps.lock().unwrap().begin_scene();
+        let tex: Vec<_> = bindings
+            .iter()
+            .map(|binding| deferred_tex(binding, true))
+            .collect();
+        let mut job = StampJob::for_test(scene as u64 + 1, tex);
+        let started = std::time::Instant::now();
+        prove_stamp_job(
+            &snaps,
+            &lent.handle(0),
+            Some((&mut mem, 0)),
+            &mut job,
+            &StampStats::default(),
+        );
+        prover += started.elapsed();
+        let started = std::time::Instant::now();
+        {
+            let mut snaps = snaps.lock().unwrap();
+            for (out, binding) in job.out.into_iter().flatten().zip(&bindings) {
+                let TexSet::Miss(_, _, changed) = out.frag else {
+                    panic!("every set declines on its changed range");
+                };
+                snaps.note_compare_changed(&changed);
+                let ctx = ctx_over(&mut regs, &mut vfp, &mut mem);
+                let pixels = snaps.get_or_read(&ctx, binding.addr, LEN);
+                let tex = crate::capture::BoundTexture {
+                    unit: 0,
+                    base_format: 0x0c,
+                    swizzle: 0,
+                    tex_type: 3,
+                    width: 64,
+                    height: 64,
+                    stride: 256,
+                    faces: 1,
+                    face_bytes: LEN as u32,
+                    levels: 1,
+                    declared_levels: 1,
+                    data_addr: binding.addr,
+                    pixels,
+                    pixels_id: 7,
+                    u_addr_mode: 0,
+                    v_addr_mode: 0,
+                    lod_bias: 0,
+                    lod_min: 0,
+                    min_filter: 0,
+                    mag_filter: 0,
+                    mip_filter: 0,
+                    gamma: 0,
+                    yuv_profile: 0,
+                };
+                let entry = DecodedEntry {
+                    res: Ok(tex.clone()),
+                    snap: Some((binding.addr, LEN)),
+                    valid_scene: snaps.scene_seq,
+                    stamp: snaps.proof_stamp((binding.addr, LEN)),
+                    used_frame: snaps.frame_seq,
+                    palette: None,
+                };
+                snaps.decoded.insert((binding.addr, words), entry);
+                let key = fold_set_key(9, std::slice::from_ref(binding));
+                snaps.set_insert(key, 9, std::slice::from_ref(binding), vec![tex].into());
+            }
+        }
+        build += started.elapsed();
+    }
+    eprintln!(
+        "compare carried bench (local synthetic): {SCENES} scenes of {SETS} changed 128 KiB ranges, prover {prover:?}, establishment {build:?}, borrows {}, protects {}",
+        c.borrows.get(),
         c.protects.get()
     );
 }

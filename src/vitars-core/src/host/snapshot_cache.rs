@@ -67,6 +67,77 @@ pub(super) struct IdentityHistoryEntry {
     pub(super) stamp: Option<(u8, u64)>,
 }
 
+/// One snapshot range a compare proved changed, riding
+/// the miss to the rebuild that establishes it: the range,
+/// and where the prover copied its live bytes whole beside
+/// the verdict, the carried establishment - see
+/// [`CarriedBytes`] for the terms the build may spend it
+/// on. A bare range is the verdict alone, and the build
+/// copies live bytes exactly as it did before the carry.
+#[derive(Clone)]
+pub(super) struct ChangedRange {
+    pub(super) range: (u32, usize),
+    pub(super) carry: Option<CarriedBytes>,
+}
+
+impl ChangedRange {
+    /// A changed verdict with no carried bytes, as the
+    /// tests note one the prover never decided.
+    #[cfg(test)]
+    pub(super) fn bare(range: (u32, usize)) -> Self {
+        Self { range, carry: None }
+    }
+}
+
+/// The establishment copy of a changed range, made by the
+/// prover beside its verdict so the guest build inside the
+/// flip settle need not copy the range a second time -
+/// the copy the phone log carried 3.59 GB of cumulative
+/// under compare-changed. The bytes are guest memory's at
+/// the compare, and they stay spendable only while no
+/// writer can have touched the range since: the compare
+/// armed the range's dirty runs before reading it, its
+/// clean pages were still armed under the recorded stamp
+/// on the same argument a compare hit records its stamp
+/// on, and every writer over an armed page - a guest
+/// store through the trap, a host or fast-import write,
+/// an authored picture's pre-stamp - registers a stamp
+/// landing over it, so the landing accounting captured
+/// after the arm and before the compare, quiescent there
+/// and unchanged at the build, proves no byte moved in
+/// between. The writers that stamp nothing are gated on
+/// no armed page, which a range armed this way never is.
+/// The build still arms the whole range before it
+/// establishes and records its stamp on the ordinary
+/// terms, so a store after the build traps and stamps at
+/// or after that stamp exactly as after a copied
+/// establishment. Any term failing - a landing completed
+/// or in flight, the resident buffer no longer the held
+/// one the compare decided against (nor the carried
+/// buffer an earlier build already established), another
+/// region base, a renumbered generation, no epoch armed
+/// to record against - declines the carry whole and the
+/// build copies live bytes, at worst paying the prover's
+/// copy beside its own where the guest rewrote the range
+/// between the two, which the carried and declined exit
+/// counts name on the log.
+#[derive(Clone)]
+pub(super) struct CarriedBytes {
+    /// The live bytes the prover copied whole.
+    pub(super) bytes: Arc<[u8]>,
+    /// The held buffer the compare decided against: the
+    /// resident entry must still be this buffer, or the
+    /// carried one an earlier build established from it.
+    pub(super) held: Arc<[u8]>,
+    /// Landing accounting over the range, captured after
+    /// the compare armed it and before it read a byte.
+    pub(super) activity: StampActivity,
+    /// The guest-region base the offsets rebased from.
+    pub(super) base: u32,
+    /// The stamp generation the compare planned in.
+    pub(super) generation: u64,
+}
+
 /// Snapshots of guest texture bytes, keyed by (guest data address, byte length).
 ///
 /// # The problem
@@ -196,10 +267,12 @@ pub(super) struct TextureSnapshots {
     /// unchanged since the last frame", and once per scene is what tests it.
     pub(super) checked_this_scene: FxHashSet<(u32, usize)>,
     /// Snapshot ranges a compare proved changed, noted for
-    /// one rebuild: `get_or_read` re-reads a noted range
-    /// without comparing it again, and the note is consumed
+    /// one rebuild: `get_or_read` establishes a noted range
+    /// without comparing it again, from the carried bytes
+    /// where the note holds them and their terms stand -
+    /// see [`CarriedBytes`] - and the note is consumed
     /// there or cleared by the rebuild that noted it.
-    pub(super) compare_changed: FxHashSet<(u32, usize)>,
+    pub(super) compare_changed: FxHashMap<(u32, usize), Option<CarriedBytes>>,
     /// Guest threads are resumed in parallel right now, so a peer
     /// may store into a texture between two draws of one scene -
     /// or during the host call serving one. The scene-scoped

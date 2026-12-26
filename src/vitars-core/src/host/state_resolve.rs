@@ -1090,15 +1090,19 @@ impl VitaState {
     /// prover's compare proved changed skips the ladder: its
     /// verdict already decided the kept list stale, and the
     /// changed ranges are noted on the snapshot cache so the
-    /// build re-reads them without comparing them again -
+    /// build establishes them without comparing them again -
     /// the second compare of the same dirty bytes, on the
     /// guest thread inside the flip settle, is the cost the
-    /// prover's compare exists to move. The build still reads
-    /// live bytes and `set_insert` still replaces the entry,
-    /// so a range rewritten since the compare - even back to
-    /// the held bytes - answers current, at worst with a
+    /// prover's compare exists to move. Where the prover
+    /// carried the establishment copy beside its verdict
+    /// and no writer has landed over the range since, the
+    /// build establishes from that buffer and copies
+    /// nothing; a range rewritten since the compare - even
+    /// back to the held bytes - declines the carry and
+    /// answers current from live bytes, at worst with a
     /// fresh buffer identity where the ladder would have
-    /// kept the old one.
+    /// kept the old one, and `set_insert` still replaces
+    /// the entry either way.
     #[allow(clippy::too_many_arguments)]
     fn finish_miss(
         &mut self,
@@ -1107,7 +1111,7 @@ impl VitaState {
         tag: u64,
         albedo: Option<u32>,
         binds: Arc<[TextureBinding]>,
-        changed: &[(u32, usize)],
+        changed: &[ChangedRange],
         memo: &mut FinishMemo,
         build: impl FnOnce(&mut Self, &[TextureBinding]) -> Arc<[crate::capture::BoundTexture]>,
     ) -> Arc<[crate::capture::BoundTexture]> {

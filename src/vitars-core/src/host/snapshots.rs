@@ -372,6 +372,19 @@ static TEX_FRESH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 static TEX_COMPARE_CHANGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TEX_COMPARE_CHANGED_BYTES: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+/// Compare-changed establishments spent from the prover's
+/// carried copy, and carries the build declined back to
+/// its own copy - the split that says whether moving the
+/// establishment copy to the prover pays beside a guest
+/// rewriting the range between the two. Subsets of the
+/// compare-changed exits above, bytes likewise.
+static TEX_COMPARE_CARRIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TEX_COMPARE_CARRIED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static TEX_COMPARE_CARRY_DECLINED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static TEX_COMPARE_CARRY_DECLINED_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 /// Stamp recordings declined because a landing overlapped
 /// the establishment, over every recording decision (texture,
 /// vertex, index and window alike): a decline is paid back
@@ -399,6 +412,10 @@ pub(super) struct TexReadStats {
     pub(super) fresh: u64,
     pub(super) compare_changed: u64,
     pub(super) compare_changed_bytes: u64,
+    pub(super) compare_carried: u64,
+    pub(super) compare_carried_bytes: u64,
+    pub(super) compare_carry_declined: u64,
+    pub(super) compare_carry_declined_bytes: u64,
     pub(super) stamp_record_calls: u64,
     pub(super) stamp_record_declined: u64,
 }
@@ -423,6 +440,10 @@ pub(super) fn tex_read_stats() -> TexReadStats {
         fresh: TEX_FRESH.load(Relaxed),
         compare_changed: TEX_COMPARE_CHANGED.load(Relaxed),
         compare_changed_bytes: TEX_COMPARE_CHANGED_BYTES.load(Relaxed),
+        compare_carried: TEX_COMPARE_CARRIED.load(Relaxed),
+        compare_carried_bytes: TEX_COMPARE_CARRIED_BYTES.load(Relaxed),
+        compare_carry_declined: TEX_COMPARE_CARRY_DECLINED.load(Relaxed),
+        compare_carry_declined_bytes: TEX_COMPARE_CARRY_DECLINED_BYTES.load(Relaxed),
         stamp_record_calls: STAMP_RECORD_CALLS.load(Relaxed),
         stamp_record_declined: STAMP_RECORD_DECLINED.load(Relaxed),
     }
@@ -517,14 +538,17 @@ impl TextureSnapshots {
 
     /// Note ranges a compare proved changed, for the rebuild
     /// that follows: see [`Self::compare_changed`].
-    pub(super) fn note_compare_changed(&mut self, ranges: &[(u32, usize)]) {
-        self.compare_changed.extend(ranges.iter().copied());
+    pub(super) fn note_compare_changed(&mut self, ranges: &[ChangedRange]) {
+        for changed in ranges {
+            self.compare_changed
+                .insert(changed.range, changed.carry.clone());
+        }
     }
 
     /// Drop notes the rebuild did not consume.
-    pub(super) fn clear_compare_changed(&mut self, ranges: &[(u32, usize)]) {
-        for range in ranges {
-            self.compare_changed.remove(range);
+    pub(super) fn clear_compare_changed(&mut self, ranges: &[ChangedRange]) {
+        for changed in ranges {
+            self.compare_changed.remove(&changed.range);
         }
     }
 
@@ -533,10 +557,10 @@ impl TextureSnapshots {
     /// for it ahead of the re-read.
     fn decoded_compare_changed(&self, e: &DecodedEntry) -> bool {
         !self.compare_changed.is_empty()
-            && (e.snap.is_some_and(|s| self.compare_changed.contains(&s))
+            && (e.snap.is_some_and(|s| self.compare_changed.contains_key(&s))
                 || e.palette
                     .as_ref()
-                    .is_some_and(|p| self.compare_changed.contains(&p.snap)))
+                    .is_some_and(|p| self.compare_changed.contains_key(&p.snap)))
     }
 
     /// The current bytes of the texture of `len` bytes at guest address `addr`,
@@ -593,24 +617,70 @@ impl TextureSnapshots {
         // refcount where holding the borrow is a restructuring of everything under it.
         let existing = self.entries.get(&(addr, len)).cloned();
         // A compare already proved this range changed against
-        // the resident buffer: re-read it whole, with no
-        // second compare of bytes already decided. The copy
-        // is the one a changed exit owed anyway; what goes
-        // is the memcmp in front of it. Consumed here even
-        // where a scene shortcut would have answered, so a
-        // stale checked mark cannot serve the held bytes
-        // over the verdict.
-        if existing.is_some() && self.compare_changed.remove(&(addr, len)) {
+        // the resident buffer: establish it whole, with no
+        // second compare of bytes already decided. Where the
+        // prover carried its copy beside the verdict and the
+        // carry's terms still stand - see [`CarriedBytes`] -
+        // that buffer establishes here and this thread copies
+        // nothing; a declined or absent carry copies live
+        // bytes exactly as the bare verdict always did.
+        // Consumed here even where a scene shortcut would
+        // have answered, so a stale checked mark cannot serve
+        // the held bytes over the verdict. The whole range
+        // arms before either establishment, as it armed
+        // before the copy: a store after it traps and stamps
+        // at or after the stamp recorded below, and an access
+        // between the prover's arm and this one completed a
+        // landing the carry's accounting check declines on.
+        if let Some(existing) = &existing
+            && let Some(carry) = self.compare_changed.remove(&(addr, len))
+        {
             self.checked_this_scene.insert((addr, len));
             self.mutable.insert((addr, len));
             self.arm_range(ctx, addr, len);
-            let bytes = ctx.read_bytes_arc(addr, len);
+            let had_carry = carry.is_some();
+            let carried = carry.filter(|carry| {
+                self.scene_stamp != 0
+                    && ctx.dirty_epoch().is_some()
+                    && carry.base == ctx.base
+                    && carry.generation == self.stamp_generation
+                    && (Arc::ptr_eq(existing, &carry.held)
+                        || Arc::ptr_eq(existing, &carry.bytes))
+                    && carry.activity.quiescent()
+                    && ctx.stamp_activity_range(addr, len) == carry.activity
+            });
             note_tex_exit(
                 &TEX_COMPARE_CHANGED,
                 Some((&TEX_COMPARE_CHANGED_BYTES, len as u64)),
             );
-            crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
-            self.insert_inner(addr, len, bytes.clone(), None);
+            let bytes = match carried {
+                Some(carry) => {
+                    note_tex_exit(
+                        &TEX_COMPARE_CARRIED,
+                        Some((&TEX_COMPARE_CARRIED_BYTES, len as u64)),
+                    );
+                    // An earlier build already established the
+                    // carried buffer resident: its identity
+                    // stands, and re-inserting it would only
+                    // compare it against itself whole.
+                    if !Arc::ptr_eq(existing, &carry.bytes) {
+                        self.insert_inner(addr, len, carry.bytes.clone(), None);
+                    }
+                    carry.bytes
+                }
+                None => {
+                    if had_carry {
+                        note_tex_exit(
+                            &TEX_COMPARE_CARRY_DECLINED,
+                            Some((&TEX_COMPARE_CARRY_DECLINED_BYTES, len as u64)),
+                        );
+                    }
+                    let bytes = ctx.read_bytes_arc(addr, len);
+                    crate::perf::note_bytes(crate::perf::Phase::DrawTextures, bytes.len());
+                    self.insert_inner(addr, len, bytes.clone(), None);
+                    bytes
+                }
+            };
             if Self::stamp_recordable(ctx, addr, len, activity) {
                 self.restamp(ctx, addr, len);
             }
@@ -4182,10 +4252,10 @@ impl TextureSnapshots {
             .and_then(|e| e.res.as_ref().ok())
             .map(|t| t.pixels.clone());
         let noted_changed = !self.compare_changed.is_empty()
-            && (snap.is_some_and(|s| self.compare_changed.contains(&s))
+            && (snap.is_some_and(|s| self.compare_changed.contains_key(&s))
                 || palette
                     .as_ref()
-                    .is_some_and(|p| self.compare_changed.contains(&p.snap)));
+                    .is_some_and(|p| self.compare_changed.contains_key(&p.snap)));
         if !fallen_dirty
             && !noted_changed
             && let Some(snap) = snap
