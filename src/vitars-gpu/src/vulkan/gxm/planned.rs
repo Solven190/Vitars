@@ -315,7 +315,7 @@ pub(super) struct PlannedScene {
     /// scene, by allocation identity: a mesh redrawn in the
     /// scene copies once. The held allocation keeps the
     /// identity from recycling while the scene plans.
-    pub(super) geometry: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
+    pub(super) geometry: vitars_platform::fasthash::FxHashMap<(usize, usize), (Arc<[u8]>, u64)>,
     /// Arena offsets of first-sighting geometry written
     /// straight into the arena this scene, by source
     /// identity: a dynamic blob redrawn in the scene
@@ -324,8 +324,8 @@ pub(super) struct PlannedScene {
     /// source keeps the identity from recycling while
     /// the scene plans; the clamp map also holds whether
     /// any index clamped, for the repeat's own refusal.
-    pub(super) dynamic_packed: HashMap<RepackKey, (Arc<[u8]>, u64)>,
-    pub(super) dynamic_clamped: HashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
+    pub(super) dynamic_packed: vitars_platform::fasthash::FxHashMap<RepackKey, (Arc<[u8]>, u64)>,
+    pub(super) dynamic_clamped: vitars_platform::fasthash::FxHashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
     /// Arena offsets of SA banks already placed this scene,
     /// by allocation identity and declared extent: draws
     /// sharing one bank allocation - the capture hands the
@@ -334,7 +334,7 @@ pub(super) struct PlannedScene {
     /// held allocation keeps the identity from recycling
     /// while the scene plans; content is never compared, so
     /// distinct allocations of identical bytes place apart.
-    pub(super) sa_banks: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
+    pub(super) sa_banks: vitars_platform::fasthash::FxHashMap<(usize, usize), (Arc<[u8]>, u64)>,
     /// SA placements this scene deduped, and the arena bytes
     /// they did not write, for the chain timing line.
     pub(super) sa_dedup_hits: u64,
@@ -343,7 +343,7 @@ pub(super) struct PlannedScene {
     /// bucketed by identity hash: draws sharing one
     /// captured allocation under one spec pack once.
     /// Bucket lists come from the spares pool.
-    pub(super) window_blocks: HashMap<u64, Vec<WindowPlacement>>,
+    pub(super) window_blocks: vitars_platform::fasthash::FxHashMap<u64, Vec<WindowPlacement>>,
     pub(super) window_buckets: Vec<Vec<WindowPlacement>>,
     pub(super) window_dedup_hits: u64,
     pub(super) window_dedup_bytes: u64,
@@ -354,7 +354,7 @@ pub(super) struct PlannedScene {
     pub(super) window_fills: Vec<PlannedWindowFill>,
     /// Depth blocks already placed this scene, by exact
     /// key: identical blocks bind one offset.
-    pub(super) depth_blocks: HashMap<DepthBlockKey, u64>,
+    pub(super) depth_blocks: vitars_platform::fasthash::FxHashMap<DepthBlockKey, u64>,
     pub(super) depth_dedup_hits: u64,
     pub(super) depth_dedup_bytes: u64,
     /// This scene's arena bytes by family; see

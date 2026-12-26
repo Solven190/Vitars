@@ -122,7 +122,7 @@ pub(super) fn depth_intent(
 /// wholesale at commit, never under a live chain, and untouched
 /// surfaces age out on the same horizon.
 pub(super) struct DepthStore<T> {
-    pub(super) entries: HashMap<DepthKey, DepthEntry<T>>,
+    pub(super) entries: vitars_platform::fasthash::FxHashMap<DepthKey, DepthEntry<T>>,
     pub(super) bytes: usize,
     pub(super) frame: u64,
     /// Staging order, so a commit drains in pass order: cap
@@ -172,7 +172,7 @@ pub(super) fn surface_overlaps(key: DepthKey, stencil_addr: u32, addr: u32, rang
 impl<T> DepthStore<T> {
     pub(super) fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: vitars_platform::fasthash::FxHashMap::default(),
             bytes: 0,
             frame: 0,
             next_seq: 0,

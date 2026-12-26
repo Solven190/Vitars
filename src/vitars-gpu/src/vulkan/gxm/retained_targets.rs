@@ -28,7 +28,7 @@ use super::*;
 /// invalidation, where nothing submitted can still name
 /// it, the callback recycles it by shape at once.
 pub(super) struct RetainedTargets {
-    pub(super) images: HashMap<RetainedKey, RetainedImage>,
+    pub(super) images: vitars_platform::fasthash::FxHashMap<RetainedKey, RetainedImage>,
     pub(super) bytes: usize,
     pub(super) frame: u64,
     seq: u64,
@@ -82,7 +82,7 @@ pub(super) const RETAINED_TTL_FRAMES: u64 = 1800;
 impl RetainedTargets {
     pub(super) fn new() -> Self {
         Self {
-            images: HashMap::new(),
+            images: vitars_platform::fasthash::FxHashMap::default(),
             bytes: 0,
             frame: 0,
             seq: 0,

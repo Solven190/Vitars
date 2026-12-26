@@ -57,10 +57,10 @@ pub(super) fn pair_key_value(gxp: &GxpRecompile, dual_source: bool) -> u64 {
 /// state lives here, beside the pipelines it feeds.
 pub(super) struct ClipVerdict {
     pub(super) mode: NegW,
-    pub(super) by_key: HashMap<u64, Option<ClipStats>>,
-    pub(super) retry: HashMap<u64, u32>,
-    pub(super) by_target: HashMap<(u32, u32, u32), (bool, (f32, f32))>,
-    pub(super) pair_keys: HashMap<PairIdentity, (u64, Arc<[u8]>, Arc<[u8]>, Arc<[u8]>)>,
+    pub(super) by_key: vitars_platform::fasthash::FxHashMap<u64, Option<ClipStats>>,
+    pub(super) retry: vitars_platform::fasthash::FxHashMap<u64, u32>,
+    pub(super) by_target: vitars_platform::fasthash::FxHashMap<(u32, u32, u32), (bool, (f32, f32))>,
+    pub(super) pair_keys: vitars_platform::fasthash::FxHashMap<PairIdentity, (u64, Arc<[u8]>, Arc<[u8]>, Arc<[u8]>)>,
 }
 
 impl ClipVerdict {
@@ -75,10 +75,10 @@ impl ClipVerdict {
                 Some("force") => NegW::Force,
                 _ => NegW::Auto,
             },
-            by_key: HashMap::new(),
-            retry: HashMap::new(),
-            by_target: HashMap::new(),
-            pair_keys: HashMap::new(),
+            by_key: vitars_platform::fasthash::FxHashMap::default(),
+            retry: vitars_platform::fasthash::FxHashMap::default(),
+            by_target: vitars_platform::fasthash::FxHashMap::default(),
+            pair_keys: vitars_platform::fasthash::FxHashMap::default(),
         }
     }
 
@@ -282,10 +282,10 @@ mod tests {
     fn verdict(mode: NegW) -> ClipVerdict {
         ClipVerdict {
             mode,
-            by_key: HashMap::new(),
-            retry: HashMap::new(),
-            by_target: HashMap::new(),
-            pair_keys: HashMap::new(),
+            by_key: vitars_platform::fasthash::FxHashMap::default(),
+            retry: vitars_platform::fasthash::FxHashMap::default(),
+            by_target: vitars_platform::fasthash::FxHashMap::default(),
+            pair_keys: vitars_platform::fasthash::FxHashMap::default(),
         }
     }
 

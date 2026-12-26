@@ -36,20 +36,20 @@ pub(super) struct PlanSpares {
     pub(super) staging_writes: Vec<StagingWrite>,
     pub(super) draws: Vec<PlannedDraw>,
     pub(super) textures: Vec<PlannedTexture>,
-    pub(super) geometry: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
+    pub(super) geometry: vitars_platform::fasthash::FxHashMap<(usize, usize), (Arc<[u8]>, u64)>,
     /// The scene dynamic-geometry dedup maps, returned
     /// cleared with the geometry map.
-    pub(super) dynamic_packed: HashMap<RepackKey, (Arc<[u8]>, u64)>,
-    pub(super) dynamic_clamped: HashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
+    pub(super) dynamic_packed: vitars_platform::fasthash::FxHashMap<RepackKey, (Arc<[u8]>, u64)>,
+    pub(super) dynamic_clamped: vitars_platform::fasthash::FxHashMap<ClampKey, (Arc<[u8]>, u64, bool)>,
     /// The scene SA-bank arena dedup map, returned cleared
     /// with the geometry map.
-    pub(super) sa_banks: HashMap<(usize, usize), (Arc<[u8]>, u64)>,
+    pub(super) sa_banks: vitars_platform::fasthash::FxHashMap<(usize, usize), (Arc<[u8]>, u64)>,
     /// The scene window and depth dedup maps, returned
     /// cleared with the geometry map; the window bucket
     /// lists pool beside their map.
-    pub(super) window_blocks: HashMap<u64, Vec<WindowPlacement>>,
+    pub(super) window_blocks: vitars_platform::fasthash::FxHashMap<u64, Vec<WindowPlacement>>,
     pub(super) window_buckets: Vec<Vec<WindowPlacement>>,
-    pub(super) depth_blocks: HashMap<DepthBlockKey, u64>,
+    pub(super) depth_blocks: vitars_platform::fasthash::FxHashMap<DepthBlockKey, u64>,
     /// The scene texture dedup indexes, returned cleared
     /// after planning so their maps refill instead of
     /// reallocating a scene.
