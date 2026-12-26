@@ -114,6 +114,7 @@ pub(super) fn byte_view_parts_mixed(
         components,
         true,
         verdict,
+        None,
     )
 }
 
@@ -176,7 +177,43 @@ pub(super) fn guest_decode_parts_mixed(
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     guest_decode_spec(texture)?;
     let texel_bytes = u32::try_from(descriptor_bytes(texture.base_format)?).ok()?;
-    byte_space_parts(texture, surfaces, injected, texel_bytes, 0, false, verdict)
+    byte_space_parts(
+        texture,
+        surfaces,
+        injected,
+        texel_bytes,
+        0,
+        false,
+        verdict,
+        None,
+    )
+}
+
+/// The guest decode parts answering from the seed
+/// judgement's carried touching list beside its
+/// verdict: the surfaces the descriptor's tight rows
+/// touch, by their place among `surfaces`, spelled
+/// by the GPU seed over the same descriptor and
+/// surfaces, so the parts build no touching list of
+/// their own.
+pub(super) fn guest_decode_parts_judged_touching(
+    texture: &GxmTexture,
+    surfaces: &[TargetSurface],
+    verdict: &mut OverlayVerdict,
+    touching: &[usize],
+) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
+    guest_decode_spec(texture)?;
+    let texel_bytes = u32::try_from(descriptor_bytes(texture.base_format)?).ok()?;
+    byte_space_parts(
+        texture,
+        surfaces,
+        &[],
+        texel_bytes,
+        0,
+        false,
+        verdict,
+        Some(touching),
+    )
 }
 
 /// The parts landing the descriptor's guest byte
@@ -186,7 +223,10 @@ pub(super) fn guest_decode_parts_mixed(
 /// texels - an encode writes guest bytes at any
 /// offset, so it owes no alignment. `aligned` is the
 /// plain byte view's upload alignment, which the
-/// decode pass does not owe.
+/// decode pass does not owe. A carried `touching`
+/// list names the surfaces the descriptor's tight
+/// rows touch over these surfaces, as a stage before
+/// spelled it; without one the parts spell it here.
 fn byte_space_parts(
     texture: &GxmTexture,
     surfaces: &[TargetSurface],
@@ -195,6 +235,7 @@ fn byte_space_parts(
     components: u32,
     aligned: bool,
     verdict: &mut OverlayVerdict,
+    touching: Option<&[usize]>,
 ) -> Option<(Vec<ByteViewPart>, u32, u64, u32)> {
     // A declared mip chain is the caller's judgement
     // against the image the parts land in
@@ -206,12 +247,20 @@ fn byte_space_parts(
     {
         return None;
     }
-    let touching: Vec<usize> = surfaces
-        .iter()
-        .enumerate()
-        .filter(|(_, surface)| surface_tight_intersects_descriptor(texture, surface))
-        .map(|(index, _)| index)
-        .collect();
+    let spelled_touching;
+    let touching: &[usize] = match touching {
+        Some(touching) => touching,
+        None => {
+            note_touching_list_built();
+            spelled_touching = surfaces
+                .iter()
+                .enumerate()
+                .filter(|(_, surface)| surface_tight_intersects_descriptor(texture, surface))
+                .map(|(index, _)| index)
+                .collect::<Vec<usize>>();
+            &spelled_touching
+        }
+    };
     if touching.is_empty() {
         return None;
     }
@@ -235,7 +284,7 @@ fn byte_space_parts(
         + (texture.height as u128 - 1) * texture.row_bytes as u128
         + texture.width as u128 * texel_bytes as u128;
     let mut parts = Vec::new();
-    for index in touching {
+    for &index in touching {
         let surface = &surfaces[index];
         let geometry = SurfaceGeometry::new(*surface)?;
         let encode = guest_encode_part(geometry.kind, surface.format)?;

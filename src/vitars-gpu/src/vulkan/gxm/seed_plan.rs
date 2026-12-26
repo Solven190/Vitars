@@ -88,7 +88,7 @@ fn target_tight_descriptor(target: &RttTarget) -> GxmTexture {
 /// its own retained image, never composing onto the
 /// earlier kind's bytes and never seeds. Every other
 /// tight writer requires the seed.
-fn seed_need(target: &RttTarget, earlier: &[(TargetSurface, bool)]) -> SeedNeed {
+pub(super) fn seed_need(target: &RttTarget, earlier: &[(TargetSurface, bool)]) -> SeedNeed {
     let tight = target_tight_descriptor(target);
     let latest_exact = earlier
         .iter()
@@ -231,14 +231,28 @@ impl OverlapSeed {
 /// CPU seed behind it answers its exact judgement
 /// and its seed bytes from the same spelling, so no
 /// stage re-judges the need or re-spells the covers
-/// verdict a stage before it proved. The standing
-/// surfaces do not move between the stages: the GPU
-/// seed reads the live slots whole and the CPU seed
-/// only fills their CPU bytes.
+/// verdict a stage before it proved. The descriptor,
+/// the standing slots and their surfaces and the
+/// standing slots the descriptor's tight rows touch
+/// ride the same judgement, spelled lazily at the
+/// first stage that reads each: a start owing no
+/// seed spells none of them, a refused exact
+/// judgement spells no touching list, and no stage
+/// re-derives the descriptor or rebuilds a list a
+/// stage before it spelled. The standing surfaces
+/// do not move between the stages: the GPU seed
+/// reads the live slots whole and the CPU seed only
+/// fills their CPU bytes.
 pub(super) struct SeedJudgement {
     pub(super) need: SeedNeed,
     pub(super) earlier: Vec<(TargetSurface, bool)>,
     pub(super) verdict: OverlayVerdict,
+    pub(super) descriptor: Option<Option<GxmTexture>>,
+    pub(super) standing: Vec<usize>,
+    pub(super) surfaces: Vec<TargetSurface>,
+    pub(super) standing_spelled: bool,
+    pub(super) touching: Vec<usize>,
+    pub(super) touching_spelled: bool,
 }
 
 impl SeedJudgement {
@@ -249,8 +263,134 @@ impl SeedJudgement {
             need: seed_need(target, &earlier),
             earlier,
             verdict: OverlayVerdict::default(),
+            descriptor: None,
+            standing: Vec::new(),
+            surfaces: Vec::new(),
+            standing_spelled: false,
+            touching: Vec::new(),
+            touching_spelled: false,
         }
     }
+}
+
+/// The judgement's target descriptor, derived at the
+/// first seed stage that reads it and carried whole
+/// after: the GPU seed, the CPU seed behind a miss
+/// and its seed bytes name the one spelling, an
+/// unmapped descriptor included.
+pub(super) fn spell_seed_descriptor<'a>(
+    slot: &'a mut Option<Option<GxmTexture>>,
+    target: &RttTarget,
+) -> Option<&'a GxmTexture> {
+    slot.get_or_insert_with(|| target_descriptor(target))
+        .as_ref()
+}
+
+/// The judgement's standing slots in pass order and
+/// their surfaces beside them, spelled from the
+/// earlier surfaces at the first seed stage that
+/// reads them: the list every seed stage judged
+/// over, built once however many stages answer.
+pub(super) fn spell_seed_standing(
+    earlier: &[(TargetSurface, bool)],
+    standing: &mut Vec<usize>,
+    surfaces: &mut Vec<TargetSurface>,
+    spelled: &mut bool,
+) {
+    if *spelled {
+        return;
+    }
+    *spelled = true;
+    note_standing_list_built();
+    for (index, (surface, is_standing)) in earlier.iter().enumerate() {
+        if *is_standing {
+            standing.push(index);
+            surfaces.push(*surface);
+        }
+    }
+}
+
+/// The standing surfaces the descriptor's tight rows
+/// touch, by their place among the standing
+/// surfaces, spelled at the first seed stage past
+/// exact coverage that reads them: the GPU seed's
+/// touching judgement, its decode parts' parts list
+/// and the CPU seed's materialisation scan are the
+/// one predicate over the one descriptor and
+/// surfaces, so the list answers all three.
+pub(super) fn spell_seed_touching(
+    descriptor: &GxmTexture,
+    surfaces: &[TargetSurface],
+    touching: &mut Vec<usize>,
+    spelled: &mut bool,
+) {
+    if *spelled {
+        return;
+    }
+    *spelled = true;
+    note_touching_list_built();
+    touching.extend(
+        surfaces
+            .iter()
+            .enumerate()
+            .filter(|(_, surface)| surface_tight_intersects_descriptor(descriptor, surface))
+            .map(|(index, _)| index),
+    );
+}
+
+// Seed spells counted for the count test: target
+// descriptors derived, standing lists built and
+// touching lists built over one pass start's seed
+// stages, so a stage spelling any of them again
+// fails the count instead of rebuilding the same
+// descriptor and surfaces a stage at a time.
+#[cfg(test)]
+thread_local! {
+    static SEED_SPELLS: std::cell::Cell<(usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+pub(super) fn note_descriptor_derived() {
+    SEED_SPELLS.with(|spells| {
+        let (descriptor, standing, touching) = spells.get();
+        spells.set((descriptor + 1, standing, touching));
+    });
+}
+
+#[cfg(not(test))]
+pub(super) fn note_descriptor_derived() {}
+
+#[cfg(test)]
+pub(super) fn note_standing_list_built() {
+    SEED_SPELLS.with(|spells| {
+        let (descriptor, standing, touching) = spells.get();
+        spells.set((descriptor, standing + 1, touching));
+    });
+}
+
+#[cfg(not(test))]
+pub(super) fn note_standing_list_built() {}
+
+#[cfg(test)]
+pub(super) fn note_touching_list_built() {
+    SEED_SPELLS.with(|spells| {
+        let (descriptor, standing, touching) = spells.get();
+        spells.set((descriptor, standing, touching + 1));
+    });
+}
+
+#[cfg(not(test))]
+pub(super) fn note_touching_list_built() {}
+
+#[cfg(test)]
+pub(super) fn seed_spells() -> (usize, usize, usize) {
+    SEED_SPELLS.with(|spells| spells.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_seed_spells() {
+    SEED_SPELLS.with(|spells| spells.set((0, 0, 0)));
 }
 
 /// The CPU seed for a pass whose tight rows an earlier
@@ -277,56 +417,61 @@ pub(super) fn overlap_seed(
 }
 
 /// The CPU seed answering from the pass start's
-/// carried judgement: the need it judged and the
-/// covers verdict its GPU seed spelled, where it
-/// spelled one.
+/// carried judgement: the need it judged, the
+/// covers verdict its GPU seed spelled and the
+/// descriptor and standing and touching lists
+/// spelled beside them, where a stage spelled them.
 pub(super) fn overlap_seed_judged(
     target: &RttTarget,
     live: &mut [LiveColour],
     judgement: &mut SeedJudgement,
     materialize: &dyn Fn(&[ColourRef]) -> Result<Vec<Arc<[u8]>>, VulkanError>,
 ) -> Result<OverlapSeed, VulkanError> {
-    let need = judgement.need;
+    let SeedJudgement {
+        need,
+        earlier,
+        verdict,
+        descriptor: descriptor_slot,
+        standing,
+        surfaces: standing_surfaces,
+        standing_spelled,
+        touching,
+        touching_spelled,
+    } = judgement;
+    let need = *need;
     if need != SeedNeed::Required {
         return Ok(OverlapSeed::NotNeeded);
     }
     // One line a class a process, on a bit: the seeded
     // path is eligible and steady, so it formats and
     // locks nothing after the first.
-    let unavailable = |judgement: &SeedJudgement, bit: u32, class: &'static str| {
+    let unavailable = |earlier: &[(TargetSurface, bool)], bit: u32, class: &'static str| {
         note_once_bit(bit, || {
             format!(
                 "overlay seed unavailable class {} need {:?} target [{}] {} {}",
                 class,
                 need,
                 target_shape(target),
-                seed_claimer_detail(target, &judgement.earlier),
-                standing_detail(&judgement.earlier)
+                seed_claimer_detail(target, earlier),
+                standing_detail(earlier)
             )
         });
         OverlapSeed::Refused
     };
-    let Some(descriptor) = target_descriptor(target) else {
-        return Ok(unavailable(judgement, 1, "descriptor-unmapped"));
+    let Some(descriptor) = spell_seed_descriptor(descriptor_slot, target) else {
+        return Ok(unavailable(earlier, 1, "descriptor-unmapped"));
     };
-    let standing: Vec<usize> = live
-        .iter()
-        .enumerate()
-        .filter(|(_, slot)| slot.standing)
-        .map(|(index, _)| index)
-        .collect();
-    let standing_surfaces: Vec<TargetSurface> =
-        standing.iter().map(|&index| live[index].surface).collect();
-    if !judgement.verdict.covers(&descriptor, &standing_surfaces, &[]) {
-        return Ok(unavailable(judgement, 2, "not-exact"));
+    spell_seed_standing(earlier, standing, standing_surfaces, standing_spelled);
+    if !verdict.covers(descriptor, standing_surfaces, &[]) {
+        return Ok(unavailable(earlier, 2, "not-exact"));
     }
+    spell_seed_touching(descriptor, standing_surfaces, touching, touching_spelled);
     let mut needed: Vec<usize> = Vec::new();
-    for &index in &standing {
-        if surface_tight_intersects_descriptor(&descriptor, &live[index].surface)
-            && live[index].cpu.is_none()
-        {
+    for &at in touching.iter() {
+        let index = standing[at];
+        if live[index].cpu.is_none() {
             if live[index].gpu.is_none() {
-                return Ok(unavailable(judgement, 3, "no-image"));
+                return Ok(unavailable(earlier, 3, "no-image"));
             }
             needed.push(index);
         }
@@ -349,17 +494,17 @@ pub(super) fn overlap_seed_judged(
             )
         })
         .collect();
-    let Some(bytes) = overlay_seed_bytes_judged(target, &surfaces, &mut judgement.verdict)
+    let Some(bytes) = overlay_seed_bytes_judged(target, descriptor, &surfaces, verdict)
     else {
-        return Ok(unavailable(judgement, 4, "bytes-refused"));
+        return Ok(unavailable(earlier, 4, "bytes-refused"));
     };
     note_once_bit(0, || {
         format!(
             "overlay seed need {:?} target [{}] {} {}",
             need,
             target_shape(target),
-            seed_claimer_detail(target, &judgement.earlier),
-            standing_detail(&judgement.earlier)
+            seed_claimer_detail(target, earlier),
+            standing_detail(earlier)
         )
     });
     Ok(OverlapSeed::Bytes(bytes.into()))
@@ -455,9 +600,10 @@ pub(super) fn gpu_seed(
 
 /// The GPU seed answering from the pass start's
 /// carried judgement: the need it judged, its exact
-/// coverage spelled into the judgement's verdict and
-/// the decode parts behind it answering from that
-/// spelling.
+/// coverage spelled into the judgement's verdict,
+/// the descriptor and standing and touching lists
+/// spelled beside it, and the decode parts behind
+/// it answering from those spellings.
 pub(super) fn gpu_seed_judged(
     target: &RttTarget,
     live: &[LiveColour],
@@ -467,34 +613,39 @@ pub(super) fn gpu_seed_judged(
     decode_ready: &mut dyn FnMut(GuestDecodeSpec) -> bool,
     encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
 ) -> Option<SeedPlan> {
-    if judgement.need != SeedNeed::Required {
+    let SeedJudgement {
+        need,
+        earlier,
+        verdict,
+        descriptor: descriptor_slot,
+        standing,
+        surfaces,
+        standing_spelled,
+        touching,
+        touching_spelled,
+    } = judgement;
+    if *need != SeedNeed::Required {
         return None;
     }
     let kind = ColourKind::of(target);
     if kind == ColourKind::Raw64 || scene_samples(target) != 1 || raw_msaa(target) {
         return None;
     }
-    let descriptor = target_descriptor(target)?;
-    let standing: Vec<usize> = live
-        .iter()
-        .enumerate()
-        .filter(|(_, slot)| slot.standing)
-        .map(|(index, _)| index)
-        .collect();
-    let surfaces: Vec<TargetSurface> = standing.iter().map(|&index| live[index].surface).collect();
-    if !judgement.verdict.covers(&descriptor, &surfaces, &[]) {
+    let descriptor = spell_seed_descriptor(descriptor_slot, target)?;
+    spell_seed_standing(earlier, standing, surfaces, standing_spelled);
+    if !verdict.covers(descriptor, surfaces, &[]) {
         return None;
     }
     // Every surface the descriptor's tight rows touch
     // must rest on the GPU: a CPU-only surface's bytes
     // are the CPU seed's to compose, and a surface with
     // neither is its refusal to name.
-    let touching: Vec<usize> = standing
-        .iter()
-        .copied()
-        .filter(|&index| surface_tight_intersects_descriptor(&descriptor, &live[index].surface))
-        .collect();
-    if touching.is_empty() || touching.iter().any(|&index| live[index].gpu.is_none()) {
+    spell_seed_touching(descriptor, surfaces, touching, touching_spelled);
+    if touching.is_empty()
+        || touching
+            .iter()
+            .any(|&at| live[standing[at]].gpu.is_none())
+    {
         return None;
     }
     // A float attachment seeds half texels whole, so
@@ -562,9 +713,9 @@ pub(super) fn gpu_seed_judged(
         && touching.len() == 1
         && support.shader
         && (!float_output || support.float_shader)
-        && let Some(mut spec) = convert_spec(&descriptor, &live[touching[0]].surface)
+        && let Some(mut spec) = convert_spec(descriptor, &live[standing[touching[0]]].surface)
     {
-        let source = live[touching[0]].gpu.expect("checked above");
+        let source = live[standing[touching[0]]].gpu.expect("checked above");
         if source.sampleable
             && !(source.kind == ColourKind::Srgb8 && source.present_view == vk::ImageView::null())
         {
@@ -581,13 +732,13 @@ pub(super) fn gpu_seed_judged(
     if !support.byte || !support.byte_decode {
         return None;
     }
-    let mut spec = guest_decode_spec(&descriptor)?;
+    let mut spec = guest_decode_spec(descriptor)?;
     spec.float_texels = float_output && !raw_seed;
     spec.byte_texels = wide_byte_seed;
     spec.raw_texels = raw_seed;
     let parts =
-        guest_decode_parts_judged(&descriptor, &surfaces, &mut judgement.verdict)?;
-    if !decode_range_fits(&descriptor, &parts, support) {
+        guest_decode_parts_judged_touching(descriptor, surfaces, verdict, touching)?;
+    if !decode_range_fits(descriptor, &parts, support) {
         return None;
     }
     let (parts, _, offset, texel_bytes) = parts;

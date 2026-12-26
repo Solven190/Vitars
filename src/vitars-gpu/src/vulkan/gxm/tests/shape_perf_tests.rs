@@ -2149,6 +2149,151 @@ fn seed_covers_verdict_spelled_once_a_pass_start() {
     assert_eq!(covers_judged(), 0, "no seed spells no covers");
 }
 
+/// One pass start's seed stages spell the target
+/// descriptor, the standing list and the touching
+/// list once between them: the GPU seed, its decode
+/// parts and - where the GPU seed misses - the CPU
+/// seed and its seed bytes answer from the one
+/// spelling of each, a refused exact judgement
+/// spells no touching list, and a start owing no
+/// seed spells none of them. Every answer is the
+/// fresh spelling's answer.
+#[test]
+fn seed_lists_and_descriptor_spelled_once_a_pass_start() {
+    let _knob = knob_read_lock();
+    let target = |width: u32, height: u32| RttTarget {
+        data_addr: 0x1000,
+        width,
+        height,
+        format: 0,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: width,
+    };
+    let slot = |width: u32, height: u32| {
+        let mut slot = LiveColour::new(TargetSurface {
+            addr: 0x1000,
+            width,
+            height,
+            stride_px: width,
+            format: 0,
+            gamma: false,
+        });
+        slot.gpu = Some(null_colour(width, height).reference(0));
+        slot.cpu = Some(vec![7; width as usize * height as usize * 4].into());
+        slot
+    };
+    let support = ConvertSupport {
+        shader: true,
+        float_shader: true,
+        byte: true,
+        byte_lane: true,
+        byte_word_snorm: true,
+        byte_word_float: true,
+        byte_float32: true,
+        byte_decode: true,
+        byte_decode_range: u64::MAX,
+        byte_encode: true,
+        byte_encode_raw: true,
+        raw_seed: true,
+        mip_unorm: true,
+        mip_srgb: true,
+        mip_half: true,
+    };
+    let no_materialise = |_: &[ColourRef]| -> Result<Vec<Arc<[u8]>>, VulkanError> {
+        panic!("seed bytes are already on the CPU")
+    };
+    // A required seed the GPU composite spells whole:
+    // descriptor, standing and touching once, the
+    // decode parts answering from the touching list
+    // the GPU seed spelled.
+    let whole = target(8, 4);
+    let live = [slot(8, 4), slot(4, 4)];
+    reset_seed_spells();
+    assert!(matches!(
+        gpu_seed_judged(
+            &whole,
+            &live,
+            &mut SeedJudgement::new(&whole, &live),
+            support,
+            &mut |_| true,
+            &mut |_| true,
+            &mut |_| true
+        ),
+        Some(SeedPlan::Decode { .. })
+    ));
+    assert_eq!(seed_spells(), (1, 1, 1), "gpu composite seed spells each once");
+    // The same seed where the decode pipeline probe
+    // refuses: the CPU seed behind the miss and its
+    // seed bytes spell none of them again.
+    let oracle = overlap_seed(&whole, &mut [slot(8, 4), slot(4, 4)], &no_materialise)
+        .expect("seed")
+        .bytes()
+        .expect("oracle seed bytes");
+    reset_seed_spells();
+    let mut live = [slot(8, 4), slot(4, 4)];
+    let mut judgement = SeedJudgement::new(&whole, &live);
+    assert!(gpu_seed_judged(
+        &whole,
+        &live,
+        &mut judgement,
+        support,
+        &mut |_| true,
+        &mut |_| false,
+        &mut |_| true
+    )
+    .is_none());
+    let seed = overlap_seed_judged(&whole, &mut live, &mut judgement, &no_materialise)
+        .expect("seed")
+        .bytes()
+        .expect("cpu seed bytes");
+    assert_eq!(seed, oracle);
+    assert_eq!(seed_spells(), (1, 1, 1), "gpu miss and cpu seed spell each once");
+    // Rows no standing surface covers: both seeds
+    // refuse on the one descriptor and standing list,
+    // and no touching list is spelled.
+    let taller = target(8, 8);
+    reset_seed_spells();
+    let mut live = [slot(8, 4)];
+    let mut judgement = SeedJudgement::new(&taller, &live);
+    assert!(gpu_seed_judged(
+        &taller,
+        &live,
+        &mut judgement,
+        support,
+        &mut |_| true,
+        &mut |_| true,
+        &mut |_| true
+    )
+    .is_none());
+    assert!(matches!(
+        overlap_seed_judged(&taller, &mut live, &mut judgement, &no_materialise).expect("seed"),
+        OverlapSeed::Refused
+    ));
+    assert_eq!(seed_spells(), (1, 1, 0), "refused exact spells no touching");
+    // The exact image standing alone owes no seed and
+    // spells none of them.
+    reset_seed_spells();
+    let mut live = [slot(8, 4)];
+    let mut judgement = SeedJudgement::new(&whole, &live);
+    assert!(gpu_seed_judged(
+        &whole,
+        &live,
+        &mut judgement,
+        support,
+        &mut |_| true,
+        &mut |_| true,
+        &mut |_| true
+    )
+    .is_none());
+    assert!(matches!(
+        overlap_seed_judged(&whole, &mut live, &mut judgement, &no_materialise).expect("seed"),
+        OverlapSeed::NotNeeded
+    ));
+    assert_eq!(seed_spells(), (0, 0, 0), "no seed spells none of them");
+}
+
 /// Ignored: a bench, run explicitly. The judgement
 /// stages of one required seed's pass start at a
 /// 360x204 extent over two standing surfaces, 65
@@ -2230,7 +2375,7 @@ fn bench_seed_judgement_carried() {
                 guest_decode_parts_judged(&descriptor, &surfaces, &mut verdict).is_some()
                     as usize;
             answered += verdict.covers(&descriptor, &surfaces, &[]) as usize;
-            answered += overlay_seed_bytes_judged(&target, &with_bytes, &mut verdict)
+            answered += overlay_seed_bytes_judged(&target, &descriptor, &with_bytes, &mut verdict)
                 .expect("seed bytes")
                 .len();
         }
@@ -2253,6 +2398,184 @@ fn bench_seed_judgement_carried() {
         }
         ms.sort_by(f64::total_cmp);
         eprintln!("bench seed judgement {name}: median {:.4}ms", ms[ms.len() / 2]);
+    }
+}
+
+/// Ignored: a bench, run explicitly. The descriptor
+/// and list stages of one required seed's pass start
+/// at a 360x204 extent over two standing surfaces,
+/// 65 starts a run: the GPU composite's descriptor,
+/// standing and touching lists, exact judgement and
+/// decode parts, and the CPU seed behind a refused
+/// decode probe spelling each again a stage - the
+/// seed bytes' paint excluded both ways, as the
+/// materialisation and copies are - against the
+/// same stages answering from the judgement's
+/// carried descriptor and lists. Median a run.
+#[test]
+#[ignore = "bench: run explicitly with --ignored"]
+fn bench_seed_lists_carried() {
+    let _knob = knob_read_lock();
+    let target = RttTarget {
+        data_addr: 0x1000,
+        width: 360,
+        height: 204,
+        format: 0,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: 360,
+    };
+    let slot = |width: u32| {
+        let mut slot = LiveColour::new(TargetSurface {
+            addr: 0x1000,
+            width,
+            height: 204,
+            stride_px: width,
+            format: 0,
+            gamma: false,
+        });
+        slot.gpu = Some(null_colour(width, 204).reference(0));
+        slot.cpu = Some(vec![7; width as usize * 204 * 4].into());
+        slot
+    };
+    let live = [slot(360), slot(180)];
+    // The descriptor and lists spelled fresh a
+    // stage, as the seed stages spelled them before
+    // the judgement carried them; the covers verdict
+    // already rode the judgement and rides both.
+    let fresh_stage = |verdict: &mut OverlayVerdict, answered: &mut usize| {
+        let descriptor = target_descriptor(&target).expect("descriptor");
+        let standing: Vec<usize> = live
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.standing)
+            .map(|(index, _)| index)
+            .collect();
+        let surfaces: Vec<TargetSurface> =
+            standing.iter().map(|&index| live[index].surface).collect();
+        *answered += verdict.covers(&descriptor, &surfaces, &[]) as usize;
+        let touching: Vec<usize> = surfaces
+            .iter()
+            .enumerate()
+            .filter(|(_, surface)| {
+                surface_tight_intersects_descriptor(&descriptor, surface)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        *answered += standing.len() + touching.len();
+        (descriptor, surfaces)
+    };
+    let gpu_fresh = || {
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            let earlier: Vec<(TargetSurface, bool)> =
+                live.iter().map(|slot| (slot.surface, slot.standing)).collect();
+            answered += (seed_need(&target, &earlier) == SeedNeed::Required) as usize;
+            let mut verdict = OverlayVerdict::default();
+            let (descriptor, surfaces) = fresh_stage(&mut verdict, &mut answered);
+            answered += guest_decode_parts_judged(&descriptor, &surfaces, &mut verdict)
+                .is_some() as usize;
+        }
+        answered
+    };
+    let cpu_fresh = || {
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            let earlier: Vec<(TargetSurface, bool)> =
+                live.iter().map(|slot| (slot.surface, slot.standing)).collect();
+            answered += (seed_need(&target, &earlier) == SeedNeed::Required) as usize;
+            let mut verdict = OverlayVerdict::default();
+            let (descriptor, surfaces) = fresh_stage(&mut verdict, &mut answered);
+            answered += guest_decode_parts_judged(&descriptor, &surfaces, &mut verdict)
+                .is_some() as usize;
+            fresh_stage(&mut verdict, &mut answered);
+            answered += target_descriptor(&target).is_some() as usize;
+        }
+        answered
+    };
+    // The same stages answering from the carried
+    // judgement: each spelling after the first reads
+    // the descriptor and lists already spelled.
+    let carried_stage = |judgement: &mut SeedJudgement, answered: &mut usize| {
+        let SeedJudgement {
+            earlier,
+            verdict,
+            descriptor: descriptor_slot,
+            standing,
+            surfaces,
+            standing_spelled,
+            touching,
+            touching_spelled,
+            ..
+        } = judgement;
+        let descriptor = spell_seed_descriptor(descriptor_slot, &target).expect("descriptor");
+        spell_seed_standing(earlier, standing, surfaces, standing_spelled);
+        *answered += verdict.covers(descriptor, surfaces, &[]) as usize;
+        spell_seed_touching(descriptor, surfaces, touching, touching_spelled);
+        *answered += standing.len() + touching.len();
+    };
+    let gpu_carried = || {
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            let mut judgement = SeedJudgement::new(&target, &live);
+            answered += (judgement.need == SeedNeed::Required) as usize;
+            carried_stage(&mut judgement, &mut answered);
+            let SeedJudgement {
+                verdict,
+                descriptor: descriptor_slot,
+                surfaces,
+                touching,
+                ..
+            } = &mut judgement;
+            let descriptor =
+                spell_seed_descriptor(descriptor_slot, &target).expect("descriptor");
+            answered +=
+                guest_decode_parts_judged_touching(descriptor, surfaces, verdict, touching)
+                    .is_some() as usize;
+        }
+        answered
+    };
+    let cpu_carried = || {
+        let mut answered = 0usize;
+        for _ in 0..65 {
+            let mut judgement = SeedJudgement::new(&target, &live);
+            answered += (judgement.need == SeedNeed::Required) as usize;
+            carried_stage(&mut judgement, &mut answered);
+            let SeedJudgement {
+                verdict,
+                descriptor: descriptor_slot,
+                surfaces,
+                touching,
+                ..
+            } = &mut judgement;
+            let descriptor =
+                spell_seed_descriptor(descriptor_slot, &target).expect("descriptor");
+            answered +=
+                guest_decode_parts_judged_touching(descriptor, surfaces, verdict, touching)
+                    .is_some() as usize;
+            carried_stage(&mut judgement, &mut answered);
+            answered += spell_seed_descriptor(&mut judgement.descriptor, &target).is_some()
+                as usize;
+        }
+        answered
+    };
+    assert_eq!(gpu_fresh(), gpu_carried());
+    assert_eq!(cpu_fresh(), cpu_carried());
+    for (name, run) in [
+        ("gpu fresh", &gpu_fresh as &dyn Fn() -> usize),
+        ("gpu carried", &gpu_carried),
+        ("cpu fresh", &cpu_fresh),
+        ("cpu carried", &cpu_carried),
+    ] {
+        let mut ms = Vec::new();
+        for _ in 0..101 {
+            let started = std::time::Instant::now();
+            std::hint::black_box(run());
+            ms.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!("bench seed lists {name}: median {:.4}ms", ms[ms.len() / 2]);
     }
 }
 

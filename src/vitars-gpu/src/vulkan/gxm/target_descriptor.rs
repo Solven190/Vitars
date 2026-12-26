@@ -4,6 +4,7 @@
 use vitars_platform::gpu::{GxmTexture, RttTarget, TexelSeam, Texels};
 
 use super::msaa_raw::stored_extent;
+use super::seed_plan::note_descriptor_derived;
 
 /// The descriptor spelling `target` itself as a texture:
 /// its address and extent, its guest pitch, and the base
@@ -12,6 +13,7 @@ use super::msaa_raw::stored_extent;
 /// does not spell: a seed read through an inexact mapping
 /// would load the wrong channels, so it refuses instead.
 pub(super) fn target_descriptor(target: &RttTarget) -> Option<GxmTexture> {
+    note_descriptor_derived();
     let guest_bpp = crate::gpu_state::gxm_color_bytes_per_pixel(target.format)?;
     // The guest pitch, as the surface geometry spells
     // it: a stride under the width still lays its rows

@@ -29,10 +29,12 @@ impl GxmSceneRenderer {
         encode_ready: &mut dyn FnMut(GuestEncodeSpec) -> bool,
     ) -> PlanResult<(ColourStart, Option<usize>, bool)> {
         // The seed judgement spelled once for the
-        // start: the need, the earlier surfaces and the
-        // covers verdict the GPU seed, its decode parts
-        // and the CPU seed behind a miss all answer
-        // from, instead of each stage judging again.
+        // start: the need, the earlier surfaces, the
+        // covers verdict and, lazily, the descriptor
+        // and standing and touching lists the GPU seed,
+        // its decode parts and the CPU seed behind a
+        // miss all answer from, instead of each stage
+        // judging or rebuilding them again.
         let mut judgement = SeedJudgement::new(target, live);
         // The GPU seed first, where it spells the
         // overlay exact: no fence, no reconstruction, no
