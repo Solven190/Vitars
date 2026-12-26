@@ -32,7 +32,7 @@ impl GxmSceneRenderer {
                         Default::default(),
                     ),
                 samplers: Vec::new(),
-                sampler_index: vitars_platform::fasthash::FxHashMap::default(),
+                sampler_index: HashMap::new(),
                 cache_tick: 0,
                 pipelines_created: 0,
                 samplers_created: 0,
@@ -51,7 +51,6 @@ impl GxmSceneRenderer {
                 submit_spares: SubmitSpares::default(),
                 pipe_stats: PipeStats::default(),
                 spirv_cache: Vec::new(),
-                spirv_index: vitars_platform::fasthash::FxHashMap::default(),
                 trivial_fragment: vk::ShaderModule::null(),
                 render_passes: Vec::new(),
                 seed_pipelines: Vec::new(),
@@ -355,10 +354,8 @@ impl GxmSceneRenderer {
         let outcome = self.submit_chain_inner(device, scenes, clear, depth_writeback_texels);
         // Counted at the one funnel every refusal
         // returns through, for the timing line.
-        if let Ok(ChainSubmission::Ineligible(reason)) = &outcome
-            && let Some(slot) = self.chain_timing.refusals.get_mut(reason.index())
-        {
-            *slot += 1;
+        if let Ok(ChainSubmission::Ineligible(reason)) = &outcome {
+            record_refusal(&mut self.chain_timing.refusals, *reason);
         }
         outcome
     }

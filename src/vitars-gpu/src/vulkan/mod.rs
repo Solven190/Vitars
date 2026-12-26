@@ -28,6 +28,7 @@ use ash::vk;
 
 mod draw;
 mod gxm;
+pub(crate) mod refusal;
 pub(crate) mod translate;
 #[cfg(test)]
 pub(crate) mod oracle_fixtures;

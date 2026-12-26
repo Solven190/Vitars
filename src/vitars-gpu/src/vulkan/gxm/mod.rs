@@ -213,7 +213,7 @@ type PlanResult<T> = Result<T, PlanError>;
 #[track_caller]
 fn refuse<T>(reason: IneligibleReason) -> PlanResult<T> {
     let site = std::panic::Location::caller();
-    note_refusal(reason, format!("at {}:{}", site.file(), site.line()));
+    note_refusal(reason, refusal_site_detail(site.file(), site.line()));
     Err(reason.into())
 }
 
@@ -235,7 +235,7 @@ fn refuse_detail_keyed<T>(
 #[track_caller]
 fn refuse_err(reason: IneligibleReason) -> IneligibleReason {
     let site = std::panic::Location::caller();
-    note_refusal(reason, format!("at {}:{}", site.file(), site.line()));
+    note_refusal(reason, refusal_site_detail(site.file(), site.line()));
     reason
 }
 
@@ -375,6 +375,9 @@ mod window_fill_record;
 
 pub use chain_pending::{ChainSubmission, PendingChain};
 pub use ineligible_reason::IneligibleReason;
+use crate::vulkan::refusal::{
+    RefusalCounts, diagnostic_knob_set, record_refusal, refusal_counts, refusal_site_detail,
+};
 #[cfg(test)]
 use pass_cache::pass_attachments;
 use alpha_fix_record::*;
@@ -511,22 +514,6 @@ fn plan_rest(
     plan.saturating_sub(pipeline + geometry + texture)
 }
 
-/// Refused chains by reason as `name:count` pairs,
-/// nonzero only, for the timing line.
-fn refusal_counts(refusals: &[u64; IneligibleReason::ALL.len()]) -> String {
-    let parts: Vec<String> = IneligibleReason::ALL
-        .iter()
-        .zip(refusals)
-        .filter(|(_, count)| **count > 0)
-        .map(|(reason, count)| format!("{}:{count}", reason.as_str()))
-        .collect();
-    if parts.is_empty() {
-        "none".to_string()
-    } else {
-        parts.join(" ")
-    }
-}
-
 /// Accumulated chain counters for the timing line.
 #[derive(Default)]
 struct ChainTiming {
@@ -629,7 +616,7 @@ struct ChainTiming {
     // carries no frequency, and frequency is what
     // ranks implementing it against the drawn chain's
     // costs.
-    refusals: [u64; IneligibleReason::ALL.len()],
+    refusals: RefusalCounts,
     materialisations: u64,
     conversions: u64,
     shader_conversions: u64,

@@ -7,52 +7,6 @@
 
 use super::*;
 
-/// Diagnostic knobs that would change the picture the wgpu path draws
-/// for this scene. The direct path is measured against that picture,
-/// so while one is set the scene stays there instead of silently
-/// ignoring the knob.
-pub(super) fn diagnostic_knob_set() -> bool {
-    static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SET.get_or_init(diagnostic_knob_set_uncached)
-}
-
-fn diagnostic_knob_set_uncached() -> bool {
-    let flag = vitars_platform::knobs::flag;
-    let var = vitars_platform::knobs::var;
-    var("VITARS_GXP_LIVE").is_ok_and(|v| v.trim() == "0")
-        || var("VITARS_GXP_ONLY").is_ok_and(|v| !v.trim().is_empty())
-        || flag("VITARS_GXP_SOLID")
-        || flag("VITARS_GXP_NODEPTH")
-        || flag("VITARS_GXP_NOBLEND")
-        || flag("VITARS_GXP_FORCE")
-        || flag("VITARS_GXP_ALLOW_FIXED_FUNCTION")
-        || flag("VITARS_GXP_STRICT")
-        || var("VITARS_GXP_KEYCOLOR").is_ok_and(|v| !v.trim().is_empty())
-        || var("VITARS_GXP_KEYS").is_ok_and(|v| !v.trim().is_empty())
-        || var("VITARS_GXP_EXCLUDE").is_ok_and(|v| !v.trim().is_empty())
-        || var("VITARS_GXP_RETURN").is_ok_and(|v| !v.trim().is_empty())
-        || var("VITARS_GXP_RETURN_KEYS").is_ok_and(|v| !v.trim().is_empty())
-        || var("VITARS_GXP_WGSL_OVERRIDE_DIR").is_ok()
-        || var("VITARS_GXP_WGSL_OVERRIDE_TEXT").is_ok()
-        || var("VITARS_GXP_ZFIX").is_ok_and(|v| !matches!(v.trim(), "" | "viewport"))
-        || var("VITARS_GXP_YFLIP").is_ok_and(|v| v.trim() != "0")
-        || var("VITARS_GXP_CULL").is_ok_and(|v| v.trim() == "0")
-        || var("VITARS_GXM_COLOR_MASK_ORDER").is_ok_and(|v| v.trim() == "0")
-        || var("VITARS_GXP_NO_STENCIL").is_ok_and(|v| v.trim() == "1")
-        || var("VITARS_GXP_SA").is_ok_and(|v| !v.trim().is_empty())
-        || var("VITARS_GXP_FMEM").is_ok_and(|v| !v.trim().is_empty())
-        || var("VITARS_GXP_TEXCOORD_NUDGE").is_ok_and(|v| !v.trim().is_empty())
-        || var("VITARS_GXP_DEST").is_ok_and(|v| v.trim() == "0")
-        || var("VITARS_GXP_DEST_BLEND").is_ok_and(|v| v.trim() == "0")
-        || var("VITARS_GXP_DUAL_SOURCE").is_ok_and(|v| v.trim() == "0")
-        || var("VITARS_GXP_ELIDE_NOOP").is_ok_and(|v| v.trim() == "0")
-        || var("VITARS_GXP_NATIVE_F16").is_ok_and(|v| v.trim() == "0")
-        || var("VITARS_GXP_F16_RTE").is_ok_and(|v| v.trim() == "0")
-        || var("VITARS_GXM_RTT_CLEAR_EVERY_FRAME").is_ok_and(|v| v.trim() == "1")
-        || var("VITARS_GXP_UNCLIPPED_DEPTH").is_ok_and(|v| v == "1")
-        || var("VITARS_GXP_DEPTH24").is_ok_and(|v| v == "1")
-}
-
 pub(super) struct CachedPipeline {
     pub(super) key: PipelineKey,
     /// Cache tick of the last planning hit or creation:
@@ -582,7 +536,7 @@ mod tests {
             window_dedup_hits: 0,
             window_dedup_bytes: 0,
             window_fills: Vec::new(),
-            depth_blocks: vitars_platform::fasthash::FxHashMap::default(),
+            depth_blocks: HashMap::new(),
             depth_memo: Vec::new(),
             sampler_memo: Vec::new(),
             uniform_lists: Vec::new(),

@@ -417,7 +417,16 @@ down before it passes against the fix or the new renderer.
 Gate 3, file by file beside the old renderer. `translate.rs` landed
 first: the pure GXM to Vulkan tables, called by the old renderer
 through its re-export so no spelling changed, with oracle tests
-pinning every arm including the refusal arms. Next files follow the
-target tree order of independence: `refusal.rs`, then `device.rs`
-and `frame.rs`, each behind the existing seam with the old renderer
-still the default.
+pinning every arm including the refusal arms. `refusal.rs` landed
+second: the single definition of the 21 refusal families, their
+count order and log names, the counting and the refusal log
+records, plus the diagnostic-knob judgement; the old renderer
+re-exports and calls it, so no name, slot or log spelling changed,
+and oracle tests pin every family once, the count format and the
+log record whole. Recorded as staying in the old tree for now:
+the shape details a refusal log spells, which name old-renderer
+surface and descriptor types and move with the caches that will
+own those types, and the clip fixup judgement, which is shader
+work and moves with `shader.rs`. Next files follow the target
+tree order of independence: `device.rs` and `frame.rs`, each
+behind the existing seam with the old renderer still the default.
