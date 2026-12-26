@@ -2858,3 +2858,99 @@ fn pipeline_variants_share_one_spirv_translation() {
     assert_eq!(stats.spirv_new, before.spirv_new + 4);
     assert_eq!(stats.spirv_hits, before.spirv_hits + 1);
 }
+
+/// The refusal families a guest descriptor alone decides
+/// are named whole through the public seam: each scene
+/// below is the drawn fixture with one guest fact changed
+/// to a shape this renderer cannot spell exactly, and the
+/// outcome names that fact's family, never a neighbour.
+/// (ClipFixup and DiagnosticKnob have no such scene: the
+/// linker always spells the clip assignment the fixup
+/// rewrites, and the diagnostic judgement is cached for
+/// the process, so neither can be staged honestly here.)
+#[test]
+fn refusal_families_are_named_through_the_scene_seam() {
+    let _knob = knob_read_lock();
+    let Some(device) = open_device() else {
+        return;
+    };
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let refused = |scene: RenderScene| {
+        let mut renderer = GxmSceneRenderer::new(&device);
+        match renderer.draw_scene(&device, &scene, clear) {
+            Ok(GxmSceneOutcome::Ineligible(reason)) => reason,
+            Ok(GxmSceneOutcome::Drawn(_)) => panic!("scene drew, expected a refusal"),
+            Err(error) => panic!("scene errored, expected a refusal: {error}"),
+        }
+    };
+
+    // A guest attribute format past the formats fed here.
+    let mut unknown_attr = draw([1.0, 0.0, 0.0, 1.0]);
+    Arc::make_mut(&mut unknown_attr.gxp.as_mut().expect("gxp").attributes)[0].gxm_format = 11;
+    assert_eq!(
+        refused(scene(vec![unknown_attr])),
+        IneligibleReason::Attribute
+    );
+
+    // An index count naming more indices than the bytes carry.
+    let mut short_indices = draw([1.0, 0.0, 0.0, 1.0]);
+    short_indices.gxp.as_mut().expect("gxp").index_count = 6;
+    assert_eq!(
+        refused(scene(vec![short_indices])),
+        IneligibleReason::Index
+    );
+
+    // A viewport rectangle past every device's bounds.
+    let mut wide_viewport = draw([1.0, 0.0, 0.0, 1.0]);
+    wide_viewport.gxp.as_mut().expect("gxp").viewport =
+        [20000.0, 20000.0, 20000.0, -20000.0, 0.5, 0.5];
+    wide_viewport.viewport = wide_viewport.gxp.as_ref().expect("gxp").viewport;
+    assert_eq!(
+        refused(scene(vec![wide_viewport])),
+        IneligibleReason::Viewport
+    );
+
+    // A colour target past the device's framebuffer extent.
+    let mut huge_target = scene(vec![draw([1.0, 0.0, 0.0, 1.0])]);
+    let target = huge_target.target.as_mut().expect("target");
+    target.width = 1_000_000;
+    target.stride_px = 1_000_000;
+    assert_eq!(refused(huge_target), IneligibleReason::ResourceLimit);
+
+    // A vertex program that is not a program at all: the
+    // pair does not link.
+    let mut unlinked = draw([1.0, 0.0, 0.0, 1.0]);
+    unlinked.gxp.as_mut().expect("gxp").vprog = vec![0u8; 64].into();
+    assert_eq!(refused(scene(vec![unlinked])), IneligibleReason::LinkFailed);
+
+    // A three-coordinate vertex sampler the container does
+    // not declare cube: a volume read in the vertex stage.
+    let mut volume_vertex = textured_draw(2, 0.0, 1.0);
+    {
+        let gxp = volume_vertex.gxp.as_mut().expect("gxp");
+        gxp.vprog = sampler_vertex_program_coords(3, false).into();
+        gxp.fprog = colour_fragment().into();
+        gxp.vertex_textures = gxp.textures.clone();
+        gxp.textures = Arc::from([]);
+    }
+    assert_eq!(
+        refused(scene(vec![volume_vertex])),
+        IneligibleReason::VertexSampler
+    );
+
+    // A depth-only pass whose fragment reads the
+    // destination colour and kills, so its body cannot be
+    // elided and no colour attachment stands for the read.
+    let mut dest_kill = draw([1.0, 0.0, 0.0, 1.0]);
+    dest_kill.gxp.as_mut().expect("gxp").fprog = dest_kill_fragment().into();
+    let mut depth_only = scene(vec![dest_kill]);
+    depth_only.target = None;
+    depth_only.depth_addr = 0x4000;
+    depth_only.stencil_addr = 0x5000;
+    depth_only.depth_extent = Some((8, 4));
+    depth_only.zls_control = 0x0006_6000 | 0x4;
+    assert_eq!(
+        refused(depth_only),
+        IneligibleReason::DestinationBlend
+    );
+}

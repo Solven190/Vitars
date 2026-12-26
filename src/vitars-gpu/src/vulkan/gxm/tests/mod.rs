@@ -59,46 +59,10 @@ impl Drop for KnobFlip {
     }
 }
 
-/// Whether `VITARS_REQUIRE_VULKAN` asks the gate to fail
-/// rather than skip where no Vulkan device opens: set to
-/// anything but an off spelling (`0`, `false`, `no`,
-/// `off`), as the knob flags spell it.
-fn require_vulkan() -> bool {
-    std::env::var("VITARS_REQUIRE_VULKAN").is_ok_and(|value| {
-        !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "no" | "off"
-        )
-    })
-}
-
-/// The real loader, where the host has one. Without
-/// Vulkan the test skips - unless `VITARS_REQUIRE_VULKAN`
-/// is set, where the skip is a panic: a gate run must
-/// never read green on a host that drew nothing. Every
-/// GXM device test opens through here, so the rule has
-/// one spelling.
+/// The shared device open: skips without Vulkan,
+/// panics where `VITARS_REQUIRE_VULKAN` is set.
 fn open_device() -> Option<Device> {
-    match Device::open() {
-        Ok(device) => Some(device),
-        Err(VulkanError::LoaderUnavailable(why)) => {
-            assert!(
-                !require_vulkan(),
-                "VITARS_REQUIRE_VULKAN is set but no usable Vulkan on this host: {why}"
-            );
-            eprintln!("no usable Vulkan on this host - skipping: {why}");
-            None
-        }
-        Err(VulkanError::NoGraphicsDevice) => {
-            assert!(
-                !require_vulkan(),
-                "VITARS_REQUIRE_VULKAN is set but Vulkan has no graphics device"
-            );
-            eprintln!("Vulkan present but no graphics device - skipping");
-            None
-        }
-        Err(other) => panic!("Vulkan device open failed: {other}"),
-    }
+    super::super::open_device_or_skip()
 }
 
 /// One retained surface as the bookkeeping tests spell
@@ -509,6 +473,56 @@ fn dest_fragment() -> Vec<u8> {
     )
 }
 
+/// The destination reader with a kill: its body has an
+/// effect beyond the colour it computes, so a depth-only
+/// pass cannot elide it whole.
+fn dest_kill_fragment() -> Vec<u8> {
+    let mul = asm::alu(
+        vitars_shader::ir::Op::Mul,
+        false,
+        Dest::new(Bank::Temp, 0),
+        [true; 4],
+        Src::reg(Bank::Output, 0),
+        Src::reg(Bank::Output, 0),
+    )
+    .expect("mul");
+    let add = asm::alu(
+        vitars_shader::ir::Op::Add,
+        false,
+        Dest::new(Bank::Temp, 0),
+        [true; 4],
+        Src::reg(Bank::Temp, 0),
+        Src::reg(Bank::PrimaryAttr, 0),
+    )
+    .expect("add");
+    let kill = asm::kill(vitars_shader::ir::Predicate::Always).expect("kill");
+    let mov = asm::mov(
+        false,
+        Dest::new(Bank::Output, 0),
+        [true; 4],
+        Src::reg(Bank::Temp, 0),
+    )
+    .expect("mov");
+    gxpwrite::write(
+        &ProgramSpec::fragment(vec![mul, add, kill, mov])
+            .with_interpolants(vec![InterpolantSpec::texcoord(0, 4)])
+            .with_default_uniform_regs(16)
+            .with_containers(vec![
+                ContainerSpec {
+                    index: 14,
+                    base_sa: 0,
+                    size_regs: 16,
+                },
+                ContainerSpec {
+                    index: 16,
+                    base_sa: 16,
+                    size_regs: 4,
+                },
+            ])
+            .with_registers(4, 20, 8),
+    )
+}
+
 fn colour_fragment() -> Vec<u8> {
     let pack = asm::pack(
         Dest::new(Bank::Output, 0),
@@ -761,17 +775,23 @@ fn mem_fragment_program() -> Vec<u8> {
 /// A vertex program sampling unit 0 at the colour attribute's
 /// xy, forwarding the texel as the varying colour.
 fn sampler_vertex_program() -> Vec<u8> {
+    sampler_vertex_program_coords(2, false)
+}
+
+fn sampler_vertex_program_coords(coords: u8, cube: bool) -> Vec<u8> {
     let (pa, o, t) = (Bank::PrimaryAttr, Bank::Output, Bank::Temp);
+    let mut sampler = ParamSpec::sampler("tex0", 0);
+    sampler.sampler_cube = cube;
     gxpwrite::write(
         &ProgramSpec::vertex(vec![
-            asm::tex(Dest::new(t, 0), 12, pa, 4, 2).expect("tex"),
+            asm::tex(Dest::new(t, 0), 12, pa, 4, coords).expect("tex"),
             asm::mov(false, Dest::new(o, 0), [true; 4], Src::reg(pa, 0)).expect("mov"),
             asm::mov(false, Dest::new(o, 4), [true; 4], Src::reg(t, 0)).expect("mov"),
         ])
         .with_parameters(vec![
             ParamSpec::attribute("IN.position", 0, 4),
             ParamSpec::attribute("IN.color", 4, 4),
-            ParamSpec::sampler("tex0", 0),
+            sampler,
         ])
         .with_texture_control(vec![(4, 0)])
         .with_default_uniform_regs(16)

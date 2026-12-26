@@ -798,6 +798,60 @@ impl Drop for Device {
     }
 }
 
+/// Whether `VITARS_REQUIRE_VULKAN` asks the gate to fail
+/// rather than skip where no Vulkan device opens: set to
+/// anything but an off spelling (`0`, `false`, `no`,
+/// `off`), as the knob flags spell it.
+#[cfg(test)]
+fn require_vulkan() -> bool {
+    std::env::var("VITARS_REQUIRE_VULKAN").is_ok_and(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// A device open (or probe) that found no usable Vulkan:
+/// the test skips - unless `VITARS_REQUIRE_VULKAN` is
+/// set, where the skip is a panic, so a gate run never
+/// reads green on a host that drew nothing. Every device
+/// test refuses through here, so the rule has one
+/// spelling; any other error is a failure, not a skip.
+#[cfg(test)]
+fn skip_without_device(error: VulkanError) {
+    match error {
+        VulkanError::LoaderUnavailable(why) => {
+            assert!(
+                !require_vulkan(),
+                "VITARS_REQUIRE_VULKAN is set but no usable Vulkan on this host: {why}"
+            );
+            eprintln!("no usable Vulkan on this host - skipping: {why}");
+        }
+        VulkanError::NoGraphicsDevice => {
+            assert!(
+                !require_vulkan(),
+                "VITARS_REQUIRE_VULKAN is set but Vulkan has no graphics device"
+            );
+            eprintln!("Vulkan present but no graphics device - skipping");
+        }
+        other => panic!("Vulkan device open failed: {other}"),
+    }
+}
+
+/// The real loader, where the host has one, under
+/// [`skip_without_device`]'s rule.
+#[cfg(test)]
+fn open_device_or_skip() -> Option<Device> {
+    match Device::open() {
+        Ok(device) => Some(device),
+        Err(error) => {
+            skip_without_device(error);
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -888,13 +942,7 @@ mod tests {
                     report.device.api_version
                 );
             }
-            Err(VulkanError::LoaderUnavailable(why)) => {
-                eprintln!("no usable Vulkan on this host - skipping: {why}");
-            }
-            Err(VulkanError::NoGraphicsDevice) => {
-                eprintln!("Vulkan present but no graphics device - skipping");
-            }
-            Err(other) => panic!("Vulkan probe failed: {other}"),
+            Err(error) => skip_without_device(error),
         }
     }
 
@@ -921,13 +969,7 @@ mod tests {
                 );
                 drop(device);
             }
-            Err(VulkanError::LoaderUnavailable(why)) => {
-                eprintln!("no usable Vulkan on this host - skipping: {why}");
-            }
-            Err(VulkanError::NoGraphicsDevice) => {
-                eprintln!("Vulkan present but no graphics device - skipping");
-            }
-            Err(other) => panic!("Vulkan device open failed: {other}"),
+            Err(error) => skip_without_device(error),
         }
     }
 }

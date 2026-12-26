@@ -2130,6 +2130,7 @@ fn draw_textured_scene_format(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{open_device_or_skip, skip_without_device};
     use super::*;
 
     #[test]
@@ -2168,6 +2169,59 @@ mod tests {
         assert!(
             words.windows(2).any(|w| w[0] >> 16 == 2 && w[0] & 0xffff == 17 && w[1] == 9),
             "no Float16 capability in {words:x?}"
+        );
+    }
+
+    #[test]
+    fn spirv_version_word_follows_the_f16_enable() {
+        // Float16 types need SPIR-V 1.3; everything else
+        // stays at the 1.0 floor. The version is the
+        // header's second word, major over minor.
+        let plain = wgsl_to_spirv(
+            "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+             @fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }",
+        )
+        .expect("plain WGSL translates");
+        assert_eq!(plain[1], 0x0001_0000, "SPIR-V 1.0 without f16");
+        let f16 = wgsl_to_spirv(
+            "enable f16;\n\
+             @vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n\
+             @fragment fn fs_main(@location(0) v: f32) -> @location(0) vec4<f32> { \
+                 return vec4<f32>(f32(f16(v))); }",
+        )
+        .expect("f16 WGSL translates");
+        assert_eq!(f16[1], 0x0001_0300, "SPIR-V 1.3 with f16");
+    }
+
+    #[test]
+    fn a_translated_guest_module_carries_no_coordinate_adjustment() {
+        // The guest module is authored in Vulkan clip
+        // space and the clip fixup owns the y sense, so
+        // Naga's WebGPU coordinate adjustment stays off.
+        // It has no decoration or capability spelling: it
+        // lands as an OpFNegate (127) on the position the
+        // vertex stage returns. This pair negates nothing
+        // of its own, so any OpFNegate in its words is the
+        // adjustment, double-flipping the guest scene.
+        let words = wgsl_to_spirv(
+            "struct VsOut { @builtin(position) position: vec4<f32>, \
+                            @location(0) colour: vec4<f32> }\n\
+             @vertex fn vs_main(@location(0) position: vec4<f32>, \
+                                @location(1) colour: vec4<f32>) -> VsOut { \
+                 return VsOut(position, colour); }\n\
+             @fragment fn fs_main(@location(0) colour: vec4<f32>) -> @location(0) vec4<f32> { \
+                 return colour; }",
+        )
+        .expect("guest-shaped WGSL translates");
+        let mut ops = Vec::new();
+        let mut at = 5;
+        while at < words.len() {
+            ops.push(words[at] & 0xffff);
+            at += ((words[at] >> 16).max(1)) as usize;
+        }
+        assert!(
+            !ops.contains(&127),
+            "a coordinate adjustment negates the guest position: {ops:?}"
         );
     }
 
@@ -2458,13 +2512,7 @@ mod tests {
                     assert_eq!(texel, expected, "texel {index}");
                 }
             }
-            Err(VulkanError::LoaderUnavailable(why)) => {
-                eprintln!("no usable Vulkan on this host - skipping: {why}");
-            }
-            Err(VulkanError::NoGraphicsDevice) => {
-                eprintln!("Vulkan present but no graphics device - skipping");
-            }
-            Err(other) => panic!("Vulkan device open failed: {other}"),
+            Err(error) => skip_without_device(error),
         }
     }
 
@@ -2539,13 +2587,7 @@ mod tests {
                     }
                 }
             }
-            Err(VulkanError::LoaderUnavailable(why)) => {
-                eprintln!("no usable Vulkan on this host - skipping: {why}");
-            }
-            Err(VulkanError::NoGraphicsDevice) => {
-                eprintln!("Vulkan present but no graphics device - skipping");
-            }
-            Err(other) => panic!("Vulkan device open failed: {other}"),
+            Err(error) => skip_without_device(error),
         }
     }
 
@@ -2744,13 +2786,7 @@ mod tests {
                     );
                 }
             }
-            Err(VulkanError::LoaderUnavailable(why)) => {
-                eprintln!("no usable Vulkan on this host - skipping: {why}");
-            }
-            Err(VulkanError::NoGraphicsDevice) => {
-                eprintln!("Vulkan present but no graphics device - skipping");
-            }
-            Err(other) => panic!("Vulkan device open failed: {other}"),
+            Err(error) => skip_without_device(error),
         }
     }
 
@@ -2762,17 +2798,8 @@ mod tests {
     #[test]
     fn fxaa_and_fsr_filter_the_present_quad() {
         use vitars_platform::knobs::PresentFilter;
-        let device = match Device::open() {
-            Ok(device) => device,
-            Err(VulkanError::LoaderUnavailable(why)) => {
-                eprintln!("no usable Vulkan on this host - skipping: {why}");
-                return;
-            }
-            Err(VulkanError::NoGraphicsDevice) => {
-                eprintln!("Vulkan present but no graphics device - skipping");
-                return;
-            }
-            Err(other) => panic!("Vulkan device open failed: {other}"),
+        let Some(device) = open_device_or_skip() else {
+            return;
         };
         let quad = [
             (-1.0, -1.0, 0.0, 0.0),
@@ -2954,13 +2981,7 @@ mod tests {
                 // against this pass is gone above.
                 unsafe { d.destroy_render_pass(render_pass, None) };
             }
-            Err(VulkanError::LoaderUnavailable(why)) => {
-                eprintln!("no usable Vulkan on this host - skipping: {why}");
-            }
-            Err(VulkanError::NoGraphicsDevice) => {
-                eprintln!("Vulkan present but no graphics device - skipping");
-            }
-            Err(other) => panic!("Vulkan device open failed: {other}"),
+            Err(error) => skip_without_device(error),
         }
     }
 
@@ -3137,13 +3158,7 @@ mod tests {
                 drop(scene);
                 drop(cache);
             }
-            Err(VulkanError::LoaderUnavailable(why)) => {
-                eprintln!("no usable Vulkan on this host - skipping: {why}");
-            }
-            Err(VulkanError::NoGraphicsDevice) => {
-                eprintln!("Vulkan present but no graphics device - skipping");
-            }
-            Err(other) => panic!("Vulkan device open failed: {other}"),
+            Err(error) => skip_without_device(error),
         }
     }
 
@@ -3156,7 +3171,7 @@ mod tests {
     #[test]
     #[ignore = "bench: run explicitly with --ignored"]
     fn bench_present_quad_panel_depth() {
-        let Ok(device) = Device::open() else { return };
+        let Some(device) = open_device_or_skip() else { return };
         let (width, height) = (1080u32, 2400u32);
         let extent = vk::Extent2D { width, height };
         let corners = [
@@ -3383,13 +3398,7 @@ mod tests {
                     assert_eq!(texel, [0, 0, 255, 255], "red in BGRA order");
                 }
             }
-            Err(VulkanError::LoaderUnavailable(why)) => {
-                eprintln!("no usable Vulkan on this host - skipping: {why}");
-            }
-            Err(VulkanError::NoGraphicsDevice) => {
-                eprintln!("Vulkan present but no graphics device - skipping");
-            }
-            Err(other) => panic!("Vulkan device open failed: {other}"),
+            Err(error) => skip_without_device(error),
         }
     }
 }
