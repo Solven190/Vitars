@@ -121,6 +121,7 @@ fn bench_measured_chain_substitute() {
             .collect();
         let mut retained = RetainedTargets::new();
         reset_judged();
+        reset_wins_probes();
         let substitute_started = std::time::Instant::now();
         let mut kinds = [0u64; 3];
         let mut stats = ClaimedStats::default();
@@ -172,6 +173,7 @@ fn bench_measured_chain_substitute() {
             stats,
             kinds,
             judged_count(),
+            wins_probe_count(),
         )
     };
     for _ in 0..5 {
@@ -179,9 +181,11 @@ fn bench_measured_chain_substitute() {
     }
     let mut substitute_ms = Vec::new();
     let mut judged = 0;
+    let mut wins_probes = 0;
     for _ in 0..101 {
-        let (substitute, stats, kinds, judged_now) = run(&scenes);
+        let (substitute, stats, kinds, judged_now, wins_now) = run(&scenes);
         judged = judged_now;
+        wins_probes = wins_now;
         assert_eq!(
             stats,
             ClaimedStats {
@@ -198,9 +202,10 @@ fn bench_measured_chain_substitute() {
         values[values.len() / 2]
     };
     eprintln!(
-        "bench measured chain: substitute median {:.3}ms judged {}",
+        "bench measured chain: substitute median {:.3}ms judged {} wins-probes {}",
         median(&mut substitute_ms),
         judged,
+        wins_probes,
     );
 }
 
@@ -1390,6 +1395,7 @@ fn substitute_action_memo_excludes_self_window_verdict() {
     let mut gpu = null_colour(720, 408).reference(0x4100_0000);
     gpu.kind = ColourKind::Float16;
     slot.gpu = Some(gpu);
+    reset_wins_probes();
     let (_, direct) = substitute_rendered(
         &scene,
         &mut [slot],
@@ -1426,6 +1432,114 @@ fn substitute_action_memo_excludes_self_window_verdict() {
         })
         .collect();
     assert_eq!(kinds, ["convert", "earlier", "earlier"]);
+    assert_eq!(
+        wins_probe_count(),
+        1,
+        "one spelling probe a binding set: a memo hit \
+         re-judges the held spelling, never re-probes it"
+    );
+}
+
+/// A claimed binding set repeated a scene spells its
+/// self-window verdict through the cache once: the
+/// spelling a set names against the scene's target
+/// does not change during the scan, so a repeat the
+/// action memo answers was paying a second hash probe
+/// - the twelve-field wins key beside the memo's own -
+/// for a spelling it already held. The phone log
+/// counts 190 claimed bindings over 65 distinct, so
+/// 125 of those probes a chain are repeats by
+/// construction, the unclaimed repeats beside them.
+#[test]
+fn substitute_claimed_repeats_probe_wins_once() {
+    const BASE: u32 = 0x8000_0000;
+    let mut bound = textured_draw(2, 0.0, 1.0);
+    {
+        let tex = &mut Arc::make_mut(&mut bound.gxp.as_mut().expect("gxp").textures)[0].tex;
+        tex.data_addr = BASE;
+        tex.width = 720;
+        tex.height = 408;
+        tex.rgba = Texels::ready(vec![0; 16]);
+        tex.base_format = 0x9a;
+        tex.row_bytes = 720 * 4;
+        tex.guest_bytes_unwritten = true;
+        tex.gamma = false;
+    }
+    let mut scene = scene(vec![bound; 10]);
+    scene.target = Some(RttTarget {
+        data_addr: BASE + 0x80_0000,
+        width: 720,
+        height: 408,
+        format: 0x4100_0000,
+        gamma: false,
+        msaa_downscale: false,
+        multisample: 0,
+        stride_px: 720,
+    });
+    let mut slot = LiveColour::new(TargetSurface {
+        addr: BASE,
+        width: 720,
+        height: 408,
+        stride_px: 720,
+        format: 0x4100_0000,
+        gamma: false,
+    });
+    slot.standing = true;
+    let mut gpu = null_colour(720, 408).reference(0x4100_0000);
+    gpu.kind = ColourKind::Float16;
+    slot.gpu = Some(gpu);
+    reset_wins_probes();
+    let (_, direct, _, claimed) = substitute_rendered_with_specs(
+        &scene,
+        &mut [slot],
+        &mut RetainedTargets::new(),
+        &|_| panic!("direct verdicts must not materialise"),
+        &mut |_| true,
+        ConvertSupport {
+            shader: true,
+            float_shader: true,
+            byte: true,
+            byte_lane: true,
+            byte_word_snorm: true,
+            byte_word_float: true,
+            byte_float32: true,
+            byte_decode: false,
+            byte_decode_range: 0,
+            byte_encode: false,
+            byte_encode_raw: false,
+            raw_seed: false,
+            mip_unorm: true,
+            mip_srgb: true,
+            mip_half: true,
+        },
+        &[],
+        &[],
+        &|_| Ok(None),
+        &mut |_, _| None,
+        &mut |_| false,
+        &mut |_| false,
+        &mut SelfWindowSpecCache::default(),
+    )
+    .expect("claimed repeat substitution");
+    assert_eq!(direct.len(), 10);
+    assert!(
+        direct
+            .iter()
+            .all(|held| matches!(held.bind, SampleBind::Direct(_)))
+    );
+    assert_eq!(
+        claimed,
+        ClaimedStats {
+            claimed_bindings: 10,
+            distinct_claimed: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        wins_probe_count(),
+        1,
+        "one spelling probe for ten claimed repeats"
+    );
 }
 
 /// Distinct binding sets spelling one descriptor take

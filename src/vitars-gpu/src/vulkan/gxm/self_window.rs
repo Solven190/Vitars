@@ -280,7 +280,7 @@ pub(super) fn judge_self_window(
 /// known: what the pass wrote and what the reader
 /// covers, judged fresh a binding however the spelling
 /// was reached.
-fn spec_wins(
+pub(super) fn spec_wins(
     spec: ColourConvertSpec,
     texture: &GxmTexture,
     target: &RttTarget,
@@ -300,19 +300,20 @@ fn spec_wins(
 }
 
 /// One chain's self-window spellings, judged once a
-/// binding set: the shape judgement and substitution
-/// ask every binding, and a set's draws share one
-/// textures Arc, so its identity with the stage and
-/// slot names the descriptor exactly. The target's
-/// address, extent, pitch, format and gamma and the
-/// sample count, kind and cube state name the other
-/// half of the spelling, so one set read against two
-/// targets, or in two stages or slots, is judged a
-/// spelling each. The Arc clone pins the identity for
-/// the chain, as the claimed memo pins its own. Only
-/// the spelling is held: whether it wins is the
-/// reader's own draw and the pass before it, and is
-/// judged fresh a binding.
+/// binding set: a set's draws share one textures Arc,
+/// so its identity with the stage and slot names the
+/// descriptor exactly. The target's address, extent,
+/// pitch, format and gamma and the sample count, kind
+/// and cube state name the other half of the spelling,
+/// so one set read against two targets, or in two
+/// stages or slots, is judged a spelling each. The
+/// Arc clone pins the identity for the chain, as the
+/// claimed memo pins its own. Only the spelling is
+/// held: whether it wins is the reader's own draw and
+/// the pass before it, and is judged fresh a binding -
+/// from the spelling itself where the caller already
+/// holds it, as substitution's action memo does a
+/// scene, never by probing this cache again.
 #[derive(Default)]
 pub(super) struct SelfWindowSpecCache {
     // (textures Arc, vertex stage, slot, target address,
@@ -338,6 +339,24 @@ pub(super) struct SelfWindowSpecCache {
     pins: Vec<Arc<[GxpTex]>>,
 }
 
+// Cache probes a scan spent, for the probe tests: a
+// binding spelling through the cache, however the
+// spelling was held.
+#[cfg(test)]
+thread_local! {
+    static WINS_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn wins_probe_count() -> usize {
+    WINS_PROBES.with(|probes| probes.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_wins_probes() {
+    WINS_PROBES.with(|probes| probes.set(0));
+}
+
 impl SelfWindowSpecCache {
     /// Spellings judged so far, for the key tests.
     #[cfg(test)]
@@ -347,6 +366,7 @@ impl SelfWindowSpecCache {
 
     /// Whether the own attachment wins for slot `slot`
     /// of `bound_textures`, spelling through the cache.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn wins(
         &mut self,
@@ -360,6 +380,41 @@ impl SelfWindowSpecCache {
         drawn: &DrawnRects,
         reader: &GxmDraw,
     ) -> bool {
+        self.wins_spelled(
+            bound_textures,
+            vertex,
+            slot,
+            target,
+            samples,
+            kind,
+            cube_sampler,
+            drawn,
+            reader,
+        )
+        .0
+    }
+
+    /// [`Self::wins`] with the spelling it judged by,
+    /// for a caller holding that spelling beside its
+    /// own verdict: the spelling names no part of the
+    /// reader or the pass before it, so a later binding
+    /// of the set against the same target re-judges
+    /// [`spec_wins`] from it whole.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn wins_spelled(
+        &mut self,
+        bound_textures: &Arc<[GxpTex]>,
+        vertex: bool,
+        slot: usize,
+        target: &RttTarget,
+        samples: u32,
+        kind: ColourKind,
+        cube_sampler: bool,
+        drawn: &DrawnRects,
+        reader: &GxmDraw,
+    ) -> (bool, Option<ColourConvertSpec>) {
+        #[cfg(test)]
+        WINS_PROBES.with(|probes| probes.set(probes.get() + 1));
         let texture = &bound_textures[slot].tex;
         let key = (
             Arc::as_ptr(bound_textures) as *const GxpTex as usize,
@@ -384,10 +439,10 @@ impl SelfWindowSpecCache {
                 spec
             }
         };
-        let Some(spec) = spec else {
-            return false;
+        let Some(held) = spec else {
+            return (false, None);
         };
-        spec_wins(spec, texture, target, drawn, reader)
+        (spec_wins(held, texture, target, drawn, reader), spec)
     }
 }
 

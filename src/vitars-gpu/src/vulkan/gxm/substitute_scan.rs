@@ -192,35 +192,39 @@ impl<'a> SubstituteScan<'a> {
                     // pixels, converts from the attachment:
                     // no earlier answer substitutes for it,
                     // and the descriptor keeps the window
-                    // geometry planning judges by.
-                    if let (Some(target), Some((samples, kind))) = (self.scene.target.as_ref(), self.own)
-                        && self.specs.wins(
-                            bound_textures,
-                            vertex,
-                            binding_index,
-                            target,
-                            samples,
-                            kind,
-                            false,
-                            &self.drawn,
-                            draw,
-                        )
-                    {
-                        self.direct.push(DirectBind {
-                            draw: draw_index,
-                            vertex,
-                            unit: bound.unit as u32,
-                            bind: SampleBind::Earlier,
-                        });
-                        self.actions.push((draw_index, vertex, binding_index, SubstituteAction::Leave));
-                        continue;
-                    }
+                    // geometry planning judges by. The
+                    // verdict varies by draw, so it is
+                    // judged fresh a binding - but its
+                    // spelling against this scene's target
+                    // does not, so a set the action memo
+                    // already holds re-judges from the
+                    // spelling held beside its verdict, and
+                    // only a set new to the scan probes the
+                    // chain's spelling cache.
                     let action_key = (
                         Arc::as_ptr(bound_textures) as *const GxpTex as usize,
                         vertex,
                         binding_index,
                     );
-                    if let Some(action) = self.memo.action.get(&action_key).cloned() {
+                    if let Some((action, spec)) = self.memo.action.get(&action_key).cloned() {
+                        if let (Some(target), Some(spec)) =
+                            (self.scene.target.as_ref(), spec)
+                            && spec_wins(spec, tex, target, &self.drawn, draw)
+                        {
+                            self.direct.push(DirectBind {
+                                draw: draw_index,
+                                vertex,
+                                unit: bound.unit as u32,
+                                bind: SampleBind::Earlier,
+                            });
+                            self.actions.push((
+                                draw_index,
+                                vertex,
+                                binding_index,
+                                SubstituteAction::Leave,
+                            ));
+                            continue;
+                        }
                         self.push_memo(
                             draw_index,
                             vertex,
@@ -229,6 +233,33 @@ impl<'a> SubstituteScan<'a> {
                             action,
                             false,
                         );
+                        continue;
+                    }
+                    let (wins, spec) =
+                        match (self.scene.target.as_ref(), self.own) {
+                            (Some(target), Some((samples, kind))) => self
+                                .specs
+                                .wins_spelled(
+                                    bound_textures,
+                                    vertex,
+                                    binding_index,
+                                    target,
+                                    samples,
+                                    kind,
+                                    false,
+                                    &self.drawn,
+                                    draw,
+                                ),
+                            _ => (false, None),
+                        };
+                    if wins {
+                        self.direct.push(DirectBind {
+                            draw: draw_index,
+                            vertex,
+                            unit: bound.unit as u32,
+                            bind: SampleBind::Earlier,
+                        });
+                        self.actions.push((draw_index, vertex, binding_index, SubstituteAction::Leave));
                         continue;
                     }
                     self.memo.pins.push(bound_textures.clone());
@@ -242,7 +273,7 @@ impl<'a> SubstituteScan<'a> {
                     // not change during the scan.
                     let spelling_key = SubstituteMemo::spelling_key(tex);
                     if let Some(action) = self.memo.spelling_verdict(spelling_key) {
-                        self.memo.action.insert(action_key, action.clone());
+                        self.memo.action.insert(action_key, (action.clone(), spec));
                         self.push_memo(
                             draw_index,
                             vertex,
@@ -275,7 +306,7 @@ impl<'a> SubstituteScan<'a> {
                         self.clone_needed = true;
                         self.memo.action.insert(
                             action_key,
-                            MemoAction::Cpu(bytes.clone(), claimed_flag),
+                            (MemoAction::Cpu(bytes.clone(), claimed_flag), spec),
                         );
                         self.memo.insert_spelling(
                             spelling_key,
@@ -310,7 +341,7 @@ impl<'a> SubstituteScan<'a> {
                         Self::count_claimed(&mut self.claimed, true, true);
                         self.memo.action.insert(
                             action_key,
-                            MemoAction::Direct(SampleBind::Direct(gpu), true),
+                            (MemoAction::Direct(SampleBind::Direct(gpu), true), spec),
                         );
                         self.memo.insert_spelling(
                             spelling_key,
@@ -340,7 +371,7 @@ impl<'a> SubstituteScan<'a> {
                         Self::count_claimed(&mut self.claimed, claimed_flag, true);
                         self.memo.action.insert(
                             action_key,
-                            MemoAction::Direct(bind.clone(), claimed_flag),
+                            (MemoAction::Direct(bind.clone(), claimed_flag), spec),
                         );
                         self.memo.insert_spelling(
                             spelling_key,
@@ -402,7 +433,7 @@ impl<'a> SubstituteScan<'a> {
                             Self::count_claimed(&mut self.claimed, true, true);
                             self.memo.action.insert(
                                 action_key,
-                                MemoAction::Direct(bind.clone(), true),
+                                (MemoAction::Direct(bind.clone(), true), spec),
                             );
                             self.memo.insert_spelling(
                                 spelling_key,
@@ -572,7 +603,9 @@ impl<'a> SubstituteScan<'a> {
                         }
                         SubstituteAction::Leave => MemoAction::Leave(final_claimed),
                     };
-                    self.memo.action.insert(action_key, memo_action.clone());
+                    self.memo
+                        .action
+                        .insert(action_key, (memo_action.clone(), spec));
                     self.memo.insert_spelling(spelling_key, memo_action);
                     if matches!(action, SubstituteAction::Cpu(_)) {
                         self.clone_needed = true;

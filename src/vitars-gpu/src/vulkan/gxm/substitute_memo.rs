@@ -21,8 +21,13 @@ use super::*;
 // whole verdict, a leave included, for the distinct
 // sets spelling one descriptor. The self-window
 // verdict varies by draw and stands outside this
-// memo, judged before it a
-// binding; a refusal returns whole and is never held.
+// memo, judged fresh a binding; a refusal returns
+// whole and is never held. Its spelling does not
+// vary - the scene's target, samples and kind are
+// the scan's own - so the action memo holds that
+// spelling beside the verdict, and a hit re-judges
+// the verdict from it instead of probing the chain's
+// spelling cache a second time a binding.
 // One reconstruction per descriptor spelling a scene:
 // a lighting pass binding the same G-buffer surface in
 // many draws shares the one Texels handle, so neither
@@ -56,7 +61,13 @@ pub(super) type OverlayKey = [u64; 7];
 
 #[derive(Default)]
 pub(super) struct SubstituteMemo {
-    pub(super) action: vitars_platform::fasthash::FxHashMap<(usize, bool, usize), MemoAction>,
+    /// The verdict a binding set earned, with the
+    /// self-window spelling it was judged against this
+    /// scene's target - see the note above.
+    pub(super) action: vitars_platform::fasthash::FxHashMap<
+        (usize, bool, usize),
+        (MemoAction, Option<ColourConvertSpec>),
+    >,
     /// The verdict a descriptor spelling earned, for a
     /// distinct binding set spelling it again -
     /// alternating materials over one surface are
@@ -70,7 +81,8 @@ pub(super) struct SubstituteMemo {
     /// judgement already materialised); the stage and
     /// unit name no part of it, and the self-window
     /// verdict varies by draw and stands outside,
-    /// judged before either memo a binding. A raw
+    /// judged fresh a binding before either memo
+    /// answers. A raw
     /// payload past the identity spelling prices its
     /// guest range by level swizzles the key does not
     /// name, so those spellings keep their own
