@@ -408,18 +408,25 @@ enum InvalWriter {
 /// nothing inside it takes the host lock, so a dispatch holding
 /// the host lock and protecting a range cannot deadlock against
 /// a guest access holding it. The proving worker never reads
-/// the flags at all. Registered stack pages are a flag array
-/// beside the stamps, set once per page and never cleared - not
-/// a stamp, so no epoch advance, wrap, rebase, host write or
-/// access trap can renumber or overwrite them away.
+/// the flags at all. Registered stack pages are a bitmask
+/// beside the stamps, one word per 64 pages, set once per
+/// page and never cleared - not a stamp, so no epoch advance,
+/// wrap, rebase, host write or access trap can renumber or
+/// overwrite them away. A word, not a flag a page: the proof
+/// scans read it beside every page's stamp, and a flag array
+/// charged one `SeqCst` load a page - as many again as the
+/// stamps themselves, over the logged frame's 535 ranges of
+/// 32 pages a present - to answer what one word load a range
+/// answers for the stacks that are nowhere near it.
 struct DirtyTracker {
     stamps: Vec<AtomicU8>,
     protected: Vec<AtomicBool>,
     /// Serializes protected-flag transitions with their page
     /// table map/unmap; see the type docs.
     protect_lock: Mutex<()>,
-    // Stack pages
-    stack_pages: Vec<AtomicBool>,
+    /// Stack pages, one bit a page: page `p` is bit `p % 64`
+    /// of word `p / 64`.
+    stack_masks: Vec<AtomicU64>,
     // Registered stack page ranges, sorted and coalesced
     stack_ranges: Mutex<Vec<(usize, usize)>>,
     epoch: AtomicU8,
@@ -483,7 +490,7 @@ impl DirtyTracker {
             stamps: (0..pages).map(|_| AtomicU8::new(0)).collect(),
             protected: (0..pages).map(|_| AtomicBool::new(false)).collect(),
             protect_lock: Mutex::new(()),
-            stack_pages: (0..pages).map(|_| AtomicBool::new(false)).collect(),
+            stack_masks: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             stack_ranges: Mutex::new(Vec::new()),
             epoch: AtomicU8::new(1),
             buckets: (0..pages.div_ceil(STAMP_BUCKET_PAGES))
@@ -653,8 +660,13 @@ impl DirtyTracker {
             .collect();
         let _guard = self.begin_stamp_ranges(&fresh_bytes);
         for &(a, b) in &fresh {
-            for page in a..=b {
-                self.stack_pages[page].store(true, Ordering::SeqCst);
+            let mut page = a;
+            while page <= b {
+                let word = page / 64;
+                let last_in_word = ((word + 1) * 64 - 1).min(b);
+                let bits = (u64::MAX << (page % 64)) & (u64::MAX >> (63 - last_in_word % 64));
+                self.stack_masks[word].fetch_or(bits, Ordering::SeqCst);
+                page = last_in_word + 1;
             }
         }
         // Coalesce
@@ -765,6 +777,29 @@ impl DirtyTracker {
         }
     }
 
+    /// Whether any page `first..=last` is registered stack:
+    /// one mask word load per 64 pages spanned, where the
+    /// flag array paid one a page.
+    fn stack_in_pages(&self, first: usize, last: usize) -> bool {
+        let (first_word, last_word) = (first / 64, last / 64);
+        // The common range sits in one word: one load, one
+        // mask, no iterator.
+        if first_word == last_word {
+            let bits = (u64::MAX << (first % 64)) & (u64::MAX >> (63 - last % 64));
+            return self.stack_masks[first_word].load(Ordering::SeqCst) & bits != 0;
+        }
+        self.stack_masks[first_word..=last_word]
+            .iter()
+            .enumerate()
+            .any(|(i, mask)| {
+                let word = first_word + i;
+                let lo = if word == first_word { first % 64 } else { 0 };
+                let hi = if word == last_word { last % 64 } else { 63 };
+                let bits = (u64::MAX << lo) & (u64::MAX >> (63 - hi));
+                mask.load(Ordering::SeqCst) & bits != 0
+            })
+    }
+
     fn dirty_since(&self, off: usize, len: usize, stamp: u8) -> Option<bool> {
         if len == 0 {
             return Some(false);
@@ -774,12 +809,10 @@ impl DirtyTracker {
         // in and may reach into the next.
         let first = first.saturating_sub(1);
         Some(
-            self.stamps[first..=last]
-                .iter()
-                .zip(&self.stack_pages[first..=last])
-                .any(|(s, stack)| {
-                    stack.load(Ordering::SeqCst) || s.load(Ordering::SeqCst) >= stamp
-                }),
+            self.stack_in_pages(first, last)
+                || self.stamps[first..=last]
+                    .iter()
+                    .any(|s| s.load(Ordering::SeqCst) >= stamp),
         )
     }
 
@@ -794,6 +827,50 @@ impl DirtyTracker {
             return Some(());
         }
         let (first, last) = self.page_range(off, len)?;
+        // The stack mask words covering the scan's first two
+        // words are read once and captured by value: a
+        // texture-sized range spans at most two, so it pays
+        // two mask loads whole, not a flag load a page beside
+        // the stamp load. A wider range loads its later words
+        // page by page, still half the old loads. A stack
+        // registering mid-scan is a landing: the activity
+        // accounting declines the recording it overlaps, and
+        // the next proof reads the mask and declines dirty,
+        // exactly as a registration landing after the scan
+        // of its page did under the flag array.
+        let word_start = first.saturating_sub(1) & !63;
+        let mask_at = |word: usize| {
+            self.stack_masks
+                .get(word)
+                .map_or(0, |m| m.load(Ordering::SeqCst))
+        };
+        let masks = [
+            mask_at(word_start / 64),
+            if last - word_start >= 64 {
+                mask_at(word_start / 64 + 1)
+            } else {
+                0
+            },
+        ];
+        // No stack anywhere near the range - the ordinary
+        // texture: the scan is the stamp loads alone, with no
+        // mask test a page.
+        if masks == [0, 0] && last - word_start < 128 {
+            dirty_runs_from_pages(
+                first,
+                last,
+                off,
+                len,
+                stamp,
+                |page| {
+                    self.stamps
+                        .get(page)
+                        .map_or(0, |s| s.load(Ordering::SeqCst))
+                },
+                out,
+            );
+            return Some(());
+        }
         dirty_runs_from_pages(
             first,
             last,
@@ -801,11 +878,12 @@ impl DirtyTracker {
             len,
             stamp,
             |page| {
-                if self
-                    .stack_pages
-                    .get(page)
-                    .is_some_and(|f| f.load(Ordering::SeqCst))
-                {
+                let mask = match page.wrapping_sub(word_start) {
+                    0..64 => masks[0],
+                    64..128 => masks[1],
+                    _ => mask_at(page / 64),
+                };
+                if mask & (1u64 << (page % 64)) != 0 {
                     u8::MAX
                 } else {
                     self.stamps
@@ -3768,6 +3846,81 @@ mod coherence_tests {
             .dirty_runs_since(0x7_F000, 0x3_000, wrapped, &mut runs)
             .expect("runs");
         assert_eq!(runs, vec![(0x1000, 0x3000)]);
+    }
+
+    /// A stack range crossing a 64-page boundary names
+    /// exactly its pages dirty in both scan forms: the page
+    /// below the stack, the pages either side of the
+    /// boundary and the overhang page above it.
+    #[test]
+    fn stack_pages_crossing_a_word_boundary_read_exactly() {
+        // Pages 60..=68 registered, crossing page 64.
+        let tracker = DirtyTracker::new(0x10_0000);
+        tracker.note_stack_range(60 * 0x1000, 9 * 0x1000);
+        for page in [58usize, 59, 70] {
+            assert_eq!(
+                tracker.dirty_since(page * 0x1000, 0x1000, 1),
+                Some(false),
+                "page {page} is not stack and its page below is not either"
+            );
+        }
+        // Page 69 is clean itself but its page below is stack.
+        for page in 60..=69usize {
+            assert_eq!(
+                tracker.dirty_since(page * 0x1000, 0x1000, 1),
+                Some(true),
+                "page {page} reads dirty"
+            );
+        }
+        let mut runs = Vec::new();
+        tracker
+            .dirty_runs_since(56 * 0x1000, 16 * 0x1000, 1, &mut runs)
+            .expect("runs");
+        assert_eq!(runs, vec![(4 * 0x1000, 14 * 0x1000)]);
+    }
+
+    /// Stamp-scan bench, ignored, local synthetic: the
+    /// logged frame's 535 compare ranges of 32 pages, each
+    /// written identically on one page, scanned the way a
+    /// present scans them - the stamp proof's `dirty_since`
+    /// declining dirty, then the compare naming the dirty
+    /// runs. Counts asserted exact, times this host's.
+    #[test]
+    #[ignore = "bench: run explicitly with --ignored"]
+    fn bench_stamp_scan_535_ranges() {
+        const RANGES: usize = 535;
+        const PAGE: usize = 0x1000;
+        const ROUNDS: usize = 1000;
+        let tracker = DirtyTracker::new(22_000 * PAGE);
+        // A stack far from every range, as a run registers.
+        tracker.note_stack_range(21_900 * PAGE, 64 * PAGE);
+        for i in 0..RANGES {
+            tracker.stamps[8 + i * 40].store(9, Ordering::SeqCst);
+        }
+        let mut runs = Vec::new();
+        let started = std::time::Instant::now();
+        let mut dirty = 0usize;
+        let mut run_bytes = 0usize;
+        for _ in 0..ROUNDS {
+            for i in 0..RANGES {
+                let off = (8 + i * 40) * PAGE;
+                if tracker.dirty_since(off, 32 * PAGE, 5) == Some(true) {
+                    dirty += 1;
+                }
+                runs.clear();
+                tracker
+                    .dirty_runs_since(off, 32 * PAGE, 5, &mut runs)
+                    .expect("runs");
+                run_bytes += runs.iter().map(|(a, b)| b - a).sum::<usize>();
+            }
+        }
+        eprintln!(
+            "stamp scan bench (local synthetic): {ROUNDS} presents of {RANGES} dirty 32-page ranges, dirty_since + dirty_runs_since in {:?}",
+            started.elapsed()
+        );
+        assert_eq!(dirty, ROUNDS * RANGES);
+        // One dirty page and its overhang page a range.
+        assert_eq!(run_bytes, ROUNDS * RANGES * 2 * PAGE);
     }
 
     /// A write over no armed page registers no landing and

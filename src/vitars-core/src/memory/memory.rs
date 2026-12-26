@@ -630,8 +630,15 @@ pub const DIRTY_SHIFT: u32 = 12;
 /// differ: one applied the page-below overhang to the range's FIRST page only. The rule
 /// is stated here, and `stamp_of` is the only thing a backing supplies.
 ///
-/// `stamp_of` is called for pages `first ..= last` and for `first - 1` when there is one, so a
-/// caller that copies the map must copy the page below the range as well.
+/// `stamp_of` is called once for each page `first - 1 ..= last` (or
+/// `first ..= last` at page 0), so a caller that copies the map must
+/// copy the page below the range as well. The predecessor's stamp is
+/// carried from the previous iteration, not read again: on the real
+/// map a read is `SeqCst` atomic loads, and the compare names runs
+/// over hundreds of ranges a present. A stamp landing mid-scan is
+/// the landing accounting's to decline, exactly as one landing
+/// after the scan is; the carried value is the one this scan read
+/// for that page either way.
 ///
 /// # The overhang, and why EVERY page owes it
 /// A mark stamps the page its extent STARTS in, and an extent may run to
@@ -643,6 +650,7 @@ pub const DIRTY_SHIFT: u32 = 12;
 /// The one-bit [`GuestMemory::dirty_since`] never had that hole - it folds the whole range,
 /// overhang included, into one answer - which is why this only ever went wrong in the
 /// finer-grained form.
+#[inline]
 pub fn dirty_runs_from_pages(
     first: usize,
     last: usize,
@@ -655,9 +663,12 @@ pub fn dirty_runs_from_pages(
     let shift = DIRTY_SHIFT;
     let page_bytes = 1usize << shift;
     let mut run: Option<(usize, usize)> = None;
+    let mut below = first.checked_sub(1).map(&stamp_of);
     for page in first..=last {
-        let below = page.checked_sub(1).is_some_and(|p| stamp_of(p) >= stamp);
-        if stamp_of(page) < stamp && !below {
+        let own = stamp_of(page);
+        let dirty = own >= stamp || below.is_some_and(|s| s >= stamp);
+        below = Some(own);
+        if !dirty {
             if let Some(r) = run.take() {
                 out.push(r);
             }

@@ -83,6 +83,36 @@ fn an_older_stamp_is_not_dirty() {
     );
 }
 
+/// Each page's stamp is read once: the page below a page is
+/// the previous page, whose stamp the scan just read. On the
+/// real map a read is `SeqCst` atomic loads, and the compare
+/// names runs over the logged frame's 535 ranges of 32 pages
+/// a present, so asking twice a page was tens of thousands
+/// of atomic loads a present
+/// for values already in hand.
+#[test]
+fn each_page_stamp_is_read_once() {
+    use std::cell::Cell;
+    let map = [0u8; 64];
+    let calls = Cell::new(0usize);
+    let mut out = Vec::new();
+    // 32 pages starting at page 8: pages 7..=39 are read,
+    // the page below the range included, each exactly once.
+    dirty_runs_from_pages(8, 39, 8 * PAGE, 32 * PAGE, 5, |p| {
+        calls.set(calls.get() + 1);
+        map[p]
+    }, &mut out);
+    assert_eq!(out, Vec::new());
+    assert_eq!(calls.get(), 33, "one read a page, page below included");
+    // Page 0 has no page below to read.
+    calls.set(0);
+    dirty_runs_from_pages(0, 31, 0, 32 * PAGE, 5, |p| {
+        calls.set(calls.get() + 1);
+        map[p]
+    }, &mut out);
+    assert_eq!(calls.get(), 32);
+}
+
 /// Two separated writes are two runs, not one spanning the clean pages between them.
 #[test]
 fn separated_writes_stay_separate_runs() {
